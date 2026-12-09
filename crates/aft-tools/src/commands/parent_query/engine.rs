@@ -23,7 +23,7 @@ use crate::search_index::{GrepMatch, GrepResult, IndexStatus};
 
 use crate::parent_search::engine::ChildEngine;
 use crate::parent_search::query::{attach_gaps, Gaps};
-use crate::parent_search::{display_relative, lock, read, Child, ParentSession};
+use crate::parent_search::{display_relative, lock, Child, ParentSession};
 
 #[cfg(test)]
 #[path = "fan_out_tests.rs"]
@@ -407,7 +407,8 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
     // place of its own embedding, so no child starts a model. If the query
     // cannot be embedded, the model is lent to each engine in turn instead,
     // which reports the failure the way a direct search would.
-    let semantic = read(&session.semantic).clone();
+    let (embedding, _embedding_key) = session.embedding_for_query();
+    let semantic = embedding.semantic();
     let mut model = query_for_embedding
         .and_then(|_| semantic.ready())
         .and_then(|semantic| lock(&semantic.model).take());
@@ -415,7 +416,7 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
         model
             .embed_query_cached(
                 query_for_embedding?,
-                crate::semantic_index::QueryBudget::from_config(&session.semantic_config),
+                crate::semantic_index::QueryBudget::from_config(&embedding.config),
             )
             .ok()
     });
@@ -445,7 +446,7 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
         let meaning = semantic
             .ready()
             .filter(|_| session.planes.semantic)
-            .map(|semantic| (&session.semantic_config, &semantic.fingerprint));
+            .map(|semantic| (&embedding.config, &semantic.fingerprint));
         crate::data_layer::parent::search_children(ctx, session.root(), &roots, meaning)
     });
     let checkouts = match &data_children {
@@ -461,7 +462,14 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
                lent: Option<crate::semantic_index::EmbeddingModel>,
                vector: Option<&Vec<f32>>| {
         let mut engine = lock(&child.engine);
-        let engine = engine.get_or_insert_with(|| ChildEngine::new(session, child));
+        let engine = engine.get_or_insert_with(|| ChildEngine::new(session, child, &embedding));
+        // A child retry must use the same credential as the parent model lent
+        // for this query, not the config from when the child engine was opened.
+        let _embedding_pin = query_for_embedding.map(|_| {
+            let mut config = engine.ctx.config().as_ref().clone();
+            config.semantic = embedding.config.clone();
+            engine.ctx.pin_config_to(Arc::new(config))
+        });
         if let Some(checkout) = checkout {
             engine.ctx.pin_data_checkout(Arc::clone(checkout));
         }

@@ -67,6 +67,33 @@ fn context(root: &Path, storage: &Path) -> AppContext {
 }
 
 #[test]
+fn shared_rust_analyzer_policy_uses_scope_not_catalog() {
+    use crate::lsp::manager::RustAnalyzerSession;
+    use tool_provider::CallerRole;
+
+    let root = tempfile::tempdir().unwrap();
+    let worker = identity(root.path(), "worker", "worker", Some("head"));
+    let mut head = identity(root.path(), "head", "head", None);
+    for role in [CallerRole::Head, CallerRole::Worker, CallerRole::Reader] {
+        assert_eq!(
+            rust_analyzer_session(&worker, role, false),
+            Some(RustAnalyzerSession::Worker)
+        );
+        assert_eq!(
+            rust_analyzer_session(&head, role, false),
+            Some(RustAnalyzerSession::Head)
+        );
+    }
+    Arc::get_mut(&mut head.0)
+        .unwrap()
+        .scope
+        .as_mut()
+        .unwrap()
+        .owner_authorized = false;
+    assert_eq!(rust_analyzer_session(&head, CallerRole::Head, false), None);
+}
+
+#[test]
 fn prefrontal_access_scope_admission_preserves_authorization_and_kind() {
     let dir = tempfile::tempdir().unwrap();
     for module in ["prefrontal", "prefrontal-core", "other"] {
@@ -2392,8 +2419,11 @@ fn grants_deferred_delete_carries_scope() {
             false,
         )
     });
-    let crate::response_finalize::DispatchOutcome::Deferred(mut pending) = outcome else {
-        panic!("external temp-file delete must defer");
+    let mut pending = match outcome {
+        crate::response_finalize::DispatchOutcome::Deferred(pending) => pending,
+        crate::response_finalize::DispatchOutcome::Immediate(response) => {
+            panic!("external temp-file delete must defer: {response:?}");
+        }
     };
     let deadline = Instant::now() + Duration::from_secs(5);
     let response = loop {

@@ -188,6 +188,56 @@ function safeParse(schema: unknown, value: unknown): { success: boolean } {
 }
 
 describe("OpenCode bash adapter", () => {
+  test("V1 refuses an unreadable command only when it can read restrictive policy", async () => {
+    for (const [agentPermission, sessionPermission, refused] of [
+      [[{ permission: "b*sh", pattern: "git status *", action: "deny" }], [], true],
+      [[], [{ permission: "*", pattern: "git status *", action: "ask" }], true],
+      [[{ permission: "*", pattern: "*", action: "allow" }], [], false],
+      [undefined, [], false],
+    ] as const) {
+      let ran = 0;
+      let nativeAsks = 0;
+      const { tool, ctx } = createHarness((command, params) => {
+        if (command !== "bash") return { success: true };
+        if (!params.permissions_granted) {
+          return {
+            success: false,
+            code: "permission_required",
+            asks: [{ kind: "bash", patterns: ["*"], always: [], unreadable: true }],
+          };
+        }
+        ran++;
+        return { success: true, output: "ran\n", exit_code: 0, truncated: false };
+      });
+      ctx.client = {
+        ...ctx.client,
+        session: {
+          get: async () => ({
+            data: { id: "test-session", directory: PROJECT_CWD, permission: sessionPermission },
+          }),
+        },
+        app: {
+          agents: async () => ({ data: [{ name: "test-agent", permission: agentPermission }] }),
+        },
+      } as never;
+      const execute = tool.execute(
+        { command: "eval 'git status'" },
+        createMockSdkContext({
+          ask: async () => {
+            nativeAsks++;
+          },
+        }),
+      );
+      if (refused) {
+        await expect(execute).rejects.toThrow("permission_denied: bash");
+      } else {
+        await execute;
+      }
+      expect(nativeAsks).toBe(refused ? 0 : 1);
+      expect(ran).toBe(refused ? 0 : 1);
+    }
+  });
+
   for (const outcome of ["remote_job", "remote_no_job", "local"]) {
     for (const suffix of ["", "_status"]) {
       test(`unknown outcome parity: ${outcome}${suffix}`, async () => {
@@ -233,6 +283,7 @@ describe("OpenCode bash adapter", () => {
     // `sandbox` is only offered while the native sandbox is enabled.
     const { tool: bash } = createHarness(() => ({ success: true, output: "" }), undefined, false, {
       sandbox: { profile: { head: "strict" } },
+      subc: { connection_file: "/run/subc-connection.json" },
     } as PluginContext["config"]);
 
     expect(bash.description).toContain("Output is compressed;");
@@ -252,8 +303,15 @@ describe("OpenCode bash adapter", () => {
     expect(safeParse(bash.args.workdir, PROJECT_CWD).success).toBe(true);
     expect(safeParse(bash.args.description, "List files").success).toBe(true);
     expect(safeParse(bash.args.wait, true).success).toBe(true);
-    expect(safeParse(bash.args.sandbox, "host").success).toBe(true);
-    expect(safeParse(bash.args.sandbox, "native").success).toBe(false);
+    if (process.platform === "win32") {
+      expect(bash.args.sandbox).toBeUndefined();
+      expect(bash.args.escape_sandbox).toBeUndefined();
+    } else {
+      expect(safeParse(bash.args.sandbox, "host").success).toBe(true);
+      expect(safeParse(bash.args.sandbox, "native").success).toBe(false);
+      expect(safeParse(bash.args.escape_sandbox, "Use the saved login once").success).toBe(true);
+      expect(safeParse(bash.args.escape_sandbox, 42).success).toBe(false);
+    }
     expect(safeParse(bash.args.background, true).success).toBe(true);
     expect(safeParse(bash.args.compressed, false).success).toBe(true);
     expect(safeParse(bash.args.ptyRows, 50).success).toBe(true);
@@ -285,6 +343,73 @@ describe("OpenCode bash adapter", () => {
       };
       expect(jsonSchema.description?.length).toBeGreaterThan(20);
     }
+  });
+
+  test("forwards the one-time escape reason to the daemon where a native sandbox is available", async () => {
+    const { calls, tool: bash } = createHarness(
+      () => ({ success: true, output: "done" }),
+      undefined,
+      false,
+      {
+        sandbox: { profile: { head: "strict" } },
+        subc: { connection_file: "/run/subc-connection.json" },
+      },
+    );
+    const args = { command: "pwd", escape_sandbox: "Use the saved login once" };
+    if (process.platform === "win32") {
+      await expect(bash.execute(args, createMockSdkContext())).rejects.toThrow(
+        "Sandbox escape is unavailable; the command did not run.",
+      );
+      expect(calls).toHaveLength(0);
+    } else {
+      await bash.execute(args, createMockSdkContext());
+      expect(calls[0]?.params).toMatchObject(args);
+    }
+  });
+
+  for (const [mode, subc] of [
+    ["missing connection file", undefined],
+    ["blank connection file", { connection_file: "  " }],
+  ] as const) {
+    test(`hides escape_sandbox and refuses a stale call in standalone mode (${mode})`, async () => {
+      const { calls, tool: bash } = createHarness(
+        () => ({ success: true, output: "done" }),
+        undefined,
+        false,
+        { sandbox: { profile: { head: "strict" } }, subc },
+      );
+
+      expect(bash.args.escape_sandbox).toBeUndefined();
+      await expect(
+        bash.execute(
+          { command: "pwd", escape_sandbox: "Use the saved login once" },
+          createMockSdkContext(),
+        ),
+      ).rejects.toThrow("Sandbox escape is unavailable; the command did not run.");
+      expect(calls).toHaveLength(0);
+    });
+  }
+
+  test("refuses an escape request without contacting AFT when the sandbox is off", async () => {
+    const { calls, tool: bash } = createHarness(
+      () => ({ success: true, output: "done" }),
+      undefined,
+      false,
+      {
+        sandbox: { profile: { head: "off" } },
+        subc: { connection_file: "/run/subc-connection.json" },
+      },
+    );
+
+    expect(bash.args.sandbox).toBeUndefined();
+    expect(bash.args.escape_sandbox).toBeUndefined();
+    await expect(
+      bash.execute(
+        { command: "pwd", escape_sandbox: "Use the saved login once" },
+        createMockSdkContext(),
+      ),
+    ).rejects.toThrow("Sandbox escape is unavailable; the command did not run.");
+    expect(calls).toHaveLength(0);
   });
 
   test("bash runon schema and guidance are absent without available remote execution", () => {
@@ -446,8 +571,8 @@ describe("OpenCode bash adapter", () => {
     } as PluginContext["config"]);
 
     // `wait` only changes whether a command may auto-promote to the
-    // background, so it leaves with the other background arguments. `sandbox`
-    // is absent too: this config does not enable the native sandbox.
+    // background, so it leaves with the other background arguments. The
+    // sandbox arguments are absent too: this config does not enable them.
     expect(Object.keys(bash.args)).toEqual([
       "command",
       "timeout",

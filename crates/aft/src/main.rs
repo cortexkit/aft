@@ -47,7 +47,7 @@ use aft::bash_background::BgTaskRegistry;
 use aft::config::Config;
 use aft::context::{App, AppContext, SemanticIndexStatus};
 use aft::log_ctx;
-use aft::lsp::child_registry::LspChildRegistry;
+use aft::lsp::{child_registry::LspChildRegistry, manager::RustAnalyzerSession};
 use aft::protocol::{EchoParams, PushFrame, RawRequest, Response};
 use aft::response_finalize::{DispatchOutcome, PendingResponse, PendingResponses};
 use aft::runtime_registry::RuntimeRegistry;
@@ -296,6 +296,8 @@ mod db_unit_test_fence {
 const ENTRY_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 fn main() -> std::process::ExitCode {
+    #[cfg(windows)]
+    clear_stdio_inheritance();
     // Run everything on a thread with an explicit stack size, so every platform
     // gives a request the same stack instead of the operating system's
     // main-thread default. The name stays "main" so panic messages and logs
@@ -310,6 +312,36 @@ fn main() -> std::process::ExitCode {
         // The panic hook already reported it on the entry thread; unwinding
         // here keeps the exit status of a panicking `main`.
         Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+#[cfg(windows)]
+fn clear_stdio_inheritance() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{
+        SetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+    };
+
+    // On Windows a subprocess can inherit AFT's original protocol pipes even
+    // when it gets different standard handles. A detached task holding a
+    // writer then prevents the client from seeing EOF after AFT exits. Change
+    // the flags before launching children; explicitly inherited stdio still
+    // works because Command duplicates the handles for that child.
+    for (name, handle) in [
+        ("stdin", io::stdin().as_raw_handle()),
+        ("stdout", io::stdout().as_raw_handle()),
+        ("stderr", io::stderr().as_raw_handle()),
+    ] {
+        if !handle.is_null()
+            && handle != INVALID_HANDLE_VALUE
+            && unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0
+        {
+            let error = io::Error::last_os_error();
+            let _ = writeln!(
+                io::stderr().lock(),
+                "[aft] could not prevent {name} handle inheritance: {error}"
+            );
+        }
     }
 }
 
@@ -345,6 +377,22 @@ fn run_entry() -> std::process::ExitCode {
     };
     run(invocation);
     std::process::ExitCode::SUCCESS
+}
+
+/// Runs the `aft cache <subcommand>` group without starting the application.
+///
+/// `Invocation::parse` already consumes `aft cache <subcommand>`, so each
+/// subcommand skips the three leading words (binary, `cache`, subcommand).
+/// Bare `aft cache` never reaches here (early exit prints its help first);
+/// it prints the group help again as a backstop.
+fn run_cache_command(path: &str, argv: Vec<std::ffi::OsString>) -> i32 {
+    match path {
+        "cache clean-old" => cli::clean_old::run(argv.into_iter().skip(3).collect()),
+        _ => {
+            cli::help::print_usage("cache");
+            0
+        }
+    }
 }
 
 fn run(invocation: Option<cli::help::Invocation<'_>>) {
@@ -553,9 +601,9 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
     }
 
     // Cache maintenance runs before logging and the application start.
-    if matches!(invocation.path(), "cache prune-legacy" | "cache clean-old") {
-        let args = std::env::args_os().skip(2).collect::<Vec<_>>();
-        std::process::exit(cli::prune_legacy::run(args));
+    if invocation.path() == "cache" || invocation.path().starts_with("cache ") {
+        let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        std::process::exit(run_cache_command(invocation.path(), argv));
     }
 
     // Keep the lease outside every context and module-loop lifetime. It is
@@ -2040,12 +2088,16 @@ fn dispatch_outcome(req: RawRequest, ctx: &Arc<AppContext>) -> DispatchOutcome {
 }
 
 fn dispatch_outcome_on_route(req: RawRequest, ctx: &Arc<AppContext>) -> DispatchOutcome {
-    // Inspect applies worker policy inside its independently timed deferred body.
-    if req.worker_session()
-        && req.command != "inspect"
-        && deferred_tool_call_name(&req) != Some("inspect")
-    {
-        ctx.disable_rust_cargo_for_worker();
+    // Inspect applies the policy inside its independently timed deferred body.
+    let name = tool_call_name(&req).unwrap_or(&req.command);
+    if !matches!(name, "inspect" | "aft_inspect") {
+        if req.worker_session() {
+            ctx.note_rust_analyzer_session_on_request_loop(RustAnalyzerSession::Worker);
+        } else if aft::tool_gate::gating_name(name, &req.params).is_some()
+            || aft::commands::lsp_navigation::is_lsp_navigation_command(name)
+        {
+            ctx.note_rust_analyzer_session_on_request_loop(RustAnalyzerSession::Head);
+        }
     }
     // The request is admitted here: pin the published config so every handler
     // below, and every worker thread a deferred handler starts, uses this
@@ -2854,10 +2906,7 @@ mod pending_response_tests {
             .collect()
     }
 
-    #[cfg(unix)]
     const WAIT_DETACH_COMMAND: &str = "sleep 1.5 && echo detached";
-    #[cfg(windows)]
-    const WAIT_DETACH_COMMAND: &str = "Start-Sleep -Milliseconds 1500; Write-Output detached";
 
     fn wait_for_snapshot(
         ctx: &AppContext,
@@ -3427,6 +3476,7 @@ mod deferred_semantic_search_tests {
                         model: "test-embedding".to_string(),
                         base_url: Some(base_url),
                         api_key_env: None,
+                        api_key: None,
                         query_timeout_ms: 3_000,
                         ..SemanticBackendConfig::default()
                     },
@@ -5053,5 +5103,37 @@ mod policy_environment_startup_tests {
                 "worker policy must be registered before {call}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod cache_command_tests {
+    use super::run_cache_command;
+    use std::ffi::OsString;
+
+    fn argv(words: &[&str]) -> Vec<OsString> {
+        words.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn cache_clean_old_help_skips_the_consumed_subcommand_word() {
+        // `aft cache clean-old --help` arrives as ["aft", "cache",
+        // "clean-old", "--help"]; clean_old only accepts ["--help"], so the
+        // dispatcher must drop the three leading words. Passing them through
+        // fails with "Unexpected argument: clean-old" (exit 2).
+        assert_eq!(
+            run_cache_command(
+                "cache clean-old",
+                argv(&["aft", "cache", "clean-old", "--help"])
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn bare_cache_prints_the_group_help() {
+        // Bare `aft cache` is answered by early exit before dispatch; the
+        // dispatcher keeps the same output as a backstop.
+        assert_eq!(run_cache_command("cache", argv(&["aft", "cache"])), 0);
     }
 }

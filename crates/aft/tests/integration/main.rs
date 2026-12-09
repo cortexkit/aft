@@ -39,6 +39,8 @@ mod bash_tasks_retention_test;
 mod bash_test;
 mod bash_token_count_test;
 mod bash_watch_test;
+#[cfg(windows)]
+mod bash_windows_test;
 mod cache_root_doctor_test;
 mod callgraph_restart_reuse_test;
 mod callgraph_test;

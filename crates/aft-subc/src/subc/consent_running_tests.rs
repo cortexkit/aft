@@ -54,6 +54,117 @@ fn shell_dispatch(request: RawRequest, ctx: &AppContext) -> Response {
     crate::sandbox_spawn::with_worker_jail(false, || crate::commands::bash::handle(&request, ctx))
 }
 
+#[tokio::test]
+async fn sandbox_escape_codemode_head_keeps_scanner_approval() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    codemode_scanner_escape("answered", Some("run_once"), false, None).await;
+}
+
+#[tokio::test]
+async fn sandbox_escape_codemode_head_never_runs_after_withdrawal_or_expiry() {
+    use aft_engine::sandbox_spawn::sandbox_escape::{EXPIRED_CODE, WITHDRAWN_CODE};
+
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    codemode_scanner_escape("withdrawn", None, false, Some(WITHDRAWN_CODE)).await;
+    codemode_scanner_escape("expired", None, false, Some(EXPIRED_CODE)).await;
+    codemode_scanner_escape("answered", Some("run_once"), true, Some(WITHDRAWN_CODE)).await;
+}
+
+async fn codemode_scanner_escape(
+    state: &str,
+    choice: Option<&str>,
+    end_run: bool,
+    error_code: Option<&str>,
+) {
+    let f = fixture(FakeCingulate::up());
+    f.ctx.update_config(|config| {
+        config.sandbox.profile.head = crate::config::SandboxMode::Strict;
+        config.bash_permissions = true;
+    });
+    let controlled = Controlled::install(f.fake.clone());
+    let run = program(&f, false, "run:scanner-escape");
+    let marker = run.project_root.join("program-escape-marker");
+    let command = format!("printf x >> '{}'", marker.display());
+    let corr = 9071;
+    let mut replies = f
+        .send_tool(
+            &run,
+            "bash",
+            json!({
+                "command": command,
+                "escape_sandbox": "Write the marker with the person's login.",
+            }),
+            corr,
+            shell_dispatch,
+        )
+        .await;
+    held(&mut replies).await;
+    let scanner = controlled.request(0).await;
+    assert_eq!(scanner["operation"], "exec", "{scanner}");
+    assert_eq!(scanner["command"], command);
+    assert!(!marker.exists());
+    controlled.answer(&scanner, "allow_once");
+
+    let card = controlled.request(1).await;
+    assert_eq!(card["kind"], "sandbox_escape", "{card}");
+    assert_eq!(card["sandbox_escape"]["command"], command);
+    assert!(!marker.exists());
+    let card_key = card["sandbox_escape"]["call_key"].as_str().unwrap();
+    let scope_key = access_grants::scope_key(&run);
+    let db = f.ctx.db().unwrap();
+    {
+        let conn = db.lock().unwrap();
+        let rows = asks::for_scope(&conn, &scope_key).unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].call_key.as_deref(), Some(card_key));
+        assert!(matches!(
+            rows[0].approved.as_slice(),
+            [Permission::Shell { .. }]
+        ));
+        let key = tool_provider::LedgerEdge::key(&run, &format!("program-{corr}"));
+        assert_eq!(
+            ledger::get(&conn, &key).unwrap().unwrap().state,
+            ledger::State::Prepared
+        );
+    }
+    assert_eq!(
+        *controlled.scopes.lock().unwrap(),
+        [
+            selector(run.scope.as_ref().unwrap()),
+            selector(f.head.scope.as_ref().unwrap()),
+        ],
+    );
+    if end_run {
+        run.run_scope.get().unwrap().end_for_test();
+    }
+    f.fake.answer(
+        card_key,
+        json!({
+            "kind": "sandbox_escape",
+            "state": state,
+            "sandbox_escape": card["sandbox_escape"],
+            "answered_choice_id": choice,
+        }),
+    );
+    controlled.changed.notify_waiters();
+
+    if let Some(code) = error_code {
+        let result = late(&f, &run, corr).await;
+        assert_eq!(result["errorCode"], code, "{result}");
+        assert!(!marker.exists(), "{result}");
+    } else {
+        let result = tokio::select! {
+            request = controlled.request(2) => panic!("unexpected ask after Run once: {request}"),
+            result = late(&f, &run, corr) => result,
+        };
+        assert_ne!(result["isError"], true, "{result}");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "x");
+        assert_eq!(f.fake.calls("consent.request"), [scanner, card]);
+    }
+    let conn = db.lock().unwrap();
+    assert!(asks::for_scope(&conn, &scope_key).unwrap().is_empty());
+}
+
 async fn task_for(f: &Fixture, run: &RouteIdentity, corr: u64) -> String {
     let carrier = tool_provider::LedgerEdge::key(run, "").carrier;
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -158,6 +269,119 @@ async fn program_reply_window_hands_off_running_output_to_one_late_result() {
         "{result}"
     );
     assert_ne!(result["isError"], true);
+}
+
+#[tokio::test]
+async fn program_bash_startup_deadline_display_finishes_after_consent() {
+    assert_program_bash_startup_deadline_display(true).await;
+}
+
+#[tokio::test]
+async fn program_bash_startup_deadline_display_starts_and_finishes_without_a_hold() {
+    assert_program_bash_startup_deadline_display(false).await;
+}
+
+async fn assert_program_bash_startup_deadline_display(needs_approval: bool) {
+    use cortexkit_role_tool_display::DisplayKind;
+    use subc_protocol::tool_call::{CallOrigin, ToolCallRequest};
+
+    fn gated_dispatch(request: RawRequest, ctx: &AppContext) -> Response {
+        let response = if request.params["sandbox"] == "host" {
+            escalation_dispatch(request, ctx)
+        } else {
+            shell_dispatch(request, ctx)
+        };
+        assert!(
+            response.data["code"] == crate::protocol::ERROR_PERMISSION_REQUIRED
+                || response.success && response.data["task_id"].is_string(),
+            "startup fixture did not register a shell: {response:?}"
+        );
+        bash::ProgramReplyWindowForTest::hold_startup_response(&response);
+        response
+    }
+
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    crate::subc::lower_hooks::register();
+    let f = fixture(FakeCingulate::up());
+    f.ctx.update_config(|config| {
+        config.sandbox.profile.head = crate::config::SandboxMode::Off;
+        config.bash_permissions = false;
+        config.experimental_bash_background = true;
+    });
+    let controlled = Controlled::install(f.fake.clone());
+    let run = program(&f, false, "run:approved-startup-display");
+    let corr = 9131;
+    let call_key = format!("program-{corr}");
+    let key = tool_provider::LedgerEdge::key(&run, &call_key);
+    let (command, release) = gated_command(&run.project_root);
+    // A background shell can finish after the program's startup deadline.
+    let mut args = json!({"command":command,"timeout":30_000,"background":true});
+    if needs_approval {
+        args["sandbox"] = json!("host");
+    }
+    let pin = crate::subc::tool_views::SHIPPED
+        .keys()
+        .find(|pin| crate::subc::tool_views::has_bash_tail(pin))
+        .unwrap()
+        .clone();
+    let mut call = ToolCallRequest::new("bash", args.clone());
+    call.call_key = Some(call_key);
+    call.origin = Some(
+        CallOrigin::new(
+            Principal::Reserved {
+                module_id: "thalamus-harness".into(),
+            },
+            "approved-startup-display",
+        )
+        .with_schema_pin(pin),
+    );
+    let mut display = rich_ui::display::RoutedTestSink::capture(&key, &run, &call);
+    let window = bash::ProgramReplyWindowForTest::new();
+    let mut replies = window
+        .scope(f.send_tool(&run, "bash", args, corr, gated_dispatch))
+        .await;
+    if needs_approval {
+        held(&mut replies).await;
+        let record = display.next_summary(DisplayKind::Record).await;
+        assert_eq!(record["phase"], "held", "{record}");
+        controlled.answer(&controlled.request(0).await, "allow_once");
+    }
+    // Fire the startup deadline after the shell is committed but
+    // before its normal startup response can win the race.
+    let task = tokio::time::timeout(
+        Duration::from_secs(10),
+        window.expire_startup_after_registration(),
+    )
+    .await
+    .expect("the shell reached the startup response gate");
+    let _kill = KillTask(
+        f.ctx.bash_background().clone(),
+        task.clone(),
+        run.session.clone(),
+    );
+    let result = if needs_approval {
+        late(&f, &run, corr).await
+    } else {
+        receive_tool_reply(replies).await
+    };
+    assert!(
+        result["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains(&task)),
+        "{result}"
+    );
+    if !needs_approval {
+        let record = display.next_summary(DisplayKind::Record).await;
+        assert_eq!(record["phase"], "background_started", "{record}");
+        assert_eq!(record["taskId"], task);
+    }
+
+    drop(window);
+    std::fs::write(release, "go").unwrap();
+    let completion = display.next_summary(DisplayKind::Completion).await;
+    assert_eq!(completion["phase"], "background_finished", "{completion}");
+    assert_eq!(completion["taskId"], task);
+    assert_eq!(completion["exitCode"], 0);
 }
 
 #[tokio::test]

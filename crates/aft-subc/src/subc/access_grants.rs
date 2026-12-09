@@ -478,6 +478,41 @@ pub(super) fn alfonso_worker(identity: &RouteIdentity) -> bool {
     })
 }
 
+pub(super) fn rust_analyzer_session(
+    identity: &RouteIdentity,
+    role: super::tool_provider::CallerRole,
+    plugin_worker: bool,
+) -> Option<crate::lsp::manager::RustAnalyzerSession> {
+    use super::tool_provider::{CallerRole, RouteRole};
+    use crate::lsp::manager::RustAnalyzerSession;
+    use subc_protocol::scope::ScopeKind;
+
+    if super::carrier_read_only::restricted(identity) {
+        return None;
+    }
+    if alfonso_worker(identity) {
+        return Some(RustAnalyzerSession::Worker);
+    }
+    // The role requested by a tool call does not change the caller's identity.
+    // Use the program owner's bound scope instead of the program's own scope.
+    let owner = identity
+        .run_owner
+        .as_ref()
+        .map_or(identity, |owner| &owner.owner_route);
+    match owner.scope.as_ref() {
+        Some(stamp) if stamp.kind == ScopeKind::Head && stamp.owner_authorized => {
+            Some(RustAnalyzerSession::Head)
+        }
+        Some(stamp) if stamp.kind == ScopeKind::Worker => Some(RustAnalyzerSession::Worker),
+        None if plugin_worker => Some(RustAnalyzerSession::Worker),
+        _ if role.is_worker() => Some(RustAnalyzerSession::Worker),
+        None if owner.role == RouteRole::Legacy && role == CallerRole::Head => {
+            Some(RustAnalyzerSession::Head)
+        }
+        _ => None,
+    }
+}
+
 /// Routes attested as Prefrontal heads, workers or runs send access asks
 /// to Cingulate, the consent service, never to a plugin prompt. Other routes
 /// use their plugin UI or reverse elicitation, never the consent service.

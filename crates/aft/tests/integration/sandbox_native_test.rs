@@ -44,11 +44,11 @@ fn configure_native_policy(
     read_deny: &[PathBuf],
 ) -> Value {
     // `sandbox.enabled` was replaced by per-role profiles: true meant strict
-    // for both roles, false meant relaxed workers and unconfined heads.
+    // for both roles, false meant Standard workers and unconfined heads.
     let (worker, head) = if enabled {
         ("strict", "strict")
     } else {
-        ("relaxed", "off")
+        ("standard", "off")
     };
     aft.send(
         &json!({
@@ -498,17 +498,19 @@ fn cortexkit_floor_background_output_is_captured() {
     );
 }
 
-fn foreground_with_env(aft: &mut AftProcess, id: &str, command: &str, env: Value) -> Value {
+fn foreground_env(aft: &mut AftProcess, id: &str, env: Value) -> Value {
     aft.send(
         &json!({
             "id": id,
             "method": "bash",
             "session_id": "native-sandbox-session",
             "params": {
-                "command": command,
+                "command": "/usr/bin/env",
                 "foreground_orchestrate": true,
                 "permissions_requested": true,
-                "permissions_granted": [command],
+                // Approve both the original spelling and the program name
+                // the scanner checks against host rules.
+                "permissions_granted": ["/usr/bin/env", "env"],
                 "compressed": false,
                 "env": env,
             },
@@ -837,12 +839,7 @@ fn native_sandbox_filters_ambient_environment_but_disabled_mode_preserves_it() {
         "SUBC_REQUEST_CREDENTIAL": "request-smuggled-future-secret"
     });
 
-    let sandboxed = foreground_with_env(
-        &mut aft,
-        "native-filtered-environment",
-        "/usr/bin/env",
-        request_env.clone(),
-    );
+    let sandboxed = foreground_env(&mut aft, "native-filtered-environment", request_env.clone());
     assert_eq!(
         sandboxed["status"], "completed",
         "sandboxed env: {sandboxed:?}"
@@ -934,12 +931,7 @@ fn native_sandbox_filters_ambient_environment_but_disabled_mode_preserves_it() {
 
     let disabled = configure_native(&mut aft, &project, &storage, false);
     assert_eq!(disabled["success"], true, "disable failed: {disabled:?}");
-    let unsandboxed = foreground_with_env(
-        &mut aft,
-        "disabled-inherited-environment",
-        "/usr/bin/env",
-        request_env,
-    );
+    let unsandboxed = foreground_env(&mut aft, "disabled-inherited-environment", request_env);
     assert_eq!(
         unsandboxed["status"], "completed",
         "unsandboxed env: {unsandboxed:?}"

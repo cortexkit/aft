@@ -31,6 +31,22 @@ test("V2 execute.before normalizes path aliases before the registered schema", a
   expect((await Effect.runPromiseExit(before!(invalid)))._tag).toBe("Failure");
 });
 
+test("V2 execute.before refuses a stale standalone bash escape before schema validation", async () => {
+  const runtime = await bootV2Runtime({ sandbox: { profile: { head: "strict" } } });
+  const before = runtime.toolHooks.get("execute.before")!;
+  const input = {
+    command: "pwd",
+    description: "Show working directory",
+    escape_sandbox: "Use the saved login once",
+  };
+  const shell = runtime.tools.get("shell");
+  expect(shell.input.parse(input)).not.toHaveProperty("escape_sandbox");
+  await expect(Effect.runPromise(before({ tool: "shell", input }))).rejects.toThrow(
+    "Sandbox escape is unavailable; the command did not run.",
+  );
+  expect(runtime.calls).toHaveLength(0);
+});
+
 // OpenCode 2 names AFT's bash `shell` in its hook events.
 test("V2 execute.after appends the conflicts hint only to completed shell text", async () => {
   const runtime = await bootV2Runtime();

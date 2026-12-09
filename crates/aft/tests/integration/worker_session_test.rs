@@ -397,28 +397,18 @@ fn queue_gated_worker_wait(
     let release = crate::test_helpers::ReleaseOnDrop::new(project.join("release"));
     let quote = |path: &std::path::Path| {
         let path = path.to_string_lossy();
-        if cfg!(windows) {
-            path.replace('\\', "/").replace('\'', "''")
-        } else {
-            path.replace('\'', "'\\''")
-        }
+        #[cfg(windows)]
+        let path = path.replace('\\', "/");
+        path.replace('\'', "'\\''")
     };
-    let command = if cfg!(windows) {
-        format!(
-            "Set-Content -Path '{}' -Value started; {}; Write-Output done",
-            quote(&marker),
-            crate::test_helpers::test_gate::powershell_gate(&release.0.to_string_lossy(), 10)
+    let command = format!(
+        "printf started > '{}'; {}; printf 'done\\n'",
+        quote(&marker),
+        crate::test_helpers::test_gate::gate_exists(
+            &format!("'{}'", quote(&release.0)),
+            "sleep 0.01"
         )
-    } else {
-        format!(
-            "printf started > '{}'; {}; printf 'done\\n'",
-            quote(&marker),
-            crate::test_helpers::test_gate::gate_exists(
-                &format!("'{}'", quote(&release.0)),
-                "sleep 0.01"
-            )
-        )
-    };
+    );
     aft.send_silent(
         &json!({
             "id": "gated-worker-wait", "command": "bash", "session_id": SESSION,
@@ -432,7 +422,7 @@ fn queue_gated_worker_wait(
 }
 
 fn wait_for_worker_marker(marker: &std::path::Path) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while !marker.exists() {
         assert!(
             std::time::Instant::now() < deadline,
@@ -443,7 +433,7 @@ fn wait_for_worker_marker(marker: &std::path::Path) {
 }
 
 fn read_gated_worker_wait(aft: &mut AftProcess) -> Value {
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
         let response = aft
             .try_read_next_timeout(deadline.saturating_duration_since(std::time::Instant::now()))

@@ -115,7 +115,13 @@ mod bash_background {
             &self,
             body: Vec<u8>,
             scope: Option<&SessionScope>,
+            fallback: Option<&CancellationToken>,
         ) -> Result<Vec<u8>, Failure> {
+            if fallback.is_some_and(CancellationToken::is_cancelled) {
+                return Err(Failure::Transport(
+                    "promotion reply sent before Open".into(),
+                ));
+            }
             let req: Request = serde_json::from_slice(&body).expect("contract request");
             req.validate().expect("valid request");
             self.calls.send((req.clone(), scope.cloned())).unwrap();
@@ -193,7 +199,12 @@ mod bash_background {
                         reply["item"]["label"] = json!(open.label);
                         return Ok(serde_json::to_vec(&reply).unwrap());
                     }
-                    self.allow_open.notified().await;
+                    if until_fallback(fallback, self.allow_open.notified())
+                        .await
+                        .is_none()
+                    {
+                        return Err(Failure::Unknown("promotion reply sent during Open".into()));
+                    }
                     match self.answer {
                         Answer::Open => (open.key, Some(open.label), 0),
                         Answer::Refuse => {
@@ -313,7 +324,7 @@ mod bash_background {
             crate::bash_background::HardKill::from_timeout_ms(Some(12_000)),
             ctx,
             false,
-            true,
+            req.params["background"] == true,
             false,
             false,
             24,
@@ -349,6 +360,10 @@ mod bash_background {
 
     impl Fixture {
         fn new() -> Self {
+            Self::with_config(Config::default())
+        }
+
+        fn with_config(config: Config) -> Self {
             crate::subc::lower_hooks::register();
             let (dir, root) = test_support::test_root("awaited-work-shell");
             let ctx = Arc::new(AppContext::from_app(
@@ -356,7 +371,7 @@ mod bash_background {
                 Config {
                     project_root: Some(root.as_path().into()),
                     storage_dir: Some(dir.path().join("storage")),
-                    ..Default::default()
+                    ..config
                 },
             ));
             let executor = Arc::new(Executor::new());
@@ -378,24 +393,74 @@ mod bash_background {
             service: Option<Arc<Service>>,
             worker: bool,
         ) -> mpsc::Receiver<bash::BashDeferredCompletion> {
+            self.start_with_args(
+                service,
+                worker,
+                json!({"description":"Check\t output\n","background":true,"block_to_completion":true}),
+            )
+        }
+
+        fn start_with_args(
+            &self,
+            service: Option<Arc<Service>>,
+            worker: bool,
+            mut args: Value,
+        ) -> mpsc::Receiver<bash::BashDeferredCompletion> {
             let (tx, rx) = mpsc::channel(2);
             let (touch, _) = mpsc::channel(2);
             let scope = call_scope(worker);
             let command = format!(
-                "while [ ! -f '{}' ]; do sleep 0.02; done; printf 'awaited-finish-tail\\n'",
+                "while [ ! -f '{}' ]; do sleep 0.02; done;\nprintf 'awaited-finish-tail\\n'",
                 self.dir.path().join("release").display()
             );
+            args["command"] = json!(command);
             TEST_SERVICE.with(|slot| {
                 let previous = slot.replace(service);
-                bash::submit_deferred_bash(false, &self.executor, &tx, &touch, &Arc::new(DispatchPathMetrics::new()),
-                    spawn, self.root.clone(), self.root.as_path().into(), "shell-session".into(), "shell-request".into(),
-                    RouteChannel { channel: 1, epoch: 1 }, 1, Flags::new(false, Priority::Interactive, false), PROTOCOL_VERSION,
-                    json!({"command":command,"description":"Check\t output\n","background":true,"block_to_completion":true}), Default::default(),
-                    bash::BashWaitCancel { keepalive: None, speech_seed: None, run_scope: None, scope: Some(scope), late_results: false,
-                        ledger_carrier: None, connection: PersistentCancelSignal::new(), route: PersistentCancelSignal::new(), drain: drain::ModuleDrainWindow::default() },
-                    BindTrust::FirstParty, crate::sandbox_spawn::AuthenticatedPrincipal::FirstParty,
-                    None, None, None, None, None, worker, worker, false, true,
-                    crate::subc::remote_policy::RemoteSource::None, Instant::now());
+                bash::submit_deferred_bash(
+                    false,
+                    &self.executor,
+                    &tx,
+                    &touch,
+                    &Arc::new(DispatchPathMetrics::new()),
+                    spawn,
+                    self.root.clone(),
+                    self.root.as_path().into(),
+                    "shell-session".into(),
+                    "shell-request".into(),
+                    RouteChannel {
+                        channel: 1,
+                        epoch: 1,
+                    },
+                    1,
+                    Flags::new(false, Priority::Interactive, false),
+                    PROTOCOL_VERSION,
+                    args,
+                    Default::default(),
+                    bash::BashWaitCancel {
+                        keepalive: None,
+                        speech_seed: None,
+                        run_scope: None,
+                        scope: Some(scope),
+                        late_results: false,
+                        ledger_carrier: None,
+                        connection: PersistentCancelSignal::new(),
+                        route: PersistentCancelSignal::new(),
+                        drain: drain::ModuleDrainWindow::default(),
+                    },
+                    BindTrust::FirstParty,
+                    crate::sandbox_spawn::AuthenticatedPrincipal::FirstParty,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    worker,
+                    worker,
+                    false,
+                    true,
+                    crate::subc::remote_policy::RemoteSource::None,
+                    Instant::now(),
+                );
                 slot.replace(previous);
             });
             rx
@@ -466,6 +531,256 @@ mod bash_background {
             legacy_rx.try_recv().is_err(),
             "AFT sent a separate completion notice"
         );
+    }
+
+    fn promotion_fixture() -> Fixture {
+        let mut config = Config {
+            foreground_wait_window_ms: 500,
+            ..Default::default()
+        };
+        config.bash.worker_wait_max_ms = 900;
+        Fixture::with_config(config)
+    }
+
+    async fn worker_promotion(wait: bool, answer: Answer) {
+        let f = promotion_fixture();
+        let (legacy, mut legacy_rx) = mpsc::unbounded_channel();
+        f.ctx
+            .set_progress_sender(Some(Arc::new(Box::new(move |frame| {
+                if matches!(frame, PushFrame::BashCompleted(_)) {
+                    let _ = legacy.send(frame);
+                }
+            }))));
+        let (service, fake, mut calls) = fake(answer, Vec::new());
+        let mut rx = f.start_with_args(Some(service.clone()), true, json!({"wait":wait}));
+        let opened = tokio::select! {
+            biased;
+            _ = rx.recv() => panic!("promotion reply overtook open"),
+            request = call(&mut calls) => request,
+        };
+        let (Request::Open(open), Some(scope)) = opened else {
+            panic!("missing scoped open at promotion");
+        };
+        assert_eq!(scope.scope.scope_epoch, Some(71));
+        assert_eq!(scope.identity.session, "shell-session");
+        assert_eq!(
+            open.label,
+            format!(
+                "while [ ! -f '{}' ]; do sleep 0.02; done;",
+                f.dir.path().join("release").display()
+            )
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), rx.recv())
+                .await
+                .is_err(),
+            "promotion reply overtook the open acknowledgement"
+        );
+        fake.allow_open.notify_one();
+        let promotion = reply(&mut rx).await;
+        let response = promotion.response_for_test();
+        assert_eq!(response.data["task_id"], open.key);
+        assert_eq!(response.data["status"], "running");
+        assert_eq!(
+            response.data["output"]
+                .as_str()
+                .unwrap()
+                .contains("worker wait limit"),
+            wait
+        );
+        f.release();
+        if matches!(answer, Answer::Open) {
+            let (Request::Finish(finish), None) = call(&mut calls).await else {
+                panic!("missing finish for promoted command");
+            };
+            assert_eq!(finish.key, open.key);
+            assert_eq!(finish.outcome, Outcome::Done);
+            assert!(legacy_rx.try_recv().is_err());
+        } else {
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(5), legacy_rx.recv()).await,
+                Ok(Some(PushFrame::BashCompleted(completion))) if completion.task_id == open.key
+            ));
+            assert!(!f.ctx.bash_background().has_awaited_open_pending(&open.key));
+        }
+        no_more(&mut calls).await;
+    }
+
+    #[tokio::test]
+    async fn subc_bash_worker_promotion_opens_at_foreground_window() {
+        worker_promotion(false, Answer::Open).await;
+    }
+
+    #[tokio::test]
+    async fn subc_bash_worker_promotion_opens_at_worker_wait_limit() {
+        worker_promotion(true, Answer::Open).await;
+    }
+
+    #[tokio::test]
+    async fn subc_bash_worker_promotion_open_refusal_falls_back() {
+        worker_promotion(false, Answer::Refuse).await;
+    }
+
+    fn start_deadline_promotion(
+        f: &Fixture,
+        service: Arc<Service>,
+    ) -> (
+        Arc<bash::BashTimingForTest>,
+        mpsc::Receiver<bash::BashDeferredCompletion>,
+        mpsc::UnboundedReceiver<PushFrame>,
+    ) {
+        // Drive the deadline explicitly before the foreground poll can promote.
+        f.ctx
+            .update_config(|config| config.foreground_wait_window_ms = 8_000);
+        let (legacy, legacy_rx) = mpsc::unbounded_channel();
+        f.ctx
+            .set_progress_sender(Some(Arc::new(Box::new(move |frame| {
+                if matches!(frame, PushFrame::BashCompleted(_)) {
+                    let _ = legacy.send(frame);
+                }
+            }))));
+        let timing = bash::BashTimingForTest::new(Instant::now());
+        let rx = bash::with_bash_timing_for_test(Some(timing.clone()), || {
+            f.start_with_args(Some(service), true, json!({}))
+        });
+        (timing, rx, legacy_rx)
+    }
+
+    async fn assert_legacy_promotion_completion(
+        f: &Fixture,
+        legacy: &mut mpsc::UnboundedReceiver<PushFrame>,
+        key: &str,
+    ) {
+        f.release();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), legacy.recv()).await,
+            Ok(Some(PushFrame::BashCompleted(completion))) if completion.task_id == key
+        ));
+        assert!(!f.ctx.bash_background().has_awaited_open_pending(key));
+    }
+
+    #[tokio::test]
+    async fn subc_bash_worker_promotion_deadline_bypasses_locked_task() {
+        let f = Fixture::new();
+        let (service, _fake, mut calls) = fake(Answer::Open, Vec::new());
+        let (timing, mut rx, mut legacy) = start_deadline_promotion(&f, service.clone());
+        tokio::time::timeout(Duration::from_secs(5), timing.reply.armed.notified())
+            .await
+            .expect("foreground reply timer did not arm");
+        let registry = f.ctx.bash_background();
+        let key = registry.list(0)[0].info.task_id.clone();
+        let task = registry.test_task(&key).unwrap();
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let (unlock_tx, unlock_rx) = tokio::sync::oneshot::channel::<()>();
+        let holder = tokio::task::spawn_blocking(move || {
+            let _guard = task.test_state().lock().unwrap();
+            locked_tx.send(()).unwrap();
+            let _ = unlock_rx.blocking_recv();
+        });
+        locked_rx.await.unwrap();
+        timing.reply.fire.notify_one();
+        let promotion = tokio::time::timeout(Duration::from_millis(750), rx.recv()).await;
+        drop(unlock_tx);
+        holder.await.unwrap();
+        let promotion = promotion
+            .expect("promotion reply waited for the task lock")
+            .unwrap();
+        let response = promotion.response_for_test();
+        assert_eq!(response.data["task_id"], key);
+        assert_eq!(response.data["status"], "running");
+        assert_legacy_promotion_completion(&f, &mut legacy, &key).await;
+        no_more(&mut calls).await;
+        assert!(legacy.try_recv().is_err(), "duplicate legacy completion");
+        assert!(rx.try_recv().is_err(), "duplicate promotion reply");
+    }
+
+    #[tokio::test]
+    async fn subc_bash_worker_promotion_deadline_bypasses_stalled_open() {
+        let f = Fixture::new();
+        let (service, fake, mut calls) = fake(Answer::Open, Vec::new());
+        fake.replay_offline.store(true, Ordering::SeqCst);
+        let (timing, mut rx, mut legacy) = start_deadline_promotion(&f, service.clone());
+        tokio::time::timeout(Duration::from_secs(5), timing.reply.armed.notified())
+            .await
+            .expect("foreground reply timer did not arm");
+        timing.reply.fire.notify_one();
+        let (Request::Open(open), Some(_)) = call(&mut calls).await else {
+            panic!("missing scoped Open");
+        };
+        let promotion = tokio::time::timeout(Duration::from_millis(750), rx.recv())
+            .await
+            .expect("promotion reply waited for the unanswered Open")
+            .unwrap();
+        let response = promotion.response_for_test();
+        assert_eq!(response.data["task_id"], open.key);
+        assert_eq!(response.data["status"], "running");
+        assert!(
+            matches!(call(&mut calls).await, (Request::Open(replay), _) if replay.key == open.key)
+        );
+        assert_legacy_promotion_completion(&f, &mut legacy, &open.key).await;
+
+        // The original request commits after the reply, with no acknowledgement.
+        // Recovery must cancel that item, not deliver a second completion.
+        fake.listed.lock().push(open.key.clone());
+        fake.replay_offline.store(false, Ordering::SeqCst);
+        service.cleanup_wake.send_replace(());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match call(&mut calls).await {
+                    (Request::Open(replay), Some(_)) => assert_eq!(replay.key, open.key),
+                    (Request::Cancel(cancel), None) => {
+                        assert_eq!(cancel.key, open.key);
+                        break;
+                    }
+                    _ => panic!("expected cleanup, not a second completion"),
+                }
+            }
+        })
+        .await
+        .expect("late Open was not cancelled");
+        no_more(&mut calls).await;
+        assert!(fake.sealed.lock().contains(&open.key));
+        assert_eq!(fake.existing_open_replies.load(Ordering::SeqCst), 1);
+        assert!(legacy.try_recv().is_err(), "duplicate legacy completion");
+        assert!(rx.try_recv().is_err(), "duplicate promotion reply");
+    }
+
+    #[tokio::test]
+    async fn subc_bash_head_promotion_does_not_open_awaited_work() {
+        let f = promotion_fixture();
+        let (service, _fake, mut calls) = fake(Answer::Open, Vec::new());
+        let mut rx = f.start_with_args(Some(service.clone()), false, json!({}));
+        let promotion = reply(&mut rx).await;
+        assert_eq!(promotion.response_for_test().data["status"], "running");
+        f.release();
+        no_more(&mut calls).await;
+    }
+
+    #[tokio::test]
+    async fn subc_bash_startup_promotion_without_registry_task_falls_back() {
+        let f = Fixture::new();
+        let (service, _fake, mut calls) = fake(Answer::Open, Vec::new());
+        let scope = call_scope(true);
+        let awaited = TEST_SERVICE.with(|slot| {
+            let previous = slot.replace(Some(service.clone()));
+            let awaited = Promotion::for_call(
+                Some(&scope),
+                "shell-session",
+                &json!({"command":"printf ready"}),
+            );
+            slot.replace(previous);
+            awaited.unwrap()
+        });
+        let key = "bash-0000000000000100";
+        let registry = f.ctx.bash_background();
+        assert!(!registry.knows_awaited_work(key));
+        let result =
+            bash::committed_startup_reply_for_test(&awaited, &f.executor, &f.root, registry, key)
+                .await;
+        assert!(result.response.success);
+        assert_eq!(result.response.data["task_id"], key);
+        assert!(result.text.contains("It won't wake you when it finishes"));
+        no_more(&mut calls).await;
     }
 
     async fn fallback(answer: Option<Answer>, worker: bool) {

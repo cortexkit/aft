@@ -1857,7 +1857,7 @@ enum SemanticEmbeddingEngine {
         client: Client,
         model: String,
         base_url: String,
-        api_key: Option<String>,
+        api_key: Option<model::OpenAiApiKey>,
     },
     Ollama {
         client: Client,
@@ -2654,7 +2654,10 @@ thread_local! {
     static REFUSED_EXCHANGE_OBSERVER: std::cell::RefCell<Option<(Arc<AtomicUsize>, Duration)>> = const { std::cell::RefCell::new(None) };
 }
 
-fn execute_embedding_exchange(request: reqwest::blocking::RequestBuilder) -> EmbeddingExchange {
+fn execute_embedding_exchange(
+    request: reqwest::blocking::RequestBuilder,
+    authenticated: bool,
+) -> EmbeddingExchange {
     #[cfg(test)]
     REFUSED_EXCHANGE_OBSERVER.with(|slot| {
         if let Some((attempts, delay)) = slot.borrow_mut().as_mut() {
@@ -2667,7 +2670,11 @@ fn execute_embedding_exchange(request: reqwest::blocking::RequestBuilder) -> Emb
     let exchange = match request.send() {
         Ok(response) => EmbeddingExchange::Response {
             status: response.status(),
-            body: response.text(),
+            body: if authenticated && response.status() == reqwest::StatusCode::UNAUTHORIZED {
+                Ok(String::new())
+            } else {
+                response.text()
+            },
         },
         Err(error) => EmbeddingExchange::SendFailed(error),
     };
@@ -2691,9 +2698,10 @@ fn execute_embedding_exchange(request: reqwest::blocking::RequestBuilder) -> Emb
 
 fn execute_query_embedding_exchange(
     request: reqwest::blocking::RequestBuilder,
+    authenticated: bool,
 ) -> Result<EmbeddingExchange, String> {
     let Some(cancellation) = crate::executor::current_job_cancellation() else {
-        return Ok(execute_embedding_exchange(request));
+        return Ok(execute_embedding_exchange(request, authenticated));
     };
     if cancellation.cancel_requested_before_commit() {
         return Err(QUERY_EMBEDDING_CANCELLED_MARKER.to_string());
@@ -2701,7 +2709,7 @@ fn execute_query_embedding_exchange(
 
     let (tx, rx) = crossbeam_channel::bounded(1);
     std::thread::spawn(move || {
-        let _ = tx.send(execute_embedding_exchange(request));
+        let _ = tx.send(execute_embedding_exchange(request, authenticated));
     });
     loop {
         match rx.try_recv() {
@@ -2726,19 +2734,30 @@ fn send_embedding_request<F>(
     mut make_request: F,
     backend_label: &str,
     policy: EmbeddingRequestPolicy,
+    api_key: Option<&model::OpenAiApiKey>,
 ) -> Result<String, String>
 where
     F: FnMut() -> reqwest::blocking::RequestBuilder,
 {
     let max_attempts = policy.max_attempts();
     for attempt_index in 0..max_attempts {
-        let last_attempt = attempt_index + 1 == max_attempts;
-        let request = make_request().timeout(policy.request_timeout());
-
-        let exchange = match policy {
-            EmbeddingRequestPolicy::Build(_) => execute_embedding_exchange(request),
-            EmbeddingRequestPolicy::Query(_) => execute_query_embedding_exchange(request)?,
+        let authenticated = api_key.is_some();
+        let send = |header: Option<reqwest::header::HeaderValue>, timeout| {
+            let mut request = make_request().timeout(timeout);
+            if let Some(header) = header {
+                request = request.header(reqwest::header::AUTHORIZATION, header);
+            }
+            match policy {
+                EmbeddingRequestPolicy::Build(_) => {
+                    Ok(execute_embedding_exchange(request, authenticated))
+                }
+                EmbeddingRequestPolicy::Query(_) => {
+                    execute_query_embedding_exchange(request, authenticated)
+                }
+            }
         };
+        let (exchange, retried_auth) = model::send_authenticated_embedding(send, api_key, policy)?;
+        let last_attempt = retried_auth || attempt_index + 1 == max_attempts;
         let (status, raw) = match exchange {
             EmbeddingExchange::SendFailed(error) => {
                 if let EmbeddingRequestPolicy::Build(budget) = policy {
@@ -2839,7 +2858,7 @@ where
                 row_too_long_marker(details),
                 backend_label,
                 status,
-                raw,
+                embedding_error_body(authenticated, &raw),
             ));
         }
 
@@ -2866,11 +2885,21 @@ where
         };
         return Err(format!(
             "{marker}{backend_label} request failed (HTTP {}): {}",
-            status, raw
+            status,
+            embedding_error_body(authenticated, &raw)
         ));
     }
 
     unreachable!("embedding request retries exhausted without returning")
+}
+
+fn embedding_error_body(authenticated: bool, raw: &str) -> &str {
+    // Error bodies from an authenticated backend can reflect its input headers.
+    if authenticated {
+        "provider response omitted"
+    } else {
+        raw
+    }
 }
 
 fn configured_embedding_timeout_ms(config: &SemanticBackendConfig) -> u64 {
@@ -3617,83 +3646,8 @@ impl SemanticEmbeddingModel {
                 base_url,
                 api_key,
             } => {
-                let expected_text_count = texts.len();
-                let endpoint = build_openai_embeddings_endpoint(base_url);
-                // Chunk text is arbitrary file content, so neutralize image
-                // data-URI prefixes before they reach a backend that may parse
-                // them as an image part. See `neutralize_image_data_uris`.
-                let sanitized_texts: Vec<Cow<'_, str>> = texts
-                    .iter()
-                    .map(|text| neutralize_image_data_uris(text))
-                    .collect();
-                let body = serde_json::json!({
-                    "input": sanitized_texts,
-                    "model": model,
-                });
-
-                let raw = send_embedding_request(
-                    || {
-                        // `.json(&body)` sets Content-Type: application/json
-                        // automatically. Do NOT add `.header("Content-Type",
-                        // "application/json")` afterwards — RequestBuilder::header()
-                        // calls HeaderMap::append, which produces TWO Content-Type
-                        // headers on the wire. OpenAI's /v1/embeddings endpoint
-                        // treats duplicate Content-Type as malformed and rejects
-                        // the body with 400 "you must provide a model parameter"
-                        // even when `model` is set. Verified end-to-end against
-                        // api.openai.com. See issue #36.
-                        let mut request = client.post(&endpoint).json(&body);
-
-                        if let Some(api_key) = api_key {
-                            request = request.header("Authorization", format!("Bearer {api_key}"));
-                        }
-
-                        request
-                    },
-                    "openai compatible",
-                    policy,
-                )?;
-
-                #[derive(Deserialize)]
-                struct OpenAiResponse {
-                    data: Vec<OpenAiEmbeddingResult>,
-                }
-
-                #[derive(Deserialize)]
-                struct OpenAiEmbeddingResult {
-                    embedding: Vec<f32>,
-                    index: Option<u32>,
-                }
-
-                let parsed: OpenAiResponse = serde_json::from_str(&raw)
-                    .map_err(|error| format!("invalid openai compatible response: {error}"))?;
-                if parsed.data.len() != expected_text_count {
-                    return Err(format!(
-                        "openai compatible response returned {} embeddings for {} inputs",
-                        parsed.data.len(),
-                        expected_text_count
-                    ));
-                }
-
-                let mut vectors = vec![Vec::new(); parsed.data.len()];
-                for (i, item) in parsed.data.into_iter().enumerate() {
-                    let index = item.index.unwrap_or(i as u32) as usize;
-                    if index >= vectors.len() {
-                        return Err(
-                            "openai compatible response contains invalid vector index".to_string()
-                        );
-                    }
-                    vectors[index] = item.embedding;
-                }
-
-                for vector in &vectors {
-                    if vector.is_empty() {
-                        return Err(
-                            "openai compatible response contained missing vectors".to_string()
-                        );
-                    }
-                }
-
+                let vectors =
+                    model::embed_openai(client, model, base_url, api_key.as_ref(), &texts, policy)?;
                 self.dimension = vectors.first().map(Vec::len);
                 Ok(vectors)
             }
@@ -3726,6 +3680,7 @@ impl SemanticEmbeddingModel {
                     },
                     "ollama",
                     policy,
+                    None,
                 )?;
 
                 #[derive(Deserialize)]
@@ -11003,6 +10958,7 @@ pub(crate) mod tests {
             EmbeddingRequestPolicy::Query(QueryBudget {
                 timeout_ms: 600_000,
             }),
+            None,
         );
 
         #[cfg(target_os = "linux")]
@@ -11849,6 +11805,7 @@ Connection: close
                 batch_size: 1,
                 deadline_ms: 5_000,
             }),
+            None,
         )
         .expect_err("truncated body should fail");
 
@@ -14412,6 +14369,7 @@ public class Greeter {
             model: "test-embedding".to_string(),
             base_url: Some("http://127.0.0.1:9".to_string()),
             api_key_env: None,
+            api_key: None,
             timeout_ms: 0,
             query_timeout_ms: 0,
             max_batch_size: 64,
@@ -14469,6 +14427,7 @@ public class Greeter {
             model: "test-embedding".to_string(),
             base_url: Some(base_url),
             api_key_env: None,
+            api_key: None,
             timeout_ms: 100,
             query_timeout_ms: DEFAULT_SEMANTIC_QUERY_TIMEOUT_MS,
             max_batch_size: 64,
@@ -14500,6 +14459,7 @@ public class Greeter {
             model: "test-embedding".to_string(),
             base_url: Some(server.base_url.clone()),
             api_key_env: None,
+            api_key: None,
             // The floor leaves a single item on a loaded CI runner (HTTP setup
             // plus scheduling is tens of ms there) far below the base deadline:
             // a one-item timeout is the "down" verdict, and this suite must
@@ -14559,6 +14519,7 @@ public class Greeter {
             model: "overflow-test-embedding".to_string(),
             base_url: Some(server.base_url.clone()),
             api_key_env: None,
+            api_key: None,
             timeout_ms: 2_000,
             query_timeout_ms: DEFAULT_SEMANTIC_QUERY_TIMEOUT_MS,
             max_batch_size: 64,
@@ -15271,6 +15232,7 @@ public class Greeter {
             model: "test-embedding".to_string(),
             base_url: Some(format!("http://{addr}")),
             api_key_env: None,
+            api_key: None,
             timeout_ms: 500,
             max_batch_size: 64,
             ..Default::default()
@@ -15350,6 +15312,7 @@ public class Greeter {
             model: "test-embedding".to_string(),
             base_url: Some(base_url),
             api_key_env: None,
+            api_key: None,
             timeout_ms: 5_000,
             query_timeout_ms: DEFAULT_SEMANTIC_QUERY_TIMEOUT_MS,
             max_batch_size: 64,
@@ -15426,6 +15389,7 @@ public class Greeter {
             model: "text-embedding-3-small".to_string(),
             base_url: Some(format!("http://{}", addr)),
             api_key_env: None,
+            api_key: None,
             timeout_ms: 5_000,
             query_timeout_ms: DEFAULT_SEMANTIC_QUERY_TIMEOUT_MS,
             max_batch_size: 64,
@@ -15474,6 +15438,7 @@ public class Greeter {
             model: "embeddinggemma".to_string(),
             base_url: Some(base_url),
             api_key_env: None,
+            api_key: None,
             timeout_ms: 5_000,
             query_timeout_ms: DEFAULT_SEMANTIC_QUERY_TIMEOUT_MS,
             max_batch_size: 64,

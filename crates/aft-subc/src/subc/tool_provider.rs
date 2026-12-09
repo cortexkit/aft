@@ -4152,7 +4152,8 @@ impl LedgerEdge {
                         outgoing.held_reply = true;
                         let mut calls = edge.calls.lock().unwrap();
                         if let Some(call) = calls.get(&(route, corr)) {
-                            super::rich_ui::display::reply(
+                            publish_call_display(
+                                outgoing.bash_display_handoff.take(),
                                 &call.key,
                                 true,
                                 false,
@@ -4205,7 +4206,8 @@ impl LedgerEdge {
                     continue;
                 }
                 let display_result = proxy_body(&mut parsed, &outgoing.body);
-                super::rich_ui::display::reply(
+                publish_call_display(
+                    outgoing.bash_display_handoff.take(),
                     &call.key,
                     false,
                     outgoing.header.ty == FrameType::Error || display_result["isError"] == true,
@@ -4377,6 +4379,20 @@ impl LedgerEdge {
             }
         });
         (sender, task)
+    }
+}
+
+fn publish_call_display(
+    handoff: Option<super::bash::DisplayHandoff>,
+    key: &crate::db::call_ledger::Key,
+    held: bool,
+    error: bool,
+    reason: Option<&str>,
+) {
+    if let Some(handoff) = handoff {
+        handoff.publish(key.clone(), held, error, reason.map(str::to_owned));
+    } else {
+        super::rich_ui::display::reply(key, held, error, reason);
     }
 }
 
@@ -11457,9 +11473,9 @@ pub(in crate::subc) mod route_tests {
         }
         for (worker_mode, untrusted) in [
             (SandboxMode::Off, false),
-            (SandboxMode::Relaxed, false),
+            (SandboxMode::Standard, false),
             (SandboxMode::Strict, false),
-            (SandboxMode::Relaxed, true),
+            (SandboxMode::Standard, true),
         ] {
             let (_project, storage, ctx, mut identity) = worker_route(
                 RouteRole::ToolProviderV1,
@@ -11535,7 +11551,7 @@ pub(in crate::subc) mod route_tests {
             );
             let reads = usize::from(
                 expected == SandboxMode::Strict
-                    || (expected == SandboxMode::Relaxed && !cfg!(target_os = "linux")),
+                    || (expected == SandboxMode::Standard && !cfg!(target_os = "linux")),
             );
             crate::worker_jail_canary::with_test_preparation_home(storage.path(), reads, || {
                 let response = job(&ctx);
@@ -11605,7 +11621,7 @@ pub(in crate::subc) mod route_tests {
             );
         ctx.update_config(|config| {
             config.gh_shim.binary_path = Some(operator_binary);
-            config.sandbox.profile.worker = crate::config::SandboxMode::Relaxed;
+            config.sandbox.profile.worker = crate::config::SandboxMode::Standard;
         });
         let data = Arc::get_mut(&mut identity.0).unwrap();
         let mut scope = stamp("worker");
@@ -11658,16 +11674,15 @@ pub(in crate::subc) mod route_tests {
                 PhaseTrace::new(Instant::now()),
                 done,
             );
-            // The fixture also asserts how many times a profile prepared the
-            // account-home canaries (only relaxed profiles off Linux do), so a
-            // call that launches nothing proves no profile was built here too.
+            // A call that launches nothing must not prepare the account-home
+            // marker on Seatbelt. Linux Standard leaves it to the launcher.
             crate::worker_jail_canary::with_test_preparation_home(
                 storage.path(),
                 profile_reads,
                 || job(&ctx).data,
             )
         };
-        let relaxed_profile_reads = usize::from(!cfg!(target_os = "linux"));
+        let standard_profile_reads = usize::from(!cfg!(target_os = "linux"));
 
         for _ in 0..5 {
             let data = call("pub fn edited() {}\n", 0);
@@ -11679,7 +11694,7 @@ pub(in crate::subc) mod route_tests {
             "worker calls that launch no tool must not build a launch policy"
         );
 
-        let data = call("launch", relaxed_profile_reads);
+        let data = call("launch", standard_profile_reads);
         assert_eq!(data["launched"], true, "{data}");
         assert_eq!(
             tool_policy_builds(),

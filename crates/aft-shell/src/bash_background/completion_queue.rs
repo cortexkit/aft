@@ -210,7 +210,7 @@ impl BgTaskRegistry {
                 let (mut output_preview, output_truncated, blob_lines) = render
                     .map(|cache| self.completion_preview_for_notice(metadata, cache, paths))
                     .unwrap_or_else(|| (String::new(), false, None));
-                if let Some(note) = rendered_execution_note(metadata) {
+                if let Some(note) = completion_preview::completion_note(metadata) {
                     output_preview = format!("{note}\n{output_preview}");
                 }
                 append_remote_report(&mut output_preview, metadata);
@@ -219,7 +219,11 @@ impl BgTaskRegistry {
                 if metadata.status == BgTaskStatus::Failed
                     || metadata.status == BgTaskStatus::FateUnknown
                 {
-                    if let Some(reason) = metadata.status_reason.as_deref() {
+                    if let Some(reason) = metadata
+                        .status_reason
+                        .as_deref()
+                        .filter(|reason| *reason != STOPPED_BY_PERSON_REASON)
+                    {
                         output_preview = if output_preview.is_empty() {
                             reason.to_string()
                         } else {

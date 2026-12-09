@@ -188,7 +188,7 @@ fn tool_spawned_shells_carry_no_sdk_default_consumer_identity_material() {
             "storage_dir": storage,
             "config": user_config(serde_json::json!({
                 "bash": { "background": true },
-                "sandbox": { "profile": { "worker": "relaxed", "head": "off" } }
+                "sandbox": { "profile": { "worker": "standard", "head": "off" } }
             })),
         })
         .to_string(),
@@ -1030,9 +1030,14 @@ fn assert_changed_files_completion_with_git_budget(
         "config": user_config(serde_json::json!({"bash": bash_config, "sandbox": {"profile": {"head": "off"}}}))
     }).to_string());
     assert_eq!(configured["success"], true, "{configured}");
+    if !memory_stop {
+        // Wait for the watcher to acknowledge the exit marker independently of
+        // the Git budget. These cases test the report, not native watcher latency.
+        aft_engine::bash_changed_files::test_fixture::extend_marker_wait_for_test(project.path());
+    }
     // Establish native service readiness before testing command-exit delivery.
     // The separate saturation regression deliberately starts without warming up.
-    let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let ready_deadline = std::time::Instant::now() + POSITIVE_COMPLETION_WAIT;
     loop {
         let probe = aft.send(&serde_json::json!({"id":"changed-files-ready", "method":"bash", "params":{"command":":", "notify_on_completion":false}}).to_string());
         assert_eq!(probe["success"], true, "{probe}");
@@ -1047,11 +1052,6 @@ fn assert_changed_files_completion_with_git_budget(
             std::time::Instant::now() < ready_deadline,
             "watcher did not become ready: {probe}"
         );
-    }
-    if !exhausted && !memory_stop {
-        // Check the completion frames and diffs without requiring the native
-        // watcher to acknowledge the exit marker within the production budget.
-        aft_engine::bash_changed_files::test_fixture::extend_marker_wait_for_test(project.path());
     }
     for background in [false, true] {
         let name = if background {
@@ -1080,7 +1080,7 @@ fn assert_changed_files_completion_with_git_budget(
             wait_for_terminal_status(&mut aft, result["task_id"].as_str().unwrap());
             // Terminal status can be published before its completion notice is
             // queued, so wait for delivery rather than assuming both happen together.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let deadline = std::time::Instant::now() + POSITIVE_COMPLETION_WAIT;
             let completion = loop {
                 let completions = aft.send(
                     &serde_json::json!({"id":"drain-changes", "command":"bash_drain_completions"})
@@ -1126,7 +1126,7 @@ fn assert_changed_files_completion_with_git_budget(
                 "{completion}"
             );
             assert_changed_file_image(&completion["_bash_changed_files"], name, exhausted);
-            assert_changed_files_completeness(&completion, exhausted);
+            assert_changed_files_complete(&completion);
             let ack = aft.send(&serde_json::json!({"id":"ack-changes", "command":"bash_ack_completions", "params":{"task_ids":[result["task_id"]]}}).to_string());
             assert_eq!(ack["success"], true);
             let drained = aft.send(&serde_json::json!({"id":"drain-changes-again", "command":"bash_drain_completions"}).to_string());
@@ -1155,7 +1155,7 @@ fn assert_changed_files_completion_with_git_budget(
                 !files.iter().any(|file| file["path"] == "config.local.json"),
                 "ignored file leaked: {result}"
             );
-            assert_changed_files_completeness(&result, exhausted);
+            assert_changed_files_complete(&result);
             assert!(
                 result["_bash_changed_files"]["text"]
                     .as_str()
@@ -1169,20 +1169,12 @@ fn assert_changed_files_completion_with_git_budget(
 }
 
 #[cfg(unix)]
-fn assert_changed_files_completeness(reply: &serde_json::Value, git_exhausted: bool) {
-    let incomplete = &reply["_bash_changed_files"]["incomplete"];
-    // A zero Git before-image budget does not wait for the watcher. The
-    // ordinary completion test still requires no warnings, and
-    // `bash_changed_files_flush_timeout_reports_incomplete` requires the exact
-    // warning when the watcher fails to acknowledge the completion marker.
-    if git_exhausted
-        && incomplete == &serde_json::json!([
-            "Incomplete: the file watcher had not caught up when the command ended, so some changes may be missing."
-        ])
-    {
-        return;
-    }
-    assert_eq!(incomplete, &serde_json::json!([]), "{reply}");
+fn assert_changed_files_complete(reply: &serde_json::Value) {
+    assert_eq!(
+        reply["_bash_changed_files"]["incomplete"],
+        serde_json::json!([]),
+        "{reply}"
+    );
 }
 
 #[cfg(unix)]

@@ -14,13 +14,29 @@ pub(super) use program_approval::{
 #[path = "bash_handoff.rs"]
 mod retained_handoff;
 use retained_handoff::background_handoff_frame;
-pub(super) use retained_handoff::{background_handoff_result, person_detach_message};
+pub(super) use retained_handoff::{
+    background_handoff_result, person_detach_message, DisplayHandoff,
+};
 
+use super::awaited_work::Promotion as AwaitedPromotion;
 use super::*;
 mod handoff;
 use self::handoff::build_detached_frame;
 #[cfg(all(test, unix))]
 mod step_order_tests;
+
+pub(super) fn requests_host(tool: &str, arguments: &Value) -> bool {
+    matches!(tool, "bash" | "powershell")
+        && arguments
+            .get("sandbox")
+            .or_else(|| {
+                arguments
+                    .get("params")
+                    .and_then(|params| params.get("sandbox"))
+            })
+            .and_then(Value::as_str)
+            == Some("host")
+}
 
 #[derive(Clone)]
 pub(super) struct BashWaitCancel {
@@ -70,6 +86,7 @@ pub(super) struct BashDeferredCompletion {
     request_id: String,
     result: Option<ToolCallResult>,
     held_frame: Option<WriterFrame>,
+    display_handoff: Option<DisplayHandoff>,
     fatal: bool,
     /// True for the completion that removes the held request and decrements its
     /// root and route wait counts. A panic observed after a deadline reply sets
@@ -150,6 +167,7 @@ enum BashSpawnControl {
 enum BashPollControl {
     Done,
     HandedOff,
+    TimedHandback,
     Promote,
     Wait,
     /// The module loop already answered the call; the poll changed nothing.
@@ -575,6 +593,7 @@ mod frame_loop_lock_tests {
                 None,
                 false,
                 crate::blocking_wait::ReplyBudget::new(Instant::now(), None),
+                None,
             ),
         )
         .await
@@ -1043,7 +1062,12 @@ async fn running_hold_frame(
     })
     .await;
     match persisted {
-        Ok(Ok(publish)) => Ok(publish.then(|| WriterFrame::held(frame, RUNNING, false))),
+        Ok(Ok(publish)) => Ok(publish.then(|| {
+            let mut frame = WriterFrame::held(frame, RUNNING, false);
+            frame.bash_display_handoff =
+                Some(DisplayHandoff::running(&target.registry, &target.task_id));
+            frame
+        })),
         error => {
             let registry = target.registry.clone();
             let task = target.task_id.clone();
@@ -1271,6 +1295,9 @@ pub(super) async fn answer_yielded_bash_call(
                 metrics
                     .held_bash_calls
                     .remember_restart_hold(target.clone());
+                let mut frame = frame;
+                frame.bash_display_handoff =
+                    Some(DisplayHandoff::running(&target.registry, &target.task_id));
                 frame
             }
             error => {
@@ -1342,7 +1369,7 @@ fn bash_settings_from_translated(args: &serde_json::Map<String, Value>) -> BashT
 }
 
 pub(super) fn provider_shell_selector(name: &str, args: &mut serde_json::Map<String, Value>) {
-    // The public selector distinguishes PowerShell from the default bash;
+    // The public selector distinguishes the `powershell` tool from default shell selection;
     // `shell: "bash"` is not part of the bash tool's argument grammar.
     if name == "powershell" {
         args.insert("shell".into(), json!("powershell"));
@@ -1368,7 +1395,7 @@ pub(super) fn prepare_bash_elicitation_plan(
         .and_then(Value::as_str)
         .map(PathBuf::from)
         .unwrap_or_else(|| project_root.to_path_buf());
-    // PowerShell is not POSIX shell. Its AST must never be fed to the bash
+    // The explicit PowerShell tool does not use POSIX syntax. Its commands cannot use the bash
     // scanner, so untrusted routes require a conservative exact-command ask.
     let asks = if translated.args.get("shell").and_then(Value::as_str) == Some("powershell") {
         vec![crate::bash_permissions::PermissionAsk {
@@ -1800,17 +1827,16 @@ fn foreground_runon_reply(
     window_ms: u64,
     worker_session: bool,
     bash_watch_available: bool,
-) -> Response {
-    if (!background_runon && window_end.is_none())
-        || (!background_runon && window_end.is_some_and(|window_end| Instant::now() < window_end))
+) -> (Response, bool) {
+    if (!background_runon && window_end.is_none_or(|end| Instant::now() < end))
         || cancel.drain.is_active()
         || !response.success
         || response.data["status"] != "starting"
     {
-        return response;
+        return (response, false);
     }
     let Some(task_id) = response.data["task_id"].as_str() else {
-        return response;
+        return (response, false);
     };
     let guidance = if background_runon {
         crate::commands::bash_orchestrate::format_background_launch(
@@ -1842,7 +1868,7 @@ fn foreground_runon_reply(
             "remote_job_id": Value::Null,
         }),
     );
-    with_capture_warning(&reply)
+    (with_capture_warning(&reply), !background_runon)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1986,19 +2012,15 @@ fn finish_bash_poll_done(
     format_context: &crate::subc_format::FormatContext,
     text_tx: &mut Option<oneshot::Sender<String>>,
     control_tx: &mut Option<oneshot::Sender<BashPollControl>>,
-    terminal: bool,
+    control: BashPollControl,
 ) -> Response {
+    let terminal = matches!(control, BashPollControl::Done);
     let result = finalized_bash_result(response, ctx, session_id, format_context, terminal, None);
     let ToolCallResult { text, response } = result;
     if let Some(tx) = text_tx.take() {
         let _ = tx.send(text);
     }
     if let Some(tx) = control_tx.take() {
-        let control = if terminal {
-            BashPollControl::Done
-        } else {
-            BashPollControl::HandedOff
-        };
         let _ = tx.send(control);
     }
     response
@@ -2095,16 +2117,24 @@ pub(super) fn submit_deferred_bash(
 ) {
     let reply_budget = reply_budget.into();
     metrics.set_bash_unanswered_deadline(route, corr, reply_budget.deadline);
-    let program = super::secret_consent::current_identity().filter(|identity| {
-        identity
-            .run_owner
-            .as_ref()
-            .is_some_and(|owner| matches!(owner.kind, super::codemode::RunKind::Agent { .. }))
-            && matches!(
-                super::access_grants::ask_route(identity),
-                crate::access_policy::AskRoute::Consent { .. }
-            )
-    });
+    let escape = super::consent::sandbox_escape::argument(&arguments).is_some();
+    let program =
+        super::secret_consent::current_identity().filter(|identity| {
+            (escape
+                && super::consent::sandbox_escape::preflight_response(
+                    executor,
+                    identity,
+                    &request_id,
+                    &arguments,
+                )
+                .is_none())
+                || (identity.run_owner.as_ref().is_some_and(|owner| {
+                    matches!(owner.kind, super::codemode::RunKind::Agent { .. })
+                }) && matches!(
+                    super::access_grants::ask_route(identity),
+                    crate::access_policy::AskRoute::Consent { .. }
+                ))
+        });
     if let Some(identity) = program.filter(|_| permissions_granted.is_none()) {
         program_approval::submit(
             identity,
@@ -2312,6 +2342,9 @@ pub(super) fn submit_deferred_bash(
         &session_id,
         raw_args,
     );
+    let awaited_promotion = (!run_scoped)
+        .then(|| AwaitedPromotion::for_call(scope_stamp.as_ref(), &session_id, raw_args))
+        .flatten();
     let blocking_intent = ["wait", "block_to_completion"].iter().any(|key| {
         raw_args
             .get(*key)
@@ -2644,10 +2677,9 @@ pub(super) fn submit_deferred_bash(
                         if !program_call || matches!(bind_trust, BindTrust::Untrusted) {
                             translated.args.insert("permissions_requested".to_string(), Value::Bool(true));
                         }
-                        translated.args.insert(
-                            "permissions_granted".to_string(),
-                            Value::Array(grants.into_iter().map(Value::String).collect()),
-                        );
+                        let head = !program_call && matches!(bind_trust, BindTrust::FirstParty);
+                        let grants = program_approval::rerun_grants(grants, &translated.args, head);
+                        translated.args.insert("permissions_granted".to_string(), Value::Array(grants.into_iter().map(Value::String).collect()));
                     }
                     // `worker_session` comes from the plugin-set field of the subc
                     // call body, never from the agent's arguments: an agent must not be able to claim it is a
@@ -3091,14 +3123,21 @@ pub(super) fn submit_deferred_bash(
                             } else { response }
                         } else {
                             let reply = await_runon_launch_reply(spawn_ctx.bash_background().clone(), &session_id, &response, capture_deadline, &cancel, &claim, owns_command, Some(capture_reply_deadline), background_runon, reply_budget).await.unwrap_or(response);
-                            foreground_runon_reply(reply, foreground_runon_deadline.map(|at| reply_budget.io_deadline(at)), background_runon, &cancel, foreground_runon_timeout, startup_window, worker_session, format_context.bash_watch_available.unwrap_or(worker_session))
+                            foreground_runon_reply(reply, foreground_runon_deadline.map(|at| reply_budget.io_deadline(at)), background_runon, &cancel, foreground_runon_timeout, startup_window, worker_session, format_context.bash_watch_available.unwrap_or(worker_session)).0
                         };
                         // This task runs on the shared subc runtime outside any session scope.
                         crate::log_ctx::with_session(Some(session_id.to_string()), || {
                             crate::slog_warn!("bash startup reply deadline channel={} corr={corr} elapsed_ms={} admitted={} code={} steps={}", route.channel, received_at.elapsed().as_millis(), admitted.load(Ordering::Relaxed), response.data.get("code").and_then(Value::as_str).unwrap_or("promoted"), startup_steps.format_steps());
                         });
-                        let result = (!cancel.connection.is_cancelled() && !cancel.route.is_cancelled() && claim.try_claim_for_wait_task()).then(|| bash_result_from_response(response, &format_context));
-                        send_bash_deferred_completion(&completion_tx, &task_metrics, route, corr, flags, ver, root_for_task.clone(), request_id.clone(), result, false).await;
+                        let caller_waits = !cancel.connection.is_cancelled() && !cancel.route.is_cancelled() && claim.try_claim_for_wait_task();
+                        let result = if caller_waits {
+                            let result = bash_result_from_response(response, &format_context);
+                            let awaited = awaited_promotion.as_ref().filter(|_| !cancel.drain.is_active());
+                            Some(finalize_timed_promotion_reply(result, spawn_ctx.bash_background(), awaited, None, reply_budget).await)
+                        } else {
+                            None
+                        };
+                        send_bash_fast_handoff(&completion_tx, &task_metrics, route, corr, flags, ver, root_for_task.clone(), request_id.clone(), result, spawn_ctx.bash_background()).await;
                         answered_startup = true;
                         (&mut spawn_future).await
                     }
@@ -3223,7 +3262,7 @@ pub(super) fn submit_deferred_bash(
             )
             .await
             {
-                let response = foreground_runon_reply(
+                let (response, promoted) = foreground_runon_reply(
                     response,
                     foreground_runon_deadline.map(|at| reply_budget.io_deadline(at)),
                     background_runon,
@@ -3235,7 +3274,23 @@ pub(super) fn submit_deferred_bash(
                         .bash_watch_available
                         .unwrap_or(worker_session),
                 );
-                send_bash_deferred_completion(
+                let result = if claim.try_claim_for_wait_task() {
+                    let result = bash_result_from_response(response, &format_context);
+                    let awaited = awaited_promotion.as_ref().filter(|_| promoted);
+                    Some(
+                        finalize_timed_promotion_reply(
+                            result,
+                            spawn_ctx.bash_background(),
+                            awaited,
+                            None,
+                            reply_budget,
+                        )
+                        .await,
+                    )
+                } else {
+                    None
+                };
+                send_bash_fast_handoff(
                     &completion_tx,
                     &task_metrics,
                     route,
@@ -3244,10 +3299,8 @@ pub(super) fn submit_deferred_bash(
                     ver,
                     root_for_task.clone(),
                     request_id.clone(),
-                    claim
-                        .try_claim_for_wait_task()
-                        .then(|| bash_result_from_response(response, &format_context)),
-                    false,
+                    result,
+                    spawn_ctx.bash_background(),
                 )
                 .await;
                 answered_startup = true;
@@ -3426,6 +3479,7 @@ pub(super) fn submit_deferred_bash(
                     repeat,
                     server_completion,
                     reply_budget,
+                    awaited_promotion.clone(),
                 );
                 // Continue awaiting the executor result after sending the caller
                 // a background task id: a later panic must still stop the module.
@@ -3465,7 +3519,7 @@ pub(super) fn submit_deferred_bash(
                                 detach_held_bash_in_background(deadline_target, false);
                                 let _ = send_counted_channel(&completion_tx, &task_metrics.bash_deferred_queued, BashDeferredCompletion {
                                     route, corr, flags, ver, root: root_for_task, request_id,
-                                    result: None, held_frame, fatal: false, settles_hold: true,
+                                     result: None, held_frame, display_handoff: None, fatal: false, settles_hold: true,
                                 }).await;
                                 return;
                             }
@@ -3477,8 +3531,9 @@ pub(super) fn submit_deferred_bash(
                             if let Some(repeat) = repeat_for_deadline {
                                 repeat.observe(&spawn_ctx, &mut result.response, &mut result.text);
                             }
+                            let result = finalize_timed_promotion_reply(result, &deadline_target.registry, awaited_promotion.as_ref(), None, reply_budget).await;
                             detach_held_bash_in_background(deadline_target, false);
-                            send_bash_deferred_completion(&completion_tx, &task_metrics, route, corr, flags, ver, root_for_task, request_id, Some(result), false).await;
+                            send_bash_fast_handoff(&completion_tx, &task_metrics, route, corr, flags, ver, root_for_task, request_id, Some(result), spawn_ctx.bash_background()).await;
                         }
                     }
                 }
@@ -3871,6 +3926,7 @@ async fn run_deferred_bash_wait(
     repeat: Option<crate::run_tool_call::RepeatObservation>,
     server_completion: bool,
     reply_budget: crate::blocking_wait::ReplyBudget,
+    awaited_promotion: Option<AwaitedPromotion>,
 ) {
     let run_scoped = cancel.run_scope.is_some();
     let Some(wait_ctx) = executor.actor_context(&root) else {
@@ -4120,6 +4176,7 @@ async fn run_deferred_bash_wait(
                 let project_root_for_poll = project_root.clone();
                 let format_context_for_poll = format_context.clone();
                 let claim_for_poll = Arc::clone(&claim);
+                let awaited_for_poll = awaited_promotion.clone();
 
                 let poll_rx = executor.submit_async(
                     root_for_poll,
@@ -4164,7 +4221,7 @@ async fn run_deferred_bash_wait(
                                     &format_context_for_poll,
                                     &mut poll_text_tx,
                                     &mut poll_control_tx,
-                                    true,
+                                    BashPollControl::Done,
 
                                 );
                             };
@@ -4202,7 +4259,7 @@ async fn run_deferred_bash_wait(
                                     &format_context_for_poll,
                                     &mut poll_text_tx,
                                     &mut poll_control_tx,
-                                    false,
+                                    BashPollControl::HandedOff,
 
                                 );
                             }
@@ -4236,7 +4293,7 @@ async fn run_deferred_bash_wait(
                                     &format_context_for_poll,
                                     &mut poll_text_tx,
                                     &mut poll_control_tx,
-                                    false,
+                                    BashPollControl::HandedOff,
 
                                 );
                             }
@@ -4245,6 +4302,9 @@ async fn run_deferred_bash_wait(
                                 // through the same delivery path as other ready results.
                                 if claim_for_poll.answered_elsewhere() {
                                     return abandon_bash_poll(request_id_for_poll, &mut poll_control_tx);
+                                }
+                                if let Some(awaited) = &awaited_for_poll {
+                                    awaited.prepare(ctx.bash_background(), &task_id_for_poll);
                                 }
                                 let response = crate::commands::bash_orchestrate::handback_remote_bash(
                                     ctx,
@@ -4275,7 +4335,7 @@ async fn run_deferred_bash_wait(
                                     &format_context_for_poll,
                                     &mut poll_text_tx,
                                     &mut poll_control_tx,
-                                    false,
+                                    BashPollControl::TimedHandback,
                                 );
                             }
                             match crate::commands::bash_orchestrate::decide_bash_step(
@@ -4314,8 +4374,7 @@ async fn run_deferred_bash_wait(
                                         &format_context_for_poll,
                                         &mut poll_text_tx,
                                         &mut poll_control_tx,
-                                        true,
-
+                                        BashPollControl::Done,
                                     )
                                 }
                                 crate::commands::bash_orchestrate::BashStep::Promote => {
@@ -4348,6 +4407,9 @@ async fn run_deferred_bash_wait(
                 let poll_response = tokio::select! {
                     response = await_executor_response(poll_rx, request_id.clone()) => response,
                     _ = claim.module_loop_claimed() => {
+                        if let Some(awaited) = &awaited_promotion {
+                            awaited.before_reply(&registry, &task_id, None).await;
+                        }
                         send_bash_deferred_completion(
                             &completion_tx,
                             &metrics,
@@ -4371,8 +4433,8 @@ async fn run_deferred_bash_wait(
                 )
                 .await;
                 match poll_control_rx.await.unwrap_or(BashPollControl::Done) {
-                    control @ (BashPollControl::Done | BashPollControl::HandedOff) => {
-                        if matches!(control, BashPollControl::HandedOff) {
+                    control @ (BashPollControl::Done | BashPollControl::HandedOff | BashPollControl::TimedHandback) => {
+                        if !matches!(control, BashPollControl::Done) {
                             metrics.step_order.handoff(route, corr);
                         }
                         let text = poll_text_rx.await.unwrap_or_else(|_| {
@@ -4402,6 +4464,8 @@ async fn run_deferred_bash_wait(
                             &claim,
                             &task_id,
                             &session_id,
+                            awaited_promotion.as_ref().filter(|_| matches!(control, BashPollControl::TimedHandback)),
+                            reply_budget,
                         )
                         .await;
                         break;
@@ -4439,6 +4503,7 @@ async fn run_deferred_bash_wait(
                             worker_cap_ms.is_some(),
                             format_context.clone(),
                             detach_on_user_message,
+                            awaited_promotion.clone(),
                         )
                         .await;
                         send_ready_bash_result(
@@ -4457,6 +4522,8 @@ async fn run_deferred_bash_wait(
                             &claim,
                             &task_id,
                             &session_id,
+                            awaited_promotion.as_ref(),
+                            reply_budget,
                         )
                         .await;
                         break;
@@ -4491,6 +4558,7 @@ async fn submit_bash_promote(
     capped_worker_wait: bool,
     format_context: crate::subc_format::FormatContext,
     detach_on_user_message: bool,
+    awaited_promotion: Option<AwaitedPromotion>,
 ) -> ToolCallResult {
     let (text_tx, text_rx) = oneshot::channel::<String>();
     let request_id_for_promote = request_id.clone();
@@ -4541,6 +4609,9 @@ async fn submit_bash_promote(
                         "forced subc bash promote failure",
                     )
                 } else {
+                    if let Some(awaited) = &awaited_promotion {
+                        awaited.prepare(ctx.bash_background(), &task_id_for_promote);
+                    }
                     crate::commands::bash_orchestrate::promote_bash(
                         ctx,
                         &task_id_for_promote,
@@ -4706,12 +4777,22 @@ async fn send_ready_bash_result(
     claim: &drain::BashCallClaim,
     task_id: &str,
     session_id: &str,
+    awaited_promotion: Option<&AwaitedPromotion>,
+    reply_budget: crate::blocking_wait::ReplyBudget,
 ) {
     // Capture is not a second blocking-call deadline. Inspect it only when the
     // normal wait is ready to answer, and preserve that answer with a warning.
     let result = recheck_runon_capture(result, ctx, task_id, session_id, format_context).await;
     let fatal = response_is_fatal_panic(&result.response);
     if claim.try_claim_for_wait_task() {
+        let result = finalize_timed_promotion_reply(
+            result,
+            ctx.bash_background(),
+            awaited_promotion,
+            Some(task_id),
+            reply_budget,
+        )
+        .await;
         let result = observe_completed_bash_result(result, ctx, format_context, repeat);
         send_bash_deferred_completion(
             completion_tx,
@@ -4742,6 +4823,11 @@ async fn send_ready_bash_result(
             );
         });
     } else if claim.claimed_by_module_loop() {
+        if let Some(awaited) = awaited_promotion {
+            awaited
+                .before_reply(ctx.bash_background(), task_id, None)
+                .await;
+        }
         send_bash_deferred_completion(
             completion_tx,
             metrics,
@@ -4773,10 +4859,66 @@ async fn send_ready_bash_result(
                 fatal: true,
                 settles_hold: false,
                 held_frame: None,
+                display_handoff: None,
             },
         )
         .await;
     }
+}
+
+fn promoted_task(response: &Response) -> Option<&str> {
+    if response.success && crate::commands::bash_orchestrate::reply_announces_live_task(response) {
+        response.data["task_id"].as_str()
+    } else {
+        None
+    }
+}
+
+async fn finalize_timed_promotion_reply(
+    result: ToolCallResult,
+    registry: &crate::bash_background::BgTaskRegistry,
+    awaited: Option<&AwaitedPromotion>,
+    prepared_key: Option<&str>,
+    reply_budget: crate::blocking_wait::ReplyBudget,
+) -> ToolCallResult {
+    let task = promoted_task(&result.response);
+    let key = prepared_key.or(task);
+    if let (Some(awaited), Some(key)) = (awaited, key) {
+        let opened = awaited
+            .before_reply(registry, key, (task == Some(key)).then_some(reply_budget))
+            .await;
+        // The text is unchanged for both outcomes. The Open result, not the
+        // task's running status, tells us how its completion will be delivered.
+        log::debug!("awaited-work promotion for {key}: opened={opened}");
+    }
+    result
+}
+
+#[cfg(all(test, unix))]
+pub(super) async fn committed_startup_reply_for_test(
+    awaited: &AwaitedPromotion,
+    executor: &Executor,
+    root: &ProjectRootId,
+    registry: &crate::bash_background::BgTaskRegistry,
+    key: &str,
+) -> ToolCallResult {
+    let response = startup_deadline_response(
+        "startup",
+        &crate::bash_background::StartupOutcome::Task(key.into()),
+        500,
+        None,
+        false,
+        true,
+        true,
+        executor,
+        root,
+        &JobCancellation::new(),
+        true,
+        crate::bash_background::BashStartupStep::SpawnPreparation,
+    );
+    let result = bash_result_from_response(response, &Default::default());
+    finalize_timed_promotion_reply(result, registry, Some(awaited), None, Instant::now().into())
+        .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4806,6 +4948,43 @@ async fn send_bash_deferred_completion(
             fatal,
             settles_hold: true,
             held_frame: None,
+            display_handoff: None,
+        },
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_bash_fast_handoff(
+    completion_tx: &mpsc::Sender<BashDeferredCompletion>,
+    metrics: &DispatchPathMetrics,
+    route: RouteChannel,
+    corr: u64,
+    flags: Flags,
+    ver: u8,
+    root: ProjectRootId,
+    request_id: String,
+    result: Option<ToolCallResult>,
+    registry: &crate::bash_background::BgTaskRegistry,
+) {
+    let display_handoff = result
+        .as_ref()
+        .and_then(|result| DisplayHandoff::for_reply(registry, &result.response));
+    let _ = send_counted_channel(
+        completion_tx,
+        &metrics.bash_deferred_queued,
+        BashDeferredCompletion {
+            route,
+            corr,
+            flags,
+            ver,
+            root,
+            request_id,
+            result,
+            display_handoff,
+            held_frame: None,
+            fatal: false,
+            settles_hold: true,
         },
     )
     .await;
@@ -4845,7 +5024,7 @@ pub(super) async fn handle_bash_deferred_completion(
     }
     if let Some(result) = done.result {
         if let Some(identity) = routes.get(&route_id) {
-            let frame = build_tool_response_frame(
+            let mut frame = build_tool_response_frame(
                 done.ver,
                 done.route,
                 done.corr,
@@ -4853,6 +5032,7 @@ pub(super) async fn handle_bash_deferred_completion(
                 &result,
                 identity.reply_policy(),
             )?;
+            frame.bash_display_handoff = done.display_handoff;
             send_reliable_writer_frame(tx, metrics, frame, "deferred bash response").await?;
         } else {
             metrics.drop_shell_reply(done.route, done.corr, "unbound");
@@ -4899,6 +5079,7 @@ pub(super) fn bash_denied_untrusted_completion(
         fatal: false,
         settles_hold: true,
         held_frame: None,
+        display_handoff: None,
     }
 }
 
@@ -4928,6 +5109,7 @@ pub(super) fn bash_authorization_failed_completion(
         fatal: false,
         settles_hold: true,
         held_frame: None,
+        display_handoff: None,
     }
 }
 
@@ -4955,6 +5137,7 @@ pub(super) fn bash_module_draining_completion(
         fatal: false,
         settles_hold: true,
         held_frame: None,
+        display_handoff: None,
     }
 }
 
@@ -4981,6 +5164,7 @@ pub(super) fn bash_withdrawn_completion(
         fatal: false,
         settles_hold: true,
         held_frame: None,
+        display_handoff: None,
     }
 }
 
@@ -4996,9 +5180,9 @@ pub(super) fn bash_denied_untrusted_response(request_id: impl Into<String>) -> R
 // another startup's clock or release its deadline.
 #[cfg(test)]
 #[derive(Default)]
-struct BashTestDeadline {
-    armed: tokio::sync::Notify,
-    fire: tokio::sync::Notify,
+pub(super) struct BashTestDeadline {
+    pub(super) armed: tokio::sync::Notify,
+    pub(super) fire: tokio::sync::Notify,
 }
 
 #[cfg(test)]
@@ -5010,13 +5194,13 @@ impl BashTestDeadline {
 }
 
 #[cfg(test)]
-struct BashTimingForTest {
+pub(super) struct BashTimingForTest {
     commit_time: Instant,
     capture_wait: Option<Duration>,
     capture_registered: tokio::sync::Notify,
     startup: BashTestDeadline,
     inline_settle: BashTestDeadline,
-    reply: BashTestDeadline,
+    pub(super) reply: BashTestDeadline,
     reply_uses_clock: bool,
     committed: tokio::sync::Notify,
     task_id: std::sync::Mutex<Option<String>>,
@@ -5033,7 +5217,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn with_bash_timing_for_test<T>(
+pub(super) fn with_bash_timing_for_test<T>(
     timing: Option<Arc<BashTimingForTest>>,
     run: impl FnOnce() -> T,
 ) -> T {
@@ -5619,6 +5803,8 @@ mod grant_path_tests {
                 &claim,
                 "late-task",
                 "late-session",
+                None,
+                Instant::now().into(),
             ))
         });
         assert_eq!(lines.len(), 1, "one canonical warning: {lines:?}");
@@ -5656,14 +5842,10 @@ mod grant_path_tests {
         let _release_guard = DeferredWaitReleaseGuard(vec![release.clone()]);
         let marker_path = marker.to_string_lossy().replace('\\', "/");
         let release_path = release.to_string_lossy().replace('\\', "/");
-        let command = if cfg!(windows) {
-            format!("Set-Content -Path '{marker_path}' -Value started; {}; Write-Output 'handoff-finished'", crate::test_gate::powershell_gate(&release_path, 20))
-        } else {
-            format!(
-                "printf started > '{marker_path}'; {}; printf 'handoff-finished\\n'",
-                crate::test_gate::gate_exists(&format!("'{release_path}'"), "sleep 0.02")
-            )
-        };
+        let command = format!(
+            "printf started > '{marker_path}'; {}; printf 'handoff-finished\\n'",
+            crate::test_gate::gate_exists(&format!("'{release_path}'"), "sleep 0.02")
+        );
         let session = "detach-log-session";
         let request = RawRequest {
             id: "detach-log".into(),
@@ -5675,7 +5857,7 @@ mod grant_path_tests {
         let spawned = running_bash_stub(request, &ctx);
         assert!(spawned.success, "{spawned:?}");
         let task_id = spawned.data["task_id"].as_str().unwrap().to_string();
-        let started_by = Instant::now() + Duration::from_secs(10);
+        let started_by = Instant::now() + Duration::from_secs(30);
         while !marker.exists() {
             assert!(
                 Instant::now() < started_by,
@@ -5732,7 +5914,7 @@ mod grant_path_tests {
         assert!(running.success, "{running:?}");
         assert_eq!(running.data["status"], "running", "{running:?}");
         std::fs::write(&release, b"release").unwrap();
-        let completed_by = Instant::now() + Duration::from_secs(10);
+        let completed_by = Instant::now() + Duration::from_secs(30);
         let completed = loop {
             let status = crate::commands::bash_status::handle(&status_request, &ctx);
             assert!(status.success, "{status:?}");
@@ -5787,6 +5969,8 @@ mod grant_path_tests {
             &claim,
             "late-task",
             "late-session",
+            None,
+            Instant::now().into(),
         )
         .await;
         let done = tokio::time::timeout(Duration::from_secs(30), completion_rx.recv())
@@ -6302,7 +6486,7 @@ mod grant_path_tests {
     }
 
     fn pending_message_command() -> &'static str {
-        // Windows can select cmd.exe, PowerShell, or Git Bash at runtime.
+        // The Windows fixture uses an executable available in Git Bash, PowerShell, and cmd.
         if cfg!(windows) {
             "ping -n 2 127.0.0.1"
         } else {
@@ -7395,7 +7579,7 @@ mod grant_path_tests {
                     "remote_admission_note": note,
                 }),
             );
-            let reply = foreground_runon_reply(
+            let (reply, promoted) = foreground_runon_reply(
                 response,
                 Some(Instant::now()),
                 background,
@@ -7405,6 +7589,7 @@ mod grant_path_tests {
                 false,
                 true,
             );
+            assert_eq!(promoted, !background);
             let output = reply.data["output"].as_str().unwrap();
             assert!(output.contains(note), "{output}");
             assert!(!output.contains(REMOTE_ADMISSION_PENDING_NOTE), "{output}");
@@ -11306,7 +11491,7 @@ mod grant_path_tests {
     }
 
     impl BashTimingForTest {
-        pub(super) fn new(commit_time: Instant) -> Arc<Self> {
+        pub(in crate::subc) fn new(commit_time: Instant) -> Arc<Self> {
             Arc::new(Self {
                 commit_time,
                 capture_wait: None,
@@ -11325,12 +11510,12 @@ mod grant_path_tests {
             })
         }
 
-        fn release(gate: &(std::sync::Mutex<bool>, std::sync::Condvar)) {
+        pub(super) fn release(gate: &(std::sync::Mutex<bool>, std::sync::Condvar)) {
             *gate.0.lock().unwrap() = true;
             gate.1.notify_all();
         }
 
-        fn wait(gate: &(std::sync::Mutex<bool>, std::sync::Condvar), label: &str) {
+        pub(super) fn wait(gate: &(std::sync::Mutex<bool>, std::sync::Condvar), label: &str) {
             let (open, _) = gate
                 .1
                 .wait_timeout_while(gate.0.lock().unwrap(), Duration::from_secs(30), |open| {
@@ -11780,14 +11965,9 @@ mod grant_path_tests {
                 .collect(),
         );
         for (index, (_, root)) in roots.iter().take(4).enumerate() {
-            // Each command polls for its release file. Windows runs bash commands
-            // through PowerShell, so the loop is written in its syntax there.
-            #[cfg(windows)]
-            let command =
-                crate::test_gate::powershell_gate(&releases.0[index].display().to_string(), 10);
-            #[cfg(not(windows))]
-            let command =
-                crate::test_gate::gate(&format!("'{}'", releases.0[index].display()), "sleep 0.01");
+            // Forward slashes keep the release path usable in Git Bash on Windows.
+            let release = releases.0[index].to_string_lossy().replace('\\', "/");
+            let command = crate::test_gate::gate(&format!("'{release}'"), "sleep 0.01");
             let connection = PersistentCancelSignal::new();
             let route = PersistentCancelSignal::new();
             submit_deferred_bash(

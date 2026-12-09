@@ -678,14 +678,14 @@ fn retire_terminal_task(
     if !registry.reap_terminal_child(task) {
         return;
     }
-    if registry.retry_terminal_persist(task).is_err() {
+    let Ok(scratch_settled) = registry.retry_terminal_persist(task) else {
         return;
-    }
+    };
     #[cfg(target_os = "linux")]
     if !registry.release_memory_holder(task) {
         return;
     }
-    if !registry.cleanup_terminal_task_temp(task).unwrap_or(false) {
+    if !scratch_settled {
         return;
     }
     registry.record_completion_pass_cause(&task.task_id, pass_cause);

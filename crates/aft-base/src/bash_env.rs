@@ -1,4 +1,4 @@
-//! The fixed deny list for `bash.env` and per-call `env` names.
+//! Environment names permitted in shell text, `bash.env`, and per-call `env`.
 //!
 //! Two strengths, both case-insensitive at config load:
 //!
@@ -10,25 +10,15 @@
 //!   repository must not swap the user's credentials, identity, or the trust
 //!   chain of its network traffic.
 //!
-//! The list is fixed in code and changes only through review; a config-time
-//! extension could only ever tighten it, which nobody has asked for.
+//! These rules are fixed in code and change only through review.
 
 use std::collections::HashMap;
 
-/// Names refused at every tier, matched case-insensitively.
-pub(crate) const BLOCKED_ENV_VARS: &[&str] = &[
-    // Loader injection (existing list).
-    "LD_PRELOAD",
-    "LD_LIBRARY_PATH",
-    "LD_AUDIT",
-    "DYLD_INSERT_LIBRARIES",
-    "DYLD_LIBRARY_PATH",
-    "DYLD_FALLBACK_LIBRARY_PATH",
-    // Shell startup.
+const PREEXEC_HIJACK_PREFIXES: &[&str] = &["LD_", "DYLD_", "BASH_FUNC_"];
+const PREEXEC_HIJACK_VARS: &[&str] = &[
     "BASH_ENV",
     "ENV",
     "IFS",
-    "PATH",
     "SHELLOPTS",
     "BASHOPTS",
     "PROMPT_COMMAND",
@@ -49,12 +39,147 @@ pub(crate) const BLOCKED_ENV_VARS: &[&str] = &[
     "NLSPATH",
     "HOSTALIASES",
     "RESOLV_HOST_CONF",
+];
+
+/// Additional code-bearing names refused by both environment maps and shell text.
+const BLOCKED_ENV_VARS: &[&str] = &[
+    // Shell state, startup files, interpreter selection and prompt expansion.
+    "BASH_ALIASES",
+    "BASH_CMDS",
+    "GLOBIGNORE",
+    "ZDOTDIR",
+    "SHELL",
+    "COMSPEC",
+    "PS0",
+    "PS1",
+    "PS2",
+    "PS3",
+    "PROMPT",
+    "PROMPT1",
+    "PROMPT2",
+    "PROMPT3",
+    "PROMPT4",
+    "RPROMPT",
+    "RPROMPT2",
+    "RPS1",
+    "RPS2",
+    "SPROMPT",
+    // Git configuration and helper programs, plus pager, editor, and credential hooks.
+    "GIT_DIR",
+    "GIT_COMMON_DIR",
+    "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_PAGER",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "SSH_SK_PROVIDER",
+    "SUDO_ASKPASS",
+    "SUDO_EDITOR",
+    "GIT_PROXY_COMMAND",
+    "PAGER",
+    "EDITOR",
+    "VISUAL",
+    "MANPAGER",
+    "MANOPT",
+    "SYSTEMD_PAGER",
+    "LESSOPEN",
+    "LESSCLOSE",
+    "BROWSER",
+    // Interpreter startup and options that reach another program.
+    "NODE_PATH",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "PYTHONUSERBASE",
+    "TAR_OPTIONS",
+    "MAKEFLAGS",
+    "MAKEFILES",
+    "GNUMAKEFLAGS",
+    "MFLAGS",
+    "CC",
+    "CXX",
+    "AR",
+    "LD",
+    "RUSTC",
+    "RUSTDOC",
+    "RUSTFMT",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "RUSTFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "CARGO_BUILD_RUSTFLAGS",
+    "CARGO_BUILD_RUSTC",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_BUILD_RUSTDOC",
+    "CARGO_REGISTRY_CREDENTIAL_PROVIDER",
+];
+
+const BLOCKED_ENV_PREFIXES: &[&str] = &["GIT_CONFIG", "GIT_SSH"];
+
+// Shell text can set these without selecting a program, script, library or
+// configuration file. This is separate from the policy for environment maps.
+const INERT_SHELL_ENV_NAMES: &[&str] = &[
+    "AFT_TEST_REQUIRE_RUST_ANALYZER",
+    "CI",
+    "COLUMNS",
+    "NO_COLOR",
+    "FORCE_COLOR",
+    "HUSKY",
+    // GNU gettext message-language priority. It selects translated messages
+    // only; character encoding still comes from LC_ALL, LC_CTYPE and LANG.
+    "LANGUAGE",
+    "PYTHONUNBUFFERED",
+    "TERM",
+    "TZ",
+    "RUST_LOG",
+    "RUST_BACKTRACE",
+    "NODE_ENV",
+    "DEBUG",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_AUTHOR_DATE",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+    "GIT_COMMITTER_DATE",
+    "GIT_OPTIONAL_LOCKS",
+    "GIT_TERMINAL_PROMPT",
+    "CARGO_BUILD_JOBS",
+    "CARGO_INCREMENTAL",
+    "CARGO_TERM_COLOR",
+    "CARGO_TERM_QUIET",
+    "CARGO_TERM_VERBOSE",
+    "RUST_TEST_GATE_SCANS_ONLY",
+    "RUST_TEST_THREADS",
+    "NEXTEST_TEST_THREADS",
+    "ARCHS",
+    "ONLY_ACTIVE_ARCH",
+];
+
+// Lowercase names are ordinarily shell variables rather than program settings.
+// These programs also interpret lowercase-prefixed environment as configuration.
+const LOWERCASE_CONFIG_PREFIXES: &[&str] = &[
+    "npm_config_",
+    "pnpm_config_",
+    "yarn_",
+    "bun_",
+    "pip_",
+    "uv_",
+    "git_",
+    "cargo_",
+];
+
+// These map overrides can alter AFT's path, repository, sandbox, or worker setup.
+const MAP_ONLY_BLOCKED_ENV_VARS: &[&str] = &[
+    "PATH",
     // Lookup roots: where tools and AFT's own nested processes find config and
     // storage. The sandbox overwrites the temp names and pins the cargo names,
     // so a configured value would apply unsandboxed and silently vanish
     // sandboxed.
     "HOME",
-    "SHELL",
     "TMPDIR",
     "TMP",
     "TEMP",
@@ -68,66 +193,23 @@ pub(crate) const BLOCKED_ENV_VARS: &[&str] = &[
     "USERPROFILE",
     "APPDATA",
     "LOCALAPPDATA",
-    "COMSPEC",
     "PATHEXT",
     "SYSTEMROOT",
     "PSMODULEPATH",
-    // Further interpreter injectors.
-    "NODE_PATH",
-    "JAVA_TOOL_OPTIONS",
-    "_JAVA_OPTIONS",
-    "JDK_JAVA_OPTIONS",
-    "PYTHONUSERBASE",
-    // Git: AFT appends its hooks path through GIT_CONFIG_COUNT/KEY/VALUE, so a
-    // configured count corrupts it; the rest redirect the repository or run a
-    // program. Harmless knobs (GIT_TERMINAL_PROMPT, GIT_PAGER, GIT_AUTHOR_*)
-    // stay allowed.
-    "GIT_DIR",
+    // Git repository storage and discovery.
     "GIT_WORK_TREE",
-    "GIT_COMMON_DIR",
     "GIT_INDEX_FILE",
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_CEILING_DIRECTORIES",
-    "GIT_EXEC_PATH",
-    "GIT_TEMPLATE_DIR",
-    "GIT_SSH",
-    "GIT_SSH_COMMAND",
-    "GIT_ASKPASS",
-    "SSH_ASKPASS",
-    "GIT_EXTERNAL_DIFF",
-    "GIT_PROXY_COMMAND",
-    // AFT and module control: AFT carries its own controls in the same map.
-    // The runner request already strips these prefixes.
-    // (prefixes: AFT_, SUBC_, CORTEXKIT_, CORTEX_, CK_)
-    // Sandbox and build-slot control: strict workers clear the compile-server
-    // wrappers but relaxed mode only fills them when absent, the worker
-    // test-thread budget keeps any caller value, and workers drop the session
-    // bus.
-    "RUSTC_WRAPPER",
-    "CARGO_BUILD_RUSTC_WRAPPER",
-    "RUSTC_WORKSPACE_WRAPPER",
+    // Build-slot control and the worker session bus.
     "RUST_TEST_THREADS",
     "NEXTEST_TEST_THREADS",
     "DBUS_SESSION_BUS_ADDRESS",
 ];
 
-/// Prefixes refused at every tier, matched case-insensitively.
-pub(crate) const BLOCKED_ENV_PREFIXES: &[&str] = &[
-    "LD_",
-    "DYLD_",
-    "BASH_FUNC_",
-    "GIT_CONFIG",
-    "AFT_",
-    "SUBC_",
-    "CORTEXKIT_",
-    "CORTEX_",
-    "CK_",
-    "SCCACHE_",
-];
-
-/// The subset of [`BLOCKED_ENV_PREFIXES`] that belongs to AFT and its module
-/// transport. User configuration must not set these, but a per-call `env` may:
+/// Names that belong to AFT and its module transport. User configuration must
+/// not set these, but a per-call `env` may:
 /// the request is the agent's explicit choice for one command, and the product
 /// strips these names from the child environment anyway, so refusing them only
 /// breaks callers that pass them on purpose.
@@ -205,13 +287,50 @@ fn starts_with_prefix(key: &str, prefix: &str) -> bool {
 
 /// Whether `key` is refused at every tier.
 pub(crate) fn is_blocked_env_key(key: &str) -> bool {
-    BLOCKED_ENV_VARS
-        .iter()
-        .any(|blocked| matches_name(key, blocked))
-        || BLOCKED_ENV_PREFIXES
+    is_blocked_request_env_key(key)
+        || MODULE_CONTROL_PREFIXES
             .iter()
             .any(|prefix| starts_with_prefix(key, prefix))
-        || is_preexec_hijack_env_key(key)
+}
+
+/// Whether a name makes shell text unreadable. Assignments fold case; Bash
+/// `read` destinations usually do not.
+pub fn is_code_bearing_shell_name(key: &str, case_sensitive: bool) -> bool {
+    // Product policy explicitly permits PATH changes in shell text: rules
+    // name the command as typed, not the copy found through PATH.
+    if matches_name(key, "PATH")
+        || matches_any_env_name(key, INERT_SHELL_ENV_NAMES, &[], case_sensitive)
+        || ["NPM_CONFIG_LOGLEVEL", "NPM_CONFIG_FUND"]
+            .iter()
+            .any(|name| matches_name(key, name))
+    {
+        return false;
+    }
+    key.is_empty()
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        || LOWERCASE_CONFIG_PREFIXES
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+}
+
+fn matches_any_env_name(
+    key: &str,
+    names: &[&str],
+    prefixes: &[&str],
+    case_sensitive: bool,
+) -> bool {
+    names
+        .iter()
+        .any(|&name| key == name || !case_sensitive && matches_name(key, name))
+        || prefixes.iter().any(|&prefix| {
+            if case_sensitive {
+                key.starts_with(prefix)
+            } else {
+                starts_with_prefix(key, prefix)
+            }
+        })
 }
 
 // A provider's purpose is to replace PATH. Every other name uses the fixed deny
@@ -259,15 +378,39 @@ pub(crate) fn first_refused_env_key(
 /// minus the module-control prefixes: those names never reach a child (AFT
 /// strips them), and a call that passes one explicitly is asking for it.
 pub(crate) fn is_blocked_request_env_key(key: &str) -> bool {
-    if MODULE_CONTROL_PREFIXES
-        .iter()
-        .any(|prefix| starts_with_prefix(key, prefix))
-    {
-        return BLOCKED_ENV_VARS
-            .iter()
-            .any(|blocked| matches_name(key, blocked));
+    preexec_hijack_name(key, false)
+        || matches_any_env_name(key, BLOCKED_ENV_VARS, BLOCKED_ENV_PREFIXES, false)
+        || blocked_tool_env_map_key(key)
+        || matches_any_env_name(key, MAP_ONLY_BLOCKED_ENV_VARS, &["SCCACHE_"], false)
+}
+
+fn blocked_tool_env_map_key(key: &str) -> bool {
+    let key = key.to_ascii_uppercase();
+    if let Some(tail) = key.strip_prefix("CARGO_TARGET_") {
+        return tail.rsplit_once('_').is_some_and(|(target, kind)| {
+            !target.is_empty() && matches!(kind, "RUNNER" | "LINKER" | "RUSTFLAGS")
+        });
     }
-    is_blocked_env_key(key)
+    if key
+        .strip_suffix("_CREDENTIAL_PROVIDER")
+        .is_some_and(|head| {
+            head.starts_with("CARGO_REGISTRY_") || head.starts_with("CARGO_REGISTRIES_")
+        })
+    {
+        return true;
+    }
+    key.strip_prefix("NPM_CONFIG_").is_some_and(|option| {
+        matches!(
+            option,
+            "NODE_OPTIONS"
+                | "NODE-OPTIONS"
+                | "SCRIPT_SHELL"
+                | "SCRIPT-SHELL"
+                | "GIT"
+                | "SHELL"
+                | "EDITOR"
+        )
+    })
 }
 
 pub fn first_blocked_env_key(env: &HashMap<String, String>) -> Option<&str> {
@@ -277,45 +420,17 @@ pub fn first_blocked_env_key(env: &HashMap<String, String>) -> Option<&str> {
 }
 
 /// Startup hooks that execute code before a command can enter its sandbox.
-/// These names must be rejected for user-configured and per-call environments.
+/// User-configured and per-call environments reject them case-insensitively.
 pub fn is_preexec_hijack_env_key(key: &str) -> bool {
-    if starts_with_prefix(key, "LD_")
-        || starts_with_prefix(key, "DYLD_")
-        || starts_with_prefix(key, "BASH_FUNC_")
-    {
-        return true;
-    }
-    matches!(
+    preexec_hijack_name(key, false)
+}
+
+fn preexec_hijack_name(key: &str, case_sensitive: bool) -> bool {
+    matches_any_env_name(
         key,
-        // The match is case-sensitive because every name here is uppercase;
-        // fold first so `pythonpath` cannot slip past on Unix, where the name
-        // still reaches an interpreter that reads it.
-        _ if [
-            "BASH_ENV",
-            "ENV",
-            "SHELLOPTS",
-            "BASHOPTS",
-            "PROMPT_COMMAND",
-            "PS4",
-            "IFS",
-            "PYTHONSTARTUP",
-            "PYTHONPATH",
-            "PYTHONHOME",
-            "PERL5OPT",
-            "PERL5LIB",
-            "PERLLIB",
-            "PERL5DB",
-            "RUBYOPT",
-            "RUBYLIB",
-            "NODE_OPTIONS",
-            "GCONV_PATH",
-            "LOCPATH",
-            "NLSPATH",
-            "HOSTALIASES",
-            "RESOLV_HOST_CONF",
-        ]
-        .iter()
-        .any(|name| matches_name(key, name))
+        PREEXEC_HIJACK_VARS,
+        PREEXEC_HIJACK_PREFIXES,
+        case_sensitive,
     )
 }
 
@@ -398,12 +513,45 @@ mod tests {
             "TZ",
             "IBToolNeverDeque",
             "GIT_TERMINAL_PROMPT",
-            "GIT_PAGER",
             "GIT_AUTHOR_NAME",
         ] {
             assert!(!is_blocked_env_key(key), "{key}");
             assert!(!is_project_blocked_env_key(key), "{key}");
         }
+    }
+
+    #[test]
+    fn shell_and_environment_maps_share_code_bearing_names() {
+        for key in [
+            "GIT_PAGER",
+            "PS0",
+            "PROMPT4",
+            "MAKEFLAGS",
+            "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+            "cargo_registries_fixture_credential_provider",
+            "RUSTFLAGS",
+            "CC",
+            "GNUMAKEFLAGS",
+            "SUDO_EDITOR",
+            "npm_config_node-options",
+            "NpM_cOnFiG_gIt",
+        ] {
+            let env = HashMap::from([(key.to_owned(), String::new())]);
+            assert!(is_code_bearing_shell_name(key, false), "{key}");
+            assert_eq!(first_blocked_env_key(&env), Some(key));
+        }
+        for key in ["CARGO_BUILD_JOBS", "npm_config_loglevel"] {
+            assert!(!is_code_bearing_shell_name(key, false), "{key}");
+            assert!(!is_blocked_request_env_key(key), "{key}");
+        }
+        assert!(!is_code_bearing_shell_name("PATH", false));
+        for key in ["HOME", "TMPDIR"] {
+            assert!(is_code_bearing_shell_name(key, false), "{key}");
+            assert!(is_blocked_request_env_key(key), "{key}");
+        }
+        assert!(is_blocked_request_env_key("PATH"));
     }
 
     #[test]
@@ -424,6 +572,21 @@ mod tests {
                 is_project_blocked_env_key(key),
                 "project tier must refuse {key}"
             );
+        }
+    }
+
+    #[test]
+    fn shell_allowlist_does_not_change_environment_map_validation() {
+        for key in [
+            "GIT_ALLOW_PROTOCOL",
+            "RUSTDOCFLAGS",
+            "RSYNC_RSH",
+            "npm_config_userconfig",
+            "pnpm_config_example",
+            "UNKNOWN_SETTING",
+        ] {
+            assert!(is_code_bearing_shell_name(key, false), "{key}");
+            assert!(!is_blocked_request_env_key(key), "{key}");
         }
     }
 }

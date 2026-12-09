@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use tree_sitter::{Node, Parser};
 
-use super::scan::walk_shell_commands;
+use super::{readability::bare_comparison_word, scan::walk_shell_commands};
 
 #[derive(Clone, Copy)]
 enum Shape {
@@ -504,7 +504,7 @@ fn command_writes(source: &str, node: Node<'_>, cwd: Option<&Path>) -> Vec<Liter
     let parts = shell_words(
         source,
         node.children(&mut cursor).filter(|child| {
-            (child.is_named() || child.kind() == "$")
+            (child.is_named() || child.kind() == "$" || bare_comparison_word(*child, source))
                 && !child.kind().contains("redirect")
                 && child.kind() != "variable_assignment"
         }),
@@ -753,4 +753,28 @@ pub(crate) fn literal_write_targets(
         }
     });
     paths
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::literal_write_targets;
+
+    #[test]
+    fn bare_comparison_arguments_are_write_targets() {
+        let project = tempfile::tempdir().unwrap();
+        // macOS temp folders sit behind the /var -> /private/var link, and
+        // the scanner reports resolved paths.
+        let root = &project.path().canonicalize().unwrap();
+        for (command, operator) in [("rm a == b", "=="), ("(rm a =~ b )", "=~")] {
+            let targets = literal_write_targets(command, root, &Path::is_dir);
+            let paths: Vec<_> = targets.into_iter().map(|target| target.path).collect();
+            assert_eq!(
+                paths,
+                [root.join("a"), root.join(operator), root.join("b")],
+                "{command}"
+            );
+        }
+    }
 }

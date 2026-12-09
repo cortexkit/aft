@@ -13,6 +13,8 @@ import {
   bashToolDescription,
   classifyBashHostFallbackError,
   coerceBoolean,
+  ESCAPE_SANDBOX_DESCRIPTION,
+  ESCAPE_SANDBOX_UNAVAILABLE,
   escalationAskText,
   formatBashOutputPages,
   formatUnknownPtyExit,
@@ -236,6 +238,10 @@ const BashSandboxParam = {
   ),
 };
 
+const BashEscapeParam = {
+  escape_sandbox: Type.Optional(Type.String({ description: ESCAPE_SANDBOX_DESCRIPTION })),
+};
+
 const BashBackgroundFlagParam = {
   background: Type.Optional(
     Type.Boolean({
@@ -275,6 +281,7 @@ const BashRunonParam = {
 /** The full argument set, used for the parameter types `execute` receives. */
 const BashParams = Type.Object({
   ...BashBaseParams,
+  ...BashEscapeParam,
   ...BashWaitParam,
   ...BashSandboxParam,
   ...BashBackgroundFlagParam,
@@ -287,11 +294,11 @@ const BashParams = Type.Object({
  * The argument set a model is shown: each optional argument exists only while
  * the feature it controls is on, so no knob that does nothing is offered.
  * `wait`, `background` and the PTY arguments need `bash.background`,
- * `compressed` needs `bash.compress`, `sandbox` needs `sandbox.profile.head`, and
- * `runon` needs subc mode with remote runs enabled in the user config (bash
- * only, never PowerShell). A stale call that still sends a removed argument
- * is ignored in `execute`, except `runon`, which is forwarded so the engine
- * refuses it by name rather than running the command locally.
+ * `compressed` needs `bash.compress`, and `sandbox` needs a non-Off head
+ * sandbox. `escape_sandbox` also needs Bash and a daemon to file the approval
+ * card. `runon` chooses a remote machine and is only offered for Bash when
+ * remote execution is available.
+ * A stale escape request is refused without running the command.
  * Keys keep the order of the full set, so the all-on schema is unchanged.
  */
 function bashParamsForConfig(
@@ -299,6 +306,7 @@ function bashParamsForConfig(
     background: boolean;
     compress: boolean;
     sandbox: boolean;
+    escapeSandbox: boolean;
     subagentBackground: boolean;
     runon?: boolean;
   },
@@ -310,6 +318,7 @@ function bashParamsForConfig(
     ...(isPowerShell ? {} : { description: Type.String({ description: BASH_DESCRIPTION }) }),
     // Replaces the base `timeout` in place (the key keeps its position).
     ...(features.background ? BashBackgroundTimeoutParam : {}),
+    ...(features.escapeSandbox ? BashEscapeParam : {}),
     ...(features.background ? BashWaitParam : {}),
     ...(features.sandbox ? BashSandboxParam : {}),
     ...(features.background
@@ -400,7 +409,8 @@ function ptyParamDescription(c: RegisteredCompanions, subagentBackground: boolea
  * only when there is a sandbox to leave.
  */
 export function nativeSandboxEnabled(config: PluginContext["config"]): boolean {
-  return config.sandbox?.profile?.head !== undefined && config.sandbox.profile.head !== "off";
+  const profile = config.sandbox?.profile?.head;
+  return process.platform !== "win32" && profile !== undefined && profile !== "off";
 }
 
 const BashTaskParams = Type.Object({
@@ -713,6 +723,10 @@ export function registerBashTool(
   // Every command probes the module before fallback. Retain only enough state to
   // clear fallback mode after the first successful module response.
   let hostFallbackActive = false;
+  const escapeOffered = () =>
+    !isPowerShell &&
+    nativeSandboxEnabled(ctx.config) &&
+    Boolean(ctx.config.subc?.connection_file?.trim());
   const remoteRuns = () => !isPowerShell && remoteRunsOffered(ctx.config);
   pi.registerTool<typeof BashParams, BashDetails>({
     name: registeredName,
@@ -737,6 +751,7 @@ export function registerBashTool(
           background: bashCfg.background,
           compress: bashCfg.compress,
           sandbox: nativeSandboxEnabled(ctx.config),
+          escapeSandbox: escapeOffered(),
           subagentBackground: bashCfg.subagent_background,
           runon: remoteRuns(),
         },
@@ -745,6 +760,9 @@ export function registerBashTool(
       );
     },
     async execute(_toolCallId, params: Static<typeof BashParams>, signal, onUpdate, extCtx) {
+      if (params.escape_sandbox !== undefined && !escapeOffered()) {
+        throw new Error(ESCAPE_SANDBOX_UNAVAILABLE);
+      }
       if (params.runon !== undefined && !remoteRuns()) {
         throw new Error(
           "runon refused: remote_exec.enabled is off or remote execution is unavailable in this session",
@@ -861,6 +879,7 @@ export function registerBashTool(
                 block_to_completion: blockToCompletion,
                 wait: requestedWait,
                 sandbox: params.sandbox,
+                escape_sandbox: params.escape_sandbox,
                 ...(isPowerShell ? { shell: "powershell" } : {}),
                 ...(params.runon !== undefined ? { runon: params.runon } : {}),
                 // Forwarded like `runon`: the engine refuses it without `runon`.
@@ -895,6 +914,13 @@ export function registerBashTool(
         if (fallbackCause === undefined) throw error;
         if (params.command.includes("{{ck-secret:") || bridgeCommand.includes("{{ck-secret:")) {
           throw new Error(BASH_SECRET_HOST_FALLBACK_REFUSAL);
+        }
+        if (params.escape_sandbox !== undefined) {
+          throw refuseAftModuleOptionWithoutFallback(
+            error,
+            "escape_sandbox",
+            BASH_HOST_FALLBACK_REFUSAL,
+          );
         }
         if (isPowerShell) {
           throw refuseAftModuleOptionWithoutFallback(
@@ -2044,11 +2070,14 @@ async function formatBashStatus(
   requestedOutputMode: string | undefined,
   watchRole: WatchRoleContext,
 ): Promise<string> {
+  const personStopped = details.status_reason === "stopped_by_person";
+  const stopped = details.status === "killed" && personStopped ? " (stopped by the person)" : "";
   const exit = typeof details.exit_code === "number" ? ` (exit ${details.exit_code})` : "";
   const dur =
     typeof details.duration_ms === "number" ? ` ${Math.round(details.duration_ms / 1000)}s` : "";
   let text =
-    formatUnknownPtyExit(taskId, details) ?? `Task ${taskId}: ${details.status}${exit}${dur}`;
+    formatUnknownPtyExit(taskId, details) ??
+    `Task ${taskId}: ${details.status}${stopped}${exit}${dur}`;
   if (details.live_descendants_summary) {
     text += ` · ${details.live_descendants_summary}`;
   }
@@ -2060,8 +2089,10 @@ async function formatBashStatus(
   if (details.remote_phase_note && !details.waited) {
     text += ` · ${details.remote_phase_note}`;
   }
+  if (details.status === "fate_unknown" && personStopped) text += "\n[stopped by the person]";
   if (details.output_incomplete || (details.status === "failed" && details.status_reason)) {
-    text += `\n[${details.status_reason || "PTY output may be incomplete"}]`;
+    const reason = personStopped ? undefined : details.status_reason;
+    text += `\n[${reason || "PTY output may be incomplete"}]`;
   }
   if (details.waited)
     text += `

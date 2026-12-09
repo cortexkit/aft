@@ -40,6 +40,58 @@ impl ProgramReplyWindowForTest {
     pub(in crate::subc) fn expire(&self) {
         self.0.reply.fire.notify_one();
     }
+
+    pub(in crate::subc) async fn expire_startup_after_registration(&self) -> String {
+        self.0.committed.notified().await;
+        self.0.startup.fire.notify_one();
+        self.0.task_id.lock().unwrap().take().unwrap()
+    }
+
+    pub(in crate::subc) fn hold_startup_response(response: &Response) {
+        if let Some(task) = response.data["task_id"]
+            .as_str()
+            .filter(|_| response.success)
+        {
+            let timing = BASH_TIMING_FOR_TEST.with(|slot| slot.borrow().clone().unwrap());
+            *timing.task_id.lock().unwrap() = Some(task.to_owned());
+            timing.committed.notify_one();
+            BashTimingForTest::wait(&timing.result, "approved bash startup response");
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+impl Drop for ProgramReplyWindowForTest {
+    fn drop(&mut self) {
+        BashTimingForTest::release(&self.0.result);
+    }
+}
+
+/// The grants an approved rerun carries. A first-party head without a run
+/// owner answers the shell scanner's asks itself and retries with those
+/// grants in its own arguments; they are kept beside the approved grants so
+/// the rerun still passes the scanner. An escape grant comes only from the
+/// person's approval card, so the head's own `esc_` entries are dropped.
+/// Every other caller reruns with the approved grants alone.
+pub(super) fn rerun_grants(
+    approved: Vec<String>,
+    args: &serde_json::Map<String, Value>,
+    head: bool,
+) -> Vec<String> {
+    let mut grants = approved;
+    if head {
+        let own: Vec<String> = args
+            .get("permissions_granted")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|grant| !grant.starts_with("esc_") && !grants.iter().any(|g| g == grant))
+            .map(str::to_owned)
+            .collect();
+        grants.extend(own);
+    }
+    grants
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -107,14 +159,16 @@ pub(super) fn submit(
         active: Arc::default(),
         connection_cancel: cancel.connection.clone(),
         drain: cancel.drain.clone(),
-        ledger_key: call_key.as_ref().map(|key| crate::db::call_ledger::Key {
-            carrier: identity.run_owner.as_ref().unwrap().ledger_carrier(),
-            call_key: key.clone(),
-        }),
+        ledger_key: call_key
+            .as_deref()
+            .map(|key| crate::subc::tool_provider::LedgerEdge::key(&identity, key)),
         shell_claim: Some(approval.claim.clone()),
     };
     tokio::spawn(async move {
         let handed_off = Arc::new(AtomicBool::new(false));
+        // Consent handles the reply body and may replace it with a refusal.
+        // Keep the worker's display capture for the matching task reply only.
+        let display_handoff = StdMutex::new(None);
         let launch = |ask_route: crate::access_policy::AskRoute, permissions: Vec<String>| {
             let approved_budget = if permissions.is_empty() {
                 reply_budget
@@ -177,12 +231,16 @@ pub(super) fn submit(
             let request_id = request_id.clone();
             let completion_tx = completion_tx.clone();
             let handed_off = handed_off.clone();
+            let display_handoff = &display_handoff;
             async move {
                 let mut rx = rx?;
                 match rx.recv().await {
                     Some(done) => {
                         decrement_counted_channel(&metrics.bash_deferred_queued);
-                        if done.result.is_none() {
+                        if let Some(result) = done.result {
+                            *display_handoff.lock().unwrap() = done.display_handoff;
+                            Some((result.response, result.text))
+                        } else {
                             handed_off.store(true, Ordering::SeqCst);
                             let _ = send_counted_channel(
                                 &completion_tx,
@@ -191,8 +249,6 @@ pub(super) fn submit(
                             )
                             .await;
                             None
-                        } else {
-                            done.result.map(|result| (result.response, result.text))
                         }
                     }
                     None => Some((
@@ -241,7 +297,13 @@ pub(super) fn submit(
             }
             return;
         };
-        let needs_permission = first.0.data["code"] == crate::protocol::ERROR_PERMISSION_REQUIRED;
+        let needs_permission = matches!(
+            first.0.data["code"].as_str(),
+            Some(
+                crate::protocol::ERROR_PERMISSION_REQUIRED
+                    | aft_engine::sandbox_spawn::sandbox_escape::REQUIRED_CODE
+            )
+        );
         if needs_permission {
             if let Err(terminal_owned) = approval.wait_for_permission() {
                 let result = (!terminal_owned).then(|| {
@@ -305,6 +367,7 @@ pub(super) fn submit(
                     request_id: request_id.clone(),
                     result: None,
                     held_frame: None,
+                    display_handoff: None,
                     fatal: false,
                     settles_hold: false,
                 },
@@ -338,22 +401,32 @@ pub(super) fn submit(
         // A stop that claimed this reply sends the terminal itself. Complete
         // the hold without a result so the receive loop only retires the wait.
         let result = result.filter(|_| approval.claim_terminal());
+        let display_handoff = display_handoff.into_inner().unwrap().filter(|handoff| {
+            result
+                .as_ref()
+                .is_some_and(|result| handoff.matches_reply(&result.response))
+        });
         #[cfg(test)]
         if let Some(gate) = &handoff {
             *gate.terminal.lock().unwrap() = Some(result.is_some());
             gate.done.notify_one();
         }
-        send_bash_deferred_completion(
+        let _ = send_counted_channel(
             &completion_tx,
-            &metrics,
-            route,
-            corr,
-            flags,
-            ver,
-            root,
-            request_id,
-            result,
-            fatal,
+            &metrics.bash_deferred_queued,
+            BashDeferredCompletion {
+                route,
+                corr,
+                flags,
+                ver,
+                root,
+                request_id,
+                result,
+                held_frame: None,
+                display_handoff,
+                fatal,
+                settles_hold: true,
+            },
         )
         .await;
     });

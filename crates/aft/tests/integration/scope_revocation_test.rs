@@ -1204,13 +1204,13 @@ fn scope_revocation_non_run_background_is_unchanged() {
             let mut daemon = open_scope_daemon_session(input).await;
             bind(&mut daemon.stream, &daemon.root1, 1, false).await;
             let marker = daemon.root1.join("background-ran");
+            let marker_path = marker.to_string_lossy();
             #[cfg(windows)]
+            let marker_path = marker_path.replace('\\', "/");
             let command = format!(
-                "Start-Sleep -Milliseconds 50; Set-Content -LiteralPath '{}' -Value done",
-                marker.display().to_string().replace('\'', "''")
+                "sleep 0.05; printf done > '{}'",
+                marker_path.replace('\'', "'\\''")
             );
-            #[cfg(not(windows))]
-            let command = format!("sleep 0.05; printf done > '{}'", marker.display());
             call(
                 &mut daemon.stream,
                 1,

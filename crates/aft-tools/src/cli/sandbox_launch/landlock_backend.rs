@@ -26,8 +26,12 @@ pub(super) struct AppliedLandlock {
     pub signal_scope_enforced: bool,
 }
 
-pub(super) fn apply(profile: &SandboxProfile) -> Result<AppliedLandlock, String> {
-    apply_with_write_policy(profile, None)
+pub(super) fn apply(
+    profile: &SandboxProfile,
+    listing_dirs: &[PathBuf],
+    exact_write_denies: &[PathBuf],
+) -> Result<AppliedLandlock, String> {
+    apply_with_write_policy(profile, None, listing_dirs, exact_write_denies)
 }
 
 pub(super) fn apply_remote(profile: &SandboxProfile) -> Result<AppliedLandlock, String> {
@@ -39,14 +43,20 @@ pub(super) fn apply_remote(profile: &SandboxProfile) -> Result<AppliedLandlock, 
     }
     let mut restricted = profile.clone();
     restricted.writable_roots.clear();
-    apply_with_write_policy(&restricted, Some(folder))
+    apply_with_write_policy(&restricted, Some(folder), &[], &[])
 }
 
 fn apply_with_write_policy(
     profile: &SandboxProfile,
     remote_folder: Option<&Path>,
+    listing_dirs: &[PathBuf],
+    exact_write_denies: &[PathBuf],
 ) -> Result<AppliedLandlock, String> {
-    if profile.mode == aft::config::SandboxMode::Relaxed {
+    // The Linux launcher currently uses Standard's Landlock policy for Credentials.
+    if matches!(
+        profile.mode,
+        aft::config::SandboxMode::Standard | aft::config::SandboxMode::Credentials
+    ) {
         // Landlock cannot subtract protected paths from a root-wide grant.
         // Grant reads and writes beneath /, then list each unenforced path on
         // stderr in emit_linux_warning; relaxed is not a Linux access boundary.
@@ -122,6 +132,13 @@ fn apply_with_write_policy(
         .map(|folder| remote_writes::prepare(profile, folder))
         .transpose()?
         .unwrap_or_default();
+    // Landlock can omit individual file rules without changing directory grants.
+    // A file must also exist because each rule is tied to an opened path.
+    let writable_files = profile
+        .writable_files
+        .iter()
+        .filter(|file| !exact_write_denies.contains(file) && file.is_file())
+        .map(PathBuf::as_path);
     // Git and other standard tools open /dev/null read-write; granting only
     // file rights on this sink does not make any persistent path writable.
     apply_paths(
@@ -132,17 +149,12 @@ fn apply_with_write_policy(
         profile
             .write_allow_roots()
             .into_iter()
-            // Landlock grants rights on an opened file, so a writable file
-            // that does not exist yet stays unwritable here.
-            .chain(
-                profile
-                    .writable_files
-                    .iter()
-                    .map(PathBuf::as_path)
-                    .filter(|file| file.is_file()),
-            )
+            .chain(writable_files)
             .chain([Path::new("/dev/null")]),
-        &session_reads,
+        SpecialReadGrants {
+            session_files: &session_reads,
+            listing_dirs,
+        },
         yama_same_uid_exposed,
         profile.worker_jail,
         remote_folder.is_some(),
@@ -173,7 +185,7 @@ fn session_read_buffer_peak() -> usize {
     SESSION_READ_BUFFER_PEAK.with(std::cell::Cell::get)
 }
 
-fn session_task_read_paths(root: &Path) -> Result<Vec<PathBuf>, String> {
+pub(super) fn session_task_read_paths(root: &Path) -> Result<Vec<PathBuf>, String> {
     use aft::bash_background::persistence::{
         readable_task_file_names, validate_task_id, TaskLayout,
     };
@@ -265,7 +277,7 @@ fn probe_with_signal_scope(scope_signals: bool) -> Result<AppliedLandlock, Strin
     apply_paths(
         [(Path::new("/"), false)],
         [Path::new("/")],
-        &[],
+        SpecialReadGrants::default(),
         false,
         scope_signals,
         false,
@@ -273,10 +285,16 @@ fn probe_with_signal_scope(scope_signals: bool) -> Result<AppliedLandlock, Strin
     )
 }
 
+#[derive(Default)]
+struct SpecialReadGrants<'a> {
+    session_files: &'a [PathBuf],
+    listing_dirs: &'a [PathBuf],
+}
+
 fn apply_paths<'a>(
     read_paths: impl IntoIterator<Item = (&'a Path, bool)>,
     write_paths: impl IntoIterator<Item = &'a Path>,
-    exact_read_paths: &[PathBuf],
+    special_reads: SpecialReadGrants<'_>,
     yama_same_uid_exposed: bool,
     scope_signals: bool,
     remote: bool,
@@ -314,6 +332,13 @@ fn apply_paths<'a>(
         let (path, opened) = rule?;
         let access = if read_paths.remove(path.as_ref()).is_some() {
             read_access | write_access
+        } else if opened.is_dir
+            && special_reads
+                .listing_dirs
+                .iter()
+                .any(|dir| dir.as_path() == path.as_ref())
+        {
+            write_access | AccessFs::ReadDir
         } else {
             write_access
         };
@@ -343,7 +368,7 @@ fn apply_paths<'a>(
             })?;
     }
 
-    for path in exact_read_paths {
+    for path in special_reads.session_files {
         let Some(opened) = open_read_rule_path(path, true)? else {
             continue;
         };

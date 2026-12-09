@@ -59,7 +59,24 @@ impl TaskSink {
     }
 }
 
-pub(super) fn with_output_limit_reason(
+pub(super) fn terminal_note_reason(
+    metadata: &PersistedTask,
+    status: &BgTaskStatus,
+    mut reason: Option<String>,
+    kill_unconfirmed: bool,
+) -> Option<String> {
+    if *status == BgTaskStatus::Killed
+        && super::scope_end_label(metadata.status_reason.as_deref()).is_some()
+    {
+        reason = metadata.status_reason.clone();
+    }
+    if kill_unconfirmed {
+        return reason;
+    }
+    with_output_limit_reason(metadata, status, reason)
+}
+
+fn with_output_limit_reason(
     metadata: &PersistedTask,
     status: &BgTaskStatus,
     reason: Option<String>,
@@ -74,6 +91,35 @@ pub(super) fn with_output_limit_reason(
     match (status, reason) {
         (BgTaskStatus::Killed, _) | (_, None) => Some(OUTPUT_LIMIT_REASON.into()),
         (_, Some(reason)) => Some(format!("{reason}\n{OUTPUT_LIMIT_REASON}")),
+    }
+}
+
+pub(super) fn terminal_proof_reason(
+    metadata: &PersistedTask,
+    status: &BgTaskStatus,
+    reason: Option<String>,
+) -> Option<String> {
+    let reason = remote_oom_kill(metadata)
+        .map(|oom| oom.message())
+        .or(reason);
+    terminal_status_reason(
+        metadata,
+        status,
+        with_output_limit_reason(metadata, status, reason),
+    )
+}
+
+pub(super) fn terminal_status_reason(
+    metadata: &PersistedTask,
+    status: &BgTaskStatus,
+    note_reason: Option<String>,
+) -> Option<String> {
+    if matches!(status, BgTaskStatus::Killed | BgTaskStatus::FateUnknown)
+        && metadata.status_reason.as_deref() == Some(STOPPED_BY_PERSON_REASON)
+    {
+        Some(STOPPED_BY_PERSON_REASON.into())
+    } else {
+        note_reason
     }
 }
 
@@ -302,8 +348,15 @@ impl BgTaskRegistry {
         &self,
         task: &Arc<BgTask>,
     ) -> Result<bool, String> {
-        self.reserve_remote_cancel(task, true, &mut KillStateSave::default(), false, false)
-            .map(|claim| claim.is_some_and(|(_, first)| first))
+        self.reserve_remote_cancel(
+            task,
+            true,
+            &mut KillStateSave::default(),
+            false,
+            false,
+            false,
+        )
+        .map(|claim| claim.is_some_and(|(_, first)| first))
     }
 
     pub(super) fn record_remote_cancel_with_saves(
@@ -312,7 +365,7 @@ impl BgTaskRegistry {
         owed: bool,
         saves: &mut KillStateSave,
     ) -> Result<bool, String> {
-        self.reserve_remote_cancel(task, owed, saves, false, false)
+        self.reserve_remote_cancel(task, owed, saves, false, false, false)
             .map(|reserved| reserved.is_some())
     }
 
@@ -323,6 +376,7 @@ impl BgTaskRegistry {
         saves: &mut KillStateSave,
         reply_kill: bool,
         bound_kill_wait: bool,
+        person_stop: bool,
     ) -> Result<Option<(bool, bool)>, String> {
         let mut reply_reserved = false;
         let mut first = false;
@@ -341,6 +395,9 @@ impl BgTaskRegistry {
                 if let Some(deadline) = deadline {
                     remote.kill_deadline_ms.get_or_insert(deadline);
                 }
+                if first && person_stop {
+                    state.metadata.status_reason = Some(STOPPED_BY_PERSON_REASON.into());
+                }
                 if first && reply_kill {
                     reply_reserved = self.reserve_awaited_kill_reply(task, &mut state);
                 }
@@ -358,7 +415,7 @@ impl BgTaskRegistry {
 
     #[cfg(test)]
     pub(super) fn kill_remote_task(&self, task: &Arc<BgTask>) -> Result<BgTaskSnapshot, String> {
-        self.kill_remote_task_with_saves(task, KillStateSave::default(), false)
+        self.kill_remote_task_with_saves(task, KillStateSave::default(), false, false)
     }
 
     pub(in crate::bash_background::registry) fn kill_remote_task_with_saves(
@@ -366,13 +423,17 @@ impl BgTaskRegistry {
         task: &Arc<BgTask>,
         mut saves: KillStateSave,
         reply_kill: bool,
+        person_stop: bool,
     ) -> Result<BgTaskSnapshot, String> {
         let metadata = task
             .lock_state()
             .map_err(|_| "task lock poisoned")?
             .metadata
             .clone();
-        if let Some(job_id) = unknown_remote_cancel_job(&metadata) {
+        if let Some(job_id) = (!person_stop)
+            .then(|| unknown_remote_cancel_job(&metadata))
+            .flatten()
+        {
             // The job may still be running after AFT marked its fate unknown.
             // Probe without replacing the saved outcome with a cancel receipt.
             let bound = remote_kill_settle_bound().min(ReattachBudget::until_job_end(&metadata).0);
@@ -430,12 +491,26 @@ impl BgTaskRegistry {
             let _ = reply_built.send(());
             return Ok(snapshot);
         }
-        let Some((reply_reserved, _)) =
-            self.reserve_remote_cancel(task, false, &mut saves, reply_kill, true)?
+        let Some((reply_reserved, first)) =
+            self.reserve_remote_cancel(task, false, &mut saves, reply_kill, true, person_stop)?
         else {
+            if person_stop {
+                return self
+                    .kill_with_reply_intent(
+                        &task.task_id,
+                        &task.session_id,
+                        BgTaskStatus::Killed,
+                        Some(STOPPED_BY_PERSON_REASON.into()),
+                        reply_kill,
+                    )
+                    .map_err(|error| error.to_string());
+            }
             return self.kill(&task.task_id, &task.session_id);
         };
-        let bound = remote_kill_settle_bound();
+        let mut bound = remote_kill_settle_bound();
+        if person_stop && !first {
+            bound = bound.min(KILL_IN_FLIGHT_WAIT);
+        }
         let state = task.state.lock().map_err(|_| "task lock poisoned")?;
         let (mut state, _) = task
             .kill_settled

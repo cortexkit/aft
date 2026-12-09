@@ -76,6 +76,11 @@ path = "tests/watcher_integration/main.rs"
 name = "sandbox_launch_probe"
 path = "tests/sandbox_launch_probe.rs"
 
+[[test]]
+name = "sandbox_acceptance"
+path = "tests/sandbox_acceptance/main.rs"
+required-features = ["test-hooks"]
+
 # A stamped worker's shell under the real native sandbox (macOS only): a
 # separate binary so it can be built and run on its own on the Mac.
 [[test]]
@@ -193,19 +198,19 @@ rustls.workspace = true
 # compile-time regex selection without pulling in onig's C library.
 tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
 hf-hub = { version = "0.4", default-features = false, features = ["tokio"] }
-cortexkit-role-tool-provider = "=0.15.31"
+cortexkit-role-tool-provider = "=0.15.33"
 cortexkit-role-llm-runner = "=0.10.9"
-cortexkit-role-tool-display = "=0.1.16"
+cortexkit-role-tool-display = "=0.1.17"
 cortexkit-doctor = "=0.4.2"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 jsonschema = { version = "0.33", default-features = false }
-subc-protocol = "=0.39.3"
-subc-transport = "=0.19.0"
-subc-client-rs = ">=0.47.3, <0.48"
+subc-protocol = "=0.40.0"
+subc-transport = "=0.20.0"
+subc-client-rs = ">=0.49.1, <0.50"
 # The one reader of the daemon's launch nonce (pipe first, environment copy
 # second). subc-client-rs reads through the same cached accessor, so this pin
 # must match the version subc-client-rs depends on.
-subc-os = { version = "=0.1.61", features = ["tokio"] }
+subc-os = { version = "=0.1.63", features = ["tokio"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -239,8 +244,8 @@ aft-db = { path = "../aft-db", version = "0.71.0", features = ["test-support"] }
 aft-parse = { path = "../aft-parse", version = "0.71.0", features = ["test-support"] }
 cortexkit-test-support = "=0.1.14"
 graphql-parser = "0.4.1"
-cortexkit-role-tool-provider-conformance = "=0.15.35"
-cortexkit-role-tool-provider = { version = "=0.15.31", features = ["test-vectors"] }
+cortexkit-role-tool-provider-conformance = "=0.15.37"
+cortexkit-role-tool-provider = { version = "=0.15.33", features = ["test-vectors"] }
 cortexkit-role-agent-data = { version = "=0.4.2", features = ["test-vectors"] }
 cortexkit-role-harness = "=0.1.0"
 cortexkit-doctor-conformance = "=0.4.2"
@@ -250,6 +255,6 @@ tempfile = "3"
 filetime = "0.2"
 
 [target.'cfg(unix)'.dev-dependencies]
-subc-daemon = "=0.56.3"
+subc-daemon = "=0.59.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
