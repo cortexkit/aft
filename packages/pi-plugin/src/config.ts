@@ -4,12 +4,12 @@ import { isAbsolute, resolve } from "node:path";
 import {
   type AftConfigFileMigrationResult,
   CALLGRAPH_CHUNK_KEY,
-  type CacheDirChoice,
   CARD_CHECK_VALUES,
+  type CacheDirChoice,
   type CardCheck,
-  cardCheckDropReason,
   ConfigRejectedError,
   type ConfigTier,
+  cardCheckDropReason,
   DATA_LAYER_RETIRED_PATHS,
   DEFAULT_DISABLED_TOOLS,
   DEFAULT_OUTSIDE_PROJECT,
@@ -18,6 +18,7 @@ import {
   DEFAULT_WORKER_WAIT_MAX_MS,
   deliverMigrationNoticeOnce,
   dropProjectFiltersOverride,
+  dropSandboxEscapeOverride,
   hasMalformedCacheDirChoice,
   hasPendingWindowsUserConfigMove,
   IDLE_CHECKOUT_HOURS_MAX,
@@ -51,7 +52,9 @@ import {
   resolveIndexes,
   resolveLegacyAftConfigSources,
   resolveProjectConfigReadPath,
+  SANDBOX_ESCAPE_VALUES,
   SANDBOX_MODES,
+  type SandboxEscape,
   type SandboxMode,
   semanticCostNotice,
   sortedUnique,
@@ -363,6 +366,8 @@ export interface ConfigureExperimentalOverrides {
 
 /** Sandbox settings for first-party Pi processes. */
 export interface SandboxConfig {
+  /** Escape approval policy. Only the top level of the user config can set it. */
+  escape?: SandboxEscape;
   /** Defaults to standard for sessions authenticated as Alfonso workers; other sessions use off. */
   profile?: { worker?: SandboxMode; head?: SandboxMode };
   /** Additional absolute directories where sandboxed commands may write. User config only. */
@@ -993,6 +998,7 @@ const ShellEnvProviderSchema = z
 const ShellConfigSchema = z.object({ env_provider: ShellEnvProviderSchema.optional() }).strict();
 
 const SandboxConfigSchema = z.object({
+  escape: z.enum(SANDBOX_ESCAPE_VALUES).optional(),
   profile: z
     .object({
       worker: z.enum(SANDBOX_MODES).optional(),
@@ -1292,7 +1298,15 @@ function applyActiveHarnessOverride(config: AftConfig, trusted: boolean): AftCon
   else merged.idle = idle;
   // Apply harness values over this file's base values. Project-versus-user
   // hardening happens later in mergeConfigs, after both files' harnesses are applied.
-  merged.sandbox = mergeSandboxConfig(base.sandbox, override.sandbox, true);
+  const sandboxOverride = override.sandbox && { ...override.sandbox };
+  const escapeReason = dropSandboxEscapeOverride(
+    sandboxOverride,
+    trusted ? "user_harness" : "project",
+  );
+  if (escapeReason) {
+    warn(`Ignoring harnesses.${ACTIVE_HARNESS}.sandbox.escape (${escapeReason})`);
+  }
+  merged.sandbox = mergeSandboxConfig(base.sandbox, sandboxOverride, true);
   if (!trusted && override.sandbox?.write_allow !== undefined) {
     // Retain the attempted grant until the project-tier warning names it.
     merged.sandbox = { ...merged.sandbox, write_allow: override.sandbox.write_allow };
@@ -2611,6 +2625,10 @@ export function loadAftConfig(projectDirectory: string): AftConfig {
 
   const projectConfig = loadConfigFromPath(projectConfigPath, "project");
   if (projectConfig) {
+    const escapeReason = dropSandboxEscapeOverride(projectConfig.sandbox, "project");
+    if (escapeReason) {
+      warn(`Ignoring sandbox.escape from project config ${projectConfigPath} (${escapeReason})`);
+    }
     const cardCheckReason = cardCheckDropReason(projectConfig.approvals, "project");
     if (cardCheckReason) {
       warn(

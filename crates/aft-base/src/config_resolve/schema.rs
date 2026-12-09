@@ -74,8 +74,13 @@ pub fn editor_schema() -> Value {
     let card_check = &mut approvals["properties"]["card_check"];
     card_check["title"] = json!("Approval card check");
     card_check["default"] = json!(crate::config::CardCheck::default());
+    let sandbox = fields.get_mut("sandbox").expect("sandbox schema");
+    sandbox["title"] = json!("Command sandbox");
+    let escape = &mut sandbox["properties"]["escape"];
+    escape["title"] = json!("Sandbox escape");
+    escape["default"] = json!(crate::config::SandboxEscape::default());
     // Only the active harness is interpreted as settings. Keep the other
-    // blocks opaque while showing the same suggestions as the base settings.
+    // blocks opaque and omit top-level-only keys from harness suggestions.
     let mut harness_fields = fields.clone();
     harness_fields.remove("harnesses");
     harness_fields.retain(|name, _| name != "approvals");
@@ -83,6 +88,10 @@ pub fn editor_schema() -> Value {
         .as_object_mut()
         .expect("bash override fields")
         .remove("project_filters");
+    harness_fields["sandbox"]["properties"]
+        .as_object_mut()
+        .expect("sandbox override fields")
+        .remove("escape");
     fields.get_mut("harnesses").expect("harness schema")["additionalProperties"] = json!({
         "properties": harness_fields,
     });
@@ -184,6 +193,24 @@ mod tests {
         for key in parser_fields {
             assert!(schema_fields.contains_key(key), "missing {key}");
         }
+    }
+
+    #[test]
+    fn config_schema_suggests_sandbox_escape_only_at_top_level() {
+        let schema = editor_schema();
+        let sandbox = &schema["properties"]["sandbox"];
+        assert_eq!(sandbox["title"], "Command sandbox");
+        let escape = &sandbox["properties"]["escape"];
+        assert_eq!(escape["title"], "Sandbox escape");
+        assert_eq!(escape["enum"], json!(["allow", "ask"]));
+        assert_eq!(escape["default"], "ask");
+
+        let harness = schema
+            .pointer("/properties/harnesses/additionalProperties/properties/sandbox/properties")
+            .and_then(Value::as_object)
+            .expect("harness sandbox properties");
+        assert!(harness.contains_key("profile"));
+        assert!(!harness.contains_key("escape"));
     }
 
     fn annotations<'a>(

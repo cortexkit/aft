@@ -192,6 +192,8 @@ Plain Pi only: ask before an AFT tool reaches a path outside the project. On (de
 
 ## sandbox
 
+**Command sandbox.** Choose how strictly AFT limits what agent shell commands can read and write.
+
 Verified Alfonso worker shells default to `standard`. Other sessions default to `off`. Untrusted routes always use `strict`.
 
 ## sandbox.profile
@@ -205,6 +207,12 @@ Additional absolute writable directories. User-scoped only; project config canno
 ## sandbox.read_deny
 
 Additional absolute paths sandboxed commands may not read. Project config may add deny entries but cannot remove user or built-in entries.
+
+## sandbox.escape
+
+**Sandbox escape.** Choose whether a sandboxed main agent needs your approval to run a command outside its sandbox. This setting does not apply to workers. Default: `ask`.
+
+Values: `allow`, `ask`. This setting must be at the top level of the user settings file. Changes apply without restarting.
 
 ## approvals
 

@@ -13,7 +13,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveCardCheck } from "../packages/aft-bridge/src/settings-shape.ts";
+import { resolveCardCheck, resolveSandboxEscape } from "../packages/aft-bridge/src/settings-shape.ts";
 import {
   ConfigRejectedError,
   loadAftConfig as loadOpenCodeAftConfig,
@@ -40,6 +40,7 @@ interface ParityCase {
   user?: TierContent;
   project?: TierContent;
   compareCardCheck?: "explicit" | "default";
+  compareSandboxEscape?: "explicit" | "default";
   // Only for a user file whose retired boolean is rewritten by the binary.
   binaryOutsideProject?: "refuse";
 }
@@ -152,6 +153,16 @@ function captureCase(caseDef: ParityCase, savedOpencodeConfigDir: string | undef
         expected = sortKeysDeep({
           ...expected,
           approvals: { card_check: resolveCardCheck(merged.approvals) },
+        }) as Record<string, unknown>;
+      }
+      if (caseDef.compareSandboxEscape) {
+        const present = merged.sandbox?.escape !== undefined;
+        if (present !== (caseDef.compareSandboxEscape === "explicit")) {
+          throw new Error(`${caseDef.name}: unexpected presence of sandbox.escape (${present})`);
+        }
+        expected = sortKeysDeep({
+          ...expected,
+          sandbox: { ...merged.sandbox, escape: resolveSandboxEscape(merged.sandbox) },
         }) as Record<string, unknown>;
       }
       if (caseDef.binaryOutsideProject) {
@@ -410,6 +421,44 @@ const CASES: ParityCase[] = [
       name: `approvals_card_check_invalid_${harness}`,
       harness,
       user: { approvals: { card_check: "unknown" } },
+    },
+  ]),
+  ...(["opencode", "pi"] as const).flatMap((harness) => [
+    {
+      name: `sandbox_escape_user_base_${harness}`,
+      harness,
+      compareSandboxEscape: "explicit",
+      user: {
+        sandbox: { escape: "allow", profile: { worker: "standard" } },
+        harnesses: { [harness]: { sandbox: { escape: "ask", profile: { head: "strict" } } } },
+      },
+      project: { sandbox: { escape: "ask" } },
+    },
+    {
+      name: `sandbox_escape_drop_overrides_${harness}`,
+      harness,
+      compareSandboxEscape: "default",
+      user: { harnesses: { [harness]: { sandbox: { escape: "allow" } } } },
+      project: {
+        sandbox: { escape: "allow" },
+        harnesses: { [harness]: { sandbox: { escape: "allow", profile: { worker: "strict" } } } },
+      },
+    },
+    {
+      name: `sandbox_escape_ask_${harness}`,
+      harness,
+      compareSandboxEscape: "explicit",
+      user: { sandbox: { escape: "ask" } },
+    },
+    {
+      name: `sandbox_escape_invalid_${harness}`,
+      harness,
+      user: { sandbox: { escape: "unknown" } },
+    },
+    {
+      name: `sandbox_escape_invalid_harness_${harness}`,
+      harness,
+      user: { harnesses: { [harness]: { sandbox: { escape: "unknown" } } } },
     },
   ]),
   { name: "privacy_user_on_project_off", user: { bash: { disclaim_privacy: true } }, project: { bash: { disclaim_privacy: false } } },

@@ -37,6 +37,8 @@ import {
   DEFAULT_PROJECT_FILTERS,
   type OutsideProject,
   resolveCardCheck,
+  resolveSandboxEscape,
+  type SandboxEscape,
 } from "../settings-shape.js";
 
 type TestConfig = {
@@ -45,6 +47,7 @@ type TestConfig = {
   lsp?: { idle_minutes?: number | "never"; max_servers?: number; worker_rust_analyzers?: number };
   file_access?: { outside_project?: OutsideProject };
   approvals?: { card_check?: CardCheck };
+  sandbox?: { escape?: SandboxEscape; profile?: { head: "strict" | "standard" } };
   disabled_tools?: string[];
   bash?: boolean | Record<string, unknown>;
   inspect?: Record<string, unknown>;
@@ -201,6 +204,22 @@ describe("applyLiveConfigKeys", () => {
     const reset = applyLiveConfigKeys(enabled.config, current, KEYS);
     expect(reset.applied).toEqual(["bash.project_filters"]);
     expect(reset.config.bash).toMatchObject({ compress: false, project_filters: "trusted_only" });
+  });
+
+  test("sandbox.escape applies live without changing the sandbox profile", () => {
+    const current: TestConfig = { sandbox: { profile: { head: "strict" } } };
+    const next: TestConfig = { sandbox: { escape: "allow", profile: { head: "standard" } } };
+
+    const updated = applyLiveConfigKeys(current, next, KEYS);
+    expect(updated.applied).toEqual(["sandbox.escape"]);
+    expect(updated.deferred).toEqual(["sandbox.profile.head"]);
+    expect(updated.config.sandbox).toEqual({ escape: "allow", profile: { head: "strict" } });
+    expect(current.sandbox?.escape).toBeUndefined();
+
+    const reset = applyLiveConfigKeys(updated.config, current, KEYS);
+    expect(reset.applied).toEqual(["sandbox.escape"]);
+    expect(reset.config.sandbox).toEqual({ profile: { head: "strict" } });
+    expect(resolveSandboxEscape(reset.config.sandbox)).toBe("ask");
   });
 
   test("a live bash key keeps every other bash setting as loaded", () => {

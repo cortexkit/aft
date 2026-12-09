@@ -24,6 +24,24 @@ export function cardCheckDropReason(
   return tier === "user_harness" ? TOP_LEVEL_ONLY_CONFIG_REASON : USER_ONLY_CONFIG_REASON;
 }
 
+export const SANDBOX_ESCAPE_VALUES = ["allow", "ask"] as const;
+export type SandboxEscape = (typeof SANDBOX_ESCAPE_VALUES)[number];
+export const DEFAULT_SANDBOX_ESCAPE: SandboxEscape = "ask";
+
+export function resolveSandboxEscape(sandbox?: { escape?: SandboxEscape }): SandboxEscape {
+  return sandbox?.escape ?? DEFAULT_SANDBOX_ESCAPE;
+}
+
+/** Strip the escape setting without dropping the sandbox override's other fields. */
+export function dropSandboxEscapeOverride(
+  sandbox: { escape?: SandboxEscape } | undefined,
+  tier: "project" | "user_harness",
+): string | undefined {
+  if (sandbox?.escape === undefined) return undefined;
+  delete sandbox.escape;
+  return tier === "user_harness" ? TOP_LEVEL_ONLY_CONFIG_REASON : USER_ONLY_CONFIG_REASON;
+}
+
 export const PROJECT_FILTERS_VALUES = ["always", "trusted_only"] as const;
 export type ProjectFilters = (typeof PROJECT_FILTERS_VALUES)[number];
 export const DEFAULT_PROJECT_FILTERS: ProjectFilters = "trusted_only";

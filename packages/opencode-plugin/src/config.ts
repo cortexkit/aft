@@ -4,11 +4,11 @@ import { isAbsolute, parse as parsePath, resolve as resolvePath } from "node:pat
 import {
   type AftConfigFileMigrationResult,
   CALLGRAPH_CHUNK_KEY,
-  type CacheDirChoice,
   CARD_CHECK_VALUES,
-  cardCheckDropReason,
+  type CacheDirChoice,
   ConfigRejectedError,
   type ConfigTier,
+  cardCheckDropReason,
   DATA_LAYER_RETIRED_PATHS,
   DEFAULT_DISABLED_TOOLS,
   DEFAULT_OUTSIDE_PROJECT,
@@ -17,6 +17,7 @@ import {
   DEFAULT_WORKER_WAIT_MAX_MS,
   deliverMigrationNoticeOnce,
   dropProjectFiltersOverride,
+  dropSandboxEscapeOverride,
   hasMalformedCacheDirChoice,
   hasPendingWindowsUserConfigMove,
   IDLE_CHECKOUT_HOURS_MAX,
@@ -48,6 +49,7 @@ import {
   resolveIndexes,
   resolveLegacyAftConfigSources,
   resolveProjectConfigReadPath,
+  SANDBOX_ESCAPE_VALUES,
   SANDBOX_MODES,
   semanticCostNotice,
   sortedUnique,
@@ -465,6 +467,7 @@ const ShellEnvProviderSchema = z
 const ShellConfigSchema = z.object({ env_provider: ShellEnvProviderSchema.optional() }).strict();
 
 const SandboxConfigSchema = z.object({
+  escape: z.enum(SANDBOX_ESCAPE_VALUES).optional(),
   /** Project overrides may only harden a role's user-selected profile. */
   profile: z
     .object({
@@ -947,7 +950,15 @@ function applyActiveHarnessOverride(config: AftConfig, trusted: boolean): AftCon
   else merged.idle = idle;
   // Apply harness values over this file's base values. Project-versus-user
   // hardening happens later in mergeConfigs, after both files' harnesses are applied.
-  merged.sandbox = mergeSandboxConfig(base.sandbox, override.sandbox, true);
+  const sandboxOverride = override.sandbox && { ...override.sandbox };
+  const escapeReason = dropSandboxEscapeOverride(
+    sandboxOverride,
+    trusted ? "user_harness" : "project",
+  );
+  if (escapeReason) {
+    warn(`Ignoring harnesses.${ACTIVE_HARNESS}.sandbox.escape (${escapeReason})`);
+  }
+  merged.sandbox = mergeSandboxConfig(base.sandbox, sandboxOverride, true);
   if (!trusted && override.sandbox?.write_allow !== undefined) {
     // Retain the attempted grant until the project-tier warning names it.
     merged.sandbox = { ...merged.sandbox, write_allow: override.sandbox.write_allow };
@@ -2561,6 +2572,10 @@ export function loadAftConfig(projectDirectory: string): AftConfig {
   // Override with project config
   const projectConfig = loadConfigFromPath(projectConfigPath, "project");
   if (projectConfig) {
+    const escapeReason = dropSandboxEscapeOverride(projectConfig.sandbox, "project");
+    if (escapeReason) {
+      warn(`Ignoring sandbox.escape from project config ${projectConfigPath} (${escapeReason})`);
+    }
     const cardCheckReason = cardCheckDropReason(projectConfig.approvals, "project");
     if (cardCheckReason) {
       warn(

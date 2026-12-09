@@ -10,6 +10,7 @@ import {
   DATA_LAYER_RETIRED_PATHS,
   dropProjectFiltersOverride,
   dropRemovedDataLayerKeys,
+  dropSandboxEscapeOverride,
   getRunningRelease,
   LEGACY_TOOL_ALIASES,
   legacyConfigNoticeMessage,
@@ -22,6 +23,7 @@ import {
   RETIRED_HANG_THRESHOLD_NOTE,
   removedConfigKeyErrors,
   resolveCardCheck,
+  resolveSandboxEscape,
   retiredIdleCheckoutHours,
   retiredIdleCheckoutHoursNote,
   SEMANTIC_COST_NOTICE,
@@ -66,6 +68,20 @@ test("bash.project_filters overrides drop only the filter policy and report why"
     expect(dropProjectFiltersOverride(bash, tier)).toBe(reason);
     expect(bash).toEqual({ compress: false });
     expect(dropProjectFiltersOverride(bash, tier)).toBeUndefined();
+  }
+});
+
+test("sandbox.escape overrides drop only the escape policy and report why", () => {
+  for (const [tier, reason] of [
+    ["user_harness", "This setting must be at the top level of the user settings file."],
+    ["project", "security: this setting only honors user-level config and project values are ignored"],
+  ] as const) {
+    const sandbox = { escape: "allow" as const, profile: { head: "strict" } };
+    expect(resolveSandboxEscape(sandbox)).toBe("allow");
+    expect(dropSandboxEscapeOverride(sandbox, tier)).toBe(reason);
+    expect(sandbox).toEqual({ profile: { head: "strict" } });
+    expect(resolveSandboxEscape(sandbox)).toBe("ask");
+    expect(dropSandboxEscapeOverride(sandbox, tier)).toBeUndefined();
   }
 });
 

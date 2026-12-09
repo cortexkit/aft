@@ -17,14 +17,16 @@ import { createRequire } from "node:module";
 import { isOutsideProject, translateSettingsShape } from "./settings-shape.js";
 
 export {
-  type CacheDirChoice,
   CARD_CHECK_VALUES,
+  type CacheDirChoice,
   type CardCheck,
   cardCheckDropReason,
   DEFAULT_CARD_CHECK,
   DEFAULT_OUTSIDE_PROJECT,
   DEFAULT_PROJECT_FILTERS,
+  DEFAULT_SANDBOX_ESCAPE,
   dropProjectFiltersOverride,
+  dropSandboxEscapeOverride,
   hasMalformedCacheDirChoice,
   isCacheDirChoice,
   mergeHarnessFileAccess,
@@ -34,6 +36,9 @@ export {
   PROJECT_FILTERS_VALUES,
   type ProjectFilters,
   resolveCardCheck,
+  resolveSandboxEscape,
+  SANDBOX_ESCAPE_VALUES,
+  type SandboxEscape,
   USER_ONLY_CONFIG_REASON,
 } from "./settings-shape.js";
 
