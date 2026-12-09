@@ -318,7 +318,7 @@ fn effective_wait_ms(
                 }
                 None => {
                     return Err(format!(
-                        "timeoutMs must be an integer from 1 to {max} (bash.watch_sync_max_ms)"
+                        "timeoutMs must be an integer from 1 to {max}; omit it if you do not need a specific duration."
                     ))
                 }
             }
@@ -1159,7 +1159,7 @@ impl WatchJob {
         let mut text = format!("Task {}: {status}{exit}{duration}", self.task_id);
         // Only a primary's watch is bounded by the configured cap.
         let cap_note = if !self.worker && waited.limit_ms >= self.primary_cap_ms {
-            ", the bash.watch_sync_max_ms cap"
+            ", the session wait limit"
         } else {
             ""
         };
@@ -1586,7 +1586,7 @@ mod tests {
             text.contains("Still running after 120009ms of waiting"),
             "{text}"
         );
-        assert!(text.contains("the bash.watch_sync_max_ms cap"), "{text}");
+        assert!(text.contains("the session wait limit"), "{text}");
         assert!(!text.contains("without match"), "{text}");
         assert!(
             text.ends_with(snapshot.remote_phase_note.as_deref().unwrap()),
@@ -2481,9 +2481,8 @@ mod tests {
         );
         assert_eq!(limit(json!({}), false), Ok(30_000));
         assert_eq!(limit(json!({"timeout_ms": 90_000}), false), Ok(90_000));
-        assert!(limit(json!({"timeout_ms": 200_000}), false)
-            .unwrap_err()
-            .contains("bash.watch_sync_max_ms"));
+        assert_eq!(limit(json!({"timeout_ms": 200_000}), false).unwrap_err(),
+            "timeoutMs must be an integer from 1 to 120000; omit it if you do not need a specific duration.");
         assert!(limit(json!({"timeout_ms": 0}), true).is_err());
         assert!(limit(json!({"timeout_ms": 1_800_001}), true).is_err());
     }
@@ -2500,9 +2499,8 @@ mod tests {
                 let explicit = params(json!({"background":background,"timeout_ms":cap}));
                 assert_eq!(effective_wait_ms(&explicit, false, 3_600_000, cap), Ok(cap));
                 let too_long = params(json!({"background":background,"timeout_ms":cap+1}));
-                assert!(effective_wait_ms(&too_long, false, 3_600_000, cap)
-                    .unwrap_err()
-                    .contains("bash.watch_sync_max_ms"));
+                assert_eq!(effective_wait_ms(&too_long, false, 3_600_000, cap).unwrap_err(),
+                    format!("timeoutMs must be an integer from 1 to {cap}; omit it if you do not need a specific duration."));
             }
         }
     }

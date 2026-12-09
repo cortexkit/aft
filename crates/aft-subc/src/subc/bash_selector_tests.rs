@@ -827,13 +827,13 @@ async fn v1_bash_wait_limit_case(worker: bool) {
         elapsed >= Duration::from_millis(800) && elapsed < Duration::from_secs(15),
         "{elapsed:?}"
     );
-    assert!(
-        response.data["output"]
-            .as_str()
-            .unwrap()
-            .contains("was not killed"),
-        "{response:?}"
-    );
+    let task_id = response.data["task_id"].as_str().unwrap();
+    let output = response.data["output"].as_str().unwrap();
+    if worker {
+        assert!(output.starts_with(&format!("The command is still running after 1s, so it now runs in the background as {task_id}; it was not killed. Its result reaches you when it ends, even after you end your turn.")), "{response:?}");
+    } else {
+        assert!(output.starts_with(&format!("The wait ended; the command is still running in the background as {task_id}. A completion notice will bring the result.")), "{response:?}");
+    }
     assert!(
         response.data["output"]
             .as_str()

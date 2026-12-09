@@ -1226,9 +1226,7 @@ impl DiagnosticsCollection {
                     ServerAttemptResult::BinaryNotInstalled { .. }
                 )
             {
-                // Both plugins register this package in their npm auto-install
-                // table. The CLI has a doctor, not an `lsp install` command.
-                reason.push_str("; AFT plugins auto-install dockerfile-language-server-nodejs with lsp.auto_install enabled (user config) into <AFT cache>/lsp-packages/dockerfile-language-server-nodejs/node_modules/.bin; diagnose with `npx @cortexkit/aft doctor lsp <file>`");
+                reason.push_str(". Dockerfile diagnostics are unavailable. Ask the person to set up the Dockerfile language server.");
             }
             self.producer_failures_by_key
                 .entry(failure.server_key.clone())
@@ -2987,7 +2985,7 @@ mod payload_count_tests {
     }
 
     #[test]
-    fn inspect_noise_missing_docker_server_names_files_and_install_path() {
+    fn inspect_noise_missing_docker_server_names_files_and_next_step() {
         let temp = tempfile::tempdir().expect("tempdir");
         let project = crate::path_identity::canonicalize_normalized(temp.path());
         std::fs::create_dir_all(project.join("images")).unwrap();
@@ -3042,17 +3040,7 @@ mod payload_count_tests {
             serde_json::json!(["images/app.dockerfile", "images/base.dockerfile"])
         );
         let reason = gap["reason"].as_str().unwrap();
-        assert!(reason.contains("docker-language-server"), "{reason}");
-        assert!(reason.contains("docker-langserver"), "{reason}");
-        assert!(reason.contains("is unavailable"), "{reason}");
-        assert!(
-            reason.contains("dockerfile-language-server-nodejs"),
-            "{reason}"
-        );
-        assert!(
-            reason.contains("lsp-packages/dockerfile-language-server-nodejs/node_modules/.bin"),
-            "{reason}"
-        );
+        assert_eq!(reason, "docker-language-server or docker-langserver is unavailable. Dockerfile diagnostics are unavailable. Ask the person to set up the Dockerfile language server.");
         let scope = JobScope::from_roots(&project, vec![project.join("images/app.dockerfile")]);
         let scoped = run(&scope, true);
         assert_eq!(scoped["complete"], false);

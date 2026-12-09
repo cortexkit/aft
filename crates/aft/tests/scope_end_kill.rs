@@ -558,7 +558,7 @@ impl Daemon {
         assert_eq!(
             body(&reply),
             json!({
-                "content":[{"type":"text","text":"sandbox profile strict is not enforced on Windows; select sandbox.profile off or run on macOS/Linux"}],
+                "content":[{"type":"text","text":"This sandbox cannot run on Windows. Use a Linux or macOS runner, or ask the person to authorize another environment."}],
                 "isError":true
             })
         );
@@ -963,12 +963,8 @@ async fn first_party_worker_bash_runs_with_default_relaxed_and_reports_unenforce
         assert!(output.contains("relaxed-worker-ran"), "{output}");
         assert!(
             output.contains(
-                "profile=standard unenforced=[all filesystem read/write denies,operator gh fence: unenforced]"
+                "Windows cannot enforce the requested shell protections here, so this command ran with the user's full rights. Use an environment that can enforce them, or ask the person how to proceed."
             ),
-            "{output}"
-        );
-        assert!(
-            output.contains("command runs with full user rights"),
             "{output}"
         );
     }

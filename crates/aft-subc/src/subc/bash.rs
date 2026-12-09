@@ -574,7 +574,7 @@ mod frame_loop_lock_tests {
                 None,
                 1,
                 false,
-                false,
+                WaitLimitCaller::Primary,
                 None,
                 Some((Instant::now(), 0)),
                 crate::subc_format::FormatContext::default(),
@@ -898,20 +898,33 @@ mod default_kill_tests {
         assert_eq!(deferred_wait_limit(true, Some(45_000)).await, 45_000);
     }
 
-    /// The pre-built cap handoff the deadline path answers with carries
-    /// the caller's role into the wait-limit text.
+    const CAP_HANDOFF_CASES: [(WaitLimitCaller, &str); 3] = [
+        (
+            WaitLimitCaller::Primary,
+            "A completion notice will bring the result.",
+        ),
+        (
+            WaitLimitCaller::PluginWorker,
+            "It won't wake you when it finishes. Wait for it again to keep waiting",
+        ),
+        (
+            WaitLimitCaller::RunnerWorker,
+            "Its result reaches you when it ends, even after you end your turn.",
+        ),
+    ];
+
     #[test]
-    fn blocking_cap_handoff_is_worded_per_role() {
+    fn blocking_cap_handoff_is_worded_for_the_caller() {
         let (_dir, ctx, task) = crate::tools_test_support::wait_fixture(None);
-        for worker_session in [true, false] {
+        for (caller, guidance) in CAP_HANDOFF_CASES {
             let response = blocking_cap_handoff_response(
                 ctx.bash_background(),
                 task.task_id(),
                 task.session_id(),
                 "cap-handoff",
                 1_800_000,
-                worker_session,
-                worker_session,
+                caller,
+                caller.is_worker(),
             );
             assert!(response.success, "{response:?}");
             assert_eq!(
@@ -923,40 +936,23 @@ mod default_kill_tests {
             let output = response.data["output"]
                 .as_str()
                 .expect("cap handoff has output");
-            if worker_session {
-                assert!(
-                    output.contains("It won't wake you when it finishes"),
-                    "worker cap handoff keeps the no-wake wording: {output}"
-                );
-                assert!(!output.contains("completion reminder"), "{output}");
-            } else {
-                assert!(
-                    !output.contains("won't wake you"),
-                    "main-session cap handoff must not say the task won't wake it: {output}"
-                );
-                assert!(
-                    output.contains("A completion reminder will be delivered automatically when it finishes; don't poll bash_status."),
-                    "main-session cap handoff must promise the reminder: {output}"
-                );
-            }
+            assert_cap_handoff_guidance(output, guidance);
         }
     }
 
-    /// The startup-deadline cap handoff carries the caller's role into the
-    /// wait-limit text.
     #[test]
-    fn startup_deadline_cap_handoff_is_worded_per_role() {
+    fn startup_deadline_cap_handoff_is_worded_for_the_caller() {
         let executor = Executor::new();
         let (_dir, root) = super::super::test_support::test_root("bash-startup-cap-role");
-        for worker_session in [true, false] {
+        for (caller, guidance) in CAP_HANDOFF_CASES {
             let response = startup_deadline_response(
                 "deadline-cap",
                 &crate::bash_background::StartupOutcome::Task("bash-deadline-cap".into()),
                 200,
                 Some(1_800_000),
                 false,
-                worker_session,
-                worker_session,
+                caller,
+                caller.is_worker(),
                 &executor,
                 &root,
                 &JobCancellation::new(),
@@ -967,23 +963,15 @@ mod default_kill_tests {
             let output = response.data["output"]
                 .as_str()
                 .expect("cap handoff has output");
-            if worker_session {
-                assert!(
-                    output.contains("It won't wake you when it finishes"),
-                    "worker cap handoff keeps the no-wake wording: {output}"
-                );
-                assert!(!output.contains("completion reminder"), "{output}");
-            } else {
-                assert!(
-                    !output.contains("won't wake you"),
-                    "main-session cap handoff must not say the task won't wake it: {output}"
-                );
-                assert!(
-                    output.contains("A completion reminder will be delivered automatically when it finishes; don't poll bash_status."),
-                    "main-session cap handoff must promise the reminder: {output}"
-                );
-            }
+            assert_cap_handoff_guidance(output, guidance);
         }
+    }
+
+    fn assert_cap_handoff_guidance(output: &str, expected: &str) {
+        for (_, guidance) in CAP_HANDOFF_CASES {
+            assert_eq!(output.contains(guidance), guidance == expected, "{output}");
+        }
+        assert!(!output.contains("bash.worker_wait_max_ms"), "{output}");
     }
 }
 
@@ -1539,7 +1527,9 @@ fn bash_background_launch_response(
 // acknowledgement wait at one minute, charged from receipt against any shorter
 // command timeout rather than appended to the caller's existing budget.
 const REMOTE_INPUT_CAPTURE_WAIT: Duration = Duration::from_secs(60);
-use crate::commands::bash_orchestrate::{with_capture_warning, REMOTE_INPUT_CAPTURE_WARNING};
+use crate::commands::bash_orchestrate::{
+    with_capture_warning, WaitLimitCaller, REMOTE_INPUT_CAPTURE_WARNING,
+};
 
 /// The message of the `detached` error that a call the server completes
 /// (a tool-provider v1 route) gets when AFT restarts while the call is held.
@@ -2192,6 +2182,17 @@ pub(super) fn submit_deferred_bash(
         .and_then(|identity| identity.run_owner.as_ref())
         .and_then(|owner| owner.task_identity.clone())
         .or_else(|| crate::bash_background::TaskIdentity::from_principal(&spawn_principal));
+    let wait_limit_caller = WaitLimitCaller::new(
+        worker_session,
+        secret_identity.as_ref().map_or_else(
+            || {
+                task_identity
+                    .as_ref()
+                    .is_some_and(super::runner_notices::is_runner)
+            },
+            super::runner_notices::runner_route,
+        ),
+    );
     let program_call = secret_identity
         .as_ref()
         .is_some_and(|identity| identity.run_owner.is_some());
@@ -2962,7 +2963,7 @@ pub(super) fn submit_deferred_bash(
                             &session_for_spawn,
                             &request_id_for_spawn,
                             cap,
-                            worker_session,
+                            wait_limit_caller,
                             format_context_for_spawn
                                 .bash_watch_available
                                 .unwrap_or(worker_session),
@@ -3115,7 +3116,7 @@ pub(super) fn submit_deferred_bash(
                     Some(response) => response,
                     None => {
                         let startup_steps = receipt.startup_step_snapshot();
-                        let response = startup_deadline_response(&request_id, &outcome, startup_window, blocking_cap_ms, owns_command, worker_session, format_context.bash_watch_available.unwrap_or(worker_session), &executor, &root_for_task, &spawn_cancel, admitted.load(Ordering::Relaxed), startup_steps.current());
+                        let response = startup_deadline_response(&request_id, &outcome, startup_window, blocking_cap_ms, owns_command, wait_limit_caller, format_context.bash_watch_available.unwrap_or(worker_session), &executor, &root_for_task, &spawn_cancel, admitted.load(Ordering::Relaxed), startup_steps.current());
                         capture_target = register_capture_target(&response);
                         let response = if blocking_intent && capture_deadline.is_some() {
                             if let Some(task_id) = response.data["task_id"].as_str().map(str::to_owned) {
@@ -3470,7 +3471,7 @@ pub(super) fn submit_deferred_bash(
                     timeout,
                     wait_window_ms,
                     detach_on_user_message,
-                    worker_session,
+                    wait_limit_caller,
                     worker_cap_ms,
                     remote_handback,
                     format_context,
@@ -3712,23 +3713,21 @@ mod suspend_deadline_tests {
 /// first: the command keeps running in the background under its task id. It is
 /// built up front so the deadline path needs no task lock; the wait-limit
 /// text is built without reading output so the reply says the output was not
-/// read instead of claiming there is none. Worded per role like the other
-/// hand-offs: a delegated worker (`worker_session`) is told the task won't
-/// wake it, a primary session is promised the automatic completion reminder.
+/// read instead of claiming there is none.
 fn blocking_cap_handoff_response(
     registry: &crate::bash_background::BgTaskRegistry,
     task_id: &str,
     session_id: &str,
     request_id: &str,
     cap: u64,
-    worker_session: bool,
+    wait_limit_caller: WaitLimitCaller,
     bash_watch_available: bool,
 ) -> Response {
     let kill_note = crate::commands::bash_orchestrate::kill_deadline_note(
         registry,
         task_id,
         session_id,
-        worker_session,
+        wait_limit_caller.is_worker(),
     );
     Response::success(
         request_id,
@@ -3736,7 +3735,7 @@ fn blocking_cap_handoff_response(
             "output": format!(
                 "{}\nKill deadline recorded at launch (worker waits may extend the default):{kill_note}",
                 crate::commands::bash_orchestrate::format_worker_wait_limit_message(
-                    task_id, cap, cap, None, worker_session, bash_watch_available,
+                    task_id, cap, cap, None, wait_limit_caller, bash_watch_available,
                 ),
             ),
             "duration_ms": cap,
@@ -3779,7 +3778,7 @@ fn startup_deadline_response(
     startup_window: u64,
     blocking_cap_ms: Option<u64>,
     server_completion: bool,
-    worker_session: bool,
+    wait_limit_caller: WaitLimitCaller,
     bash_watch_available: bool,
     executor: &Executor,
     root: &ProjectRootId,
@@ -3793,7 +3792,7 @@ fn startup_deadline_response(
             let cap = blocking_cap_ms.unwrap();
             Response::success(request_id, json!({
                 "output": crate::commands::bash_orchestrate::format_worker_wait_limit_message(
-                    task_id, cap, cap, None, worker_session, bash_watch_available,
+                    task_id, cap, cap, None, wait_limit_caller, bash_watch_available,
                 ),
                 "duration_ms": cap,
                 "task_id": task_id,
@@ -3804,7 +3803,7 @@ fn startup_deadline_response(
             request_id,
             task_id,
             startup_window,
-            worker_session,
+            wait_limit_caller.is_worker(),
             bash_watch_available,
         ),
         // A server-owned call is never handed off: once this reply goes out,
@@ -3917,7 +3916,7 @@ async fn run_deferred_bash_wait(
     timeout: Option<u64>,
     wait_window_ms: u64,
     detach_on_user_message: bool,
-    worker_session: bool,
+    wait_limit_caller: WaitLimitCaller,
     worker_cap_ms: Option<u64>,
     remote_handback: Option<(Instant, u64)>,
     format_context: crate::subc_format::FormatContext,
@@ -3928,6 +3927,7 @@ async fn run_deferred_bash_wait(
     reply_budget: crate::blocking_wait::ReplyBudget,
     awaited_promotion: Option<AwaitedPromotion>,
 ) {
+    let worker_session = wait_limit_caller.is_worker();
     let run_scoped = cancel.run_scope.is_some();
     let Some(wait_ctx) = executor.actor_context(&root) else {
         if claim.claimed_by_deadline() {
@@ -4499,7 +4499,7 @@ async fn run_deferred_bash_wait(
                             session_id.clone(),
                             timeout,
                             wait_window_ms,
-                            worker_session,
+                            wait_limit_caller,
                             worker_cap_ms.is_some(),
                             format_context.clone(),
                             detach_on_user_message,
@@ -4554,7 +4554,7 @@ async fn submit_bash_promote(
     session_id: String,
     timeout: Option<u64>,
     wait_window_ms: u64,
-    worker_session: bool,
+    wait_limit_caller: WaitLimitCaller,
     capped_worker_wait: bool,
     format_context: crate::subc_format::FormatContext,
     detach_on_user_message: bool,
@@ -4619,10 +4619,10 @@ async fn submit_bash_promote(
                         timeout,
                         wait_window_ms,
                         &request_id_for_promote,
-                        worker_session,
+                        wait_limit_caller,
                         format_context_for_promote
                             .bash_watch_available
-                            .unwrap_or(worker_session),
+                            .unwrap_or(wait_limit_caller.is_worker()),
                         capped_worker_wait,
                     )
                 };
@@ -4908,7 +4908,7 @@ pub(super) async fn committed_startup_reply_for_test(
         500,
         None,
         false,
-        true,
+        WaitLimitCaller::PluginWorker,
         true,
         executor,
         root,
@@ -10456,7 +10456,7 @@ mod grant_path_tests {
                         80,
                         None,
                         false,
-                        false,
+                        WaitLimitCaller::Primary,
                         false,
                         &executor,
                         &root,
@@ -11133,14 +11133,13 @@ mod grant_path_tests {
         let response = done.response_for_test();
         assert!(response.success, "{response:?}");
         assert_eq!(response.data["status"], "running", "{response:?}");
+        let task_id = response.data["task_id"].as_str().unwrap();
         let output = response.data["output"].as_str().unwrap();
-        assert!(output.contains("0.5s"), "{response:?}");
-        assert!(output.contains("wait limit"), "{response:?}");
+        assert!(output.contains("It has run for 0.5s."), "{response:?}");
         assert!(
-            !output.contains("Foreground bash didn't finish"),
+            output.starts_with(&format!("The wait ended; the command is still running in the background as {task_id}. A completion notice will bring the result.")),
             "{response:?}"
         );
-        let task_id = response.data["task_id"].as_str().unwrap();
         assert_eq!(
             wait_for_terminal(&ctx, task_id).await,
             crate::protocol::BgTaskStatus::Completed
@@ -11372,7 +11371,7 @@ mod grant_path_tests {
                 200,
                 None,
                 false,
-                false,
+                WaitLimitCaller::Primary,
                 false,
                 &Executor::new(),
                 &root,
@@ -11696,22 +11695,40 @@ mod grant_path_tests {
                     );
                     continue;
                 }
-                assert!(
-                    result.text.contains("still running after 1.5s"),
-                    "worker={worker_session} {mode}: {}",
-                    result.text
-                );
-                assert!(result.text.contains("it was not killed"), "{}", result.text);
+                if worker_session {
+                    assert!(
+                        result.text.contains("still running after 1.5s"),
+                        "{mode}: {}",
+                        result.text
+                    );
+                    assert!(result.text.contains("it was not killed"), "{}", result.text);
+                } else {
+                    assert!(
+                        result.text.contains(
+                            "The wait ended; the command is still running in the background"
+                        ),
+                        "{mode}: {}",
+                        result.text
+                    );
+                    assert!(
+                        result
+                            .text
+                            .contains("A completion notice will bring the result."),
+                        "{mode}: {}",
+                        result.text
+                    );
+                }
                 assert!(
                     result.text.contains("AFT kills this task at "),
                     "{}",
                     result.text
                 );
-                assert!(
-                    result.text.contains("its default background limit"),
-                    "{}",
-                    result.text
-                );
+                let expected = if worker_session {
+                    "(its current deadline). Keep watching to extend it"
+                } else {
+                    "its default background limit"
+                };
+                assert!(result.text.contains(expected), "{}", result.text);
                 assert!(
                     !result.text.contains("was promoted to background"),
                     "{}",

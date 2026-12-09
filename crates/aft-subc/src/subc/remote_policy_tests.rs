@@ -1013,10 +1013,9 @@ mod catalog_preset_tests {
         let f = fixture(Some("worker"), json!({}), false);
         let answer = check_default(&f, "worker");
         let watch = tool(&answer, "bash_watch").unwrap();
-        assert!(watch["description"]
-            .as_str()
-            .unwrap()
-            .contains("never wakes you"));
+        assert!(watch["description"].as_str().unwrap().contains(
+            "When a background task ends, its result reaches you even if you have ended your turn"
+        ));
         assert_ne!(
             answer["tools"],
             catalog(json!({"preset":"head"}), &f.route, &f.ctx).unwrap()["tools"]
@@ -1487,7 +1486,7 @@ mod catalog_runon_log_tests {
                 false
             )
             .unwrap_err(),
-            "runon is disabled by the user setting remote_exec.enabled"
+            "Remote execution is disabled. Run locally if appropriate, or ask the person to enable remote builds."
         );
         let off_catalog = catalog(json!({"preset":"worker"}), &case.route, &case.ctx).unwrap();
         assert!(

@@ -7012,7 +7012,7 @@ mod fresh_payload_tests {
             ("missing-docker-server", serde_json::json!({
                 "complete": false, "errors": null, "warnings": null, "info": null, "hints": null,
                 "items": [], "by_producer": {}, "gaps": [{"kind": "failed_producer", "producer": "dockerfile", "root": ".",
-                    "reason": "docker-langserver is unavailable; AFT plugins auto-install dockerfile-language-server-nodejs with lsp.auto_install enabled (user config) into <AFT cache>/lsp-packages/dockerfile-language-server-nodejs/node_modules/.bin; diagnose with `npx @cortexkit/aft doctor lsp <file>`",
+                    "reason": "docker-langserver is unavailable. Dockerfile diagnostics are unavailable. Ask the person to set up the Dockerfile language server.",
                     "affected_files": ["images/app.dockerfile", "images/base.dockerfile"]
                 }]
             }), vec![]),

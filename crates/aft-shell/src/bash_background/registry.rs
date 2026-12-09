@@ -16349,11 +16349,11 @@ mod tests {
             (BgMode::Pipes, TaskArtifact::Stderr),
             (BgMode::Pty, TaskArtifact::Pty),
         ] {
-            for (profile, worker, expected) in [
-                (SandboxMode::Credentials, false, "profile=credentials unenforced=[credential floor,sandbox.read_deny]"),
-                (SandboxMode::Credentials, true, "profile=credentials unenforced=[credential floor,sandbox.read_deny,operator gh fence: unenforced]"),
-                (SandboxMode::Standard, false, "profile=standard unenforced=[all filesystem read/write denies]"),
-                (SandboxMode::Standard, true, "profile=standard unenforced=[all filesystem read/write denies,operator gh fence: unenforced]"),
+            for (profile, worker) in [
+                (SandboxMode::Credentials, false),
+                (SandboxMode::Credentials, true),
+                (SandboxMode::Standard, false),
+                (SandboxMode::Standard, true),
             ] {
                 let task = allocate_task_layout(root.path(), "warning-session").unwrap();
                 let handles = TaskIoHandles::create(&task, mode.clone(), false).unwrap();
@@ -16362,13 +16362,21 @@ mod tests {
                     BgMode::Pty => &task.paths.pty,
                 };
                 write_unenforced_sandbox_warning(
-                    &SpawnPlan::Unenforced { mode: profile, worker_gh_fence: worker },
+                    &SpawnPlan::Unenforced {
+                        mode: profile,
+                        worker_gh_fence: worker,
+                    },
                     &handles,
                     artifact,
-                ).unwrap();
-                handles.clone_file(artifact).unwrap().write_all(b"child-output\n").unwrap();
+                )
+                .unwrap();
+                handles
+                    .clone_file(artifact)
+                    .unwrap()
+                    .write_all(b"child-output\n")
+                    .unwrap();
                 assert_eq!(std::fs::read_to_string(path).unwrap(),
-                    format!("sandbox: {expected} (Windows has no native sandbox backend; command runs with full user rights)\nchild-output\n"));
+                    "Windows cannot enforce the requested shell protections here, so this command ran with the user's full rights. Use an environment that can enforce them, or ask the person how to proceed.\nchild-output\n");
             }
         }
     }

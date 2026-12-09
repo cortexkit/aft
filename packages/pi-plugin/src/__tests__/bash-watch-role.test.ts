@@ -298,7 +298,9 @@ describe("Pi bash_watch caller role", () => {
       const running = (
         await watch(tool, { task_id: "bash-worker-deadline", timeout_ms: 60_000 }, false)
       ).content[0].text;
-      expect(running).toContain("when it has run 30 minutes (its default background limit)");
+      expect(running).toContain(
+        "when it has run 30 minutes (its current deadline). Keep watching to extend it",
+      );
       expect(running).toContain("remain.");
       const killed = (await watch(tool, { task_id: "bash-worker-deadline" }, false)).content[0]
         .text;
@@ -497,7 +499,9 @@ describe("Pi bash wait:true caller role", () => {
     // how to wait on the task, in Pi's argument spelling.
     expect(result.content[0].text.startsWith(handOff)).toBe(true);
     expect(result.content[0].text).toContain('bash_watch({ task_id: "bash-bg" })');
-    expect(result.content[0].text).toContain("waits up to the worker wait limit");
+    expect(result.content[0].text).toContain(
+      "Omit the wait duration. If the task is still running when the watch returns, watch again or stop it with bash_kill.",
+    );
   });
 
   test("a worker's bash_watch status polls carry its role too", async () => {

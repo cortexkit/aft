@@ -113,10 +113,12 @@ pub(crate) static SHIPPED: LazyLock<BTreeMap<String, Shipped>> = LazyLock::new(|
                 .get("escape_sandbox")
                 .is_some() =>
             {
+                // Current Bash schemas carry the updated argument descriptions.
+                // Older pins keep their original descriptions and revisions.
                 if entry.tool.input_schema["properties"].get("runon").is_some() {
-                    7
+                    8
                 } else {
-                    6
+                    7
                 }
             }
             _ => continue,
@@ -543,8 +545,8 @@ mod tests {
                 properties.get("escape_sandbox").is_some(),
                 properties.get("runon").is_some(),
             ) {
-                (true, true) => 3,
-                (true, false) => 2,
+                (true, true) => 4,
+                (true, false) => 3,
                 (false, _) if pin == BASH_REMOTE_REQUIRED_DESCRIPTION_PIN => 3,
                 (false, _) if pin == BASH_LOCAL_REQUIRED_DESCRIPTION_PIN => 2,
                 _ => 1,

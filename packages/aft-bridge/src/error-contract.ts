@@ -161,6 +161,12 @@ export function refuseAftModuleOptionWithoutFallback(
   option: string,
   refusalPrefix: string,
 ): AftModuleUnavailableError {
+  if (option === "bash.memory_limit_mib") {
+    return new AftModuleUnavailableError(
+      "The fallback shell cannot enforce the configured memory limit. Nothing started. Retry when the AFT shell is available again.",
+      error,
+    );
+  }
   return new AftModuleUnavailableError(
     `${refusalPrefix}; ${option} has no host fallback. Nothing was started, so it is safe to retry after the AFT module connection is restored.`,
     error,
