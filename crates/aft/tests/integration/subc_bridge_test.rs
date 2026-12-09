@@ -943,7 +943,7 @@ fn enqueue_configure_warning_if_requested(req: &RawRequest, ctx: &AppContext) {
 fn inspect_dead_code_dispatch(req: RawRequest, ctx: &AppContext) -> Response {
     match req.command.as_str() {
         "configure" => aft::commands::configure::handle_configure(&req, ctx),
-        "inspect" => aft::commands::inspect::handle_inspect(&req, ctx),
+        "inspect" => aft::commands::inspect::handle_inspect_warm_for_test(&req, ctx),
         other => Response::error(
             req.id,
             "unexpected_command",
