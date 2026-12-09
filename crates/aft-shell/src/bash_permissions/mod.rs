@@ -20,6 +20,7 @@ mod comparison_word;
 #[cfg(test)]
 mod comparison_word_tests;
 mod executable_case;
+mod function_scope;
 mod heredoc;
 mod heredoc_args;
 #[cfg(test)]
@@ -60,6 +61,8 @@ mod review_six_tests;
 mod review_sixteen_tests;
 #[cfg(test)]
 mod review_ten_tests;
+#[cfg(test)]
+mod review_twenty_one_tests;
 #[cfg(test)]
 mod review_twenty_tests;
 #[cfg(test)]

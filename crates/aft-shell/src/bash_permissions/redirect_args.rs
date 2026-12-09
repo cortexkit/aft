@@ -112,13 +112,15 @@ pub(super) fn orphaned(root: Node<'_>) -> bool {
 /// [`owned`] never returns them, yet bash opens them before the compound
 /// command runs. Returns each such statement with the node its redirects
 /// apply to, in source order. Bash opens the redirects just before that node
-/// runs, in the working directory of that moment.
+/// runs, in the working directory of that moment. Redirects that belong to a
+/// function definition are left out: they open at each call (see
+/// [`function_redirects`]).
 pub(super) fn compound_statements(root: Node<'_>) -> Vec<(Node<'_>, Node<'_>)> {
     let mut out = Vec::new();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if node.kind() == "redirected_statement" && owner(node).is_none() {
-            if let Some(subject) = subject(node) {
+            if let Some(subject) = subject(node).filter(|subject| !is_function(*subject)) {
                 out.push((node, subject));
             }
         }
@@ -126,6 +128,27 @@ pub(super) fn compound_statements(root: Node<'_>) -> Vec<(Node<'_>, Node<'_>)> {
         stack.extend(node.children(&mut cursor));
     }
     out.sort_by_key(|(statement, subject)| (subject.start_byte(), statement.start_byte()));
+    out
+}
+
+/// The compound statements whose redirects bash opens just before `node`
+/// runs: those [`compound_statements`] pairs with `node`.
+#[cfg(unix)]
+pub(super) fn compound_statements_of(node: Node<'_>) -> Vec<Node<'_>> {
+    let mut out = Vec::new();
+    let mut child = node;
+    while let Some(parent) = child.parent() {
+        match parent.kind() {
+            "redirected_statement" if parent.child_by_field_name("body") == Some(child) => {
+                if owner(parent).is_none() && !is_function(node) {
+                    out.push(parent);
+                }
+            }
+            "list" | "pipeline" | "negated_command" if last_named_child(parent) == Some(child) => {}
+            _ => break,
+        }
+        child = parent;
+    }
     out
 }
 
@@ -160,11 +183,23 @@ pub(super) fn compound_redirects(command: Node<'_>) -> Vec<Node<'_>> {
 /// Redirects written after a function definition's body, as in
 /// `f() { …; } > file`. Bash opens them each time the function is called,
 /// in the working directory of that moment, not where it is defined.
+///
+/// With two or more such redirects, tree-sitter files only the first under
+/// the `function_definition` and puts the rest on a `redirected_statement`
+/// whose body is the definition. Bash reads them all as part of the
+/// definition, so both kinds are returned.
 pub(super) fn function_redirects(root: Node<'_>) -> Vec<Node<'_>> {
     let mut out = Vec::new();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        if node.kind() == "function_definition" {
+        let defines_function = match node.kind() {
+            "function_definition" => true,
+            "redirected_statement" => {
+                owner(node).is_none() && subject(node).is_some_and(is_function)
+            }
+            _ => false,
+        };
+        if defines_function {
             let mut cursor = node.walk();
             out.extend(node.children_by_field_name("redirect", &mut cursor));
         }
@@ -173,6 +208,10 @@ pub(super) fn function_redirects(root: Node<'_>) -> Vec<Node<'_>> {
     }
     out.sort_by_key(Node::start_byte);
     out
+}
+
+fn is_function(node: Node<'_>) -> bool {
+    node.kind() == "function_definition"
 }
 
 /// The simple command that owns a statement's redirects: the statement's
