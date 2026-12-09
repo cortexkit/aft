@@ -58,9 +58,13 @@ How missing formatter/checker/LSP binary warnings are shown after configure. 'to
 
 Tool names that are not registered; every other AFT tool is registered. When absent from the user config it defaults to ["aft_move", "aft_delete"]; an explicit list (including []) replaces that default. Host tool names ('read', 'grep', 'bash', ...) leave the host's own tool in place. Project config may only add names and cannot disable aft_safety or a host tool slot.
 
-## restrict_to_project_root
+## file_access
 
-Restrict file operations to within project root. When true, write-capable commands reject paths outside project_root. Default: false (matches OpenCode built-in behavior).
+**File access.** Settings for how AFT tools access files and folders.
+
+## file_access.outside_project
+
+**Access outside the project.** Choose whether AFT allows access outside the project, asks you, or refuses access. This applies to reads and writes. An existing grant can still permit access, and other safety checks still apply. Default: `ask`.
 
 ## indexes
 
