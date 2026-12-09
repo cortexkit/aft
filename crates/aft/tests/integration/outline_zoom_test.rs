@@ -18,6 +18,148 @@ fn send(aft: &mut AftProcess, request: serde_json::Value) -> serde_json::Value {
 }
 
 #[test]
+fn outline_zoom_accepts_qualified_swift_extension_methods() {
+    let dir = TempDir::new().unwrap();
+    let file = write_file(
+        dir.path(),
+        "requests.swift",
+        include_str!("../fixtures/zoom_selectors.swift"),
+    );
+    let other_file = write_file(
+        dir.path(),
+        "data_request.swift",
+        "struct DataRequest {\n    func validate(_ predicate: () -> Bool) {}\n}\n",
+    );
+    let mut aft = AftProcess::spawn();
+    let outline = send(
+        &mut aft,
+        json!({"id":"outline", "command":"outline", "file":file}),
+    );
+    let text = outline["text"].as_str().unwrap();
+    assert!(text.contains("DataRequest"), "{text}");
+    assert!(text.contains("func validate(statusCode:"), "{text}");
+    let zoom = send(
+        &mut aft,
+        json!({"id":"lookup", "command":"zoom", "targets":[
+            {"file":file, "symbols":["DataRequest.validate(statusCode:)", "validate(contentType:)"]}
+        ]}),
+    );
+    for (index, declaration) in [
+        "func validate(statusCode:",
+        "func validate(contentType value:",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let response = &zoom["targets"][index]["response"];
+        assert_eq!(response["success"], true, "{zoom}");
+        assert!(
+            response["content"].as_str().unwrap().contains(declaration),
+            "{zoom}"
+        );
+    }
+    let wrong_file = send(
+        &mut aft,
+        json!({"id":"anchor-wrong-file", "command":"zoom", "file":other_file,
+            "symbol":"DataRequest.validate#L4"}),
+    );
+    assert_eq!(wrong_file["code"], "symbol_not_found", "{wrong_file}");
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn outline_zoom_accepts_rust_impls_by_their_outline_owner() {
+    let dir = TempDir::new().unwrap();
+    let file = write_file(
+        dir.path(),
+        "core.rs",
+        r#"struct CoreGuard<'a>(&'a mut i32);
+impl CoreGuard<'_> {
+    fn block_on(&mut self) { *self.0 += 1; }
+}
+trait Run { fn block_on(&mut self); }
+impl Run for CoreGuard<'_> {
+    fn block_on(&mut self) { *self.0 += 2; }
+}
+"#,
+    );
+    let mut aft = AftProcess::spawn();
+    let outline = send(
+        &mut aft,
+        json!({"id":"outline", "command":"outline", "file":file}),
+    );
+    let text = outline["text"].as_str().unwrap();
+    assert!(text.contains("struct CoreGuard"), "{text}");
+    assert!(text.contains("fn block_on"), "{text}");
+    for name in ["CoreGuard.block_on", "CoreGuard::block_on"] {
+        let menu = send(
+            &mut aft,
+            json!({"id":"menu", "command":"zoom", "file":file, "symbol":name}),
+        );
+        assert_eq!(menu["kind"], "ambiguous_symbol", "{menu}");
+        let candidates = menu["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 2, "{menu}");
+        for (candidate, marker) in candidates.iter().zip(["+= 1", "+= 2"]) {
+            let selector = candidate["qualified_name"].as_str().unwrap();
+            assert!(selector.starts_with("CoreGuard.block_on#L"), "{menu}");
+            let response = send(
+                &mut aft,
+                json!({"id":"pick", "command":"zoom", "file":file, "symbol":selector}),
+            );
+            assert_eq!(response["range"], candidate["range"], "{response}");
+            assert!(
+                response["content"].as_str().unwrap().contains(marker),
+                "{response}"
+            );
+        }
+    }
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn outline_zoom_finds_typescript_private_methods() {
+    let dir = TempDir::new().unwrap();
+    let file = write_file(
+        dir.path(),
+        "scene.ts",
+        "class Scene {\n  private _getRenderableElements() { return []; }\n  private renderArrow = () => [];\n  private renderFunction = function () { return []; };\n}\n",
+    );
+    let mut aft = AftProcess::spawn();
+    let outline = send(
+        &mut aft,
+        json!({"id":"outline", "command":"outline", "file":file}),
+    );
+    let text = outline["text"].as_str().unwrap();
+    assert!(text.contains("_getRenderableElements()"), "{text}");
+    for name in ["_getRenderableElements", "Scene._getRenderableElements"] {
+        let response = send(
+            &mut aft,
+            json!({"id":"lookup", "command":"zoom", "file":file, "symbol":name}),
+        );
+        assert_eq!(response["kind"], "method", "{response}");
+        assert_eq!(
+            response["content"],
+            "  private _getRenderableElements() { return []; }"
+        );
+    }
+    for (name, initializer) in [
+        ("renderArrow", "() => []"),
+        ("renderFunction", "function () { return []; }"),
+    ] {
+        assert!(text.contains(name), "{text}");
+        let response = send(
+            &mut aft,
+            json!({"id":"lookup-field", "command":"zoom", "file":file, "symbol":name}),
+        );
+        assert!(
+            response["content"].as_str().unwrap().contains(initializer),
+            "{response}"
+        );
+    }
+    assert!(aft.shutdown().success());
+}
+
+#[test]
 fn outline_zoom_rust_item_symbols() {
     use aft::symbols::SymbolKind::{TypeAlias, Variable};
 
