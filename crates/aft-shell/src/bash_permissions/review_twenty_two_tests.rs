@@ -116,9 +116,14 @@ fn the_command_builtin_moves_the_tracked_directory() {
     let asks = scan("true; command cd sub && x > ../w");
     assert!(!unknown_cwd(&asks), "{asks:?}");
     assert!(!reports(&asks, "workspace/w"), "{asks:?}");
-    // A `popd` past the line's own `pushd` entries leaves the directory
-    // unknown, as it does when written bare.
-    let asks = scan("cd sub; command popd; x > w");
+    // The bash tool starts a new shell for the line, so a `popd` past the
+    // line's own `pushd` entries fails and the shell stays, as it does when
+    // written bare. A function body may run with entries its caller pushed,
+    // so there the directory is unknown.
+    let asks = scan("cd sub && command popd && x > ../w");
+    assert!(!unknown_cwd(&asks), "{asks:?}");
+    assert!(!reports(&asks, "workspace/w"), "{asks:?}");
+    let asks = scan("f() { command popd; x > w; }; f");
     assert!(unknown_cwd(&asks), "{asks:?}");
     // A program name the scan can't read might be `cd`.
     let asks = scan("command \"$c\" ..; x > w");

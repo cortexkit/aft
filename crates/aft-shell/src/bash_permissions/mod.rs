@@ -62,6 +62,10 @@ mod review_sixteen_tests;
 #[cfg(test)]
 mod review_ten_tests;
 #[cfg(test)]
+mod review_twenty_four_precision_tests;
+#[cfg(test)]
+mod review_twenty_four_tests;
+#[cfg(test)]
 mod review_twenty_one_tests;
 #[cfg(test)]
 mod review_twenty_tests;
