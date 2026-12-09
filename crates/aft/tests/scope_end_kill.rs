@@ -175,6 +175,15 @@ impl Daemon {
     }
 
     async fn spawn_with_scope_poll(root: &Path, ops: &[&str], poll_ms: Option<&str>) -> Self {
+        Self::spawn_with_binary(root, ops, poll_ms, &aft_binary::aft_binary()).await
+    }
+
+    async fn spawn_with_binary(
+        root: &Path,
+        ops: &[&str],
+        poll_ms: Option<&str>,
+        binary: &Path,
+    ) -> Self {
         let config = root.join("project/.cortexkit");
         std::fs::create_dir_all(&config).unwrap();
         std::fs::write(
@@ -200,7 +209,7 @@ impl Daemon {
         };
         let connection_path = root.join("connection.json");
         connection_file::write_atomic(&connection_path, &connection).unwrap();
-        let mut command = Command::new(aft_binary::aft_binary());
+        let mut command = Command::new(binary);
         let stderr_path = root.join("daemon.stderr");
         #[cfg(feature = "test-timing-hooks")]
         let describe_clock = tempfile::Builder::new()
@@ -561,7 +570,7 @@ impl Daemon {
         assert_eq!(
             body(&reply),
             json!({
-                "content":[{"type":"text","text":"sandbox profile strict is not enforced on Windows; select sandbox.profile off or run on macOS/Linux"}],
+                "content":[{"type":"text","text":"The Windows sandbox launcher (aft-mxc-launch.exe) is missing next to aft.exe. Sandboxing is off. Install AFT from a release package to use it."}],
                 "isError":true
             })
         );
@@ -939,20 +948,26 @@ async fn refused_untrusted_shell_start_fails_fast_with_the_text_error() {
 
 #[cfg(windows)]
 #[tokio::test]
-async fn first_party_worker_bash_runs_with_default_relaxed_and_reports_unenforced_denies() {
+async fn first_party_worker_bash_defaults_to_off_without_a_windows_launcher() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("module");
-    let mut daemon = Daemon::spawn(&root, &[]).await;
+    // AFT looks beside its executable for the Windows sandbox launcher. Use a
+    // private copy so a launcher in the build directory cannot change the default.
+    let binary = directory.path().join("aft.exe");
+    std::fs::copy(aft_binary::aft_binary(), &binary).unwrap();
+    let mut daemon = Daemon::spawn_with_binary(&root, &[], Some("500"), &binary).await;
     std::fs::write(
         root.join("project/.cortexkit/aft.jsonc"),
         serde_json::to_vec(&json!({
             "indexes":{"callgraph":false,"trigram":false,"semantic":false},
-            "bash":{"rewrite":true}
+            // With no sandbox, AFT may answer `cat` with its own read tool;
+            // turn rewrites off so both commands reach the shell.
+            "bash":{"rewrite":false}
         }))
         .unwrap(),
     )
     .unwrap();
-    std::fs::write(root.join("project/worker-proof.txt"), "relaxed-worker-ran").unwrap();
+    std::fs::write(root.join("project/worker-proof.txt"), "worker-ran").unwrap();
     let scope = serde_json::from_value(json!({
         "owner": {"kind":"reserved","module_id":"prefrontal"},
         "ref":"worker-scope", "scope_epoch":1, "kind":"worker",
@@ -960,21 +975,18 @@ async fn first_party_worker_bash_runs_with_default_relaxed_and_reports_unenforce
         "owner_authorized":true
     })).unwrap();
     daemon.bind(1, 1, "broca", Some(scope), false).await;
-    for command in ["echo relaxed-worker-ran", "cat worker-proof.txt"] {
+    for command in ["echo worker-ran", "cat worker-proof.txt"] {
         let reply = daemon
             .call(1, json!({"name":"bash","preset":"worker","arguments":{"command":command,"description":"Check the worker shell policy","compressed":false,"timeout":10000}}))
             .await;
         assert_eq!(reply.header.ty, FrameType::Response, "{}", body(&reply));
-        let output = body(&reply).to_string();
-        assert!(output.contains("relaxed-worker-ran"), "{output}");
-        assert!(
-            output.contains(
-                "profile=standard unenforced=[all filesystem read/write denies,operator gh fence: unenforced]"
-            ),
-            "{output}"
-        );
-        assert!(
-            output.contains("command runs with full user rights"),
+        let output = body(&reply);
+        assert_eq!(output["isError"], false, "{output}");
+        let text = output["content"][0]["text"].as_str().unwrap();
+        assert!(text.lines().any(|line| line == "worker-ran"), "{output}");
+        assert_eq!(
+            text.lines().find(|line| line.starts_with("sandbox:")),
+            Some("sandbox: profile=off unenforced=[operator gh fence: unenforced (no OS sandbox)]"),
             "{output}"
         );
     }

@@ -46,7 +46,8 @@ pub(super) fn spawn_detached_child(
     env: &HashMap<String, String>,
     io_handles: &mut TaskIoHandles,
     capture_pipeline_status: bool,
-    memory_gated: bool,
+    #[cfg(windows)] memory_limit: Option<u64>,
+    #[cfg(not(windows))] memory_gated: bool,
     scope: Option<&super::super::task_scope::ScopeLaunch>,
     #[cfg(unix)] identity_gate: LocalIdentityGate,
 ) -> Result<Child, String> {
@@ -146,10 +147,40 @@ pub(super) fn spawn_detached_child(
         let _ = (shell_path, scope);
         use crate::windows_shell::shell_candidates;
         match spawn_plan {
-            SpawnPlan::Unsandboxed | SpawnPlan::Unenforced { .. } | SpawnPlan::Host { .. } => {}
+            SpawnPlan::Unsandboxed | SpawnPlan::Unenforced { .. } => {}
+            SpawnPlan::Host { .. } => {
+                return Err(crate::sandbox_spawn::sandbox_escape::UNAVAILABLE.to_owned());
+            }
+            SpawnPlan::WindowsHost(_) => {
+                return crate::sandbox_spawn::windows_host::spawn_supervisor(io_handles)
+                    .map(Into::into)
+                    .map_err(|error| {
+                        crate::slog_warn!("could not start approved host supervisor: {error}");
+                        crate::sandbox_spawn::sandbox_escape::UNAVAILABLE.to_owned()
+                    });
+            }
             SpawnPlan::Refused { code, .. } => return Err((*code).to_string()),
-            SpawnPlan::Launcher { .. } => return Err("sandbox_unavailable".to_string()),
+            SpawnPlan::Launcher {
+                profile,
+                launcher_path,
+                ..
+            } => {
+                return crate::sandbox_spawn::windows_mxc::spawn(
+                    spawn_plan,
+                    profile,
+                    launcher_path,
+                    command,
+                    shell,
+                    paths,
+                    workdir,
+                    env,
+                    io_handles,
+                    memory_limit,
+                )
+                .map(Into::into);
+            }
         }
+        let memory_gated = memory_limit.is_some_and(|mib| mib != 0);
         // Spawn priority: pwsh → powershell → git-bash → cmd. Same as the
         // legacy foreground bash spawn path. v0.20 routes ALL bash through
         // this background spawn helper, including foreground tool calls

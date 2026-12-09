@@ -597,6 +597,8 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
     // AFT threads or executors start so all subprocesses inherit one PATH.
     startup_phase("path_start");
     aft::effective_path::initialize_process_path();
+    #[cfg(windows)]
+    let _ = aft::sandbox_spawn::windows_mxc::support();
     startup_phase("path_done");
 
     // A server process may itself have been spawned from a governed agent

@@ -50,10 +50,10 @@ impl CardFields {
         }
         aft_engine::sandbox_spawn::sandbox_escape::validate_fields(&self.command, &self.reason)
             .map_or(Ok(()), |refusal| Err(refusal.message))?;
-        if !self.cwd.starts_with('/') || self.cwd.contains('\0') {
+        if !Path::new(&self.cwd).is_absolute() || self.cwd.contains('\0') {
             return Err("cwd must be an absolute path without NUL");
         }
-        if !self.shell.starts_with('/') || self.shell.contains('\0') {
+        if !Path::new(&self.shell).is_absolute() || self.shell.contains('\0') {
             return Err("shell must be an absolute path without NUL");
         }
         if aft_engine::sandbox_spawn::sandbox_escape::escaped_level_name(self.escapes_level)
@@ -153,7 +153,7 @@ pub fn preflight_response(
     if remote_requested(arguments) {
         return refuse(aft_engine::sandbox_spawn::sandbox_escape::LOCAL_ONLY);
     }
-    if !cfg!(any(target_os = "macos", target_os = "linux")) {
+    if !cfg!(any(target_os = "macos", target_os = "linux", windows)) {
         return Some(unavailable(request_id));
     }
     let Some(reason) = reason.as_str() else {

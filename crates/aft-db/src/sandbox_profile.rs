@@ -664,7 +664,7 @@ fn canonicalize_optional_paths(
 
 /// Resolve an environment deny before profile validation, retaining a normalized
 /// alias as well as its target so replacing a config symlink stays forbidden.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn resolve_env_deny_paths(
     path: PathBuf,
     variable: &str,

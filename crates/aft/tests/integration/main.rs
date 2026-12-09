@@ -198,4 +198,6 @@ mod typescript_native_lsp_test;
 mod undo_path_lifecycle_test;
 mod url_fetch_test;
 mod vue_test;
+#[cfg(windows)]
+mod windows_mxc;
 mod worker_session_test;

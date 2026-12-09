@@ -199,6 +199,7 @@ impl GroupEvidence {
 /// reply should carry, if any.
 pub(super) fn terminate_piped_task(
     metadata: &PersistedTask,
+    #[cfg_attr(not(windows), allow(unused_variables))] paths: &TaskPaths,
     pgid: Option<i32>,
     child_pid: Option<u32>,
     reason: &str,
@@ -234,6 +235,30 @@ pub(super) fn terminate_piped_task(
         let pid = child.as_ref().map(|child| child.id()).or(child_pid)?;
         log_bash_kill(task_id, Some(pid), None, reason);
         before_first_signal();
+        if metadata.sandbox_native {
+            let cancel = crate::sandbox_spawn::windows_mxc::cancel(paths);
+            let requested = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(cancel);
+            if requested.is_err_and(|error| error.kind() != std::io::ErrorKind::AlreadyExists) {
+                return Some(crate::sandbox_spawn::windows_mxc::STOP_UNCONFIRMED.to_owned());
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                let gone = match &mut child {
+                    Some(child) => child.try_wait().is_ok_and(|status| status.is_some()),
+                    None => !is_process_alive(pid),
+                };
+                if gone {
+                    return None;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Some(crate::sandbox_spawn::windows_mxc::STOP_UNCONFIRMED.to_owned());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
         let taskkill_succeeded = terminate_pid(pid);
         taskkill_outcome_note(taskkill_succeeded, || match child {
             Some(child) => child.try_wait().is_ok_and(|status| status.is_some()),
@@ -498,6 +523,7 @@ impl BgTaskRegistry {
                 let note = match metadata.mode {
                     BgMode::Pipes => terminate_piped_task(
                         metadata,
+                        paths,
                         metadata.pgid,
                         Some(pid),
                         reason,
@@ -663,6 +689,7 @@ impl BgTaskRegistry {
         }
         let note = terminate_piped_task(
             &metadata,
+            &task.paths,
             pgid,
             child_pid,
             reason,

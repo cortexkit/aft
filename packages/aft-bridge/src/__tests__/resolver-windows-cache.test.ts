@@ -1,0 +1,151 @@
+/// <reference path="../bun-test.d.ts" />
+
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  promises as fsPromises,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { readBinaryIdentity, writeBinaryIdentitySidecar } from "../binary-identity.js";
+import {
+  __setNpmPlatformPackageForTests,
+  __waitForCacheCopiesForTests,
+  findBinary,
+  findBinarySync,
+} from "../resolver.js";
+import { acquireEnv } from "./test-utils/env-guard.js";
+
+const version = "1.2.3";
+const launcherName = "aft-mxc-launch.exe";
+const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+const arch = Object.getOwnPropertyDescriptor(process, "arch")!;
+
+let root: string;
+let releaseEnv: () => void;
+let npmBinary: string;
+let npmLauncher: string;
+let cachedBinary: string;
+let cachedLauncher: string;
+let flatBinary: string;
+
+function writeTrustedFixture(path: string, bytes: string, fixtureVersion = version): void {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, bytes);
+  writeBinaryIdentitySidecar(
+    path,
+    fixtureVersion,
+    createHash("sha256").update(bytes).digest("hex"),
+  );
+}
+
+beforeEach(async () => {
+  root = mkdtempSync(join(tmpdir(), "aft-windows-cache-test-"));
+  releaseEnv = await acquireEnv({ AFT_BINARY_PATH: undefined, AFT_CACHE_DIR: join(root, "cache") });
+  Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+  Object.defineProperty(process, "arch", { ...arch, value: "arm64" });
+  const npmDir = join(root, "npm", "bin");
+  mkdirSync(npmDir, { recursive: true });
+  npmBinary = join(npmDir, "aft.exe");
+  npmLauncher = join(npmDir, launcherName);
+  writeFileSync(npmBinary, "npm binary bytes");
+
+  const versionDir = join(root, "cache", "bin", `v${version}`);
+  const archDir = join(versionDir, "win32-arm64");
+  cachedBinary = join(archDir, "aft.exe");
+  cachedLauncher = join(archDir, launcherName);
+  flatBinary = join(versionDir, "aft.exe");
+  __setNpmPlatformPackageForTests(() => ({ binaryPath: npmBinary, version }));
+});
+
+afterEach(async () => {
+  try {
+    await __waitForCacheCopiesForTests();
+  } finally {
+    __setNpmPlatformPackageForTests(null);
+    Object.defineProperty(process, "platform", platform);
+    Object.defineProperty(process, "arch", arch);
+    releaseEnv();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Windows npm cache copies both executables before selecting its architecture-specific path", async () => {
+  writeFileSync(npmLauncher, "npm launcher bytes");
+  writeTrustedFixture(flatBinary, "legacy flat binary");
+  expect(findBinarySync(version)).toBe(npmBinary);
+  expect(existsSync(cachedBinary)).toBe(false);
+  await expect(findBinary(version)).resolves.toBe(cachedBinary);
+
+  for (const [source, cached] of [
+    [npmBinary, cachedBinary],
+    [npmLauncher, cachedLauncher],
+  ] as const) {
+    const bytes = readFileSync(source);
+    expect(readFileSync(cached)).toEqual(bytes);
+    expect(readBinaryIdentity(cached)).toMatchObject({
+      version,
+      sha256: createHash("sha256").update(bytes).digest("hex"),
+    });
+  }
+  expect(findBinarySync(version)).toBe(cachedBinary);
+  expect(readFileSync(flatBinary, "utf8")).toBe("legacy flat binary");
+});
+
+test("Windows npm cache repairs a missing or wrong-version cached launcher before reuse", async () => {
+  writeFileSync(npmLauncher, "npm launcher bytes");
+  writeTrustedFixture(cachedBinary, "old cached binary");
+
+  expect(findBinarySync(version)).toBe(npmBinary);
+  await expect(findBinary(version)).resolves.toBe(cachedBinary);
+
+  writeTrustedFixture(cachedLauncher, "wrong launcher", "9.9.9");
+  expect(findBinarySync(version)).toBe(npmBinary);
+  await expect(findBinary(version)).resolves.toBe(cachedBinary);
+  expect(readFileSync(cachedLauncher, "utf8")).toBe("npm launcher bytes");
+  expect(readBinaryIdentity(cachedLauncher)?.version).toBe(version);
+});
+
+test("Windows npm package with no launcher resolves as-is instead of using an incomplete cache", async () => {
+  writeTrustedFixture(cachedBinary, "incomplete cache binary");
+  writeTrustedFixture(flatBinary, "legacy flat binary");
+
+  expect(findBinarySync(version)).toBe(npmBinary);
+  await expect(findBinary(version)).resolves.toBe(npmBinary);
+  await __waitForCacheCopiesForTests();
+  expect(readFileSync(cachedBinary, "utf8")).toBe("incomplete cache binary");
+  expect(existsSync(cachedLauncher)).toBe(false);
+});
+
+test("Windows uses the trusted flat cache as a fallback without a matching npm package", async () => {
+  writeTrustedFixture(flatBinary, "legacy flat binary");
+  __setNpmPlatformPackageForTests(() => ({ binaryPath: npmBinary, version: "9.9.9" }));
+
+  expect(findBinarySync(version)).toBe(flatBinary);
+  await expect(findBinary(version)).resolves.toBe(flatBinary);
+});
+
+test("Windows npm cache copy never unlinks the public executable before rename", async () => {
+  writeFileSync(npmLauncher, "npm launcher bytes");
+  mkdirSync(dirname(cachedBinary), { recursive: true });
+  writeFileSync(cachedBinary, "previous bytes");
+  const originalRename = fsPromises.rename;
+  const rename = spyOn(fsPromises, "rename").mockImplementation(async (from, to) => {
+    if (to === cachedBinary) throw new Error("EPERM: sharing violation");
+    await originalRename(from, to);
+  });
+  try {
+    await expect(findBinary(version)).resolves.toBe(npmBinary);
+    expect(rename).toHaveBeenCalledTimes(2);
+    expect(readFileSync(cachedBinary, "utf8")).toBe("previous bytes");
+    expect(readBinaryIdentity(cachedLauncher)).toBeNull();
+  } finally {
+    rename.mockRestore();
+  }
+});

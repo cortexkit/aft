@@ -459,7 +459,15 @@ class ReleaseDebugArtifactWorkflowTests(unittest.TestCase):
         for arch, target in (("x64", "x86_64"), ("arm64", "aarch64")):
             with self.subTest(arch=arch):
                 steps = self.jobs[f"build-win32-{arch}"]["steps"]
-                builds = [step for step in steps if re.search(r"cargo (build|rustc) --release", step.get("run", ""))]
+                # The PDB must match the shipped aft.exe, so every release build of the
+                # aft package keeps its symbols. Other binaries built in the job (the MXC
+                # launcher) ship without a PDB and are not checked here.
+                builds = [
+                    step
+                    for step in steps
+                    if re.search(r"cargo (build|rustc) --release", step.get("run", ""))
+                    and "-p agent-file-tools" in step["run"]
+                ]
                 self.assertTrue(builds)
                 self.assertTrue(all("profile.release.strip=false" in step["run"] for step in builds))
                 verify_index = next(i for i, step in enumerate(steps) if step.get("name") == "Verify and package Windows PDB")
@@ -537,6 +545,38 @@ class InstallerReleaseAssetTests(unittest.TestCase):
         expected = subprocess.check_output([binary, "--version"], text=True).rstrip("\n")
         self.assertEqual(manifest["binaries"], {"ck-aft": {"reports": expected}})
 
+    @unittest.skipUnless(shutil.which("zip") and shutil.which("shasum"), "requires release host ZIP tools")
+    def test_release_workflow_packages_each_windows_launcher_beside_ck_aft(self) -> None:
+        steps = workflow_gates.parse_workflow(str(self.root / ".github/workflows/release.yml"))["jobs"]["github-release"]["steps"]
+        scripts = {step.get("name"): step.get("run") for step in steps}
+        for target in self.TARGETS:
+            if target.startswith("windows-"):
+                platform = target.replace("windows-", "win32-")
+                path = self.workdir / "artifacts" / platform
+                path.mkdir(parents=True)
+                (path / "aft.exe").write_bytes(f"{target} binary".encode())
+                (path / "aft-mxc-launch.exe").write_bytes(f"{target} launcher".encode())
+            elif target in ("darwin-x64", "linux-arm64"):
+                path = self.workdir / "artifacts" / target
+                path.mkdir(parents=True)
+                (path / "aft").write_bytes(b"fixture binary")
+            else:
+                (self.output / f"aft-{target}").write_bytes(b"fixture binary")
+        dsym = self.workdir / "artifacts/darwin-x64-dsym"
+        dsym.mkdir()
+        (dsym / "aft-darwin-x64-dsym.zip").touch()
+
+        for step in ("Prepare release assets", "Package alpha distribution zips"):
+            result = subprocess.run(["bash", "-e", "-c", scripts[step]], cwd=self.workdir, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        for arch in ("x64", "arm64"):
+            target = f"windows-{arch}"
+            with self.subTest(target=target), zipfile.ZipFile(self.stage / f"ck-aft-{target}.zip") as archive:
+                self.assertCountEqual(archive.namelist(), ["ck-aft.exe", "aft-mxc-launch.exe"])
+                self.assertEqual(archive.read("ck-aft.exe"), f"{target} binary".encode())
+                self.assertEqual(archive.read("aft-mxc-launch.exe"), f"{target} launcher".encode())
+
     def write_sidecar(self, path: Path) -> None:
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         path.with_suffix(".zip.sha256").write_text(f"{digest}  {path.name}\n")
@@ -549,6 +589,8 @@ class InstallerReleaseAssetTests(unittest.TestCase):
             member.external_attr = 0o100755 << 16
             with zipfile.ZipFile(path, "w") as archive:
                 archive.writestr(member, linux_x64_payload if target == "linux-x64" else b"fixture binary bytes")
+                if target.startswith("windows-"):
+                    archive.writestr("aft-mxc-launch.exe", b"fixture launcher bytes")
             self.write_sidecar(path)
         return self.stage / "ck-aft-darwin-x64.zip"
 
@@ -588,7 +630,15 @@ class InstallerReleaseAssetTests(unittest.TestCase):
         with zipfile.ZipFile(path, "a") as archive:
             archive.writestr("extra", b"unexpected bytes")
         self.write_sidecar(path)
-        self.assert_assembly_refused("expected only a nonempty ck-aft at the ZIP root")
+        self.assert_assembly_refused("expected only nonempty files at the ZIP root: ck-aft")
+
+    def test_assembly_rejects_windows_zip_missing_the_launcher_with_matching_digest(self) -> None:
+        self.stage_assets()
+        path = self.stage / "ck-aft-windows-x64.zip"
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("ck-aft.exe", b"fixture binary bytes")
+        self.write_sidecar(path)
+        self.assert_assembly_refused("expected only nonempty files at the ZIP root: aft-mxc-launch.exe and ck-aft.exe")
 
     def test_assembly_rejects_corrupt_zip_with_matching_digest(self) -> None:
         path = self.stage_assets()

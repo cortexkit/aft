@@ -528,6 +528,11 @@ impl BgTaskRegistry {
 
     pub(crate) fn memory_limit_exceeded(&self, task: &Arc<BgTask>) -> Option<String> {
         let mut state = task.lock_state().ok()?;
+        #[cfg(windows)]
+        if state.metadata.sandbox_native {
+            // The MXC owner enforces the commit limit and outlives the daemon.
+            return None;
+        }
         if (state.metadata.remote.is_some() && !state.metadata.local_fallback_started)
             || state.metadata.is_terminal()
         {

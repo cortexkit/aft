@@ -782,9 +782,11 @@ fn request_pins_its_config_while_a_reload_publishes() {
         scope.spawn(|| {
             let _pin = fixture.ctx.pin_config();
             assert!(fixture.ctx.config().restrict_to_project_root);
+            // Strict must take the native policy path on Windows too, even
+            // when the missing Windows sandbox launcher makes it refuse.
             assert_eq!(
                 crate::sandbox_spawn::native_sandbox_enforced(&fixture.ctx, &principal),
-                cfg!(unix)
+                cfg!(any(unix, windows))
             );
         });
     });

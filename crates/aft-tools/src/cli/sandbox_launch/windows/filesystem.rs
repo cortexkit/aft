@@ -1,0 +1,67 @@
+use serde_json::Value;
+use std::collections::BTreeSet;
+use std::io;
+use std::path::{Path, PathBuf};
+
+pub(super) fn prepare(filesystem: &mut Value) -> io::Result<()> {
+    for (field, restrictive) in [
+        ("readwritePaths", false),
+        ("readonlyPaths", true),
+        ("deniedPaths", true),
+    ] {
+        let paths = filesystem[field]
+            .as_array()
+            .ok_or_else(|| io::Error::other("invalid MXC filesystem policy"))?;
+        let mut prepared = BTreeSet::new();
+        for path in paths {
+            let path = Path::new(
+                path.as_str()
+                    .ok_or_else(|| io::Error::other("invalid MXC path"))?,
+            );
+            let path = if restrictive {
+                first_missing_component(path)?
+            } else {
+                path.to_path_buf()
+            };
+            prepared.insert(aft_base::windows_path::normalize_windows_path(&path));
+        }
+        filesystem[field] = serde_json::to_value(prepared)?;
+    }
+    Ok(())
+}
+
+fn first_missing_component(path: &Path) -> io::Result<PathBuf> {
+    let mut entry = path;
+    // Keep the protected name's parent resolvable for ProcessContainer. A rule on
+    // the first missing component keeps the entire absent subtree protected
+    // without replacing the rule with a denial of its existing parent.
+    while let Some(parent) = entry.parent() {
+        match std::fs::symlink_metadata(parent) {
+            Ok(_) => return Ok(entry.to_path_buf()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => entry = parent,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other("MXC policy path has no existing parent"))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn mxc_filesystem_restriction_keeps_first_missing_name_without_denying_its_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let existing = root.path().join("existing");
+        std::fs::create_dir(&existing).unwrap();
+        let missing = existing.join("missing");
+        assert_eq!(
+            super::first_missing_component(&missing.join("nested/file")).unwrap(),
+            missing
+        );
+        let existing_file = existing.join("credentials");
+        std::fs::write(&existing_file, b"fixture").unwrap();
+        assert_eq!(
+            super::first_missing_component(&existing_file).unwrap(),
+            existing_file
+        );
+    }
+}
