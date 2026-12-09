@@ -630,15 +630,21 @@ pub(super) fn may_be_symlink(text: &str, cwd: Option<&Path>) -> bool {
     let (Some(parent), Some(name)) = (joined.parent(), joined.file_name()) else {
         return true;
     };
-    let Some(parent) = super::scan::resolve_physical(parent) else {
-        return true;
+    // Whether the name is a symlink on disk, in the folder it is in.
+    let on_disk = |parent: &Path| {
+        parent
+            .join(name)
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.is_symlink())
     };
-    let itself = parent.join(name);
-    // A link, existing or made by the line, leads somewhere else.
-    if super::scan::resolve_physical(&joined).is_none_or(|resolved| resolved != itself) {
-        return true;
+    match (resolve(&joined), resolve(parent)) {
+        (Resolved::Unaffected, _) => {
+            super::scan::resolve_physical(parent).is_none_or(|parent| on_disk(&parent))
+        }
+        // A link the line makes leads somewhere else than the name itself.
+        (Resolved::Through(itself), Resolved::Through(parent)) => {
+            itself != parent.join(name) || on_disk(&parent)
+        }
+        _ => true,
     }
-    itself
-        .symlink_metadata()
-        .is_ok_and(|metadata| metadata.is_symlink())
 }
