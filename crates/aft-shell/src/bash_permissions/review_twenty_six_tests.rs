@@ -148,10 +148,15 @@ fn paths_inside_option_words_are_checked() {
         "cp -tsub rc",
         "cp -S.bak rc sub/",
         "touch -t202401010000 rc",
-        // A symbolic link's target is only text; the link is inside.
-        "ln -s ../shared/lib lib",
-        "ln -s -t sub ../../x",
     ] {
+        let asks = scan(line);
+        assert!(reads_inside(&asks), "{line:?}: {asks:?}");
+    }
+    // A symbolic link's target is only text; the link is inside. On Windows
+    // the lexical project `/workspace/project` has no drive, so the scan
+    // can't follow a link the line makes and every later path is unknown.
+    #[cfg(unix)]
+    for line in ["ln -s ../shared/lib lib", "ln -s -t sub ../../x"] {
         let asks = scan(line);
         assert!(reads_inside(&asks), "{line:?}: {asks:?}");
     }
