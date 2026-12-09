@@ -11,11 +11,12 @@ use super::{indirect::ShellSyntax, PermissionScanHost};
 use super::{arity, PermissionAsk, PermissionKind};
 
 const FILE_COMMANDS: &[&str] = &[
-    "rm", "cp", "mv", "mkdir", "touch", "chmod", "chown", "cat", "source", ".",
+    "rm", "mkdir", "touch", "chmod", "chown", "cat", "source", ".",
 ];
 const CWD_COMMANDS: &[&str] = &["cd", "pushd", "popd"];
 pub const UNKNOWN_CWD_PERMISSION_REASON: &str =
     "Working directory is unknown; approve this exact command.";
+
 /// Decides whether reading one resolved out-of-root path needs no
 /// external-directory ask. The hoisted bash tool passes the background-task
 /// registry's exact, session-scoped artifact check here, so a session can read
@@ -526,37 +527,49 @@ fn scan_at_depth(
         let non_ascii_head = names.fold_case && !basename(decoded).is_ascii();
         unreadable_head |= non_ascii_head;
         if let Some(project_root) = local_project {
-            if FILE_COMMANDS.contains(&head) {
+            let artifact_exemption = if head == "cat" { read_exemption } else { None };
+            let file_targets = if super::destination_operands::COMMANDS.contains(&head) {
+                super::destination_operands::classify(
+                    head,
+                    parts.iter().skip(1).map(|p| p.text.as_str()),
+                    unquote,
+                )
+            } else if FILE_COMMANDS.contains(&head) {
                 let operation = if head == "cat" {
                     AccessOperation::Read
                 } else {
                     AccessOperation::Write
                 };
-                for arg in path_args(&parts) {
-                    match path_arg_target(arg, scan_cwd.as_deref()) {
-                        PathArgTarget::Path(path) => {
-                            push_external_path(
-                                &mut asks,
-                                &mut seen,
-                                project_root,
-                                &path,
-                                operation,
-                                read_exemption,
-                            );
-                        }
-                        PathArgTarget::RelativeToUnknown => {
-                            unknown_cwd = true;
-                        }
-                        // A dynamic target (e.g. `rm "$DEST/file"`) can't be
-                        // resolved to a concrete directory. Matching native
-                        // OpenCode — which skips dynamic path args entirely — we
-                        // emit NO external_directory ask: the bash command approval
-                        // below already gates the command, and the old wildcard ask
-                        // (`patterns/always: ["*"]`) both rendered as a confusing
-                        // "Access external directory ." and, if "always"-approved,
-                        // granted blanket external-directory access.
-                        PathArgTarget::Dynamic | PathArgTarget::None => {}
+                path_args(&parts)
+                    .map(|arg| (std::borrow::Cow::Borrowed(arg), operation))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            for (arg, operation) in file_targets {
+                match path_arg_target(&arg, scan_cwd.as_deref()) {
+                    PathArgTarget::Path(path) => {
+                        push_external_path(
+                            &mut asks,
+                            &mut seen,
+                            project_root,
+                            &path,
+                            operation,
+                            artifact_exemption,
+                        );
                     }
+                    PathArgTarget::RelativeToUnknown => {
+                        unknown_cwd = true;
+                    }
+                    // A dynamic target (e.g. `rm "$DEST/file"`) can't be
+                    // resolved to a concrete directory. Matching native
+                    // OpenCode — which skips dynamic path args entirely — we
+                    // emit NO external_directory ask: the bash command approval
+                    // below already gates the command, and the old wildcard ask
+                    // (`patterns/always: ["*"]`) both rendered as a confusing
+                    // "Access external directory ." and, if "always"-approved,
+                    // granted blanket external-directory access.
+                    PathArgTarget::Dynamic | PathArgTarget::None => {}
                 }
             }
 
@@ -2846,12 +2859,20 @@ mod tests {
         let asks = scan_with_project_root(&command, &project, &outside);
         assert_eq!(
             asks.len(),
-            1,
-            "only the outer cat command may ask: {asks:?}"
+            2,
+            "only the working directory and outer cat command may ask: {asks:?}"
         );
-        assert_eq!(asks[0].kind, PermissionKind::Bash);
-        assert_eq!(asks[0].always, ["cat *"]);
-        assert!(asks[0].patterns[0].starts_with("cat > "));
+        assert_eq!(
+            asks[0].targets,
+            [AccessGrant {
+                path: outside.canonicalize().unwrap(),
+                kind: GrantKind::Subtree,
+                operation: AccessOperation::Read,
+            }]
+        );
+        assert_eq!(asks[1].kind, PermissionKind::Bash);
+        assert_eq!(asks[1].always, ["cat *"]);
+        assert!(asks[1].patterns[0].starts_with("cat > "));
     }
 
     #[test]
@@ -3699,6 +3720,53 @@ mod tests {
                 }],
                 "{command}"
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_move_install_and_link_scan_each_operand_with_its_own_access() {
+        use AccessOperation::{Read, Write};
+
+        let project = tempfile::tempdir().unwrap();
+        for (command, source, destination) in [
+            ("cp -R /usr/aft-in /usr/aft-out", Read, Some(Write)),
+            ("cp -- /usr/aft-in /usr/aft-out", Read, Some(Write)),
+            ("cp -t /usr/aft-out /usr/aft-in", Read, Some(Write)),
+            (
+                "cp --target-directory='/usr/aft-out' /usr/aft-in",
+                Read,
+                Some(Write),
+            ),
+            ("cp /usr/aft-in \"$TARGET\"", Read, None),
+            ("mv /usr/aft-in /usr/aft-out", Write, Some(Write)),
+            (
+                "mv --target-directory /usr/aft-out /usr/aft-in",
+                Write,
+                Some(Write),
+            ),
+            ("install -m 755 /usr/aft-in /usr/aft-out", Read, Some(Write)),
+            ("install -d /usr/aft-in /usr/aft-out", Write, Some(Write)),
+            ("ln -s /usr/aft-in /usr/aft-out", Read, Some(Write)),
+            ("ln -st/usr/aft-out /usr/aft-in", Read, Some(Write)),
+        ] {
+            let asks = scan_with_syntax(
+                command,
+                project.path(),
+                project.path(),
+                Some(&|_| true),
+                ShellSyntax::Bash,
+            );
+            let targets = asks
+                .into_iter()
+                .flat_map(|ask| ask.targets)
+                .map(|target| (target.path, target.operation))
+                .collect::<Vec<_>>();
+            let expected = [(PathBuf::from("/usr/aft-in"), source)]
+                .into_iter()
+                .chain(destination.map(|mode| (PathBuf::from("/usr/aft-out"), mode)))
+                .collect::<Vec<_>>();
+            assert_eq!(targets, expected, "{command}");
         }
     }
 

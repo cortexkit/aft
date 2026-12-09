@@ -16,6 +16,7 @@ mod arithmetic_review_tests;
 mod comparison_word;
 #[cfg(test)]
 mod comparison_word_tests;
+mod destination_operands;
 mod executable_case;
 mod heredoc;
 mod heredoc_args;

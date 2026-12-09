@@ -210,6 +210,9 @@ fn heredoc_opener_redirect_target_outside_the_project_is_listed() {
 #[cfg(unix)]
 #[test]
 fn heredoc_redirect_placement_matrix_preserves_shell_and_path_rules() {
+    use crate::access_policy::AccessOperation;
+    use std::collections::HashMap;
+
     let project = tempfile::tempdir().unwrap();
     // Files under /etc are outside the project and cannot be approved as a
     // group. The scanner must name each file separately without running bash.
@@ -250,7 +253,7 @@ fn heredoc_redirect_placement_matrix_preserves_shell_and_path_rules() {
                             &command,
                             project.path(),
                             &cwd,
-                            // Reads are exempt here, so a dropped or misclassified write is visible.
+                            // Artifact reads are exempt here, not the working directory read.
                             Some(&|_| true),
                             ShellSyntax::Bash,
                             ExecutableNames::EXACT,
@@ -279,16 +282,21 @@ fn heredoc_redirect_placement_matrix_preserves_shell_and_path_rules() {
                         );
 
                         // Descriptor duplicates are not file targets and /dev/null is exempt.
-                        let actual: HashSet<_> = asks
+                        let actual: HashMap<_, _> = asks
                             .iter()
                             .filter(|ask| ask.kind == PermissionKind::ExternalDirectory)
-                            .flat_map(|ask| ask.targets.iter().map(|target| target.path.clone()))
+                            .flat_map(|ask| {
+                                ask.targets
+                                    .iter()
+                                    .map(|target| (target.path.clone(), target.operation))
+                            })
                             .collect();
-                        let expected: HashSet<_> =
+                        let expected: HashMap<_, _> =
                             [(">out.txt", "out.txt"), (">>log.txt", "log.txt")]
                                 .into_iter()
                                 .filter(|(redirect, _)| redirects.contains(redirect))
-                                .map(|(_, file)| cwd.join(file))
+                                .map(|(_, file)| (cwd.join(file), AccessOperation::Write))
+                                .chain([(cwd.clone(), AccessOperation::Read)])
                                 .collect();
                         assert_eq!(actual, expected, "{command:?}: {asks:?}");
                         checked += 1;
