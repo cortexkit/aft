@@ -603,6 +603,7 @@ pub struct AccessPolicy {
     pub grants: Vec<AccessGrant>,
     /// Built-in worker library reads are ordinary policy, not saved approvals.
     worker_read_grants: Vec<AccessGrant>,
+    worker: bool,
     worker_project_controls: bool,
     pub scope_grants_denial: Option<ScopeGrantsDenial>,
     /// Shell-only configured write exceptions; they do not grant access to private stores.
@@ -792,6 +793,7 @@ impl AccessPolicy {
             shell_write_floor,
             grants: Vec::new(),
             worker_read_grants: Vec::new(),
+            worker: false,
             worker_project_controls: false,
             scope_grants_denial: scope_grants_denial(),
             shell_write_allow: config
@@ -824,6 +826,7 @@ impl AccessPolicy {
     ) {
         // Policies captured by a handler's off-thread work must also carry no
         // agent grants; a thread-local decision check alone would not do that.
+        self.worker = worker;
         self.worker_read_grants = if worker {
             rust_sources.grants()
         } else {
@@ -835,6 +838,37 @@ impl AccessPolicy {
             return;
         }
         self.grants = stored;
+    }
+
+    /// Return the worker's own checkout and the checkout folder named by an
+    /// outside path. The path must be absolute and normalized.
+    pub fn outside_worker_checkout<'p>(&self, path: &'p Path) -> Option<(&Path, &'p Path)> {
+        if !self.worker || !path.is_absolute() {
+            return None;
+        }
+        let checkout = self.roots.first()?.as_path();
+        if !checkout.is_absolute() || path.starts_with(checkout) {
+            return None;
+        }
+        // Use the worker's checkout depth instead of assuming a folder name
+        // or a fixed number of grouping directories under worktrees.
+        let depth = self
+            .private_store_carveouts
+            .iter()
+            .find_map(|base| checkout.strip_prefix(base).ok())?
+            .components()
+            .count();
+        if depth == 0 {
+            return None;
+        }
+        let requested_depth = self
+            .private_store_carveouts
+            .iter()
+            .find_map(|base| path.strip_prefix(base).ok())?
+            .components()
+            .count();
+        let requested_checkout = path.ancestors().nth(requested_depth.checked_sub(depth)?)?;
+        Some((checkout, requested_checkout))
     }
 
     pub fn decide(
@@ -1600,6 +1634,42 @@ impl crate::read_policy::StoragePathPolicy for StoragePaths {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn worker_checkout_path_uses_own_checkout_depth() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let home = policy_path(temp.path());
+        let base = home
+            .join(cortexkit_data::HOME_DATA_DIR)
+            .join(cortexkit_data::WORKTREES);
+        let normalize = crate::path_identity::normalize_path;
+        let own = normalize(&base.join("repo/group/hash/own"));
+        let other = normalize(&base.join("another/group/hash/sibling"));
+        let path = normalize(&other.join("nested/file.rs"));
+        let mut policy = AccessPolicy::from_config(
+            &Config::default(),
+            &home.join("storage"),
+            vec![own.clone()],
+            &home,
+        );
+        assert_eq!(policy.outside_worker_checkout(&path), None);
+
+        policy.install_scope_grants(Vec::new(), true);
+        for path in [&path, &other] {
+            assert_eq!(
+                policy.outside_worker_checkout(path),
+                Some((own.as_path(), other.as_path()))
+            );
+        }
+        for path in [
+            own.join("nested/file.rs"),
+            other.parent().unwrap().to_path_buf(),
+            home.join("another/group/hash/sibling/file.rs"),
+        ] {
+            assert_eq!(policy.outside_worker_checkout(&normalize(&path)), None);
+        }
+    }
+
     #[test]
     fn cortexkit_data_file_rules_are_absolute_even_in_a_project_root() {
         use super::*;
