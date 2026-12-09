@@ -12871,49 +12871,7 @@ async fn drive_module_hello_health_manifest_daemon(input: FakeDaemonInput) {
             _ => None,
         })
         .expect("manifest should provide agent tools");
-    let management_operations = hello_body
-        .manifest
-        .provides
-        .iter()
-        .find_map(|role| match role {
-            subc_protocol::manifest::ProviderRole::ManagementSurface { operations, .. } => {
-                Some(operations)
-            }
-            _ => None,
-        })
-        .expect("manifest should provide a management surface");
-    assert_eq!(
-        management_operations
-            .iter()
-            .map(|operation| operation.name.as_str())
-            .collect::<HashSet<_>>(),
-        HashSet::from([
-            "agent_data.copy_session",
-            "bash.kill_scope",
-            "health.digest",
-            "index.disk_pauses",
-            "memory.census",
-            "writes.census",
-            "gh_shim.bot_request",
-            "gh_shim.bindings_read",
-            "gh_shim.session_context",
-            "gh_shim.read_request",
-            "backups.purge",
-            "page.collect",
-            "page.read",
-            "page.release",
-            "display.read",
-            "diagnostics.findings",
-            "permissions.list",
-            "permissions.revoke",
-            "scope.background_tasks",
-            "aft.status",
-            "shells.list",
-            "shells.watch",
-            "shells.output",
-            "shells.stop",
-        ])
-    );
+    management_surface::assert_advertised_operations(&hello_body.manifest.provides);
     let schema_count = serde_json::from_str::<serde_json::Map<String, Value>>(include_str!(
         "../../../aft-subc/src/subc_tool_schemas.json"
     ))
