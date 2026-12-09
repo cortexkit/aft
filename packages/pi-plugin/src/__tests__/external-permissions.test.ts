@@ -52,7 +52,9 @@ describe("AFT external-directory isolation", () => {
     test(`outside_project=${outside_project} on an outside file never prompts in preflight`, async () => {
       const { api, tools } = makeMockApi();
       const { bridge, calls } = makeMockBridge(() => ({ success: true, text: "ok" }));
-      const ctx = makePluginContext(bridge, { config: { file_access: { outside_project } } });
+      const ctx = makePluginContext(bridge, {
+        config: { disabled_tools: [], file_access: { outside_project } },
+      });
       registerPiToolSurface(api, ctx, resolvePiToolSurface(ctx.config), "pi");
       const confirm = mock(async () => true);
       const extCtx = Object.assign(makeExtContext(projectRoot), {
