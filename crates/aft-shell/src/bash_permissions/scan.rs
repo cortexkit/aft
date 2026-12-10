@@ -4757,7 +4757,6 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn external_target_dedup_normalizes_windows_path_spellings() {
-        use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
         for (plain, verbatim) in [
             (r"D:/a/aft/file.txt", r"\\?\d:\a\aft\file.txt"),
             (
@@ -4765,69 +4764,80 @@ mod tests {
                 r"\\?\UNC\server\share\folder\file.txt",
             ),
         ] {
-            let original = AccessGrant {
-                path: PathBuf::from(verbatim),
-                kind: GrantKind::File,
-                operation: AccessOperation::Read,
-            };
-            let pattern = "unchanged-host-pattern/*";
-            let ask = |target| PermissionAsk {
-                kind: PermissionKind::ExternalDirectory,
-                patterns: vec![pattern.into()],
-                always: vec![pattern.into()],
-                reason: None,
-                unreadable: false,
-                targets: vec![target],
-            };
-            let mut asks = Vec::new();
-            let mut seen = HashSet::new();
-            push_ask(&mut asks, &mut seen, ask(original.clone()));
-            push_ask(
-                &mut asks,
-                &mut seen,
-                ask(AccessGrant {
-                    path: PathBuf::from(plain),
-                    ..original.clone()
-                }),
-            );
-            assert_eq!(asks.len(), 1);
-            assert_eq!(
-                asks[0].targets,
-                [original.clone()],
-                "equivalent targets should merge without rewriting the first spelling"
-            );
-            push_ask(
-                &mut asks,
-                &mut seen,
-                ask(AccessGrant {
-                    kind: GrantKind::Subtree,
-                    ..original.clone()
-                }),
-            );
-            push_ask(
-                &mut asks,
-                &mut seen,
-                ask(AccessGrant {
-                    operation: AccessOperation::Write,
-                    ..original.clone()
-                }),
-            );
-            push_ask(
-                &mut asks,
-                &mut seen,
-                ask(AccessGrant {
-                    path: original.path.with_file_name("other.txt"),
-                    ..original
-                }),
-            );
-            assert_eq!(
-                asks[0].targets.len(),
-                4,
-                "different kind, mode or path must remain distinct"
-            );
-            assert_eq!(asks[0].patterns, [pattern]);
-            assert_eq!(asks[0].always, [pattern]);
+            assert_external_target_dedup(plain, verbatim);
         }
+    }
+
+    #[test]
+    fn external_target_dedup_preserves_distinct_paths_and_kinds() {
+        assert_external_target_dedup("dir/file.txt", "dir/file.txt");
+    }
+
+    fn assert_external_target_dedup(alias: &str, first: &str) {
+        use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
+        let original = AccessGrant {
+            path: PathBuf::from(first),
+            kind: GrantKind::File,
+            operation: AccessOperation::Read,
+        };
+        let pattern = "unchanged-host-pattern/*";
+        let ask = |target| PermissionAsk {
+            kind: PermissionKind::ExternalDirectory,
+            patterns: vec![pattern.into()],
+            always: vec![pattern.into()],
+            reason: None,
+            unreadable: false,
+            targets: vec![target],
+        };
+        let mut asks = Vec::new();
+        let mut seen = HashSet::new();
+        let alias = AccessGrant {
+            path: PathBuf::from(alias),
+            ..original.clone()
+        };
+        push_ask(&mut asks, &mut seen, ask(original.clone()));
+        push_ask(&mut asks, &mut seen, ask(alias.clone()));
+        assert_eq!(asks.len(), 1);
+        assert_eq!(
+            asks[0].targets,
+            [original.clone()],
+            "equivalent targets should merge without rewriting the first spelling"
+        );
+
+        let subtree = AccessGrant {
+            kind: GrantKind::Subtree,
+            ..original.clone()
+        };
+        let sibling = AccessGrant {
+            path: original.path.with_file_name("other.txt"),
+            ..original.clone()
+        };
+        push_ask(&mut asks, &mut seen, ask(subtree.clone()));
+        push_ask(
+            &mut asks,
+            &mut seen,
+            ask(AccessGrant {
+                operation: AccessOperation::Write,
+                ..alias.clone()
+            }),
+        );
+        push_ask(&mut asks, &mut seen, ask(alias));
+        push_ask(&mut asks, &mut seen, ask(sibling.clone()));
+        // A write grant already covers reads of the same path and kind. It
+        // must not widen to the subtree or a sibling, or lose write on a later read.
+        assert_eq!(
+            asks[0].targets,
+            [
+                AccessGrant {
+                    operation: AccessOperation::Write,
+                    ..original
+                },
+                subtree,
+                sibling,
+            ]
+        );
+        assert_eq!(asks[0].patterns, [pattern]);
+        assert_eq!(asks[0].always, [pattern]);
     }
 
     fn expected_new_file(scan_cwd: &Path, file: &str) -> PathBuf {

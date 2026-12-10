@@ -47,8 +47,8 @@ mod program_approvals {
             let run = program(&f, false, "run:outside-bash");
             let outside = f.dir.path().join("output.txt");
             std::fs::write(&outside, "not yet written").unwrap();
-            // A cwd builtin has no command ask of its own. Its redirect still writes.
-            let command = format!("cd . > '{}'", outside.display());
+            // An input redirect on a directory builtin asks only for the outside file.
+            let command = format!("cd . < '{}'", outside.display());
             let arguments = json!({"command": command});
             let dispatch =
                 |req: RawRequest, ctx: &AppContext| crate::commands::bash::handle(&req, ctx);
@@ -85,6 +85,7 @@ mod program_approvals {
             );
 
             use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
+            let write_command = format!("cd . > '{}'", outside.display());
             for (operation, corr) in [
                 (AccessOperation::Read, 9055),
                 (AccessOperation::Write, 9056),
@@ -100,38 +101,55 @@ mod program_approvals {
                 )
                 .unwrap();
                 let mut replies = f
-                    .send_tool(&run, "bash", arguments.clone(), corr, dispatch)
+                    .send_tool(
+                        &run,
+                        "bash",
+                        json!({"command":write_command}),
+                        corr,
+                        dispatch,
+                    )
                     .await;
-                let result = receive(&mut replies).await;
-                assert!(result.get("held").is_none(), "{result}");
-                if operation == AccessOperation::Read {
+                let command_card = if operation == AccessOperation::Read {
+                    let result = receive(&mut replies).await;
                     assert!(result.to_string().contains("path_outside_root"), "{result}");
-                    assert_eq!(
-                        std::fs::read_to_string(&outside).unwrap(),
-                        "not yet written"
-                    );
+                    None
                 } else {
+                    // The write grant clears the outside-file check, not the
+                    // Bash command ask that lets rules match output redirects.
+                    held(&mut replies).await;
+                    let card = controlled.request(1).await;
+                    assert_eq!(card["operation"], "exec");
+                    assert_eq!(card["command"], write_command);
+                    Some(card)
+                };
+                assert_eq!(
+                    std::fs::read_to_string(&outside).unwrap(),
+                    "not yet written"
+                );
+                if let Some(card) = command_card {
+                    controlled.answer(&card, "allow_once");
+                    let result = late(&f, &run, corr).await;
                     assert_ne!(result["isError"], true, "{result}");
                     assert_eq!(std::fs::read_to_string(&outside).unwrap(), "");
                 }
             }
-            let fresh = f.dir.path().join("ungranted-output.txt");
-            let arguments = json!({"command":format!("cd . > '{}'", fresh.display())});
+            let fresh = f.dir.path().join("ungranted-input.txt");
+            std::fs::write(&fresh, "input").unwrap();
+            let arguments = json!({"command":format!("cd . < '{}'", fresh.display())});
             f.ctx
                 .update_config(|config| config.file_access.outside_project = OutsideProject::Allow);
             let mut replies = f.send_tool(&run, "bash", arguments, 9052, dispatch).await;
             let allowed = receive(&mut replies).await;
             assert_ne!(allowed["isError"], true, "{allowed}");
             assert!(allowed.get("held").is_none(), "{allowed}");
-            assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "");
-            assert_eq!(f.fake.calls("consent.request").len(), 1);
+            assert_eq!(f.fake.calls("consent.request").len(), 2);
 
             let other = "printf still-requires-exec-approval";
             let mut replies = f
                 .send_tool(&run, "bash", json!({"command": other}), 9053, dispatch)
                 .await;
             held(&mut replies).await;
-            let card = controlled.request(1).await;
+            let card = controlled.request(2).await;
             assert_eq!(card["operation"], "exec");
             assert_eq!(card["command"], other);
             controlled.answer(&card, "deny");
@@ -153,7 +171,7 @@ mod program_approvals {
                     "{refused}"
                 );
             }
-            assert_eq!(f.fake.calls("consent.request").len(), 2);
+            assert_eq!(f.fake.calls("consent.request").len(), 3);
         }
     }
     struct Controlled {

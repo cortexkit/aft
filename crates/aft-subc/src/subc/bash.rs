@@ -10258,8 +10258,10 @@ mod grant_path_tests {
         assert_eq!(done.response_for_test().data["code"], "executor_busy");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn bash_admits_when_scheduler_lock_contention_clears() {
+        use aft_engine::test_bridge::bash_remote::ReplyBudgetTestExt as _;
+
         let (_dir, root) = super::super::test_support::test_root("bash-admission-retry");
         let executor = Arc::new(Executor::new());
         executor.register_actor(root.clone(), super::super::test_support::test_ctx());
@@ -10276,20 +10278,31 @@ mod grant_path_tests {
             });
         });
         held_rx.recv_timeout(watchdog).expect("hold admission lock");
-        let mut rx = deadline_test_call(
+        // Keep the retry clock frozen while the runtime waits for the executor
+        // thread. Real time is only a watchdog for a stuck test.
+        let (finished, pending) = std::sync::mpsc::channel::<()>();
+        let mut watchdog_task = tokio::task::spawn_blocking(move || pending.recv_timeout(watchdog));
+        let budget =
+            crate::blocking_wait::ReplyBudget::new(tokio::time::Instant::now().into_std(), None)
+                .with_runtime_clock();
+        let mut rx = deadline_test_call_owned(
             &executor,
             &root,
             |req, _| Response::success(req.id, json!({"output":"admitted"})),
             json!({"command":"printf admitted"}),
+            budget,
+            false,
         );
         // Keep the lock held through the synchronous probe, but release it before
         // the current-thread runtime can poll the deferred admission.
         release.send(()).expect("the lock holder must not time out");
         holder.join().unwrap();
-        let done = tokio::time::timeout(watchdog, rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let done = tokio::select! {
+            _ = &mut watchdog_task => panic!("Bash admission did not finish"),
+            done = rx.recv() => done.expect("Bash admission must reply"),
+        };
+        drop(finished);
+        let _ = watchdog_task.await.unwrap();
         let response = done.response_for_test();
         assert!(response.success, "{response:?}");
         assert_eq!(response.data["output"], "admitted");
