@@ -219,6 +219,14 @@ fn a_bare_name_after_a_path_change_is_asked_by_its_places() {
 }
 
 #[test]
+fn a_redirect_does_not_hide_path_from_a_launcher() {
+    let (_temp, project) = layout();
+    let scan = scan_in(&project);
+    let asks = scan("env > /dev/null PATH=. cat rc");
+    assert!(asks_command(&asks, "./cat rc"), "{asks:?}");
+}
+
+#[test]
 fn each_path_candidate_has_its_own_always_pattern() {
     let (_temp, project) = layout();
     let scan = scan_in(&project);
