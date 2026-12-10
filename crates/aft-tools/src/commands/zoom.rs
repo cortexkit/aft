@@ -1585,7 +1585,7 @@ fn zoom_one_symbol_inner(
         );
     }
 
-    if let Err(error) = crate::data_layer::grammar::prepare(ctx, path) {
+    if let Err(error) = crate::data_layer::grammar::prepare_for_read(ctx, path) {
         return crate::data_layer::grammar::error_response_for_path(&req.id, &error, path);
     }
     let matches = match resolve_zoom_symbol(
