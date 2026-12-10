@@ -102,6 +102,27 @@ describe("bash OpenCode 2 scenarios", () => {
       }
     }
   });
+
+  test.each(["complete", "incomplete"])(
+    "changed-files %s fixture arms the extended watcher marker wait",
+    async (kind) => {
+      const project = await mkdtemp(join(tmpdir(), "aft-bash-changed-files-"));
+      try {
+        const gitDir = join(project, ".git");
+        await mkdir(gitDir);
+        await extension.beforeScenario?.({
+          scenario: scenario(`bash/T6/bash-changed-files/${kind}`),
+          project_root: project,
+          run_root: project,
+          forensic_dir: project,
+          host_generation: "v2",
+        });
+        expect(existsSync(join(gitDir, "aft-test-extended-bash-marker-wait"))).toBe(true);
+      } finally {
+        await rm(project, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 describe("bash abort ordering", () => {

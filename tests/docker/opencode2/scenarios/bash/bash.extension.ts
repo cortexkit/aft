@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { bashDeadTransportDeclaration } from "../../harness/permission-plan.js";
@@ -16,6 +16,7 @@ import {
   judgeLinkedWorktreeResults,
   prepareLinkedWorktree,
 } from "./linked-worktree.js";
+
 const here = dirname(fileURLToPath(import.meta.url));
 const expectedIds = ["bash/T1/happy","bash/T1/linked_worktree","bash/T2/invalid_arguments","bash/T2/missing_target","bash/T3/fallback_ask_allow","bash/T3/fallback_ask_deny","bash/T3/fallback_config_deny","bash/T3/loop_ask_allow","bash/T3/loop_ask_deny","bash/T3/loop_config_deny","bash/T4/abort","bash/T5/completion_wake","bash/T5/message_aborts_sync_watch","bash/T5/message_detaches_wait","bash/T5/message_queue_keeps_wait","bash/T5/watch_pattern_once","bash/T6/bash-bash-output/complete","bash/T6/bash-bash-output/incomplete","bash/T6/bash-changed-files/complete","bash/T6/bash-changed-files/incomplete","bash/T6/bash-diff-lines/complete","bash/T6/bash-diff-lines/incomplete","bash/T7/happy","bash/T7/linked_worktree"];
 async function validate(context: HarnessValidationContext): Promise<void> {
@@ -121,6 +122,12 @@ const messageSentAt = new Map<string, number>();
 const linkedWorktreeExchanges = new Map<string, RecordedMockExchange[]>();
 
 async function beforeScenario(context: ScenarioLifecycleContext): Promise<void> {
+  if (context.scenario.id.startsWith("bash/T6/bash-changed-files/")) {
+    // Give the watcher time to acknowledge the end-of-command marker. The
+    // incomplete case must observe all 41 paths to exceed the 40-file cap.
+    // The Docker binary enables the test hook for this file.
+    await writeFile(join(context.project_root, ".git", "aft-test-extended-bash-marker-wait"), "");
+  }
   if (!isLinkedWorktreeScenario(context.scenario)) return;
   linkedWorktreeExchanges.set(context.forensic_dir, []);
   await prepareLinkedWorktree(context.project_root);
