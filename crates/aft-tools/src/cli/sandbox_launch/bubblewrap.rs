@@ -109,17 +109,28 @@ fn fallback_profile(
     mut profile: SandboxProfile,
     reason: Fallback,
 ) -> Result<(SandboxProfile, Vec<PathBuf>), SandboxLaunchError> {
+    let broad_writes = matches!(
+        profile.mode,
+        SandboxMode::Credentials | SandboxMode::Standard
+    );
     let mut mounts = profile.linux_mounts.take();
     if let Some(mounts) = &mut mounts {
         profile.write_deny.append(&mut mounts.fallback_write_deny);
+        if broad_writes {
+            // Standard carries configured read denies in the mount policy.
+            // Keep socket masks separate: Landlock cannot block a connection.
+            profile.read_deny.extend(
+                mounts
+                    .credential_masks
+                    .iter()
+                    .filter(|path| !landlock_backend::is_unix_socket(path))
+                    .cloned(),
+            );
+        }
     }
-    if matches!(
-        profile.mode,
-        SandboxMode::Credentials | SandboxMode::Standard
-    ) && profile.worker_gh_fence.is_some()
-    {
-        // Relaxed Landlock cannot hide the file the gh shim uses to tell worker
-        // shells from head shells.
+    if broad_writes && profile.worker_gh_fence.is_some() {
+        // The direct Landlock read split does not install the marker the gh
+        // shim uses to tell worker shells from head shells.
         profile.worker_gh_fence = Some(WorkerGhFence::Unenforced);
     }
     let profile = profile
@@ -180,6 +191,15 @@ fn hook_listing_roots(profile: &SandboxProfile, mounts: Option<&LinuxMountPolicy
 fn for_blocked_mount_layer(profile: &SandboxProfile, policy: &LinuxMountPolicy, reason: Fallback) {
     let mut unenforced = vec![reason.code().to_string()];
     for path in policy.credential_masks.iter().chain(&policy.read_masks) {
+        if matches!(
+            profile.mode,
+            SandboxMode::Credentials | SandboxMode::Standard
+        ) && profile.read_deny.contains(path)
+            && !landlock_backend::is_unix_socket(path)
+        {
+            // The direct Landlock report covers these read denies instead.
+            continue;
+        }
         unenforced.push(format!("mask:{}", path.display()));
     }
     let exact_write_denies = fallback_exact_write_denies(profile);
@@ -438,9 +458,11 @@ pub(super) fn apply_inner(args: &LaunchArgs) -> Result<(), SandboxLaunchError> {
     let InnerLaunch { inner, signals } =
         read_profile(fd).map_err(|error| SandboxLaunchError::unavailable(error.to_string()))?;
     let profile = &inner.profile;
-    let applied = landlock_backend::apply(profile, &inner.listing_dirs, &[]).map_err(|error| {
-        SandboxLaunchError::unavailable(format!("failed to apply Landlock ruleset: {error}"))
-    })?;
+    let applied = landlock_backend::apply_inside_bubblewrap(profile, &inner.listing_dirs).map_err(
+        |error| {
+            SandboxLaunchError::unavailable(format!("failed to apply Landlock ruleset: {error}"))
+        },
+    )?;
     verify_worker_gh_fence(profile)?;
     if profile.mode == SandboxMode::Strict {
         emit_linux_warning(profile, applied);

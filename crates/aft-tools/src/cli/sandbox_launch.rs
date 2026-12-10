@@ -590,7 +590,6 @@ fn emit_linux_warning(profile: &SandboxProfile, applied: landlock_backend::Appli
     } else {
         ""
     };
-    // Both modes currently use the same allow-by-default Landlock policy.
     if matches!(
         profile.mode,
         aft::config::SandboxMode::Standard | aft::config::SandboxMode::Credentials
@@ -599,7 +598,11 @@ fn emit_linux_warning(profile: &SandboxProfile, applied: landlock_backend::Appli
         if profile.worker_jail {
             denies.push(SESSION_DBUS_KEYRING.to_string());
         }
-        for path in profile.read_deny.iter().chain(&profile.data_policy.deny) {
+        for path in applied
+            .unenforced_reads
+            .iter()
+            .chain(&profile.data_policy.deny)
+        {
             denies.push(format!("read:{}", path.display()));
         }
         for path in profile
@@ -614,15 +617,19 @@ fn emit_linux_warning(profile: &SandboxProfile, applied: landlock_backend::Appli
             denies.push(format!("read:{}*", path.display()));
             denies.push(format!("write:{}*", path.display()));
         }
-        // The allow-by-default Landlock policy cannot deny the gh-shim canary, so the shim
-        // cannot recognize this worker shell. Say so with the other denies.
+        // The direct Landlock policy does not install the gh-shim canary, so
+        // the shim cannot recognize this worker shell.
         if profile.worker_gh_fence == Some(aft::sandbox_profile::WorkerGhFence::Unenforced) {
             denies.push(format!(
                 "operator gh fence: unenforced ({} profile)",
                 profile.mode
             ));
         }
-        eprintln!("sandbox-launch: profile={} unenforced=[{}] (Landlock cannot subtract denies from default-allow root grants){session_bus_reason}", profile.mode, denies.join(","));
+        eprintln!(
+            "sandbox-launch: profile={} backend=landlock unenforced=[{}]{session_bus_reason}",
+            profile.mode,
+            denies.join(",")
+        );
         return;
     }
     let write_roots = profile.write_allow_roots();
@@ -842,6 +849,7 @@ mod tests {
                 partially_enforced: false,
                 yama_same_uid_exposed: false,
                 signal_scope_enforced: false,
+                unenforced_reads: Vec::new(),
             });
             assert_eq!(status["signal_scope"], "not_enforced");
             assert_eq!(status["signal_scope_profile"], "worker");

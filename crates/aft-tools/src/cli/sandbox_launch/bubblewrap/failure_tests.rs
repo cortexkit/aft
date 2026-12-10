@@ -272,7 +272,7 @@ fn bwrap_failures_only_trusted_path_absence_and_explicit_userns_refusal_fall_bac
 }
 
 #[test]
-fn bwrap_failures_relaxed_fallback_runs_once_with_broad_access_and_full_report() {
+fn bwrap_failures_permissive_fallback_enforces_read_denies_but_keeps_broad_writes() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let denied = root.join("denied-bwrap");
@@ -304,7 +304,6 @@ fn bwrap_failures_relaxed_fallback_runs_once_with_broad_access_and_full_report()
             };
             let mut expected = vec![
                 reason.code().into(),
-                format!("mask:{}", credential.display()),
                 format!("mask:{}*", cargo.join("credentials").display()),
                 format!("operator gh fence: unenforced ({mode} profile)"),
                 "session_dbus_keyring".into(),
@@ -344,7 +343,12 @@ fn bwrap_failures_relaxed_fallback_runs_once_with_broad_access_and_full_report()
 from pathlib import Path
 import errno, os, sys
 credential, broad, parent = sys.argv[-3:]
-assert Path(credential).read_text() == 's5-disposable-secret'
+try:
+    Path(credential).read_text()
+except PermissionError as error:
+    assert error.errno == errno.EACCES, error
+else:
+    raise AssertionError('credential is readable')
 Path(broad).write_text('broad write allowed')
 try:
     os.kill(int(parent), 0)
@@ -388,6 +392,12 @@ del sys.argv[-3:]
                 "{stderr}"
             );
             assert!(!stderr.contains(UNAVAILABLE), "{stderr}");
+            for kind in ["mask", "read"] {
+                assert!(
+                    !stderr.contains(&format!("{kind}:{}", credential.display())),
+                    "{stderr}"
+                );
+            }
             let stdout = String::from_utf8_lossy(&output.stdout);
             let signal = stdout
                 .lines()
@@ -400,6 +410,82 @@ del sys.argv[-3:]
                 assert!(stderr.contains(&block), "missing {block} in {stderr}");
             }
         }
+    }
+}
+
+#[test]
+fn bwrap_failures_missing_bwrap_landlock_enforces_credential_and_configured_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let missing = root.join("missing-bwrap");
+    let home = root.join("home");
+    let ssh = home.join(".ssh");
+    let key = ssh.join("id_probe");
+    let project_file = root.join("checkout/project-file");
+    let denied = root.join("checkout/denied-file");
+    let unrelated = home.join("notes");
+    let new_file = home.join("new-notes");
+    for path in [&key, &project_file, &denied, &unrelated] {
+        seed(path);
+    }
+    let script = r#"
+from pathlib import Path
+import errno, sys
+
+project, ordinary, denied, key, new = map(Path, sys.argv[1:])
+assert project.read_text() == 's5-disposable-secret'
+assert ordinary.read_text() == 's5-disposable-secret'
+assert key in key.parent.iterdir(), 'Landlock should still allow directory listings'
+new.write_text('writes remain allowed')
+for path in (denied, key, new):
+    try:
+        path.read_text()
+    except PermissionError as error:
+        assert error.errno == errno.EACCES, error
+    else:
+        raise AssertionError(f'{path} is readable')
+"#;
+    for mode in [SandboxMode::Credentials, SandboxMode::Standard] {
+        let mut profile = fixture(root, mode);
+        // The profile carries exact read denies for built-in credential paths.
+        profile.read_deny = vec![ssh.clone()];
+        if mode == SandboxMode::Credentials {
+            profile.read_deny.push(denied.clone());
+        }
+        // Standard carries configured read denies in the mount policy.
+        profile.linux_mounts = Some(LinuxMountPolicy {
+            credential_masks: vec![denied.clone(), ssh.clone()],
+            ..Default::default()
+        });
+        let marker = root.join("failure-marker");
+        let fd_contents = root.join("fd-contents");
+        let payload = [
+            "/usr/bin/python3",
+            "-I",
+            "-B",
+            "-c",
+            script,
+            project_file.to_str().unwrap(),
+            unrelated.to_str().unwrap(),
+            denied.to_str().unwrap(),
+            key.to_str().unwrap(),
+            new_file.to_str().unwrap(),
+        ];
+        let mut cmd = child("fallback", &profile, &marker, &payload);
+        install_marker(&mut cmd, &fd_contents, 4);
+        let output = cmd.env(STATUS_PROBE, &missing).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{mode}: {stderr}");
+        assert!(stderr.contains(Fallback::Missing.code()), "{stderr}");
+        assert!(
+            stderr.lines().any(|line| line
+                == format!("sandbox-launch: profile={mode} backend=landlock unenforced=[]")),
+            "{stderr}"
+        );
+        for path in [&denied, &ssh] {
+            assert!(!stderr.contains(path.to_str().unwrap()), "{stderr}");
+        }
+        fs::remove_file(&new_file).unwrap();
     }
 }
 
