@@ -1120,7 +1120,23 @@ struct SymbolCallRange {
     symbol_index: usize,
     byte_start: usize,
     byte_end: usize,
-    callable_body: Option<std::ops::Range<usize>>,
+    callable_body: Option<CallableBody>,
+}
+
+#[derive(Debug)]
+enum CallableBody {
+    Plain(std::ops::Range<usize>),
+    FieldCallbacks(Vec<std::ops::Range<usize>>),
+}
+
+impl CallableBody {
+    fn contains(&self, start: usize, end: usize) -> bool {
+        let contains = |range: &std::ops::Range<usize>| range.start <= start && end <= range.end;
+        match self {
+            Self::Plain(range) => contains(range),
+            Self::FieldCallbacks(ranges) => ranges.iter().any(contains),
+        }
+    }
 }
 
 test_support_visibility! {
@@ -1278,7 +1294,10 @@ fn attribute_sites_to_symbols(
                 line_index.byte_offset(symbol.range.start_line, symbol.range.start_col);
             let byte_end = line_index.byte_offset(symbol.range.end_line, symbol.range.end_col);
             let callable_body = matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method)
-                .then(|| callable_body(root, byte_start, byte_end).unwrap_or(byte_start..byte_end));
+                .then(|| {
+                    callable_body(root, byte_start, byte_end)
+                        .unwrap_or(CallableBody::Plain(byte_start..byte_end))
+                });
             SymbolCallRange {
                 symbol_index,
                 byte_start,
@@ -1324,12 +1343,20 @@ fn attribute_sites_to_symbols(
                 range
                     .callable_body
                     .as_ref()
-                    .is_some_and(|body| body.start <= byte_start && byte_end <= body.end)
+                    .is_some_and(|body| body.contains(byte_start, byte_end))
             })
             .min_by_key(|range| (range.byte_end - range.byte_start, range.symbol_index));
         let mut attributed = false;
         for range_index in &active_ranges {
             let range = &ranges[*range_index];
+            // The field's outline span includes initialization. Only the inline
+            // callbacks execute as part of the callable field.
+            if matches!(
+                &range.callable_body,
+                Some(body @ CallableBody::FieldCallbacks(_)) if !body.contains(byte_start, byte_end)
+            ) {
+                continue;
+            }
             // An enclosing function or class does not execute a nested callable's body.
             if callable.is_some_and(|inner| {
                 range.symbol_index != inner.symbol_index
@@ -1372,12 +1399,28 @@ fn attribute_sites_to_symbols(
     calls_by_symbol
 }
 
-fn callable_body(root: Node<'_>, start: usize, end: usize) -> Option<std::ops::Range<usize>> {
+fn callable_body(root: Node<'_>, start: usize, end: usize) -> Option<CallableBody> {
     let mut node = root.descendant_for_byte_range(end.checked_sub(1)?, end)?;
     while node.start_byte() >= start && node.end_byte() <= end {
         if node.end_byte() == end {
             if let Some(body) = node.child_by_field_name("body") {
-                return Some(body.byte_range());
+                return Some(CallableBody::Plain(body.byte_range()));
+            }
+            if matches!(node.kind(), "public_field_definition" | "field_definition") {
+                let value = node.child_by_field_name("value")?;
+                if value.kind() == "call_expression" {
+                    let arguments = value.child_by_field_name("arguments")?;
+                    let ranges: Vec<_> = arguments
+                        .named_children(&mut arguments.walk())
+                        .filter(|argument| {
+                            matches!(argument.kind(), "arrow_function" | "function_expression")
+                        })
+                        .map(|argument| argument.byte_range())
+                        .collect();
+                    if !ranges.is_empty() {
+                        return Some(CallableBody::FieldCallbacks(ranges));
+                    }
+                }
             }
         }
         node = node.parent()?;
