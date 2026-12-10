@@ -499,6 +499,21 @@ fn scan_at_depth(
         _ => runs_unseen_code(&readable, source, node),
     };
     let mut scopes = super::tracked_cwd::Scopes::new(root, &changes_dir);
+    // Where each command may look its program up: a line that changes
+    // `PATH` can make a bare name run a file it or the project holds.
+    let path_changes = super::path_lookup::PathChanges::new(root, source, |command| {
+        readable.head(command).is_some_and(|head| {
+            functions.contains(head) || super::path_lookup::special_builtin(head)
+        })
+    });
+    // Whether the program `decoded` that `node` runs is the one its name
+    // says: written without a `/` and looked up in the line's starting
+    // `PATH`. A path such as `./cat`, or a bare name after `PATH=.`, may
+    // run any file.
+    let known_program = |node: Node<'_>, decoded: &str| {
+        !decoded.contains(['/', '\\'])
+            && (super::path_lookup::builtin(decoded) || !path_changes.lookup(node).changed())
+    };
     // Which commands may run before which: a command that removes, renames
     // or creates names changes where a later `cd` through `..` or `ln` goes.
     let all_commands = command_nodes.clone();
@@ -510,6 +525,7 @@ fn scan_at_depth(
                 Some(head) => {
                     let program = program_name(basename(head), names);
                     functions.contains(head)
+                        || !known_program(node, head)
                         || super::line_order::may_change_names(program.as_ref())
                         || runs_unseen_code(&readable, source, node)
                         || !readable.delegated(node).is_empty()
@@ -570,17 +586,28 @@ fn scan_at_depth(
     // What the command before may have changed, noted once the scan has
     // read it (and before the next command is checked).
     let mut changed_by_previous = Vec::new();
+    // Links made while bash expands a command's words apply from that
+    // command on (see `created_links::Order::From`), so tell the links
+    // which command's paths are being checked. Nested code runs as part of
+    // the command that delegates it, and keeps that command's place.
+    let place = |position: Option<usize>| {
+        if depth == 0 {
+            super::created_links::at(position);
+        }
+    };
     for node in command_nodes {
         line_order.record(std::mem::take(&mut changed_by_previous));
         while let Some((statement, subject)) =
             compound.next_if(|(_, subject)| subject.start_byte() <= node.start_byte())
         {
             scopes.enter(subject, call_cwd.as_deref(), &mut tracked);
+            place(Some(statement.start_byte()));
             for cwd in tracked.bases() {
                 open_compound(statement, cwd, &mut asks, &mut seen, &mut unknown_cwd);
             }
         }
         scopes.enter(node, call_cwd.as_deref(), &mut tracked);
+        place(Some(node.start_byte()));
         let bracket = readable.head(node) == Some("[");
         // Readability already refused unclear boundaries after a redirect
         // target; check again so argv can't silently lose a word.
@@ -634,13 +661,17 @@ fn scan_at_depth(
         // name. Decide that before following any directory change.
         let function_call = functions.contains(decoded);
         let cwd_builtin = CWD_COMMANDS.contains(&decoded) && !function_call;
+        let known = known_program(node, decoded);
         if function_call
+            || !known
             || super::line_order::may_change_names(head)
             || runs_unseen_code(&readable, source, node)
             || !readable.delegated(node).is_empty()
             || !readable.code_files(node).is_empty()
         {
-            changed_by_previous = changed_names(head, &parts, &tracked.bases());
+            // A program the name doesn't tell may change any name.
+            let named = if known { head } else { "" };
+            changed_by_previous = changed_names(named, &parts, &tracked.bases());
         }
         // Whether a place, in its spellings, is on disk when this command
         // runs as it is now.
@@ -818,8 +849,18 @@ fn scan_at_depth(
                 || super::line_order::runs_again(node)
                 || line_order.earlier_may_run_after(node, &all_commands)
                 || line_order.later_may_run_before(node, &all_commands);
+            // A command that runs while bash expands an enclosing command's
+            // words or redirects makes its links before that command uses
+            // any of its paths.
+            let order = if whole_line {
+                super::created_links::Order::WholeLine
+            } else if let Some(owner) = super::created_links::expansion_owner(node) {
+                super::created_links::Order::From(owner)
+            } else {
+                super::created_links::Order::After
+            };
             for cwd in tracked.bases() {
-                super::created_links::record(head, &args, cwd, whole_line, &settled);
+                super::created_links::record(head, &args, cwd, order, &settled);
             }
         }
         // A call runs the function's body here, after its arguments and
@@ -911,25 +952,75 @@ fn scan_at_depth(
         patterns.extend(extra);
         push_bash_ask(&mut asks, &mut seen, patterns, &canonical);
 
+        // After the line changes `PATH`, a bare name may run a file in any
+        // folder it added: ask for the program by each such place inside
+        // the project or a folder the user can write, as for `./cat`.
+        if let Some(project_root) = local_project.filter(|_| {
+            !function_call
+                && !decoded.contains(['/', '\\'])
+                && !super::path_lookup::builtin(decoded)
+        }) {
+            match path_changes.lookup(node) {
+                super::path_lookup::Lookup::Unchanged => {}
+                super::path_lookup::Lookup::Unknown => return vec![parse_failed_ask(true)],
+                super::path_lookup::Lookup::Folders(folders) => {
+                    for (folder, cwd) in folders.iter().flat_map(|folder| {
+                        tracked.bases().into_iter().map(move |cwd| (folder, cwd))
+                    }) {
+                        let written = if folder.is_empty() {
+                            "."
+                        } else {
+                            folder.as_str()
+                        };
+                        let Some(place) = joined_path(written, cwd)
+                            .as_deref()
+                            .and_then(resolve_physical)
+                        else {
+                            return vec![parse_failed_ask(true)];
+                        };
+                        if !within(&place, project_root) && !super::path_lookup::writable(&place) {
+                            continue;
+                        }
+                        let program = format!("{}/{decoded}", written.trim_end_matches('/'));
+                        let raw_head = super::indirect::quote(&program);
+                        let head_len = raw_head.len();
+                        let argv = std::iter::once(raw_head)
+                            .chain(tokens[1..].iter().cloned())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        push_bash_ask(
+                            &mut asks,
+                            &mut seen,
+                            host_patterns(&argv, Some(0..head_len), names),
+                            &canonical,
+                        );
+                    }
+                }
+            }
+        }
+
         for script in readable.delegated(node) {
             let local_project = local_project.filter(|_| !script.remote);
             let cwd = code_cwd
                 .filter(|_| script.same_directory)
                 .map(Path::to_owned);
-            for ask in scan_at_depth(
-                &script.code,
-                local_project,
-                cwd,
-                read_exemption,
-                depth + 1,
-                script.input_tail,
-                script.quoted_argv_time,
-                script.syntax.unwrap_or(syntax),
-                names,
-                // A launcher can change the environment or source startup files.
-                None,
-                cdpath,
-            ) {
+            let nested = super::path_lookup::inheriting(path_changes.launch(node), || {
+                scan_at_depth(
+                    &script.code,
+                    local_project,
+                    cwd,
+                    read_exemption,
+                    depth + 1,
+                    script.input_tail,
+                    script.quoted_argv_time,
+                    script.syntax.unwrap_or(syntax),
+                    names,
+                    // A launcher can change the environment or source startup files.
+                    None,
+                    cdpath,
+                )
+            });
+            for ask in nested {
                 if ask.unreadable {
                     return vec![parse_failed_ask(true)];
                 }
@@ -940,10 +1031,13 @@ fn scan_at_depth(
 
     for (statement, subject) in compound {
         scopes.enter(subject, call_cwd.as_deref(), &mut tracked);
+        place(Some(statement.start_byte()));
         for cwd in tracked.bases() {
             open_compound(statement, cwd, &mut asks, &mut seen, &mut unknown_cwd);
         }
     }
+    // A function's redirects open whenever it is called.
+    place(None);
 
     if let Some(project_root) = local_project {
         for redirect in super::redirect_args::function_redirects(root) {
@@ -2289,7 +2383,7 @@ enum RedirectTarget {
     Dynamic,
 }
 
-enum PathArgTarget {
+pub(super) enum PathArgTarget {
     Path(PathBuf),
     /// A pattern's fixed part and the matches that lead through a symlink.
     Paths(Vec<PathBuf>),
@@ -3017,7 +3111,7 @@ fn path_arg_target(arg: &str, cwd: Option<&Path>) -> PathArgTarget {
 /// removed (ANSI-C quotes decoded), and a tilde prefix, `$HOME` and `$PWD`
 /// expanded. Any other expansion makes it `Dynamic`; a word whose start
 /// the scan can't tell is `RelativeToUnknown`.
-fn expanded_text(arg: &str, cwd: Option<&Path>) -> Result<String, PathArgTarget> {
+pub(super) fn expanded_text(arg: &str, cwd: Option<&Path>) -> Result<String, PathArgTarget> {
     // An escape the scan doesn't decode may give any text.
     let arg = crate::bash_parse::requote_ansi_c(arg).ok_or(PathArgTarget::RelativeToUnknown)?;
     let unquoted = unquote(&arg);

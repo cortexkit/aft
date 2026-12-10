@@ -42,9 +42,8 @@ struct Links {
 #[derive(Clone, PartialEq, Eq)]
 struct Link {
     link: CreatedLink,
-    /// Whether a path written before the command may run after it, or the
-    /// command after a path written later (see [`Region::whole_line`]).
-    whole_line: bool,
+    /// Which paths of the line the link applies to.
+    order: Order,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -52,10 +51,50 @@ struct Region {
     /// The folder (a physical path) and whether it may itself become a
     /// link; `None` for anywhere.
     root: Option<RegionRoot>,
-    /// Whether a path written before the command may run after it: the
+    /// Which paths of the line the region applies to.
+    order: Order,
+}
+
+/// Which paths of a line a link or region applies to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Order {
+    /// The paths of the commands the scan reads after the one that makes
+    /// it.
+    After,
+    /// Every path: a path written before the command may run after it (the
     /// command is in a loop or a function body, or in code another command
-    /// runs. Otherwise only paths after it in the line are affected.
-    whole_line: bool,
+    /// runs), or the command after a path written later. From the second
+    /// pass on; the first reads the line without it.
+    WholeLine,
+    /// The paths of the commands that start at or after this byte of the
+    /// line: the command runs while bash expands the words or redirects of
+    /// an enclosing command starting there (a command substitution, a
+    /// here-string or heredoc, an assignment before the command), which is
+    /// before that command uses any of its paths.
+    From(usize),
+}
+
+impl Order {
+    /// Whether a link applies to a path checked at `position` (see
+    /// [`at`]); `found` tells whether this pass has seen it made, else it
+    /// is one the pass assumes.
+    fn applies(self, found: bool, position: Option<usize>) -> bool {
+        match self {
+            Order::After => found,
+            Order::WholeLine => !found,
+            Order::From(start) => position.is_none_or(|position| position >= start),
+        }
+    }
+
+    /// [`Order::applies`] for a region, which applies from the command that
+    /// makes it on, also in the pass that finds it, whatever its order.
+    fn region_applies(self, found: bool, position: Option<usize>) -> bool {
+        match self {
+            Order::After => found,
+            Order::WholeLine => true,
+            Order::From(_) => self.applies(found, position),
+        }
+    }
 }
 
 impl Links {
@@ -69,6 +108,10 @@ struct State {
     assumed: Links,
     /// The links this pass has seen the line create.
     found: Links,
+    /// The start byte of the command whose paths the scan is checking;
+    /// `None` when it can't tell, and then every [`Order::From`] link
+    /// applies.
+    position: Option<usize>,
 }
 
 thread_local! {
@@ -120,6 +163,7 @@ fn with_state<T>(assumed: Links, scan: &impl Fn() -> T) -> (T, Links) {
         state.borrow_mut().replace(State {
             assumed,
             found: Links::default(),
+            position: None,
         })
     });
     let restore = Restore(previous);
@@ -161,13 +205,20 @@ pub(super) fn resolve(path: &Path) -> Resolved {
             return Resolved::Unaffected;
         };
         let assumed = &state.assumed;
+        let position = state.position;
         // A region applies from the command that makes it on, and from the
         // start of the line when the line may come back to it.
         let regions: Vec<&Region> = assumed
             .regions
             .iter()
-            .filter(|region| region.whole_line)
-            .chain(&state.found.regions)
+            .filter(|region| region.order.region_applies(false, position))
+            .chain(
+                state
+                    .found
+                    .regions
+                    .iter()
+                    .filter(|region| region.order.region_applies(true, position)),
+            )
             .collect();
         // A link applies from the command that makes it on, in the order
         // the line runs; one that may run out of that order applies to the
@@ -176,8 +227,14 @@ pub(super) fn resolve(path: &Path) -> Resolved {
         let links: Vec<CreatedLink> = assumed
             .links
             .iter()
-            .filter(|link| link.whole_line)
-            .chain(state.found.links.iter().filter(|link| !link.whole_line))
+            .filter(|link| link.order.applies(false, position))
+            .chain(
+                state
+                    .found
+                    .links
+                    .iter()
+                    .filter(|link| link.order.applies(true, position)),
+            )
             .map(|link| link.link.clone())
             .collect();
         // A link whose place can't be told counts for the whole line.
@@ -203,15 +260,14 @@ pub(super) fn resolve(path: &Path) -> Resolved {
 }
 
 /// Notes the links the command `head args…` makes when run in `cwd`.
-/// `whole_line` tells whether a path written before it may run after it,
-/// or the command before a path written after it;
-/// `settled` whether a name (given in its spellings) is on disk when the
-/// command runs as it is now.
+/// `order` tells which paths of the line they apply to; `settled` whether
+/// a name (given in its spellings) is on disk when the command runs as it
+/// is now.
 pub(super) fn record(
     head: &str,
     args: &[&str],
     cwd: Option<&Path>,
-    whole_line: bool,
+    order: Order,
     settled: Settled<'_>,
 ) {
     let created = links(head, args, cwd, settled);
@@ -225,7 +281,7 @@ pub(super) fn record(
             None => state.found.anywhere = true,
             Some(links) => {
                 for link in links {
-                    let link = Link { link, whole_line };
+                    let link = Link { link, order };
                     if !state.found.links.contains(&link) {
                         state.found.links.push(link);
                     }
@@ -237,12 +293,50 @@ pub(super) fn record(
             None => vec![None],
         };
         for root in roots {
-            let region = Region { root, whole_line };
+            let region = Region { root, order };
             if !state.found.regions.contains(&region) {
                 state.found.regions.push(region);
             }
         }
     })
+}
+
+/// Notes that the scan now checks the paths of a command starting at byte
+/// `position` of the line, or, with `None`, paths whose moment it can't
+/// place (see [`Order::From`]).
+pub(super) fn at(position: Option<usize>) {
+    STATE.with(|state| {
+        if let Some(state) = state.borrow_mut().as_mut() {
+            state.position = position;
+        }
+    })
+}
+
+/// Where the links the command `node` makes start to apply, when bash runs
+/// it while expanding the words or redirects of an enclosing command: in a
+/// command substitution or backticks in its words or in an assignment
+/// before it, or in a here-string, heredoc or redirect target of the
+/// statement. Bash expands all of a command's words before it opens its
+/// redirects or runs it, so the links exist for every path of the
+/// outermost such command, which starts at the returned byte.
+pub(super) fn expansion_owner(node: tree_sitter::Node<'_>) -> Option<usize> {
+    let mut owner = None;
+    let mut child = node;
+    while let Some(parent) = child.parent() {
+        match parent.kind() {
+            "command" => owner = Some(parent.start_byte()),
+            "redirected_statement"
+                if parent
+                    .child_by_field_name("body")
+                    .is_none_or(|body| body.id() != child.id()) =>
+            {
+                owner = Some(parent.start_byte());
+            }
+            _ => {}
+        }
+        child = parent;
+    }
+    owner
 }
 
 /// The links `head args…` makes when run in `cwd` (see [`record`]).

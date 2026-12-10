@@ -313,11 +313,11 @@ fn moves_folder(reading: &super::copy_options::Reading, cwd: Option<&Path>) -> b
     let Some((_, sources)) = reading.split() else {
         return false;
     };
-    // A source with an expansion is a path the scan doesn't follow, as
-    // for any other command.
+    // A source with an expansion or a pattern may name a symlink or a
+    // folder, as for `copy`.
     sources.iter().any(|source| {
         let Some(source) = source.as_deref() else {
-            return false;
+            return true;
         };
         let Some(path) = super::scan::joined_path(source, cwd) else {
             return true;
