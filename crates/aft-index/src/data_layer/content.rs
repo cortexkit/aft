@@ -67,7 +67,7 @@ use crate::parser::LangId;
 /// substituting arguments into the type names. 27 adds JavaScript and
 /// TypeScript class fields initialized with functions or function-wrapping
 /// calls to the outline table.
-pub const EXTRACTOR_VERSION: &str = "ruled-callgraph-v14-resolver-precision+record-27";
+pub const EXTRACTOR_VERSION: &str = "ruled-callgraph-v15-callback-ownership+record-27";
 
 /// The language of a resolver configuration file the call graph reads raw,
 /// or the start of it. A configuration record also holds the TODO markers
