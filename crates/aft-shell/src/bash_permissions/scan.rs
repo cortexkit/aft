@@ -823,7 +823,9 @@ fn scan_at_depth(
                 }
             }
             // Folders a tool writes into, named by an option (`tar -C`,
-            // `git --work-tree`) or a `git clone` operand. A value the scan
+            // `git --work-tree`) or a `git clone` operand, and the files and
+            // folders a tool writes through an operand or output option
+            // (`rsync`'s destination, `tar -cf`, `curl -o`). A value the scan
             // can't place leaves the directory unknown.
             let folders = if function_call {
                 Vec::new()
@@ -834,10 +836,7 @@ fn scan_at_depth(
                 .iter()
                 .flat_map(|folder| tracked.bases().into_iter().map(move |cwd| (folder, cwd)))
             {
-                let target = match folder {
-                    super::folder_options::FolderWord::Raw(raw) => path_arg_target(raw, cwd),
-                    super::folder_options::FolderWord::Unknown => PathArgTarget::RelativeToUnknown,
-                };
+                let target = super::folder_options::target(folder, cwd);
                 match target {
                     PathArgTarget::Path(path) => {
                         push_external_path(&mut asks, &mut seen, project_root, &path, None)
@@ -3127,13 +3126,24 @@ pub(super) fn change_directory_for_tests(words: &[&str], cwd: &mut Option<PathBu
 }
 
 fn path_arg_target(arg: &str, cwd: Option<&Path>) -> PathArgTarget {
+    path_arg_target_from(arg, cwd, cwd)
+}
+
+/// The target of the argument word `arg`, which bash expands in `cwd` and
+/// the command reads from the folder `base` when the result is relative
+/// (`tar -C a -C b` reads `b` from `a`).
+pub(super) fn path_arg_target_from(
+    arg: &str,
+    cwd: Option<&Path>,
+    base: Option<&Path>,
+) -> PathArgTarget {
     // A word without expansions or glob characters is exactly its decoded
     // text, whatever quoting spells it (`$'\x2e\x2e'`, `'$x'`).
     if let Some(text) = crate::bash_parse::decode_literal_word(arg) {
-        return literal_path_target(&text, cwd);
+        return literal_path_target(&text, base);
     }
     match expanded_text(arg, cwd) {
-        Ok(text) => path_text_target(&text, cwd, true),
+        Ok(text) => path_text_target(&text, base, true),
         Err(target) => target,
     }
 }

@@ -7,20 +7,53 @@
 //! `cargo --target-dir` and the like put their output there. The scan
 //! checks such a folder like a file command's operand: outside the project
 //! it gets a folder ask. A value with an expansion can't be placed, so it
-//! makes the line's directory unknown.
+//! makes the line's directory unknown. The files and folders a tool writes
+//! through an operand or an output option (`rsync`'s destination,
+//! `tar -cf`, `curl -o`) are read in `outputs`.
 //!
 //! A word that is only an expansion (`tar $OPTS`) is not read as one of
 //! these options, as for any other dynamic argument.
 
+use std::path::Path;
+
+use super::scan::PathArgTarget;
 use crate::bash_parse::decode_literal_word;
+
+mod outputs;
 
 /// A folder named by an option, as the scan should check it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum FolderWord {
     /// A shell word: the value as written, or literal text quoted again.
     Raw(String),
+    /// Shell words read in turn (`tar -C a -C b`): bash expands each one in
+    /// the shell's folder, and the tool reads a relative one from the
+    /// folder the words before it name.
+    Chain(Vec<String>),
     /// A value the scan can't separate from its option word.
     Unknown,
+}
+
+/// Where `folder` leads when the shell is in `cwd`. Each word of a chain
+/// is expanded before the scan decides whether it is relative: an
+/// expansion such as `"$HOME"` can make it absolute. After a word the scan
+/// can't place, a relative word is unknown too.
+pub(super) fn target(folder: &FolderWord, cwd: Option<&Path>) -> PathArgTarget {
+    let words = match folder {
+        FolderWord::Raw(raw) => std::slice::from_ref(raw),
+        FolderWord::Chain(words) => words.as_slice(),
+        FolderWord::Unknown => return PathArgTarget::RelativeToUnknown,
+    };
+    let mut base = cwd.map(Path::to_path_buf);
+    let mut target = PathArgTarget::None;
+    for word in words {
+        target = super::scan::path_arg_target_from(word, cwd, base.as_deref());
+        base = match &target {
+            PathArgTarget::Path(path) => Some(path.clone()),
+            _ => None,
+        };
+    }
+    target
 }
 
 /// How a tool reads the options that name a folder it writes into.
@@ -101,7 +134,7 @@ fn spec(head: &str) -> Option<Spec> {
             ..Spec::default()
         },
         "bun" => Spec {
-            long: &["cwd", "outdir"],
+            long: &["cwd", "outdir", "outfile"],
             ..Spec::default()
         },
         "cargo" => Spec {
@@ -135,15 +168,16 @@ fn spec(head: &str) -> Option<Spec> {
 }
 
 /// The folders the command `head words…` (its words as written) writes
-/// into through an option or, for `git`, an operand.
+/// into through an option or, for `git`, an operand, and the files and
+/// folders it writes that `outputs` reads.
 pub(super) fn write_folders(head: &str, words: &[&str]) -> Vec<FolderWord> {
     if head == "git" {
         return git(words);
     }
+    let mut out = outputs::output_paths(head, words);
     let Some(spec) = spec(head) else {
-        return Vec::new();
+        return out;
     };
-    let mut out = Vec::new();
     let mut base: Option<FolderWord> = None;
     let mut index = 0;
     let mut push = |value: FolderWord, out: &mut Vec<FolderWord>| {
@@ -156,24 +190,11 @@ pub(super) fn write_folders(head: &str, words: &[&str]) -> Vec<FolderWord> {
         };
         out.push(value);
     };
-    // `tar xCf DIR a.tar`: the first word holds option letters without a
-    // dash, and each letter that takes a value takes the next word, in
-    // order.
     if matches!(head, "tar" | "bsdtar" | "gtar") {
-        if let Some(first) = words.first().and_then(|word| decode_literal_word(word)) {
-            if !first.starts_with('-') {
-                index = 1;
-                for letter in first.chars() {
-                    if letter == 'C' {
-                        if let Some(value) = words.get(index) {
-                            push(FolderWord::Raw((*value).to_owned()), &mut out);
-                        }
-                        index += 1;
-                    } else if spec.values.contains(letter) {
-                        index += 1;
-                    }
-                }
-            }
+        let (values, next) = tar_letters(&spec, words);
+        index = next;
+        for value in values {
+            push(value, &mut out);
         }
     }
     while let Some(raw) = words.get(index) {
@@ -194,6 +215,42 @@ pub(super) fn write_folders(head: &str, words: &[&str]) -> Vec<FolderWord> {
     out
 }
 
+/// `tar xCf DIR a.tar`: the first word holds option letters without a
+/// dash, and each letter that takes a value takes the next word, in order.
+/// The values of `spec.short` letters, and the index of the first word
+/// after the values (0 when the first word starts with a dash).
+fn tar_letters(spec: &Spec, words: &[&str]) -> (Vec<FolderWord>, usize) {
+    let mut out = Vec::new();
+    let Some(first) = words.first().and_then(|word| decode_literal_word(word)) else {
+        return (out, 0);
+    };
+    if first.starts_with('-') {
+        return (out, 0);
+    }
+    let mut index = 1;
+    for letter in first.chars() {
+        if spec.short.contains(letter) {
+            if let Some(value) = words.get(index) {
+                out.push(FolderWord::Raw((*value).to_owned()));
+            }
+            index += 1;
+        } else if spec.values.contains(letter) {
+            index += 1;
+        }
+    }
+    (out, index)
+}
+
+/// The literal text at the start of the shell word `raw`, before its first
+/// expansion or quote (after an opening double quote).
+fn literal_start(raw: &str) -> &str {
+    raw.strip_prefix('"')
+        .unwrap_or(raw)
+        .split(['\'', '"', '$', '`', '~', '\\', '<', '>'])
+        .next()
+        .unwrap_or_default()
+}
+
 /// What one word means for the options a [`Spec`] reads.
 enum Found {
     /// `--`: no options follow.
@@ -212,13 +269,7 @@ fn read_word(spec: &Spec, raw: &str) -> Found {
     let text = match decoded.as_deref() {
         Some("--") => return Found::End,
         Some(text) => text,
-        // The literal text before the word's first expansion or quote.
-        None => raw
-            .strip_prefix('"')
-            .unwrap_or(raw)
-            .split(['\'', '"', '$', '`', '~', '\\', '<', '>'])
-            .next()
-            .unwrap_or_default(),
+        None => literal_start(raw),
     };
     let literal = decoded.is_some();
     // The value that starts at byte `start` of the word's text.
@@ -290,18 +341,24 @@ fn read_word(spec: &Spec, raw: &str) -> Found {
     Found::Nothing
 }
 
-/// `value` read from the folder `base` when it is relative.
+/// `value` read from the folder `base` when it is relative. Whether it is
+/// can be told only after bash expands it (`-C "$HOME"`), so the words stay
+/// separate and [`target`] reads them in turn.
 fn join(base: Option<FolderWord>, value: FolderWord) -> FolderWord {
-    let (Some(base), FolderWord::Raw(raw)) = (base, &value) else {
+    let Some(base) = base else {
         return value;
     };
-    let absolute = raw.starts_with(['/', '~'])
-        || decode_literal_word(raw).is_some_and(|text| std::path::Path::new(&text).is_absolute());
-    match base {
-        _ if absolute => value,
-        FolderWord::Raw(base) => FolderWord::Raw(format!("{base}/{raw}")),
-        FolderWord::Unknown => FolderWord::Unknown,
+    let mut words = match base {
+        FolderWord::Raw(raw) => vec![raw],
+        FolderWord::Chain(words) => words,
+        FolderWord::Unknown => return FolderWord::Unknown,
+    };
+    match value {
+        FolderWord::Raw(raw) => words.push(raw),
+        FolderWord::Chain(more) => words.extend(more),
+        FolderWord::Unknown => return FolderWord::Unknown,
     }
+    FolderWord::Chain(words)
 }
 
 /// Git subcommands that only read, whatever folder `-C`, `--work-tree` or
@@ -348,15 +405,9 @@ const GIT_READERS: &[&str] = &[
 /// folder.
 const GIT_GLOBAL_VALUES: &[&str] = &["-c", "--namespace", "--config-env", "--super-prefix"];
 
-/// Options of `git clone`, `git init` and `git worktree add` whose value,
-/// in the next word, is not the new folder.
+/// Long options of `git clone`, `git init` and `git worktree add` whose
+/// value, in the next word, is not the new folder.
 const GIT_OPERAND_VALUES: &[&str] = &[
-    "-b",
-    "-B",
-    "-o",
-    "-c",
-    "-u",
-    "-j",
     "--branch",
     "--origin",
     "--config",
@@ -559,15 +610,18 @@ fn git_operands(
             }
         } else if let Some(dir) = word.strip_prefix("--separate-git-dir=") {
             separate.push(FolderWord::Raw(super::indirect::quote(dir)));
-        } else if GIT_OPERAND_VALUES.contains(&word.as_str())
-            || (!word.starts_with("--")
-                && word[1..]
-                    .chars()
-                    .last()
-                    .is_some_and(|last| "bBocuj".contains(last)))
-        {
-            // A bundle such as `-qb NAME` ends with the option that takes
-            // the next word.
+        } else if let Some(letters) = word.strip_prefix('-').filter(|_| !word.starts_with("--")) {
+            // Git reads a cluster such as `-qb NAME` letter by letter: a
+            // letter that takes a value takes the rest of the word
+            // (`-bdoc`), and the next word only when nothing follows it.
+            if letters
+                .char_indices()
+                .find(|(_, letter)| "bBocuj".contains(*letter))
+                .is_some_and(|(at, _)| at + 1 == letters.len())
+            {
+                index += 1;
+            }
+        } else if GIT_OPERAND_VALUES.contains(&word.as_str()) {
             index += 1;
         }
     }
@@ -589,6 +643,7 @@ mod tests {
             .into_iter()
             .map(|folder| match folder {
                 FolderWord::Raw(raw) => raw,
+                FolderWord::Chain(words) => words.join(" | "),
                 FolderWord::Unknown => "?".to_owned(),
             })
             .collect()
@@ -599,8 +654,21 @@ mod tests {
         assert_eq!(folders("tar", &["xCf", "d", "a.tar"]), ["d"]);
         assert_eq!(folders("tar", &["xfC", "a.tar", "d"]), ["d"]);
         assert_eq!(folders("tar", &["-xfC", "a.tar"]), Vec::<String>::new());
-        assert_eq!(folders("tar", &["-x", "-C", "a", "-C", "b"]), ["a", "a/b"]);
-        assert_eq!(folders("tar", &["-C", "a", "-C", "/b"]), ["a", "/b"]);
+        assert_eq!(
+            folders("tar", &["-x", "-C", "a", "-C", "b"]),
+            ["a", "a | b"]
+        );
+        // Each value is expanded before it is read from the previous
+        // folder (see `target`), so an absolute one stays in the chain.
+        assert_eq!(folders("tar", &["-C", "a", "-C", "/b"]), ["a", "a | /b"]);
+        assert_eq!(
+            folders("tar", &["xCCf", "a", "\"$HOME\"", "f.tar"]),
+            ["a", "a | \"$HOME\""]
+        );
+        assert_eq!(
+            folders("tar", &["--directory=a", "-C", "\"$HOME\"/t"]),
+            ["a", "a | \"$HOME\"/t"]
+        );
         assert_eq!(folders("tar", &["--dir=d"]), ["d"]);
         assert_eq!(folders("tar", &["--", "-C", "d"]), Vec::<String>::new());
         // An expansion may finish the option's name, or carry the value.
@@ -627,10 +695,10 @@ mod tests {
         assert!(folders("git", &["-C", "d", "branch", "-a"]).is_empty());
         assert_eq!(folders("git", &["-C", "d", "branch", "-D", "x"]), ["d"]);
         assert_eq!(folders("git", &["-C", "d", "config", "k", "v"]), ["d"]);
-        assert_eq!(folders("git", &["-C", "a", "-C", "b", "init"]), ["a/b"]);
+        assert_eq!(folders("git", &["-C", "a", "-C", "b", "init"]), ["a | b"]);
         assert_eq!(
             folders("git", &["-C", "a", "--work-tree=w", "checkout"]),
-            ["a/w", "a"]
+            ["a | w", "a"]
         );
         assert_eq!(
             folders("git", &["clone", "-b", "m", "repo", "dir"]),
@@ -648,5 +716,73 @@ mod tests {
             ["o.tar"]
         );
         assert!(folders("git", &["--version"]).is_empty());
+    }
+
+    /// Git reads a short-option cluster letter by letter: a letter that
+    /// takes a value takes the rest of the word, and the next word only
+    /// when nothing follows it.
+    #[test]
+    fn git_short_option_clusters_take_their_value_as_git_does() {
+        let cases: [(&[&str], &str); 8] = [
+            (&["worktree", "add", "-q", "-bdoc", "../wt"], "../wt"),
+            (&["worktree", "add", "-q", "-bfoo", "../wt"], "../wt"),
+            (&["init", "-q", "-bgo", "../n"], "../n"),
+            (&["clone", "-qob", ".", "../c"], "../c"),
+            (&["clone", "-q", "-cuser.name=bob", ".", "../c"], "../c"),
+            (&["clone", "-ccore.x=auto", ".", "../c"], "../c"),
+            // A value-taking letter at the end of a cluster takes the next
+            // word.
+            (&["clone", "-qb", "main", ".", "../c"], "../c"),
+            (&["worktree", "add", "-fB", "t", "../wt"], "../wt"),
+        ];
+        for (words, folder) in cases {
+            assert_eq!(folders("git", words), [folder], "{words:?}");
+        }
+    }
+
+    /// A relative folder is read from the previous one only when it is
+    /// still relative after expansion.
+    #[cfg(unix)]
+    #[test]
+    fn chained_folders_are_expanded_before_they_are_joined() {
+        use super::target;
+        use crate::bash_permissions::scan::PathArgTarget;
+        use std::path::{Path, PathBuf};
+        let cwd = Path::new("/workspace/project");
+        let resolve = |head: &str, words: &[&str]| -> Vec<Option<PathBuf>> {
+            write_folders(head, words)
+                .iter()
+                .map(|folder| match target(folder, Some(cwd)) {
+                    PathArgTarget::Path(path) => Some(path),
+                    _ => None,
+                })
+                .collect()
+        };
+        let path = |text: &str| Some(PathBuf::from(text));
+        assert_eq!(
+            resolve(
+                "tar",
+                &["-xf", "a.tar", "-C", "sub", "-C", "\"$PWD/../other\""]
+            ),
+            [path("/workspace/project/sub"), path("/workspace/other")]
+        );
+        assert_eq!(
+            resolve("tar", &["-C", "sub", "-C", "in", "-C", ".."]),
+            [
+                path("/workspace/project/sub"),
+                path("/workspace/project/sub/in"),
+                path("/workspace/project/sub")
+            ]
+        );
+        assert_eq!(
+            resolve("git", &["-C", "sub", "diff", "--output=\"$PWD\"/../d"]),
+            [path("/workspace/d")]
+        );
+        // After a value the scan can't place, a relative one is unknown
+        // too, while an absolute one is still placed.
+        assert_eq!(
+            resolve("tar", &["-C", "\"$D\"", "-C", "x", "-C", "/abs"]),
+            [None, None, path("/abs")]
+        );
     }
 }

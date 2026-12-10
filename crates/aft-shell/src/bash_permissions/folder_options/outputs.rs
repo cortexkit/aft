@@ -1,0 +1,497 @@
+//! Files and folders a tool writes that an operand or an output option
+//! names: `rsync`'s destination, the archive `tar -c`, `zip` and `7z a`
+//! write, the folder `7z x -o` fills, the operands of `cmake -E copy` and
+//! its kin, an install prefix or output folder defined for `cmake`,
+//! `curl -o`, `tee`'s files, a C compiler's `-o`, and the folders
+//! `python3 -m venv` and `python3 -m pip -t` fill. The scan checks each
+//! like a file command's operand; a value it can't place leaves the line's
+//! directory unknown.
+
+use super::{join, literal_start, read_word, tar_letters, write_options, FolderWord, Found, Spec};
+use crate::bash_parse::decode_literal_word;
+
+/// The files and folders `head words…` (its words as written) writes
+/// through an operand or an output option.
+pub(super) fn output_paths(head: &str, words: &[&str]) -> Vec<FolderWord> {
+    match head {
+        "rsync" => rsync(words),
+        "tar" | "bsdtar" | "gtar" => tar_archive(words),
+        // `zip ARCHIVE FILES…`: the archive is the first operand, and
+        // `-O FILE` writes another one. Every operand is checked, as for
+        // `cp`.
+        "zip" | "tee" => operands(words),
+        "7z" | "7za" | "7zr" | "7zz" => seven_zip(words),
+        "cmake" => cmake(words),
+        "curl" => curl(words),
+        "cc" | "gcc" | "clang" | "c++" | "g++" | "clang++" => write_options(
+            &Spec {
+                short: "o",
+                long: &["output"],
+                ..Spec::default()
+            },
+            words,
+        ),
+        _ if python(head) => python_module(words),
+        _ => Vec::new(),
+    }
+}
+
+/// Every word read as a file name: each one not spelled as an option, and
+/// each one after `--`. A word with an expansion counts as a name.
+fn operands(words: &[&str]) -> Vec<FolderWord> {
+    let mut out = Vec::new();
+    let mut options = true;
+    for raw in words {
+        match decode_literal_word(raw) {
+            Some(word) if options && word == "--" => options = false,
+            Some(word) if options && word.starts_with('-') && word != "-" => {}
+            _ => out.push(FolderWord::Raw((*raw).to_owned())),
+        }
+    }
+    out
+}
+
+/// Where `rsync` copies to, in every way it may read its words (see
+/// `copy_options`). A remote `host:path` destination isn't local.
+fn rsync(words: &[&str]) -> Vec<FolderWord> {
+    let decoded: Vec<Option<String>> = words.iter().map(|word| decode_literal_word(word)).collect();
+    let Some(readings) = super::super::copy_options::readings("rsync", &decoded) else {
+        return vec![FolderWord::Unknown];
+    };
+    let mut out = Vec::new();
+    for reading in &readings {
+        let Some((destination, _)) = reading.split() else {
+            continue;
+        };
+        match destination {
+            None => out.push(FolderWord::Unknown),
+            Some(text)
+                if text
+                    .split_once(':')
+                    .is_some_and(|(host, _)| !host.contains('/')) => {}
+            Some(text) => out.push(FolderWord::Raw(super::super::indirect::quote(text))),
+        }
+    }
+    out
+}
+
+/// The archive file (`-f`, `--file`) a `tar` that creates or changes an
+/// archive writes. One that only extracts, lists or compares reads it; a
+/// line where the scan sees no mode is read as writing.
+fn tar_archive(words: &[&str]) -> Vec<FolderWord> {
+    let spec = Spec {
+        short: "f",
+        long: &["file"],
+        values: "bCFgHIKLNTVX",
+        bundles: true,
+        abbreviate: true,
+        ..Spec::default()
+    };
+    let mut writes = false;
+    let mut reads = false;
+    for (index, raw) in words.iter().enumerate() {
+        let Some(word) = decode_literal_word(raw) else {
+            continue;
+        };
+        if word == "--" {
+            break;
+        }
+        let letters = if let Some(long) = word.strip_prefix("--") {
+            match long.split('=').next().unwrap_or_default() {
+                "create" | "append" | "update" | "catenate" | "concatenate" | "delete" => {
+                    writes = true
+                }
+                "extract" | "get" | "list" | "diff" | "compare" => reads = true,
+                _ => {}
+            }
+            continue;
+        } else if let Some(letters) = word.strip_prefix('-') {
+            letters
+        } else if index == 0 {
+            // Old-style letters without a dash.
+            word.as_str()
+        } else {
+            continue;
+        };
+        for letter in letters.chars() {
+            match letter {
+                'c' | 'r' | 'u' | 'A' => writes = true,
+                'x' | 't' | 'd' => reads = true,
+                _ => {}
+            }
+            // After a dash the rest of the word is this letter's value.
+            if word.starts_with('-') && (spec.values.contains(letter) || letter == 'f') {
+                break;
+            }
+        }
+    }
+    if reads && !writes {
+        return Vec::new();
+    }
+    let (mut out, index) = tar_letters(&spec, words);
+    out.extend(write_options(&spec, &words[index..]));
+    out
+}
+
+/// `7z COMMAND [SWITCHES] ARCHIVE [FILES]`: the `-o` folder an extraction
+/// fills, the `-w` working folder, and the archive of a command that
+/// writes it (`a`, `u`, `d`, `rn`). Switch values are attached.
+fn seven_zip(words: &[&str]) -> Vec<FolderWord> {
+    let spec = Spec {
+        short: "ow",
+        ..Spec::default()
+    };
+    let mut out = Vec::new();
+    let mut operands = Vec::new();
+    let mut options = true;
+    for raw in words {
+        let decoded = decode_literal_word(raw);
+        if options && decoded.as_deref() == Some("--") {
+            options = false;
+            continue;
+        }
+        let text = decoded.as_deref().unwrap_or_else(|| literal_start(raw));
+        if options && text.starts_with('-') && text != "-" {
+            if let Found::Attached(value) = read_word(&spec, raw) {
+                out.push(value);
+            }
+        } else {
+            operands.push(*raw);
+        }
+    }
+    match operands.first().map(|command| decode_literal_word(command)) {
+        Some(None) => out.push(FolderWord::Unknown),
+        Some(Some(command))
+            if matches!(
+                command.to_ascii_lowercase().as_str(),
+                "a" | "u" | "d" | "rn"
+            ) =>
+        {
+            out.extend(
+                operands
+                    .get(1)
+                    .map(|archive| FolderWord::Raw((*archive).to_owned())),
+            );
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Cache entries that name a folder cmake installs or builds into.
+const CMAKE_FOLDERS: &[&str] = &[
+    "CMAKE_INSTALL_PREFIX",
+    "CMAKE_STAGING_PREFIX",
+    "CMAKE_RUNTIME_OUTPUT_DIRECTORY",
+    "CMAKE_LIBRARY_OUTPUT_DIRECTORY",
+    "CMAKE_ARCHIVE_OUTPUT_DIRECTORY",
+];
+
+/// `cmake -E TOOL ARGS…`: the operands of the tools that copy, move,
+/// create, touch or remove files, or make an archive. Otherwise the
+/// folders a `-D` definition of one of [`CMAKE_FOLDERS`] names
+/// (`-DCMAKE_INSTALL_PREFIX=DIR`, `-D CMAKE_INSTALL_PREFIX:PATH=DIR`).
+fn cmake(words: &[&str]) -> Vec<FolderWord> {
+    if let Some(at) = words
+        .iter()
+        .position(|word| decode_literal_word(word).as_deref() == Some("-E"))
+    {
+        let Some(tool) = words.get(at + 1) else {
+            return Vec::new();
+        };
+        return match decode_literal_word(tool).as_deref() {
+            None => vec![FolderWord::Unknown],
+            Some(
+                "copy"
+                | "copy_if_different"
+                | "copy_if_newer"
+                | "copy_directory"
+                | "copy_directory_if_different"
+                | "copy_directory_if_newer"
+                | "rename"
+                | "make_directory"
+                | "touch"
+                | "touch_nocreate"
+                | "remove"
+                | "remove_directory"
+                | "rm"
+                | "tar"
+                | "create_symlink"
+                | "create_hardlink",
+            ) => operands(&words[at + 2..]),
+            Some(_) => Vec::new(),
+        };
+    }
+    let mut out = Vec::new();
+    let mut index = 0;
+    while let Some(raw) = words.get(index) {
+        index += 1;
+        let decoded = decode_literal_word(raw);
+        let start = decoded.as_deref().unwrap_or_else(|| literal_start(raw));
+        // The definition, and the length of the option before it.
+        let (definition, skip) = match start {
+            "-D" if decoded.is_some() => match words.get(index) {
+                Some(next) => {
+                    index += 1;
+                    (*next, 0)
+                }
+                None => continue,
+            },
+            _ if start.starts_with("-D") => (*raw, 2),
+            _ => continue,
+        };
+        if let Some(folder) = cmake_definition(definition, skip) {
+            out.push(folder);
+        }
+    }
+    out
+}
+
+/// The folder the definition `NAME[:TYPE]=VALUE` (the shell word `raw`
+/// from byte `skip`) names when NAME is one of [`CMAKE_FOLDERS`]. A
+/// definition whose name has an expansion may be one.
+fn cmake_definition(raw: &str, skip: usize) -> Option<FolderWord> {
+    if let Some(text) = decode_literal_word(raw) {
+        let (name, value) = text.get(skip..)?.split_once('=')?;
+        let name = name.split(':').next().unwrap_or_default();
+        return CMAKE_FOLDERS
+            .contains(&name)
+            .then(|| FolderWord::Raw(super::super::indirect::quote(value)));
+    }
+    // The name and `=` in the literal start of the word as written leave
+    // the value with its quotes and expansions; a word that starts with a
+    // quote holds the value inside it.
+    let start = literal_start(raw);
+    let fixed = start.get(skip..)?;
+    let Some((name, _)) = fixed.split_once('=') else {
+        // An expansion may finish the name.
+        let name = fixed.split(':').next().unwrap_or_default();
+        return CMAKE_FOLDERS
+            .iter()
+            .any(|folder| folder.starts_with(name))
+            .then_some(FolderWord::Unknown);
+    };
+    if !CMAKE_FOLDERS.contains(&name.split(':').next().unwrap_or_default()) {
+        return None;
+    }
+    Some(if raw.starts_with(start) {
+        FolderWord::Raw(raw[skip + name.len() + 1..].to_owned())
+    } else {
+        FolderWord::Unknown
+    })
+}
+
+/// The files `curl` writes (`-o`, `--dump-header`, `--cookie-jar`, trace
+/// and log files) and the `--output-dir` folder, which it puts in front of
+/// each output name.
+fn curl(words: &[&str]) -> Vec<FolderWord> {
+    const VALUES: &str = "AbCdEeFHKmPQrTtUuwXxYyz";
+    let files = Spec {
+        short: "oDc",
+        long: &[
+            "output",
+            "dump-header",
+            "cookie-jar",
+            "trace",
+            "trace-ascii",
+            "stderr",
+            "libcurl",
+            "etag-save",
+        ],
+        values: VALUES,
+        bundles: true,
+        abbreviate: true,
+        ..Spec::default()
+    };
+    let folders = Spec {
+        long: &["output-dir"],
+        values: "AbCdEeFHKmPQrTtUuwXxYyzoDc",
+        bundles: true,
+        abbreviate: true,
+        ..Spec::default()
+    };
+    let files = write_options(&files, words);
+    let folders = write_options(&folders, words);
+    let mut out = Vec::new();
+    for folder in &folders {
+        for file in &files {
+            out.push(join(Some(folder.clone()), file.clone()));
+        }
+    }
+    out.extend(files);
+    out.extend(folders);
+    out
+}
+
+/// Whether `head` names Python (`python3`, `python3.12`).
+fn python(head: &str) -> bool {
+    head.strip_prefix("python")
+        .is_some_and(|rest| rest.chars().all(|ch| ch.is_ascii_digit() || ch == '.'))
+}
+
+/// `python3 [OPTIONS] -m MODULE ARGS…`: the folders `venv` creates and
+/// the ones `pip` installs into (read as `pip`'s own options).
+fn python_module(words: &[&str]) -> Vec<FolderWord> {
+    let mut index = 0;
+    let module = 'options: loop {
+        let Some(word) = words.get(index).and_then(|raw| decode_literal_word(raw)) else {
+            return Vec::new();
+        };
+        index += 1;
+        // A script, `-` (standard input) or the end of the options.
+        if word == "-" || word == "--" || !word.starts_with('-') {
+            return Vec::new();
+        }
+        if let Some(long) = word.strip_prefix("--") {
+            if long == "check-hash-based-pycs" {
+                index += 1;
+            }
+            continue;
+        }
+        let letters = &word[1..];
+        for (at, letter) in letters.char_indices() {
+            let rest = &letters[at + letter.len_utf8()..];
+            match letter {
+                // Code on the command line.
+                'c' => return Vec::new(),
+                'm' if rest.is_empty() => {
+                    let Some(module) = words.get(index).and_then(|raw| decode_literal_word(raw))
+                    else {
+                        return Vec::new();
+                    };
+                    index += 1;
+                    break 'options module;
+                }
+                'm' => break 'options rest.to_owned(),
+                'W' | 'X' => {
+                    if rest.is_empty() {
+                        index += 1;
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    };
+    let rest = &words[index..];
+    match module.as_str() {
+        "pip" => super::write_folders("pip", rest),
+        "venv" => {
+            let mut out = Vec::new();
+            let mut options = true;
+            let mut words = rest.iter();
+            while let Some(raw) = words.next() {
+                match decode_literal_word(raw).as_deref() {
+                    Some("--") if options => options = false,
+                    Some("--prompt") if options => {
+                        words.next();
+                    }
+                    Some(word) if options && word.starts_with('-') => {}
+                    _ => out.push(FolderWord::Raw((*raw).to_owned())),
+                }
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::output_paths;
+    use super::FolderWord;
+
+    fn paths(head: &str, words: &[&str]) -> Vec<String> {
+        output_paths(head, words)
+            .into_iter()
+            .map(|folder| match folder {
+                FolderWord::Raw(raw) => raw,
+                FolderWord::Chain(words) => words.join(" | "),
+                FolderWord::Unknown => "?".to_owned(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn output_operands_and_options_are_read_as_the_tools_read_them() {
+        let cases: &[(&str, &[&str], &[&str])] = &[
+            ("rsync", &["-a", "f1", "../o/"], &["../o/"]),
+            ("rsync", &["-a", "f1", "d", "--exclude", "x"], &["d", "x"]),
+            ("rsync", &["-a", "f1", "host:/o"], &[]),
+            ("rsync", &["-a", "f1", "\"$D\""], &["?"]),
+            ("tar", &["-czf", "../o/n.tgz", "sub"], &["../o/n.tgz"]),
+            ("tar", &["-cf../o/n.tar", "sub"], &["../o/n.tar"]),
+            ("tar", &["czf", "../o/n.tgz", "sub"], &["../o/n.tgz"]),
+            (
+                "tar",
+                &["--create", "--file=../o/n.tar", "sub"],
+                &["../o/n.tar"],
+            ),
+            (
+                "tar",
+                &["-c", "-C", "sub", "-f", "../n.tar", "."],
+                &["../n.tar"],
+            ),
+            // Extracting or listing reads the archive.
+            ("tar", &["-xzf", "../o/a.tgz"], &[]),
+            ("tar", &["tf", "../o/a.tar"], &[]),
+            ("zip", &["-qr", "../o/a.zip", "sub"], &["../o/a.zip", "sub"]),
+            ("tee", &["-a", "../o/x", "y"], &["../o/x", "y"]),
+            ("7z", &["x", "-y", "a.7z", "-o../o"], &["../o"]),
+            ("7z", &["x", "-o\"$D\"", "a.7z"], &["\"$D\""]),
+            ("7z", &["a", "-bd", "../o/n.7z", "sub"], &["../o/n.7z"]),
+            ("7z", &["l", "../o/n.7z"], &[]),
+            ("cmake", &["-E", "copy", "f1", "../o/"], &["f1", "../o/"]),
+            ("cmake", &["-E", "make_directory", "../o/m"], &["../o/m"]),
+            ("cmake", &["-E", "echo", "../o"], &[]),
+            (
+                "cmake",
+                &["-S", ".", "-DCMAKE_INSTALL_PREFIX=../o"],
+                &["../o"],
+            ),
+            (
+                "cmake",
+                &["-D", "CMAKE_INSTALL_PREFIX:PATH=../o"],
+                &["../o"],
+            ),
+            ("cmake", &["'-DCMAKE_INSTALL_PREFIX=../o'"], &["../o"]),
+            (
+                "cmake",
+                &["-DCMAKE_INSTALL_PREFIX=\"$HOME\"/t"],
+                &["\"$HOME\"/t"],
+            ),
+            (
+                "cmake",
+                &["-DCMAKE_INSTALL_PREFIX=../\"$X\""],
+                &["../\"$X\""],
+            ),
+            ("cmake", &["\"-DCMAKE_INSTALL_PREFIX=$X\""], &["?"]),
+            ("cmake", &["-DX_B=../o", "-DY=\"$X\""], &[]),
+            ("curl", &["-s", "-o", "../o/x", "u"], &["../o/x"]),
+            ("curl", &["-so../o/x", "u"], &["../o/x"]),
+            ("curl", &["-H", "-o", "-O", "u"], &[]),
+            (
+                "curl",
+                &["--output-dir", "../o", "-o", "x", "u"],
+                &["../o | x", "x", "../o"],
+            ),
+            ("cc", &["-o", "../o/x", "m.c"], &["../o/x"]),
+            ("gcc", &["-O2", "-o../o/x", "m.c"], &["../o/x"]),
+            (
+                "python3",
+                &["-m", "venv", "--prompt", "p", "../o/v"],
+                &["../o/v"],
+            ),
+            (
+                "python3",
+                &["-I", "-m", "pip", "install", "-t", "../o/p", "x"],
+                &["../o/p"],
+            ),
+            ("python3", &["-c", "x", "-m", "venv", "../o/v"], &[]),
+            ("python3", &["s.py", "-m", "venv", "../o/v"], &[]),
+        ];
+        for (head, words, expected) in cases {
+            assert_eq!(paths(head, words), *expected, "{head} {words:?}");
+        }
+    }
+}
