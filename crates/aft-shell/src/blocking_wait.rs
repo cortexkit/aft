@@ -48,7 +48,7 @@ struct WaitClock {
     awake: Instant,
     continuous: Duration,
     #[cfg(any(test, feature = "test-support"))]
-    base_now: Option<fn() -> Instant>,
+    base_now: Option<fn(Instant) -> Instant>,
     #[cfg(any(test, feature = "test-support"))]
     suspend: Option<&'static std::sync::atomic::AtomicU64>,
 }
@@ -68,9 +68,9 @@ impl WaitClock {
     fn now(self) -> Instant {
         let elapsed = continuous_now().saturating_sub(self.continuous);
         #[cfg(any(test, feature = "test-support"))]
-        let elapsed = self
-            .base_now
-            .map_or(elapsed, |now| now().saturating_duration_since(self.awake));
+        let elapsed = self.base_now.map_or(elapsed, |now| {
+            now(self.awake).saturating_duration_since(self.awake)
+        });
         #[cfg(any(test, feature = "test-support"))]
         let elapsed = elapsed
             + Duration::from_millis(
@@ -215,8 +215,19 @@ impl ReplyBudget {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn with_runtime_clock(mut self) -> Self {
         self.clock.awake = tokio::time::Instant::now().into_std();
-        self.clock.base_now = Some(|| tokio::time::Instant::now().into_std());
+        self.clock.base_now = Some(|_| tokio::time::Instant::now().into_std());
         self
+    }
+
+    /// Drive elapsed time explicitly when a call spans Tokio and executor threads.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn with_manual_clock(
+        mut self,
+        elapsed_ms: &'static std::sync::atomic::AtomicU64,
+    ) -> Self {
+        self.clock.awake = self.received_at;
+        self.clock.base_now = Some(|start| start);
+        self.with_suspend_clock(elapsed_ms)
     }
 
     /// Exclude restoration from elapsed startup time without changing the
