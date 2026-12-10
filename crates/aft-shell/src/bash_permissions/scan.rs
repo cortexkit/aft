@@ -984,15 +984,15 @@ fn scan_at_depth(
                         let program = format!("{}/{decoded}", written.trim_end_matches('/'));
                         let raw_head = super::indirect::quote(&program);
                         let head_len = raw_head.len();
-                        let argv = std::iter::once(raw_head)
+                        let candidate = std::iter::once(raw_head)
                             .chain(tokens[1..].iter().cloned())
-                            .collect::<Vec<_>>()
-                            .join(" ");
+                            .collect::<Vec<_>>();
+                        let argv = candidate.join(" ");
                         push_bash_ask(
                             &mut asks,
                             &mut seen,
                             host_patterns(&argv, Some(0..head_len), names),
-                            &canonical,
+                            &candidate,
                         );
                     }
                 }

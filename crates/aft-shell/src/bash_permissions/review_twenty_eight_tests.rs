@@ -218,6 +218,29 @@ fn a_bare_name_after_a_path_change_is_asked_by_its_places() {
     }
 }
 
+#[test]
+fn each_path_candidate_has_its_own_always_pattern() {
+    let (_temp, project) = layout();
+    let scan = scan_in(&project);
+    for (line, expected) in [
+        ("PATH=.:$PATH; cat rc", &["cat", "./cat"][..]),
+        (
+            "PATH=.:sub/inner:$PATH; cat rc",
+            &["cat", "./cat", "sub/inner/cat"][..],
+        ),
+    ] {
+        let asks = scan(line);
+        for program in expected {
+            let pattern = format!("{program} rc");
+            let ask = asks
+                .iter()
+                .find(|ask| ask.kind == PermissionKind::Bash && ask.patterns.contains(&pattern))
+                .unwrap_or_else(|| panic!("{line}: missing ask for {pattern}: {asks:?}"));
+            assert_eq!(ask.always, [format!("{program} *")], "{line}: {ask:?}");
+        }
+    }
+}
+
 /// `sort --compress-program=PROG` runs PROG: it is asked for as a command,
 /// and `sort` with it is no known reader.
 #[test]
@@ -258,5 +281,43 @@ fn sort_asks_for_the_program_it_compresses_with() {
         let asks = scan(line);
         assert!(reads_inside(&asks), "{line}: {asks:?}");
         assert!(!asks_command(&asks, "gzip"), "{line}: {asks:?}");
+    }
+}
+
+#[test]
+fn sort_checks_compressor_only_in_option_position() {
+    let (_temp, project) = layout();
+    let scan = scan_in(&project);
+    for line in [
+        "sort -k \"$key\" rc",
+        "sort -o \"$out\" rc",
+        "sort -nt \"$sep\" -T \"$dir\" -S \"$size\" rc",
+        "sort -nk\"$key\" -oout rc",
+        "sort --key=\"$key\" --output \"$out\" rc",
+        "sort --field-separator \"$sep\" --temporary-directory \"$dir\" --buffer-size \"$size\" rc",
+        "sort --sort \"$mode\" --key \"$key\" rc",
+        "sort --parallel \"$threads\" --batch-size \"$batch\" rc",
+        "sort --files0-from \"$list\" --random-source=\"$seed\"",
+        "gsort --random-source \"$seed\" rc",
+        "sort -o --compress-program=gzip rc",
+        "sort --output --co=gzip rc",
+        "sort -o \"$out\" -- --compress-program=gzip",
+    ] {
+        let asks = scan(line);
+        assert!(reads_inside(&asks), "{line}: {asks:?}");
+        assert!(!asks_command(&asks, "gzip"), "{line}: {asks:?}");
+    }
+    for line in [
+        "sort -S \"$mem\" --compress-prog=gzip rc",
+        "sort -o -- --co gzip rc",
+        "sort -ko --compress-program gzip rc",
+        "sort --check --compress-program=gzip rc",
+    ] {
+        let asks = scan(line);
+        assert!(asks_command(&asks, "gzip"), "{line}: {asks:?}");
+    }
+    for line in ["sort -o $out rc", "sort -k2 -n $t.square.txt"] {
+        let asks = scan(line);
+        assert!(unreadable(&asks), "{line}: {asks:?}");
     }
 }
