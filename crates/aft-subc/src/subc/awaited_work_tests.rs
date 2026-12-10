@@ -614,6 +614,14 @@ mod bash_background {
                 f.dir.path().join("release").display()
             )
         );
+        // The clock stays at the window, so the fallback grace can't expire here:
+        // a reply now would mean promotion stopped waiting for the acknowledgement.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), rx.recv())
+                .await
+                .is_err(),
+            "promotion reply overtook the open acknowledgement"
+        );
         fake.allow_open.notify_one();
         let promotion = reply(&mut rx).await;
         let response = promotion.response_for_test();
