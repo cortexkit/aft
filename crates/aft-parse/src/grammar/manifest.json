@@ -23,6 +23,18 @@
       "sha256": "c1fc6f231bcc0513b25e0204b56b067d1d596c86b20a215c7127d4d3d07d486d",
       "size": 23530921,
       "url": "https://github.com/cortexkit/aft/releases/download/grammars-1/c1fc6f231bcc0513b25e0204b56b067d1d596c86b20a215c7127d4d3d07d486d.wasm"
+    },
+    {
+      "language": "hlsl",
+      "extensions": ["hlsl", "hlsli"],
+      "grammar_repository": "https://github.com/tree-sitter-grammars/tree-sitter-hlsl",
+      "grammar_commit": "bab9111922d53d43668fabb61869bec51bbcb915",
+      "abi": 14,
+      "license": "MIT",
+      "sample": "grammars/corpus/hlsl.hlsl",
+      "sha256": "226a56d2c45a41b83dbd235519b8acf4deb7b78189938dc30bcddf28f4b5bb19",
+      "size": 4262676,
+      "url": "https://github.com/cortexkit/aft/releases/download/grammars-1/226a56d2c45a41b83dbd235519b8acf4deb7b78189938dc30bcddf28f4b5bb19.wasm"
     }
   ]
 }

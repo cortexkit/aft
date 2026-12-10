@@ -379,7 +379,7 @@ export function createBashTool(
           .boolean()
           .optional()
           .describe(
-            `When true, spawn the command in a real PTY for interactive programs (python/node/bash REPLs, vim). Implies background: true automatically.${initialBashCfg.subagent_background ? "" : " Unavailable in subagent sessions because bash.subagent_background is false."}${ptyDriveParamSentence(statusRegistered, writeRegistered)}`,
+            `When true, spawn the command in a real PTY for interactive programs (python/node/bash REPLs, vim). Implies background: true automatically.${initialBashCfg.subagent_background ? "" : " Unavailable to delegated sessions here; run the command without a PTY."}${ptyDriveParamSentence(statusRegistered, writeRegistered)}`,
           ),
         ptyRows: optionalInt(1, 60).describe(
           "PTY terminal height in rows — ignored when pty is false. Defaults to 24 when pty: true. Minimum 1, maximum 60.",
@@ -524,7 +524,7 @@ export function createBashTool(
         // subagent can drive a PTY through bash_status and bash_write like a
         // primary session. Same rule and wording as the Pi plugin.
         throw new Error(
-          "pty:true is unavailable in this subagent session because bash.subagent_background is false; run the command without pty.",
+          "Interactive terminals are unavailable to this delegated session. Run the command without `pty`.",
         );
       }
       const blockToCompletion = subagentForcedForeground || backgroundDisabled || requestedWait;
@@ -552,7 +552,7 @@ export function createBashTool(
       const returnPaths = args.return_paths;
       if (runon !== undefined && !remoteRunsOffered(ctx.config)) {
         throw new Error(
-          "runon refused: remote_exec.enabled is off or remote execution is unavailable in this session",
+          "Remote execution is unavailable for this session. Run locally if appropriate, or ask the person to provide remote build access.",
         );
       }
       const foregroundWaitMs = resolveForegroundWaitMs(bashCfg.foreground_wait_window_ms);

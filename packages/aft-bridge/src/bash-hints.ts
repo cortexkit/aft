@@ -17,7 +17,7 @@ import { relativePathEscapesRoot } from "./path-display.js";
 export type WatchCallerRole = "worker" | "primary";
 
 export const BASH_WAIT_DESCRIPTION =
-  "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.";
+  "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.";
 
 export const BASH_BACKGROUND_TIMEOUT_DESCRIPTION =
   "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.";
@@ -128,27 +128,19 @@ export const MIN_WORKER_WAIT_MAX_MS = 60_000;
 export const LONGEST_TIMER_DELAY_MS = 2_147_483_647;
 
 /**
- * How a delegated worker's waits are bounded, worded once for every tool
- * description. It names the setting, not its value, so the prompt prefix is
- * the same for every user.
- */
-export const WORKER_WAIT_LIMIT_PHRASE =
-  "the worker wait limit (`bash.worker_wait_max_ms`, 30 minutes by default)";
-
-/**
- * Description of the bash_watch tool's sync-wait defaults, embedded in both
+ * Description of the bash_watch tool's synchronous waits, embedded in both
  * plugins' tool descriptions. Every caller sees the same description, so it
  * has to state both roles' real behaviour.
  */
 export const WATCH_SYNC_DEFAULTS_DESCRIPTION =
-  "Sync waits default to 30s in a main session (max `bash.watch_sync_max_ms`, 120s by default); in a delegated session a sync wait without a timeout waits up to the worker wait limit (`bash.worker_wait_max_ms`, 30 minutes by default), then reports it is still running; watch again to keep waiting. An explicit timeout never exceeds that worker limit";
+  "In a main session, use a synchronous watch for a short remaining wait. In a delegated session, omit the duration unless you need a shorter wait; if the task is still running when the watch returns, call it again";
 
 /**
  * Description of the bash_watch timeout parameter. Every caller sees the same
  * schema, so it has to be true for both roles.
  */
 export const WATCH_TIMEOUT_PARAM_DESCRIPTION =
-  "Sync-only timeout in milliseconds. In a main session: default 30000, max `bash.watch_sync_max_ms` (120000 by default). In a delegated session: omit it to wait up to the worker wait limit (`bash.worker_wait_max_ms`, 30 minutes by default), after which the watch reports the command is still running; a value you pass is clamped to that worker limit.";
+  "Optional duration in milliseconds, for a synchronous watch. In a delegated session, omit it unless you need a shorter wait. If the task is still running, call the watch again.";
 
 /**
  * Effective sync bash_watch deadline in milliseconds.
@@ -242,8 +234,7 @@ export function formatWatchWaited(
 ): string {
   let limit: string;
   if (limitMs === undefined) limit = "no wait limit";
-  else if (capMs !== undefined && limitMs >= capMs)
-    limit = `limit ${limitMs}ms, the bash.watch_sync_max_ms cap`;
+  else if (capMs !== undefined && limitMs >= capMs) limit = `session wait limit: ${limitMs} ms`;
   else limit = `limit ${limitMs}ms`;
   const elapsed = `${Math.round(elapsedMs)}ms`;
   return stillRunning
@@ -320,8 +311,11 @@ export function taskKillDeadlineText(
     source =
       "(its default background limit; worker waits can extend this deadline, but cannot extend the fixed Linux task scope limit)";
   } else if (role === "worker") {
-    source =
-      "(its default background limit), but each wait you make on it moves that kill to at least the worker wait limit (`bash.worker_wait_max_ms`) after the wait, so it is not killed while you keep waiting; pass a `timeout` to set your own limit";
+    const remaining =
+      deadlineAt <= nowMs
+        ? "The kill deadline has passed."
+        : `About ${formatApproximateRemaining(deadlineAt - nowMs)} remain.`;
+    return `AFT kills this task ${when} (its current deadline). Keep watching to extend it, or set a longer \`timeout\` when launching a future command. ${remaining}`;
   } else {
     source = "(its default background limit) unless you pass a longer `timeout`";
   }
@@ -465,7 +459,7 @@ export function interruptedWatchTail(role: WatchCallerRole, primaryTail: string)
  * again. `taskIdArg` is the host's spelling of the task id argument.
  */
 export function workerBackgroundTaskNote(taskId: string, taskIdArg = "taskId"): string {
-  return `\n\nNOTE (subagent session): Continue with other work if you have it. If you don't, call bash_watch({ ${taskIdArg}: "${taskId}" }) to wait for completion before returning to the parent; without a timeout it waits up to ${WORKER_WAIT_LIMIT_PHRASE}, then reports it is still running; watch again to keep waiting, or call bash_kill({ ${taskIdArg}: "${taskId}" }) if it should have finished by now. Subagents don't survive turn-end and won't be woken when the command finishes.`;
+  return `\n\nNOTE (subagent session): Continue with other work if you have it. If you don't, call bash_watch({ ${taskIdArg}: "${taskId}" }) to wait for completion before returning to the parent. Omit the wait duration. If the task is still running when the watch returns, watch again or stop it with bash_kill. Subagents don't survive turn-end and won't be woken when the command finishes.`;
 }
 
 /**

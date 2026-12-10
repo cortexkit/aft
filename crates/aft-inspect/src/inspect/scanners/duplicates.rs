@@ -1331,6 +1331,7 @@ fn language_name(lang: LangId) -> &'static str {
         LangId::Lua => "lua",
         LangId::Luau => "luau",
         LangId::SystemVerilog => "systemverilog",
+        LangId::Hlsl => "hlsl",
         LangId::Perl => "perl",
         LangId::Pascal => "pascal",
         LangId::R => "r",

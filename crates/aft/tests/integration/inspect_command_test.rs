@@ -315,9 +315,9 @@ fn inspect(ctx: &AppContext, payload: Value) -> Value {
             ctx.lsp().set_extra_env("AFT_FAKE_LSP_PULL", "1");
         }
     }
-    // The nonblocking path's Tier-1 soft-deadline refusal is re-asked by the
-    // shared helper; every other refusal comes back for the fixtures below.
-    crate::helpers::inspect_reasking_tier1_deadline(ctx, payload)
+    // Read the same warm diagnostics, but give the scanners time to finish.
+    // These fixtures assert on results, not the interactive soft deadline.
+    inspect_warm_event_driven(ctx, payload)
 }
 
 fn inspect_warm_event_driven(ctx: &AppContext, payload: Value) -> Value {
@@ -1322,7 +1322,7 @@ fn inspect_command_ignores_retired_tier2_deadline_overrides() {
     let summary = &response["summary"];
     assert_eq!(
         summary["dead_code"]["reason"],
-        "call graph is disabled (indexes.callgraph=false)"
+        "The call-graph index is off, so dead-code results are unavailable."
     );
     // Counting uncached symbols can hit its own deadline; the metrics file tally still survives.
     assert_eq!(summary["metrics"]["files"], 2, "response: {response:#}");
@@ -4630,16 +4630,15 @@ fn server_capacity_inspect_is_partial_with_producer_and_file_gaps_then_retries()
             "missing {code}: {refused:#}"
         );
     }
-    assert!(gaps.iter().any(|gap| gap.to_string().contains("language server limit reached (lsp.max_servers=0); all running servers are starting or have pending requests")), "{refused:#}");
+    let busy = "All language-server slots are busy. Retry later or narrow the request.";
+    assert!(gaps.iter().any(|gap| gap.to_string().contains(busy)));
     ctx.update_config(|config| config.lsp_max_servers = 1);
     let retried = crate::helpers::inspect_retrying_cold_deadline(|| {
         scoped_diagnostics_inspect(&ctx, "capacity-retry", "broken.ts")
     });
     assert_eq!(retried["complete"], true, "{retried:#}");
-    assert_eq!(
-        retried["summary"]["diagnostics"]["errors"], 1,
-        "{retried:#}"
-    );
+    let errors = &retried["summary"]["diagnostics"]["errors"];
+    assert_eq!(errors, 1, "{retried:#}");
 }
 
 #[test]

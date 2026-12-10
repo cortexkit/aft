@@ -81,9 +81,9 @@ function isGithubResourcePath(value: string): boolean {
  * config. Raised locally, without contacting AFT: the daemon could hold a
  * different config and would then publish without the confirmation prompt.
  */
-function githubWriteDisabledError(tool: "write" | "edit", address: string): Error {
+function githubWriteDisabledError(): Error {
   return new Error(
-    `${tool}: '${address}' is a GitHub address and GitHub comment writes are off (github.write is not enabled), so nothing was posted and no local file was written. To enable them, set "github": { "write": true } in the user config (~/.config/cortexkit/aft.jsonc) and restart the host.`,
+    "GitHub comment writes are off. Nothing was posted or written locally. Ask the person to enable GitHub comment writes and reconnect the session.",
   );
 }
 
@@ -259,9 +259,7 @@ export async function assertExternalDirectoryPermission(
   // actionable denial; Pi renders it as the tool result, which IS the user
   // surface here (no separate ignored-panel channel like OpenCode).
   throw new Error(
-    `Blocked: '${absoluteTarget}' is outside the project root and restrict_to_project_root is ` +
-      "enabled (AFT full isolation). Not overridable per-call; set restrict_to_project_root: false " +
-      "in aft.jsonc to allow external paths.",
+    "The path is outside the allowed project. Use a project path, or ask the person to allow access outside the project. This call cannot override the restriction.",
   );
 }
 
@@ -773,7 +771,7 @@ export function registerHoistedTools(
               content: params.content,
             };
             if (!resolveGithubConfig(ctx.config).write) {
-              throw githubWriteDisabledError("write", filePathArg);
+              throw githubWriteDisabledError();
             }
             if (!extCtx.hasUI || typeof extCtx.ui?.confirm !== "function") {
               throw new Error(
@@ -922,7 +920,7 @@ export function registerHoistedTools(
             const bridge = bridgeFor(ctx, extCtx.cwd);
             const rawArgs: Record<string, unknown> = { path: filePathArg, edits };
             if (!resolveGithubConfig(ctx.config).write) {
-              throw githubWriteDisabledError("edit", filePathArg);
+              throw githubWriteDisabledError();
             }
             const preview = await callToolCall(bridge, "edit", rawArgs, extCtx, { preview: true });
             if (preview.success === false) throw toolErrorFromResponse("edit", preview);
@@ -1231,7 +1229,7 @@ function formatSkipReasonNote(reason: string | undefined): string | undefined {
     case "formatter_not_installed":
       return "Note: formatter binary not installed; file written unformatted.";
     case "timeout":
-      return "Note: formatter timed out; file written unformatted. Raise formatter_timeout_secs or check the formatter for hangs.";
+      return "The formatter timed out. The file was written without formatting. If this keeps happening, ask the person to check the formatter or give it more time.";
     case "formatter_excluded_path":
       return "Note: formatter is configured to ignore this path (e.g. biome.json files.includes, .prettierignore). File written unformatted.";
     case "error":

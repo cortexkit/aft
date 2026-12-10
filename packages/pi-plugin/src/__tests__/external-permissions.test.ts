@@ -50,7 +50,8 @@ function restrictedContext(bridge: BinaryBridge): PluginContext {
 }
 
 // The thrown denial is the agent-facing surface; assert its actionable shape.
-const BLOCK_MESSAGE = /restrict_to_project_root/;
+const BLOCK_MESSAGE =
+  "The path is outside the allowed project. Use a project path, or ask the person to allow access outside the project. This call cannot override the restriction.";
 
 describe("AFT external-directory isolation (restrict_to_project_root)", () => {
   test("restrict=true HARD-BLOCKS external paths on every path tool before any bridge call", async () => {
@@ -275,7 +276,7 @@ describe("session-owned bash artifact reads", () => {
           observations[reader.name] = "allowed";
         } catch (error) {
           observations[reader.name] =
-            error instanceof Error && BLOCK_MESSAGE.test(error.message) ? "blocked" : String(error);
+            error instanceof Error && error.message === BLOCK_MESSAGE ? "blocked" : String(error);
         }
         if (observations[reader.name] === "allowed" && scenario === "own") {
           expect(

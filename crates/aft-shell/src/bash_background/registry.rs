@@ -986,6 +986,8 @@ mod cancelled_notices;
 mod completion_listener;
 mod promotion;
 pub use completion_listener::BgCompletion;
+#[path = "poll_artifacts.rs"]
+mod poll_artifacts;
 #[path = "scratch_retention.rs"]
 mod scratch_retention;
 #[path = "shell_registry.rs"]
@@ -5122,6 +5124,7 @@ impl BgTaskRegistry {
             terminal_notification_routed: Mutex::new(false),
             notice_registry: Mutex::new(None),
             exit_marker_probe: Mutex::new(Default::default()),
+            poll_artifacts: Default::default(),
             #[cfg(unix)]
             adopted_exit: Mutex::new(Default::default()),
             terminal_persist_dirty: AtomicBool::new(false),
@@ -5673,6 +5676,7 @@ impl BgTaskRegistry {
             terminal_notification_routed: Mutex::new(false),
             notice_registry: Mutex::new(None),
             exit_marker_probe: Mutex::new(Default::default()),
+            poll_artifacts: Default::default(),
             #[cfg(unix)]
             adopted_exit: Mutex::new(Default::default()),
             terminal_persist_dirty: AtomicBool::new(false),
@@ -11825,7 +11829,7 @@ impl BgTaskRegistry {
                     if let Some(warning) = snapshot
                         .kill_state_warning
                         .as_deref()
-                        .filter(|warning| warning.contains(windows_kill::UNCONFIRMED))
+                        .filter(|warning| warning.contains(verified_kill::WINDOWS_KILL_UNCONFIRMED))
                     {
                         errors.push(format!("{}: {warning}", task.task_id));
                         continue;
@@ -12078,6 +12082,7 @@ impl BgTaskRegistry {
             terminal_notification_routed: Mutex::new(terminal_already_delivered),
             notice_registry: Mutex::new(None),
             exit_marker_probe: Mutex::new(Default::default()),
+            poll_artifacts: Default::default(),
             #[cfg(unix)]
             adopted_exit: Mutex::new(Default::default()),
             terminal_persist_dirty: AtomicBool::new(false),
@@ -15527,19 +15532,7 @@ impl BgTask {
                 .is_terminal()
                 .then(|| self.elapsed_for_metadata(metadata).as_millis() as u64)
         });
-        let (output_preview, output_truncated) = if metadata.mode == BgMode::Pty {
-            (String::new(), false)
-        } else if metadata.status.is_terminal() {
-            state
-                .terminal_output_cache
-                .as_ref()
-                .map(|cache| (cache.output_preview.clone(), cache.output_truncated))
-                .unwrap_or_else(|| (String::new(), false))
-        } else if preview_bytes == 0 {
-            (String::new(), false)
-        } else {
-            state.buffer.read_tail(preview_bytes)
-        };
+        let (output_preview, output_truncated) = self.poll_output_preview(state, preview_bytes);
         BgTaskSnapshot {
             changed_files: None,
             info: BgTaskInfo {
@@ -15580,10 +15573,7 @@ impl BgTask {
             pty_screen: None,
             scanner_report: metadata.scanner_report.clone(),
             sandbox_native: metadata.sandbox_native,
-            sandbox_unavailable: metadata.sandbox_native
-                && open_task_artifact(&self.paths, TaskArtifact::SandboxUnavailable)
-                    .and_then(|mut file| file.read_all())
-                    .is_ok_and(|bytes| bytes == b"sandbox_unavailable"),
+            sandbox_unavailable: metadata.sandbox_native && self.sandbox_marker_present(),
             remote_refusal: remote::remote_refusal(metadata),
             remote_oom_kill: remote::remote_oom_kill(metadata),
             remote_inputs_captured: metadata
@@ -16349,11 +16339,11 @@ mod tests {
             (BgMode::Pipes, TaskArtifact::Stderr),
             (BgMode::Pty, TaskArtifact::Pty),
         ] {
-            for (profile, worker, expected) in [
-                (SandboxMode::Credentials, false, "profile=credentials unenforced=[credential floor,sandbox.read_deny]"),
-                (SandboxMode::Credentials, true, "profile=credentials unenforced=[credential floor,sandbox.read_deny,operator gh fence: unenforced]"),
-                (SandboxMode::Standard, false, "profile=standard unenforced=[all filesystem read/write denies]"),
-                (SandboxMode::Standard, true, "profile=standard unenforced=[all filesystem read/write denies,operator gh fence: unenforced]"),
+            for (profile, worker) in [
+                (SandboxMode::Credentials, false),
+                (SandboxMode::Credentials, true),
+                (SandboxMode::Standard, false),
+                (SandboxMode::Standard, true),
             ] {
                 let task = allocate_task_layout(root.path(), "warning-session").unwrap();
                 let handles = TaskIoHandles::create(&task, mode.clone(), false).unwrap();
@@ -16362,13 +16352,21 @@ mod tests {
                     BgMode::Pty => &task.paths.pty,
                 };
                 write_unenforced_sandbox_warning(
-                    &SpawnPlan::Unenforced { mode: profile, worker_gh_fence: worker },
+                    &SpawnPlan::Unenforced {
+                        mode: profile,
+                        worker_gh_fence: worker,
+                    },
                     &handles,
                     artifact,
-                ).unwrap();
-                handles.clone_file(artifact).unwrap().write_all(b"child-output\n").unwrap();
+                )
+                .unwrap();
+                handles
+                    .clone_file(artifact)
+                    .unwrap()
+                    .write_all(b"child-output\n")
+                    .unwrap();
                 assert_eq!(std::fs::read_to_string(path).unwrap(),
-                    format!("sandbox: {expected} (Windows has no native sandbox backend; command runs with full user rights)\nchild-output\n"));
+                    "Windows cannot enforce the requested shell protections here, so this command ran with the user's full rights. Use an environment that can enforce them, or ask the person how to proceed.\nchild-output\n");
             }
         }
     }
@@ -25162,6 +25160,7 @@ mod tests {
         };
         let bash_started_ms = witness_start_ms("AFT_BASH_WITNESS_STARTED_MS=");
         let powershell_started_ms = witness_start_ms("AFT_POWERSHELL_WITNESS_STARTED_MS=");
+        let rust_started_ms = witness_start_ms("AFT_RUST_WITNESS_STARTED_MS=");
         let record = match read_task(&paths.json) {
             Ok(record) => format!(
                 "status={:?}, pid={:?}, root_alive={:?}, windows_job={}, exit_code={:?}, \
@@ -25196,7 +25195,7 @@ mod tests {
              persisted task record ({}): {record}\n\
              pending exit marker (exit.tmp): {pending}\n\
              spawn requested at {launched_at_ms}, diagnostics at {} (Unix ms)\n\
-             time from spawn request to first witness statement (ms): Bash={bash_started_ms:?}, PowerShell={powershell_started_ms:?}\n\
+             time from spawn request to first witness statement (ms): Bash={bash_started_ms:?}, PowerShell={powershell_started_ms:?}, Rust={rust_started_ms:?}\n\
              {} (last {TAIL_BYTES} bytes): {}\n\
              {} (last {TAIL_BYTES} bytes): {}",
             paths.json.display(),
@@ -25256,14 +25255,18 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn windows_bash_witness_command(probe: &str) -> String {
+        // A builtin marks Bash startup before the probe launches another process or reads stdin.
+        format!(
+            r#"printf 'AFT_BASH_WITNESS_STARTED_MS=%s\n' "$(( ${{EPOCHREALTIME/./}} / 1000 ))" >&2; {probe}"#,
+        )
+    }
+
+    #[cfg(windows)]
     fn assert_windows_piped_background_stdin_eof(probe: &str, expected_stdout: &[u8]) {
-        // Mark entry to the payload without reading or redirecting stdin.
-        let command = format!(
-            r#"stamp=${{EPOCHREALTIME/./}}; printf 'AFT_BASH_WITNESS_STARTED_MS=%s\n' "${{stamp%???}}" >&2; {probe}"#,
-        );
         assert_windows_piped_command_stdout(
             crate::bash_background::BashShell::Bash,
-            &command,
+            &windows_bash_witness_command(probe),
             HashMap::new(),
             expected_stdout,
         );
@@ -25372,21 +25375,34 @@ mod tests {
             assert_stripped_environment_with_path_check, request_environment,
             with_configured_daemon_environment,
         };
-        use base64::Engine as _;
         use std::collections::BTreeSet;
+        use std::io::Write as _;
+
+        const TEST: &str = "bash_background::registry::tests::windows_relaxed_unenforced_pipe_spawn_strips_daemon_environment";
+        const WITNESS: &str = "AFT_TEST_WINDOWS_PIPE_ENV_WITNESS";
+        if std::env::var_os(WITNESS).as_deref() == Some(std::ffi::OsStr::new("1")) {
+            eprintln!("AFT_RUST_WITNESS_STARTED_MS={}", unix_millis());
+            let mut stdout = std::io::stdout().lock();
+            // Frame the native environment separately from libtest's status text.
+            stdout.write_all(b"\0").unwrap();
+            for (key, value) in std::env::vars() {
+                write!(stdout, "{key}\0{value}\0").unwrap();
+            }
+            return;
+        }
 
         with_configured_daemon_environment(
-            "bash_background::registry::tests::windows_relaxed_unenforced_pipe_spawn_strips_daemon_environment",
+            TEST,
             |command| {
-                // Use a controlled PATH while keeping the installed shell and
-                // native probe discoverable. Put a unique directory at each end
+                // Put a unique directory at each end of the controlled PATH
                 // so a reset or truncation cannot pass the membership check.
                 let fixture = tempfile::tempdir().unwrap();
                 let first = fixture.path().join("first tools");
                 let last = fixture.path().join("last tools");
                 fs::create_dir(&first).unwrap();
                 fs::create_dir(&last).unwrap();
-                let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+                let system =
+                    PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
                 let mut entries = vec![
                     first.join(""),
                     PathBuf::new(),
@@ -25398,33 +25414,29 @@ mod tests {
                         entries.extend(path.parent().map(Path::to_path_buf));
                     }
                 }
-                entries.extend((0..160).map(|i| {
-                    system.join(format!("unused tool directory with long name {i:03}"))
-                }));
+                entries.extend(
+                    (0..160).map(|i| {
+                        system.join(format!("unused tool directory with long name {i:03}"))
+                    }),
+                );
                 entries.push(last);
-                let path = std::env::join_paths(entries).unwrap().into_string().unwrap();
+                let path = std::env::join_paths(entries)
+                    .unwrap()
+                    .into_string()
+                    .unwrap();
                 assert!(path.encode_utf16().count() > 8191 && path.contains(";;"));
                 command.env("PATH", path);
                 fixture
             },
             || {
                 // Read the native environment after Git Bash converts PATH back
-                // to Windows form. cmd.exe's SET is not a reliable witness for
-                // an inherited PATH longer than cmd.exe's 8191-character limit.
-                // PowerShell 5.1 cmdlet discovery on hosted runners can outlast the test deadline.
-                let script = concat!(
-                    "[Console]::OutputEncoding = [Text.UTF8Encoding]::new(); ",
-                    "[Console]::Error.WriteLine(('AFT_POWERSHELL_WITNESS_STARTED_MS={0}' -f ",
-                    "[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())); ",
-                    "foreach ($entry in [Environment]::GetEnvironmentVariables().GetEnumerator()) { ",
-                    "[Console]::Write(('{0}{1}{2}{1}' -f $entry.Key, [char]0, $entry.Value)) }",
-                );
-                // EncodedCommand preserves the script across Git Bash argument conversion.
-                let utf16le: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-                let probe = format!(
-                    "powershell.exe -NoProfile -NonInteractive -EncodedCommand {}",
-                    base64::engine::general_purpose::STANDARD.encode(utf16le),
-                );
+                // to Windows form. Re-enter the test binary to avoid PowerShell's
+                // cold start and cmd.exe's 8191-character environment limit.
+                let exe = std::env::current_exe().unwrap();
+                let exe = exe.to_str().unwrap().replace('\'', "'\\''");
+                let probe = windows_bash_witness_command(&format!(
+                    "{WITNESS}=1 '{exe}' --exact {TEST} --nocapture"
+                ));
                 let launched_at_ms = unix_millis();
                 let (registry, _dir, task_id) = spawn_windows_registry_command_with_plan(
                     SpawnPlan::Unenforced {
@@ -25435,6 +25447,7 @@ mod tests {
                     &probe,
                     request_environment(),
                 );
+                let _reap = super::test_support::KillTasksOnDrop::new(registry.clone());
                 let task = registry.task_for_session(&task_id, "session").unwrap();
                 let marker = wait_for_nonempty_file(&task.paths.exit, Duration::from_secs(30));
                 assert_eq!(
@@ -25453,10 +25466,11 @@ mod tests {
                     .unwrap();
                 // NUL separates exact key and value fields, including multiline values.
                 let stdout = String::from_utf8(stdout).unwrap();
-                let mut fields = stdout
-                    .strip_suffix('\0')
-                    .expect("unterminated environment dump")
-                    .split('\0');
+                let (_, dump) = stdout.split_once('\0').expect("missing environment dump");
+                let (dump, _) = dump
+                    .rsplit_once('\0')
+                    .expect("unterminated environment dump");
+                let mut fields = dump.split('\0');
                 let mut environment = HashMap::new();
                 while let Some(key) = fields.next() {
                     let value = fields.next().expect("environment key without a value");
@@ -25470,7 +25484,10 @@ mod tests {
                             .filter(|entry| !entry.as_os_str().is_empty())
                             .map(|entry| {
                                 PathBuf::from(
-                                    entry.to_string_lossy().replace('/', "\\").to_ascii_lowercase(),
+                                    entry
+                                        .to_string_lossy()
+                                        .replace('/', "\\")
+                                        .to_ascii_lowercase(),
                                 )
                             })
                             .collect()

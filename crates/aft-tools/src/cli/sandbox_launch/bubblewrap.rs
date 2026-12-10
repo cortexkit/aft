@@ -8,7 +8,7 @@ use aft::sandbox_profile::{LinuxMountPolicy, SandboxProfile, WorkerGhFence};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, Seek, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -399,12 +399,15 @@ fn append_mounts(command: &mut Command, snapshot: Snapshot) -> io::Result<(File,
 }
 
 fn memfd(name: &std::ffi::CStr) -> io::Result<File> {
-    // These descriptors must survive the immediately following bubblewrap exec.
-    let fd = unsafe { libc::memfd_create(name.as_ptr(), 0) };
+    // The glibc wrapper was added in 2.27. Leave MFD_CLOEXEC unset so the
+    // descriptor survives the immediately following bubblewrap exec.
+    // SAFETY: name is a C string and zero is a valid flag bitmask.
+    let fd = unsafe { libc::syscall(libc::SYS_memfd_create, name.as_ptr(), 0u32) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(unsafe { File::from_raw_fd(fd) })
+    // SAFETY: memfd_create returns a new file descriptor on success.
+    Ok(unsafe { File::from_raw_fd(fd as RawFd) })
 }
 
 pub(super) fn apply_inner(args: &LaunchArgs) -> Result<(), SandboxLaunchError> {

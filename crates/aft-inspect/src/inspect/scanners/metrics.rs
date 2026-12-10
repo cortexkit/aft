@@ -403,6 +403,7 @@ fn display_path(project_root: &Path, path: &Path) -> String {
 
 /// `None` means classification could not finish, not that the language is unknown.
 fn language_key(path: &Path, bytes: &[u8]) -> Option<&'static str> {
+    // Count downloaded languages when this build can load them, as inspect jobs do.
     let lang = detect_language_any(path, cfg!(feature = "wasm-grammars"));
     if lang == Some(LangId::SystemVerilog) && downloaded::ambiguous_hdl_path(path) {
         let Ok(text) = std::str::from_utf8(bytes) else {
@@ -448,6 +449,7 @@ fn language_key(path: &Path, bytes: &[u8]) -> Option<&'static str> {
         Some(LangId::Lua) => "lua",
         Some(LangId::Luau) => "luau",
         Some(LangId::SystemVerilog) => "systemverilog",
+        Some(LangId::Hlsl) => "hlsl",
         Some(LangId::Perl) => "perl",
         Some(LangId::Pascal) => "pascal",
         Some(LangId::R) => "r",
@@ -500,6 +502,23 @@ mod tests {
         ] {
             assert_eq!(line_count_bytes(content), expected, "{content:?}");
         }
+    }
+
+    #[test]
+    fn downloaded_grammar_files_count_under_their_own_language() {
+        let expected = if cfg!(feature = "wasm-grammars") {
+            [Some("hlsl"), Some("luau"), Some("systemverilog")]
+        } else {
+            [Some("unknown"); 3]
+        };
+        assert_eq!(
+            [
+                language_key(Path::new("shaders/lit.hlsl"), b""),
+                language_key(Path::new("src/init.luau"), b""),
+                language_key(Path::new("rtl/design.sv"), b""),
+            ],
+            expected
+        );
     }
 
     #[test]

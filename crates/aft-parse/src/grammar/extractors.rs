@@ -1,4 +1,4 @@
-use crate::{lang_id::LangId, luau};
+use crate::{lang_id::LangId, luau, parser::hlsl};
 
 struct Extractor {
     language: &'static str,
@@ -31,6 +31,14 @@ const EXTRACTORS: &[Extractor] = &[
         parse_deadline: crate::parser::downloaded::hdl_parse_deadline,
         #[cfg(feature = "wasm-grammars")]
         queries: &[],
+    },
+    Extractor {
+        language: "hlsl",
+        id: LangId::Hlsl,
+        version: hlsl::extractor_version,
+        parse_deadline: hlsl::parse_deadline,
+        #[cfg(feature = "wasm-grammars")]
+        queries: &[hlsl::SYMBOL_QUERY],
     },
 ];
 

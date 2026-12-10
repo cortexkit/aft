@@ -363,17 +363,14 @@ pub enum SynapseEmbeddingError {
 impl fmt::Display for SynapseEmbeddingError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MissingConnectionFile => write!(
-                formatter,
-                "synapse_missing_connection_file: Synapse is daemon-only; run AFT under subc with Synapse registered and set user config subc.connection_file"
+            Self::MissingConnectionFile => formatter.write_str(
+                "Meaning search cannot connect to its configured service. Use exact search or ask the person to connect and enable the meaning-search service."
             ),
-            Self::InvalidConnectionFile(path) => write!(
-                formatter,
-                "synapse_invalid_connection_file: subc.connection_file must be an absolute existing file: {path}"
+            Self::InvalidConnectionFile(_) => formatter.write_str(
+                "The meaning-search connection is invalid. Use exact search or ask the person to repair the connection."
             ),
-            Self::MissingModel => write!(
-                formatter,
-                "synapse_missing_model: semantic.backend=synapse requires semantic.model"
+            Self::MissingModel => formatter.write_str(
+                "The meaning-search service has no model selected. Use exact search or ask the person to select a model."
             ),
             Self::DaemonUnavailable(error) => {
                 write!(formatter, "synapse_daemon_unavailable: {error}")

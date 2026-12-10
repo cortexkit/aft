@@ -943,7 +943,7 @@ fn enqueue_configure_warning_if_requested(req: &RawRequest, ctx: &AppContext) {
 fn inspect_dead_code_dispatch(req: RawRequest, ctx: &AppContext) -> Response {
     match req.command.as_str() {
         "configure" => aft::commands::configure::handle_configure(&req, ctx),
-        "inspect" => aft::commands::inspect::handle_inspect(&req, ctx),
+        "inspect" => aft::commands::inspect::handle_inspect_warm_for_test(&req, ctx),
         other => Response::error(
             req.id,
             "unexpected_command",
@@ -5322,14 +5322,7 @@ async fn drive_bash_worker_wait_limit_daemon(input: FakeDaemonInput) {
             "{mode}: {text:?}"
         );
         assert!(text.contains("it was not killed"), "{mode}: {text:?}");
-        assert!(
-            text.contains("AFT kills this task at "),
-            "{mode} should name its kill deadline: {text:?}"
-        );
-        assert!(
-            text.contains("its default background limit"),
-            "{mode} should name the default deadline source: {text:?}"
-        );
+        assert!(text.contains("AFT kills this task at "), "{mode}: {text:?}");
         // The wait cap starts at request receipt, not at shell startup. A slow
         // shell can legitimately hand back before producing its first output.
         // Check that output causally via status below, without moving the cap.
@@ -5380,6 +5373,13 @@ async fn drive_bash_worker_wait_limit_daemon(input: FakeDaemonInput) {
                 break status;
             }
         };
+        // The handoff has no structured deadline; bash_status reports its source.
+        let expected_deadline = match status["hard_kill"]["source"].as_str() {
+            Some("scoped_default") => "(its default background limit; worker waits can extend this deadline, but cannot extend the fixed Linux task scope limit)",
+            Some("default") => "(its current deadline). Keep watching to extend it, or set a longer `timeout` when launching a future command.",
+            source => panic!("{mode}: unexpected default deadline source {source:?}: {status}"),
+        };
+        assert!(text.contains(expected_deadline), "{mode}: {text:?}");
         let child = WorkerBashChild::observe(
             status["child_pid"].as_u64().expect("worker bash child pid") as u32,
         );
@@ -11439,7 +11439,7 @@ async fn drive_bash_elicitation_allow_daemon(input: FakeDaemonInput) {
         assert!(tool_result_is_error(&frame));
         assert_eq!(
             tool_result_text(&frame),
-            "sandbox profile strict is not enforced on Windows; select sandbox.profile off or run on macOS/Linux"
+            "This sandbox cannot run on Windows. Use a Linux or macOS runner, or ask the person to authorize another environment."
         );
         assert!(!touched.exists(), "a refused command must not run");
     } else {
@@ -11790,7 +11790,7 @@ async fn drive_bash_resolver_principal_daemon(input: FakeDaemonInput) {
         assert!(tool_result_is_error(&untrusted));
         assert_eq!(
             tool_result_text(&untrusted),
-            "sandbox profile strict is not enforced on Windows; select sandbox.profile off or run on macOS/Linux"
+            "This sandbox cannot run on Windows. Use a Linux or macOS runner, or ask the person to authorize another environment."
         );
     } else {
         assert!(
@@ -11932,7 +11932,7 @@ async fn drive_principal_trust_enforcement_daemon(input: FakeDaemonInput) {
         assert!(tool_result_is_error(&trusted_bash));
         assert_eq!(
             tool_result_text(&trusted_bash),
-            "sandbox profile strict is not enforced on Windows; select sandbox.profile off or run on macOS/Linux"
+            "This sandbox cannot run on Windows. Use a Linux or macOS runner, or ask the person to authorize another environment."
         );
     } else {
         assert!(
@@ -13241,10 +13241,9 @@ async fn drive_disabled_tools_daemon(input: FakeDaemonInput) {
     let assert_disabled = |response: &Value, tool: &str, label: &str| {
         assert_tool_error_code(response, "tool_disabled", label);
         let message = response["message"].as_str().unwrap_or_default();
-        assert!(
-            message.starts_with(&format!("tool_disabled {tool}:"))
-                && message.contains("aft.jsonc")
-                && message.contains(&format!("remove \"{tool}\" from `disabled_tools`")),
+        assert_eq!(
+            message,
+            format!("`{tool}` is disabled for this session. Use an available tool or ask the person to enable it and reconnect the session."),
             "{label}: refusal must name the tool and the fix: {response:?}"
         );
     };

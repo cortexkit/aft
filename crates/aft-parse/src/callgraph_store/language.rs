@@ -30,6 +30,7 @@ pub fn lang_from_label(label: &str) -> Option<LangId> {
         "lua" => Some(LangId::Lua),
         "luau" => Some(LangId::Luau),
         "systemverilog" => Some(LangId::SystemVerilog),
+        "hlsl" => Some(LangId::Hlsl),
         "perl" => Some(LangId::Perl),
         "yaml" => Some(LangId::Yaml),
         "pascal" => Some(LangId::Pascal),

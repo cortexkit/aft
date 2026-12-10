@@ -24,6 +24,7 @@ mod file_language;
 mod freshness;
 pub use file_language::dynamic_language_for_extension;
 mod grammar_selection;
+pub(crate) mod hlsl;
 mod navigation_symbols;
 mod parse_deadline;
 mod rust_macro_bodies;
@@ -197,73 +198,7 @@ const C_QUERY: &str = r#"
   name: (identifier) @macro.name) @macro.def
 "#;
 
-const CPP_QUERY: &str = r#"
-;; free function definitions
-(function_definition
-  declarator: (function_declarator
-    declarator: (identifier) @fn.name)) @fn.def
-
-;; free function declarations
-(declaration
-  declarator: (function_declarator
-    declarator: (identifier) @fn.name)) @fn.def
-
-;; inline method definitions / declarations inside class bodies
-(function_definition
-  declarator: (function_declarator
-    declarator: (field_identifier) @method.name)) @method.def
-
-(field_declaration
-  declarator: (function_declarator
-    declarator: (field_identifier) @method.name)) @method.def
-
-;; qualified functions / methods
-(function_definition
-  declarator: (function_declarator
-    declarator: (qualified_identifier
-      scope: (_) @qual.scope
-      name: (identifier) @qual.name))) @qual.def
-
-(declaration
-  declarator: (function_declarator
-    declarator: (qualified_identifier
-      scope: (_) @qual.scope
-      name: (identifier) @qual.name))) @qual.def
-
-;; class / struct / enum / namespace declarations
-(class_specifier
-  name: (_) @class.name) @class.def
-
-(struct_specifier
-  name: (_) @struct.name) @struct.def
-
-(enum_specifier
-  name: (_) @enum.name) @enum.def
-
-(namespace_definition
-  name: (_) @namespace.name) @namespace.def
-
-;; template declarations
-(template_declaration
-  (class_specifier
-    name: (_) @template.class.name) @template.class.item) @template.class.def
-
-(template_declaration
-  (struct_specifier
-    name: (_) @template.struct.name) @template.struct.item) @template.struct.def
-
-(template_declaration
-  (function_definition
-    declarator: (function_declarator
-      declarator: (identifier) @template.fn.name)) @template.fn.item) @template.fn.def
-
-(template_declaration
-  (function_definition
-    declarator: (function_declarator
-      declarator: (qualified_identifier
-        scope: (_) @template.qual.scope
-        name: (identifier) @template.qual.name))) @template.qual.item) @template.qual.def
-"#;
+const CPP_QUERY: &str = include_str!("parser/cpp.scm");
 
 const ZIG_QUERY: &str = r#"
 ;; functions
@@ -769,7 +704,7 @@ fn query_for(lang: LangId) -> Option<&'static str> {
         LangId::Groovy => Some(GROOVY_QUERY),
         LangId::ObjC => Some(OBJC_QUERY),
         LangId::Toml => None,
-        LangId::Luau | LangId::SystemVerilog => None,
+        LangId::Luau | LangId::SystemVerilog | LangId::Hlsl => None,
         LangId::Nix => None,
     }
 }
@@ -832,7 +767,7 @@ fn compile_query(lang: LangId) -> Result<Query, String> {
 
 test_support_visibility! {
 fn cached_query_for(lang: LangId) -> Result<Option<&'static Query>, AftError> {
-    if lang == LangId::Luau {
+    if matches!(lang, LangId::Luau | LangId::Hlsl) {
         grammar_for(lang)?;
         return Ok(None);
     }
@@ -871,6 +806,7 @@ fn cached_query_for(lang: LangId) -> Result<Option<&'static Query>, AftError> {
         | LangId::Yaml
         | LangId::Toml
         | LangId::Luau
+        | LangId::Hlsl
         | LangId::Nix
         | LangId::SystemVerilog => None,
     };
@@ -2353,6 +2289,9 @@ fn extract_symbols_from_tree_unbounded<'tree>(
     if lang == LangId::SystemVerilog {
         return crate::systemverilog::extract_symbols(source, root);
     }
+    if lang == LangId::Hlsl {
+        return hlsl::symbols(source, root);
+    }
 
     let query = cached_query_for(lang)?.ok_or_else(|| AftError::InvalidRequest {
         message: format!("no query patterns implemented for {:?} yet", lang),
@@ -2394,6 +2333,7 @@ fn extract_symbols_from_tree_unbounded<'tree>(
         | LangId::Json
         | LangId::Yaml
         | LangId::Toml
+        | LangId::Hlsl
         | LangId::Nix
         | LangId::SystemVerilog => unreachable!("handled before query lookup"),
     }
@@ -2493,6 +2433,7 @@ fn node_range_with_decorators_inner<'tree>(
             | LangId::Cpp
             | LangId::Cuda
             | LangId::Metal
+            | LangId::Hlsl
             | LangId::ObjC
             | LangId::Zig
             | LangId::CSharp
