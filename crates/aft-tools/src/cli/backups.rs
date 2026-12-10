@@ -387,24 +387,8 @@ async fn purge_via_daemon(connection_file: PathBuf, request: &PurgeRequest) -> O
         Ok(catalog) => catalog,
         Err(error) => return OwnerReply::Failed(format!("daemon catalog failed: {error}")),
     };
-    let Some(aft_entry) = catalog
-        .modules
-        .iter()
-        .find(|entry| entry.module_id == "aft")
-    else {
-        return OwnerReply::NotOwned("the daemon hosts no AFT module".to_string());
-    };
-    let advertises_purge = aft_entry.roles.iter().any(|role| {
-        matches!(
-            role,
-            ProviderRole::ManagementSurface { operations, .. }
-                if operations.iter().any(|operation| operation.name == BACKUPS_PURGE_OPERATION)
-        )
-    });
-    if !advertises_purge {
-        return OwnerReply::Failed(format!(
-            "the running AFT daemon does not offer {BACKUPS_PURGE_OPERATION}; restart it on this AFT version"
-        ));
+    if let Err(reply) = require_purge_owner(&catalog.modules) {
+        return reply;
     }
 
     let route = match consumer
@@ -443,6 +427,29 @@ async fn purge_via_daemon(connection_file: PathBuf, request: &PurgeRequest) -> O
         Err(error) => return OwnerReply::Failed(format!("request failed: {error}")),
     };
     owner_reply_from_envelope(&response)
+}
+
+fn require_purge_owner(entries: &[subc_client_rs::CatalogEntry]) -> Result<(), OwnerReply> {
+    let Some(aft_entry) = entries
+        .iter()
+        .find(|entry| entry.is_running() && entry.module_id == "aft")
+    else {
+        return Err(OwnerReply::NotOwned(
+            "the daemon hosts no AFT module".to_string(),
+        ));
+    };
+    if !aft_entry.roles.iter().any(|role| {
+        matches!(
+            role,
+            ProviderRole::ManagementSurface { operations, .. }
+                if operations.iter().any(|operation| operation.name == BACKUPS_PURGE_OPERATION)
+        )
+    }) {
+        return Err(OwnerReply::Failed(format!(
+            "the running AFT daemon does not offer {BACKUPS_PURGE_OPERATION}; restart it on this AFT version"
+        )));
+    }
+    Ok(())
 }
 
 fn owner_reply_from_envelope(response: &[u8]) -> OwnerReply {
