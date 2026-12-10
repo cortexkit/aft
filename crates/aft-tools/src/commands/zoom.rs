@@ -2243,10 +2243,32 @@ fn resolve_zoom_symbol(
     }
 
     let normalized = without_generics.as_deref().unwrap_or(name);
-    if lang == Some(LangId::Swift) {
-        if let Some((base, arguments)) = swift::split_selector(normalized) {
-            matches = lookup(base)?;
-            if !matches.is_empty() && !arguments.is_empty_prefix() {
+    let swift_selector = (lang == Some(LangId::Swift))
+        .then(|| swift::split_selector(normalized))
+        .flatten();
+    if let Some((base, text)) = swift_selector {
+        matches = lookup(base)?;
+        if matches.is_empty() {
+            return Ok(matches);
+        }
+        // Pasted text can distinguish overloads that have the same labels.
+        // Only discard that detail if no declaration matches the literal prefix.
+        if let Some(prefix) = swift::signature_prefix(text) {
+            let root = swift_zoom_tree(analysis, file, path, source)?.root_node();
+            let literal: Vec<_> = matches
+                .iter()
+                .filter(|candidate| {
+                    swift::declaration(root, source, &candidate.symbol)
+                        .is_some_and(|node| swift::matches_signature_prefix(source, node, prefix))
+                })
+                .cloned()
+                .collect();
+            if !literal.is_empty() {
+                return Ok(literal);
+            }
+        }
+        if let Some(arguments) = swift::parse_selector(base, text) {
+            if !arguments.is_empty_prefix() {
                 let root = swift_zoom_tree(analysis, file, path, source)?.root_node();
                 matches.retain(|candidate| {
                     swift::declaration(root, source, &candidate.symbol)
@@ -2256,8 +2278,8 @@ fn resolve_zoom_symbol(
             if arguments.allows_base_fallback() && matches.is_empty() {
                 return lookup(base);
             }
-            return Ok(matches);
         }
+        return Ok(matches);
     }
 
     match base_name(normalized) {
@@ -3479,6 +3501,28 @@ mod tests {
             2,
             "{fallback}"
         );
+    }
+
+    #[test]
+    fn zoom_swift_preserves_pasted_types_that_distinguish_overloads() {
+        let ctx = make_ctx();
+        let path = fixture_path("zoom_selectors.swift");
+        for (paste, declaration) in [
+            ("check(using value: Int", "func check(using value: Int)"),
+            (
+                "check(using value: String)",
+                "func check(using value: String)",
+            ),
+            (
+                "InitializerExample.init(using value: Int",
+                "init(using value: Int)",
+            ),
+        ] {
+            let response = zoom_fixture(&ctx, &path, paste);
+            assert_eq!(response["success"], true, "{paste}: {response}");
+            let content = response["content"].as_str().unwrap();
+            assert_eq!(content.trim(), format!("{declaration} {{}}"), "{paste}");
+        }
     }
 
     #[test]
