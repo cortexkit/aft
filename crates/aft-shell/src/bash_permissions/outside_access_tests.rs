@@ -244,6 +244,7 @@ fn common_read_only_options_keep_the_outside_folder_a_read() {
         "grep -rn --include='*.rs' foo .",
         "grep -A3 -e '-x' f",
         "grep -c \"a b\" f",
+        "grep -n '' f",
         "cut -d' ' -f1 f",
         "cut -c1-12 f",
         "git log --format='%H %s' -3",

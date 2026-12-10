@@ -291,6 +291,10 @@ fn operand(source: &str, word: Node<'_>) -> bool {
         return true;
     }
     let raw = text(source, word);
+    // An empty word (`''`) is an operand, never an option.
+    if decode_literal_word(raw).is_some_and(|value| value.is_empty()) {
+        return true;
+    }
     // A leading `~` becomes a folder path (or stays `~`).
     if raw.starts_with('~') {
         return scalar_word(source, word);
