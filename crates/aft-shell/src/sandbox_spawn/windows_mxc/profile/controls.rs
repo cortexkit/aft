@@ -19,7 +19,7 @@ pub(super) fn add(profile: &mut SandboxProfile, access: &AccessPolicy) -> Result
             .iter()
             .chain(&write_grants)
             .any(|path| contains_resolved(path, root) && contains_resolved(root, path));
-        git::add(profile, root, &access.roots, grant_linked_git)?;
+        git::add(profile, root, &roots, grant_linked_git)?;
     }
     add_mxc_worker_controls(profile, &roots)
 }

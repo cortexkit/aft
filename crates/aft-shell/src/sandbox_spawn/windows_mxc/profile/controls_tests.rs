@@ -197,3 +197,51 @@ fn mxc_profile_scans_configured_write_folders_for_worker_and_git_controls() {
         .all(|root| !contains_resolved(root, &external)));
     assert!(profile.writable_files.is_empty());
 }
+
+#[test]
+fn mxc_profile_denies_only_unapproved_sibling_worktrees() {
+    let fixture = tempfile::tempdir().unwrap();
+    let base = fixture.path();
+    let checkout = base.join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let checkout = checkout.canonicalize().unwrap();
+    let external = base.join("external");
+    repository(&external);
+    for (branch, relative) in [("first", "../first"), ("second", "../second")] {
+        git(&external, &["worktree", "add", "-qb", branch, relative]);
+    }
+    let first = base.join("first").canonicalize().unwrap();
+    let second = base.join("second").canonicalize().unwrap();
+    let external = external.canonicalize().unwrap();
+    fs::write(first.join(".mcp.json"), "{}").unwrap();
+    fs::write(second.join(".mcp.json"), "{}").unwrap();
+
+    for approved in [vec![first.clone(), second.clone()], vec![first.clone()]] {
+        let profile = compile(base, checkout.clone(), approved.clone());
+        assert!(profile.data_policy.deny.contains(&external));
+        for root in [&first, &second] {
+            if approved.contains(root) {
+                assert!(profile.writable_roots.contains(root), "{root:?}");
+                let ordinary = root.join("source.txt");
+                assert!(
+                    profile
+                        .read_deny
+                        .iter()
+                        .chain(&profile.write_deny)
+                        .chain(&profile.data_policy.deny)
+                        .all(|deny| !contains_resolved(&ordinary, deny)),
+                    "approved worktree {root:?} is denied"
+                );
+                for control in [".mcp.json", ".vscode", ".cortexkit/aft.jsonc", ".git"] {
+                    let path = root.join(control);
+                    assert!(profile.write_deny.contains(&path), "{path:?}");
+                }
+            } else {
+                assert!(!profile.writable_roots.contains(root), "{root:?}");
+                assert!(profile.read_deny.contains(root), "{root:?}");
+                assert!(profile.write_deny.contains(root), "{root:?}");
+            }
+        }
+        assert!(profile.writable_files.is_empty());
+    }
+}
