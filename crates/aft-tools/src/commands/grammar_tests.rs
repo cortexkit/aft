@@ -20,6 +20,8 @@ use crate::protocol::{RawRequest, Response};
     not(all(target_os = "windows", target_arch = "aarch64"))
 ))]
 mod audit;
+#[cfg(feature = "test-hooks")]
+mod hlsl;
 #[cfg(all(
     feature = "wasm-grammars",
     feature = "test-hooks",
