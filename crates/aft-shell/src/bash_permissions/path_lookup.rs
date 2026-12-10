@@ -133,17 +133,27 @@ impl PathChanges {
                     let keeps = node
                         .child(0)
                         .is_some_and(|head| matches!(text(head, source), "export" | "readonly"));
-                    (!keeps && names_path(node, source)).then_some(Lookup::Unknown)
+                    let mut cursor = node.walk();
+                    (!keeps && names_path(node.named_children(&mut cursor), source))
+                        .then_some(Lookup::Unknown)
                 }
                 "command" => {
                     let head = node.child_by_field_name("name").and_then(|name| {
                         crate::bash_parse::decode_literal_word(text(name, source))
                     });
-                    if head.as_deref().is_some_and(writes_names) && names_path(node, source) {
+                    // The launcher model also reads words after file redirect
+                    // targets and heredoc openers. The permission scan rejects
+                    // commands whose word boundaries cannot be recovered.
+                    let Some(mut args) = super::redirect_args::arguments(node, source) else {
+                        continue;
+                    };
+                    args.extend(super::heredoc_args::after_opener(node));
+                    if head.as_deref().is_some_and(writes_names)
+                        && names_path(args.iter().copied(), source)
+                    {
                         Some(Lookup::Unknown)
                     } else {
-                        let mut cursor = node.walk();
-                        for word in node.children_by_field_name("argument", &mut cursor) {
+                        for word in args {
                             if let Some(lookup) = passed_path(text(word, source)) {
                                 launches.push((node.id(), lookup));
                             }
@@ -226,16 +236,11 @@ fn writes_names(head: &str) -> bool {
     )
 }
 
-/// Whether one of the words of `node` is `PATH` (or an option ending in
+/// Whether one of the words is `PATH` (or an option ending in
 /// `vPATH`, as `printf -vPATH`).
-fn names_path(node: Node<'_>, source: &str) -> bool {
-    let mut cursor = node.walk();
-    let words: Vec<String> = node
-        .named_children(&mut cursor)
-        .filter_map(|child| crate::bash_parse::decode_literal_word(text(child, source)))
-        .collect();
+fn names_path<'tree>(words: impl Iterator<Item = Node<'tree>>, source: &str) -> bool {
     words
-        .iter()
+        .filter_map(|child| crate::bash_parse::decode_literal_word(text(child, source)))
         .any(|word| word == "PATH" || word.starts_with('-') && word.ends_with("vPATH"))
 }
 

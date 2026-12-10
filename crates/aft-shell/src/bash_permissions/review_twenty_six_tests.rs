@@ -12,6 +12,8 @@
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+use super::glob_matches::with_frozen_clock;
 use super::redirect_args_tests::scan;
 #[cfg(unix)]
 use super::redirect_args_tests::unreadable;
@@ -335,28 +337,26 @@ fn created_links_match_names_in_any_case_on_macos() {
 #[test]
 fn pattern_listing_has_one_budget_per_scan() {
     let (_temp, project) = layout();
-    let scan = scan_in(&project);
     let many = project.join("many");
     std::fs::create_dir_all(&many).unwrap();
-    for index in 0..20_000 {
-        std::fs::write(many.join(format!("f{index:05}")), "").unwrap();
+    for index in 0..4_000 {
+        std::fs::write(many.join(format!("f{}-{index}", index % 10)), "").unwrap();
     }
-    // One pattern fits; distinct ones past the budget make the line unknown.
-    let asks = scan("cat many/f0*");
-    assert!(reads_inside(&asks), "{asks:?}");
-    let words: Vec<String> = (0..10).map(|index| format!("many/f{index}*")).collect();
-    let started = std::time::Instant::now();
-    let asks = scan(&format!("cat {}", words.join(" ")));
-    assert!(unknown_cwd(&asks), "{asks:?}");
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(5),
-        "{:?}",
-        started.elapsed()
-    );
-    // The same pattern many times is listed once.
-    let asks = scan(&format!("cat {}", vec!["many/f0*"; 100].join(" ")));
-    assert!(reads_inside(&asks), "{asks:?}");
-    assert!(!unreadable(&asks) && !reports(&asks, "other"), "{asks:?}");
+    with_frozen_clock(|| {
+        let scan = scan_in(&project);
+        // Each distinct pattern costs one directory open and 4,000 entries.
+        // Nine fit in a scan's 40,000; the tenth makes the directory unknown.
+        let words: Vec<String> = (0..10).map(|index| format!("many/f{index}*")).collect();
+        let asks = scan(&format!("cat {}", words[..9].join(" ")));
+        assert!(reads_inside(&asks), "{asks:?}");
+        let asks = scan(&format!("cat {}", words.join(" ")));
+        assert!(unknown_cwd(&asks), "{asks:?}");
+
+        // A new scan gets a fresh budget and lists repeated patterns once.
+        let asks = scan(&format!("cat {}", vec!["many/f0*"; 100].join(" ")));
+        assert!(reads_inside(&asks), "{asks:?}");
+        assert!(!unreadable(&asks) && !reports(&asks, "other"), "{asks:?}");
+    });
 }
 
 /// Git Bash folds `..` against its own root before it reads a drive.

@@ -3705,7 +3705,7 @@ mod tests {
         assert_eq!(response.data["code"], "sandbox_unavailable");
         assert_eq!(
             response.data["message"],
-            "sandbox profile strict is not enforced on Windows; select sandbox.profile off or run on macOS/Linux"
+            "This sandbox cannot run on Windows. Use a Linux or macOS runner, or ask the person to authorize another environment."
         );
         assert!(observations.is_empty(), "no child spawn may be resolved");
     }

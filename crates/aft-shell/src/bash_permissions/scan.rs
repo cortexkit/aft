@@ -3107,7 +3107,7 @@ pub(super) fn path_target_for_tests(word: &str, cwd: &Path) -> Option<PathBuf> {
 
 /// Follows the `cd`, `pushd` or `popd` call `words` (unquoted words) from
 /// `cwd`, with no HOME and no CDPATH.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn change_directory_for_tests(words: &[&str], cwd: &mut Option<PathBuf>) {
     let parts: Vec<Part> = words
         .iter()

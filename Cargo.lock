@@ -1852,9 +1852,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-occipital-lang"
-version = "0.1.17"
+version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f192b0cf5575a451338b5e26d005f917cb6d9cb0da9cb13d59bb9319cd662bc"
+checksum = "062b8205eb1e37acb594abbca9781b8db6b36a4c676917b6d95428f7afed6d10"
 dependencies = [
  "cortexkit-rich-ui-syntax",
  "hmac-sha256",
@@ -1864,9 +1864,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-occipital-registry"
-version = "0.1.9"
+version = "0.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94632c6dd2ff2c72a5068e592beba3ac2933fe730469cf38b747c4b348f67241"
+checksum = "ed45824bc0aecc88213c15c122bd9f786370a719e014ef6682d3ab3ac7a82657"
 dependencies = [
  "cortexkit-occipital-lang",
  "cortexkit-role-tool-display",

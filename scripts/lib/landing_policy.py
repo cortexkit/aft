@@ -1,4 +1,4 @@
-"""Read-only identity rules for original PR commits, never queue merge authors."""
+"""Check delivery PR authors and original commits, not commits GitHub makes in the merge queue."""
 
 from __future__ import annotations
 
@@ -23,6 +23,11 @@ AGENT_ATTRIBUTION_POLICY = {
     "bot_email": "289616620+alfonso-aft@users.noreply.github.com",
     "coauthor": "alfonso-aft <289616620+alfonso-aft@users.noreply.github.com>",
 }
+DELIVERY_BOT = ("aft-alfonso[bot]", "Bot", 318960130)
+
+
+def is_delivery_bot(user: object) -> bool:
+    return isinstance(user, dict) and (user.get("login"), user.get("type"), user.get("id")) == DELIVERY_BOT
 
 
 def git(*args: str, input: str | None = None) -> str:

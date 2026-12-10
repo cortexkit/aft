@@ -1063,7 +1063,9 @@ describe("hoisted tool adapters", () => {
 
     await expect(
       executeTool(tools.get("write")!, { filePath: externalPath, content: "x" }, extCtx as never),
-    ).rejects.toThrow(/restrict_to_project_root/);
+    ).rejects.toThrow(
+      "The path is outside the allowed project. Use a project path, or ask the person to allow access outside the project. This call cannot override the restriction.",
+    );
     expect(calls).toEqual([]);
   });
 
@@ -1176,14 +1178,18 @@ describe("GitHub resource mutation permissions", () => {
 
     await expect(
       executeTool(tools.get("write")!, { path: "issue://369", content: "x" }, makeExtContext()),
-    ).rejects.toThrow(/github\.write.*no local file was written/);
+    ).rejects.toThrow(
+      "GitHub comment writes are off. Nothing was posted or written locally. Ask the person to enable GitHub comment writes and reconnect the session.",
+    );
     await expect(
       executeTool(
         tools.get("edit")!,
         { path: "issue://7/comments/1", edits: [{ oldString: "a", newString: "b" }] },
         makeExtContext(),
       ),
-    ).rejects.toThrow(/github\.write/);
+    ).rejects.toThrow(
+      "GitHub comment writes are off. Nothing was posted or written locally. Ask the person to enable GitHub comment writes and reconnect the session.",
+    );
     expect(calls).toEqual([]);
   });
 });

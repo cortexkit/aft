@@ -597,7 +597,7 @@ describe("OMP internal URL hand-back", () => {
       const outside = { ...padded, path: ["src", "../outside with spaces", "tests"] };
       expect(approval(prepareArguments(outside))).toBe("exec");
       await expect(executeTool(tool, outside, s.extCtx)).rejects.toThrow(
-        /outside with spaces.*outside the project root/,
+        "The path is outside the allowed project. Use a project path, or ask the person to allow access outside the project. This call cannot override the restriction.",
       );
       expect(s.calls.slice(3).map(({ command, params }) => [command, params.path])).toEqual([
         ["bash_artifact_owned", join(s.root, "../outside with spaces")],

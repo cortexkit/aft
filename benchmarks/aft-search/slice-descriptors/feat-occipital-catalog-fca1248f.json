@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Tool views re-declared for Occipital tool catalog fca1248f; the bash page shows the call's live shell output. No search ranking changes."
+}

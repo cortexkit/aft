@@ -241,7 +241,7 @@ mod tests {
 // only with his approval.
 /// Why a root whose checkout builds no call graph has no TODO count.
 pub(crate) const TODOS_CALL_GRAPH_OFF: &str =
-    "TODO counts need the call-graph index, which is off (indexes.callgraph)";
+    "TODO counts are unavailable because the call-graph index is off. Use grep to look for TODOs.";
 /// Why a root the index store never indexes has no TODO count.
 pub(crate) const TODOS_NO_INDEX_STORE: &str =
     "this folder is not indexed (home folder, drive root, or all indexes off)";

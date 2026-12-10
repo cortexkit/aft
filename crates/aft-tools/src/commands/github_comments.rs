@@ -13,7 +13,6 @@ use crate::protocol::{RawRequest, Response};
 const SAFETY_NOTICE: &str =
     "Comments cannot be undone with aft_safety; deleting a comment is a deliberate `gh` act.";
 
-use crate::github_address::GITHUB_WRITE_ENABLE_HINT;
 pub(crate) use crate::github_address::{
     github_resource_not_file_message, is_github_resource_path, reject_github_resource_path,
     GITHUB_RESOURCE_NOT_FILE,
@@ -379,16 +378,14 @@ pub(crate) fn require_write_enabled(req: &RawRequest, ctx: &AppContext) -> Resul
         return Err(Response::error(
             &req.id,
             "github_write_disabled",
-            "github.write is not enabled on untrusted or restricted binds; nothing was posted and no local file was written",
+            "This session is not allowed to post GitHub comments. Nothing was posted or written locally. Ask the person to provide a session authorized to post if needed.",
         ));
     }
     if !ctx.config().github.write {
         return Err(Response::error(
             &req.id,
             "github_write_disabled",
-            format!(
-                "GitHub comment writes are off (github.write is not enabled), so nothing was posted and no local file was written; to enable them, {GITHUB_WRITE_ENABLE_HINT}"
-            ),
+            "GitHub comment writes are off. Nothing was posted or written locally. Ask the person to enable them and reconnect the session.",
         ));
     }
     Ok(())
@@ -812,9 +809,6 @@ mod tests {
         });
         assert!(!response.success);
         assert_eq!(response.data["code"], "github_write_disabled");
-        assert!(response.data["message"]
-            .as_str()
-            .unwrap()
-            .contains("github.write"));
+        assert_eq!(response.data["message"], "This session is not allowed to post GitHub comments. Nothing was posted or written locally. Ask the person to provide a session authorized to post if needed.");
     }
 }

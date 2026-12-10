@@ -145,7 +145,9 @@ describe("aft_safety adapter", () => {
         makeExtContext(),
       );
       if (restrictToProjectRoot) {
-        await expect(restore).rejects.toThrow(`'${externalFile}' is outside the project root`);
+        await expect(restore).rejects.toThrow(
+          "The path is outside the allowed project. Use a project path, or ask the person to allow access outside the project. This call cannot override the restriction.",
+        );
         expect(calls.map((call) => call.command)).toEqual(["checkpoint_paths"]);
       } else {
         await restore;
@@ -221,7 +223,9 @@ describe("aft_safety adapter", () => {
         makeExtContext(),
       );
       if (restrictToProjectRoot) {
-        await expect(purge).rejects.toThrow(`'${externalFile}' is outside the project root`);
+        await expect(purge).rejects.toThrow(
+          "The path is outside the allowed project. Use a project path, or ask the person to allow access outside the project. This call cannot override the restriction.",
+        );
         expect(calls.map((call) => call.command)).toEqual(["safety_purge_paths"]);
       } else {
         await purge;
@@ -245,7 +249,9 @@ describe("aft_safety adapter", () => {
         makeExtContext(),
       );
       if (restrictToProjectRoot) {
-        await expect(purge).rejects.toThrow(`'${externalDir}' is outside the project root`);
+        await expect(purge).rejects.toThrow(
+          "The path is outside the allowed project. Use a project path, or ask the person to allow access outside the project. This call cannot override the restriction.",
+        );
         expect(calls).toHaveLength(0);
       } else {
         await purge;
