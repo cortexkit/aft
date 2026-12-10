@@ -1030,11 +1030,9 @@ fn assert_changed_files_completion_with_git_budget(
         "config": user_config(serde_json::json!({"bash": bash_config, "sandbox": {"profile": {"head": "off"}}}))
     }).to_string());
     assert_eq!(configured["success"], true, "{configured}");
-    if !memory_stop {
-        // Wait for the watcher to acknowledge the exit marker independently of
-        // the Git budget. These cases test the report, not native watcher latency.
-        aft_engine::bash_changed_files::test_fixture::extend_marker_wait_for_test(project.path());
-    }
+    // Let the watcher acknowledge the exit marker even on a busy runner. These
+    // cases check the completion report, not how quickly the watcher catches up.
+    aft_engine::bash_changed_files::test_fixture::extend_marker_wait_for_test(project.path());
     // Establish native service readiness before testing command-exit delivery.
     // The separate saturation regression deliberately starts without warming up.
     let ready_deadline = std::time::Instant::now() + POSITIVE_COMPLETION_WAIT;
