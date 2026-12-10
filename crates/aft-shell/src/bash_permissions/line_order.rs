@@ -18,14 +18,82 @@ use tree_sitter::Node;
 
 use super::path_resolution::{path_starts_with, FOLD_CASE};
 
-/// Commands the scan knows can remove, rename, replace or create names in
-/// a folder, or change who may enter one. A program outside this list
-/// that does so needs its own approval, which covers whatever it writes.
-pub(super) const NAME_CHANGERS: &[&str] = &[
-    "rm", "rmdir", "unlink", "mv", "ln", "link", "cp", "install", "mkdir", "touch", "chmod",
-    "chown", "chgrp", "tar", "bsdtar", "gtar", "unzip", "7z", "7za", "7zr", "7zz", "git", "rsync",
-    "find", "cmake", "cpio", "pax", "ditto", "unar", "jar", "truncate", "shred", "mktemp",
+/// Programs and builtins known never to create, remove, rename or link a
+/// name, or to change who may enter a folder: they only read files and
+/// print. Every other command may change names (`zip -m` and `trash`
+/// remove them, `rename` renames them, `patch` and `git apply` can create
+/// symlinks, a build tool or an interpreter can do anything), so a name a
+/// later command relies on is no longer settled once one of them may have
+/// run. A redirect only writes a file's contents, which never turns a
+/// folder into something else.
+const NAME_KEEPERS: &[&str] = &[
+    // Readers and text tools.
+    "cat",
+    "head",
+    "tail",
+    "grep",
+    "egrep",
+    "fgrep",
+    "rg",
+    "wc",
+    "ls",
+    "echo",
+    "printf",
+    "true",
+    "false",
+    "test",
+    "[",
+    "pwd",
+    "cut",
+    "tr",
+    "uniq",
+    "sort",
+    "diff",
+    "cmp",
+    "comm",
+    "jq",
+    "nl",
+    "basename",
+    "dirname",
+    "realpath",
+    "readlink",
+    "stat",
+    "file",
+    "which",
+    "du",
+    "df",
+    "date",
+    "sleep",
+    "id",
+    "uname",
+    "md5sum",
+    "sha1sum",
+    "sha256sum",
+    "shasum",
+    // Shell builtins that change only the shell's own state.
+    "cd",
+    "pushd",
+    "popd",
+    ":",
+    "export",
+    "local",
+    "declare",
+    "typeset",
+    "readonly",
+    "unset",
+    "read",
+    "shift",
+    "return",
+    "exit",
+    "wait",
+    "type",
 ];
+
+/// Whether the program (or builtin) `head` may create, remove, rename or
+/// link names (see [`NAME_KEEPERS`]).
+pub(super) fn may_change_names(head: &str) -> bool {
+    !NAME_KEEPERS.contains(&head)
+}
 
 /// Changers whose path operands name everything they change: each
 /// operand's own name and the names below it.
@@ -132,6 +200,16 @@ impl LineOrder {
                 .changed
                 .iter()
                 .any(|changed| targets.iter().any(|target| changed.reaches(target)))
+    }
+
+    /// Whether `node` may run after a command written after it: it sits in
+    /// a job or a pipeline stage that runs at the same time as that
+    /// command.
+    pub(super) fn later_may_run_before(&self, node: Node<'_>, later: &[Node<'_>]) -> bool {
+        later.iter().any(|other| {
+            other.start_byte() >= node.end_byte()
+                && self.delayed(node, other.start_byte(), other.end_byte())
+        })
     }
 
     /// Whether a command written before `node` may run after it.

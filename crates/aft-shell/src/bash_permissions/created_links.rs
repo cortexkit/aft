@@ -3,12 +3,17 @@
 //! The scan resolves a path through the symlinks that exist when it reads
 //! the line, but in `ln -s .. up && x > up/../w` the link appears only when
 //! the line runs, and the kernel follows it. So a line that creates links
-//! is read again: the first pass notes each link `ln` (or `cp -s`, `cp -l`)
-//! makes and where, and the next pass resolves every path as if those links
-//! already existed. That holds for paths written before the command too,
-//! since a loop or a function may run them after it. A link whose place the
-//! scan can't tell makes every path in the line unknown, and one whose
-//! target it can't tell makes the paths through it unknown.
+//! is followed as well: a link applies to the paths of the commands after
+//! the one that makes it, in the order bash runs them. Where the line may
+//! come back to an earlier path after the link exists (a loop, a function,
+//! a job started with `&`, a pipeline stage, nested code), or the command
+//! that makes it may run after later ones, the link applies to the whole
+//! line instead, and the path is read both with and without it: the line
+//! is read again until the links it sees settle, the first pass without
+//! such links and the later ones with them, and every pass's asks count. A
+//! link whose place the scan can't tell makes every path in the line
+//! unknown, and one whose target it can't tell makes the paths through it
+//! unknown.
 //!
 //! Commands that may create symlinks anywhere below a folder (see
 //! `link_regions`) make the paths below that folder unknown from the command
@@ -26,12 +31,20 @@ use super::path_resolution::{resolve_with_created, Created, CreatedLink, Region 
 
 #[derive(Clone, Default, PartialEq, Eq)]
 struct Links {
-    links: Vec<CreatedLink>,
+    links: Vec<Link>,
     /// A link is made where the scan can't tell.
     anywhere: bool,
     /// Folders where a command (an archive extraction, a git checkout, a
     /// recursive copy) may create any symlinks it likes.
     regions: Vec<Region>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Link {
+    link: CreatedLink,
+    /// Whether a path written before the command may run after it, or the
+    /// command after a path written later (see [`Region::whole_line`]).
+    whole_line: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -68,15 +81,27 @@ thread_local! {
 const MAX_PASSES: usize = 4;
 
 /// Runs `scan` until the links it sees the line create are the ones it
-/// assumed, and returns that pass's result; `unknown()` when they don't
-/// settle.
-pub(super) fn scan_line<T>(scan: impl Fn() -> T, unknown: impl FnOnce() -> T) -> T {
+/// assumed, and returns every pass's result, joined with `merge(later,
+/// earlier)`: a pass without the links that apply to the whole line reads
+/// the paths that run before them, so its asks count too. `unknown()` when
+/// the links don't settle.
+pub(super) fn scan_line<T>(
+    scan: impl Fn() -> T,
+    unknown: impl FnOnce() -> T,
+    merge: impl Fn(T, T) -> T,
+) -> T {
     let mut assumed = Links::default();
+    let mut earlier: Option<T> = None;
     for _ in 0..MAX_PASSES {
         let (result, found) = with_state(assumed.clone(), &scan);
+        let result = match earlier.take() {
+            Some(earlier) => merge(result, earlier),
+            None => result,
+        };
         if found == assumed {
             return result;
         }
+        earlier = Some(result);
         assumed = found;
     }
     unknown()
@@ -135,19 +160,32 @@ pub(super) fn resolve(path: &Path) -> Resolved {
         let Some(state) = state.as_ref() else {
             return Resolved::Unaffected;
         };
-        let links = &state.assumed;
+        let assumed = &state.assumed;
         // A region applies from the command that makes it on, and from the
         // start of the line when the line may come back to it.
-        let regions: Vec<&Region> = links
+        let regions: Vec<&Region> = assumed
             .regions
             .iter()
             .filter(|region| region.whole_line)
             .chain(&state.found.regions)
             .collect();
-        if links.links.is_empty() && !links.anywhere && regions.is_empty() {
+        // A link applies from the command that makes it on, in the order
+        // the line runs; one that may run out of that order applies to the
+        // whole line from the second pass on (the first reads the line
+        // without it).
+        let links: Vec<CreatedLink> = assumed
+            .links
+            .iter()
+            .filter(|link| link.whole_line)
+            .chain(state.found.links.iter().filter(|link| !link.whole_line))
+            .map(|link| link.link.clone())
+            .collect();
+        // A link whose place can't be told counts for the whole line.
+        let anywhere = assumed.anywhere || state.found.anywhere;
+        if links.is_empty() && !anywhere && regions.is_empty() {
             return Resolved::Unaffected;
         }
-        if links.anywhere {
+        if anywhere {
             return Resolved::Unknown;
         }
         let mut roots: Vec<RegionRoot> = Vec::new();
@@ -157,7 +195,7 @@ pub(super) fn resolve(path: &Path) -> Resolved {
                 None => return Resolved::Unknown,
             }
         }
-        match resolve_with_created(path, &links.links, &roots) {
+        match resolve_with_created(path, &links, &roots) {
             Created::Resolved(path) => Resolved::Through(path),
             Created::Unknown | Created::Failed => Resolved::Unknown,
         }
@@ -165,7 +203,8 @@ pub(super) fn resolve(path: &Path) -> Resolved {
 }
 
 /// Notes the links the command `head args…` makes when run in `cwd`.
-/// `whole_line` tells whether a path written before it may run after it;
+/// `whole_line` tells whether a path written before it may run after it,
+/// or the command before a path written after it;
 /// `settled` whether a name (given in its spellings) is on disk when the
 /// command runs as it is now.
 pub(super) fn record(
@@ -186,6 +225,7 @@ pub(super) fn record(
             None => state.found.anywhere = true,
             Some(links) => {
                 for link in links {
+                    let link = Link { link, whole_line };
                     if !state.found.links.contains(&link) {
                         state.found.links.push(link);
                     }
@@ -336,11 +376,17 @@ fn parse_ln(args: &[&str]) -> Option<Ln> {
                 continue;
             }
             if let Some(long) = word.strip_prefix("--") {
-                match long.split_once('=') {
-                    Some(("target-directory", value)) => folder = Some(value.to_owned()),
-                    Some(("suffix" | "backup", _)) => {}
-                    Some(_) => return None,
-                    None => match long {
+                // GNU `ln` reads any unambiguous abbreviation of a long
+                // option (`--no-t`, `--target=dir`).
+                let (name, value) = match long.split_once('=') {
+                    Some((name, value)) => (name, Some(value)),
+                    None => (long, None),
+                };
+                match (super::copy_options::long_option("ln", name)?, value) {
+                    ("target-directory", Some(value)) => folder = Some(value.to_owned()),
+                    ("suffix" | "backup", Some(_)) => {}
+                    (_, Some(_)) => return None,
+                    (name, None) => match name {
                         "symbolic" => symbolic = true,
                         "relative" => relative = true,
                         "no-target-directory" => no_target_directory = true,
@@ -460,88 +506,44 @@ pub(super) fn link_paths(
 /// copy. Their targets aren't followed: with `-r` the copy is a tree of
 /// links, so every path into it is unknown. Only a literal option word asks
 /// for links; a word with an expansion or a pattern counts as a file name,
-/// and makes the links' place unknown when there are links.
+/// and makes the links' place unknown when there are links. Where the GNU
+/// and BSD readings of the words (see `copy_options`) put them in
+/// different places, their place is unknown too. Words the scan can't read
+/// as options give none here: `link_regions` makes every later path
+/// unknown for them.
 fn cp_links(args: &[&str], cwd: Option<&Path>, settled: Settled<'_>) -> Option<Vec<CreatedLink>> {
-    let mut links = false;
-    let mut no_target_directory = false;
-    let mut folder = None;
-    let mut operands: Vec<String> = Vec::new();
-    let mut options = true;
-    let mut ended = false;
-    // An option word after an operand: GNU reads it as an option and BSD
-    // as a file name, so where the links go depends on the system.
-    let mut late_option = false;
-    // A word whose text the scan can't tell.
-    let mut unknown = false;
-    let mut words = args
+    let words: Vec<Option<String>> = args
         .iter()
-        .map(|arg| crate::bash_parse::decode_literal_word(arg));
-    while let Some(word) = words.next() {
-        let Some(word) = word else {
-            unknown = true;
-            options = false;
-            continue;
-        };
-        if ended {
-            operands.push(word);
-            continue;
-        }
-        if word.starts_with('-') && word.len() > 1 {
-            if word == "--" {
-                ended = true;
-                continue;
-            }
-            late_option |= !options;
-            if let Some(long) = word.strip_prefix("--") {
-                match long.split_once('=') {
-                    Some(("target-directory", dir)) => folder = Some(dir.to_owned()),
-                    Some(_) => {}
-                    None => match long {
-                        "symbolic-link" | "link" => links = true,
-                        "no-target-directory" => no_target_directory = true,
-                        "target-directory" => folder = option_value(&mut words, &mut unknown),
-                        "suffix" => {
-                            option_value(&mut words, &mut unknown);
-                        }
-                        _ => {}
-                    },
-                }
-                continue;
-            }
-            for (index, flag) in word.char_indices().skip(1) {
-                match flag {
-                    's' | 'l' => links = true,
-                    'T' => no_target_directory = true,
-                    't' | 'S' => {
-                        let rest = &word[index + 1..];
-                        let given = if rest.is_empty() {
-                            option_value(&mut words, &mut unknown)
-                        } else {
-                            Some(rest.to_owned())
-                        };
-                        if flag == 't' {
-                            folder = given;
-                        }
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            continue;
-        }
-        options = false;
-        operands.push(word);
-    }
-    if !links {
+        .map(|arg| crate::bash_parse::decode_literal_word(arg))
+        .collect();
+    let Some(readings) = super::copy_options::readings("cp", &words) else {
+        return Some(Vec::new());
+    };
+    let links = |reading: &super::copy_options::Reading| {
+        reading.has(&["-s", "-l", "--symbolic-link", "--link"])
+    };
+    if !readings.iter().any(links) {
         return Some(Vec::new());
     }
-    if late_option || unknown {
+    let no_target_directory =
+        |reading: &super::copy_options::Reading| reading.has(&["-T", "--no-target-directory"]);
+    let first = &readings[0];
+    if words.iter().any(Option::is_none)
+        || readings.iter().any(|reading| {
+            !links(reading)
+                || reading.operands != first.operands
+                || reading.folder != first.folder
+                || no_target_directory(reading) != no_target_directory(first)
+        })
+    {
         return None;
     }
+    let operands: Vec<String> = first.operands.iter().flatten().cloned().collect();
+    let folder = first.folder.clone().flatten();
     let names = placements(
         &operands,
         folder.as_deref(),
-        no_target_directory,
+        no_target_directory(first),
         false,
         settled,
         cwd,
@@ -552,17 +554,6 @@ fn cp_links(args: &[&str], cwd: Option<&Path>, settled: Settled<'_>) -> Option<V
             .map(|(location, _)| (location, None))
             .collect(),
     )
-}
-
-/// The value word after an option such as `-t`; `unknown` is set when it
-/// is missing or not literal.
-fn option_value(
-    words: &mut dyn Iterator<Item = Option<String>>,
-    unknown: &mut bool,
-) -> Option<String> {
-    let value = words.next().flatten();
-    *unknown |= value.is_none();
-    value
 }
 
 /// Where `ln` or `cp` puts each new name, with the operand it comes from:

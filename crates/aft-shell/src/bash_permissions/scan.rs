@@ -15,11 +15,6 @@ const FILE_COMMANDS: &[&str] = &[
 /// (see `created_links::link_paths`) rather than every word as a path.
 const LINK_MAKERS: &[&str] = &["ln", "link"];
 const CWD_COMMANDS: &[&str] = &["cd", "pushd", "popd"];
-/// Commands that can create symlinks (see `created_links`).
-const LINK_COMMANDS: &[&str] = &[
-    "ln", "link", "cp", "mv", "tar", "bsdtar", "gtar", "unzip", "7z", "7za", "7zr", "7zz", "git",
-    "rsync", "cmake", "cpio", "pax", "ditto", "unar", "jar",
-];
 pub const UNKNOWN_CWD_PERMISSION_REASON: &str =
     "Working directory is unknown; approve this exact command.";
 /// File commands whose path arguments are only read. Only these (and `<`
@@ -352,6 +347,13 @@ fn scan_with_cdpath(
                 )
             },
             || vec![parse_failed_ask(true)],
+            |mut asks, earlier| {
+                let mut seen = HashSet::new();
+                for ask in std::mem::take(&mut asks).into_iter().chain(earlier) {
+                    push_ask(&mut asks, &mut seen, ask);
+                }
+                asks
+            },
         )
     })
 }
@@ -507,7 +509,8 @@ fn scan_at_depth(
                 None => true,
                 Some(head) => {
                     let program = program_name(basename(head), names);
-                    super::line_order::NAME_CHANGERS.contains(&program.as_ref())
+                    functions.contains(head)
+                        || super::line_order::may_change_names(program.as_ref())
                         || runs_unseen_code(&readable, source, node)
                         || !readable.delegated(node).is_empty()
                         || !readable.code_files(node).is_empty()
@@ -631,7 +634,8 @@ fn scan_at_depth(
         // name. Decide that before following any directory change.
         let function_call = functions.contains(decoded);
         let cwd_builtin = CWD_COMMANDS.contains(&decoded) && !function_call;
-        if (!function_call && super::line_order::NAME_CHANGERS.contains(&head))
+        if function_call
+            || super::line_order::may_change_names(head)
             || runs_unseen_code(&readable, source, node)
             || !readable.delegated(node).is_empty()
             || !readable.code_files(node).is_empty()
@@ -687,20 +691,6 @@ fn scan_at_depth(
         // asks, so folder and deny rules still match them.
         let non_ascii_head = names.fold_case && !basename(decoded).is_ascii();
         unreadable_head |= non_ascii_head;
-        // Links this command makes change where later paths lead.
-        if !function_call && LINK_COMMANDS.contains(&head) {
-            let args: Vec<&str> = parts[1..].iter().map(|part| part.text.as_str()).collect();
-            // A function the line defines may run its body, written
-            // earlier, after this command, and so may a job started with
-            // `&` or a pipeline stage written before it.
-            let whole_line = depth > 0
-                || !functions.is_empty()
-                || super::line_order::runs_again(node)
-                || line_order.earlier_may_run_after(node, &all_commands);
-            for cwd in tracked.bases() {
-                super::created_links::record(head, &args, cwd, whole_line, &settled);
-            }
-        }
         if let Some(project_root) = local_project.filter(|_| !cwd_builtin) {
             let words: Vec<&str> = parts[1..].iter().map(|part| part.text.as_str()).collect();
             // A link maker's folder check: where each link goes, and the
@@ -813,6 +803,23 @@ fn scan_at_depth(
                         target,
                     )
                 });
+            }
+        }
+        // Links this command makes change where later paths lead. Its own
+        // operands are read before it makes any, so note them only now.
+        if !function_call && super::link_regions::LINK_COMMANDS.contains(&head) {
+            let args: Vec<&str> = parts[1..].iter().map(|part| part.text.as_str()).collect();
+            // A function the line defines may run its body, written
+            // earlier, after this command, and so may a job started with
+            // `&` or a pipeline stage written before it; a job or pipeline
+            // stage holding this command may run after later code.
+            let whole_line = depth > 0
+                || !functions.is_empty()
+                || super::line_order::runs_again(node)
+                || line_order.earlier_may_run_after(node, &all_commands)
+                || line_order.later_may_run_before(node, &all_commands);
+            for cwd in tracked.bases() {
+                super::created_links::record(head, &args, cwd, whole_line, &settled);
             }
         }
         // A call runs the function's body here, after its arguments and
@@ -3124,7 +3131,7 @@ pub(super) fn joined_path(text: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     if path.is_absolute() {
         Some(path)
     } else {
-        cwd.map(|cwd| cwd.join(path))
+        cwd.map(|cwd| super::msys_path::join(cwd, &path))
     }
 }
 
@@ -3358,6 +3365,9 @@ pub(super) fn resolve_on_disk(path: &Path) -> PathBuf {
 /// `created_links`). `None` when it leads through one whose target the
 /// scan can't tell.
 pub(super) fn resolve_physical(path: &Path) -> Option<PathBuf> {
+    if super::msys_path::readings_differ(path) {
+        return None;
+    }
     match super::created_links::resolve(path) {
         super::created_links::Resolved::Unaffected => Some(resolve_existing(path)),
         super::created_links::Resolved::Through(path) => Some(super::normalize_path(&path)),
