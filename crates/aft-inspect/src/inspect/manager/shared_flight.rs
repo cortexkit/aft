@@ -214,13 +214,27 @@ impl InspectManager {
         callgraph_snapshot: Option<Arc<CallgraphSnapshot>>,
         deadline: Option<Instant>,
     ) -> Result<(), String> {
+        let job =
+            self.prepare_dispatch_job(snapshot, category, caller_scope, key, callgraph_snapshot);
+        self.dispatcher.submit_with_deadline(job, deadline);
+        Ok(())
+    }
+
+    pub(super) fn prepare_dispatch_job(
+        &self,
+        snapshot: InspectSnapshot,
+        category: InspectCategory,
+        caller_scope: JobScope,
+        key: JobKey,
+        callgraph_snapshot: Option<Arc<CallgraphSnapshot>>,
+    ) -> InspectJob {
         let scan_scope = if category.is_tier2() {
             JobScope::for_project(snapshot.project_root.clone())
         } else {
             caller_scope
         };
         let scope_files = scope_files(&snapshot.project_root, &scan_scope);
-        let job = InspectJob {
+        InspectJob {
             job_id: self.next_job_id.fetch_add(1, Ordering::Relaxed),
             key,
             category,
@@ -232,15 +246,14 @@ impl InspectManager {
             inspect_writer: snapshot.inspect_writer,
             callgraph_writer: snapshot.callgraph_writer,
             callgraph_snapshot,
-        };
-        self.dispatcher.submit_with_deadline(job, deadline);
-        Ok(())
+        }
     }
 
     pub(super) fn take_waiters_after(
         &self,
         key: &JobKey,
         identity: Option<&Arc<()>>,
+        keep_background_rerun: bool,
         publish: impl FnOnce(),
     ) -> Option<Vec<Waiter>> {
         let mut in_flight = self
@@ -278,12 +291,25 @@ impl InspectManager {
             };
             replies.push((handoff, admission));
         }
-        if !next_waiters.is_empty() {
+        let mut rerun = registration
+            .background_rerun
+            .filter(|_| keep_background_rerun);
+        if !next_waiters.is_empty() || rerun.is_some() {
             // Reserve the successor before waking anyone so newcomers cannot
             // claim the key ahead of callers waiting on the sealed flight.
-            in_flight.insert(key.clone(), InFlightRegistration::new(next_waiters));
+            let mut successor = InFlightRegistration::new(next_waiters);
+            if !successor.waiters.is_empty() {
+                // The reuse handoff owns the next flight. Keep the background
+                // refresh for its completion; reuse may answer without a scan.
+                successor.background_rerun = rerun.take();
+            }
+            in_flight.insert(key.clone(), successor);
         }
         drop(in_flight);
+        if let Some(job) = rerun {
+            self.record_flight_start(key);
+            self.dispatcher.submit(*job);
+        }
         self.in_flight_changed.notify_all();
         for (handoff, admission) in replies {
             let _ = handoff.send(admission);
