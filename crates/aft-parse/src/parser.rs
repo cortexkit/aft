@@ -98,6 +98,14 @@ const JS_QUERY: &str = r#"
     (method_definition
       name: (property_identifier) @method.name) @method.def))
 
+;; initialized fields use the same symbol kind and scope as methods
+(class_declaration
+  name: (identifier) @method.class_name
+  body: (class_body
+    (field_definition
+      property: (_) @method.name
+      value: (_)) @method.def))
+
 ;; top-level const/let variable declarations
 (lexical_declaration
   (variable_declarator
@@ -2919,9 +2927,6 @@ fn extract_ts_symbols<'tree>(
         let mut method_class_name_node = None;
         let mut method_name_node = None;
         let mut method_def_node = None;
-        let mut class_property_class_name_node = None;
-        let mut class_property_name_node = None;
-        let mut class_property_def_node = None;
         let mut interface_name_node = None;
         let mut interface_def_node = None;
         let mut interface_member_interface_name_node = None;
@@ -2959,9 +2964,6 @@ fn extract_ts_symbols<'tree>(
                 "method.class_name" => method_class_name_node = Some(cap.node),
                 "method.name" => method_name_node = Some(cap.node),
                 "method.def" => method_def_node = Some(cap.node),
-                "class_property.class_name" => class_property_class_name_node = Some(cap.node),
-                "class_property.name" => class_property_name_node = Some(cap.node),
-                "class_property.def" => class_property_def_node = Some(cap.node),
                 "interface.name" => interface_name_node = Some(cap.node),
                 "interface.def" => interface_def_node = Some(cap.node),
                 "interface_member.interface_name" => {
@@ -3039,7 +3041,7 @@ fn extract_ts_symbols<'tree>(
             });
         }
 
-        // Method definition
+        // Class method or initialized field
         if let (Some(class_name_node), Some(name_node), Some(def_node)) =
             (method_class_name_node, method_name_node, method_def_node)
         {
@@ -3053,24 +3055,6 @@ fn extract_ts_symbols<'tree>(
                 exported: false, // methods inherit export from class
                 parent: Some(class_name),
             });
-        }
-
-        // Callable class property
-        if let (Some(class_name_node), Some(name_node), Some(def_node)) = (
-            class_property_class_name_node,
-            class_property_name_node,
-            class_property_def_node,
-        ) {
-            let class_name = node_text(source, &class_name_node);
-            push_ts_member_symbol(
-                &mut symbols,
-                source,
-                name_node,
-                def_node,
-                class_name,
-                SymbolKind::Method,
-                nav,
-            );
         }
 
         // Interface declaration

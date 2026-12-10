@@ -268,6 +268,15 @@ fn outline_directory_and_array_match_real_structure_golden() {
         json!({"id":"summary-drill", "command":"zoom", "file":files[0], "symbol":"checks::first"}),
     );
     assert_eq!(zoom["success"], true, "{zoom}");
+    for selector in ["onResize", "Worker.onResize"] {
+        let zoom = send(
+            &mut aft,
+            json!({"id":"field-drill", "command":"zoom", "file":files[2], "symbol":selector}),
+        );
+        assert_eq!(zoom["success"], true, "{selector}: {zoom}");
+        assert_eq!(zoom["kind"], "method", "{selector}: {zoom}");
+        assert_eq!(zoom["content"], "  onResize = throttle(() => {}, 100);");
+    }
     assert!(aft.shutdown().success());
 }
 
