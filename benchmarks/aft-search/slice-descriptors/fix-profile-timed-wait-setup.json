@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens", "profile-grammar", "paging"],
+  "note": "Classifies clock reads during timed-wait setup in aft profile. No search ranking or routing changes."
+}

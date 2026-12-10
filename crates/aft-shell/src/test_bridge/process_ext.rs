@@ -481,6 +481,8 @@ pub trait ReplyBudgetTestExt: Sized {
 
     fn with_runtime_clock(self) -> Self;
 
+    fn with_manual_clock(self, elapsed_ms: &'static std::sync::atomic::AtomicU64) -> Self;
+
     fn from_clocks(received_at: Instant, body: &Value, now: Instant, wall_ms: u64) -> Self;
 }
 
@@ -491,6 +493,10 @@ impl ReplyBudgetTestExt for ReplyBudget {
 
     fn with_runtime_clock(self) -> Self {
         ReplyBudget::with_runtime_clock(self)
+    }
+
+    fn with_manual_clock(self, elapsed_ms: &'static std::sync::atomic::AtomicU64) -> Self {
+        ReplyBudget::with_manual_clock(self, elapsed_ms)
     }
 
     fn from_clocks(received_at: Instant, body: &Value, now: Instant, wall_ms: u64) -> Self {

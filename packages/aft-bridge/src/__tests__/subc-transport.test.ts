@@ -2997,7 +2997,12 @@ describe("SubcTransportPool shared connection vs per-route failures", () => {
     await pool.shutdown();
   });
 
-  test("per-call timeouts across sessions keep the shared client when the liveness probe answers", async () => {
+  test.each([
+    "empty",
+    "stopped",
+    "running",
+    "legacy",
+  ])("per-call timeouts keep the shared client when the liveness probe answers with a %s catalog", async (catalog) => {
     let probes = 0;
     const { pool, clients } = sharedPool(
       async (clientIndex, calls) => {
@@ -3013,7 +3018,9 @@ describe("SubcTransportPool shared connection vs per-route failures", () => {
       (client) => {
         client.catalogList = async () => {
           probes += 1;
-          return [];
+          if (catalog === "empty") return [];
+          const entry = { module_id: "aft", roles: [{ role: "tool_provider" }], control_ops: [] };
+          return [catalog === "legacy" ? entry : { ...entry, state: catalog }];
         };
       },
     );

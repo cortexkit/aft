@@ -191,11 +191,11 @@ const PLUGIN_VERSION: string = (() => {
   }
 })();
 
-const ANNOUNCEMENT_VERSION = "0.71.0";
+const ANNOUNCEMENT_VERSION = "0.72.0";
 const ANNOUNCEMENT_FEATURES: string[] = [
-  "Large repositories switch back to an earlier branch without rebuilding their call graph.",
-  "The rarely used `aft_import` tool is gone, so every chat's prompt is smaller. Agents edit imports with `edit`.",
-  "On macOS and Windows, shell deny rules match program names in any letter case.",
+  "Shell commands can run in a sandbox (Off, Credentials, Standard, Strict) on macOS and Linux, with a one-time approval to run a command outside it.",
+  "AFT reads a shell command fully before checking your deny and ask rules, so commands it can't read for certain now ask.",
+  "AFT installs missing language servers itself, and HLSL joins the downloaded grammars.",
 ];
 
 /**

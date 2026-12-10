@@ -18,6 +18,125 @@ fn send(aft: &mut AftProcess, request: serde_json::Value) -> serde_json::Value {
 }
 
 #[test]
+fn outline_zoom_retries_declaration_keywords_and_unique_swift_names() {
+    let dir = TempDir::new().unwrap();
+    let rust = write_file(dir.path(), "worker.rs", "fn run(worker: Arc<Worker>) {}\n");
+    let ts = write_file(
+        dir.path(),
+        "worker.ts",
+        "async function run(worker: Worker) {}\n",
+    );
+    let swift = write_file(
+        dir.path(),
+        "requests.swift",
+        "struct DataRequest {\n    public func validate(_ validation: Validation) {}\n    func performSetupOperations(for request: Request, using data: Data, isRetry: Bool) {}\n}\n",
+    );
+    let mut aft = AftProcess::spawn();
+    let response = send(
+        &mut aft,
+        json!({"id":"declarations", "command":"zoom", "targets":[
+            {"file":rust, "symbols":["fn run(worker: Arc<Worker>)", "pub fn run(worker:",
+                "pub(crate) async fn run(", "const fn run(", "unsafe fn run(",
+                "unsafe extern \"C\" fn run(worker:"]},
+            {"file":ts, "symbols":["function run(worker: Worker)", "async function run(worker:"]},
+            {"file":swift, "symbols":["public static func validate(_ validation:",
+                "validate()", "validate(statusCode:)", "validate(contentType:)",
+                "performSetupOperations(for:using:alreadyRetried:)"]}
+        ]}),
+    );
+    let entries = response["targets"].as_array().unwrap();
+    let expected = [
+        "fn run(worker:",
+        "fn run(worker:",
+        "fn run(worker:",
+        "fn run(worker:",
+        "fn run(worker:",
+        "fn run(worker:",
+        "function run(worker:",
+        "function run(worker:",
+        "func validate(_ validation:",
+        "func validate(_ validation:",
+        "func validate(_ validation:",
+        "func validate(_ validation:",
+        "func performSetupOperations(for request:",
+    ];
+    assert_eq!(entries.len(), expected.len(), "{response}");
+    for (entry, expected) in entries.iter().zip(expected) {
+        let response = &entry["response"];
+        assert_eq!(response["success"], true, "{entry}");
+        assert!(
+            response["content"].as_str().unwrap().contains(expected),
+            "{entry}"
+        );
+    }
+    for (file, paste, declaration) in [
+        (&rust, "pub fn run(worker: Arc<Worker>)", "fn run(worker:"),
+        (
+            &rust,
+            r#"pub(crate) unsafe extern "C" fn run(worker:"#,
+            "fn run(worker:",
+        ),
+        (
+            &ts,
+            "export default async function run(worker: Worker)",
+            "function run(worker:",
+        ),
+        (
+            &swift,
+            "private mutating func validate(_ validation:",
+            "func validate(_ validation:",
+        ),
+    ] {
+        for field in ["symbol", "symbols"] {
+            let mut request = json!({"id":"string-declaration", "command":"zoom", "file":file});
+            request[field] = json!(paste);
+            let result = send(&mut aft, request);
+            assert_eq!(result["success"], true, "{field}: {result}");
+            assert!(
+                result["content"]
+                    .as_str()
+                    .is_some_and(|body| body.contains(declaration)),
+                "{field}: {result}"
+            );
+
+            let mut target = json!({"file":file});
+            target[field] = json!(paste);
+            let result = send(
+                &mut aft,
+                json!({"id":"string-batch-declaration", "command":"zoom", "targets":[target]}),
+            );
+            let entries = result["targets"].as_array().unwrap();
+            assert_eq!(entries.len(), 1, "{field}: {result}");
+            assert_eq!(entries[0]["name"], paste, "{field}: {result}");
+            assert!(
+                entries[0]["response"]["content"]
+                    .as_str()
+                    .is_some_and(|body| body.contains(declaration)),
+                "{field}: {result}"
+            );
+        }
+    }
+    for (file, paste) in [
+        (&rust, "Wrong::run(worker: Arc<Worker>)"),
+        (&ts, "Wrong.run(worker: Worker)"),
+    ] {
+        let miss = send(
+            &mut aft,
+            json!({"id":"wrong-owner", "command":"zoom", "file":file, "symbol":paste}),
+        );
+        assert_eq!(miss["code"], "symbol_not_found", "{miss}");
+        assert!(
+            miss["message"]
+                .as_str()
+                .unwrap()
+                .contains("`run#L1` (lines 1-1)"),
+            "{miss}"
+        );
+    }
+    assert!(aft.shutdown().success());
+}
+
+#[test]
 fn outline_zoom_accepts_qualified_swift_extension_methods() {
     let dir = TempDir::new().unwrap();
     let file = write_file(
@@ -41,12 +160,15 @@ fn outline_zoom_accepts_qualified_swift_extension_methods() {
     let zoom = send(
         &mut aft,
         json!({"id":"lookup", "command":"zoom", "targets":[
-            {"file":file, "symbols":["DataRequest.validate(statusCode:)", "validate(contentType:)"]}
+            {"file":file, "symbols":["DataRequest.validate(statusCode:)", "validate(contentType:)",
+                "DataRequest::validate<S: Sequence>(statusCode acceptableStatusCodes", "perform(task"]}
         ]}),
     );
     for (index, declaration) in [
         "func validate(statusCode:",
         "func validate(contentType value:",
+        "func validate(statusCode:",
+        "func perform(task: Int)",
     ]
     .into_iter()
     .enumerate()
@@ -67,6 +189,31 @@ fn outline_zoom_accepts_qualified_swift_extension_methods() {
     assert!(aft.shutdown().success());
 }
 
+#[test]
+fn outline_zoom_keeps_labels_after_swift_default_comparisons() {
+    let dir = TempDir::new().unwrap();
+    let file = write_file(
+        dir.path(),
+        "defaults.swift",
+        "func select(enabled: Bool, limit: Int) {}\nfunc select(enabled: Bool, retry: Int) {}\n",
+    );
+    let mut aft = AftProcess::spawn();
+    let response = send(
+        &mut aft,
+        json!({"id":"comparison", "command":"zoom", "file":file,
+            "symbol":"select(enabled: Bool = 1 < 2, limit: Int)"}),
+    );
+    assert_eq!(response["success"], true, "{response}");
+    assert!(
+        response["content"]
+            .as_str()
+            .unwrap()
+            .contains("func select(enabled: Bool, limit: Int)"),
+        "{response}"
+    );
+    assert!(aft.shutdown().success());
+}
+
 /// A subscript parameter has no argument label unless it names one, so
 /// `subscript(index: Int)` is selected as `subscript(_:)`, not by its local name.
 #[test]
@@ -80,6 +227,12 @@ fn outline_zoom_selects_swift_subscripts_by_argument_label() {
     let mut aft = AftProcess::spawn();
     for (selector, declaration) in [
         ("Grid.subscript(_:)", "subscript(index: Int)"),
+        ("Grid.subscript(index", "subscript(index: Int)"),
+        ("Grid.subscript(index:", "subscript(index: Int)"),
+        (
+            "Grid::subscript(row",
+            "subscript(row row: Int, column: Int)",
+        ),
         (
             "Grid.subscript(row:_:)",
             "subscript(row row: Int, column: Int)",
@@ -128,7 +281,11 @@ impl Run for CoreGuard<'_> {
     let text = outline["text"].as_str().unwrap();
     assert!(text.contains("struct CoreGuard"), "{text}");
     assert!(text.contains("fn block_on"), "{text}");
-    for name in ["CoreGuard.block_on", "CoreGuard::block_on"] {
+    for name in [
+        "CoreGuard.block_on",
+        "CoreGuard::block_on",
+        "CoreGuard<'_>::block_on(&mut self)",
+    ] {
         let menu = send(
             &mut aft,
             json!({"id":"menu", "command":"zoom", "file":file, "symbol":name}),
@@ -149,6 +306,202 @@ impl Run for CoreGuard<'_> {
                 "{response}"
             );
         }
+    }
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn outline_zoom_resolves_pasted_rust_names_and_keeps_run_ambiguous() {
+    let dir = TempDir::new().unwrap();
+    let file = write_file(
+        dir.path(),
+        "runtime.rs",
+        r#"pub(super) enum Scheduler { CurrentThread, MultiThread }
+mod runtime {
+    mod task {
+        fn run<T>(value: T) { drop(value); }
+    }
+    fn run() {}
+}
+"#,
+    );
+    let mut aft = AftProcess::spawn();
+    for (symbol, declaration) in [
+        ("Scheduler", "enum Scheduler"),
+        ("runtime::task.run<T>(value: T)", "fn run<T>(value: T)"),
+    ] {
+        let response = send(
+            &mut aft,
+            json!({"id":"lookup", "command":"zoom", "file":file, "symbol":symbol}),
+        );
+        assert_eq!(response["success"], true, "{symbol}: {response}");
+        assert!(
+            response["content"].as_str().unwrap().contains(declaration),
+            "{response}"
+        );
+    }
+    for symbol in ["run", "run(value: T)"] {
+        let response = send(
+            &mut aft,
+            json!({"id":"menu", "command":"zoom", "file":file, "symbol":symbol}),
+        );
+        assert_eq!(response["kind"], "ambiguous_symbol", "{response}");
+        assert_eq!(
+            response["candidates"].as_array().unwrap().len(),
+            2,
+            "{response}"
+        );
+    }
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn outline_zoom_resolves_const_generic_shifts_and_literals_in_single_and_batch_strings() {
+    let dir = TempDir::new().unwrap();
+    let file = write_file(
+        dir.path(),
+        "buffer.rs",
+        r#"struct Buffer<const N: usize>;
+impl<const N: usize> Buffer<N> {
+    fn run() {}
+}
+fn inspect() {}
+"#,
+    );
+    let mut aft = AftProcess::spawn();
+    for symbol in ["Buffer<{ N >> 1 }>::run()", "Buffer<{ '[' }>::run()"] {
+        let response = send(
+            &mut aft,
+            json!({"id":"single", "command":"zoom", "file":file, "symbol":symbol}),
+        );
+        assert_eq!(response["success"], true, "{response}");
+        assert_eq!(response["content"].as_str().unwrap().trim(), "fn run() {}");
+    }
+
+    for symbol in ["Buffer<{ N << 2 }>::run()", r#"Buffer<{ "(" }>::run()"#] {
+        let response = send(
+            &mut aft,
+            json!({"id":"batch", "command":"zoom", "file":file, "symbols":format!("{symbol} inspect")}),
+        );
+        assert_eq!(response["success"], true, "{response}");
+        assert_eq!(response["complete"], true, "{response}");
+        let entries = response["symbols"].as_array().unwrap();
+        assert_eq!(entries.len(), 2, "{response}");
+        for (entry, (name, content)) in entries
+            .iter()
+            .zip([(symbol, "fn run() {}"), ("inspect", "fn inspect() {}")])
+        {
+            assert_eq!(entry["name"], name);
+            assert_eq!(
+                entry["response"]["content"].as_str().unwrap().trim(),
+                content,
+                "{response}"
+            );
+        }
+    }
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn outline_zoom_resolves_pasted_typescript_names_after_exact_names() {
+    let dir = TempDir::new().unwrap();
+    let file = write_file(
+        dir.path(),
+        "scene.ts",
+        r#"const api = {
+    'updateScene<T>()': () => "exact name",
+    'updateScene()': () => "name without generics",
+    updateScene<T>(scene: T) { return "base name"; },
+};
+"#,
+    );
+    let mut aft = AftProcess::spawn();
+    for (symbol, body) in [
+        ("api.'updateScene<T>()'", "exact name"),
+        ("api.'updateScene<U>()'", "name without generics"),
+        ("api::updateScene<T>(scene: T)", "base name"),
+    ] {
+        let response = send(
+            &mut aft,
+            json!({"id":"lookup", "command":"zoom", "file":file, "symbol":symbol}),
+        );
+        assert_eq!(response["success"], true, "{symbol}: {response}");
+        assert!(
+            response["content"].as_str().unwrap().contains(body),
+            "{symbol}: {response}"
+        );
+    }
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn outline_zoom_retries_keep_the_requested_member() {
+    let dir = TempDir::new().unwrap();
+    let rust = write_file(
+        dir.path(),
+        "buffer.rs",
+        r#"struct Buffer<T>(T);
+impl<T> Buffer<T> {
+    fn run(&self) {}
+}
+fn inspect() {}
+"#,
+    );
+    let typescript = write_file(
+        dir.path(),
+        "store.ts",
+        r#"class Store<K, V> {
+    get(key: K): V | undefined { return undefined; }
+}
+const api = {
+    "updateScene()": () => "double quoted",
+};
+"#,
+    );
+    let mut aft = AftProcess::spawn();
+    // Open parameter lists after balanced generics still resolve the member,
+    // not the owner that a cut at the first `<` would leave.
+    for (file, symbol, body) in [
+        (&rust, "Buffer<T>::run(", "fn run(&self) {}"),
+        (&rust, "Buffer<T>::run(&self, \"[)", "fn run(&self) {}"),
+        (&typescript, "Store<K, V>.get(key", "get(key: K)"),
+        (&typescript, r#"api."updateScene<U>()""#, "double quoted"),
+    ] {
+        let response = send(
+            &mut aft,
+            json!({"id":"member", "command":"zoom", "file":file, "symbol":symbol}),
+        );
+        assert_eq!(response["success"], true, "{symbol}: {response}");
+        assert!(
+            response["content"].as_str().unwrap().contains(body),
+            "{symbol}: {response}"
+        );
+    }
+    // A name that cannot be scanned gets no retry rather than its owner.
+    let response = send(
+        &mut aft,
+        json!({"id":"owner", "command":"zoom", "file":rust, "symbol":"Buffer<T>>::run("}),
+    );
+    assert_eq!(response["code"], "symbol_not_found", "{response}");
+
+    // An unfinished last entry does not merge the entries before it.
+    let response = send(
+        &mut aft,
+        json!({"id":"batch", "command":"zoom", "file":rust, "symbols":"Buffer<{ N << 2 }>::run() inspect("}),
+    );
+    assert_eq!(response["success"], true, "{response}");
+    let entries = response["symbols"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{response}");
+    for (entry, (name, content)) in entries.iter().zip([
+        ("Buffer<{ N << 2 }>::run()", "fn run(&self) {}"),
+        ("inspect(", "fn inspect() {}"),
+    ]) {
+        assert_eq!(entry["name"], name, "{response}");
+        assert_eq!(
+            entry["response"]["content"].as_str().unwrap().trim(),
+            content,
+            "{response}"
+        );
     }
     assert!(aft.shutdown().success());
 }

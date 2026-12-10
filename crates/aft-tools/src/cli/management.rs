@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 use std::fmt;
-use subc_client_rs::{CallOptions, CloseRouteOptions, ConsumerOptions};
+use subc_client_rs::{CallOptions, CatalogEntry, CloseRouteOptions, ConsumerOptions};
 use subc_protocol::manifest::ProviderRole;
 use subc_protocol::{BindIdentity, RouteTarget};
 
@@ -50,23 +50,7 @@ pub(super) fn fetch_management(
             .catalog_list()
             .await
             .map_err(|error| format!("daemon catalog failed: {error}"))?;
-        let mut modules = catalog
-            .modules
-            .iter()
-            .filter(|entry| entry.module_id == "aft")
-            .peekable();
-        if modules.peek().is_none() {
-            return Err(ManagementError::ModuleNotRunning);
-        }
-        let advertises_operation = modules.any(|entry| {
-            entry.roles.iter().any(|role| {
-                matches!(role, ProviderRole::ManagementSurface { operations, .. }
-                    if operations.iter().any(|item| item.name == operation))
-            })
-        });
-        if !advertises_operation {
-            return Err(format!("daemon does not advertise AFT's {operation}").into());
-        }
+        require_operation(&catalog.modules, operation)?;
 
         let route = consumer
             .open_route(
@@ -121,4 +105,44 @@ pub(super) fn fetch_management(
             .cloned()
             .ok_or_else(|| format!("{operation} response did not contain object data").into())
     })
+}
+
+fn require_operation(entries: &[CatalogEntry], operation: &str) -> Result<(), ManagementError> {
+    let mut modules = entries
+        .iter()
+        .filter(|entry| entry.is_running() && entry.module_id == "aft")
+        .peekable();
+    if modules.peek().is_none() {
+        return Err(ManagementError::ModuleNotRunning);
+    }
+    if !modules.any(|entry| {
+        entry.roles.iter().any(|role| {
+            matches!(role, ProviderRole::ManagementSurface { operations, .. }
+                if operations.iter().any(|item| item.name == operation))
+        })
+    }) {
+        return Err(format!("daemon does not advertise AFT's {operation}").into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn catalog_state_gates_cli_management_operations() {
+    use super::doctor_index_pauses::OPERATION;
+    for state in [Some("stopped"), Some("running"), None] {
+        let mut entry = json!({"module_id":"aft","roles":[{"role":"management_surface",
+            "operations":[{"name":OPERATION,"kind":"query"}],"config_schema":{},
+            "observability":[],"identity_scope":[]}],"control_ops":[]});
+        if let Some(state) = state {
+            entry["state"] = json!(state);
+        }
+        let entry = serde_json::from_value(entry).unwrap();
+        let result = require_operation(&[entry], OPERATION);
+        if state == Some("stopped") {
+            assert!(matches!(result, Err(ManagementError::ModuleNotRunning)));
+        } else {
+            assert!(result.is_ok());
+        }
+    }
 }

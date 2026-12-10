@@ -1401,7 +1401,7 @@ impl ConfigFileWatch {
         Self::start_with(file, Arc::new(move || signal.request()))
     }
 
-    /// Watch `file` and call `on_change` for each relevant event.
+    /// Watch `file` and call `on_change` when its state may have changed.
     pub fn start_with(file: PathBuf, on_change: Arc<dyn Fn() + Send + Sync>) -> Self {
         let counters = crate::context::watcher_counters_for_root(file.parent().unwrap_or(&file));
         Self::start_with_counters(file, on_change, counters, None)
@@ -1480,10 +1480,18 @@ impl Drop for ConfigFileWatch {
 }
 
 const CONFIG_WATCH_POLL: Duration = Duration::from_millis(200);
+const CONFIG_WATCH_PENDING_EVENTS: usize = 16;
 // Ancestor replacement (for example ~/.config becoming a symlink) may send no
 // event to the watched folder, so discovering it can take up to two seconds.
 // Avoid walking every config's ancestors on each attachment-maintenance tick.
 const CONFIG_TARGET_RECHECK: Duration = Duration::from_secs(2);
+
+fn config_watch_event_channel() -> (
+    crate::watcher_filter::RawEventSender,
+    crate::watcher_filter::RawEventReceiver,
+) {
+    crate::watcher_filter::raw_inbox::raw_event_channel_with_capacity(CONFIG_WATCH_PENDING_EVENTS)
+}
 
 /// The watcher a config-file watch keeps on one directory at a time. macOS
 /// and Windows use AFT's own backends; notify's Windows watcher can leave a
@@ -1495,9 +1503,20 @@ pub(crate) type ConfigDirectoryWatcher = crate::watcher_backend::DirectoryWatche
 pub(crate) type ConfigDirectoryWatcher = notify::RecommendedWatcher;
 
 pub(crate) fn new_config_directory_watcher(
-    tx: mpsc::Sender<notify::Result<notify::Event>>,
+    tx: crate::watcher_filter::RawEventSender,
     counters: Arc<crate::context::WatcherCounters>,
 ) -> notify::Result<ConfigDirectoryWatcher> {
+    let tx = tx.filtered(|event| {
+        use notify::event::{AccessKind, AccessMode};
+
+        // A reload can itself open the config file. Do not let reads wake the
+        // consumer, but preserve writes and loss notices from the backend.
+        event.as_ref().map_or(true, |event| {
+            event.need_rescan()
+                || !matches!(event.kind, notify::EventKind::Access(kind)
+                    if kind != AccessKind::Close(AccessMode::Write))
+        })
+    });
     #[cfg(any(target_os = "macos", windows))]
     {
         Ok(ConfigDirectoryWatcher::new(tx, counters))
@@ -1505,7 +1524,9 @@ pub(crate) fn new_config_directory_watcher(
     #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = counters;
-        notify::recommended_watcher(tx)
+        notify::recommended_watcher(move |event| {
+            let _ = tx.send(event);
+        })
     }
 }
 
@@ -1621,7 +1642,7 @@ fn refresh_config_target_watch(
     file: &Path,
     target: &mut Option<ConfigTargetWatch>,
     link_attachment: &DirAttachment,
-    tx: &mpsc::Sender<notify::Result<notify::Event>>,
+    tx: &crate::watcher_filter::RawEventSender,
     counters: &Arc<crate::context::WatcherCounters>,
     poll_content: bool,
 ) -> bool {
@@ -1715,7 +1736,7 @@ fn run_config_file_watch(
             file.display()
         );
     }
-    let (tx, rx) = mpsc::channel::<notify::Result<notify::Event>>();
+    let (tx, rx) = config_watch_event_channel();
     let mut watcher = match new_config_directory_watcher(tx.clone(), Arc::clone(&counters)) {
         Ok(watcher) => watcher,
         Err(error) => {
@@ -1750,31 +1771,15 @@ fn run_config_file_watch(
     notify_attached(&attachment);
 
     while !shutdown.load(Ordering::Acquire) {
-        let mut refresh_target = false;
-        match rx.recv_timeout(CONFIG_WATCH_POLL) {
-            Ok(Ok(event)) => {
-                refresh_target |=
-                    handle_config_watch_event(&file, &event, &mut attachment, on_change.as_ref());
-                if let Some(target) = target.as_mut() {
-                    refresh_target |= handle_config_watch_event(
-                        &target.file,
-                        &event,
-                        &mut target.attachment,
-                        on_change.as_ref(),
-                    );
-                }
-            }
-            Ok(Err(_)) => {
-                attachment.force_reattach();
-                if let Some(target) = target.as_mut() {
-                    target.attachment.force_reattach();
-                }
-                on_change();
-                refresh_target = true;
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
-        }
+        let Some(mut refresh_target) = receive_config_watch_change(
+            &rx,
+            &file,
+            &mut attachment,
+            target.as_mut(),
+            on_change.as_ref(),
+        ) else {
+            return;
+        };
         // On every event and every tick: the directory appeared, vanished or
         // was replaced. Move the watch, and check the file, which may have
         // changed together with its directory.
@@ -1802,6 +1807,42 @@ fn run_config_file_watch(
         }
         #[cfg(any(test, feature = "test-support"))]
         notify_attached(&attachment);
+    }
+}
+
+fn receive_config_watch_change(
+    rx: &crate::watcher_filter::RawEventReceiver,
+    file: &Path,
+    attachment: &mut DirAttachment,
+    target: Option<&mut ConfigTargetWatch>,
+    on_change: &dyn Fn(),
+) -> Option<bool> {
+    let received = rx.recv_timeout(CONFIG_WATCH_POLL);
+    // The full inbox dropped paths. Reload the latest on-disk file and
+    // reattach both directories in case a dropped event replaced one of them.
+    match (rx.take_overflow(), received) {
+        (true, _) | (_, Ok(Err(_))) => {
+            attachment.force_reattach();
+            if let Some(target) = target {
+                target.attachment.force_reattach();
+            }
+            on_change();
+            Some(true)
+        }
+        (false, Ok(Ok(event))) => {
+            let mut refresh_target = handle_config_watch_event(file, &event, attachment, on_change);
+            if let Some(target) = target {
+                refresh_target |= handle_config_watch_event(
+                    &target.file,
+                    &event,
+                    &mut target.attachment,
+                    on_change,
+                );
+            }
+            Some(refresh_target)
+        }
+        (false, Err(mpsc::RecvTimeoutError::Timeout)) => Some(false),
+        (false, Err(mpsc::RecvTimeoutError::Disconnected)) => None,
     }
 }
 

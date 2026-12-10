@@ -715,7 +715,7 @@ fn config_target_shares_canonical_directory_watch_and_keeps_actual_filename() {
     let file = alias.join("aft.jsonc");
     let mut attachment = DirAttachment::new(alias.clone());
     assert!(attachment.attach(&mut |_| Ok(())));
-    let (tx, _rx) = mpsc::channel();
+    let (tx, _rx) = config_watch_event_channel();
     let counters = Arc::new(crate::context::WatcherCounters::default());
     let mut target = None;
     assert!(refresh_config_target_watch(
@@ -826,6 +826,76 @@ fn legacy_project_sources_keep_actual_file_paths() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn config_watch_read_does_not_queue_an_event_or_reload() {
+    use notify::Watcher;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("aft.jsonc");
+    std::fs::write(&file, "{}").unwrap();
+    let (tx, rx) = config_watch_event_channel();
+    let mut watcher = new_config_directory_watcher(tx, Default::default()).unwrap();
+    let mut attachment = DirAttachment::new(dir.path().to_path_buf());
+    assert!(attach_config_directory(&mut watcher, &mut attachment).0);
+
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}");
+    let queued = rx.recv_timeout(CONFIG_WATCH_POLL);
+    let reload = std::cell::Cell::new(false);
+    if let Ok(Ok(event)) = &queued {
+        handle_config_watch_event(&file, event, &mut attachment, &|| reload.set(true));
+    }
+    assert!(
+        !reload.get(),
+        "reading the config triggered a reload: {queued:?}"
+    );
+    assert!(matches!(queued, Err(mpsc::RecvTimeoutError::Timeout)));
+    watcher.unwatch(dir.path()).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn config_watch_bounds_a_burst_and_applies_the_last_change() {
+    use notify::event::{CreateKind, ModifyKind, RenameMode};
+    use notify::{Event, EventKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("aft.jsonc");
+    let (tx, rx) = config_watch_event_channel();
+    let mut attachment = DirAttachment::new(dir.path().to_path_buf());
+
+    // Feed the watcher inbox directly so it gets the entire burst before the
+    // consumer runs. Only the last event names the watched file.
+    const SAVES: usize = 128;
+    for version in 1..=SAVES {
+        let next = dir.path().join(format!("save-{version}"));
+        std::fs::write(&next, version.to_string()).unwrap();
+        tx.send(Ok(
+            Event::new(EventKind::Create(CreateKind::File)).add_path(next)
+        ))
+        .unwrap();
+    }
+    std::fs::rename(dir.path().join(format!("save-{SAVES}")), &file).unwrap();
+    tx.send(Ok(Event::new(EventKind::Modify(ModifyKind::Name(
+        RenameMode::To,
+    )))
+    .add_path(file.clone())))
+        .unwrap();
+
+    let applied = std::cell::RefCell::new(None);
+    assert_eq!(
+        receive_config_watch_change(&rx, &file, &mut attachment, None, &|| {
+            applied.replace(Some(std::fs::read_to_string(&file).unwrap()));
+        }),
+        Some(true)
+    );
+    assert_eq!(applied.into_inner(), Some(SAVES.to_string()));
+    assert!(attachment.stale);
+    let queued = std::iter::from_fn(|| rx.try_recv().ok()).count();
+    assert_eq!(queued + 1, CONFIG_WATCH_PENDING_EVENTS);
+    assert!(!rx.take_overflow(), "the rescan request was acknowledged");
+}
+
 /// Stopping a config directory watch must never stall another thread's file
 /// I/O. notify 8's Windows backend could re-arm `ReadDirectoryChangesW` from
 /// a completion that arrived just before its stop cancelled the read, on the
@@ -846,7 +916,7 @@ fn stopping_a_config_directory_watch_never_stalls_other_file_io() {
     crate::watcher_backend::assert_watch_restarts_never_stall_file_io(
         "config directory",
         move |watched| {
-            let (tx, rx) = mpsc::channel();
+            let (tx, rx) = config_watch_event_channel();
             let mut watcher =
                 new_config_directory_watcher(tx, Arc::clone(&counters)).expect("watcher");
             watcher
