@@ -1,8 +1,9 @@
 use super::super::memory_limit::windows::Job;
-use super::verified_kill::{join_kill_warnings, replay_process, taskkill_outcome_note, ReplayKill};
+use super::verified_kill::{
+    join_kill_warnings, replay_process, taskkill_failure_note, taskkill_without_job_note,
+    ReplayKill, WINDOWS_KILL_UNCONFIRMED as UNCONFIRMED,
+};
 use super::*;
-
-pub(super) const UNCONFIRMED: &str = "killed; Windows did not confirm that every process the command started has stopped, so some may still be running";
 
 pub(super) fn verified_root(metadata: &PersistedTask) -> Option<u32> {
     match replay_process(metadata, |saved| {
@@ -43,7 +44,7 @@ pub(super) fn terminate(
     before_first_signal: &mut dyn FnMut(),
     process_gone: impl FnOnce(u32) -> bool,
 ) -> Option<String> {
-    let taskkill = |pid| taskkill_outcome_note(terminate_pid(pid), || process_gone(pid));
+    let taskkill = |pid| taskkill_failure_note(terminate_pid(pid), || process_gone(pid));
     let reopened;
     let job = match job {
         Some(job) => Ok(Some(job)),
@@ -74,7 +75,7 @@ pub(super) fn terminate(
         Ok(None) => {
             let pid = pid?;
             before_first_signal();
-            taskkill(pid)
+            Some(taskkill_without_job_note(taskkill(pid)))
         }
         Err(error) => {
             // After a restart, the job's name may be gone if its root exited

@@ -60,6 +60,7 @@ async fn published_card_link_request_samples_match_afts_finish_and_progress() {
 #[cfg(unix)]
 mod bash_background {
     use super::*;
+    use crate::blocking_wait::ReplyBudget;
     use crate::config::Config;
     use crate::context::{App, AppContext};
     use crate::protocol::{RawRequest, Response};
@@ -67,9 +68,11 @@ mod bash_background {
         bash, drain, test_support, BindTrust, DispatchPathMetrics, Executor,
         PersistentCancelSignal, RouteChannel,
     };
-    use aft_engine::test_bridge::bash_remote::BgTaskRegistryTestExt as _;
+    use aft_engine::test_bridge::bash_remote::{
+        BgTaskRegistryTestExt as _, ReplyBudgetTestExt as _,
+    };
     use serde_json::json;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::Instant;
     use subc_protocol::{Flags, Principal, Priority, PROTOCOL_VERSION};
     use tokio::sync::{mpsc, Notify};
@@ -404,7 +407,17 @@ mod bash_background {
             &self,
             service: Option<Arc<Service>>,
             worker: bool,
+            args: Value,
+        ) -> mpsc::Receiver<bash::BashDeferredCompletion> {
+            self.start_with_budget(service, worker, args, Instant::now().into())
+        }
+
+        fn start_with_budget(
+            &self,
+            service: Option<Arc<Service>>,
+            worker: bool,
             mut args: Value,
+            budget: ReplyBudget,
         ) -> mpsc::Receiver<bash::BashDeferredCompletion> {
             let (tx, rx) = mpsc::channel(2);
             let (touch, _) = mpsc::channel(2);
@@ -459,7 +472,7 @@ mod bash_background {
                     false,
                     true,
                     crate::subc::remote_policy::RemoteSource::None,
-                    Instant::now(),
+                    budget,
                 );
                 slot.replace(previous);
             });
@@ -533,12 +546,15 @@ mod bash_background {
         );
     }
 
+    const FOREGROUND_WINDOW_MS: u64 = 500;
+    const WORKER_WAIT_LIMIT_MS: u64 = 900;
+
     fn promotion_fixture() -> Fixture {
         let mut config = Config {
-            foreground_wait_window_ms: 500,
+            foreground_wait_window_ms: FOREGROUND_WINDOW_MS,
             ..Default::default()
         };
-        config.bash.worker_wait_max_ms = 900;
+        config.bash.worker_wait_max_ms = WORKER_WAIT_LIMIT_MS;
         Fixture::with_config(config)
     }
 
@@ -552,10 +568,38 @@ mod bash_background {
                 }
             }))));
         let (service, fake, mut calls) = fake(answer, Vec::new());
-        let mut rx = f.start_with_args(Some(service.clone()), true, json!({"wait":wait}));
+        let received_at = Instant::now();
+        let elapsed_ms = Box::leak(Box::new(AtomicU64::new(0)));
+        let budget = ReplyBudget::new(received_at, None).with_manual_clock(elapsed_ms);
+        let timing = bash::BashTimingForTest::new(received_at);
+        let mut rx = bash::with_bash_timing_for_test(Some(timing.clone()), || {
+            f.start_with_budget(Some(service.clone()), true, json!({"wait":wait}), budget)
+        });
+        tokio::time::timeout(Duration::from_secs(5), timing.reply.armed.notified())
+            .await
+            .expect("foreground reply timer did not arm");
+        assert!(
+            matches!(calls.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "awaited work opened before the wait window"
+        );
+        // Let the foreground poll promote, but hold time there so preparing and
+        // acknowledging the Open cannot consume the reply's fallback grace.
+        elapsed_ms.store(
+            if wait {
+                WORKER_WAIT_LIMIT_MS
+            } else {
+                FOREGROUND_WINDOW_MS
+            },
+            Ordering::SeqCst,
+        );
         let opened = tokio::select! {
             biased;
-            _ = rx.recv() => panic!("promotion reply overtook open"),
+            done = rx.recv() => {
+                let response = done.as_ref().and_then(|done| {
+                    done.text_for_test().map(|_| done.response_for_test())
+                });
+                panic!("promotion reply overtook open: {response:?}");
+            }
             request = call(&mut calls) => request,
         };
         let (Request::Open(open), Some(scope)) = opened else {
@@ -570,6 +614,8 @@ mod bash_background {
                 f.dir.path().join("release").display()
             )
         );
+        // The clock stays at the window, so the fallback grace can't expire here:
+        // a reply now would mean promotion stopped waiting for the acknowledgement.
         assert!(
             tokio::time::timeout(Duration::from_millis(50), rx.recv())
                 .await
@@ -585,7 +631,7 @@ mod bash_background {
             response.data["output"]
                 .as_str()
                 .unwrap()
-                .contains("worker wait limit"),
+                .contains("It won't wake you when it finishes. Wait for it again to keep waiting"),
             wait
         );
         f.release();

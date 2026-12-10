@@ -19,6 +19,9 @@ use crate::revision_read::RevisionSession;
 use crate::symbols::{Range, Symbol, SymbolKind, SymbolMatch};
 use crate::url_fetch::is_http_url;
 
+mod declaration_name;
+mod swift;
+
 /// A reference to a called/calling function.
 #[derive(Debug, Clone, Serialize)]
 pub struct CallRef {
@@ -134,6 +137,7 @@ struct ZoomAnalysisMemo {
     // Use the same key as the read cache. Two aliases may have been read at
     // different times, so never use a tree from another source snapshot.
     json: HashMap<String, JsonZoomParse>,
+    swift_trees: HashMap<String, tree_sitter::Tree>,
 }
 
 type JsonZoomParse = Result<(tree_sitter::Tree, LangId), crate::error::AftError>;
@@ -1387,7 +1391,7 @@ fn split_zoom_symbol_list(raw: &str) -> Vec<String> {
     let Some(raw) = normalize_zoom_symbol_entry(raw) else {
         return Vec::new();
     };
-    split_zoom_symbol_string(&raw)
+    declaration_name::split_symbol_string(&raw)
         .iter()
         .filter_map(|name| normalize_zoom_symbol_entry(name))
         .collect()
@@ -1405,44 +1409,6 @@ fn normalize_zoom_symbol_entry(raw: &str) -> Option<String> {
         .unwrap_or(entry)
         .trim();
     (!entry.is_empty()).then(|| entry.to_string())
-}
-
-fn split_zoom_symbol_string(raw: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    let mut start = None;
-    let (mut parentheses, mut brackets, mut angles) = (0usize, 0usize, 0usize);
-
-    for (index, ch) in raw.char_indices() {
-        let nested = parentheses > 0 || brackets > 0 || angles > 0;
-        if !nested && (ch == ',' || ch.is_whitespace()) {
-            if let Some(segment_start) = start.take() {
-                let name = raw[segment_start..index].trim();
-                if !name.is_empty() {
-                    names.push(name.to_string());
-                }
-            }
-            continue;
-        }
-
-        start.get_or_insert(index);
-        match ch {
-            '(' => parentheses += 1,
-            ')' => parentheses = parentheses.saturating_sub(1),
-            '[' => brackets += 1,
-            ']' => brackets = brackets.saturating_sub(1),
-            '<' => angles += 1,
-            '>' => angles = angles.saturating_sub(1),
-            _ => {}
-        }
-    }
-
-    if let Some(segment_start) = start {
-        let name = raw[segment_start..].trim();
-        if !name.is_empty() {
-            names.push(name.to_string());
-        }
-    }
-    names
 }
 
 fn zoom_batch_symbols(
@@ -1595,7 +1561,7 @@ fn zoom_one_symbol_inner(
 ) -> Response {
     // Keep raw heading labels for outline display. Zoom resolves heading names in tiers:
     // exact raw text, normalized text, case-insensitive normalized text, then anchor slugs.
-    // Code symbols continue through the provider's exact resolver.
+    // Code lookups start with the provider's symbol names.
     let lang = detect_language(path);
     let is_heading = is_heading_zoom_language(lang);
 
@@ -1622,7 +1588,15 @@ fn zoom_one_symbol_inner(
     if let Err(error) = crate::data_layer::grammar::prepare(ctx, path) {
         return crate::data_layer::grammar::error_response_for_path(&req.id, &error, path);
     }
-    let matches = match resolve_zoom_symbol(ctx.provider(), path, symbol_name, is_heading) {
+    let matches = match resolve_zoom_symbol(
+        ctx.provider(),
+        path,
+        symbol_name,
+        lang,
+        source,
+        file,
+        analysis,
+    ) {
         Ok(matches) => matches,
         Err(e) => return crate::data_layer::grammar::error_response_for_path(&req.id, &e, path),
     };
@@ -1644,7 +1618,7 @@ fn zoom_one_symbol_inner(
             .map(|candidate| PathBuf::from(&candidate.file)),
     );
     if matches.len() > 1 {
-        let suggestions = ambiguous_symbol_selectors(&matches);
+        let suggestions = ambiguous_symbol_selectors(&matches, lang, symbol_name);
         let content = render_ambiguous_symbol_menu(symbol_name, &matches, &suggestions);
         let candidates = matches
             .iter()
@@ -2040,11 +2014,30 @@ fn render_ambiguous_symbol_menu(
     lines.join("\n")
 }
 
-fn ambiguous_symbol_selectors(matches: &[SymbolMatch]) -> Vec<String> {
+fn ambiguous_symbol_selectors(
+    matches: &[SymbolMatch],
+    lang: Option<LangId>,
+    query: &str,
+) -> Vec<String> {
     let qualified_names = matches
         .iter()
-        .map(|candidate| qualified_symbol_name(&candidate.symbol))
+        .map(|candidate| {
+            if lang == Some(LangId::Rust) {
+                if let Some(parent) = rust_outline_impl_parent(&candidate.symbol) {
+                    return format!("{parent}.{}", candidate.symbol.name);
+                }
+            }
+            qualified_symbol_name(&candidate.symbol)
+        })
         .collect::<Vec<_>>();
+    // Dropping a Swift argument filter or resolving an outline owner alias can
+    // admit additional declarations on retry, even if the name is unique here.
+    let needs_anchor = (lang == Some(LangId::Swift) && query.contains('('))
+        || lang.is_some_and(|lang| {
+            matches
+                .iter()
+                .any(|m| outline_owner_alias(&m.symbol, lang).is_some())
+        });
     let mut counts = HashMap::new();
     for name in &qualified_names {
         *counts.entry(name.clone()).or_insert(0usize) += 1;
@@ -2054,7 +2047,7 @@ fn ambiguous_symbol_selectors(matches: &[SymbolMatch]) -> Vec<String> {
         .iter()
         .zip(qualified_names)
         .map(|(candidate, name)| {
-            if counts[name.as_str()] > 1 {
+            if needs_anchor || counts[name.as_str()] > 1 {
                 format!(
                     "{name}#L{}",
                     candidate.symbol.range.start_line.saturating_add(1)
@@ -2163,12 +2156,116 @@ fn resolve_zoom_symbol(
     provider: &dyn LanguageProvider,
     path: &Path,
     query: &str,
-    is_heading: bool,
+    lang: Option<LangId>,
+    source: &str,
+    file: &str,
+    analysis: &mut ZoomAnalysisMemo,
 ) -> Result<Vec<SymbolMatch>, crate::error::AftError> {
     let (name, anchor_line) = split_zoom_line_anchor(query);
-    let matches = if is_heading {
-        resolve_heading_symbols(provider, path, name)?
-    } else if crate::data_layer::grammar::downloaded_language(path).is_some() {
+    if is_heading_zoom_language(lang) {
+        let mut matches = resolve_heading_symbols(provider, path, name)?;
+        retain_zoom_line(&mut matches, anchor_line);
+        return Ok(matches);
+    }
+
+    let downloaded = crate::data_layer::grammar::downloaded_language(path).is_some();
+    let lookup_exact =
+        |name: &str| resolve_code_zoom_name(provider, path, name, lang, downloaded, anchor_line);
+    let lookup = |name: &str| {
+        let mut matches = lookup_exact(name)?;
+        // Only the owner path takes part; generic and parameter text keep
+        // their separators.
+        let owner_name = name.find(['(', '<']).map_or(name, |end| &name[..end]);
+        // The built-in provider matches all-dot or all-`::` names. Retry
+        // mixed separators (and downloaded grammars) with dotted owners.
+        if matches.is_empty()
+            && owner_name.contains("::")
+            && (downloaded || owner_name.contains('.'))
+        {
+            let dotted = format!(
+                "{}{}",
+                owner_name.replace("::", "."),
+                &name[owner_name.len()..]
+            );
+            matches = lookup_exact(&dotted)?;
+        }
+        Ok::<_, crate::error::AftError>(matches)
+    };
+
+    let mut matches = lookup(name)?;
+    if !matches.is_empty() {
+        return Ok(matches);
+    }
+    // Every retry keeps the requested member: the last segment before the
+    // parameter list. A name that cannot be split that way gets no retry,
+    // because a cut in the wrong place could look up the member's owner.
+    let Some(declared) = declaration_name::parse(name) else {
+        return Ok(matches);
+    };
+    let without_generics = declared.without_generics();
+    if without_generics != name {
+        matches = lookup(&without_generics)?;
+        if !matches.is_empty() {
+            return Ok(matches);
+        }
+    }
+
+    let base = declared.member();
+    let swift_arguments = declared
+        .parameters
+        .filter(|_| lang == Some(LangId::Swift))
+        .map(|parameters| &parameters[1..]);
+    if let Some(text) = swift_arguments {
+        matches = lookup(base)?;
+        if matches.is_empty() {
+            return Ok(matches);
+        }
+        // Pasted text can distinguish overloads that have the same labels.
+        // Only discard that detail if no declaration matches the literal prefix.
+        if let Some(prefix) = swift::signature_prefix(text) {
+            let root = swift_zoom_tree(analysis, file, path, source)?.root_node();
+            let literal: Vec<_> = matches
+                .iter()
+                .filter(|candidate| {
+                    swift::declaration(root, source, &candidate.symbol)
+                        .is_some_and(|node| swift::matches_signature_prefix(source, node, prefix))
+                })
+                .cloned()
+                .collect();
+            if !literal.is_empty() {
+                return Ok(literal);
+            }
+        }
+        if let Some(arguments) = swift::parse_selector(base, text) {
+            if !arguments.is_empty_prefix() {
+                let root = swift_zoom_tree(analysis, file, path, source)?.root_node();
+                matches.retain(|candidate| {
+                    swift::declaration(root, source, &candidate.symbol)
+                        .is_some_and(|node| arguments.matches(source, node))
+                });
+            }
+            if arguments.allows_base_fallback() && matches.is_empty() {
+                return lookup(base);
+            }
+        }
+        return Ok(matches);
+    }
+
+    if base == name || base == without_generics {
+        return Ok(matches);
+    }
+    lookup(base)
+}
+
+fn resolve_code_zoom_name(
+    provider: &dyn LanguageProvider,
+    path: &Path,
+    name: &str,
+    lang: Option<LangId>,
+    downloaded: bool,
+    anchor_line: Option<u32>,
+) -> Result<Vec<SymbolMatch>, crate::error::AftError> {
+    let mut matches = if downloaded {
         crate::parser::list_symbols_shared(provider, path, true)?
             .iter()
             .filter(|symbol| {
@@ -2190,14 +2287,76 @@ fn resolve_zoom_symbol(
             result => result?,
         }
     };
-    Ok(if let Some(line) = anchor_line {
-        matches
-            .into_iter()
-            .filter(|candidate| candidate.symbol.range.start_line.saturating_add(1) == line)
-            .collect()
-    } else {
-        matches
+    if let Some(lang @ (LangId::Rust | LangId::Swift)) = lang {
+        add_outline_owner_matches(provider, path, name, lang, &mut matches)?;
+    }
+    retain_zoom_line(&mut matches, anchor_line);
+    Ok(matches)
+}
+
+fn retain_zoom_line(matches: &mut Vec<SymbolMatch>, anchor_line: Option<u32>) {
+    if let Some(line) = anchor_line {
+        matches.retain(|candidate| candidate.symbol.range.start_line.saturating_add(1) == line);
+    }
+}
+
+fn swift_zoom_tree<'a>(
+    analysis: &'a mut ZoomAnalysisMemo,
+    file: &str,
+    path: &Path,
+    source: &str,
+) -> Result<&'a tree_sitter::Tree, crate::error::AftError> {
+    use std::collections::hash_map::Entry;
+    Ok(match analysis.swift_trees.entry(file.to_string()) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => entry.insert(zoom_parse_source(path, source)?.0),
     })
+}
+
+fn rust_outline_impl_parent(symbol: &Symbol) -> Option<&str> {
+    // The Rust parser stores the full impl target in scope_chain but outlines
+    // use its base type (parent). Ordinary module paths have no such alias.
+    match (symbol.scope_chain.as_slice(), symbol.parent.as_deref()) {
+        ([scope], Some(parent)) if scope != parent => Some(parent),
+        _ => None,
+    }
+}
+
+fn add_outline_owner_matches(
+    provider: &dyn LanguageProvider,
+    path: &Path,
+    name: &str,
+    lang: LangId,
+    matches: &mut Vec<SymbolMatch>,
+) -> Result<(), crate::error::AftError> {
+    let Some((parent, member)) = name.rsplit_once('.').or_else(|| name.rsplit_once("::")) else {
+        return Ok(());
+    };
+    let symbols =
+        crate::parser::list_symbols_shared(provider, path, cfg!(feature = "wasm-grammars"))?;
+    matches.extend(
+        symbols
+            .iter()
+            .filter(|symbol| {
+                symbol.name == member && outline_owner_alias(symbol, lang) == Some(parent)
+            })
+            .cloned()
+            .map(|symbol| SymbolMatch {
+                file: path.display().to_string(),
+                symbol,
+            }),
+    );
+    Ok(())
+}
+
+fn outline_owner_alias(symbol: &Symbol, lang: LangId) -> Option<&str> {
+    match lang {
+        LangId::Rust => rust_outline_impl_parent(symbol),
+        // A nested Swift type can be visible under its short name in the
+        // outline even though the provider expects the entire scope chain.
+        LangId::Swift if symbol.scope_chain.len() > 1 => symbol.parent.as_deref(),
+        _ => None,
+    }
 }
 
 /// Parse the 1-based `#L<n>` suffix used to distinguish equal qualified names.
@@ -3219,6 +3378,174 @@ mod tests {
 
     fn make_ctx() -> AppContext {
         crate::test_context(Box::new(TreeSitterProvider::new()), Config::default())
+    }
+
+    fn zoom_fixture(ctx: &AppContext, path: &Path, symbol: &str) -> serde_json::Value {
+        let req = make_zoom_request("zoom-fixture", path.to_str().unwrap(), symbol, None);
+        serde_json::to_value(handle_zoom(&req, ctx)).unwrap()
+    }
+
+    #[test]
+    fn zoom_swift_selectors_match_arity_and_external_labels() {
+        let ctx = make_ctx();
+        let path = fixture_path("zoom_selectors.swift");
+        for (selector, declaration) in [
+            ("DataRequest.validate()", "func validate()"),
+            ("validate(statusCode:)", "func validate(statusCode:"),
+            ("validate(contentType:)", "func validate(contentType value:"),
+            ("resume()", "func resume()"),
+            ("task(for:using:)", "for input: String,"),
+            ("task(_:using:)", "func task(_ input:"),
+            (
+                "perform(_ request: Request",
+                "func perform(_ request: Request)",
+            ),
+            (
+                "URLRequestConvertible.asURLRequest()",
+                "func asURLRequest() throws -> String",
+            ),
+            ("ConcreteRequest.asURLRequest()", "return \"concrete\""),
+            ("RequestConvertible.asURLRequest()", "return \"nested\""),
+        ] {
+            let response = zoom_fixture(&ctx, &path, selector);
+            assert_eq!(response["success"], true, "{selector}: {response}");
+            assert!(
+                response["content"].as_str().unwrap().contains(declaration),
+                "{selector}: {response}"
+            );
+        }
+        assert_eq!(
+            zoom_fixture(&ctx, &path, "URLRequestConvertible.asURLRequest()")["content"]
+                .as_str()
+                .unwrap()
+                .trim(),
+            "func asURLRequest() throws -> String"
+        );
+        for selector in [
+            "task(using:for:)",
+            "task(for:)",
+            "task()",
+            "validate(value:)",
+        ] {
+            let response = zoom_fixture(&ctx, &path, selector);
+            assert_eq!(
+                response["code"], "symbol_not_found",
+                "{selector}: {response}"
+            );
+        }
+    }
+
+    #[test]
+    fn zoom_swift_normalizes_pasted_declarations_in_order() {
+        let ctx = make_ctx();
+        let path = fixture_path("zoom_selectors.swift");
+        for (paste, expected) in [
+            ("_response<Serializer", "_response(queue:using:)"),
+            (
+                "validate<S: Sequence>(statusCode acceptableStatusCodes",
+                "validate(statusCode:)",
+            ),
+            ("task(_ request:using:)", "task(_:using:)"),
+            ("task<T>(for input", "task(for:using:)"),
+            ("task<T>(for:", "task(for:using:)"),
+            (
+                "task<T: Sequence<Map<A, B>>>(for value: [String: (Int, Int)], using callback: (String) -> T)",
+                "Session::task(for:using:)",
+            ),
+            ("Transport::Packet.send()", "Transport.Packet.send()"),
+        ] {
+            let expected = zoom_fixture(&ctx, &path, expected);
+            let response = zoom_fixture(&ctx, &path, paste);
+            assert_eq!(response["success"], true, "{paste}: {response}");
+            assert_eq!(response["range"], expected["range"], "{paste}: {response}");
+            assert_eq!(response["content"], expected["content"], "{paste}: {response}");
+        }
+
+        let no_label = zoom_fixture(&ctx, &path, "task(wrong:");
+        assert_eq!(no_label["code"], "symbol_not_found", "{no_label}");
+        let fallback = zoom_fixture(&ctx, &path, "task(wrong label: Int)");
+        assert_eq!(fallback["kind"], "ambiguous_symbol", "{fallback}");
+        assert_eq!(
+            fallback["candidates"].as_array().unwrap().len(),
+            2,
+            "{fallback}"
+        );
+    }
+
+    #[test]
+    fn zoom_swift_preserves_pasted_types_that_distinguish_overloads() {
+        let ctx = make_ctx();
+        let path = fixture_path("zoom_selectors.swift");
+        for (paste, declaration) in [
+            ("check(using value: Int", "func check(using value: Int)"),
+            (
+                "check(using value: String)",
+                "func check(using value: String)",
+            ),
+            (
+                "InitializerExample.init(using value: Int",
+                "init(using value: Int)",
+            ),
+        ] {
+            let response = zoom_fixture(&ctx, &path, paste);
+            assert_eq!(response["success"], true, "{paste}: {response}");
+            let content = response["content"].as_str().unwrap();
+            assert_eq!(content.trim(), format!("{declaration} {{}}"), "{paste}");
+        }
+    }
+
+    #[test]
+    fn zoom_swift_overload_anchors_round_trip() {
+        let ctx = make_ctx();
+        let path = fixture_path("zoom_selectors.swift");
+        for (query, expected) in [
+            ("DataRequest.validate", 3),
+            ("validate()", 2),
+            ("check(using:)", 2),
+        ] {
+            let menu = zoom_fixture(&ctx, &path, query);
+            assert_eq!(menu["kind"], "ambiguous_symbol", "{menu}");
+            let candidates = menu["candidates"].as_array().unwrap();
+            assert_eq!(candidates.len(), expected, "{menu}");
+            for candidate in candidates {
+                let selector = candidate["qualified_name"].as_str().unwrap();
+                assert!(selector.contains("#L"), "{menu}");
+                let response = zoom_fixture(&ctx, &path, selector);
+                assert_eq!(response["success"], true, "{selector}: {response}");
+                assert_eq!(
+                    response["range"], candidate["range"],
+                    "{selector}: {response}"
+                );
+            }
+        }
+
+        let response = zoom_fixture(&ctx, &path, "DataRequest.validate#L4");
+        assert_eq!(response["success"], true, "{response}");
+        let content = response["content"].as_str().unwrap();
+        assert!(
+            content.contains("/// Validates a status code."),
+            "{content}"
+        );
+        assert!(content.contains("@discardableResult"), "{content}");
+        assert!(content.contains("func validate(statusCode:"), "{content}");
+    }
+
+    #[test]
+    fn zoom_swift_nested_owner_alias_anchors_round_trip() {
+        let ctx = make_ctx();
+        let path = fixture_path("zoom_selectors.swift");
+        let menu = zoom_fixture(&ctx, &path, "Packet.send");
+        assert_eq!(menu["kind"], "ambiguous_symbol", "{menu}");
+        let candidates = menu["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 2, "{menu}");
+        for candidate in candidates {
+            let selector = candidate["qualified_name"].as_str().unwrap();
+            let response = zoom_fixture(&ctx, &path, selector);
+            assert_eq!(
+                response["range"], candidate["range"],
+                "{selector}: {response}"
+            );
+        }
     }
 
     #[test]

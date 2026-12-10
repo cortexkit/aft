@@ -250,12 +250,11 @@ fn sandbox_level_policy_refuses_unresolved_account_home_for_credentials_head() {
         value.replace(Some(Err(std::io::Error::other(
             "test passwd lookup failed",
         ))));
-        let plan = resolve(&ctx, &AuthenticatedPrincipal::FirstParty, &io);
+        let (plan, notes) = crate::logging::capture_log_lines(|| resolve(&ctx, &AuthenticatedPrincipal::FirstParty, &io));
         value.replace(None);
         assert_eq!(plan.refusal_code(), Some("sandbox_unavailable"));
-        assert!(plan.refusal_message().unwrap().contains(
-            "cannot resolve account home for the credential floor: test passwd lookup failed"
-        ));
+        assert_eq!(plan.refusal_message(), Some("Sandbox setup failed before the command ran. Ask the person to repair sandboxing or authorize a safe alternative."));
+        assert!(notes.iter().any(|note| note.contains("cannot resolve account home for the credential floor: test passwd lookup failed")), "{notes:?}");
     });
 }
 

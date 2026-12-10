@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "aft_zoom resolves Swift selector names and nested or impl owner names at lookup time. Stored symbols and search ranking are unchanged."
+}

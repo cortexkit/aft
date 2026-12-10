@@ -87,6 +87,9 @@ struct InFlightRegistration {
     waiters: Vec<Waiter>,
     cancelling: bool,
     deferred_reuse_waiters: Vec<DeferredReuseWaiter>,
+    // Keep the latest background request: a running scan may already have read
+    // the old inputs, so its completion must not consume the next refresh.
+    background_rerun: Option<Box<InspectJob>>,
 }
 
 impl InFlightRegistration {
@@ -96,6 +99,7 @@ impl InFlightRegistration {
             waiters,
             cancelling: false,
             deferred_reuse_waiters: Vec::new(),
+            background_rerun: None,
         }
     }
 }
@@ -993,7 +997,7 @@ impl InspectManager {
         identity: Option<&Arc<()>>,
         outcome: JobOutcome,
     ) {
-        let Some(waiters) = self.take_waiters_after(key, identity, || {
+        let Some(waiters) = self.take_waiters_after(key, identity, true, || {
             self.record_builder_attempt_outcome(key, &outcome);
             self.reuse_completions.fetch_add(1, Ordering::SeqCst);
         }) else {
@@ -1003,7 +1007,7 @@ impl InspectManager {
     }
 
     fn take_waiters(&self, key: &JobKey, identity: Option<&Arc<()>>) -> Option<Vec<Waiter>> {
-        self.take_waiters_after(key, identity, || {})
+        self.take_waiters_after(key, identity, false, || {})
     }
 
     fn deliver_waiters(waiters: Vec<Waiter>, outcome: JobOutcome) {
@@ -2558,31 +2562,20 @@ impl InspectManager {
         key: JobKey,
         callgraph_snapshot: Option<Arc<CallgraphSnapshot>>,
     ) -> Result<(), String> {
+        let job =
+            self.prepare_dispatch_job(snapshot, category, caller_scope, key, callgraph_snapshot);
         let mut in_flight = self
             .in_flight
             .lock()
             .map_err(|_| "inspect in-flight map lock poisoned".to_string())?;
-        if in_flight.contains_key(&key) {
+        if let Some(registration) = in_flight.get_mut(&job.key) {
+            registration.background_rerun = Some(Box::new(job));
             return Ok(());
         }
-        in_flight.insert(key.clone(), InFlightRegistration::new(Vec::new()));
+        in_flight.insert(job.key.clone(), InFlightRegistration::default());
         drop(in_flight);
-        self.record_flight_start(&key);
-
-        if let Err(message) = self.enqueue_new_job(
-            snapshot,
-            category,
-            caller_scope,
-            key.clone(),
-            callgraph_snapshot,
-            None,
-        ) {
-            if let Ok(mut in_flight) = self.in_flight.lock() {
-                in_flight.remove(&key);
-            }
-            self.clear_builder_state(&key);
-            return Err(message);
-        }
+        self.record_flight_start(&job.key);
+        self.dispatcher.submit(job);
         Ok(())
     }
 
@@ -2707,7 +2700,7 @@ impl InspectManager {
         let key = result.key.clone();
         let outcome = self.completion_outcome(result);
         self.record_builder_attempt_outcome(&key, &outcome);
-        if let Some(waiters) = self.take_waiters(&key, None) {
+        if let Some(waiters) = self.take_waiters_after(&key, None, true, || {}) {
             Self::deliver_waiters(waiters, outcome);
         }
     }
@@ -4377,6 +4370,7 @@ fn language_name(language: crate::parser::LangId) -> &'static str {
         crate::parser::LangId::Php => "php",
         crate::parser::LangId::Lua => "lua",
         crate::parser::LangId::Luau => "luau",
+        crate::parser::LangId::Hlsl => "hlsl",
         crate::parser::LangId::Perl => "perl",
         crate::parser::LangId::Pascal => "pascal",
         crate::parser::LangId::R => "r",
@@ -6021,6 +6015,50 @@ mod guard_tests {
             count >= 1,
             "expected the fixture's TODO markers, got {count}"
         );
+    }
+
+    #[test]
+    fn background_requests_coalesce_to_one_successor_with_the_latest_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (seen_tx, seen_rx) = crossbeam_channel::unbounded();
+        let manager = InspectManager::with_worker(
+            Arc::new(move |job| {
+                seen_tx.send(job.inspect_dir.clone()).unwrap();
+                InspectResult::failed(&job, "fixture result", Duration::ZERO)
+            }),
+            Duration::from_secs(30),
+        );
+        let submit = |name| {
+            let mut snapshot = tier1_snapshot(root);
+            snapshot.inspect_dir = root.join(name);
+            manager
+                .submit_background(
+                    snapshot,
+                    InspectCategory::Metrics,
+                    JobScope::for_project(root.to_path_buf()),
+                )
+                .unwrap()
+        };
+        let receive = || {
+            manager
+                .result_rx
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap()
+        };
+
+        let key = submit("original");
+        let first = receive();
+        assert_eq!(seen_rx.try_recv().unwrap(), root.join("original"));
+        assert_eq!(submit("superseded"), key);
+        assert_eq!(submit("latest"), key);
+
+        manager.route_completion(first);
+        let next = receive();
+        assert_eq!(seen_rx.try_recv().unwrap(), root.join("latest"));
+        manager.route_completion(next);
+        assert!(!manager.in_flight.lock().unwrap().contains_key(&key));
+        assert!(seen_rx.is_empty());
     }
 
     #[test]
@@ -9249,7 +9287,7 @@ mod tier2_unreadable_source_tests {
             .unwrap()
             .insert(key.clone(), InFlightRegistration::new(Vec::new()));
         let mut published = false;
-        let waiters = manager.take_waiters_after(&key, None, || {
+        let waiters = manager.take_waiters_after(&key, None, true, || {
             assert!(
                 matches!(
                     manager.in_flight.try_lock(),

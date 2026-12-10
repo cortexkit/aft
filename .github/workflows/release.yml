@@ -1271,24 +1271,7 @@ jobs:
       # Both binaries came from the tag path's cross@0.2.5 release builds.
       # readelf is architecture-independent; do not execute ARM64 on this host.
       - name: Audit Linux glibc floor
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          import re
-          import subprocess
-
-          floor = (2, 23)
-          for platform in ("linux-x64", "linux-arm64"):
-              binary = Path("packages/npm") / platform / "bin/aft"
-              symbols = subprocess.check_output(["readelf", "--dyn-syms", "--wide", str(binary)], text=True)
-              required = set(re.findall(r"@GLIBC_([\w.]+)", "\n".join(line for line in symbols.splitlines() if " UND " in line)))
-              if not required:
-                  raise SystemExit(f"::error::{platform}: no required GLIBC versions found")
-              for version in sorted(required):
-                  if not re.fullmatch(r"\d+(?:\.\d+)+", version) or tuple(map(int, version.split("."))) > floor:
-                      raise SystemExit(f"::error::{platform} requires GLIBC_{version}, above the glibc 2.23 floor")
-              print(f"{platform}: required GLIBC versions {', '.join(sorted(required))}; floor 2.23 passed")
-          PY
+        run: python3 scripts/check-glibc-floor.py packages/npm/linux-x64/bin/aft packages/npm/linux-arm64/bin/aft
 
       - name: Prepare npm packages
         run: |

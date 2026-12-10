@@ -271,7 +271,7 @@ pub fn handle_with_observation_only(
                 Response::error_with_data(
                     &req.id,
                     "sandbox_unavailable",
-                    "native sandbox failed before the command could run; select sandbox.profile off to disable native sandboxing",
+                    "The command did not run because sandbox setup failed. Ask the person to repair sandboxing or authorize a safe alternative.",
                     json!({
                         "task_id": snapshot.info.task_id,
                         "exit_code": snapshot.exit_code,

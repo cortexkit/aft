@@ -11,7 +11,9 @@ use std::path::Path;
 /// HTML headings that share a row.
 /// Version 14 records the facts behind precise Go receiver, Python package and
 /// `super()`, TypeScript object-member and Rust trait and associated calls.
-pub const PRODUCER: &str = "ruled-callgraph-v14-resolver-precision";
+/// Version 15 separates class initialization from calls inside inline functions
+/// passed to class-field initializers in JavaScript and TypeScript.
+pub const PRODUCER: &str = "ruled-callgraph-v15-callback-ownership";
 
 /// The language the call graph parses the source file at `path` as, or `None`
 /// for a file it does not parse. Markdown has outline headings, not callable

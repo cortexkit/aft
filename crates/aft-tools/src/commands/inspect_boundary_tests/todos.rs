@@ -107,6 +107,15 @@ mod tests {
     /// the count arrives with no edit and no `aft_inspect` call.
     #[test]
     fn a_count_pending_while_the_store_builds_is_taken_again_when_it_publishes() {
+        count_again_when_the_store_publishes(true);
+    }
+
+    #[test]
+    fn a_count_pending_while_the_store_builds_is_retried_even_before_its_completion_is_drained() {
+        count_again_when_the_store_publishes(false);
+    }
+
+    fn count_again_when_the_store_publishes(drain_warm_up_before_publish: bool) {
         use crate::inspect::tier2_scheduler::{
             TIER2_REFRESH_COLD_CACHE_DELAY, TIER2_REFRESH_MIN_INTERVAL,
         };
@@ -186,22 +195,22 @@ mod tests {
             Some(Tier2TriggerReason::ConfigureWarm)
         );
         let deadline = Instant::now() + Duration::from_secs(60);
-        // The outcome is noted inside the scan, before its completion is queued.
-        // Drain the completion too, so an in-flight job cannot hide a stray pull.
-        while outcomes_for_test(&root).is_empty() || ctx.inspect_manager().tier2_any_in_flight() {
+        while !ctx.inspect_manager().has_pending_completions() {
             assert!(Instant::now() < deadline, "the warm-up refresh never ran");
-            crate::runtime_drain::drain_inspect_events(&ctx);
             std::thread::sleep(Duration::from_millis(20));
         }
-        crate::runtime_drain::drain_inspect_events(&ctx);
+        if drain_warm_up_before_publish {
+            crate::runtime_drain::drain_inspect_events(&ctx);
+        }
         assert_eq!(outcomes_for_test(&root), ["pending"]);
         assert_eq!(ctx.status_bar_count_values().todos, None);
         // Nothing else asks for a refresh: no edit, no inspect call.
         let later = now + TIER2_REFRESH_MIN_INTERVAL;
         assert_eq!(ctx.tick_tier2_refresh_scheduler_at(later, 0), None);
 
-        // The store builds and publishes; its status listener asks for the
-        // refresh, which the next maintenance tick starts.
+        // The status listener asks for the count again when the store publishes.
+        // With the first completion still queued, its job key is still in flight
+        // when the scheduler handles the pull.
         drop(hold);
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {

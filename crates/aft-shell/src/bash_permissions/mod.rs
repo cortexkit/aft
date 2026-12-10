@@ -13,10 +13,17 @@ pub(crate) mod writes;
 
 #[cfg(test)]
 mod arithmetic_review_tests;
+mod bracket_command;
+#[cfg(test)]
+mod bracket_command_tests;
 mod comparison_word;
 #[cfg(test)]
 mod comparison_word_tests;
+mod copy_options;
+mod created_links;
 mod executable_case;
+mod function_scope;
+mod glob_matches;
 mod heredoc;
 mod heredoc_args;
 #[cfg(test)]
@@ -26,12 +33,22 @@ mod indirect;
 #[cfg(test)]
 mod indirect_tests;
 mod indirect_word;
+#[cfg(test)]
+mod line_join_fuzz_tests;
+mod line_order;
+mod link_regions;
 pub(crate) mod locale;
+mod msys_path;
+mod option_paths;
 mod parse_coverage;
+mod path_lookup;
 mod path_resolution;
 mod readability;
 #[cfg(test)]
 mod readability_tests;
+mod redirect_args;
+#[cfg(test)]
+mod redirect_args_tests;
 #[cfg(test)]
 mod review_eight_tests;
 #[cfg(test)]
@@ -53,9 +70,30 @@ mod review_sixteen_tests;
 #[cfg(test)]
 mod review_ten_tests;
 #[cfg(test)]
+mod review_twenty_eight_tests;
+#[cfg(test)]
+mod review_twenty_five_tests;
+#[cfg(test)]
+mod review_twenty_four_precision_tests;
+#[cfg(test)]
+mod review_twenty_four_tests;
+#[cfg(test)]
+mod review_twenty_one_tests;
+#[cfg(test)]
+mod review_twenty_seven_tests;
+#[cfg(test)]
+mod review_twenty_six_tests;
+#[cfg(test)]
+mod review_twenty_tests;
+#[cfg(test)]
+mod review_twenty_three_tests;
+#[cfg(test)]
+mod review_twenty_two_tests;
+#[cfg(test)]
 mod token_boundaries_tests;
 #[cfg(test)]
 mod tool_review_tests;
+mod tracked_cwd;
 pub use host::PermissionScanHost;
 use serde::{Deserialize, Serialize};
 

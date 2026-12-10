@@ -54,7 +54,7 @@ pub(super) fn platform_sandbox_plan(
     }
     Some(SpawnPlan::Refused {
         code: "sandbox_unavailable",
-        message: format!("sandbox profile {mode} is not enforced on Windows; select sandbox.profile off or run on macOS/Linux"),
+        message: "This sandbox cannot run on Windows. Use a Linux or macOS runner, or ask the person to authorize another environment.".into(),
         mismatch_class: None,
     })
 }

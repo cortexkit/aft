@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-use aft::commands::{inspect::handle_inspect, outline::handle_outline};
+use aft::commands::{inspect::handle_inspect_warm_for_test, outline::handle_outline};
 use aft::config::Config;
 use aft::context::AppContext;
 use aft::inspect::scanners::metrics::run_metrics_scan;
@@ -97,7 +97,7 @@ fn inspect_metrics(ctx: &AppContext, scope: &str) -> Value {
         "id": scope, "command": "inspect", "scope": scope, "sections": "metrics",
     }))
     .expect("inspect request");
-    let response = handle_inspect(&request, ctx);
+    let response = handle_inspect_warm_for_test(&request, ctx);
     assert!(response.success, "{response:?}");
     response.data
 }

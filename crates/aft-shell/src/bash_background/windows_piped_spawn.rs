@@ -290,11 +290,7 @@ impl BgTaskRegistry {
             Job::attach_pending(&mut windows_job, &task_id, child_pid)
                 .and_then(|()| {
                     #[cfg(test)]
-                    super::windows_job_tests::pause_piped_launch(
-                        "before-persist",
-                        &paths,
-                        child_pid,
-                    );
+                    super::windows_job_tests::pause_piped_launch("before-persist", &paths, &child);
                     self.persist_windows_launch(
                         &mut metadata,
                         &paths,
@@ -305,11 +301,7 @@ impl BgTaskRegistry {
                 })
                 .and_then(|()| {
                     #[cfg(test)]
-                    super::windows_job_tests::pause_piped_launch(
-                        "after-persist",
-                        &paths,
-                        child_pid,
-                    );
+                    super::windows_job_tests::pause_piped_launch("after-persist", &paths, &child);
                     release_piped_child(&mut child, &spawn_plan, &paths, &env, suspended)
                 })
                 .and_then(|()| {
@@ -319,6 +311,12 @@ impl BgTaskRegistry {
                         metadata.status = BgTaskStatus::Running;
                         self.persist_task(&paths, &metadata)
                             .map_err(|error| error.to_string())?;
+                        #[cfg(test)]
+                        super::windows_job_tests::pause_piped_launch(
+                            "before-handoff",
+                            &paths,
+                            &child,
+                        );
                         job.finish_suspended_setup(&child).map_err(|error| {
                             crate::slog_warn!(
                                 "could not hand off Windows bash task {task_id}: {error}"
@@ -392,6 +390,7 @@ impl BgTaskRegistry {
             terminal_notification_routed: Mutex::new(false),
             notice_registry: Mutex::new(None),
             exit_marker_probe: Mutex::new(Default::default()),
+            poll_artifacts: Default::default(),
             terminal_persist_dirty: AtomicBool::new(false),
             timeout_kill_queued: AtomicBool::new(false),
             kill_settled: std::sync::Condvar::new(),

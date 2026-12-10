@@ -580,21 +580,9 @@ impl SpawnPlan {
     pub(crate) fn unenforced_warning(&self) -> Option<String> {
         match self {
             Self::Unenforced {
-                mode,
-                worker_gh_fence,
-            } => {
-                let blocks = match mode {
-                    SandboxMode::Credentials => "credential floor,sandbox.read_deny",
-                    SandboxMode::Standard => "all filesystem read/write denies",
-                    SandboxMode::Off | SandboxMode::Strict => return None,
-                };
-                let gh = if *worker_gh_fence {
-                    ",operator gh fence: unenforced"
-                } else {
-                    ""
-                };
-                Some(format!("sandbox: profile={mode} unenforced=[{blocks}{gh}] (Windows has no native sandbox backend; command runs with full user rights)\n"))
-            }
+                mode: SandboxMode::Credentials | SandboxMode::Standard,
+                ..
+            } => Some("Windows cannot enforce the requested shell protections here, so this command ran with the user's full rights. Use an environment that can enforce them, or ask the person how to proceed.\n".into()),
             Self::Unsandboxed if worker_jail_active() => Some(
                 "sandbox: profile=off unenforced=[operator gh fence: unenforced (no OS sandbox)]\n"
                     .into(),
@@ -1640,14 +1628,12 @@ fn sandbox_setup_refusal(
             crate::log_ctx::current_session().unwrap_or_else(|| "<unknown>".to_string())
         }
     };
-    let message = format!(
-        "sandbox setup for {} failed: {cause}; select sandbox.profile off to disable native sandboxing",
-        root.display()
-    );
-    crate::slog_warn!("{message}; root={} session={session}", root.display());
+    // The health sentinel detects sandbox refusals by matching `sandbox setup for … failed`.
+    let root = root.display();
+    crate::slog_warn!("sandbox setup for {root} failed: {cause}; root={root} session={session}");
     SpawnPlan::Refused {
         code: "sandbox_unavailable",
-        message,
+        message: "Sandbox setup failed before the command ran. Ask the person to repair sandboxing or authorize a safe alternative.".into(),
         mismatch_class: None,
     }
 }
@@ -7734,7 +7720,7 @@ mod policy_tests {
             platform_sandbox_plan(SandboxMode::Strict, RequestedSandboxTier::Native, false)
                 .unwrap();
         assert_eq!(strict.refusal_code(), Some("sandbox_unavailable"));
-        assert_eq!(strict.refusal_message(), Some("sandbox profile strict is not enforced on Windows; select sandbox.profile off or run on macOS/Linux"));
+        assert_eq!(strict.refusal_message(), Some("This sandbox cannot run on Windows. Use a Linux or macOS runner, or ask the person to authorize another environment."));
         for tier in [RequestedSandboxTier::Disabled, RequestedSandboxTier::Host] {
             assert!(platform_sandbox_plan(SandboxMode::Standard, tier, false)
                 .unwrap()
@@ -8640,11 +8626,7 @@ mod policy_tests {
             )
         });
         let message = plan.refusal_message().expect("sandbox refusal message");
-        assert!(message.starts_with(&format!(
-            "sandbox setup for {} failed: failed to query core.hooksPath: Bad file descriptor (os error 9)",
-            project.path().display()
-        )));
-        assert!(message.ends_with("select sandbox.profile off to disable native sandboxing"));
+        assert_eq!(message, "Sandbox setup failed before the command ran. Ask the person to repair sandboxing or authorize a safe alternative.");
     }
 
     #[test]

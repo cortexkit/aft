@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Keep landing CI fast and publication bound to shipped-profile E2E artifacts."""
 
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 import importlib.util
 import io
@@ -78,6 +79,67 @@ def write_rehearsal_crate(path, pin=f"={REHEARSAL_VERSION}"):
         member = tarfile.TarInfo(f"{path.stem}/Cargo.toml")
         member.size = len(contents)
         archive.addfile(member, io.BytesIO(contents))
+
+
+class GlibcFloorTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("check_glibc_floor", ROOT / "scripts/check-glibc-floor.py")
+        assert spec is not None and spec.loader is not None
+        cls.script = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.script)
+
+    def check_binary(self, *imports, native_ci=False, binding="GLOBAL"):
+        readelf_output = "\n".join(
+            f"  {i}: 0000000000000000 0 FUNC {binding} DEFAULT UND {name} ({i})"
+            for i, name in enumerate(imports, 1)
+        )
+        readelf_output += "\n  99: 0000000000000100 8 FUNC GLOBAL DEFAULT 12 defined@@GLIBC_2.99\n"
+        stderr = io.StringIO()
+        with mock.patch("subprocess.check_output", return_value=readelf_output) as readelf:
+            with redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+                result = self.script.check(Path("aft"), native_ci=native_ci)
+        readelf.assert_called_once_with(["readelf", "--dyn-syms", "--wide", "aft"], text=True)
+        return result, stderr.getvalue()
+
+    def test_release_accepts_the_floor_and_older_patch_versions(self):
+        self.assertEqual(self.check_binary("old@GLIBC_2.2.5", "floor@GLIBC_2.23"), (True, ""))
+
+    def test_release_rejects_all_later_imports_and_unknown_versions(self):
+        offenders = ("next@GLIBC_2.24", "future@GLIBC_2.100", "internal@GLIBC_PRIVATE")
+        passed, error = self.check_binary("floor@GLIBC_2.23", *offenders)
+        self.assertFalse(passed)
+        for requirement in offenders:
+            self.assertIn(requirement, error)
+
+    def test_native_ci_exempts_only_reviewed_symbol_versions(self):
+        start = "__libc_start_main@GLIBC_2.34"
+        self.assertEqual(self.check_binary(start, native_ci=True), (True, ""))
+        self.assertFalse(self.check_binary(start)[0])
+        offenders = ("renameat2@GLIBC_2.28", "memfd_create@GLIBC_2.27", "__libc_start_main@GLIBC_2.35")
+        passed, error = self.check_binary(start, *offenders, native_ci=True)
+        self.assertFalse(passed)
+        for requirement in offenders:
+            self.assertIn(requirement, error)
+        self.assertNotIn(start, error)
+        self.assertIn("Use a raw syscall", error)
+
+    def test_native_ci_does_not_exempt_strong_references_to_optional_wrappers(self):
+        statx = "statx@GLIBC_2.28"
+        self.assertEqual(self.check_binary(statx, native_ci=True, binding="WEAK"), (True, ""))
+        self.assertFalse(self.check_binary(statx, binding="WEAK")[0])
+        passed, error = self.check_binary(statx, native_ci=True)
+        self.assertFalse(passed)
+        self.assertIn(statx, error)
+
+    def test_missing_imports_or_readelf_failure_cannot_pass(self):
+        passed, error = self.check_binary()
+        self.assertFalse(passed)
+        self.assertIn("no required GLIBC versions", error)
+        with mock.patch("subprocess.check_output", side_effect=subprocess.CalledProcessError(1, "readelf")):
+            with redirect_stderr(io.StringIO()) as stderr:
+                self.assertFalse(self.script.check(Path("aft"), native_ci=False))
+        self.assertIn("cannot inspect dynamic symbols", stderr.getvalue())
 
 
 class NarliHoldScriptTests(unittest.TestCase):
@@ -831,31 +893,18 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
             self.assertIn(f"cross build --release --target {target}", commands(job))
             cross = next(step for step in job["steps"] if step.get("name") == "Install cross")
             self.assertEqual(cross["with"]["tool"], "cross@0.2.5")
-        script = inline_python(self.rehearsal, "Audit Linux glibc floor")
-        below_floor = "  1: 0 0 FUNC GLOBAL DEFAULT UND f@GLIBC_2.2.5\n  2: 0 0 FUNC GLOBAL DEFAULT UND g@GLIBC_2.23"
-        with mock.patch("subprocess.check_output", side_effect=[below_floor, below_floor]) as readelf:
-            exec(script, {})
-        self.assertEqual(readelf.call_args_list, [
-            mock.call(["readelf", "--dyn-syms", "--wide", f"packages/npm/{platform}/bin/aft"], text=True)
-            for platform in ("linux-x64", "linux-arm64")
-        ])
+        steps = {step.get("name"): step.get("run") for step in self.rehearsal["steps"]}
+        self.assertEqual(
+            steps["Audit Linux glibc floor"],
+            "python3 scripts/check-glibc-floor.py packages/npm/linux-x64/bin/aft packages/npm/linux-arm64/bin/aft",
+        )
 
-    def test_glibc_audit_rejects_above_floor_on_either_architecture_and_empty_symbols(self):
-        script = inline_python(self.rehearsal, "Audit Linux glibc floor")
-        good = "  1: 0 0 FUNC GLOBAL DEFAULT UND f@GLIBC_2.23"
-        for index, platform in enumerate(("linux-x64", "linux-arm64")):
-            for version in ("2.24", "2.28", "2.100", "PRIVATE"):
-                with self.subTest(platform=platform, version=version):
-                    outputs = [good] * index + [f"  1: 0 0 FUNC GLOBAL DEFAULT UND statx@GLIBC_{version}"]
-                    with mock.patch("subprocess.check_output", side_effect=outputs):
-                        with self.assertRaisesRegex(SystemExit, f"{platform} requires GLIBC_{version}"):
-                            exec(script, {})
-        with mock.patch("subprocess.check_output", return_value=""):
-            with self.assertRaisesRegex(SystemExit, "no required GLIBC versions"):
-                exec(script, {})
-        with mock.patch("subprocess.check_output", side_effect=subprocess.CalledProcessError(1, "readelf")):
-            with self.assertRaises(subprocess.CalledProcessError):
-                exec(script, {})
+    def test_glibc_audit_reuses_the_normal_linux_tests_binary(self):
+        unit = parser.parse_workflow(str(ROOT / ".github/workflows/_unit-suite.yml"))
+        steps = unit["jobs"]["unit-linux"]["steps"]
+        index = next(i for i, step in enumerate(steps) if step.get("name") == "Check Linux glibc imports")
+        self.assertEqual(steps[index - 1]["run"], "cargo build --features wasm-grammars -p agent-file-tools")
+        self.assertEqual(steps[index]["run"], "python3 scripts/check-glibc-floor.py --native-ci target/debug/aft")
 
     def test_crate_size_check_accepts_small_archives_and_rejects_limit_or_missing_crates(self):
         script = inline_python(self.rehearsal, "Check packaged crate sizes")

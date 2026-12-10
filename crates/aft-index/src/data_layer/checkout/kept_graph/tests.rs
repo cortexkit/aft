@@ -392,3 +392,140 @@ fn kept_graph_bind_discards_an_interrupted_or_incomplete_projection() {
         .unwrap()
         .is_some());
 }
+
+fn restore_exact(fixture: &Fixture, checkout: &Checkout) {
+    fixture.a();
+    checkout.rescan().unwrap();
+    let restored = checkout.refresh_callgraph().unwrap().unwrap();
+    assert!(!restored.cold_build);
+    assert_eq!(restored.changed_paths, 0);
+}
+
+#[test]
+fn kept_graph_links_existing_projection_and_each_name_can_be_removed() {
+    let fixture = Fixture::new();
+    let checkout = fixture.cold_switch();
+    restore_exact(&fixture, &checkout);
+    let view = checkout.view().unwrap();
+    let family = Family::open(checkout.family.dir(), checkout.family.id()).unwrap();
+    let slot = Slot::lock(&keep_root(&family), &checkout.checkout.to_string())
+        .unwrap()
+        .unwrap();
+    let projection = GraphProjection::load(&view.published).unwrap();
+    let source = projection
+        .exact_source()
+        .expect("the restored graph is already projected");
+    let path = source.path().to_path_buf();
+    let id = source.id();
+    assert_ne!(id, SegmentId::new(0));
+
+    slot.replace(&family, &view.published).unwrap();
+    let linked = slot.open_segment(&family).unwrap();
+    assert_eq!(
+        linked.id(),
+        id,
+        "the link retains the source segment header"
+    );
+    linked.verify().unwrap();
+    drop(linked);
+    slot.remove().unwrap();
+    assert!(path.exists());
+    source.verify().unwrap();
+
+    slot.replace(&family, &view.published).unwrap();
+    let checkout_id = checkout.checkout;
+    drop(projection);
+    drop(view);
+    drop(checkout);
+    let mut writer = family.try_write().unwrap().unwrap();
+    let _ = writer
+        .publish(&Publication {
+            remove_segments: vec![id],
+            retire_checkouts: vec![checkout_id],
+            ..Publication::default()
+        })
+        .unwrap();
+    writer.reclaim().unwrap();
+    assert!(!path.exists());
+    let kept = slot.open_segment(&family).unwrap();
+    assert_eq!(kept.id(), id);
+    kept.verify().unwrap();
+}
+
+#[test]
+fn kept_graph_folds_when_the_link_is_refused() {
+    let fixture = Fixture::new();
+    let checkout = fixture.cold_switch();
+    restore_exact(&fixture, &checkout);
+    let view = checkout.view().unwrap();
+    let slot = Slot::lock(&keep_root(&checkout.family), &checkout.checkout.to_string())
+        .unwrap()
+        .unwrap();
+    for kind in [
+        io::ErrorKind::CrossesDevices,
+        io::ErrorKind::PermissionDenied,
+        io::ErrorKind::Unsupported,
+    ] {
+        let attempted = std::cell::Cell::new(false);
+        slot.replace_with(&checkout.family, &view.published, |_, _| {
+            attempted.set(true);
+            Err(kind.into())
+        })
+        .unwrap();
+        assert!(attempted.get());
+        let kept = slot.open_segment(&checkout.family).unwrap();
+        assert_eq!(kept.id(), SegmentId::new(0));
+        kept.verify().unwrap();
+    }
+}
+
+#[test]
+fn kept_graph_folds_a_mixed_or_partial_projection() {
+    let fixture = Fixture::new();
+    let checkout = fixture.cold_switch();
+    let slot = Slot::lock(&keep_root(&checkout.family), &checkout.checkout.to_string())
+        .unwrap()
+        .unwrap();
+    let never_link = |_: &Path, _: &Path| panic!("the segment is not the whole graph projection");
+    let view = checkout.view().unwrap();
+    slot.replace_with(&checkout.family, &view.published, never_link)
+        .unwrap();
+    let kept = slot.open_segment(&checkout.family).unwrap();
+    assert_eq!(kept.id(), SegmentId::new(0));
+    kept.verify().unwrap();
+    drop(kept);
+    drop(view);
+    drop(slot);
+
+    // Rebuild the alternate kept slot, restore it, then publish a real graph
+    // delta so the current graph draws from two segments.
+    fixture.a();
+    checkout.build().unwrap();
+    fixture.b();
+    checkout.rescan().unwrap();
+    assert_eq!(
+        checkout.refresh_callgraph().unwrap().unwrap().changed_paths,
+        0
+    );
+    write(
+        fixture.root.path(),
+        "b.ts",
+        "import {beta} from './api'; beta(); beta();\n",
+    );
+    checkout.record_paths(&[b"b.ts".to_vec()]).unwrap();
+    assert_eq!(
+        checkout.refresh_callgraph().unwrap().unwrap().changed_paths,
+        1
+    );
+    assert_eq!(checkout.publish_changes().unwrap().unwrap().fragments, 1);
+
+    let view = checkout.view().unwrap();
+    let slot = Slot::lock(&keep_root(&checkout.family), &checkout.checkout.to_string())
+        .unwrap()
+        .unwrap();
+    slot.replace_with(&checkout.family, &view.published, never_link)
+        .unwrap();
+    let kept = slot.open_segment(&checkout.family).unwrap();
+    assert_eq!(kept.id(), SegmentId::new(0));
+    kept.verify().unwrap();
+}

@@ -156,7 +156,9 @@ describe.serial("OpenCode live config reload", () => {
     expect(result?.deferred).toContain("bash.background");
     await expect(
       watchTool.execute({ taskId: "t", timeoutMs: 5_000 }, sdkContext()),
-    ).rejects.toThrow("timeoutMs must be between 1 and 1000 (bash.watch_sync_max_ms)");
+    ).rejects.toThrow(
+      "`timeoutMs` must be a whole number from 1 to 1000 milliseconds. Omit it if you do not need a specific duration.",
+    );
     // A `background` change is deferred until restart because it changes the
     // bash schema the model sees.
     expect(resolveBashConfig(f.ctx.config).background).toBe(true);

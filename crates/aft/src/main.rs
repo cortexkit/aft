@@ -1771,13 +1771,13 @@ fn dispatch_command(req: RawRequest, ctx: &AppContext) -> Response {
             Response::error(
                 &req.id,
                 "bash_disabled",
-                "bash execution is disabled by configuration (bash.enabled: false)",
+            "Shell execution is disabled. Use another available tool or ask the person to enable shell execution.",
             )
         }
         "inspect" if !ctx.config().inspect.enabled => Response::error(
             &req.id,
             "inspect_disabled",
-            "aft_inspect is disabled by configuration (inspect.enabled: false)",
+            "Inspection is disabled. Use another available check or ask the person to enable inspection.",
         ),
         "bash" | "powershell" => aft::commands::bash::handle(&req, ctx),
         "bash_abort_inflight" => aft::commands::bash_abort_inflight::handle(&req, ctx),

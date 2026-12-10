@@ -18,6 +18,419 @@ fn send(aft: &mut AftProcess, request: serde_json::Value) -> serde_json::Value {
 }
 
 #[test]
+fn outline_zoom_accepts_qualified_swift_extension_methods() {
+    let dir = TempDir::new().unwrap();
+    let file = write_file(
+        dir.path(),
+        "requests.swift",
+        include_str!("../fixtures/zoom_selectors.swift"),
+    );
+    let other_file = write_file(
+        dir.path(),
+        "data_request.swift",
+        "struct DataRequest {\n    func validate(_ predicate: () -> Bool) {}\n}\n",
+    );
+    let mut aft = AftProcess::spawn();
+    let outline = send(
+        &mut aft,
+        json!({"id":"outline", "command":"outline", "file":file}),
+    );
+    let text = outline["text"].as_str().unwrap();
+    assert!(text.contains("DataRequest"), "{text}");
+    assert!(text.contains("func validate(statusCode:"), "{text}");
+    let zoom = send(
+        &mut aft,
+        json!({"id":"lookup", "command":"zoom", "targets":[
+            {"file":file, "symbols":["DataRequest.validate(statusCode:)", "validate(contentType:)",
+                "DataRequest::validate<S: Sequence>(statusCode acceptableStatusCodes", "perform(task"]}
+        ]}),
+    );
+    for (index, declaration) in [
+        "func validate(statusCode:",
+        "func validate(contentType value:",
+        "func validate(statusCode:",
+        "func perform(task: Int)",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let response = &zoom["targets"][index]["response"];
+        assert_eq!(response["success"], true, "{zoom}");
+        assert!(
+            response["content"].as_str().unwrap().contains(declaration),
+            "{zoom}"
+        );
+    }
+    let wrong_file = send(
+        &mut aft,
+        json!({"id":"anchor-wrong-file", "command":"zoom", "file":other_file,
+            "symbol":"DataRequest.validate#L4"}),
+    );
+    assert_eq!(wrong_file["code"], "symbol_not_found", "{wrong_file}");
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn outline_zoom_keeps_labels_after_swift_default_comparisons() {
+    let dir = TempDir::new().unwrap();
+    let file = write_file(
+        dir.path(),
+        "defaults.swift",
+        "func select(enabled: Bool, limit: Int) {}\nfunc select(enabled: Bool, retry: Int) {}\n",
+    );
+    let mut aft = AftProcess::spawn();
+    let response = send(
+        &mut aft,
+        json!({"id":"comparison", "command":"zoom", "file":file,
+            "symbol":"select(enabled: Bool = 1 < 2, limit: Int)"}),
+    );
+    assert_eq!(response["success"], true, "{response}");
+    assert!(
+        response["content"]
+            .as_str()
+            .unwrap()
+            .contains("func select(enabled: Bool, limit: Int)"),
+        "{response}"
+    );
+    assert!(aft.shutdown().success());
+}
+
+/// A subscript parameter has no argument label unless it names one, so
+/// `subscript(index: Int)` is selected as `subscript(_:)`, not by its local name.
+#[test]
+fn outline_zoom_selects_swift_subscripts_by_argument_label() {
+    let dir = TempDir::new().unwrap();
+    let file = write_file(
+        dir.path(),
+        "grid.swift",
+        "struct Grid {\n    subscript(index: Int) -> Int { index }\n    subscript(row row: Int, column: Int) -> Int { row + column }\n}\n",
+    );
+    let mut aft = AftProcess::spawn();
+    for (selector, declaration) in [
+        ("Grid.subscript(_:)", "subscript(index: Int)"),
+        ("Grid.subscript(index", "subscript(index: Int)"),
+        ("Grid.subscript(index:", "subscript(index: Int)"),
+        (
+            "Grid::subscript(row",
+            "subscript(row row: Int, column: Int)",
+        ),
+        (
+            "Grid.subscript(row:_:)",
+            "subscript(row row: Int, column: Int)",
+        ),
+    ] {
+        let response = send(
+            &mut aft,
+            json!({"id":"subscript", "command":"zoom", "file":file, "symbol":selector}),
+        );
+        assert_eq!(response["success"], true, "{selector}: {response}");
+        assert!(
+            response["content"].as_str().unwrap().contains(declaration),
+            "{selector}: {response}"
+        );
+    }
+    let local_name = send(
+        &mut aft,
+        json!({"id":"subscript-local", "command":"zoom", "file":file,
+            "symbol":"Grid.subscript(index:)"}),
+    );
+    assert_eq!(local_name["code"], "symbol_not_found", "{local_name}");
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn outline_zoom_accepts_rust_impls_by_their_outline_owner() {
+    let dir = TempDir::new().unwrap();
+    let file = write_file(
+        dir.path(),
+        "core.rs",
+        r#"struct CoreGuard<'a>(&'a mut i32);
+impl CoreGuard<'_> {
+    fn block_on(&mut self) { *self.0 += 1; }
+}
+trait Run { fn block_on(&mut self); }
+impl Run for CoreGuard<'_> {
+    fn block_on(&mut self) { *self.0 += 2; }
+}
+"#,
+    );
+    let mut aft = AftProcess::spawn();
+    let outline = send(
+        &mut aft,
+        json!({"id":"outline", "command":"outline", "file":file}),
+    );
+    let text = outline["text"].as_str().unwrap();
+    assert!(text.contains("struct CoreGuard"), "{text}");
+    assert!(text.contains("fn block_on"), "{text}");
+    for name in [
+        "CoreGuard.block_on",
+        "CoreGuard::block_on",
+        "CoreGuard<'_>::block_on(&mut self)",
+    ] {
+        let menu = send(
+            &mut aft,
+            json!({"id":"menu", "command":"zoom", "file":file, "symbol":name}),
+        );
+        assert_eq!(menu["kind"], "ambiguous_symbol", "{menu}");
+        let candidates = menu["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 2, "{menu}");
+        for (candidate, marker) in candidates.iter().zip(["+= 1", "+= 2"]) {
+            let selector = candidate["qualified_name"].as_str().unwrap();
+            assert!(selector.starts_with("CoreGuard.block_on#L"), "{menu}");
+            let response = send(
+                &mut aft,
+                json!({"id":"pick", "command":"zoom", "file":file, "symbol":selector}),
+            );
+            assert_eq!(response["range"], candidate["range"], "{response}");
+            assert!(
+                response["content"].as_str().unwrap().contains(marker),
+                "{response}"
+            );
+        }
+    }
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn outline_zoom_resolves_pasted_rust_names_and_keeps_run_ambiguous() {
+    let dir = TempDir::new().unwrap();
+    let file = write_file(
+        dir.path(),
+        "runtime.rs",
+        r#"pub(super) enum Scheduler { CurrentThread, MultiThread }
+mod runtime {
+    mod task {
+        fn run<T>(value: T) { drop(value); }
+    }
+    fn run() {}
+}
+"#,
+    );
+    let mut aft = AftProcess::spawn();
+    for (symbol, declaration) in [
+        ("Scheduler", "enum Scheduler"),
+        ("runtime::task.run<T>(value: T)", "fn run<T>(value: T)"),
+    ] {
+        let response = send(
+            &mut aft,
+            json!({"id":"lookup", "command":"zoom", "file":file, "symbol":symbol}),
+        );
+        assert_eq!(response["success"], true, "{symbol}: {response}");
+        assert!(
+            response["content"].as_str().unwrap().contains(declaration),
+            "{response}"
+        );
+    }
+    for symbol in ["run", "run(value: T)"] {
+        let response = send(
+            &mut aft,
+            json!({"id":"menu", "command":"zoom", "file":file, "symbol":symbol}),
+        );
+        assert_eq!(response["kind"], "ambiguous_symbol", "{response}");
+        assert_eq!(
+            response["candidates"].as_array().unwrap().len(),
+            2,
+            "{response}"
+        );
+    }
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn outline_zoom_resolves_const_generic_shifts_and_literals_in_single_and_batch_strings() {
+    let dir = TempDir::new().unwrap();
+    let file = write_file(
+        dir.path(),
+        "buffer.rs",
+        r#"struct Buffer<const N: usize>;
+impl<const N: usize> Buffer<N> {
+    fn run() {}
+}
+fn inspect() {}
+"#,
+    );
+    let mut aft = AftProcess::spawn();
+    for symbol in ["Buffer<{ N >> 1 }>::run()", "Buffer<{ '[' }>::run()"] {
+        let response = send(
+            &mut aft,
+            json!({"id":"single", "command":"zoom", "file":file, "symbol":symbol}),
+        );
+        assert_eq!(response["success"], true, "{response}");
+        assert_eq!(response["content"].as_str().unwrap().trim(), "fn run() {}");
+    }
+
+    for symbol in ["Buffer<{ N << 2 }>::run()", r#"Buffer<{ "(" }>::run()"#] {
+        let response = send(
+            &mut aft,
+            json!({"id":"batch", "command":"zoom", "file":file, "symbols":format!("{symbol} inspect")}),
+        );
+        assert_eq!(response["success"], true, "{response}");
+        assert_eq!(response["complete"], true, "{response}");
+        let entries = response["symbols"].as_array().unwrap();
+        assert_eq!(entries.len(), 2, "{response}");
+        for (entry, (name, content)) in entries
+            .iter()
+            .zip([(symbol, "fn run() {}"), ("inspect", "fn inspect() {}")])
+        {
+            assert_eq!(entry["name"], name);
+            assert_eq!(
+                entry["response"]["content"].as_str().unwrap().trim(),
+                content,
+                "{response}"
+            );
+        }
+    }
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn outline_zoom_resolves_pasted_typescript_names_after_exact_names() {
+    let dir = TempDir::new().unwrap();
+    let file = write_file(
+        dir.path(),
+        "scene.ts",
+        r#"const api = {
+    'updateScene<T>()': () => "exact name",
+    'updateScene()': () => "name without generics",
+    updateScene<T>(scene: T) { return "base name"; },
+};
+"#,
+    );
+    let mut aft = AftProcess::spawn();
+    for (symbol, body) in [
+        ("api.'updateScene<T>()'", "exact name"),
+        ("api.'updateScene<U>()'", "name without generics"),
+        ("api::updateScene<T>(scene: T)", "base name"),
+    ] {
+        let response = send(
+            &mut aft,
+            json!({"id":"lookup", "command":"zoom", "file":file, "symbol":symbol}),
+        );
+        assert_eq!(response["success"], true, "{symbol}: {response}");
+        assert!(
+            response["content"].as_str().unwrap().contains(body),
+            "{symbol}: {response}"
+        );
+    }
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn outline_zoom_retries_keep_the_requested_member() {
+    let dir = TempDir::new().unwrap();
+    let rust = write_file(
+        dir.path(),
+        "buffer.rs",
+        r#"struct Buffer<T>(T);
+impl<T> Buffer<T> {
+    fn run(&self) {}
+}
+fn inspect() {}
+"#,
+    );
+    let typescript = write_file(
+        dir.path(),
+        "store.ts",
+        r#"class Store<K, V> {
+    get(key: K): V | undefined { return undefined; }
+}
+const api = {
+    "updateScene()": () => "double quoted",
+};
+"#,
+    );
+    let mut aft = AftProcess::spawn();
+    // Open parameter lists after balanced generics still resolve the member,
+    // not the owner that a cut at the first `<` would leave.
+    for (file, symbol, body) in [
+        (&rust, "Buffer<T>::run(", "fn run(&self) {}"),
+        (&rust, "Buffer<T>::run(&self, \"[)", "fn run(&self) {}"),
+        (&typescript, "Store<K, V>.get(key", "get(key: K)"),
+        (&typescript, r#"api."updateScene<U>()""#, "double quoted"),
+    ] {
+        let response = send(
+            &mut aft,
+            json!({"id":"member", "command":"zoom", "file":file, "symbol":symbol}),
+        );
+        assert_eq!(response["success"], true, "{symbol}: {response}");
+        assert!(
+            response["content"].as_str().unwrap().contains(body),
+            "{symbol}: {response}"
+        );
+    }
+    // A name that cannot be scanned gets no retry rather than its owner.
+    let response = send(
+        &mut aft,
+        json!({"id":"owner", "command":"zoom", "file":rust, "symbol":"Buffer<T>>::run("}),
+    );
+    assert_eq!(response["code"], "symbol_not_found", "{response}");
+
+    // An unfinished last entry does not merge the entries before it.
+    let response = send(
+        &mut aft,
+        json!({"id":"batch", "command":"zoom", "file":rust, "symbols":"Buffer<{ N << 2 }>::run() inspect("}),
+    );
+    assert_eq!(response["success"], true, "{response}");
+    let entries = response["symbols"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{response}");
+    for (entry, (name, content)) in entries.iter().zip([
+        ("Buffer<{ N << 2 }>::run()", "fn run(&self) {}"),
+        ("inspect(", "fn inspect() {}"),
+    ]) {
+        assert_eq!(entry["name"], name, "{response}");
+        assert_eq!(
+            entry["response"]["content"].as_str().unwrap().trim(),
+            content,
+            "{response}"
+        );
+    }
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn outline_zoom_finds_typescript_private_methods() {
+    let dir = TempDir::new().unwrap();
+    let file = write_file(
+        dir.path(),
+        "scene.ts",
+        "class Scene {\n  private _getRenderableElements() { return []; }\n  private renderArrow = () => [];\n  private renderFunction = function () { return []; };\n}\n",
+    );
+    let mut aft = AftProcess::spawn();
+    let outline = send(
+        &mut aft,
+        json!({"id":"outline", "command":"outline", "file":file}),
+    );
+    let text = outline["text"].as_str().unwrap();
+    assert!(text.contains("_getRenderableElements()"), "{text}");
+    for name in ["_getRenderableElements", "Scene._getRenderableElements"] {
+        let response = send(
+            &mut aft,
+            json!({"id":"lookup", "command":"zoom", "file":file, "symbol":name}),
+        );
+        assert_eq!(response["kind"], "method", "{response}");
+        assert_eq!(
+            response["content"],
+            "  private _getRenderableElements() { return []; }"
+        );
+    }
+    for (name, initializer) in [
+        ("renderArrow", "() => []"),
+        ("renderFunction", "function () { return []; }"),
+    ] {
+        assert!(text.contains(name), "{text}");
+        let response = send(
+            &mut aft,
+            json!({"id":"lookup-field", "command":"zoom", "file":file, "symbol":name}),
+        );
+        assert!(
+            response["content"].as_str().unwrap().contains(initializer),
+            "{response}"
+        );
+    }
+    assert!(aft.shutdown().success());
+}
+
+#[test]
 fn outline_zoom_rust_item_symbols() {
     use aft::symbols::SymbolKind::{TypeAlias, Variable};
 
@@ -268,6 +681,15 @@ fn outline_directory_and_array_match_real_structure_golden() {
         json!({"id":"summary-drill", "command":"zoom", "file":files[0], "symbol":"checks::first"}),
     );
     assert_eq!(zoom["success"], true, "{zoom}");
+    for selector in ["onResize", "Worker.onResize"] {
+        let zoom = send(
+            &mut aft,
+            json!({"id":"field-drill", "command":"zoom", "file":files[2], "symbol":selector}),
+        );
+        assert_eq!(zoom["success"], true, "{selector}: {zoom}");
+        assert_eq!(zoom["kind"], "method", "{selector}: {zoom}");
+        assert_eq!(zoom["content"], "  onResize = throttle(() => {}, 100);");
+    }
     assert!(aft.shutdown().success());
 }
 

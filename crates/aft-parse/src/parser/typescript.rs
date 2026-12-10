@@ -35,26 +35,20 @@ pub(super) const QUERY: &str = r#"
 (class_declaration
   name: (type_identifier) @class.name) @class.def
 
-;; method definitions inside classes
+;; methods and function-valued fields inside classes
 (class_declaration
   name: (type_identifier) @method.class_name
-  body: (class_body
-    (method_definition
-      name: (property_identifier) @method.name) @method.def))
-
-;; callable fields inside classes
-(class_declaration
-  name: (type_identifier) @class_property.class_name
-  body: (class_body
+  body: (class_body [
+    (method_definition name: (property_identifier) @method.name)
     (public_field_definition
-      name: (_) @class_property.name
-      value: (arrow_function) @class_property.value) @class_property.def))
-(class_declaration
-  name: (type_identifier) @class_property.class_name
-  body: (class_body
-    (public_field_definition
-      name: (_) @class_property.name
-      value: (function_expression) @class_property.value) @class_property.def))
+      name: (_) @method.name
+      value: [
+        (arrow_function)
+        (function_expression)
+        (call_expression
+          arguments: (arguments [(arrow_function) (function_expression)]))
+      ])
+  ] @method.def))
 
 ;; interface declarations and callable members
 (interface_declaration

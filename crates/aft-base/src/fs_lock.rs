@@ -2931,10 +2931,17 @@ mod tests {
                 write_synthetic_lock(&replace_path, &replacement);
             }))
         });
+        // A wall-clock timeout can expire before the reclaim hook runs on a
+        // slow runner, leaving the original malformed file untouched.
+        let _clock = retry_clock::Guard::install(Duration::ZERO);
         let result = acquire_with_config(&path, Some(Duration::from_millis(100)), test_config());
         assert!(
             matches!(result, Err(AcquireError::Timeout)),
             "replacement owner must block acquisition"
+        );
+        assert!(
+            BEFORE_MALFORMED_RECLAIM.with(|slot| slot.borrow().is_none()),
+            "acquisition must reach the malformed reclaim hook before timing out"
         );
         assert_eq!(
             read_lock_metadata(&path).unwrap().writer_epoch,

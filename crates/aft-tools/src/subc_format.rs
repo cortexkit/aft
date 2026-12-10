@@ -4838,10 +4838,30 @@ fn format_status(data: &Value) -> String {
     if let Some(features) = data.get("features").and_then(Value::as_object) {
         let flags = features
             .iter()
-            .map(|(name, value)| match value {
-                Value::Bool(true) => format!("{name} on"),
-                Value::Bool(false) => format!("{name} off"),
-                other => format!("{name} {}", value_as_display(other)),
+            .map(|(name, value)| match (name.as_str(), value) {
+                ("format_on_edit", Value::Bool(on)) => {
+                    format!("formatting after edits: {}", if *on { "on" } else { "off" })
+                }
+                ("validate_on_edit", Value::String(mode)) => format!(
+                    "validation after edits: {}",
+                    if mode == "syntax" {
+                        "syntax only"
+                    } else {
+                        mode
+                    }
+                ),
+                ("restrict_to_project_root", Value::Bool(on)) => {
+                    format!(
+                        "file access limited to the project: {}",
+                        if *on { "yes" } else { "no" }
+                    )
+                }
+                ("backup", Value::Bool(on)) => {
+                    format!("undo backups: {}", if *on { "on" } else { "off" })
+                }
+                (_, Value::Bool(true)) => format!("{name} on"),
+                (_, Value::Bool(false)) => format!("{name} off"),
+                (_, other) => format!("{name} {}", value_as_display(other)),
             })
             .collect::<Vec<_>>()
             .join(", ");

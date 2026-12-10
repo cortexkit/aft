@@ -268,8 +268,10 @@ async fn run_display_case(switch: Option<&str>, yielded: Option<(&str, bool)>) {
     let _module = ModuleProcess {
         child: command.spawn().unwrap(),
     };
-    // A loaded CI runner can take longer to start the module and send its Hello.
-    let (mut stream, hello) = tokio::time::timeout(Duration::from_secs(30), modules.recv())
+    // A loaded CI runner can take longer to start the module and send its Hello:
+    // on 10 Dec a Linux shard ran a neighbouring display test for 40 s, and this
+    // wait expired at 30 s before the module connected.
+    let (mut stream, hello) = tokio::time::timeout(Duration::from_secs(120), modules.recv())
         .await
         .unwrap()
         .unwrap();

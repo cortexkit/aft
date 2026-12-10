@@ -10,7 +10,9 @@
 # Refuses to merge when:
 #   1. any review thread is unresolved,
 #   2. any review/review-comment is NEWER than the head commit (a finding the
-#      author has not pushed over yet),
+#      author has not pushed over yet), except replies by the repository's own
+#      bot and its empty reviews containing only those replies. Those replies
+#      follow up on existing findings rather than raise new ones.
 #   3. the head was pushed very recently (author likely mid-iteration),
 #   4. a configured findings check does not finish within the review wait or
 #      fails after its PR run is retried,
@@ -544,11 +546,7 @@ check_review_gates() {
 
   # --- 3. Findings newer than the head commit --------------------------------
   HEAD_TS=$("$OPERATOR_GH" api "repos/$OWNER_REPO/commits/$HEAD_SHA" --jq .commit.committer.date)
-  # Fetch comments and reviews separately so a failed comments query cannot be
-  # hidden by the successful reviews query or the counting pipeline.
-  COMMENTS=$("$OPERATOR_GH" api "repos/$OWNER_REPO/pulls/$PR/comments" --paginate --jq '.[].created_at')
-  REVIEWS=$("$OPERATOR_GH" api "repos/$OWNER_REPO/pulls/$PR/reviews" --paginate --jq '.[] | select(.state != "APPROVED" and .state != "PENDING") | .submitted_at')
-  NEWER=$(printf '%s\n%s\n' "$COMMENTS" "$REVIEWS" | awk -v head="$HEAD_TS" '$0 > head' | wc -l | tr -d ' ')
+  NEWER=$(merge_gate post-head-findings "$OWNER_REPO" "$PR" "$HEAD_TS") || exit 1
   if [ "$NEWER" -ne 0 ]; then
     # The check exists to stop merging while an author is still addressing
     # findings. When the maintainer resolved the outstanding threads with a

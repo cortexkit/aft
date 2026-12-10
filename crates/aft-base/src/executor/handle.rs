@@ -325,7 +325,17 @@ impl<C: ExecutorContext> Executor<C> {
     /// routing keeps the blocking form, because there a missing actor and a
     /// busy scheduler mean different things.
     pub fn try_actor_context(&self, root_id: &ProjectRootId) -> Option<Option<Arc<C>>> {
-        let state = self.inner.state.try_lock_for(SCHEDULER_PROBE_WAIT)?;
+        self.actor_context_for(root_id, SCHEDULER_PROBE_WAIT)
+    }
+
+    /// Bounded actor lookup for deferred admission outside the frame loop.
+    /// As with [`Self::try_actor_context`], a missing actor is `Some(None)`.
+    pub fn actor_context_for(
+        &self,
+        root_id: &ProjectRootId,
+        wait: Duration,
+    ) -> Option<Option<Arc<C>>> {
+        let state = self.inner.state.try_lock_for(wait)?;
         Some(
             state
                 .actors

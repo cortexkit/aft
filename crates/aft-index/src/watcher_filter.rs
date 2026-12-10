@@ -7586,8 +7586,10 @@ mod tests {
             dispatch_tx,
             Arc::clone(&shutdown),
         );
-        let handle = thread::spawn(move || filter.run(raw_rx));
 
+        // Queue the whole burst and the rescan before the filter thread starts,
+        // so it reads them together. Started first, a slow runner could flush
+        // the source paths as their own batch before the rescan arrives.
         for index in 0..20 {
             raw_tx
                 .send(Ok(notify::Event::new(EventKind::Create(CreateKind::File))
@@ -7605,6 +7607,7 @@ mod tests {
                 notify::Event::new(EventKind::Other).set_flag(Flag::Rescan)
             ))
             .unwrap();
+        let handle = thread::spawn(move || filter.run(raw_rx));
         assert_eq!(
             dispatch_rx.recv_timeout(Duration::from_secs(30)).unwrap(),
             WatcherDispatchEvent::RescanRequired(RescanReason::Unknown)
