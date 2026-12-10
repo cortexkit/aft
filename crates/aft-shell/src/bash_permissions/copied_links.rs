@@ -14,8 +14,7 @@
 
 use std::path::{Path, PathBuf};
 
-/// The most files and folders the tree copies of one command line may visit.
-/// A copy of a larger tree is not checked, and the line is read as unknown.
+/// Bound the number of roots and directory entries inspected on one line.
 const ENTRY_LIMIT: usize = 10_000;
 
 /// The entries left to visit for one command line.
@@ -50,7 +49,7 @@ pub(super) struct Paths<'a> {
     pub names_link: &'a dyn Fn(&str, Option<&Path>) -> bool,
 }
 
-/// Every place the links inside the trees one command copies lead to.
+/// Append the targets resolved so far, even if some of the copy is unreadable.
 /// `head` is the program name and `args` its words as written; `unquote`
 /// removes quotes from a word.
 pub(super) fn link_targets(
@@ -58,10 +57,10 @@ pub(super) fn link_targets(
     args: &[String],
     cwd: Option<&Path>,
     budget: &mut Budget,
+    targets: &mut Vec<PathBuf>,
     unquote: impl Fn(&str) -> String,
     paths: &Paths<'_>,
-) -> Result<Vec<PathBuf>, Unknown> {
-    let mut targets = Vec::new();
+) -> Result<(), Unknown> {
     for (folder, word) in copied_words(head, args, &unquote).ok_or(Unknown::Folder)? {
         // A glob copies the entries it matches; the folder in front of the
         // first glob character holds all of them.
@@ -81,12 +80,12 @@ pub(super) fn link_targets(
         match (paths.resolve)(word, base.as_deref()) {
             // A copied word that is itself a link is copied as that link.
             Ok(Some(path)) if (paths.names_link)(word, base.as_deref()) => targets.push(path),
-            Ok(Some(path)) => walk(&path, budget, &mut targets)?,
+            Ok(Some(path)) => walk(&path, budget, targets)?,
             Ok(None) => {}
             Err(()) => return Err(Unknown::Folder),
         }
     }
-    Ok(targets)
+    Ok(())
 }
 
 /// The words a command copies as trees, each with the `tar -C` folder it is
@@ -187,9 +186,24 @@ fn copied_words<'w>(
 /// Add where every link at or below `path` leads, without following links
 /// to folders.
 fn walk(path: &Path, budget: &mut Budget, targets: &mut Vec<PathBuf>) -> Result<(), Unknown> {
+    walk_with(path, budget, targets, |path| {
+        std::fs::read_dir(path).map(|entries| entries.map(|entry| entry.map(|entry| entry.path())))
+    })
+}
+
+fn walk_with<I>(
+    path: &Path,
+    budget: &mut Budget,
+    targets: &mut Vec<PathBuf>,
+    mut read_children: impl FnMut(&Path) -> std::io::Result<I>,
+) -> Result<(), Unknown>
+where
+    I: Iterator<Item = std::io::Result<PathBuf>>,
+{
+    budget.remaining = budget.remaining.checked_sub(1).ok_or(Unknown::Tree)?;
     let mut pending = vec![path.to_owned()];
+    let mut incomplete = false;
     while let Some(path) = pending.pop() {
-        budget.remaining = budget.remaining.checked_sub(1).ok_or(Unknown::Tree)?;
         let file_type = match std::fs::symlink_metadata(&path) {
             Ok(metadata) => metadata.file_type(),
             // A word that names nothing yet copies nothing that is on disk.
@@ -199,10 +213,46 @@ fn walk(path: &Path, budget: &mut Budget, targets: &mut Vec<PathBuf>) -> Result<
         if file_type.is_symlink() {
             targets.push(super::path_resolution::resolve(&path, false).ok_or(Unknown::Tree)?);
         } else if file_type.is_dir() {
-            for entry in std::fs::read_dir(&path).map_err(|_| Unknown::Tree)? {
-                pending.push(entry.map_err(|_| Unknown::Tree)?.path());
+            if budget.remaining == 0 {
+                incomplete = true;
+                continue;
             }
+            let mut entries = read_children(&path).map_err(|_| Unknown::Tree)?;
+            while budget.remaining > 0 {
+                let Some(entry) = entries.next() else { break };
+                budget.remaining -= 1;
+                pending.push(entry.map_err(|_| Unknown::Tree)?);
+            }
+            // Don't pull another entry to check for EOF. Still inspect the paths
+            // already paid for so their link targets aren't lost.
+            incomplete |= budget.remaining == 0;
         }
     }
-    Ok(())
+    if incomplete {
+        Err(Unknown::Tree)
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_directory_stops_reading_at_the_entry_budget() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut budget = Budget { remaining: 4 };
+        let reads = std::cell::Cell::new(0);
+        let read_count = &reads;
+        let result = walk_with(directory.path(), &mut budget, &mut Vec::new(), |path| {
+            let path = path.to_owned();
+            Ok((0..20).map(move |index| {
+                read_count.set(read_count.get() + 1);
+                Ok(path.join(index.to_string()))
+            }))
+        });
+        assert!(matches!(result, Err(Unknown::Tree)));
+        assert_eq!(reads.get(), 3, "the root uses one of the four entries");
+    }
 }

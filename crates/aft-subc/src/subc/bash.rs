@@ -2486,7 +2486,9 @@ fn submit_admitted_bash(
         );
     }
     let submit_cancel = spawn_cancel.clone();
-    let escape_cancel = escape.then(|| cancel.clone());
+    let escape_cancel = super::consent::sandbox_escape::argument(&arguments)
+        .is_some()
+        .then(|| cancel.clone());
     let submit_request_id = request_id.clone();
     let awaited_for_spawn = awaited.clone();
     let identity_for_reply = task_identity.clone();

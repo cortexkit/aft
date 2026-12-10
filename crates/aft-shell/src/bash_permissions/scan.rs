@@ -335,6 +335,9 @@ fn scan_at_depth(
     };
     let mut asks = Vec::new();
     let mut seen = HashSet::new();
+    // Unknown parts require exact approval; they must not hide targets that
+    // outside-project policy or a command deny rule can still check.
+    let mut unreadable = false;
     // An outside working folder is a read only when every command in the
     // line just reads; see `working_directory::operation`.
     let cwd_operation = super::working_directory::operation(
@@ -392,12 +395,14 @@ fn scan_at_depth(
                 None => scan_cwd.as_deref(),
             };
             let Some(cwd) = cwd else {
-                return vec![parse_failed_ask(true)];
+                unreadable = true;
+                continue;
             };
             cwd.join(path)
         };
         let Some(resolved) = super::path_resolution::resolve(&absolute, false) else {
-            return vec![parse_failed_ask(true)];
+            unreadable = true;
+            continue;
         };
         if let Some(project_root) = local_project {
             push_external_path(
@@ -424,7 +429,7 @@ fn scan_at_depth(
     // Pure `cd` does not trigger this branch because tree-sitter still
     // produces a `command` node for it.
     if command_nodes.is_empty() && builtins.is_empty() && !command.trim().is_empty() {
-        asks.push(parse_failed_ask(false));
+        asks.push(parse_failed_ask(unreadable));
         return asks;
     }
 
@@ -435,7 +440,6 @@ fn scan_at_depth(
     // own stack from before the command is unknown, so a `popd` past these
     // entries leaves the directory unknown.
     let mut directory_stack = Vec::new();
-    let mut unreadable_head = false;
     let mut copy_budget = super::copied_links::Budget::new();
     for node in command_nodes {
         let mut parts = command_parts(source, node);
@@ -462,18 +466,18 @@ fn scan_at_depth(
         }
 
         let Some(decoded) = readable.head(node) else {
-            return vec![parse_failed_ask(true)];
+            unreadable = true;
+            scan_cwd = None;
+            directory_stack.clear();
+            continue;
         };
         let code_cwd = code_cwds
             .get(&node.byte_range())
             .and_then(|cwd| cwd.as_deref());
-        if readable
+        unreadable |= readable
             .code_files(node)
             .iter()
-            .any(|file| !file.is_ordinary(code_cwd, local_project))
-        {
-            return vec![parse_failed_ask(true)];
-        }
+            .any(|file| !file.is_ordinary(code_cwd, local_project));
         let head = program_name(basename(decoded), names);
         let head = head.as_ref();
         parts[0].text = head.to_owned();
@@ -529,7 +533,7 @@ fn scan_at_depth(
         // command's redirects and the line's other commands keep their own
         // asks, so folder and deny rules still match them.
         let non_ascii_head = names.fold_case && !basename(decoded).is_ascii();
-        unreadable_head |= non_ascii_head;
+        unreadable |= non_ascii_head;
         if let Some(project_root) = local_project {
             let artifact_exemption = if head == "cat" { read_exemption } else { None };
             let file_targets = if super::destination_operands::COMMANDS.contains(&head) {
@@ -580,11 +584,13 @@ fn scan_at_depth(
 
             // Links inside a tree the command copies lead where the copies
             // will lead, so those places count as written.
-            let links = super::copied_links::link_targets(
+            let mut links = Vec::new();
+            let result = super::copied_links::link_targets(
                 head,
                 &tokens[1..],
                 scan_cwd.as_deref(),
                 &mut copy_budget,
+                &mut links,
                 unquote,
                 &super::copied_links::Paths {
                     resolve: &|word, cwd| match path_arg_target(word, cwd) {
@@ -595,21 +601,20 @@ fn scan_at_depth(
                     names_link: &names_symbolic_link,
                 },
             );
-            match links {
-                Ok(links) => {
-                    for link in links {
-                        push_external_path(
-                            &mut asks,
-                            &mut seen,
-                            project_root,
-                            &link,
-                            AccessOperation::Write,
-                            None,
-                        );
-                    }
-                }
+            for link in links {
+                push_external_path(
+                    &mut asks,
+                    &mut seen,
+                    project_root,
+                    &link,
+                    AccessOperation::Write,
+                    None,
+                );
+            }
+            match result {
+                Ok(()) => {}
                 Err(super::copied_links::Unknown::Folder) => unknown_cwd = true,
-                Err(super::copied_links::Unknown::Tree) => return vec![parse_failed_ask(true)],
+                Err(super::copied_links::Unknown::Tree) => unreadable = true,
             }
 
             collect_redirection_targets(source, node, scan_cwd.as_deref(), |target| match target {
@@ -701,9 +706,10 @@ fn scan_at_depth(
                 None,
             ) {
                 if ask.unreadable {
-                    return vec![parse_failed_ask(true)];
+                    unreadable = true;
+                } else {
+                    push_ask(&mut asks, &mut seen, ask);
                 }
-                push_ask(&mut asks, &mut seen, ask);
             }
         }
     }
@@ -718,12 +724,8 @@ fn scan_at_depth(
     }
 
     if signal_trap && (unknown_cwd || asks.iter().any(|ask| ask.reason.is_some())) {
-        return vec![parse_failed_ask(true)];
-    }
-    if unreadable_head {
-        asks.push(parse_failed_ask(true));
-    }
-    if unknown_cwd {
+        unreadable = true;
+    } else if unknown_cwd {
         // Even an exact approval must omit the word added for launcher analysis.
         let visible_command = if input_tail {
             super::indirect::without_input_word(command)
@@ -742,6 +744,9 @@ fn scan_at_depth(
             unreadable: false,
             targets: Vec::new(),
         });
+    }
+    if unreadable {
+        asks.push(parse_failed_ask(true));
     }
     asks
 }

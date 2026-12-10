@@ -370,3 +370,49 @@ fn a_tree_copy_too_large_to_walk_is_read_as_unknown() {
     let single = asks("cp big/0 copy", &project_path, &project_path);
     assert!(!single.iter().any(|ask| ask.unreadable), "{single:?}");
 }
+
+#[test]
+fn unreadable_tree_copy_keeps_resolved_targets_and_command_asks() {
+    let project = tempfile::tempdir().unwrap();
+    let project = project.path().canonicalize().unwrap();
+    std::fs::create_dir(project.join("good")).unwrap();
+    std::fs::create_dir(project.join("bad")).unwrap();
+    std::os::unix::fs::symlink("/usr/aft-copy-link", project.join("good/link")).unwrap();
+    std::os::unix::fs::symlink("loop", project.join("bad/loop")).unwrap();
+
+    let prefix = "touch /usr/aft-touch-before; cp -a good bad copy > /usr/aft-copy-log";
+    for line in [prefix.to_owned(), format!("bash -c '{prefix}'")] {
+        let line = format!("{line}; touch /usr/aft-touch-after");
+        let found = asks(&line, &project, &project);
+        assert_eq!(found.iter().filter(|ask| ask.unreadable).count(), 1);
+        for path in [
+            "/usr/aft-touch-before",
+            "/usr/aft-copy-link",
+            "/usr/aft-copy-log",
+            "/usr/aft-touch-after",
+        ] {
+            assert!(
+                found.iter().flat_map(|ask| &ask.targets).any(|target| {
+                    target.path == Path::new(path) && target.operation == AccessOperation::Write
+                }),
+                "{line}: missing {path}: {found:?}"
+            );
+        }
+        for command in [
+            "touch /usr/aft-touch-before",
+            "cp -a good bad copy",
+            "touch /usr/aft-touch-after",
+        ] {
+            assert!(
+                found.iter().any(|ask| {
+                    !ask.unreadable
+                        && ask
+                            .patterns
+                            .iter()
+                            .any(|pattern| pattern.starts_with(command))
+                }),
+                "{line}: missing {command}: {found:?}"
+            );
+        }
+    }
+}

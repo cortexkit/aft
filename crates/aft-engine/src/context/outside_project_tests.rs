@@ -405,3 +405,35 @@ fn refuse_applies_to_shells_that_keep_their_outside_asks() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn outside_project_still_checks_known_writes_on_an_unreadable_shell_line() {
+    let f = Fixture::new();
+    let _temp = access_policy::temp::override_roots_for_test(Vec::new());
+    let _route = access_policy::ask_route_guard(Some(consent()));
+    let root = f.target.with_file_name("project");
+    std::fs::create_dir(root.join("bad")).unwrap();
+    std::os::unix::fs::symlink("loop", root.join("bad/loop")).unwrap();
+
+    let command = format!("touch '{}'; cp -a bad copy", f.target.display());
+    let scan = || aft_shell::bash_permissions::scan::scan_with_project_root(&command, &root, &root);
+
+    f.set(OutsideProject::Refuse);
+    let err = f
+        .ctx
+        .filter_bash_outside_asks("outside", &mut scan(), true)
+        .unwrap_err();
+    assert_eq!(err.data["code"], "path_outside_root");
+
+    f.set(OutsideProject::Ask);
+    let mut asks = scan();
+    f.ctx
+        .filter_bash_outside_asks("outside", &mut asks, true)
+        .unwrap();
+    assert!(asks.iter().any(|ask| ask.unreadable));
+    let target = f.target.canonicalize().unwrap();
+    assert!(asks.iter().flat_map(|ask| &ask.targets).any(|grant| {
+        grant.path == target && grant.operation == access_policy::AccessOperation::Write
+    }));
+}
