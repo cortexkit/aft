@@ -53,3 +53,7 @@ struct Transport {
         func send() {}
     }
 }
+
+struct DataResponse {
+    func _response<Serializer>(queue: String, using serializer: Serializer) {}
+}
