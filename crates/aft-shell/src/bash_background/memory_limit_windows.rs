@@ -3,8 +3,8 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    DuplicateHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, INVALID_HANDLE_VALUE,
-    WAIT_OBJECT_0,
+    DuplicateHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::Threading::{
@@ -23,6 +23,8 @@ pub(crate) mod test_trace;
 const JOB_QUERY: u32 = 0x0004;
 const JOB_TERMINATE: u32 = 0x0008;
 const SETTLE_WAIT: Duration = Duration::from_secs(2);
+// DuplicateHandle can lose access to the exiting root before its process handle signals.
+const HANDOFF_EXIT_WAIT_MS: u32 = 500;
 const JOB_REFUSAL: &str = "The command did not run: AFT can't apply the memory limit here, because Windows refused to set up the process group that enforces it.";
 
 #[derive(Debug)]
@@ -177,13 +179,18 @@ impl Job {
         // outlive AFT. Until then, only AFT can hold a job handle so its death
         // closes the last handle and removes an interrupted launch.
         self.set_limits(false)?;
-        match self.retain_in_root(root.as_raw_handle()) {
-            Err(_) if unsafe { WaitForSingleObject(root.as_raw_handle(), 0) } == WAIT_OBJECT_0 => {
-                // A short-lived root may exit before it can retain the handle.
-                Ok(())
+        let root = root.as_raw_handle();
+        if let Err(error) = self.retain_in_root(root) {
+            let timeout_ms = if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+                HANDOFF_EXIT_WAIT_MS
+            } else {
+                0
+            };
+            if !handoff_root_exited(root, timeout_ms) {
+                return Err(retain_job_error(error));
             }
-            result => result,
         }
+        Ok(())
     }
 
     pub fn attach_pending(
@@ -230,7 +237,8 @@ impl Job {
             ))
             .map_err(|error| format!("open gated root: {error}"))?;
             if !self.kill_during_setup {
-                self.retain_in_root(root.as_raw_handle())?;
+                self.retain_in_root(root.as_raw_handle())
+                    .map_err(retain_job_error)?;
             }
             if AssignProcessToJobObject(self.raw(), root.as_raw_handle()) == 0 {
                 return Err(format!(
@@ -242,7 +250,11 @@ impl Job {
         }
     }
 
-    fn retain_in_root(&self, root: HANDLE) -> Result<(), String> {
+    fn retain_in_root(&self, root: HANDLE) -> io::Result<()> {
+        #[cfg(test)]
+        if HANDOFF_TEST.get() == Some(HandoffTest::RefuseLive) {
+            return Err(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32));
+        }
         // A job's name disappears when the last handle closes, even if it has
         // members. The root keeps a query-only handle so replay can reopen it.
         let mut retained = std::ptr::null_mut();
@@ -258,10 +270,7 @@ impl Job {
             )
         };
         if ok == 0 {
-            return Err(format!(
-                "retain job in root: {}",
-                io::Error::last_os_error()
-            ));
+            return Err(io::Error::last_os_error());
         }
         Ok(())
     }
@@ -380,6 +389,20 @@ impl Job {
     }
 }
 
+fn handoff_root_exited(root: HANDLE, timeout_ms: u32) -> bool {
+    #[cfg(test)]
+    if timeout_ms == 0 && HANDOFF_TEST.get() == Some(HandoffTest::ExitFirst) {
+        // Model the instant when DuplicateHandle already fails but the process
+        // handle has not signaled. A subsequent bounded wait sees the real exit.
+        return false;
+    }
+    (unsafe { WaitForSingleObject(root, timeout_ms) }) == WAIT_OBJECT_0
+}
+
+fn retain_job_error(error: io::Error) -> String {
+    format!("retain job in root: {error}")
+}
+
 fn memory_bytes(mib: u64) -> Result<usize, String> {
     mib.checked_mul(1024 * 1024)
         .and_then(|bytes| usize::try_from(bytes).ok())
@@ -419,6 +442,14 @@ pub(in crate::bash_background) fn without_job(
 }
 
 #[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::bash_background) enum HandoffTest {
+    ExitFirst,
+    RefuseLive,
+}
+
+#[cfg(test)]
 thread_local! {
     pub(in crate::bash_background) static REFUSE_ASSIGNMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(in crate::bash_background) static HANDOFF_TEST: std::cell::Cell<Option<HandoffTest>> = const { std::cell::Cell::new(None) };
 }
