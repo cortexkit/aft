@@ -10228,11 +10228,18 @@ mod grant_path_tests {
             })
         });
         held_rx.recv_timeout(watchdog).expect("hold admission lock");
-        let mut rx = deadline_test_call(
+        let received_at = Instant::now();
+        let budget = crate::blocking_wait::ReplyBudget::new(
+            received_at,
+            Some(received_at + Duration::from_secs(1)),
+        );
+        let mut rx = deadline_test_call_owned(
             &executor,
             &root,
             running_bash_stub,
             json!({"command":"sleep 3"}),
+            budget,
+            false,
         );
         let done = tokio::time::timeout(watchdog, rx.recv())
             .await
@@ -10245,6 +10252,10 @@ mod grant_path_tests {
 
     #[tokio::test]
     async fn bash_admits_when_scheduler_lock_contention_clears() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static ELAPSED_MS: AtomicU64 = AtomicU64::new(0);
+
         let (_dir, root) = super::super::test_support::test_root("bash-admission-retry");
         let executor = Arc::new(Executor::new());
         executor.register_actor(root.clone(), super::super::test_support::test_ctx());
@@ -10261,21 +10272,37 @@ mod grant_path_tests {
             });
         });
         held_rx.recv_timeout(watchdog).expect("hold admission lock");
-        let mut rx = deadline_test_call(
+        let received_at = Instant::now();
+        let budget = crate::blocking_wait::ReplyBudget::new(
+            received_at,
+            Some(received_at + Duration::from_secs(10)),
+        )
+        .with_manual_clock(&ELAPSED_MS);
+        admission::BEFORE_SCHEDULER_RETRY_FOR_TEST.with(|slot| {
+            assert!(slot
+                .replace(Some(Box::new(move || {
+                    // Model a preempted lock holder: 250 ms elapses while it
+                    // holds the lock, but the client still has time for a reply.
+                    ELAPSED_MS.store(250, Ordering::SeqCst);
+                    release.send(()).expect("the lock holder must not time out");
+                    holder.join().unwrap();
+                })))
+                .is_none());
+        });
+        let mut rx = deadline_test_call_owned(
             &executor,
             &root,
             |req, _| Response::success(req.id, json!({"output":"admitted"})),
             json!({"command":"printf admitted"}),
+            budget,
+            false,
         );
-        // Keep the lock held through the synchronous probe, but release it before
-        // the current-thread runtime can poll the deferred admission.
-        release.send(()).expect("the lock holder must not time out");
-        holder.join().unwrap();
         let done = tokio::time::timeout(watchdog, rx.recv())
             .await
             .unwrap()
             .unwrap();
         let response = done.response_for_test();
+        assert_eq!(budget.elapsed(), Duration::from_millis(250));
         assert!(response.success, "{response:?}");
         assert_eq!(response.data["output"], "admitted");
     }
