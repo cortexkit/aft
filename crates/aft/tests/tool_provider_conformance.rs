@@ -38,6 +38,8 @@ use tokio::{
 mod aft_binary;
 #[path = "tool_provider_conformance/legacy_catalog.rs"]
 mod legacy_catalog;
+#[path = "tool_provider_conformance/legacy_text.rs"]
+mod legacy_text;
 #[path = "tool_provider_conformance/stop_session.rs"]
 mod stop_session;
 #[path = "tool_provider_conformance/text_override.rs"]
@@ -56,8 +58,8 @@ fn legacy_fixtures() -> Value {
     serde_json::from_slice(&std::fs::read(legacy_fixtures_path()).unwrap()).unwrap()
 }
 
-/// PowerShell is optional and `status` is no longer an agent tool. Every
-/// remaining row must still match its archived reply byte for byte.
+/// PowerShell is optional and `status` is no longer an agent tool. Each
+/// remaining row is the archived starting point for the exact reply comparison.
 fn legacy_rows_for_catalog<'a>(
     fixtures: &'a Value,
     preset: &str,
@@ -294,8 +296,6 @@ fn legacy_probe_key(tool: &str, arguments: &Value) -> String {
     format!("{tool}:{}", serde_json::to_string(arguments).unwrap())
 }
 
-/// Report the differing JSON pointer and bounded expected and actual values;
-/// keep the complete-reply comparison unchanged.
 fn expected_legacy_reply(tool: &str, arguments: &Value, frozen: &Value, project: &Path) -> Value {
     // An unknown inspect section is an argument error, not a phase failure.
     if tool == "inspect" && arguments == &json!({"sections": "__invalid_probe_section__"}) {
@@ -306,9 +306,11 @@ fn expected_legacy_reply(tool: &str, arguments: &Value, frozen: &Value, project:
                 "code": "invalid_request", "message": message, "text": message}
         });
     }
-    expand_legacy_project_paths(frozen.clone(), project)
+    expand_legacy_project_paths(legacy_text::apply(tool, arguments, frozen.clone()), project)
 }
 
+/// Report the differing JSON pointer and bounded expected and actual values;
+/// keep the complete-reply comparison unchanged.
 fn legacy_mismatch_diagnostic(expected: &Value, actual: &Value) -> Option<String> {
     fn difference(
         expected: Option<&Value>,
@@ -1501,7 +1503,7 @@ fn assert_approved_scoped_shell_result(frame: &Frame, marker: &Path) {
         assert_eq!(result["isError"], true, "{result}");
         assert_eq!(
             result["content"][0]["text"],
-            "sandbox profile strict is not enforced on Windows; select sandbox.profile off or run on macOS/Linux"
+            "This sandbox cannot run on Windows. Use a Linux or macOS runner, or ask the person to authorize another environment."
         );
         assert!(!marker.exists(), "a refused command must not run");
     } else {

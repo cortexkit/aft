@@ -814,7 +814,7 @@ fn luau_s4_callgraph_off_skips_luau_without_blocking_meaning_search() {
     let reason = &response.data["semantic_gap"]["skipped_files"][0];
     assert_eq!(reason["path"], "source.luau");
     assert_eq!(reason["code"], "callgraph_off");
-    assert_eq!(reason["message"], "Luau files are skipped by meaning search because the call-graph index is off (indexes.callgraph: false).");
+    assert_eq!(reason["message"], "Meaning search did not cover Luau files because the call-graph index is off. Use grep to search them.");
     let text = response.data["text"].as_str().unwrap();
     assert!(text.contains(reason["message"].as_str().unwrap()));
     assert!(text.contains("source.luau"));

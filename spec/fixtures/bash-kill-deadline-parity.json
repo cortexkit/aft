@@ -16,7 +16,7 @@
       "limit_ms": 1800000,
       "source": "default",
       "role": "worker",
-      "expected": "AFT kills this task at 2023-11-14 22:43:20Z, when it has run 30 minutes (its default background limit), but each wait you make on it moves that kill to at least the worker wait limit (`bash.worker_wait_max_ms`) after the wait, so it is not killed while you keep waiting; pass a `timeout` to set your own limit; about 12 minutes remain."
+      "expected": "AFT kills this task at 2023-11-14 22:43:20Z, when it has run 30 minutes (its current deadline). Keep watching to extend it, or set a longer `timeout` when launching a future command. About 12 minutes remain."
     },
     {
       "name": "explicit timeout",

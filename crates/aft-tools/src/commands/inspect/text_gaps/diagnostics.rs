@@ -72,7 +72,7 @@ fn classify<'a>(kind: &str, code: &str, reason: &'a str) -> Cause<'a> {
     }
     if code == "rust_analyzer_capacity_exhausted" || has("rust_analyzer_capacity_exhausted:") {
         Cause::Busy
-    } else if has("language server limit reached") {
+    } else if has("All language-server slots are busy") || has("language server limit reached") {
         Cause::Limit
     } else if has("scope_walk_truncated:") {
         Cause::Scope
@@ -106,10 +106,11 @@ fn classify<'a>(kind: &str, code: &str, reason: &'a str) -> Cause<'a> {
         Cause::StaleLockfile
     } else if has("typescript_sync_unsupported:") {
         Cause::PersistentNoAnswer
-    } else if reason
-        .split(';')
-        .next()
-        .is_some_and(|head| head.ends_with(" is unavailable"))
+    } else if has("Dockerfile diagnostics are unavailable.")
+        || reason
+            .split(';')
+            .next()
+            .is_some_and(|head| head.ends_with(" is unavailable"))
     {
         Cause::Missing
     } else if has("is disabled") || has("not enabled") || has("project closed") {
