@@ -5123,6 +5123,7 @@ impl BgTaskRegistry {
             terminal_published: AtomicBool::new(false),
             terminal_image_cleaned: AtomicBool::new(false),
             terminal_notification: Mutex::default(),
+            terminal_notification_sent: Default::default(),
             notice_registry: Mutex::new(None),
             exit_marker_probe: Mutex::new(Default::default()),
             poll_artifacts: Default::default(),
@@ -5675,6 +5676,7 @@ impl BgTaskRegistry {
             terminal_published: AtomicBool::new(false),
             terminal_image_cleaned: AtomicBool::new(false),
             terminal_notification: Mutex::default(),
+            terminal_notification_sent: Default::default(),
             notice_registry: Mutex::new(None),
             exit_marker_probe: Mutex::new(Default::default()),
             poll_artifacts: Default::default(),
@@ -7707,10 +7709,7 @@ impl BgTaskRegistry {
         };
         let mut completion = None;
         let watch_id = {
-            let mut notice = task
-                .terminal_notification
-                .lock()
-                .map_err(|_| "terminal_notification_poisoned")?;
+            let mut notice = task.lock_terminal_notification_for_watch()?;
             let mut registry = self
                 .inner
                 .watch_registry
@@ -7811,10 +7810,7 @@ impl BgTaskRegistry {
         if task.is_terminal() {
             if !terminal_at_registration {
                 {
-                    let mut notice = task
-                        .terminal_notification
-                        .lock()
-                        .map_err(|_| "terminal_notification_poisoned")?;
+                    let mut notice = task.lock_terminal_notification_for_watch()?;
                     completion =
                         completion_registry.take_over_terminal_notice(&task_id, &mut notice);
                 }
@@ -12070,6 +12066,7 @@ impl BgTaskRegistry {
                 routed: terminal_already_delivered,
                 ..TerminalNotification::default()
             }),
+            terminal_notification_sent: Default::default(),
             notice_registry: Mutex::new(None),
             exit_marker_probe: Mutex::new(Default::default()),
             poll_artifacts: Default::default(),

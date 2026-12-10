@@ -19,7 +19,63 @@ use std::ops::{Deref, DerefMut};
 use super::*;
 use crate::protocol::BashLongRunningFrame;
 
+struct NormalCompletionPush<'a>(&'a BgTask);
+
+impl<'a> NormalCompletionPush<'a> {
+    fn claim(task: &'a BgTask) -> Option<Self> {
+        let mut notice = task.terminal_notification.lock().ok()?;
+        if notice.watch_took_over || notice.sending_normal_push {
+            return None;
+        }
+        notice.sending_normal_push = true;
+        Some(Self(task))
+    }
+}
+
+impl Drop for NormalCompletionPush<'_> {
+    fn drop(&mut self) {
+        self.0
+            .terminal_notification
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sending_normal_push = false;
+        self.0.terminal_notification_sent.notify_all();
+    }
+}
+
 impl BgTask {
+    /// Once the normal publisher claims the push, a late watch must wait for
+    /// that callback before sending its own frame. Call with no locks held.
+    pub(super) fn lock_terminal_notification_for_watch(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, TerminalNotification>, &'static str> {
+        const SEND_WAIT: Duration = Duration::from_secs(2);
+        const POISONED: &str = "terminal_notification_poisoned";
+        let notice = self.terminal_notification.lock().map_err(|_| POISONED)?;
+        if !notice.sending_normal_push {
+            return Ok(notice);
+        }
+        #[cfg(test)]
+        tests::WAITING_FOR_NORMAL_COMPLETION_PUSH.with(|hook| {
+            if let Some(hook) = hook.take() {
+                hook();
+            }
+        });
+        let (notice, _) = self
+            .terminal_notification_sent
+            .wait_timeout_while(notice, SEND_WAIT, |notice| notice.sending_normal_push)
+            .map_err(|_| POISONED)?;
+        if notice.sending_normal_push {
+            drop(notice);
+            crate::slog_warn!(
+                "bash watch for {} timed out waiting for the normal completion push; proceeding with registration",
+                self.task_id
+            );
+            return self.terminal_notification.lock().map_err(|_| POISONED);
+        }
+        Ok(notice)
+    }
+
     pub(super) fn set_completion_delivered(
         &self,
         delivered: bool,
@@ -394,6 +450,23 @@ impl BgTaskRegistry {
         drop(ack_state);
         drop(notice);
         if pushed && emit_frame {
+            #[cfg(test)]
+            tests::BEFORE_NORMAL_COMPLETION_PUSH.with(|hook| {
+                if let Some(hook) = hook.take() {
+                    hook();
+                }
+            });
+            // Queue insertion is not a push claim: a watch can remove the
+            // notice before we get here. Claim just before sending, without
+            // holding the publication mutex across the callback.
+            let _push = if let Some(task) = owner.as_deref() {
+                let Some(claim) = NormalCompletionPush::claim(task) else {
+                    return;
+                };
+                Some(claim)
+            } else {
+                None
+            };
             self.emit_bash_completed(completion);
         }
     }
@@ -787,6 +860,10 @@ mod tests {
             const { std::cell::Cell::new(None) };
         pub(super) static AFTER_TERMINAL_WATCH_INSTALL: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::Cell::new(None) };
+        pub(super) static BEFORE_NORMAL_COMPLETION_PUSH: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::Cell::new(None) };
+        pub(super) static WAITING_FOR_NORMAL_COMPLETION_PUSH: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::Cell::new(None) };
     }
 
     fn terminal_watch_fixture(
@@ -906,6 +983,63 @@ mod tests {
         })));
         publish_normal_completion(&registry, &task);
         assert_only_terminal_watch(&registry, &task, &frames);
+    }
+
+    #[test]
+    fn terminal_watch_suppresses_unclaimed_push_of_already_queued_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let (registry, task, frames) = terminal_watch_fixture(dir.path());
+        let watcher = registry.clone();
+        let watched_task = Arc::clone(&task);
+        BEFORE_NORMAL_COMPLETION_PUSH.set(Some(Box::new(move || {
+            assert_eq!(watcher.drain_completions().len(), 1);
+            install_terminal_watch(&watcher, &watched_task);
+        })));
+        publish_normal_completion(&registry, &task);
+        assert_only_terminal_watch(&registry, &task, &frames);
+    }
+
+    #[test]
+    fn terminal_watch_waits_for_claimed_completion_push_to_finish() {
+        const WAIT: Duration = Duration::from_secs(10);
+        let dir = tempfile::tempdir().unwrap();
+        let (registry, task, frames) = terminal_watch_fixture(dir.path());
+        let (started, claimed) = std::sync::mpsc::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let paused = Mutex::new(paused);
+        let mut sender = registry.inner.progress_sender.lock().unwrap();
+        let capture = sender.take().unwrap();
+        *sender = Some(Arc::new(Box::new(move |frame| {
+            if matches!(frame, PushFrame::BashCompleted(_)) {
+                started.send(()).unwrap();
+                paused.lock().unwrap().recv_timeout(WAIT).unwrap();
+            }
+            capture(frame);
+        })));
+        drop(sender);
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| publish_normal_completion(&registry, &task));
+            claimed.recv_timeout(WAIT).unwrap();
+            let registry = &registry;
+            let task = &task;
+            scope.spawn(move || {
+                // Release the callback only when the watch reaches the wait.
+                WAITING_FOR_NORMAL_COMPLETION_PUSH.set(Some(Box::new(move || {
+                    resume.send(()).unwrap();
+                })));
+                install_terminal_watch(registry, task);
+            });
+        });
+
+        let frames = frames.lock().unwrap();
+        assert!(
+            matches!(frames.as_slice(), [PushFrame::BashCompleted(normal), PushFrame::BashPatternMatch(watch)]
+                if normal.task_id == task.task_id && watch.task_id == task.task_id && watch.match_text == "output"),
+            "expected the claimed normal push before the late watch: {frames:?}"
+        );
+        assert!(registry.drain_completions().is_empty());
+        assert!(!task.lock_state().unwrap().metadata.completion_delivered);
     }
 
     #[cfg(unix)]
