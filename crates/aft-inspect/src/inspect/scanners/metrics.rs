@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use crate::cache_freshness::{self, FileFreshness};
 use crate::inspect::cache::Tier1FileMemo;
-use crate::parser::{detect_language, FileParser, LangId};
+use crate::parser::{detect_language_any, FileParser, LangId};
 
 #[derive(Debug, Clone, Default, Serialize)]
 struct MetricCounts {
@@ -399,7 +399,9 @@ fn display_path(project_root: &Path, path: &Path) -> String {
 }
 
 fn language_key(path: &Path) -> &'static str {
-    match detect_language(path) {
+    // Downloaded grammars (Luau, HLSL) count under their own language when
+    // this build can load them, the same check the inspect jobs use.
+    match detect_language_any(path, cfg!(feature = "wasm-grammars")) {
         Some(LangId::TypeScript) => "typescript",
         Some(LangId::Tsx) => "tsx",
         Some(LangId::JavaScript) => "javascript",
@@ -481,6 +483,22 @@ mod tests {
         ] {
             assert_eq!(line_count_bytes(content), expected, "{content:?}");
         }
+    }
+
+    #[test]
+    fn downloaded_grammar_files_count_under_their_own_language() {
+        let expected = if cfg!(feature = "wasm-grammars") {
+            ["hlsl", "luau"]
+        } else {
+            ["unknown", "unknown"]
+        };
+        assert_eq!(
+            [
+                language_key(Path::new("shaders/lit.hlsl")),
+                language_key(Path::new("src/init.luau")),
+            ],
+            expected
+        );
     }
 
     #[test]
