@@ -40,8 +40,10 @@ impl Budget {
 pub(super) enum Unknown {
     /// A copied word is relative to a folder the scan does not know.
     Folder,
-    /// A tree is larger than the budget, a folder or link could not be read,
-    /// or the location of a copied relative link is not known.
+    /// There were more entries than the scanner could inspect.
+    Budget,
+    /// A folder or link could not be read, or the location of a copied
+    /// relative link is not known.
     Tree,
 }
 
@@ -102,8 +104,12 @@ pub(super) fn link_targets(
             Ok(None) => Ok(()),
             Err(()) => Err(Unknown::Folder),
         };
-        if inspected.is_err() {
-            result = inspected;
+        if let Err(problem) = inspected {
+            // Exhausting the budget must not hide a different failure the
+            // scan already found in another source.
+            if !matches!(problem, Unknown::Budget) || result.is_ok() {
+                result = Err(problem);
+            }
         }
     };
     if tar::is_tar(head) {
@@ -144,9 +150,10 @@ fn walk_with<I>(
 where
     I: Iterator<Item = std::io::Result<PathBuf>>,
 {
-    budget.remaining = budget.remaining.checked_sub(1).ok_or(Unknown::Tree)?;
+    budget.remaining = budget.remaining.checked_sub(1).ok_or(Unknown::Budget)?;
     let mut pending = vec![path.to_owned()];
     let mut incomplete = false;
+    let mut exhausted = false;
     while let Some(entry) = pending.pop() {
         let file_type = match std::fs::symlink_metadata(&entry) {
             Ok(metadata) => metadata.file_type(),
@@ -169,7 +176,7 @@ where
             }
         } else if file_type.is_dir() {
             if budget.remaining == 0 {
-                incomplete = true;
+                exhausted = true;
                 continue;
             }
             let Ok(mut entries) = read_children(&entry) else {
@@ -186,11 +193,13 @@ where
             }
             // Don't pull another entry to check for EOF. Still inspect the paths
             // already paid for so their link targets aren't lost.
-            incomplete |= budget.remaining == 0;
+            exhausted |= budget.remaining == 0;
         }
     }
     if incomplete {
         Err(Unknown::Tree)
+    } else if exhausted {
+        Err(Unknown::Budget)
     } else {
         Ok(())
     }
@@ -228,7 +237,7 @@ mod tests {
                 }))
             },
         );
-        assert!(matches!(result, Err(Unknown::Tree)));
+        assert!(matches!(result, Err(Unknown::Budget)));
         assert_eq!(reads.get(), 3, "the root uses one of the four entries");
     }
 }

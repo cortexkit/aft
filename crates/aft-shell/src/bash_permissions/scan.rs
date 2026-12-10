@@ -405,6 +405,7 @@ fn scan_at_depth(
     // Unknown parts require exact approval; they must not hide targets that
     // outside-project policy or a command deny rule can still check.
     let mut unreadable = false;
+    let mut copy_budget_exhausted = false;
     // An outside working folder is a read only when every command in the
     // line just reads; see `working_directory::operation`.
     let cwd_operation = super::working_directory::operation(
@@ -767,6 +768,20 @@ fn scan_at_depth(
         unreadable |= non_ascii_head;
         if let Some(project_root) = local_project.filter(|_| !cwd_builtin) {
             let words: Vec<&str> = parts[1..].iter().map(|part| part.text.as_str()).collect();
+            if head == "git" && !function_call {
+                for cwd in tracked.bases() {
+                    unknown_cwd |= super::git_repository::targets(&words, cwd, |path| {
+                        push_external_path(
+                            &mut asks,
+                            &mut seen,
+                            project_root,
+                            path,
+                            AccessOperation::Write,
+                            None,
+                        );
+                    });
+                }
+            }
             // A link maker's folder check: where each link goes, and the
             // files a hard link reads. Words it can't read are checked like
             // any file command's.
@@ -863,6 +878,7 @@ fn scan_at_depth(
                     match result {
                         Ok(()) => {}
                         Err(super::copied_links::Unknown::Folder) => unknown_cwd = true,
+                        Err(super::copied_links::Unknown::Budget) => copy_budget_exhausted = true,
                         Err(super::copied_links::Unknown::Tree) => unreadable = true,
                     }
                 }
@@ -1083,7 +1099,9 @@ fn scan_at_depth(
                 )
             });
             for ask in nested {
-                if ask.unreadable {
+                if ask.copy_budget_only {
+                    copy_budget_exhausted = true;
+                } else if ask.unreadable {
                     unreadable = true;
                 } else {
                     push_ask(&mut asks, &mut seen, ask);
@@ -1152,11 +1170,14 @@ fn scan_at_depth(
             always: Vec::new(),
             reason: Some(UNKNOWN_CWD_PERMISSION_REASON.into()),
             unreadable: false,
+            copy_budget_only: false,
             targets: Vec::new(),
         });
     }
-    if unreadable {
-        asks.push(parse_failed_ask(true));
+    if unreadable || copy_budget_exhausted {
+        let mut ask = parse_failed_ask(true);
+        ask.copy_budget_only = !unreadable;
+        asks.push(ask);
     }
     asks
 }
@@ -1171,6 +1192,7 @@ fn parse_failed_ask(unreadable: bool) -> PermissionAsk {
         always: Vec::new(),
         reason: None,
         unreadable,
+        copy_budget_only: false,
         targets: Vec::new(),
     }
 }
@@ -2495,7 +2517,7 @@ fn redirect_writes(source: &str, command: Node<'_>) -> bool {
         .any(|redirect| writes_file(source, redirect))
 }
 
-fn writes_file(source: &str, redirect: Node<'_>) -> bool {
+pub(super) fn writes_file(source: &str, redirect: Node<'_>) -> bool {
     let mut cursor = redirect.walk();
     if redirect.kind() == "heredoc_redirect" {
         let redirects: Vec<_> = redirect
@@ -3196,7 +3218,7 @@ pub(super) fn expanded_text(arg: &str, cwd: Option<&Path>) -> Result<String, Pat
 
 /// The target of a word bash passes as exactly `text`, with no expansion
 /// and no glob left in it.
-fn literal_path_target(text: &str, cwd: Option<&Path>) -> PathArgTarget {
+pub(super) fn literal_path_target(text: &str, cwd: Option<&Path>) -> PathArgTarget {
     path_text_target(text, cwd, false)
 }
 
@@ -3548,6 +3570,7 @@ fn push_bash_ask(
             always: vec![format!("{stable} *")],
             reason: None,
             unreadable: false,
+            copy_budget_only: false,
             targets: Vec::new(),
         },
     );
@@ -3621,6 +3644,7 @@ fn push_external_path(
             always: vec![pattern],
             reason: None,
             unreadable: false,
+            copy_budget_only: false,
             targets: vec![grant],
         },
     );
@@ -3650,6 +3674,8 @@ fn push_ask(asks: &mut Vec<PermissionAsk>, seen: &mut HashSet<String>, ask: Perm
             && existing.patterns == ask.patterns
             && existing.always == ask.always
     }) {
+        existing.unreadable |= ask.unreadable;
+        existing.copy_budget_only &= ask.copy_budget_only;
         // A single displayed folder ask may represent several files. Keep all
         // of them so approving one file cannot authorize its unapproved sibling.
         for target in ask.targets {
@@ -4787,6 +4813,7 @@ mod tests {
             always: vec![pattern.into()],
             reason: None,
             unreadable: false,
+            copy_budget_only: false,
             targets: vec![target],
         };
         let mut asks = Vec::new();

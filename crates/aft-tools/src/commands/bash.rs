@@ -1042,6 +1042,7 @@ fn conservative_powershell_permission_asks(
         always: Vec::new(),
         reason: None,
         unreadable: false,
+        copy_budget_only: false,
         targets: Vec::new(),
     }]
 }
@@ -2043,6 +2044,7 @@ mod tests {
             always: vec![folder.clone()],
             reason: None,
             unreadable: false,
+            copy_budget_only: false,
             targets: vec![target],
         };
         let serialized = serde_json::to_value(&ask).unwrap();

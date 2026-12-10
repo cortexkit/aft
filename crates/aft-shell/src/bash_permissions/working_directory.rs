@@ -2,6 +2,7 @@
 
 mod reader_options;
 
+use std::path::Path;
 use tree_sitter::Node;
 
 use super::executable_case::{program_name, ExecutableNames};
@@ -16,10 +17,10 @@ use reader_options::Options;
 /// Many programs write in their working folder through relative paths, or by
 /// what they are (`git clean`, `make`, `sed -i`, `tar x`), and name no path the
 /// scanner can see. So the folder counts as written unless every command in
-/// the line is a known reader below. The whole line is checked rather than
-/// only the commands after a directory change, because loops, functions,
-/// failed `cd`s and `||` branches can run any command in any of the line's
-/// folders.
+/// the line is a known reader and no redirect can write relative to it. The
+/// whole line is checked rather than only the commands after a directory
+/// change, because loops, functions, failed `cd`s and `||` branches can run
+/// any command in any of the line's folders.
 ///
 /// `commands` holds each command node, its program word as the readability
 /// check decoded it (`None` when it could not), and the words a heredoc
@@ -30,7 +31,7 @@ pub(super) fn operation<'a, 'tree: 'a>(
     commands: impl IntoIterator<Item = (Node<'tree>, Option<&'a str>, &'a [Node<'tree>])>,
     names: ExecutableNames,
 ) -> AccessOperation {
-    let only_reads = !changes_shell_state(root)
+    let only_reads = !may_write_in_cwd(root, source)
         && commands.into_iter().all(|(command, decoded, extra)| {
             let Some(name) = command.child_by_field_name("name") else {
                 return false;
@@ -43,8 +44,13 @@ pub(super) fn operation<'a, 'tree: 'a>(
                 return false;
             }
             let program = program_name(raw, names);
-            matches!(program.as_ref(), "cd" | "pushd" | "popd")
-                || reads_command(command, source, extra, &program).unwrap_or(false)
+            match program.as_ref() {
+                "cd" | "pushd" | "popd" => true,
+                // Repository configuration can run programs even for Git's
+                // nominal readers, such as diff and status.
+                "git" => false,
+                _ => reads_command(command, source, extra, &program).unwrap_or(false),
+            }
         });
     if only_reads {
         AccessOperation::Read
@@ -53,19 +59,29 @@ pub(super) fn operation<'a, 'tree: 'a>(
     }
 }
 
-/// Assignments, declarations and function definitions can change which
-/// program a later word runs (`PATH=.`, a function named `cat`).
-fn changes_shell_state(node: Node<'_>) -> bool {
+fn may_write_in_cwd(node: Node<'_>, source: &str) -> bool {
+    // Assignments and definitions can change which program a later word runs.
     if matches!(
         node.kind(),
         "variable_assignment" | "declaration_command" | "unset_command" | "function_definition"
     ) {
         return true;
     }
+    // A redirect need not belong to a command. An output path that isn't a
+    // known absolute path may be opened in any of the line's working folders.
+    if node.kind() == "file_redirect"
+        && super::scan::writes_file(source, node)
+        && !node
+            .child_by_field_name("destination")
+            .and_then(|target| decode_literal_word(text(source, target)))
+            .is_some_and(|target| Path::new(&target).is_absolute())
+    {
+        return true;
+    }
     let mut cursor = node.walk();
     let found = node
         .children(&mut cursor)
-        .any(|child| changes_shell_state(child));
+        .any(|child| may_write_in_cwd(child, source));
     found
 }
 

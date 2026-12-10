@@ -28,10 +28,10 @@ impl super::AppContext {
         use crate::access_policy::AskRoute;
         use crate::bash_permissions::PermissionKind::ExternalDirectory;
 
-        if !asks
+        let has_targets = asks
             .iter()
-            .any(|ask| ask.kind == ExternalDirectory && !ask.targets.is_empty())
-        {
+            .any(|ask| ask.kind == ExternalDirectory && !ask.targets.is_empty());
+        if !has_targets && !asks.iter().any(|ask| ask.copy_budget_only) {
             return Ok(());
         }
         let config = self.config();
@@ -43,6 +43,9 @@ impl super::AppContext {
             return Ok(());
         }
         if rule == OutsideRoots::Ask || (!local_shell && rule != OutsideRoots::Deny) {
+            return Ok(());
+        }
+        if rule == OutsideRoots::Deny && !has_targets {
             return Ok(());
         }
         if rule == OutsideRoots::Allow
@@ -76,6 +79,9 @@ impl super::AppContext {
             asks.retain(|ask| ask.kind != ExternalDirectory || ask.targets.is_empty());
         } else {
             asks.retain_mut(|ask| {
+                if ask.copy_budget_only {
+                    return false;
+                }
                 if ask.kind != ExternalDirectory || ask.targets.is_empty() {
                     return true;
                 }

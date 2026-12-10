@@ -49,10 +49,13 @@ fn an_outside_working_folder_is_written_unless_every_command_only_reads() {
         ("PATH=.; cd /usr && ls", Write),
         ("cd /usr && ls -la", Read),
         ("cd /usr && cat f | grep -n x | head -5", Read),
-        (
-            "cd /usr && git status --short && git log -1 && git diff HEAD",
-            Read,
-        ),
+        ("cd /usr && cat f && > w", Write),
+        ("cd /usr && cat f; > w", Write),
+        ("cd /usr && > w && cat f", Write),
+        ("cd /usr && cat f && < input", Read),
+        ("cd /usr && cat f 2>&1", Read),
+        ("cd /usr && cat f > /dev/null", Read),
+        ("cd /usr && cat f && > /usr/aft-absolute-redirect", Read),
         ("cd /usr && find . -name '*.h' | wc -l", Read),
         ("cd /usr && [[ -d lib ]] && stat lib", Read),
         ("cd /usr && sed -n '1,12p' f | sort -u", Read),
@@ -75,10 +78,50 @@ fn an_outside_working_folder_is_written_unless_every_command_only_reads() {
     for (command, operation) in [
         ("git clean -fq", Write),
         ("printf x | tee w", Write),
-        ("ls && git log -1", Read),
+        ("ls && cat f", Read),
     ] {
         let found = targets(command, project.path(), &usr);
         assert_eq!(found, [(usr.clone(), operation)], "{command}");
+    }
+}
+
+#[test]
+fn git_needs_write_access_to_an_outside_repository_even_for_reads() {
+    let project = tempfile::tempdir().unwrap();
+    let usr = outside();
+    // Repository configuration can cause these nominal readers to run code.
+    // The classification does not depend on reading the configuration.
+    for subcommand in ["status --short", "log -p", "show", "diff --stat", "blame f"] {
+        let line = format!("cd /usr && git {subcommand}");
+        let found = targets(&line, project.path(), project.path());
+        assert!(found.contains(&(usr.clone(), Write)), "{line}: {found:?}");
+    }
+    assert_eq!(
+        targets("git log -1", project.path(), &usr),
+        [(usr.clone(), Write)]
+    );
+    for (line, path) in [
+        ("git -C /usr -C lib status", usr.join("lib")),
+        ("git -C /usr -C '' status", usr.clone()),
+        ("git -C /usr --git-dir lib log -1", usr.join("lib")),
+        ("git --git-dir=lib -C /usr log -1", usr.join("lib")),
+        ("git --git-dir '/usr' diff", usr.clone()),
+        ("git > /dev/null --git-dir='/usr' show", usr.clone()),
+        ("git --work-tree /usr status", usr.clone()),
+        ("git --work-tree=/usr status", usr),
+    ] {
+        let found = targets(line, project.path(), project.path());
+        assert!(found.contains(&(path, Write)), "{line}: {found:?}");
+    }
+    for line in [
+        "git log -1",
+        "git -C . --git-dir=.git status",
+        "git --work-tree=. diff",
+    ] {
+        assert!(
+            targets(line, project.path(), project.path()).is_empty(),
+            "{line}"
+        );
     }
 }
 
@@ -261,11 +304,6 @@ fn common_read_only_options_keep_the_outside_folder_a_read() {
         "grep -n '' f",
         "cut -d' ' -f1 f",
         "cut -c1-12 f",
-        "git log --format='%H %s' -3",
-        "git log --oneline -- f",
-        "git status -sb",
-        "git diff HEAD~1 --stat",
-        "git show HEAD:f",
         "sort -k2,2 -t, f",
         "sort -u f",
         "diff -u a b",
@@ -447,10 +485,28 @@ fn a_tree_copy_too_large_to_walk_is_read_as_unknown() {
     for index in 0..10_000 {
         std::fs::write(big.join(index.to_string()), "").unwrap();
     }
-    let large = asks("cp -a big copy", &project_path, &project_path);
-    assert!(large.iter().any(|ask| ask.unreadable), "{large:?}");
+    for line in ["cp -a big copy", "bash -c 'cp -a big copy'"] {
+        let large = asks(line, &project_path, &project_path);
+        assert!(
+            large
+                .iter()
+                .any(|ask| ask.unreadable && ask.copy_budget_only),
+            "{large:?}"
+        );
+    }
     let single = asks("cp big/0 copy", &project_path, &project_path);
     assert!(!single.iter().any(|ask| ask.unreadable), "{single:?}");
+
+    // A genuine link-resolution error must still ask even when the next
+    // source exceeds the budget.
+    std::os::unix::fs::symlink("loop", project_path.join("loop")).unwrap();
+    let mixed = asks("cp -a loop big copy", &project_path, &project_path);
+    assert!(
+        mixed
+            .iter()
+            .any(|ask| ask.unreadable && !ask.copy_budget_only),
+        "{mixed:?}"
+    );
 }
 
 #[test]

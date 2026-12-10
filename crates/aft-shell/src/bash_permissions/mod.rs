@@ -24,6 +24,7 @@ mod copy_options;
 mod created_links;
 mod executable_case;
 mod function_scope;
+mod git_repository;
 mod glob_matches;
 mod heredoc;
 mod heredoc_args;
@@ -112,6 +113,10 @@ pub struct PermissionAsk {
     /// unknown commands, not a match against each shell permission rule.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unreadable: bool,
+    /// The only reason for this unreadable ask is the copy-tree scan budget.
+    /// Local shells allowed to leave the project can omit budget-only asks.
+    #[serde(skip)]
+    pub copy_budget_only: bool,
     /// Actual command targets, before an optional parent-folder scope is
     /// offered. Retry coverage must not depend on whether that probe succeeded.
     #[serde(skip)]

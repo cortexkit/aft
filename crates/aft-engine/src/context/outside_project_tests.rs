@@ -342,6 +342,7 @@ fn refuse_applies_to_shells_that_keep_their_outside_asks() {
         always: vec![pattern],
         reason: None,
         unreadable: false,
+        copy_budget_only: false,
         targets: vec![AccessGrant {
             path: f.target.clone(),
             kind: GrantKind::File,
@@ -436,4 +437,98 @@ fn outside_project_still_checks_known_writes_on_an_unreadable_shell_line() {
     assert!(asks.iter().flat_map(|ask| &ask.targets).any(|grant| {
         grant.path == target && grant.operation == access_policy::AccessOperation::Write
     }));
+}
+
+#[cfg(unix)]
+#[test]
+fn outside_project_drops_only_copy_budget_asks_for_local_allow() {
+    let f = Fixture::new();
+    let _temp = access_policy::temp::override_roots_for_test(Vec::new());
+    let _route = access_policy::ask_route_guard(Some(consent()));
+    let root = f.target.with_file_name("project");
+    let tree = root.join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    for index in 0..10_000 {
+        std::fs::write(tree.join(index.to_string()), "").unwrap();
+    }
+    let scan = |line| aft_shell::bash_permissions::scan::scan_with_project_root(line, &root, &root);
+    for (setting, local_shell, keep) in [
+        (OutsideProject::Allow, true, false),
+        (OutsideProject::Allow, false, true),
+        (OutsideProject::Ask, true, true),
+        (OutsideProject::Refuse, true, true),
+    ] {
+        f.set(setting);
+        let line = "cp -a tree copy";
+        let mut asks = scan(line);
+        f.ctx
+            .filter_bash_outside_asks("outside", &mut asks, local_shell)
+            .unwrap();
+        assert_eq!(
+            asks.iter().any(|ask| ask.unreadable),
+            keep,
+            "{setting:?} {local_shell}: {asks:?}"
+        );
+        assert!(asks.iter().any(|ask| ask.patterns == [line]));
+    }
+
+    std::os::unix::fs::symlink("loop", root.join("loop")).unwrap();
+    f.set(OutsideProject::Allow);
+    let mut asks = scan("cp -a loop tree copy");
+    f.ctx
+        .filter_bash_outside_asks("outside", &mut asks, true)
+        .unwrap();
+    assert!(asks.iter().any(|ask| ask.unreadable));
+}
+
+#[cfg(unix)]
+#[test]
+fn outside_project_read_grant_does_not_cover_working_directory_writes() {
+    use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
+
+    let f = Fixture::new();
+    let _temp = access_policy::temp::override_roots_for_test(Vec::new());
+    let _route = access_policy::ask_route_guard(Some(consent()));
+    let root = f.target.with_file_name("project");
+    let other = f.target.with_file_name("other");
+    std::fs::create_dir(&other).unwrap();
+    let db = crate::db::open(&f.ctx.storage_dir().join("aft.db")).unwrap();
+    let key = ScopeKey {
+        owner: "test-owner".into(),
+        scope_ref: "head".into(),
+        epoch: 1,
+    };
+    access_grants::register_scope(&db, &key, None, &f.ctx.config()).unwrap();
+    access_grants::insert(
+        &db,
+        &key,
+        &AccessGrant {
+            path: other.canonicalize().unwrap(),
+            kind: GrantKind::Subtree,
+            operation: AccessOperation::Read,
+        },
+    )
+    .unwrap();
+    f.ctx.set_db(Arc::new(Mutex::new(db)));
+    let _scope = access_policy::scope_guard(Some(key));
+    f.set(OutsideProject::Refuse);
+    let check = |line| {
+        let mut asks =
+            aft_shell::bash_permissions::scan::scan_with_project_root(line, &root, &root);
+        f.ctx.filter_bash_outside_asks("outside", &mut asks, true)
+    };
+    check("cd ../other && cat f").unwrap();
+    for line in [
+        "cd ../other && cat f && > w",
+        "cd ../other && git diff",
+        "git -C ../other log -1",
+        "git --git-dir=../other status",
+        "git --work-tree ../other status",
+    ] {
+        assert_eq!(
+            check(line).unwrap_err().data["code"],
+            "path_outside_root",
+            "{line}"
+        );
+    }
 }
