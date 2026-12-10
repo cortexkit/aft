@@ -1627,7 +1627,8 @@ fn catalog_advertises_operations(
     required_operations: &[&str],
 ) -> bool {
     entries.iter().any(|entry| {
-        entry.module_id == SYNAPSE_MODULE_ID
+        entry.is_running()
+            && entry.module_id == SYNAPSE_MODULE_ID
             && entry.roles.iter().any(|role| {
                 matches!(
                     role,

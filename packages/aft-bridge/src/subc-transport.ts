@@ -3834,7 +3834,8 @@ export class SubcTransportPool implements AftTransportPool {
    * catalog.list round trip is sent on the same connection; the client is dropped
    * only when that probe fails with socket death, or goes unanswered for the
    * probe window while no other reply arrived on the connection either. Any
-   * reply, including a refusal, keeps the client.
+   * reply, including an empty catalog or a refusal, keeps the client. Module
+   * entries are not used to decide whether the connection is alive.
    */
   private probeClientLiveness(client: SubcClientLike, suspicion: ClientDropCause): void {
     if (this.livenessProbe || this.client !== client) return;
