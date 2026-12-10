@@ -585,10 +585,35 @@ fn scan_at_depth(
 
             // Links inside a tree the command copies lead where the copies
             // will lead, so those places count as written.
+            let tar_reader = if super::copied_links::tar::is_tar(head)
+                && node
+                    .parent()
+                    .is_some_and(|parent| parent.kind() == "pipeline")
+            {
+                node.next_named_sibling()
+                    .filter(|next| next.kind() == "command")
+                    .filter(|&next| {
+                        readable.head(next).is_some_and(|name| {
+                            super::copied_links::tar::is_tar(&program_name(basename(name), names))
+                        })
+                    })
+                    .map(|next| {
+                        command_parts(source, next)
+                            .into_iter()
+                            .skip(1)
+                            .map(|part| part.text)
+                            .collect::<Vec<_>>()
+                    })
+            } else {
+                None
+            };
             let mut links = Vec::new();
             let result = super::copied_links::link_targets(
-                head,
-                &tokens[1..],
+                super::copied_links::Command {
+                    head,
+                    args: &tokens[1..],
+                    tar_reader: tar_reader.as_deref(),
+                },
                 scan_cwd.as_deref(),
                 &mut copy_budget,
                 &mut links,
@@ -599,7 +624,7 @@ fn scan_at_depth(
                         PathArgTarget::RelativeToUnknown => Err(()),
                         PathArgTarget::Dynamic | PathArgTarget::None => Ok(None),
                     },
-                    names_link: &names_symbolic_link,
+                    link_path: &symbolic_link_path,
                 },
             );
             for link in links {
@@ -2169,25 +2194,29 @@ fn resolve_through_links(path: &Path) -> PathBuf {
 /// Whether the word, as the shell passes it to the program, names a
 /// symbolic link itself rather than the file the link leads to.
 fn names_symbolic_link(arg: &str, cwd: Option<&Path>) -> bool {
+    symbolic_link_path(arg, cwd).is_some()
+}
+
+fn symbolic_link_path(arg: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     let unquoted = unquote(arg);
     let text = if unquoted_tilde_prefix(arg) {
         expand_tilde_prefix(&unquoted)
     } else {
         Some(unquoted)
     };
-    let Some(text) = text.map(|text| home(&text, cwd)) else {
-        return false;
-    };
+    let text = home(&text?, cwd);
     if dynamic(&text) {
-        return false;
+        return None;
     }
     let path = Path::new(&text);
     let path = match cwd {
         _ if path.is_absolute() => path.to_owned(),
         Some(cwd) => cwd.join(path),
-        None => return false,
+        None => return None,
     };
-    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink())
+    std::fs::symlink_metadata(&path)
+        .is_ok_and(|metadata| metadata.is_symlink())
+        .then_some(path)
 }
 
 /// Remove shell quotes from one word, including words built from several

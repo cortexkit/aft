@@ -369,6 +369,7 @@ fn relative_links_are_checked_at_their_copied_locations() {
     // the system temp folder, where the scanner does not ask about writes.
     std::os::unix::fs::symlink(&outside, workspace.join("victim")).unwrap();
     std::os::unix::fs::symlink("../../victim", sub.join("link")).unwrap();
+    std::fs::create_dir(project.join("existing")).unwrap();
 
     for (command, escapes) in [
         ("cp -a nested/sub copy; printf x > copy/link", true),
@@ -381,8 +382,8 @@ fn relative_links_are_checked_at_their_copied_locations() {
         ("rsync -a nested/sub/ existing", true),
         ("ditto nested/sub existing", true),
         ("tar -C nested -cf - sub | tar -xf - -C .", true),
+        ("tar -C nested -C sub -cf - . | tar -xf - -C existing", true),
     ] {
-        std::fs::create_dir_all(project.join("existing")).unwrap();
         let found = targets(command, &project, &project);
         let expected = escapes.then(|| (outside.clone(), Write));
         assert_eq!(found, expected.into_iter().collect::<Vec<_>>(), "{command}");
@@ -399,7 +400,11 @@ fn unknown_copy_destinations_keep_known_link_targets() {
     let absolute = outside().join("aft-absolute-copy-link");
     std::os::unix::fs::symlink(&absolute, tree.join("absolute")).unwrap();
 
-    for command in [r#"cp -a tree "$dest""#, "tar -C tree -cf a.tar ."] {
+    for command in [
+        r#"cp -a tree "$dest""#,
+        "tar -C tree -cf a.tar .",
+        r#"tar -C tree -cf - . | tar -xf - -C "$dest""#,
+    ] {
         let found = asks(command, &project, &project);
         assert!(
             found.iter().any(|ask| ask.unreadable),
