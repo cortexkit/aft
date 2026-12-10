@@ -25,3 +25,20 @@ pub(super) fn without_generics(query: &str) -> Option<String> {
     }
     Some(name)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::without_generics;
+
+    #[test]
+    fn keeps_members_after_shifts_in_generic_arguments() {
+        for (query, expected) in [
+            ("Buffer<{ N << 2 }>::run()", "Buffer::run()"),
+            ("Buffer<{ N >> 1 }>::run()", "Buffer::run()"),
+            ("Foo<(1 << 2)>::bar", "Foo::bar"),
+            ("std::array<int, (N >> 1)>::size", "std::array::size"),
+        ] {
+            assert_eq!(without_generics(query).as_deref(), Some(expected), "{query}");
+        }
+    }
+}
