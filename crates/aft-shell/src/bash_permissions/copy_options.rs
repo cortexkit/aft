@@ -379,6 +379,8 @@ pub(super) struct Reading {
     /// The `-t` (`--target-directory`) folder; `None` inside when the word
     /// has an expansion.
     pub(super) folder: Option<Option<String>>,
+    /// The reference directories rsync hardlinks files from.
+    pub(super) link_destinations: Vec<Option<String>>,
     /// The operands; `None` for a word with an expansion.
     pub(super) operands: Vec<Option<String>>,
 }
@@ -469,6 +471,8 @@ fn read(spec: &Spec, words: &[Option<String>], permute: bool, bsd: bool) -> Opti
             };
             if full == "target-directory" && !bsd {
                 reading.folder = given;
+            } else if full == "link-dest" {
+                reading.link_destinations.extend(given);
             }
             reading.options.push(format!("--{full}"));
             continue;

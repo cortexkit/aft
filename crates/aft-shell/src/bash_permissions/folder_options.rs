@@ -593,35 +593,54 @@ fn git_operands(
     let mut options = true;
     while let Some(raw) = words.get(index) {
         index += 1;
-        let Some(word) = decode_literal_word(raw) else {
-            out.push(FolderWord::Unknown);
-            continue;
-        };
-        if !options || !word.starts_with('-') || word == "-" {
-            out.push(FolderWord::Raw((*raw).to_owned()));
+        let decoded = decode_literal_word(raw);
+        let literal = decoded.is_some();
+        let word = decoded.as_deref().unwrap_or_else(|| literal_start(raw));
+        if !options || (literal && word == "-") || (!word.is_empty() && !word.starts_with('-')) {
+            out.push(if literal {
+                FolderWord::Raw((*raw).to_owned())
+            } else {
+                FolderWord::Unknown
+            });
             continue;
         }
-        if word == "--" {
+        if literal && word == "--" {
             options = false;
+        } else if let Some((name, _)) = word.strip_prefix("--").and_then(|s| s.split_once('=')) {
+            // After a fixed `--name=`, the value belongs to this word,
+            // even if the scanner can't read the value itself.
+            if !name.is_empty() && "separate-git-dir".starts_with(name) {
+                let spec = Spec {
+                    long: &["separate-git-dir"],
+                    abbreviate: true,
+                    ..Spec::default()
+                };
+                if let Found::Attached(value) = read_word(&spec, raw) {
+                    separate.push(value);
+                }
+            }
+        } else if !literal {
+            // An expansion may change which option this is, or leave a
+            // value-taking short option with no attached value. The later
+            // operands then have no fixed positions.
+            if !word
+                .strip_prefix('-')
+                .filter(|_| !word.starts_with("--"))
+                .and_then(git_short_value)
+                .is_some_and(|rest| !rest.is_empty())
+            {
+                return (vec![FolderWord::Unknown], separate);
+            }
         } else if word == "--separate-git-dir" {
             if let Some(dir) = words.get(index) {
                 separate.push(FolderWord::Raw((*dir).to_owned()));
                 index += 1;
             }
-        } else if let Some(dir) = word.strip_prefix("--separate-git-dir=") {
-            separate.push(FolderWord::Raw(super::indirect::quote(dir)));
         } else if let Some(letters) = word.strip_prefix('-').filter(|_| !word.starts_with("--")) {
-            // Git reads a cluster such as `-qb NAME` letter by letter: a
-            // letter that takes a value takes the rest of the word
-            // (`-bdoc`), and the next word only when nothing follows it.
-            if letters
-                .char_indices()
-                .find(|(_, letter)| "bBocuj".contains(*letter))
-                .is_some_and(|(at, _)| at + 1 == letters.len())
-            {
+            if git_short_value(letters) == Some("") {
                 index += 1;
             }
-        } else if GIT_OPERAND_VALUES.contains(&word.as_str()) {
+        } else if GIT_OPERAND_VALUES.contains(&word) {
             index += 1;
         }
     }
@@ -632,6 +651,13 @@ fn git_operands(
         .map(|(_, operand)| operand)
         .collect();
     (out, separate)
+}
+
+/// In a cluster like `-qbdoc`, the first letter that takes a value takes
+/// the rest of the word. With no remainder (`-qb`), it takes the next word.
+fn git_short_value(letters: &str) -> Option<&str> {
+    let at = letters.find(['b', 'B', 'o', 'c', 'u', 'j'])?;
+    Some(&letters[at + 1..])
 }
 
 #[cfg(test)]
@@ -737,6 +763,33 @@ mod tests {
         ];
         for (words, folder) in cases {
             assert_eq!(folders("git", words), [folder], "{words:?}");
+        }
+    }
+
+    #[test]
+    fn git_options_with_expansions_keep_known_operand_positions() {
+        for option in ["--branch=\"$B\"", "--origin=${O:-up}", "-qbmain\"$B\""] {
+            assert_eq!(folders("git", &["clone", option, ".", "../c"]), ["../c"]);
+        }
+        assert_eq!(
+            folders("git", &["clone", "--branch", "\"$B\"", ".", "../c"]),
+            ["../c"]
+        );
+        assert_eq!(
+            folders(
+                "git",
+                &[
+                    "clone",
+                    "--branch=\"$B\"",
+                    "--separate-git-dir=\"$D\"",
+                    ".",
+                    "c"
+                ]
+            ),
+            ["c", "\"$D\""]
+        );
+        for option in ["--bran\"$X\"", "\"$OPT\"", "-qb\"$B\""] {
+            assert_eq!(folders("git", &["clone", option, ".", "../c"]), ["?"]);
         }
     }
 

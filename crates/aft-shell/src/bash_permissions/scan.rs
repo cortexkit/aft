@@ -484,24 +484,16 @@ fn scan_at_depth(
         let mut unknown = false;
         if let Some(project_root) = local_project {
             for (statement, _) in super::redirect_args::compound_statements(root) {
-                let mut cursor = statement.walk();
-                for redirect in statement.children_by_field_name("redirect", &mut cursor) {
-                    collect_redirection_targets_from_node(
-                        source,
-                        redirect,
-                        scan_cwd.as_deref(),
-                        &mut |target| {
-                            push_redirect_target(
-                                &mut asks,
-                                &mut seen,
-                                project_root,
-                                read_exemption,
-                                &mut unknown,
-                                target,
-                            )
-                        },
-                    );
-                }
+                collect_statement_redirects(source, statement, scan_cwd.as_deref(), |target| {
+                    push_redirect_target(
+                        &mut asks,
+                        &mut seen,
+                        project_root,
+                        read_exemption,
+                        &mut unknown,
+                        target,
+                    )
+                });
             }
         }
         asks.push(parse_failed_ask(unknown));
@@ -595,19 +587,16 @@ fn scan_at_depth(
         let Some(project_root) = local_project else {
             return;
         };
-        let mut cursor = statement.walk();
-        for redirect in statement.children_by_field_name("redirect", &mut cursor) {
-            collect_redirection_targets_from_node(source, redirect, scan_cwd, &mut |target| {
-                push_redirect_target(
-                    asks,
-                    seen,
-                    project_root,
-                    read_exemption,
-                    unknown_cwd,
-                    target,
-                )
-            });
-        }
+        collect_statement_redirects(source, statement, scan_cwd, |target| {
+            push_redirect_target(
+                asks,
+                seen,
+                project_root,
+                read_exemption,
+                unknown_cwd,
+                target,
+            )
+        });
     };
     // What the command before may have changed, noted once the scan has
     // read it (and before the next command is checked).
@@ -2565,6 +2554,22 @@ fn is_last_named_child(parent: Node<'_>, child: Node<'_>) -> bool {
         .checked_sub(1)
         .and_then(|last| parent.named_child(last as u32))
         .is_some_and(|last| last.id() == child.id())
+}
+
+fn collect_statement_redirects(
+    source: &str,
+    statement: Node<'_>,
+    cwd: Option<&Path>,
+    mut on_target: impl FnMut(RedirectTarget),
+) {
+    if statement.kind() == "file_redirect" {
+        collect_redirection_targets_from_node(source, statement, cwd, &mut on_target);
+    } else {
+        let mut cursor = statement.walk();
+        for redirect in statement.children_by_field_name("redirect", &mut cursor) {
+            collect_redirection_targets_from_node(source, redirect, cwd, &mut on_target);
+        }
+    }
 }
 
 fn collect_redirection_targets_from_node(

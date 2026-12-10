@@ -16,10 +16,16 @@ pub(super) fn output_paths(head: &str, words: &[&str]) -> Vec<FolderWord> {
     match head {
         "rsync" => rsync(words),
         "tar" | "bsdtar" | "gtar" => tar_archive(words),
-        // `zip ARCHIVE FILES…`: the archive is the first operand, and
-        // `-O FILE` writes another one. Every operand is checked, as for
-        // `cp`.
-        "zip" | "tee" => operands(words),
+        // Check the archive and files, plus any separately named output archive.
+        "zip" => operands(
+            words,
+            Some(&Spec {
+                short: "O",
+                long: &["out", "output-file"],
+                ..Spec::default()
+            }),
+        ),
+        "tee" => operands(words, None),
         "7z" | "7za" | "7zr" | "7zz" => seven_zip(words),
         "cmake" => cmake(words),
         "curl" => curl(words),
@@ -36,12 +42,30 @@ pub(super) fn output_paths(head: &str, words: &[&str]) -> Vec<FolderWord> {
     }
 }
 
-/// Every word read as a file name: each one not spelled as an option, and
-/// each one after `--`. A word with an expansion counts as a name.
-fn operands(words: &[&str]) -> Vec<FolderWord> {
+/// File operands and the values of any output options. Unless an option
+/// consumes it, a word with an expansion counts as a file name.
+fn operands(words: &[&str], spec: Option<&Spec>) -> Vec<FolderWord> {
     let mut out = Vec::new();
     let mut options = true;
-    for raw in words {
+    let mut words = words.iter();
+    while let Some(raw) = words.next() {
+        if let Some(spec) = spec.filter(|_| options) {
+            match read_word(spec, raw) {
+                Found::Attached(value) => {
+                    out.push(value);
+                    continue;
+                }
+                Found::Next => {
+                    out.extend(
+                        words
+                            .next()
+                            .map(|value| FolderWord::Raw((*value).to_owned())),
+                    );
+                    continue;
+                }
+                _ => {}
+            }
+        }
         match decode_literal_word(raw) {
             Some(word) if options && word == "--" => options = false,
             Some(word) if options && word.starts_with('-') && word != "-" => {}
@@ -52,7 +76,8 @@ fn operands(words: &[&str]) -> Vec<FolderWord> {
 }
 
 /// Where `rsync` copies to, in every way it may read its words (see
-/// `copy_options`). A remote `host:path` destination isn't local.
+/// `copy_options`), and the directories it updates by hardlinking from
+/// them. A remote `host:path` destination isn't local.
 fn rsync(words: &[&str]) -> Vec<FolderWord> {
     let decoded: Vec<Option<String>> = words.iter().map(|word| decode_literal_word(word)).collect();
     let Some(readings) = super::super::copy_options::readings("rsync", &decoded) else {
@@ -69,7 +94,20 @@ fn rsync(words: &[&str]) -> Vec<FolderWord> {
                 if text
                     .split_once(':')
                     .is_some_and(|(host, _)| !host.contains('/')) => {}
-            Some(text) => out.push(FolderWord::Raw(super::super::indirect::quote(text))),
+            Some(text) => {
+                let destination = FolderWord::Raw(super::super::indirect::quote(text));
+                // Rsync reads a relative link-dest from its destination.
+                for dir in &reading.link_destinations {
+                    out.push(match dir {
+                        Some(dir) => join(
+                            Some(destination.clone()),
+                            FolderWord::Raw(super::super::indirect::quote(dir)),
+                        ),
+                        None => FolderWord::Unknown,
+                    });
+                }
+                out.push(destination);
+            }
         }
     }
     out
@@ -135,15 +173,17 @@ fn tar_archive(words: &[&str]) -> Vec<FolderWord> {
 
 /// `7z COMMAND [SWITCHES] ARCHIVE [FILES]`: the `-o` folder an extraction
 /// fills, the `-w` working folder, and the archive of a command that
-/// writes it (`a`, `u`, `d`, `rn`). Switch values are attached.
+/// writes it (`a`, `u`, `d`, `rn`). Switch names ignore case and values
+/// are attached. `-sdel` deletes the sources after archiving them.
 fn seven_zip(words: &[&str]) -> Vec<FolderWord> {
     let spec = Spec {
-        short: "ow",
+        short: "oOwW",
         ..Spec::default()
     };
     let mut out = Vec::new();
     let mut operands = Vec::new();
     let mut options = true;
+    let mut deletes_sources = false;
     for raw in words {
         let decoded = decode_literal_word(raw);
         if options && decoded.as_deref() == Some("--") {
@@ -152,6 +192,7 @@ fn seven_zip(words: &[&str]) -> Vec<FolderWord> {
         }
         let text = decoded.as_deref().unwrap_or_else(|| literal_start(raw));
         if options && text.starts_with('-') && text != "-" {
+            deletes_sources |= text.eq_ignore_ascii_case("-sdel");
             if let Found::Attached(value) = read_word(&spec, raw) {
                 out.push(value);
             }
@@ -174,6 +215,16 @@ fn seven_zip(words: &[&str]) -> Vec<FolderWord> {
             );
         }
         _ => {}
+    }
+    if deletes_sources {
+        out.extend(operands.into_iter().skip(2).map(|source| {
+            if decode_literal_word(source).is_some_and(|text| text.starts_with('@')) {
+                // A list file names the sources; the scan doesn't read it.
+                FolderWord::Unknown
+            } else {
+                FolderWord::Raw(source.to_owned())
+            }
+        }));
     }
     out
 }
@@ -201,6 +252,17 @@ fn cmake(words: &[&str]) -> Vec<FolderWord> {
         };
         return match decode_literal_word(tool).as_deref() {
             None => vec![FolderWord::Unknown],
+            // A symlink stores the target as text; only the link path is
+            // written. A hardlink also changes the source's link count.
+            Some("create_symlink") => words
+                .get(at + 3)
+                .map(|link| FolderWord::Raw((*link).to_owned()))
+                .into_iter()
+                .collect(),
+            Some("create_hardlink") => words[at + 2..]
+                .iter()
+                .map(|word| FolderWord::Raw((*word).to_owned()))
+                .collect(),
             Some(
                 "copy"
                 | "copy_if_different"
@@ -215,10 +277,8 @@ fn cmake(words: &[&str]) -> Vec<FolderWord> {
                 | "remove"
                 | "remove_directory"
                 | "rm"
-                | "tar"
-                | "create_symlink"
-                | "create_hardlink",
-            ) => operands(&words[at + 2..]),
+                | "tar",
+            ) => operands(&words[at + 2..], None),
             Some(_) => Vec::new(),
         };
     }
@@ -493,5 +553,54 @@ mod tests {
         for (head, words, expected) in cases {
             assert_eq!(paths(head, words), *expected, "{head} {words:?}");
         }
+    }
+
+    #[test]
+    fn archive_options_name_extra_outputs_and_deleted_sources() {
+        assert_eq!(paths("7z", &["x", "-O../o", "a.7z"]), ["../o"]);
+        assert_eq!(paths("7z", &["x", "-O\"$D\"", "a.7z"]), ["\"$D\""]);
+        assert_eq!(
+            paths("7z", &["a", "-SdEl", "n.7z", "../o/f"]),
+            ["n.7z", "../o/f"]
+        );
+        assert_eq!(
+            paths("7z", &["a", "-sdel", "--", "n.7z", "../o/f"]),
+            ["n.7z", "../o/f"]
+        );
+        assert_eq!(
+            paths("7z", &["a", "--", "n.7z", "-sdel", "../o/f"]),
+            ["n.7z"]
+        );
+        for words in [
+            ["-O../o/a.zip", "a.zip", "f"].as_slice(),
+            ["--output-file=../o/a.zip", "a.zip", "f"].as_slice(),
+            ["--output-file", "../o/a.zip", "a.zip", "f"].as_slice(),
+        ] {
+            assert_eq!(paths("zip", words), ["../o/a.zip", "a.zip", "f"]);
+        }
+        assert_eq!(
+            paths("zip", &["-O\"$PWD/../o\"/a.zip", "a.zip", "f"]),
+            ["\"$PWD/../o\"/a.zip", "a.zip", "f"]
+        );
+    }
+
+    #[test]
+    fn rsync_link_dest_is_written_and_copy_dest_is_not() {
+        assert_eq!(
+            paths("rsync", &["--link-dest=../../o", "f", "dest/"]),
+            ["dest/ | ../../o", "dest/"]
+        );
+        assert_eq!(
+            paths("rsync", &["--link-dest", "../../o", "f", "dest/"]),
+            ["dest/ | ../../o", "dest/"]
+        );
+        assert_eq!(
+            paths("rsync", &["--copy-dest=../../o", "f", "dest/"]),
+            ["dest/"]
+        );
+        assert_eq!(
+            paths("rsync", &["--compare-dest=../../o", "f", "dest/"]),
+            ["dest/"]
+        );
     }
 }

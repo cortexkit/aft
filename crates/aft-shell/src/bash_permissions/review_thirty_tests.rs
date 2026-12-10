@@ -3,10 +3,8 @@
 //! output option, and redirects with no command (`true; > w`) or on an
 //! arithmetic or `[[ … ]]` command alone.
 //!
-//! Each row that expects an ask was run with bash 5.2 (Linux, GNU tools)
-//! and `/bin/bash` 3.2 (macOS, BSD tools) from a real `workspace/project`,
-//! and bash wrote something outside the project. Before these tests the
-//! scan read each of them as understood and inside.
+//! The fixtures make a real `workspace/project` so relative writes and
+//! reads can be checked against a sibling folder without running the commands.
 
 #![cfg(unix)]
 
@@ -283,6 +281,63 @@ fn redirects_without_a_simple_command_name_their_targets() {
     let unknown = [("arith", "(( 1 )) > ~+/w")];
     let wrong = failures(&unknown, &scan, |asks| {
         asks.iter().any(|ask| ask.unreadable)
+    });
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_lone_redirect_in_a_substitution_names_its_target() {
+    let (_temp, project) = layout();
+    let scan = scan_in(&project);
+    let rows = [
+        ("write", "x=$(> ../other/w)"),
+        ("read", "x=$(< ../other/secret)"),
+        ("backticks", "x=`> ../other/w`"),
+        ("process-read", ": <(< ../other/secret)"),
+        ("process-write", ": >(> ../other/w)"),
+        ("loop", "for i in $(<../other/secret); do :; done"),
+        ("test", "[[ -n $(<../other/secret) ]]"),
+        ("after-cd", "cd sub && x=$(>../../other/w)"),
+        ("function", "f() { x=$(>../other/w); }; f"),
+    ];
+    let wrong = failures(&rows, &scan, |asks| {
+        folder_asks(asks).any(|p| p.starts_with(project.with_file_name("other")))
+    });
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // Where the grammar can't read a substitution, it must still ask.
+    let nested = [
+        ("arithmetic", "(( $(< ../other/secret) ))"),
+        ("parameter", "x=${y:-$(> ../other/w)}"),
+    ];
+    let wrong = failures(&nested, &scan, asks_for_other(&project));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    let inside = [("inside after cd", "cd sub && x=$(> ../w)")];
+    let wrong = failures(&inside, &scan, reads_inside);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn link_creation_checks_the_link_and_only_hardlinks_check_the_source() {
+    let (_temp, project) = layout();
+    let scan = scan_in(&project);
+    let symlink = "cmake -E create_symlink ../other lib";
+    let asks = scan(symlink);
+    assert!(reads_inside(&asks), "{asks:?}");
+    let rows = [
+        (
+            "symlink outside",
+            "cmake -E create_symlink sub ../other/lib",
+        ),
+        ("hardlink source", "cmake -E create_hardlink ../other/f lib"),
+        (
+            "later use",
+            "cmake -E create_symlink ../other lib && rm lib/f",
+        ),
+    ];
+    let wrong = failures(&rows, &scan, |asks| {
+        folder_asks(asks).any(|p| p.starts_with(project.with_file_name("other")))
     });
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

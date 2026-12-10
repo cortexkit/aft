@@ -109,7 +109,7 @@ pub(super) fn orphaned(root: Node<'_>) -> bool {
 
 /// Redirects on a compound command, such as `( echo a ) > ~/x`,
 /// `{ …; } > f` or `while …; done < list`, and redirects with no command
-/// at all (`true; > ~/x`, `cat f | > w`). No simple command owns them, so
+/// at all (`true; > ~/x`, `cat f | > w`, `x=$(< f)`). No simple command owns them, so
 /// [`owned`] never returns them, yet bash opens them before the compound
 /// command runs, or, for a redirect with no command, where it stands in the
 /// line. Returns each such statement with the node its redirects apply to
@@ -127,6 +127,17 @@ pub(super) fn compound_statements(root: Node<'_>) -> Vec<(Node<'_>, Node<'_>)> {
             if let Some(subject) = subject(node).filter(|subject| !is_function(*subject)) {
                 out.push((node, subject));
             }
+        } else if node.kind() == "file_redirect"
+            && node.parent().is_some_and(|parent| {
+                matches!(
+                    parent.kind(),
+                    "command_substitution" | "process_substitution"
+                )
+            })
+        {
+            // The grammar puts a substitution's lone redirect directly
+            // under the substitution, without a redirected statement.
+            out.push((node, node));
         }
         let mut cursor = node.walk();
         stack.extend(node.children(&mut cursor));
