@@ -210,13 +210,12 @@ fn windows_job_assignment_refusal_releases_command_for_taskkill_fallback() {
     use super::super::memory_limit::windows::REFUSE_ASSIGNMENT;
     let dir = tempfile::tempdir().unwrap();
     let registry = BgTaskRegistry::default();
+    // Let the PID-file helpers finish before asking taskkill to walk the tree.
+    // A loop spawning short-lived sleeps can lose one between enumeration and
+    // termination, so it doesn't reliably exercise a successful taskkill.
+    let command = format!("{DESCENDANT}; printf ready > ready; wait \"$child\"");
     REFUSE_ASSIGNMENT.with(|refuse| refuse.set(true));
-    let id = spawn(
-        &registry,
-        dir.path(),
-        "printf ready > ready; while [ ! -f release ]; do sleep 0.1; done",
-        false,
-    );
+    let id = spawn(&registry, dir.path(), &command, false);
     REFUSE_ASSIGNMENT.with(|refuse| refuse.set(false));
     let task = registry.task(&id).unwrap();
     assert!(task.windows_job.is_none());
@@ -229,11 +228,23 @@ fn windows_job_assignment_refusal_releases_command_for_taskkill_fallback() {
         );
         std::thread::sleep(Duration::from_millis(25));
     }
+    let sleep = Process::open(wait_pid(&dir.path().join("child-pid")));
+    sleep.assert_sleep();
     let killed = registry.kill(&id, SESSION).unwrap();
-    assert_eq!(killed.info.status, BgTaskStatus::Killed);
-    assert_eq!(root.wait(2_000), WAIT_OBJECT_0);
+    let root_exited = root.wait(PROCESS_EXIT_WAIT_MS);
     // Also let any child missed by taskkill stop without waiting for the watchdog.
     std::fs::write(dir.path().join("release"), b"").unwrap();
+    assert_eq!(root_exited, WAIT_OBJECT_0);
+    // Without a Job Object, Windows can't confirm the whole tree stopped.
+    assert_eq!(
+        killed.info.status,
+        BgTaskStatus::FateUnknown,
+        "taskkill fallback: {:?}",
+        killed.info.status_reason
+    );
+    let note = "killed; Windows did not confirm that every process the command started has stopped, so some may still be running";
+    assert_eq!(killed.info.status_reason.as_deref(), Some(note));
+    assert_eq!(killed.kill_state_warning.as_deref(), Some(note));
 }
 
 #[test]
