@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::path::Path;
 
 use super::scan::{expanded_text, literal_path_target, PathArgTarget};
-use crate::bash_parse::decode_literal_word;
+use crate::bash_parse::{decode_literal_prefix, decode_literal_word};
 
 /// Report the repository and work tree selected by an invocation. Git may run
 /// programs from repository configuration even for nominal reads. Return true
@@ -34,7 +34,19 @@ pub(super) fn targets(args: &[&str], cwd: Option<&Path>, mut report: impl FnMut(
             return false;
         };
         let literal = decode_literal_word(raw);
-        let option = literal.as_deref().unwrap_or(raw);
+        let prefix;
+        let option = if let Some(literal) = literal.as_deref() {
+            literal
+        } else {
+            // An attached value can expand inside a quote that starts before
+            // the option, as in "--git-dir=$PWD/.git".
+            prefix = decode_literal_prefix(raw);
+            if prefix.starts_with("--git-dir=") || prefix.starts_with("--work-tree=") {
+                &prefix
+            } else {
+                raw
+            }
+        };
         match option {
             "-C" => {
                 let dir = args.next().and_then(shell_word);

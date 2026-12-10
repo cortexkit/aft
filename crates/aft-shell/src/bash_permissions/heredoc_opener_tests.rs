@@ -295,10 +295,13 @@ fn heredoc_redirect_placement_matrix_preserves_shell_and_path_rules() {
                                 .into_iter()
                                 .filter(|(redirect, _)| redirects.contains(redirect))
                                 .map(|(_, file)| (cwd.join(file), AccessOperation::Write))
-                                // Python may write in its working folder; cat only reads.
+                                 // Python and relative output redirects can both write
+                                 // in the working folder, even when cat only reads.
                                 .chain([(
                                     cwd.clone(),
-                                    if head.starts_with("python3") {
+                                     if head.starts_with("python3")
+                                         || redirects.iter().any(|r| matches!(*r, ">out.txt" | ">>log.txt"))
+                                     {
                                         AccessOperation::Write
                                     } else {
                                         AccessOperation::Read

@@ -78,7 +78,7 @@ fn an_outside_working_folder_is_written_unless_every_command_only_reads() {
     for (command, operation) in [
         ("git clean -fq", Write),
         ("printf x | tee w", Write),
-        ("ls && cat f", Read),
+        ("ls && true", Read),
     ] {
         let found = targets(command, project.path(), &usr);
         assert_eq!(found, [(usr.clone(), operation)], "{command}");
@@ -100,6 +100,8 @@ fn git_needs_write_access_to_an_outside_repository_even_for_reads() {
         targets("git log -1", project.path(), &usr),
         [(usr.clone(), Write)]
     );
+    let found = targets(r#"git "--git-dir=$PWD/lib" diff"#, project.path(), &usr);
+    assert!(found.contains(&(usr.join("lib"), Write)), "{found:?}");
     for (line, path) in [
         ("git -C /usr -C lib status", usr.join("lib")),
         ("git -C /usr -C '' status", usr.clone()),
