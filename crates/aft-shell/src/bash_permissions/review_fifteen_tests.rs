@@ -17,18 +17,29 @@ const NAMES: [ExecutableNames; 2] = [ExecutableNames::EXACT, ExecutableNames::WI
 
 #[test]
 fn comment_after_closing_test_or_group_word_is_unreadable() {
-    for line in [
-        "[ a ]#; :",
-        "[ a ]#|| :",
-        "[ a ]#& :",
-        "[ a ]#| :",
-        "[ a]# ] && :",
-        "[ -n a]# ] && :",
-        "[[ -n ]]# ]] && :",
-        "{ :; }#; :; }",
-        "{ :; }#\n:\n}",
-    ] {
+    for line in ["[[ -n ]]# ]] && :", "{ :; }#; :; }", "{ :; }#\n:\n}"] {
         assert_unreadable(line);
+    }
+}
+
+#[test]
+fn hash_glued_to_a_bracket_argument_does_not_hide_the_next_command() {
+    for (line, bracket) in [
+        ("[ a ]#; :", "[ a ]#"),
+        ("[ a ]#|| :", "[ a ]#"),
+        ("[ a ]#& :", "[ a ]#"),
+        ("[ a ]#| :", "[ a ]#"),
+        ("[ a]# ] && :", "[ a]# ]"),
+        ("[ -n a]# ] && :", "[ -n a]# ]"),
+    ] {
+        for names in NAMES {
+            in_launch_modes(line, BOTH, names, |asks| {
+                asks.iter().all(|ask| !ask.unreadable)
+                    && [bracket, ":"]
+                        .iter()
+                        .all(|&pattern| asks.iter().any(|ask| ask.patterns == [pattern]))
+            });
+        }
     }
 }
 
