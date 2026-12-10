@@ -357,6 +357,69 @@ fn links_inside_a_tree_copy_are_written_where_they_lead() {
 }
 
 #[test]
+fn relative_links_are_checked_at_their_copied_locations() {
+    let workspace = tempfile::tempdir().unwrap();
+    let workspace = workspace.path().canonicalize().unwrap();
+    let project = workspace.join("project");
+    let sub = project.join("nested/sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(project.join("victim"), "").unwrap();
+    let outside = outside().join("aft-copied-link-victim");
+    // Keep the copied link's target outside even when the workspace is under
+    // the system temp folder, where the scanner does not ask about writes.
+    std::os::unix::fs::symlink(&outside, workspace.join("victim")).unwrap();
+    std::os::unix::fs::symlink("../../victim", sub.join("link")).unwrap();
+
+    for (command, escapes) in [
+        ("cp -a nested/sub copy; printf x > copy/link", true),
+        ("rsync -a nested/sub new", true),
+        ("cp -a nested/sub existing", false),
+        ("cp -a nested/sub/. existing", true),
+        ("cp -a nested/sub/ existing", true),
+        ("cp -aT nested/sub existing", true),
+        ("rsync -a nested/sub existing", false),
+        ("rsync -a nested/sub/ existing", true),
+        ("ditto nested/sub existing", true),
+        ("tar -C nested -cf - sub | tar -xf - -C .", true),
+    ] {
+        std::fs::create_dir_all(project.join("existing")).unwrap();
+        let found = targets(command, &project, &project);
+        let expected = escapes.then(|| (outside.clone(), Write));
+        assert_eq!(found, expected.into_iter().collect::<Vec<_>>(), "{command}");
+    }
+}
+
+#[test]
+fn unknown_copy_destinations_keep_known_link_targets() {
+    let project = tempfile::tempdir().unwrap();
+    let project = project.path().canonicalize().unwrap();
+    let tree = project.join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    std::os::unix::fs::symlink("../inside", tree.join("relative")).unwrap();
+    let absolute = outside().join("aft-absolute-copy-link");
+    std::os::unix::fs::symlink(&absolute, tree.join("absolute")).unwrap();
+
+    for command in [r#"cp -a tree "$dest""#, "tar -C tree -cf a.tar ."] {
+        let found = asks(command, &project, &project);
+        assert!(
+            found.iter().any(|ask| ask.unreadable),
+            "{command}: {found:?}"
+        );
+        assert_eq!(
+            targets(command, &project, &project),
+            [(absolute.clone(), Write)]
+        );
+    }
+
+    // A link that stays in the archive's tree does not need to be rebased
+    // until the extraction folder is known.
+    std::fs::remove_file(tree.join("relative")).unwrap();
+    std::os::unix::fs::symlink("inside", tree.join("relative")).unwrap();
+    let found = asks("tar -C tree -cf a.tar .", &project, &project);
+    assert!(!found.iter().any(|ask| ask.unreadable), "{found:?}");
+}
+
+#[test]
 fn a_tree_copy_too_large_to_walk_is_read_as_unknown() {
     let project = tempfile::tempdir().unwrap();
     let project_path = project.path().canonicalize().unwrap();
