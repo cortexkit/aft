@@ -37,6 +37,29 @@ struct Budget {
 
 thread_local! {
     static BUDGET: RefCell<Option<Budget>> = const { RefCell::new(None) };
+    #[cfg(all(test, unix))]
+    static FROZEN_NOW: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+fn now() -> Instant {
+    #[cfg(all(test, unix))]
+    if let Some(now) = FROZEN_NOW.with(std::cell::Cell::get) {
+        return now;
+    }
+    Instant::now()
+}
+
+/// Freeze the listing clock on this thread so only the entry limits apply.
+#[cfg(all(test, unix))]
+pub(super) fn with_frozen_clock<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Instant>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FROZEN_NOW.set(self.0);
+        }
+    }
+    let _restore = Restore(FROZEN_NOW.replace(Some(now())));
+    run()
 }
 
 /// Runs one scan with a fresh listing budget shared by all its patterns. A
@@ -59,7 +82,7 @@ pub(super) fn with_scan_budget<T>(scan: impl FnOnce() -> T) -> T {
         }
         *budget = Some(Budget {
             entries: SCAN_ENTRIES,
-            deadline: Instant::now() + SCAN_DEADLINE,
+            deadline: now() + SCAN_DEADLINE,
             listed: HashMap::new(),
         });
         true
@@ -73,7 +96,7 @@ pub(super) fn with_scan_budget<T>(scan: impl FnOnce() -> T) -> T {
 /// is left of the scan's budget) or a folder can't be read for a reason
 /// other than not existing.
 pub(super) fn linked_matches(pattern: &Path) -> Option<Vec<PathBuf>> {
-    let started = Instant::now();
+    let started = now();
     let mut scan_left = usize::MAX;
     let mut deadline = started + DEADLINE;
     let budgeted = BUDGET.with(|budget| {
@@ -90,7 +113,7 @@ pub(super) fn linked_matches(pattern: &Path) -> Option<Vec<PathBuf>> {
             // The caller resolves every match again for this word, which
             // counts against the budget as on the first listing.
             let count = listed.as_ref().map_or(0, Vec::len);
-            if count > entries || Instant::now() > scan_deadline {
+            if count > entries || now() > scan_deadline {
                 return None;
             }
             BUDGET.with(|budget| {
@@ -129,7 +152,7 @@ fn list(
         if entry {
             entries += count;
         }
-        entries <= MAX_ENTRIES && *used <= scan_left && Instant::now() <= deadline
+        entries <= MAX_ENTRIES && *used <= scan_left && now() <= deadline
     };
     if !spend(0, false) {
         return None;
