@@ -1,0 +1,16 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs",
+    "crates/aft/tests/integration/outline_zoom_test.rs::outline_directory_and_array_match_real_structure_golden"
+  ],
+  "order_changes": {
+    "followup-census:910003": "In the page-zero-only replay, crates/aft/src/main.rs moves from rank 16 to 42; the scored paged order is unchanged.",
+    "followup-census:910006": "In the page-zero-only replay, crates/aft/src/main.rs moves from rank 13 to 40; the scored paged order is unchanged.",
+    "followup-census:910007": "In the page-zero-only replay, crates/aft/src/main.rs moves from rank 13 to 40; the scored paged order is unchanged.",
+    "followup-census:910009": "In the page-zero-only replay, crates/aft/src/main.rs moves from rank 13 to 40; the scored paged order is unchanged."
+  },
+  "note": "The shared parser is ranking-fenced: initialized JavaScript and TypeScript class fields change the indexed symbol and chunk inputs, but no ranking mechanism, query routing, or scoring rules change. The Linux replay preserves every scored ranked list and all metrics (exact, concept, and paged real-query MRR@10: 1.000000, 0.674679, 0.450408). Require strict equality apart from the four measured page-zero order changes. The frozen reference changes only its manifest digest."
+}
