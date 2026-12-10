@@ -70,6 +70,11 @@ fn stage2_skip_disclosure_is_sorted_bounded_deduplicated_and_non_failing() {
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 #[cfg(all(test, unix))]
+thread_local! {
+    pub(super) static NEXT_CALL_LIMITER: std::cell::Cell<Option<Arc<Limiter>>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, unix))]
 pub(super) struct ResultWaitClock {
     time: Mutex<Instant>,
     waiting: Sender<(Instant, Sender<()>)>,
@@ -244,61 +249,122 @@ impl Drop for BlockDirectory {
     }
 }
 
+#[cfg(all(test, unix))]
+fn walk_response_with_blocked_directory(root: &Path, delay_directory_failure: bool) -> Response {
+    let keep = root.join("keep.rs");
+    let child = root.join("child");
+    std::fs::write(&keep, "fn keep() {}\n").unwrap();
+    std::fs::create_dir(&child).unwrap();
+    let blocked = BlockDirectory::new(&child);
+    let before_error_gate = delay_directory_failure.then(|| stall_running_helper(&child));
+    let after_error = root.join("after-directory-error");
+    let after_error_gate = stall_running_helper(&after_error);
+
+    let watchdog = Duration::from_secs(30);
+    let queued_at = Instant::now();
+    // Keep the walk deadline earlier than the access and request limits, but
+    // far enough in the future that only the injected clock reaches it.
+    let deadline = queued_at + Duration::from_secs(120);
+    let access_budget = Duration::from_secs(180);
+    let (waiting, waits) = channel();
+    let clock = Arc::new(ResultWaitClock {
+        time: Mutex::new(queued_at),
+        waiting,
+    });
+    let limiter = Limiter::new(1);
+    assert!(limiter.test_clock.set(Arc::clone(&clock)).is_ok());
+    let root = root.to_path_buf();
+    let (response_tx, response_rx) = channel();
+    let caller = std::thread::spawn(move || {
+        NEXT_CALL_LIMITER.set(Some(limiter));
+        let budget = Budget::after(Duration::from_secs(240)).with_access_budget(access_budget);
+        let response = with_budget(Some(budget), || {
+            let (files, completion) =
+                run_walk(&root, Some(deadline), Vec::new(), move |_, progress| {
+                    progress.update(|files| files.push(keep.clone()));
+                    let error = probe_directory(&child, None).unwrap_err();
+                    assert!(error.to_string().contains("read_blocked"), "{error}");
+                    // Keep the helper from delivering a result before the caller times out.
+                    after_helper_start(&after_error);
+                    Ok(vec![keep])
+                });
+            assert!(completion.incomplete);
+            assert!(completion.time_limit);
+            finish_response(Response::success(
+                "walk-gaps",
+                serde_json::json!({"complete": true, "files": files}),
+            ))
+        });
+        response_tx.send(response).unwrap();
+    });
+
+    let (wait_until, check_deadline) = waits.recv_timeout(watchdog).unwrap();
+    assert_eq!(wait_until, deadline);
+    before_error_gate
+        .as_ref()
+        .unwrap_or(&after_error_gate)
+        .reached
+        .recv_timeout(watchdog)
+        .expect("the helper must reach the requested side of the directory failure");
+    assert_eq!(
+        blocked.1.load(Ordering::Relaxed),
+        usize::from(!delay_directory_failure)
+    );
+
+    *clock.time.lock().unwrap() = deadline;
+    check_deadline.send(()).unwrap();
+    let response = response_rx.recv_timeout(watchdog).unwrap();
+    caller.join().unwrap();
+
+    if let Some(gate) = before_error_gate {
+        // Recreate a helper that finishes the probe only after the response.
+        drop(gate);
+        after_error_gate.reached.recv_timeout(watchdog).unwrap();
+    }
+    assert_eq!(blocked.1.load(Ordering::Relaxed), 1);
+    response
+}
+
+#[cfg(all(test, unix))]
+const EXPECTED_WALK_TIME_GAP: &str =
+    "Directory walk reached its time budget; only examined entries are reported.";
+
 #[cfg(unix)]
 #[test]
 fn walk_read_block_and_time_budget_report_both_gaps() {
     let dir = tempfile::tempdir().unwrap();
-    let keep = dir.path().join("keep.rs");
-    let child = dir.path().join("child");
-    std::fs::write(&keep, "fn keep() {}\n").unwrap();
-    std::fs::create_dir(&child).unwrap();
-    let blocked = BlockDirectory::new(&child);
-    let after_error = dir.path().join("after-directory-error");
-    let stall = stall_running_helper(&after_error);
-    let kept = keep.clone();
-    let blocked_child = child.clone();
-    let budget = Budget::after(Duration::from_secs(5)).with_access_budget(Duration::from_secs(2));
-    let response = with_budget(Some(budget), || {
-        let (files, completion) = run_walk(
-            dir.path(),
-            Some(Instant::now() + Duration::from_millis(300)),
-            Vec::<PathBuf>::new(),
-            move |_, progress| {
-                progress.update(|files| files.push(kept.clone()));
-                let error = probe_directory(&blocked_child, None).unwrap_err();
-                assert!(error.to_string().contains("read_blocked"));
-                // Keep the same walk alive after its injected directory failure
-                // until the caller's walk deadline expires.
-                after_helper_start(&after_error);
-                Ok(vec![kept])
-            },
-        );
-        assert!(completion.incomplete);
-        assert!(completion.time_limit);
-        finish_response(Response::success(
-            "walk-both-gaps",
-            serde_json::json!({
-                "complete": true, "files": files,
-            }),
-        ))
-    });
-    stall.reached.recv_timeout(Duration::from_secs(30)).unwrap();
-    assert_eq!(blocked.1.load(Ordering::Relaxed), 1);
+    let response = walk_response_with_blocked_directory(dir.path(), false);
     assert!(response.success, "{:?}", response.data);
     assert_eq!(response.data["complete"], false);
-    assert_eq!(response.data["files"], serde_json::json!([keep]));
-    let gaps = response.data["gaps"].as_array().unwrap();
-    assert_eq!(gaps.len(), 2);
     assert_eq!(
-        gaps[0],
-        "Directory walk reached its time budget; only examined entries are reported."
+        response.data["files"],
+        serde_json::json!([dir.path().join("keep.rs")])
     );
-    let named_gap = format!("read_blocked: {}:", child.display());
+    let gaps = response.data["gaps"].as_array().unwrap();
+    assert_eq!(gaps.len(), 2, "{gaps:?}");
+    assert_eq!(gaps[0], EXPECTED_WALK_TIME_GAP);
+    let named_gap = format!("read_blocked: {}:", dir.path().join("child").display());
     assert!(gaps[1].as_str().unwrap().starts_with(&named_gap));
     let text = response.data["text"].as_str().unwrap();
-    assert!(text.lines().any(|line| line
-        == "Directory walk reached its time budget; only examined entries are reported."));
+    assert!(text.lines().any(|line| line == EXPECTED_WALK_TIME_GAP));
     assert!(text.contains(&named_gap));
+}
+
+#[cfg(unix)]
+#[test]
+fn walk_time_budget_excludes_directory_failure_observed_after_response() {
+    let dir = tempfile::tempdir().unwrap();
+    let response = walk_response_with_blocked_directory(dir.path(), true);
+    assert!(response.success, "{:?}", response.data);
+    assert_eq!(response.data["complete"], false);
+    assert_eq!(
+        response.data["files"],
+        serde_json::json!([dir.path().join("keep.rs")])
+    );
+    assert_eq!(
+        response.data["gaps"],
+        serde_json::json!([EXPECTED_WALK_TIME_GAP])
+    );
 }
 
 #[test]
