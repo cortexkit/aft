@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "readiness",
+  "fixtures": ["crates/aft-index/src/synapse_route_tests.rs"],
+  "note": "Tests whether Synapse routes open for running providers only, without changing query routing or ranking."
+}

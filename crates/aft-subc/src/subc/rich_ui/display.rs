@@ -1000,20 +1000,16 @@ async fn send_loop(connection_file: PathBuf, mut receiver: tokio::sync::mpsc::Re
         }
         let mut retry = true;
         if let Some(client) = consumer.as_ref() {
-            // Resolution includes warming modules and refuses ambiguity. Resolve
+            // Running display providers may still be warming. Resolve
             // again for every attempt, even when a prior route was usable.
             let module_id = match client.catalog_list().await {
                 Ok(catalog) => {
                     let display = declared_display(&catalog.modules);
                     if display.is_none() {
-                        let present = catalog.modules.iter().any(|module| {
-                            module.capabilities.as_ref().is_some_and(|caps| {
-                                caps.provides.iter().any(|capability| {
-                                    capability
-                                        == cortexkit_role_tool_display::TOOL_DISPLAY_CAPABILITY
-                                })
-                            })
-                        });
+                        let present =
+                            crate::late_result_bus::display::display_claimants(&catalog.modules)
+                                .next()
+                                .is_some();
                         count(if present {
                             WriterAmbiguousDisplay
                         } else {
