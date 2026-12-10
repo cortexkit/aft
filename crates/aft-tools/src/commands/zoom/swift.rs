@@ -70,16 +70,71 @@ fn external_label(text: &str, unlabeled_default: bool) -> Option<&str> {
     Some(if unlabeled_default { "_" } else { first })
 }
 
+// In a default expression, a balanced type-shaped clause followed by a token
+// such as `(` or `.` can specialize a name. An operator like `<` in `a<b`
+// must not start a group that could swallow the next parameter.
+fn default_generic_end(arguments: &str, open: usize) -> Option<usize> {
+    if !arguments[..open]
+        .trim_end()
+        .ends_with(|ch: char| ch == '_' || ch == '`' || ch.is_alphanumeric())
+    {
+        return None;
+    }
+    let start = open + 1;
+    if arguments[start..].trim_start().starts_with(['<', '>']) {
+        return None;
+    }
+    let mut groups = vec!['>'];
+    let mut previous = '<';
+    for (offset, ch) in arguments[start..].char_indices() {
+        let arrow = previous == '-';
+        previous = ch;
+        match ch {
+            '<' => groups.push('>'),
+            '(' => groups.push(')'),
+            '[' => groups.push(']'),
+            '-' if arguments[start + offset + 1..].starts_with('>') => {}
+            '>' if arrow => {}
+            ')' | ']' | '>' => {
+                if groups.pop() != Some(ch) {
+                    return None;
+                }
+                if groups.is_empty() {
+                    let end = start + offset + 1;
+                    let rest = arguments[end..].trim_start();
+                    return (rest.is_empty()
+                        || rest.starts_with([
+                            '(', '[', '.', ')', ']', '{', '}', ',', ':', ';', '?', '!', '&',
+                        ]))
+                    .then_some(end);
+                }
+            }
+            // A colon in a tuple or dictionary type is valid. In an angle
+            // clause it can instead come from the next parameter's label.
+            ':' if groups.last() == Some(&'>') => return None,
+            '_' | '`' | '.' | '?' | '!' | '@' | '&' | ':' | ',' => {}
+            ch if ch.is_alphanumeric() || ch.is_whitespace() => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn declaration_labels(arguments: &str, subscript: bool) -> Option<(Vec<&str>, bool)> {
     let mut labels = Vec::new();
     let mut field = Some(0);
     let mut groups = Vec::new();
+    let mut in_default = false;
+    let mut generic_end = 0;
     let mut quoted = false;
     let mut escaped = false;
     let mut previous = '(';
     for (offset, ch) in arguments.char_indices() {
         let arrow = previous == '-';
         previous = ch;
+        if offset < generic_end {
+            continue;
+        }
         if quoted {
             if escaped {
                 escaped = false;
@@ -97,7 +152,12 @@ fn declaration_labels(arguments: &str, subscript: bool) -> Option<(Vec<&str>, bo
             '(' => groups.push(')'),
             '[' => groups.push(']'),
             '{' => groups.push('}'),
-            '<' => groups.push('>'),
+            '<' if field.is_none() && !in_default => groups.push('>'),
+            '<' if in_default && groups.is_empty() => {
+                if let Some(end) = default_generic_end(arguments, offset) {
+                    generic_end = end;
+                }
+            }
             ')' | ']' | '}' | '>' if groups.last() == Some(&ch) && !(ch == '>' && arrow) => {
                 groups.pop();
             }
@@ -106,7 +166,11 @@ fn declaration_labels(arguments: &str, subscript: bool) -> Option<(Vec<&str>, bo
                     .is_none_or(|start| arguments[start..offset].trim().is_empty())
                     .then_some((labels, true));
             }
-            ',' if groups.is_empty() => field = Some(offset + 1),
+            ',' if groups.is_empty() => {
+                field = Some(offset + 1);
+                in_default = false;
+            }
+            '=' if groups.is_empty() && field.is_none() => in_default = true,
             ':' if groups.is_empty() => {
                 if let Some(start) = field.take() {
                     labels.push(external_label(&arguments[start..offset], subscript)?);
@@ -115,12 +179,9 @@ fn declaration_labels(arguments: &str, subscript: bool) -> Option<(Vec<&str>, bo
             _ => {}
         }
     }
-    // Two names already establish the external label even when the paste ends
-    // before the colon, as in `(statusCode acceptableStatusCodes`.
+    // An incomplete signature such as `perform(task` can still name a label.
     if let Some(partial) = field.map(|start| &arguments[start..]) {
-        if partial.split_whitespace().nth(1).is_some() {
-            labels.extend(external_label(partial, subscript));
-        }
+        labels.extend(external_label(partial, false));
     }
     Some((labels, false))
 }
@@ -188,5 +249,55 @@ impl Arguments<'_> {
             .iter()
             .all(|label| parameters.next() == Some(Some(*label)))
             && (!self.closed || parameters.next().is_none())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_selector;
+
+    fn assert_closed_labels(query: &str, expected: &[&str]) {
+        let (_, arguments) = split_selector(query).unwrap_or_else(|| panic!("{query}"));
+        assert_eq!(arguments.labels, expected, "{query}");
+        assert!(arguments.closed, "{query}");
+    }
+
+    #[test]
+    fn zoom_swift_default_comparisons_keep_later_labels() {
+        for expression in ["1 < 2", "a<b", "(a<b)", "a<=b", "a < b ? true : false"] {
+            let query = format!("select(value: Bool = {expression}, limit: Int)");
+            assert_closed_labels(&query, &["value", "limit"]);
+        }
+        assert_closed_labels(
+            "select(value: Bool = a<b, fallback: Bool = a>b)",
+            &["value", "fallback"],
+        );
+    }
+
+    #[test]
+    fn zoom_swift_closure_arrow_does_not_close_generic_type() {
+        assert_closed_labels(
+            "select(handler: Pair<(Int) -> Bool, Error>, limit: Int)",
+            &["handler", "limit"],
+        );
+    }
+
+    #[test]
+    fn zoom_swift_nested_generic_type_keeps_later_labels() {
+        assert_closed_labels(
+            "select(value: Outer<Inner<Int, String>, Bool>, limit: Int)",
+            &["value", "limit"],
+        );
+    }
+
+    #[test]
+    fn zoom_swift_specialized_defaults_keep_later_labels() {
+        for expression in [
+            "Dictionary<String, Int>()",
+            "Container<Result<(Int) -> Bool, Error>, [Int: Int]>.value",
+        ] {
+            let query = format!("select(value: Value = {expression}, limit: Int)");
+            assert_closed_labels(&query, &["value", "limit"]);
+        }
     }
 }

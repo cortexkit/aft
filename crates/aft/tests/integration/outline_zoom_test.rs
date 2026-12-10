@@ -42,13 +42,14 @@ fn outline_zoom_accepts_qualified_swift_extension_methods() {
         &mut aft,
         json!({"id":"lookup", "command":"zoom", "targets":[
             {"file":file, "symbols":["DataRequest.validate(statusCode:)", "validate(contentType:)",
-                "DataRequest::validate<S: Sequence>(statusCode acceptableStatusCodes"]}
+                "DataRequest::validate<S: Sequence>(statusCode acceptableStatusCodes", "perform(task"]}
         ]}),
     );
     for (index, declaration) in [
         "func validate(statusCode:",
         "func validate(contentType value:",
         "func validate(statusCode:",
+        "func perform(task: Int)",
     ]
     .into_iter()
     .enumerate()
@@ -66,6 +67,31 @@ fn outline_zoom_accepts_qualified_swift_extension_methods() {
             "symbol":"DataRequest.validate#L4"}),
     );
     assert_eq!(wrong_file["code"], "symbol_not_found", "{wrong_file}");
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn outline_zoom_keeps_labels_after_swift_default_comparisons() {
+    let dir = TempDir::new().unwrap();
+    let file = write_file(
+        dir.path(),
+        "defaults.swift",
+        "func select(enabled: Bool, limit: Int) {}\nfunc select(enabled: Bool, retry: Int) {}\n",
+    );
+    let mut aft = AftProcess::spawn();
+    let response = send(
+        &mut aft,
+        json!({"id":"comparison", "command":"zoom", "file":file,
+            "symbol":"select(enabled: Bool = 1 < 2, limit: Int)"}),
+    );
+    assert_eq!(response["success"], true, "{response}");
+    assert!(
+        response["content"]
+            .as_str()
+            .unwrap()
+            .contains("func select(enabled: Bool, limit: Int)"),
+        "{response}"
+    );
     assert!(aft.shutdown().success());
 }
 
