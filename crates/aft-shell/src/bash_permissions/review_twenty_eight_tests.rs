@@ -222,8 +222,65 @@ fn a_bare_name_after_a_path_change_is_asked_by_its_places() {
 fn a_redirect_does_not_hide_path_from_a_launcher() {
     let (_temp, project) = layout();
     let scan = scan_in(&project);
-    let asks = scan("env > /dev/null PATH=. cat rc");
-    assert!(asks_command(&asks, "./cat rc"), "{asks:?}");
+    for launcher in [
+        "env",
+        "command env",
+        "nice env",
+        "timeout 5 env",
+        "xargs -I '{}' env",
+        "sudo",
+    ] {
+        for args in [
+            "> /dev/null PATH=. TERM=dumb cat rc",
+            "TERM=dumb > /dev/null PATH=. cat rc",
+            "PATH=. TERM=dumb > /dev/null cat rc",
+            "PATH=. TERM=dumb cat rc > /dev/null",
+        ] {
+            let line = format!("{launcher} {args}");
+            let asks = scan(&line);
+            assert!(!unreadable(&asks), "{line}: {asks:?}");
+            assert!(asks_command(&asks, "./cat rc"), "{line}: {asks:?}");
+        }
+    }
+    for line in [
+        "PATH=. > /dev/null cat rc",
+        "PATH=. cat > /dev/null rc",
+        "PATH=. cat rc > /dev/null",
+        "env <<'EOF' PATH=. cat rc\ninput\nEOF\n",
+    ] {
+        let asks = scan(line);
+        assert!(!unreadable(&asks), "{line}: {asks:?}");
+        assert!(asks_command(&asks, "./cat rc"), "{line}: {asks:?}");
+    }
+    let asks = scan("env > PATH=. cat rc");
+    assert!(!unreadable(&asks), "{asks:?}");
+    assert!(asks_command(&asks, "cat rc"), "{asks:?}");
+    assert!(!asks_command(&asks, "./cat rc"), "{asks:?}");
+
+    // The scan models exec only when it has no program operand.
+    for line in [
+        "exec env > /dev/null PATH=. TERM=dumb cat rc",
+        "exec env TERM=dumb > /dev/null PATH=. cat rc",
+        "exec env PATH=. TERM=dumb cat rc > /dev/null",
+    ] {
+        let asks = scan(line);
+        assert!(unreadable(&asks), "{line}: {asks:?}");
+    }
+}
+
+#[test]
+fn a_redirect_does_not_hide_path_as_a_builtin_destination() {
+    let (_temp, project) = layout();
+    let scan = scan_in(&project);
+    for line in [
+        "printf -v PATH .; cat rc",
+        "printf > /dev/null -v PATH .; cat rc",
+        "printf -v > /dev/null PATH .; cat rc",
+        "printf -v PATH . > /dev/null; cat rc",
+    ] {
+        let asks = scan(line);
+        assert!(unreadable(&asks), "{line}: {asks:?}");
+    }
 }
 
 #[test]
