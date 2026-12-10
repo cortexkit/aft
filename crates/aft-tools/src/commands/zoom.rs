@@ -2161,8 +2161,6 @@ fn resolve_zoom_symbol(
     file: &str,
     analysis: &mut ZoomAnalysisMemo,
 ) -> Result<Vec<SymbolMatch>, crate::error::AftError> {
-    use declaration_name::{base_name, without_generics};
-
     let (name, anchor_line) = split_zoom_line_anchor(query);
     if is_heading_zoom_language(lang) {
         let mut matches = resolve_heading_symbols(provider, path, name)?;
@@ -2175,7 +2173,9 @@ fn resolve_zoom_symbol(
         |name: &str| resolve_code_zoom_name(provider, path, name, lang, downloaded, anchor_line);
     let lookup = |name: &str| {
         let mut matches = lookup_exact(name)?;
-        let owner_name = base_name(name).unwrap_or(name);
+        // Only the owner path takes part; generic and parameter text keep
+        // their separators.
+        let owner_name = name.find(['(', '<']).map_or(name, |end| &name[..end]);
         // The built-in provider matches all-dot or all-`::` names. Retry
         // mixed separators (and downloaded grammars) with dotted owners.
         if matches.is_empty()
@@ -2196,36 +2196,27 @@ fn resolve_zoom_symbol(
     if !matches.is_empty() {
         return Ok(matches);
     }
-    let stripped_name = without_generics(name);
-    if let Some(stripped) = stripped_name
-        .as_deref()
-        .filter(|stripped| *stripped != name)
-    {
-        matches = lookup(stripped)?;
-    }
-    if !matches.is_empty() {
+    // Every retry keeps the requested member: the last segment before the
+    // parameter list. A name that cannot be split that way gets no retry,
+    // because a cut in the wrong place could look up the member's owner.
+    let Some(declared) = declaration_name::parse(name) else {
         return Ok(matches);
+    };
+    let without_generics = declared.without_generics();
+    if without_generics != name {
+        matches = lookup(&without_generics)?;
+        if !matches.is_empty() {
+            return Ok(matches);
+        }
     }
 
-    let normalized = stripped_name.as_deref().unwrap_or(name);
-    let swift_selector = (lang == Some(LangId::Swift))
-        .then(|| swift::split_selector(normalized))
-        .flatten();
-    if let Some((mut base, text)) = swift_selector {
+    let base = declared.member();
+    let swift_arguments = declared
+        .parameters
+        .filter(|_| lang == Some(LangId::Swift))
+        .map(|parameters| &parameters[1..]);
+    if let Some(text) = swift_arguments {
         matches = lookup(base)?;
-        // Swift supports incomplete parameter text. Retry the selector's
-        // name separately so an open parameter list cannot hide its labels.
-        let stripped_base;
-        if matches.is_empty() {
-            stripped_base = without_generics(base);
-            if let Some(stripped) = stripped_base
-                .as_deref()
-                .filter(|stripped| *stripped != base)
-            {
-                base = stripped;
-                matches = lookup(base)?;
-            }
-        }
         if matches.is_empty() {
             return Ok(matches);
         }
@@ -2260,10 +2251,10 @@ fn resolve_zoom_symbol(
         return Ok(matches);
     }
 
-    match base_name(normalized) {
-        Some(base) => lookup(base.trim_end()),
-        None => Ok(matches),
+    if base == name || base == without_generics {
+        return Ok(matches);
     }
+    lookup(base)
 }
 
 fn resolve_code_zoom_name(

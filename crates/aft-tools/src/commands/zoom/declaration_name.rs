@@ -1,32 +1,166 @@
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 
-pub(super) fn base_name(query: &str) -> Option<&str> {
-    query.find(['(', '<']).map(|end| &query[..end])
+/// A pasted declaration split into the requested name and its parameter text.
+pub(super) struct Declaration<'a> {
+    /// The name before the parameter list, with generic clauses removed. Its
+    /// last segment is always the requested member, never only its owner.
+    name: String,
+    /// The text from the parameter list's opening `(` to the end of the query.
+    pub(super) parameters: Option<&'a str>,
+}
+
+impl Declaration<'_> {
+    pub(super) fn member(&self) -> &str {
+        self.name.trim_end()
+    }
+
+    pub(super) fn without_generics(&self) -> String {
+        format!("{}{}", self.name, self.parameters.unwrap_or_default())
+    }
+}
+
+/// Splits a pasted declaration at its first top-level `(` and removes the
+/// generic clauses before it. The parameter text may be incomplete.
+///
+/// Returns `None` when the name cannot be scanned: guessing there could
+/// drop the member and leave its owner, and a miss is better than the owner.
+/// A name may stop inside a generic clause (`Session::task<T`), because no
+/// later segment can be lost. That is refused if the open clause already
+/// closed a nested clause before a path separator (`Foo<N < 2>::bar`), since
+/// a comparison was then probably counted as a generic opener.
+pub(super) fn parse(query: &str) -> Option<Declaration<'_>> {
+    let collected = collect_name(query, true);
+    match collected.result {
+        Ok(()) => {}
+        Err(ScanError::OpenGeneric)
+            if !closes_before_separator(&query[collected.clause_start..]) => {}
+        Err(_) => return None,
+    }
+    let declaration = Declaration {
+        name: collected.name,
+        parameters: collected.parameters.map(|start| &query[start..]),
+    };
+    (!declaration.member().is_empty()).then_some(declaration)
+}
+
+fn closes_before_separator(clause: &str) -> bool {
+    clause.match_indices('>').any(|(i, _)| {
+        let rest = clause[i + 1..].trim_start();
+        rest.starts_with('.') || rest.starts_with("::")
+    })
+}
+
+struct CollectedName {
+    name: String,
+    parameters: Option<usize>,
+    clause_start: usize,
+    result: Result<(), ScanError>,
+}
+
+fn collect_name(text: &str, cut_parameters: bool) -> CollectedName {
+    let mut name = String::new();
+    let mut parameters = None;
+    let mut clause_start = 0;
+    let mut in_clause = false;
+    let result = scan(text, |span, token| {
+        match token {
+            Token::Generic => {
+                if !in_clause {
+                    name.truncate(name.trim_end().len());
+                    clause_start = span.start;
+                    in_clause = true;
+                }
+                return ControlFlow::Continue(());
+            }
+            Token::TopLevel('(') if cut_parameters => {
+                parameters = Some(span.start);
+                return ControlFlow::Break(());
+            }
+            Token::QuotedName => name.push_str(&quoted_name(&text[span])),
+            Token::TopLevel(_) | Token::Other => name.push_str(&text[span]),
+        }
+        in_clause = false;
+        ControlFlow::Continue(())
+    });
+    CollectedName {
+        name,
+        parameters,
+        clause_start,
+        result,
+    }
+}
+
+// A quoted segment such as `'updateScene<U>()'` is a member name, so its
+// generic clauses are removed like any other. Its parentheses are part of
+// the name, not a parameter list. Text that cannot be scanned stays as is.
+fn quoted_name(quoted: &str) -> String {
+    let (quote, inner) = (&quoted[..1], &quoted[1..quoted.len() - 1]);
+    let collected = collect_name(inner, false);
+    let inner = match collected.result {
+        Ok(()) => &collected.name,
+        Err(_) => inner,
+    };
+    format!("{quote}{inner}{quote}")
 }
 
 enum Token {
     Generic,
     TopLevel(char),
+    QuotedName,
     Other,
 }
 
-// Callers only use the visited spans if the whole input was balanced.
-fn scan(raw: &str, mut visit: impl FnMut(Range<usize>, Token)) -> Result<(), ()> {
+#[derive(Debug, PartialEq)]
+enum ScanError {
+    /// A closer without its opener, or an unterminated literal or group.
+    Malformed,
+    /// The input ended inside a generic clause, with nothing else open
+    /// outside it.
+    OpenGeneric,
+}
+
+// Callers only trust the visited spans up to an error. `visit` can stop the
+// scan early; the scan is then successful.
+fn scan(
+    raw: &str,
+    mut visit: impl FnMut(Range<usize>, Token) -> ControlFlow<()>,
+) -> Result<(), ScanError> {
     let mut groups = Vec::new();
     let mut angles = 0usize;
     let mut previous = '\0';
+    let mut segment_start = true;
     let mut tail = raw;
     while let Some(ch) = tail.chars().next() {
         let start = raw.len() - tail.len();
-        if let Some(len) = literal_len(tail, ch, previous)? {
-            let token = if angles > 0 {
-                Token::Generic
-            } else {
-                Token::Other
-            };
-            visit(start..start + len, token);
+        let top_level = angles == 0 && groups.is_empty();
+        // Quotes that open a path segment (`api."updateScene()"`) delimit a
+        // name. Elsewhere, for example inside a generic clause, they are
+        // literals whose delimiters must not count.
+        let quoted = if top_level && segment_start {
+            quoted_segment_len(tail, ch)
+        } else {
+            None
+        };
+        let literal = match quoted {
+            Some(len) => Some((len, Token::QuotedName)),
+            None => literal_len(tail, ch, previous)
+                .map_err(|()| ScanError::Malformed)?
+                .map(|len| {
+                    let token = if angles > 0 {
+                        Token::Generic
+                    } else {
+                        Token::Other
+                    };
+                    (len, token)
+                }),
+        };
+        if let Some((len, token)) = literal {
+            if visit(start..start + len, token).is_break() {
+                return Ok(());
+            }
             tail = &tail[len..];
             previous = '\0';
+            segment_start = false;
             continue;
         }
 
@@ -44,7 +178,7 @@ fn scan(raw: &str, mut visit: impl FnMut(Range<usize>, Token)) -> Result<(), ()>
             '{' => groups.push('}'),
             ')' | ']' | '}' => {
                 if groups.pop() != Some(ch) {
-                    return Err(());
+                    return Err(ScanError::Malformed);
                 }
             }
             // Inside a group, angles may be comparisons or shifts rather
@@ -57,14 +191,42 @@ fn scan(raw: &str, mut visit: impl FnMut(Range<usize>, Token)) -> Result<(), ()>
                 && !tail.starts_with('=')
                 && !matches!(previous, '-' | '=') =>
             {
-                angles = angles.checked_sub(1).ok_or(())?;
+                angles = angles.checked_sub(1).ok_or(ScanError::Malformed)?;
             }
             _ => {}
         }
-        visit(start..raw.len() - tail.len(), token);
+        if visit(start..raw.len() - tail.len(), token).is_break() {
+            return Ok(());
+        }
+        // Path separators and batch separators start a new segment.
+        segment_start = top_level && (matches!(ch, '.' | ':' | ',') || ch.is_whitespace());
         previous = ch;
     }
-    (groups.is_empty() && angles == 0).then_some(()).ok_or(())
+    if groups.is_empty() && angles == 0 {
+        Ok(())
+    } else if angles > 0 {
+        // A `<` only counts outside groups, so any group still open here was
+        // opened inside the generic clause.
+        Err(ScanError::OpenGeneric)
+    } else {
+        Err(ScanError::Malformed)
+    }
+}
+
+fn quoted_segment_len(tail: &str, quote: char) -> Option<usize> {
+    if !matches!(quote, '\'' | '"') {
+        return None;
+    }
+    let mut chars = tail[1..].char_indices();
+    while let Some((i, ch)) = chars.next() {
+        if ch == quote {
+            return Some(i + 2);
+        }
+        if ch == '\\' {
+            chars.next();
+        }
+    }
+    None
 }
 
 fn literal_len(tail: &str, ch: char, previous: char) -> Result<Option<usize>, ()> {
@@ -72,17 +234,7 @@ fn literal_len(tail: &str, ch: char, previous: char) -> Result<Option<usize>, ()
         return Ok(char_literal_len(&tail[1..]));
     }
     if ch == '"' {
-        let mut chars = tail[1..].char_indices();
-        while let Some((i, ch)) = chars.next() {
-            match ch {
-                '"' => return Ok(Some(i + 2)),
-                '\\' => {
-                    chars.next();
-                }
-                _ => {}
-            }
-        }
-        return Err(());
+        return quoted_segment_len(tail, ch).map(Some).ok_or(());
     }
     if matches!(ch, 'r' | 'b' | 'c') && !(previous.is_alphanumeric() || previous == '_') {
         let prefix = tail.strip_prefix(['b', 'c']).unwrap_or(tail);
@@ -116,61 +268,35 @@ fn char_literal_len(body: &str) -> Option<usize> {
     body.get(end..)?.starts_with('\'').then_some(end + 2)
 }
 
-pub(super) fn without_generics(query: &str) -> Option<String> {
-    if !query[base_name(query)?.len()..].starts_with('<') {
-        return None;
-    }
-    let mut name = String::new();
-    let mut stripped = false;
-    let mut copied_parameters = false;
-    let result = scan(query, |span, token| {
-        if copied_parameters {
-            return;
-        }
-        match token {
-            Token::Generic => {
-                if !stripped {
-                    name.truncate(name.trim_end().len());
-                    stripped = true;
-                }
-            }
-            Token::TopLevel('(') => {
-                name.push_str(&query[span.start..]);
-                copied_parameters = true;
-            }
-            _ => name.push_str(&query[span]),
-        }
-    });
-    Some(if result.is_ok() {
-        name
-    } else {
-        query.to_owned()
-    })
-}
-
+/// Splits a batch at top-level commas and whitespace. Each entry that the
+/// scanner closes cleanly is kept. From the first entry it cannot scan, the
+/// rest of the input uses the original, more tolerant splitter, so a
+/// malformed entry never changes how the entries before it were split.
 pub(super) fn split_symbol_string(raw: &str) -> Vec<String> {
     let mut names = Vec::new();
     let mut start = None;
+    // Everything before this offset belongs to entries that closed cleanly.
+    let mut completed = 0;
     let result = scan(raw, |span, token| {
         if matches!(token, Token::TopLevel(ch) if ch == ',' || ch.is_whitespace()) {
             if let Some(segment_start) = start.take() {
                 names.push(raw[segment_start..span.start].to_string());
             }
+            completed = span.end;
         } else {
             start.get_or_insert(span.start);
         }
+        ControlFlow::Continue(())
     });
-    if result.is_err() {
-        return split_legacy(raw);
-    }
-    if let Some(segment_start) = start {
-        names.push(raw[segment_start..].to_string());
+    match result {
+        Ok(()) => names.extend(start.map(|segment_start| raw[segment_start..].to_string())),
+        Err(_) => names.extend(split_legacy(&raw[completed..])),
     }
     names
 }
 
-// The original splitter tolerates unmatched delimiters. Keep its exact
-// behavior when the stricter scanner cannot balance an input.
+// The original splitter tolerates unmatched delimiters. It splits whatever
+// remains from the first entry the stricter scanner cannot balance.
 fn split_legacy(raw: &str) -> Vec<String> {
     let mut names = Vec::new();
     let mut start = None;
@@ -211,7 +337,15 @@ fn split_legacy(raw: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{split_symbol_string, without_generics};
+    use super::{parse, split_symbol_string};
+
+    fn without_generics(query: &str) -> Option<String> {
+        parse(query).map(|declared| declared.without_generics())
+    }
+
+    fn member(query: &str) -> Option<String> {
+        parse(query).map(|declared| declared.member().to_owned())
+    }
 
     #[test]
     fn keeps_members_after_quoted_brackets_in_generic_arguments() {
@@ -266,28 +400,102 @@ mod tests {
     }
 
     #[test]
-    fn keeps_original_name_when_any_delimiter_is_unbalanced() {
-        for query in [
-            "Buffer<T",
-            "Buffer<T>>::run()",
-            "Buffer<{ T >",
-            "Buffer<]>::run()",
-            "Buffer<([)]>::run()",
-            "Buffer<T>::run(",
-            "Buffer<T>::run())",
-            "Buffer<T>::run([)",
-            "Buffer<T>::run() }",
-            "Buffer<T>::run(\"[)",
-            "Buffer<T>::run(r#\"[)",
+    fn strips_generics_before_incomplete_parameter_lists() {
+        // The parameter text may stop anywhere; the name before it is
+        // complete, so its generic clauses can still be removed.
+        for (query, expected, parameters) in [
+            ("Buffer<T>::run(", "Buffer::run", "("),
+            ("Buffer<T>::run())", "Buffer::run", "())"),
+            ("Buffer<T>::run([)", "Buffer::run", "([)"),
+            ("Buffer<T>::run() }", "Buffer::run", "() }"),
+            ("Buffer<T>::run(\"[)", "Buffer::run", "(\"[)"),
+            ("Buffer<T>::run(r#\"[)", "Buffer::run", "(r#\"[)"),
+            ("Map<K, V>.get(key", "Map.get", "(key"),
+            ("Map<K, V>::get(key: &K", "Map::get", "(key: &K"),
+            (
+                "std::vector<int>::push_back(const int&",
+                "std::vector::push_back",
+                "(const int&",
+            ),
+            (
+                "Session.task<T>(for input: String",
+                "Session.task",
+                "(for input: String",
+            ),
+            ("Buffer<{ N << 2 }>::run(", "Buffer::run", "("),
         ] {
-            assert_eq!(without_generics(query).as_deref(), Some(query), "{query}");
+            let declared = parse(query).unwrap_or_else(|| panic!("{query}"));
+            assert_eq!(declared.member(), expected, "{query}");
+            assert_eq!(declared.parameters, Some(parameters), "{query}");
         }
     }
 
     #[test]
-    fn malformed_batches_keep_legacy_splits_even_before_the_error() {
-        // The new scanner would keep each quoted `>` inside `Buffer`.
-        // An error anywhere must discard that split for the whole batch.
+    fn retries_never_fall_back_to_the_owner() {
+        // A name part that cannot be scanned gets no retry. Cutting at its
+        // first `<` would leave only `Buffer` or `Foo`, the member's owner.
+        for query in [
+            "Buffer<T>>::run()",
+            "Buffer<T>>::run(",
+            "Buffer<]>::run()",
+            "Buffer<([)]>::run()",
+            "Buffer<\"x>::run()",
+            "Buffer<T>::run]",
+            "Foo<N < 2>::bar",
+            "Foo<N < 2>::bar(",
+            "Foo<N < 2> . bar",
+        ] {
+            assert_eq!(member(query), None, "{query}");
+        }
+    }
+
+    #[test]
+    fn names_ending_inside_a_generic_clause_keep_their_member() {
+        // No segment can follow an open clause, so the text before it ends
+        // with the requested member.
+        for (query, expected) in [
+            ("Session::task<T", "Session::task"),
+            (
+                "DataResponse._response<Serializer",
+                "DataResponse._response",
+            ),
+            ("runtime::task::run<", "runtime::task::run"),
+            ("parse<T: std::str::FromStr", "parse"),
+            ("Buffer<T>::run<U: Fn(A, B", "Buffer::run"),
+            ("Buffer<{ T >", "Buffer"),
+            ("make<T: Into<String>, U", "make"),
+        ] {
+            assert_eq!(member(query).as_deref(), Some(expected), "{query}");
+        }
+    }
+
+    #[test]
+    fn quoted_segments_are_names_in_both_quote_styles() {
+        for (query, expected) in [
+            (r#"api."updateScene<U>()""#, r#"api."updateScene()""#),
+            ("api.'updateScene<U>()'", "api.'updateScene()'"),
+            (r#"api::"updateScene()""#, r#"api::"updateScene()""#),
+            ("obj.'x'", "obj.'x'"),
+            (r#"obj."x""#, r#"obj."x""#),
+            ("'update scene'", "'update scene'"),
+            (r#""a<b"(value"#, r#""a<b""#),
+        ] {
+            assert_eq!(member(query).as_deref(), Some(expected), "{query}");
+        }
+        // The parentheses inside a quoted segment are part of its name.
+        let declared = parse(r#"api."updateScene()"(scene"#).unwrap();
+        assert_eq!(declared.member(), r#"api."updateScene()""#);
+        assert_eq!(declared.parameters, Some("(scene"));
+        assert_eq!(
+            split_symbol_string(r#"api."update scene", obj.'a, b' inspect"#),
+            [r#"api."update scene""#, "obj.'a, b'", "inspect"]
+        );
+    }
+
+    #[test]
+    fn batches_keep_clean_entries_before_a_malformed_one() {
+        // Entries that close cleanly are never split again. Only the rest
+        // of the input, from the first malformed entry, uses the old splitter.
         for suffix in [
             "inspect(",
             "inspect)",
@@ -304,10 +512,26 @@ mod tests {
             let raw = format!("Buffer<{{ '>' }}>::run(), {suffix}");
             assert_eq!(
                 split_symbol_string(&raw),
-                ["Buffer<{ '>'", "}>::run()", suffix],
+                ["Buffer<{ '>' }>::run()", suffix],
                 "{raw}"
             );
         }
+        assert_eq!(
+            split_symbol_string("Buffer<{ N << 2 }>::run() inspect("),
+            ["Buffer<{ N << 2 }>::run()", "inspect("]
+        );
+        // A malformed middle entry hands itself and the rest to the old
+        // splitter, which still separates the later entries.
+        assert_eq!(
+            split_symbol_string("inspect, Buffer<T>>::run() run, Buffer<{ '>' }>::run()"),
+            [
+                "inspect",
+                "Buffer<T>>::run()",
+                "run",
+                "Buffer<{ '>'",
+                "}>::run()"
+            ]
+        );
     }
 
     #[test]

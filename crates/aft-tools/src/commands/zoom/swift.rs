@@ -9,12 +9,6 @@ pub(super) struct Arguments<'a> {
     canonical: bool,
 }
 
-pub(super) fn split_selector(query: &str) -> Option<(&str, &str)> {
-    let (name, arguments) = query.split_once('(')?;
-    let name = name.trim_end();
-    (!name.is_empty()).then_some((name, arguments))
-}
-
 pub(super) fn signature_prefix(arguments: &str) -> Option<&str> {
     if let Some(closed) = arguments.strip_suffix(')') {
         // A closed selector specifies external labels, not declaration text.
@@ -276,7 +270,13 @@ impl Arguments<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_selector, split_selector};
+    use super::parse_selector;
+
+    fn split_selector(query: &str) -> Option<(&str, &str)> {
+        let (name, arguments) = query.split_once('(')?;
+        let name = name.trim_end();
+        (!name.is_empty()).then_some((name, arguments))
+    }
 
     fn assert_closed_labels(query: &str, expected: &[&str]) {
         let (name, text) = split_selector(query).unwrap_or_else(|| panic!("{query}"));

@@ -316,6 +316,78 @@ fn outline_zoom_resolves_pasted_typescript_names_after_exact_names() {
 }
 
 #[test]
+fn outline_zoom_retries_keep_the_requested_member() {
+    let dir = TempDir::new().unwrap();
+    let rust = write_file(
+        dir.path(),
+        "buffer.rs",
+        r#"struct Buffer<T>(T);
+impl<T> Buffer<T> {
+    fn run(&self) {}
+}
+fn inspect() {}
+"#,
+    );
+    let typescript = write_file(
+        dir.path(),
+        "store.ts",
+        r#"class Store<K, V> {
+    get(key: K): V | undefined { return undefined; }
+}
+const api = {
+    "updateScene()": () => "double quoted",
+};
+"#,
+    );
+    let mut aft = AftProcess::spawn();
+    // Open parameter lists after balanced generics still resolve the member,
+    // not the owner that a cut at the first `<` would leave.
+    for (file, symbol, body) in [
+        (&rust, "Buffer<T>::run(", "fn run(&self) {}"),
+        (&rust, "Buffer<T>::run(&self, \"[)", "fn run(&self) {}"),
+        (&typescript, "Store<K, V>.get(key", "get(key: K)"),
+        (&typescript, r#"api."updateScene<U>()""#, "double quoted"),
+    ] {
+        let response = send(
+            &mut aft,
+            json!({"id":"member", "command":"zoom", "file":file, "symbol":symbol}),
+        );
+        assert_eq!(response["success"], true, "{symbol}: {response}");
+        assert!(
+            response["content"].as_str().unwrap().contains(body),
+            "{symbol}: {response}"
+        );
+    }
+    // A name that cannot be scanned gets no retry rather than its owner.
+    let response = send(
+        &mut aft,
+        json!({"id":"owner", "command":"zoom", "file":rust, "symbol":"Buffer<T>>::run("}),
+    );
+    assert_eq!(response["code"], "symbol_not_found", "{response}");
+
+    // An unfinished last entry does not merge the entries before it.
+    let response = send(
+        &mut aft,
+        json!({"id":"batch", "command":"zoom", "file":rust, "symbols":"Buffer<{ N << 2 }>::run() inspect("}),
+    );
+    assert_eq!(response["success"], true, "{response}");
+    let entries = response["symbols"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{response}");
+    for (entry, (name, content)) in entries.iter().zip([
+        ("Buffer<{ N << 2 }>::run()", "fn run(&self) {}"),
+        ("inspect(", "fn inspect() {}"),
+    ]) {
+        assert_eq!(entry["name"], name, "{response}");
+        assert_eq!(
+            entry["response"]["content"].as_str().unwrap().trim(),
+            content,
+            "{response}"
+        );
+    }
+    assert!(aft.shutdown().success());
+}
+
+#[test]
 fn outline_zoom_finds_typescript_private_methods() {
     let dir = TempDir::new().unwrap();
     let file = write_file(
