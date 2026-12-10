@@ -72,6 +72,7 @@ fn background_todo_refresh_lists_files_outside_the_lifecycle_lock() {
     }
 
     let ctx = todo_refresh_context(&root);
+    assert!(ctx.request_tier2_refresh_pull());
     let listed = Arc::new(AtomicBool::new(false));
     let unbound_while_listing = Arc::new(AtomicBool::new(false));
     let (hook_ctx, hook_listed, hook_unbound) = (
@@ -95,7 +96,10 @@ fn background_todo_refresh_lists_files_outside_the_lifecycle_lock() {
             hook_unbound.store(finished, Ordering::SeqCst);
         }));
     });
-    ctx.tick_tier2_refresh_scheduler_at(std::time::Instant::now(), 0);
+    assert_eq!(
+        ctx.tick_tier2_refresh_scheduler_at(std::time::Instant::now(), 0),
+        None
+    );
     BACKGROUND_JOB_LISTING_HOOK.with(|hook| hook.borrow_mut().take());
     assert!(
         listed.load(Ordering::SeqCst),
@@ -108,5 +112,9 @@ fn background_todo_refresh_lists_files_outside_the_lifecycle_lock() {
     assert!(
         !enqueued(&ctx),
         "work listed before an unbind was enqueued for the unbound root"
+    );
+    assert!(
+        ctx.tier2_pull_demand_pending(),
+        "admission did not accept the pull"
     );
 }
