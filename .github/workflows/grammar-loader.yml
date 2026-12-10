@@ -2,13 +2,26 @@ name: Grammar loader
 
 on:
   pull_request:
+    # Pull requests run this 6-platform workflow only when they touch
+    # downloaded-grammar code, its fixtures, the build inputs it depends on, or
+    # this workflow. The Rust PR advisory workflow builds and unit-tests the
+    # wasm-grammars feature on pull requests, the Tests workflow does on train
+    # branches, and every push to main runs this workflow in full, so a break
+    # elsewhere still shows on main.
     paths:
       - Cargo.toml
-      - crates/**
-      - crates/aft/**
       - Cargo.lock
+      - crates/*/Cargo.toml
+      - grammars/**
+      - crates/aft-parse/**
+      - crates/aft-base/src/lang_id.rs
+      - crates/**/grammar*
+      - crates/**/grammar*/**
+      - crates/**/luau*
+      - crates/**/luau*/**
       - scripts/stage-card.sh
       - scripts/ck-aft.entitlements.plist
+      - scripts/check-cmake.sh
       - .github/workflows/grammar-loader.yml
       - .github/workflows/release.yml
       - .github/workflows/tests.yml
