@@ -66,7 +66,8 @@ fn collect_name(text: &str, cut_parameters: bool) -> CollectedName {
         match token {
             Token::Generic => {
                 if !in_clause {
-                    name.truncate(name.trim_end().len());
+                    let kept = name.trim_end().len();
+                    name.replace_range(kept.., "");
                     clause_start = span.start;
                     in_clause = true;
                 }
