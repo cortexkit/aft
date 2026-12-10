@@ -46,7 +46,7 @@ impl SandboxHost for AppContext {
         AppContext::storage_dir(self)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn escalation_grants(&self) -> &Arc<aft_shell::sandbox_spawn::EscalationGrantState> {
         AppContext::escalation_grants(self)
     }

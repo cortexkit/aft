@@ -654,7 +654,7 @@ pub fn maintain(config: &Config, storage_root: &Path) -> Result<(), String> {
     maintain_with_probe(config, storage_root, probe_gh_shim_binary)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn managed_sandbox_paths(
     config: &Config,
     storage_root: &Path,

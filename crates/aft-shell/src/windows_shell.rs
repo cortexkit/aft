@@ -300,7 +300,7 @@ pub(crate) fn release_memory_file_gate(exit_path: &Path) -> Result<(), String> {
         .map_err(|error| format!("memory cap launch gate failed: {error}"))
 }
 
-fn powershell_payload(command: &str, fallback_marker: Option<&Path>) -> String {
+pub(crate) fn powershell_payload(command: &str, fallback_marker: Option<&Path>) -> String {
     // Invoke-Expression can report success after a command-not-found error.
     // Catch invocation errors even if an earlier native command set LASTEXITCODE.
     // When cmd cannot safely host the invocation, preserve the original direct

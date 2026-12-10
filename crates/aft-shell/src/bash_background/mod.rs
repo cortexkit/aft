@@ -1886,11 +1886,11 @@ fn execution_error_response(request_id: &str, native: bool, message: String) -> 
         Response::error(request_id, "internal_error", message)
     } else if native {
         crate::slog_warn!("native sandbox failed before command execution: {message}");
-        Response::error(
-            request_id,
-            "sandbox_unavailable",
-            "The command did not run because sandbox setup failed. Ask the person to repair sandboxing or authorize a safe alternative.",
-        )
+        #[cfg(windows)]
+        let message = crate::sandbox_spawn::windows_mxc::START_FAILED;
+        #[cfg(not(windows))]
+        let message = "The command did not run because sandbox setup failed. Ask the person to repair sandboxing or authorize a safe alternative.";
+        Response::error(request_id, "sandbox_unavailable", message)
     } else {
         Response::error(request_id, "execution_failed", message)
     }
@@ -1899,6 +1899,18 @@ fn execution_error_response(request_id: &str, native: bool, message: String) -> 
 #[cfg(test)]
 mod worker_admission_response_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn mxc_start_failure_reply_uses_the_sandbox_message_without_a_wrapper() {
+        let response = execution_error_response("mxc-start", true, "could not spawn".into());
+        let wire = serde_json::to_value(response).unwrap();
+        assert_eq!(wire["code"], "sandbox_unavailable");
+        assert_eq!(
+            wire["message"],
+            "AFT couldn't start the Windows sandbox, so the command didn't run."
+        );
+    }
 
     #[test]
     fn approved_pty_worker_error_is_not_misreported_as_sandbox_failure() {

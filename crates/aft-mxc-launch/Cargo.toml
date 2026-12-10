@@ -1,0 +1,12 @@
+[package]
+name = "aft-mxc-launch"
+version = "0.69.0"
+edition = "2021"
+rust-version.workspace = true
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+mxc-sdk = { git = "https://github.com/microsoft/mxc.git", rev = "d666552e8d88074f337ac522973341221f5f15cb" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading"] }

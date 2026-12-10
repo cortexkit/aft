@@ -874,6 +874,21 @@ where
 fn sandbox_escape_release_vectors_roundtrip_through_request_and_answer_types() {
     let cases: Value =
         serde_json::from_str(include_str!("fixtures/sandbox-escape-v1/cases.json")).unwrap();
+    let validate = |fields: escape::CardFields| {
+        // Keep the shared wire vectors unchanged. The path validator needs
+        // native absolute paths, but relative paths must stay relative.
+        #[cfg(windows)]
+        let fields = {
+            let mut fields = fields;
+            for path in [&mut fields.cwd, &mut fields.shell] {
+                if path.starts_with('/') {
+                    *path = format!("C:{}", path.replace('/', "\\"));
+                }
+            }
+            fields
+        };
+        fields.validate()
+    };
     let valid = [
         "file-worker",
         "replay",
@@ -897,12 +912,12 @@ fn sandbox_escape_release_vectors_roundtrip_through_request_and_answer_types() {
             let decoded = serde_json::from_value::<escape::CardRequest>(params.clone());
             if valid.contains(&name.as_str()) {
                 let decoded = decoded.unwrap();
-                decoded.sandbox_escape.validate().unwrap();
+                validate(decoded.sandbox_escape).unwrap();
                 assert_roundtrip::<escape::CardRequest>(params);
             } else if invalid.contains(&name.as_str()) {
                 let invalid_request = match decoded {
                     Err(_) => true,
-                    Ok(request) => request.sandbox_escape.validate().is_err(),
+                    Ok(request) => validate(request.sandbox_escape).is_err(),
                 };
                 assert!(invalid_request, "{name} must be invalid");
             } else {
@@ -1131,24 +1146,22 @@ async fn sandbox_escape_run_once_reads_a_blocked_path_at_off() {
 }
 
 #[cfg(windows)]
-#[tokio::test]
-async fn sandbox_escape_windows_is_refused_before_filing() {
-    let _lock = CONSENT_TEST_LOCK.lock().await;
-    let f = fixture(FakeCingulate::up());
-    let response = escape::preflight_response(
-        &f.executor,
-        &f.head,
-        "windows-escape",
-        &json!({"command":"pwd", "escape_sandbox":"Windows request"}),
-    )
-    .unwrap();
+#[test]
+fn sandbox_escape_windows_card_accepts_absolute_windows_paths() {
+    let mut fields = escape::CardFields {
+        call_key: "windows-escape".into(),
+        command: "pwd".into(),
+        cwd: r"C:\project".into(),
+        shell: r"C:\Program Files\PowerShell\7\pwsh.exe".into(),
+        escapes_level: crate::config::SandboxMode::Strict,
+        background: false,
+        reason: "Windows request".into(),
+        expires_in_ms: 10_000,
+    };
+    assert_eq!(fields.validate(), Ok(()));
+    fields.shell = r"C:pwsh.exe".into();
     assert_eq!(
-        response.data["code"],
-        aft_engine::sandbox_spawn::sandbox_escape::UNAVAILABLE_CODE
+        fields.validate(),
+        Err("shell must be an absolute path without NUL")
     );
-    assert_eq!(
-        response.data["message"],
-        aft_engine::sandbox_spawn::sandbox_escape::UNAVAILABLE
-    );
-    assert!(f.fake.calls("consent.request").is_empty());
 }

@@ -2612,7 +2612,7 @@ pub struct AppContext {
     compression_aggregates: Arc<crate::db::compression_events::CompressionAggregateCache>,
     bash_background: BgTaskRegistry,
     output_files: Arc<crate::output_store::OutputFiles>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     escalation_grants: Arc<aft_shell::sandbox_spawn::EscalationGrantState>,
     /// Thread-safe registry of TOML output filters. Lazy-built on first
     /// access; populated atomically via `RwLock`. Shared between command
@@ -3073,7 +3073,7 @@ impl AppContext {
             compression_aggregates,
             bash_background,
             output_files: crate::output_store::OutputFiles::shared(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             escalation_grants: Arc::default(),
             filter_registry: Arc::new(std::sync::RwLock::new(
                 crate::compress::toml_filter::FilterRegistry::default(),
@@ -4852,7 +4852,7 @@ impl AppContext {
         &self.bash_background
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn escalation_grants(&self) -> &Arc<aft_shell::sandbox_spawn::EscalationGrantState> {
         &self.escalation_grants
     }

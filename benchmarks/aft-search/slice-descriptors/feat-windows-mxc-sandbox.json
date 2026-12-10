@@ -1,0 +1,12 @@
+{
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "slice_class": "non_ranking",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "slices": [
+    "alfonso/task/bg_00be284d504cc8b4-windows-mxc-sandbox-branch-merge-main-after-sand"
+  ],
+  "note": "Windows shell sandbox launch, status, and approved escape handling. Search ranking and routing are unchanged."
+}

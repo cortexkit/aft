@@ -11439,7 +11439,7 @@ async fn drive_bash_elicitation_allow_daemon(input: FakeDaemonInput) {
         assert!(tool_result_is_error(&frame));
         assert_eq!(
             tool_result_text(&frame),
-            "This sandbox cannot run on Windows. Use a Linux or macOS runner, or ask the person to authorize another environment."
+            "The Windows sandbox launcher (aft-mxc-launch.exe) is missing next to aft.exe. Sandboxing is off. Install AFT from a release package to use it."
         );
         assert!(!touched.exists(), "a refused command must not run");
     } else {
@@ -11790,7 +11790,7 @@ async fn drive_bash_resolver_principal_daemon(input: FakeDaemonInput) {
         assert!(tool_result_is_error(&untrusted));
         assert_eq!(
             tool_result_text(&untrusted),
-            "This sandbox cannot run on Windows. Use a Linux or macOS runner, or ask the person to authorize another environment."
+            "The Windows sandbox launcher (aft-mxc-launch.exe) is missing next to aft.exe. Sandboxing is off. Install AFT from a release package to use it."
         );
     } else {
         assert!(
@@ -11932,7 +11932,7 @@ async fn drive_principal_trust_enforcement_daemon(input: FakeDaemonInput) {
         assert!(tool_result_is_error(&trusted_bash));
         assert_eq!(
             tool_result_text(&trusted_bash),
-            "This sandbox cannot run on Windows. Use a Linux or macOS runner, or ask the person to authorize another environment."
+            "The Windows sandbox launcher (aft-mxc-launch.exe) is missing next to aft.exe. Sandboxing is off. Install AFT from a release package to use it."
         );
     } else {
         assert!(

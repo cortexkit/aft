@@ -43,6 +43,7 @@ pub(super) fn spawn_detached_child(
     #[cfg(unix)] memory_gated: bool,
     #[cfg(windows)] suspend: bool,
     #[cfg(windows)] memory_capped: bool,
+    #[cfg(windows)] mxc_memory_limit: Option<u64>,
     scope: Option<&super::super::task_scope::ScopeLaunch>,
     #[cfg(unix)] identity_gate: LocalIdentityGate,
 ) -> Result<Child, String> {
@@ -141,9 +142,38 @@ pub(super) fn spawn_detached_child(
     {
         let _ = (shell_path, scope);
         match spawn_plan {
-            SpawnPlan::Unsandboxed | SpawnPlan::Unenforced { .. } | SpawnPlan::Host { .. } => {}
+            SpawnPlan::Unsandboxed | SpawnPlan::Unenforced { .. } => {}
+            SpawnPlan::Host { .. } => {
+                return Err(crate::sandbox_spawn::sandbox_escape::UNAVAILABLE.to_owned());
+            }
+            SpawnPlan::WindowsHost(_) => {
+                return crate::sandbox_spawn::windows_host::spawn_supervisor(io_handles)
+                    .map(Into::into)
+                    .map_err(|error| {
+                        crate::slog_warn!("could not start approved host supervisor: {error}");
+                        crate::sandbox_spawn::sandbox_escape::UNAVAILABLE.to_owned()
+                    });
+            }
             SpawnPlan::Refused { code, .. } => return Err((*code).to_string()),
-            SpawnPlan::Launcher { .. } => return Err("sandbox_unavailable".to_string()),
+            SpawnPlan::Launcher {
+                profile,
+                launcher_path,
+                ..
+            } => {
+                return crate::sandbox_spawn::windows_mxc::spawn(
+                    spawn_plan,
+                    profile,
+                    launcher_path,
+                    command,
+                    shell,
+                    paths,
+                    workdir,
+                    env,
+                    io_handles,
+                    mxc_memory_limit,
+                )
+                .map(Into::into);
+            }
         }
         let candidates = crate::windows_shell::bash_tool_candidates(shell);
         // Win32 process creation flags. We try with CREATE_BREAKAWAY_FROM_JOB
@@ -398,7 +428,8 @@ pub(super) fn reopen_windows_job(
 
 #[cfg(windows)]
 pub(super) fn legacy_windows_memory_mib(metadata: &PersistedTask) -> Option<u64> {
-    if metadata.windows_job {
+    // MXC records its cap in the same format, but its owner has a separate job.
+    if metadata.windows_job || metadata.sandbox_native {
         return None;
     }
     let policy = metadata.memory_policy.as_ref()?;

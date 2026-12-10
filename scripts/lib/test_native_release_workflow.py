@@ -546,8 +546,42 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                     self.assertNotIn("if", verification)
                     self.assertNotIn("continue-on-error", verification)
                     expected_destination = f"packages/npm/{platform}/bin/aft" if publish == "publish-npm" else f"release-assets/aft-{platform}"
+                    if publish == "github-release" and platform == "win32-x64":
+                        expected_destination = "artifacts/win32-x64/aft.exe"
                     self.assertIn(expected_destination, verification["run"])
                     self.assertNotIn("cargo build", commands(job))
+
+    @unittest.skipUnless(shutil.which("npm") and os.name != "nt", "requires release host npm")
+    def test_windows_npm_gate_requires_both_executables_in_each_pack(self):
+        jobs = self.workflow("release.yml")["jobs"]
+        validate = "node scripts/validate-packages.mjs --check-windows-packs"
+        for job in ("rehearse-publish", "publish-npm"):
+            self.assertIn(validate, commands(jobs[job]))
+
+        scratch = ROOT / "target/scratch"
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="windows-npm-pack-", dir=scratch) as temp:
+            root = Path(temp)
+            manifests = [ROOT / "packages/npm" / platform / "package.json" for platform in PLATFORMS]
+            manifests.extend(ROOT / "packages" / package / "package.json" for package in (
+                "aft-bridge", "aft-cli", "opencode-plugin", "pi-plugin",
+            ))
+            for source in [ROOT / "scripts/validate-packages.mjs", *manifests]:
+                destination = root / source.relative_to(ROOT)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, destination)
+            for platform in ("win32-x64", "win32-arm64"):
+                bin_dir = root / "packages/npm" / platform / "bin"
+                bin_dir.mkdir()
+                (bin_dir / "aft.exe").write_bytes(b"fixture binary")
+                (bin_dir / "aft-mxc-launch.exe").write_bytes(b"fixture launcher")
+
+            result = subprocess.run(validate.split(), cwd=root, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            (root / "packages/npm/win32-arm64/bin/aft-mxc-launch.exe").unlink()
+            result = subprocess.run(validate.split(), cwd=root, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, result)
+            self.assertIn("[@cortexkit/aft-win32-arm64] npm pack is missing nonempty bin/aft-mxc-launch.exe", result.stderr)
 
     def test_every_path_dependency_of_a_published_crate_is_published_first(self):
         # crates.io refuses a crate whose dependencies it can't resolve, and it
@@ -843,10 +877,10 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         run = commands(self.rehearsal)
         self.assertIn("bun run --cwd packages/aft-bridge build", run)
         self.assertIn("bun run --filter '*' build", run)
-        self.assertIn("node scripts/validate-packages.mjs", run)
+        self.assertIn("node scripts/validate-packages.mjs --check-windows-packs", run)
         self.assertIn("--candidate --require-platform-artifacts", run)
         pack = next(step["run"] for step in self.rehearsal["steps"] if step.get("name") == "Rehearse every npm package")
-        expected = [f"./packages/npm/{platform}" for platform in PLATFORMS]
+        expected = [f"./packages/npm/{platform}" for platform in PLATFORMS if not platform.startswith("win32-")]
         expected += [f"./packages/{package}" for package in ("aft-bridge", "opencode-plugin", "pi-plugin", "aft-cli")]
         # Execute the actual loops with a shell function instead of calling npm.
         result = subprocess.run(["bash", "-e", "-c", 'npm() { printf "%s %s %s\\n" "$1" "$2" "$3"; };\n' + pack], capture_output=True, text=True)

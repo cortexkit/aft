@@ -65,6 +65,32 @@ fn resume_suspended_child(pid: u32) -> Result<(), String> {
     Err("suspended Windows task thread not found".into())
 }
 
+fn release_piped_child(
+    child: &mut Child,
+    plan: &SpawnPlan,
+    paths: &TaskPaths,
+    env: &HashMap<String, String>,
+    suspended: bool,
+) -> Result<(), String> {
+    if let SpawnPlan::WindowsHost(invocation) = plan {
+        // The supervisor cannot start the payload until it receives the
+        // verified invocation. For capped tasks, send it only after job setup.
+        child
+            .stdin
+            .take()
+            .ok_or_else(|| std::io::Error::other("missing approved host supervisor pipe"))
+            .and_then(|pipe| invocation.send(pipe, &paths.exit, env))
+            .map_err(|error| {
+                crate::slog_warn!("could not send approved host payload: {error}");
+                crate::sandbox_spawn::sandbox_escape::UNAVAILABLE.to_owned()
+            })
+    } else if suspended {
+        resume_suspended_child(child.id())
+    } else {
+        Ok(())
+    }
+}
+
 impl BgTaskRegistry {
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
@@ -195,8 +221,19 @@ impl BgTaskRegistry {
         metadata.completion_ticket_digest = completion_secrets.ticket_digest.clone();
         attach_sandbox_metadata(&mut metadata, &spawn_plan);
         metadata.launch_owner = ProcessIdentity::of(std::process::id());
-        let mut windows_job = Job::prepare_suspended(memory_limit_mib, &task_id)?;
+        let mut windows_job = if metadata.sandbox_native {
+            // MXC puts its own owner and guest in a commit-limited job. The
+            // registry records the policy but must not attach a second job.
+            metadata.sandbox_temp_dir = Some(paths.io_dir.join("mxc-temp"));
+            metadata.memory_policy = memory_limit_mib
+                .filter(|&mib| mib != 0)
+                .map(super::super::memory_limit::Monitor::windows_policy);
+            None
+        } else {
+            Job::prepare_suspended(memory_limit_mib, &task_id)?
+        };
         metadata.windows_job = windows_job.is_some();
+        let suspended = windows_job.is_some() && !matches!(&spawn_plan, SpawnPlan::WindowsHost(_));
         if let Err(error) = write_task_at(&task_layout, &metadata) {
             let _ = delete_resolved_task(&task_layout);
             return Err(format!("failed to persist background task metadata: {error}").into());
@@ -223,8 +260,9 @@ impl BgTaskRegistry {
             &env,
             &mut io_handles,
             false,
-            windows_job.is_some(),
-            memory_limit_mib.is_some_and(|mib| mib != 0),
+            suspended,
+            windows_job.is_some() && memory_limit_mib.is_some_and(|mib| mib != 0),
+            memory_limit_mib,
             None,
         ) {
             Ok(child) => child,
@@ -245,11 +283,11 @@ impl BgTaskRegistry {
 
         let child_pid = child.id();
         child.declare_agent();
-        if windows_job.is_some() {
+        let released = if windows_job.is_some() {
             // Kill-on-close only protects the root after assignment. Rust's
             // std::process::Command cannot assign the root atomically at creation,
             // so a crash between spawn and assignment can still strand it.
-            if let Err(error) = Job::attach_pending(&mut windows_job, &task_id, child_pid)
+            Job::attach_pending(&mut windows_job, &task_id, child_pid)
                 .and_then(|()| {
                     #[cfg(test)]
                     super::windows_job_tests::pause_piped_launch("before-persist", &paths, &child);
@@ -264,11 +302,11 @@ impl BgTaskRegistry {
                 .and_then(|()| {
                     #[cfg(test)]
                     super::windows_job_tests::pause_piped_launch("after-persist", &paths, &child);
-                    resume_suspended_child(child_pid)
+                    release_piped_child(&mut child, &spawn_plan, &paths, &env, suspended)
                 })
                 .and_then(|()| {
                     if let Some(job) = &windows_job {
-                        // Replay may adopt this root only after it has resumed.
+                        // Replay may adopt the root only after the payload is released.
                         // Keep kill-on-close armed until that state is durable.
                         metadata.status = BgTaskStatus::Running;
                         self.persist_task(&paths, &metadata)
@@ -288,16 +326,18 @@ impl BgTaskRegistry {
                     }
                     Ok(())
                 })
-            {
-                log_bash_kill(&task_id, Some(child_pid), None, "spawn_memory_gate_failed");
-                if let Some(job) = &windows_job {
-                    let _ = job.terminate();
-                }
-                let _ = child.kill();
-                let _ = child.wait();
-                self.fail_memory_spawn(&mut metadata, &paths, &error, canonical_project_root);
-                return Err(error.into());
+        } else {
+            release_piped_child(&mut child, &spawn_plan, &paths, &env, suspended)
+        };
+        if let Err(error) = released {
+            log_bash_kill(&task_id, Some(child_pid), None, "spawn_memory_gate_failed");
+            if let Some(job) = &windows_job {
+                let _ = job.terminate();
             }
+            let _ = child.kill();
+            let _ = child.wait();
+            self.fail_memory_spawn(&mut metadata, &paths, &error, canonical_project_root);
+            return Err(error.into());
         }
         if let Some(monitor) =
             scope_spawn::windows_memory_monitor(memory_limit_mib, windows_job.as_ref())

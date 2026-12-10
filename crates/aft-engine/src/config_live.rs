@@ -40,6 +40,7 @@ use crate::config_resolve::{
 };
 pub use crate::config_sources::{set_process_user_config_path, ConfigSources, TierSource};
 use crate::context::AppContext;
+use crate::sandbox_spawn::effective_profile_mode;
 
 /// File name both config tiers use.
 const CONFIG_FILE_NAME: &str = "aft.jsonc";
@@ -845,14 +846,24 @@ fn hold_project_loosening(candidate: &mut Config, floor: &Config) -> Vec<&'stati
         candidate.url_fetch_allow_private = false;
         held.push("url_fetch_allow_private");
     }
-    if candidate.sandbox.profile.worker < floor.sandbox.profile.worker {
-        candidate.sandbox.profile.worker = floor.sandbox.profile.worker;
-        held.push("sandbox.profile.worker");
+    macro_rules! hold_sandbox_profile {
+        ($role:ident, $worker:literal) => {
+            // An explicit Windows profile can refuse commands where its
+            // otherwise identical implicit default would run unsandboxed.
+            if candidate.sandbox.profile.$role < floor.sandbox.profile.$role
+                || (floor.sandbox.profile_explicit.$role
+                    && !candidate.sandbox.profile_explicit.$role
+                    && effective_profile_mode(&candidate.sandbox, $worker)
+                        < effective_profile_mode(&floor.sandbox, $worker))
+            {
+                candidate.sandbox.profile.$role = floor.sandbox.profile.$role;
+                candidate.sandbox.profile_explicit.$role = floor.sandbox.profile_explicit.$role;
+                held.push(concat!("sandbox.profile.", stringify!($role)));
+            }
+        };
     }
-    if candidate.sandbox.profile.head < floor.sandbox.profile.head {
-        candidate.sandbox.profile.head = floor.sandbox.profile.head;
-        held.push("sandbox.profile.head");
-    }
+    hold_sandbox_profile!(worker, true);
+    hold_sandbox_profile!(head, false);
     if floor.bash.disclaim_privacy && !candidate.bash.disclaim_privacy {
         candidate.bash.disclaim_privacy = true;
         held.push("bash.disclaim_privacy");
@@ -1130,8 +1141,20 @@ pub fn apply_live_config(published: &Config, candidate: &Config, connected: &Con
     live!("lsp.worker_rust_analyzers", lsp_user_worker_rust_analyzers);
     live!("backup.max_file_size", backup.max_file_size);
     // Sandbox: every spawn reads the snapshot its request pinned.
-    live!("sandbox.profile.worker", sandbox.profile.worker);
-    live!("sandbox.profile.head", sandbox.profile.head);
+    macro_rules! sandbox_role {
+        ($role:ident) => {
+            if published.sandbox.profile.$role != candidate.sandbox.profile.$role
+                || published.sandbox.profile_explicit.$role
+                    != candidate.sandbox.profile_explicit.$role
+            {
+                next.sandbox.profile.$role = candidate.sandbox.profile.$role;
+                next.sandbox.profile_explicit.$role = candidate.sandbox.profile_explicit.$role;
+                applied.push(concat!("sandbox.profile.", stringify!($role)));
+            }
+        };
+    }
+    sandbox_role!(worker);
+    sandbox_role!(head);
     live!("sandbox.write_allow", sandbox.write_allow);
     live!("sandbox.read_deny", sandbox.read_deny);
     // Bash runtime.
@@ -1318,6 +1341,7 @@ fn classification_is_exhaustive(config: &Config) {
     } = remote_exec;
     let crate::config::SandboxConfig {
         profile: _,
+        profile_explicit: _,
         write_allow: _,
         read_deny: _,
     } = sandbox;

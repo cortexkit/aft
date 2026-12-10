@@ -12,6 +12,10 @@
   "bin": {
     "aft": "bin/aft.exe"
   },
+  "files": [
+    "bin/aft.exe",
+    "bin/aft-mxc-launch.exe"
+  ],
   "license": "MIT",
   "repository": {
     "type": "git",

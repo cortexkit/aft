@@ -1,0 +1,569 @@
+use super::helpers::{user_config, AftProcess};
+use serde_json::{json, Value};
+use std::ffi::OsStr;
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+const SESSION: &str = "windows-mxc-integration";
+
+struct Fixture {
+    _root: tempfile::TempDir,
+    project: PathBuf,
+    storage: PathBuf,
+    binary: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Option<Self> {
+        // Server Windows runners cannot run the native suite. On the dedicated
+        // workflow every test requires the real backend and no case may skip.
+        let guest = PathBuf::from(std::env::var_os("AFT_TEST_WINDOWS_MXC_GUEST")?);
+        let binary = crate::test_helpers::aft_binary::source_binary();
+        let support = Command::new(&binary)
+            .args(["sandbox-launch", "--support"])
+            .output()
+            .unwrap();
+        assert!(support.status.success(), "{support:?}");
+        let support: Value = serde_json::from_slice(&support.stdout).unwrap();
+        assert_eq!(support["backend"], "mxc-processcontainer", "{support}");
+        assert_eq!(support["network"], "On Windows, sandboxed commands can reach the internet and localhost, but not other computers on the local network.");
+        assert_eq!(support["writes"], "On Windows, sandboxed commands can write only to the project, approved folders, temp and tool caches.");
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let storage = root.path().join("storage");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir(&storage).unwrap();
+        std::fs::copy(&guest, project.join("guest.exe")).unwrap();
+        Some(Self {
+            _root: root,
+            project,
+            storage,
+            binary,
+        })
+    }
+
+    fn daemon(&self, deny_egress: bool, memory: u64) -> AftProcess {
+        self.daemon_with_shell(deny_egress, memory, OsStr::new(""))
+    }
+
+    fn daemon_with_shell(&self, deny_egress: bool, memory: u64, shell: &OsStr) -> AftProcess {
+        let mut env = vec![("SHELL", shell)];
+        if deny_egress {
+            env.push(("AFT_TEST_MXC_EGRESS_DENY", OsStr::new("1")));
+        }
+        let mut aft = AftProcess::spawn_binary_with_env(&self.binary, &env);
+        let mut bash = json!({"background": true, "rewrite": false});
+        if memory > 0 {
+            bash["memory_limit_mib"] = json!(memory);
+        }
+        let result = aft.send(&json!({
+            "id": "configure-windows-mxc",
+            "command": "configure",
+            "harness": "opencode",
+            "project_root": self.project,
+            "storage_dir": self.storage,
+            "bash_permissions": true,
+            "config": user_config(json!({
+                "bash": bash,
+                "sandbox": {"profile": {"head":"strict", "worker":"strict"}, "read_deny": [self.project.join("blocked.txt")]},
+            })),
+        }).to_string());
+        assert_eq!(result["success"], true, "{result}");
+        aft
+    }
+}
+
+fn run(aft: &mut AftProcess, command: &str, background: bool) -> Value {
+    run_with_shell(aft, command, background, "powershell")
+}
+
+fn run_with_shell(aft: &mut AftProcess, command: &str, background: bool, shell: &str) -> Value {
+    aft.send(
+        &json!({
+        "id": "windows-mxc-command", "method": "bash", "session_id": SESSION,
+        "params": {"command": command, "shell": shell, "background": background, "foreground_orchestrate": true,
+                   "permissions_requested": true, "permissions_granted": [command], "compressed": false},
+        })
+        .to_string(),
+    )
+}
+
+fn expect(aft: &mut AftProcess, command: &str, marker: &str, code: i64) {
+    let response = run(aft, command, false);
+    expect_response(&response, command, marker, code);
+}
+
+fn expect_response(response: &Value, command: &str, marker: &str, code: i64) {
+    let output = response["output"].as_str().unwrap_or_default();
+    assert_eq!(
+        response["exitCode"]
+            .as_i64()
+            .or_else(|| response["exit_code"].as_i64()),
+        Some(code),
+        "Expected exit {code} from {command:?}. Launcher and guest output:\n{output}\nReply:\n{response:#}"
+    );
+    assert!(
+        response["output"]
+            .as_str()
+            .is_some_and(|output| output.contains(marker)),
+        "{response}"
+    );
+}
+
+fn wait_file(path: &Path) -> String {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok(value) = std::fs::read_to_string(path) {
+            if !value.is_empty() {
+                return value;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {}",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn wait_task_file(aft: &mut AftProcess, task: &str, path: &Path) -> String {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok(value) = std::fs::read_to_string(path) {
+            if !value.is_empty() {
+                return value;
+            }
+        }
+        let state = task_request(aft, "bash_status", task);
+        assert!(
+            !matches!(
+                state["status"].as_str(),
+                Some("failed" | "completed" | "killed")
+            ) && Instant::now() < deadline,
+            "Guest did not publish {}. Launcher and guest output:\n{}\nStatus:\n{state:#}",
+            path.display(),
+            state["output_preview"].as_str().unwrap_or_default(),
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn windows_mxc_denies_a_file_and_enforces_readonly_nested_in_a_writable_checkout() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut aft = fixture.daemon(false, 0);
+    let project = &fixture.project;
+    std::fs::write(project.join("blocked.txt"), "blocked-content").unwrap();
+    std::fs::write(project.join("allowed.txt"), "allowed-content").unwrap();
+    std::fs::create_dir_all(project.join(".cortexkit/aft/filters")).unwrap();
+    let readonly = project.join(".cortexkit/aft/filters/marker.txt");
+    std::fs::write(&readonly, "readonly-content").unwrap();
+    expect(
+        &mut aft,
+        r".\guest.exe read allowed.txt",
+        "READ allowed-content",
+        0,
+    );
+    expect(&mut aft, r".\guest.exe read blocked.txt", "READ_DENIED", 31);
+    expect(
+        &mut aft,
+        r".\guest.exe read .cortexkit\aft\filters\marker.txt",
+        "READ readonly-content",
+        0,
+    );
+    expect(
+        &mut aft,
+        r".\guest.exe write .cortexkit\aft\filters\marker.txt",
+        "WRITE_DENIED",
+        31,
+    );
+    expect(&mut aft, r".\guest.exe write allowed.txt", "WRITE_OK", 0);
+    assert_eq!(
+        std::fs::read_to_string(&readonly).unwrap(),
+        "readonly-content"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join("allowed.txt")).unwrap(),
+        "changed"
+    );
+}
+
+#[test]
+fn windows_mxc_worker_checkout_keeps_project_controls_readonly() {
+    use aft::bash_background::{BashShell, BgTaskRegistry, HardKill};
+    use aft::config::{Config, SandboxMode, SandboxRoles};
+    use aft::context::AppContext;
+    use aft::parser::TreeSitterProvider;
+    use aft::sandbox_spawn::{
+        resolve_sandbox_spawn, windows_mxc, with_worker_jail, AuthenticatedPrincipal,
+        RequestedSandboxTier, SandboxTaskKind, SpawnPlan,
+    };
+
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let storage = &fixture.storage;
+    // A worker checkout can sit under a private store, which requires an
+    // explicit checkout carve-out without making its controls writable.
+    let project = &storage.join("checkout");
+    std::fs::create_dir(project).unwrap();
+    std::fs::copy(fixture.project.join("guest.exe"), project.join("guest.exe")).unwrap();
+    let control = project.join(".mcp.json");
+    let missing = project.join(".envrc");
+    std::fs::write(&control, "{}").unwrap();
+    // The rest of the store must stay unreadable beside the checkout.
+    std::fs::write(storage.join("private.txt"), "private").unwrap();
+    std::fs::create_dir(storage.join("peer")).unwrap();
+    std::fs::write(storage.join("peer/private.txt"), "private").unwrap();
+    let ctx = AppContext::new(
+        Box::new(TreeSitterProvider::new()),
+        Config {
+            project_root: Some(project.clone()),
+            storage_dir: Some(storage.clone()),
+            ..Config::default()
+        },
+    );
+    for mode in [SandboxMode::Standard, SandboxMode::Strict] {
+        ctx.update_config(|config| {
+            config.sandbox.profile = SandboxRoles {
+                head: SandboxMode::Off,
+                worker: mode,
+            };
+        });
+        with_worker_jail(true, || {
+            // Fixture::new checked support using the real AFT binary. The test
+            // process isn't a launcher, so point the plan at that binary too.
+            let mut plan = windows_mxc::with_test_support(windows_mxc::Support::Available, || {
+                resolve_sandbox_spawn(
+                    &ctx,
+                    &AuthenticatedPrincipal::FirstParty,
+                    RequestedSandboxTier::Native,
+                    SandboxTaskKind::BashForeground,
+                    storage,
+                    None,
+                )
+            });
+            let SpawnPlan::Launcher {
+                ref profile,
+                ref mut launcher_path,
+                ..
+            } = plan
+            else {
+                panic!("expected a native worker plan: {plan:?}");
+            };
+            assert!(profile.worker_jail);
+            assert_eq!(profile.mode, mode);
+            *launcher_path = fixture.binary.clone();
+
+            let registry = BgTaskRegistry::new(Default::default());
+            let task = registry
+                .spawn_with_shell(
+                    plan,
+                    concat!(
+                        "Write-Output (\"MXC guest cwd: {0}\" -f $PWD.Path)\n",
+                        ".\\guest.exe write allowed.txt\nif ($LASTEXITCODE -ne 0) { exit 1 }\n",
+                        ".\\guest.exe read .mcp.json\nif ($LASTEXITCODE -ne 0) { exit 2 }\n",
+                        ".\\guest.exe write .mcp.json\nif ($LASTEXITCODE -ne 31) { exit 3 }\n",
+                        ".\\guest.exe write .envrc\nif ($LASTEXITCODE -ne 31) { exit 4 }\n",
+                        ".\\guest.exe read ..\\private.txt\nif ($LASTEXITCODE -ne 31) { exit 5 }\n",
+                        ".\\guest.exe read ..\\peer\\private.txt\nif ($LASTEXITCODE -ne 31) { exit 6 }\n",
+                        "exit 0",
+                    ),
+                    BashShell::Powershell,
+                    PathBuf::from("pwsh.exe"),
+                    SESSION.into(),
+                    project.clone(),
+                    Default::default(),
+                    HardKill::After(Duration::from_secs(30)),
+                    None,
+                    storage.clone(),
+                    1,
+                    false,
+                    false,
+                    Some(project.clone()),
+                )
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(45);
+            loop {
+                let state = registry
+                    .status(&task, SESSION, Some(project), Some(storage), 4096)
+                    .unwrap();
+                if state.info.status.is_terminal() {
+                    assert_eq!(
+                        state.exit_code,
+                        Some(0),
+                        "{mode}: expected checkout {}. Launcher and guest output:\n{}\nStatus: {state:?}",
+                        project.display(),
+                        state.output_preview
+                    );
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{mode}: {state:?}");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+        assert_eq!(std::fs::read_to_string(&control).unwrap(), "{}");
+        assert!(!missing.exists());
+        assert_eq!(
+            std::fs::read_to_string(project.join("allowed.txt")).unwrap(),
+            "changed"
+        );
+        eprintln!("MXC worker {mode}: ordinary write allowed; control write and creation refused; store kept private");
+    }
+}
+
+#[test]
+fn windows_mxc_explicit_network_deny_keeps_host_loopback() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let endpoint = ("github.com", 443)
+        .to_socket_addrs()
+        .unwrap()
+        .find(|addr| {
+            addr.is_ipv4() && TcpStream::connect_timeout(addr, Duration::from_secs(2)).is_ok()
+        })
+        .expect("host control could not establish public IPv4 egress");
+    let remote = format!(r".\guest.exe connect {endpoint}");
+    expect(&mut fixture.daemon(false, 0), &remote, "TCP_CONNECTED", 0);
+    let mut denied = fixture.daemon(true, 0);
+    expect(&mut denied, &remote, "TCP_DENIED", 32);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let local = format!(r".\guest.exe connect {}", listener.local_addr().unwrap());
+    expect(&mut denied, &local, "TCP_CONNECTED", 0);
+}
+
+#[test]
+fn windows_mxc_job_commit_budget_refuses_large_allocations() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let command = r".\guest.exe memory";
+    expect(
+        &mut fixture.daemon(false, 0),
+        command,
+        "ALLOCATION_COMMITTED",
+        0,
+    );
+    expect(
+        &mut fixture.daemon(false, 128),
+        command,
+        "ALLOCATION_REFUSED",
+        33,
+    );
+}
+
+fn task_request(aft: &mut AftProcess, method: &str, task_id: &str) -> Value {
+    aft.send(&json!({"id": method, "method": method, "session_id": SESSION, "params": {"task_id": task_id}}).to_string())
+}
+
+#[test]
+fn windows_mxc_kill_ends_a_live_descendant() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut aft = fixture.daemon(false, 0);
+    let launch = run(&mut aft, r".\guest.exe tree", true);
+    let task = launch["task_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{launch}"));
+    let leaf = wait_task_file(&mut aft, task, &fixture.project.join("leaf.ready"))
+        .parse::<u32>()
+        .unwrap();
+    assert_eq!(
+        wait_file(&fixture.project.join("tree.pid")),
+        leaf.to_string()
+    );
+    assert!(aft_base::process_identity::is_process_alive(leaf));
+    let killed = task_request(&mut aft, "bash_kill", task);
+    assert_eq!(killed["success"], true, "{killed}");
+    assert!(
+        !aft_base::process_identity::is_process_alive(leaf),
+        "MXC descendant {leaf} survived the kill"
+    );
+}
+
+#[test]
+fn windows_mxc_background_command_survives_daemon_restart() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut aft = fixture.daemon(false, 0);
+    let launch = run(&mut aft, r".\guest.exe wait restart", true);
+    let task = launch["task_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{launch}"));
+    let pid = wait_task_file(&mut aft, task, &fixture.project.join("restart.ready"))
+        .parse::<u32>()
+        .unwrap();
+    let status = Command::new("taskkill.exe")
+        .args(["/F", "/PID", &aft.pid().to_string()])
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "could not terminate only the daemon: {status}"
+    );
+    drop(aft);
+    let mut restarted = fixture.daemon(false, 0);
+    let state = task_request(&mut restarted, "bash_status", task);
+    assert_eq!(state["status"], "running", "{state}");
+    assert!(aft_base::process_identity::is_process_alive(pid));
+    std::fs::write(fixture.project.join("restart.release"), "release").unwrap();
+    assert_eq!(
+        wait_file(&fixture.project.join("restart.done")),
+        "guest wrote after host release"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let state = task_request(&mut restarted, "bash_status", task);
+        if state["status"] == "completed" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{state}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn windows_mxc_refuses_pty_before_running_the_command() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut aft = fixture.daemon(false, 0);
+    let result = aft.send(
+        &json!({
+            "id": "mxc-pty", "method": "bash", "session_id": SESSION,
+            "params": {"command": r".\guest.exe write pty.txt", "pty": true,
+                       "permissions_requested": true, "compressed": false},
+        })
+        .to_string(),
+    );
+    assert_eq!(result["code"], "sandbox_unavailable", "{result}");
+    assert_eq!(
+        result["message"], "Interactive commands can't run in the Windows sandbox.",
+        "{result}"
+    );
+    assert!(!fixture.project.join("pty.txt").exists());
+}
+
+fn escape(aft: &mut AftProcess, command: &str, grant: Option<&str>) -> Value {
+    let mut permissions = vec![command];
+    permissions.extend(grant);
+    aft.send(
+        &json!({
+            "id": "mxc-escape", "method": "bash", "session_id": SESSION,
+            "params": {"command": command, "shell": "powershell", "escape_sandbox": "Read the blocked fixture once.",
+                       "foreground_orchestrate": true, "permissions_granted": permissions,
+                       "env": {"AFT_ESCAPE_TEST": "approved", "sUbC_CrEdEnTiAl_Test": "must-not-leak"},
+                       "compressed": false},
+        })
+        .to_string(),
+    )
+}
+
+fn waiting_escape(response: &Value) -> &str {
+    assert_eq!(response["code"], "sandbox_escape_required", "{response}");
+    assert!(Path::new(response["sandbox_escape"]["shell"].as_str().unwrap()).is_absolute());
+    response["sandbox_escape"]["grant_id"].as_str().unwrap()
+}
+
+fn escape_refused(response: &Value, class: &str) {
+    assert_eq!(response["code"], "sandbox_escalation_denied", "{response}");
+    assert_eq!(response["mismatch_class"], class, "{response}");
+    assert_eq!(
+        response["message"],
+        format!("sandbox host escalation grant refused: {class}"),
+        "{response}"
+    );
+}
+
+#[test]
+fn windows_mxc_escape_runs_the_approved_command_outside_once() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut aft = fixture.daemon(false, 0);
+    std::fs::write(fixture.project.join("blocked.txt"), "blocked-content").unwrap();
+    expect(&mut aft, r".\guest.exe read blocked.txt", "READ_DENIED", 31);
+    let marker = fixture.project.join("escape-count.txt");
+    let command = r".\guest.exe escape-read blocked.txt escape-count.txt";
+    let first = escape(&mut aft, command, None);
+    let grant = waiting_escape(&first);
+    assert!(!marker.exists(), "unapproved command ran");
+
+    let approved = escape(&mut aft, command, Some(grant));
+    assert_eq!(approved["success"], true, "{approved:#}");
+    assert_eq!(
+        approved["exitCode"]
+            .as_i64()
+            .or_else(|| approved["exit_code"].as_i64()),
+        Some(0),
+        "{approved:#}"
+    );
+    assert!(
+        approved["output"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("READ blocked-content"),
+        "{approved:#}"
+    );
+    escape_refused(&escape(&mut aft, command, Some(grant)), "consumed");
+    assert_eq!(
+        std::fs::read_to_string(marker)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["once"]
+    );
+}
+
+#[test]
+fn windows_mxc_escape_refuses_a_changed_command_and_burns_the_grant() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut aft = fixture.daemon(false, 0);
+    let original = r".\guest.exe write original.txt";
+    let changed = r".\guest.exe write changed.txt";
+    let first = escape(&mut aft, original, None);
+    let grant = waiting_escape(&first);
+    escape_refused(&escape(&mut aft, changed, Some(grant)), "digest_mismatch");
+    escape_refused(&escape(&mut aft, original, Some(grant)), "consumed");
+    assert!(!fixture.project.join("original.txt").exists());
+    assert!(!fixture.project.join("changed.txt").exists());
+}
+
+#[test]
+fn windows_mxc_refuses_vault_secrets_before_running_the_command() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut aft = fixture.daemon(false, 0);
+    let result = run(
+        &mut aft,
+        r#".\guest.exe write vault.txt "{{ck-secret:test}}""#,
+        false,
+    );
+    assert_eq!(result["code"], "secrets_sandbox_required", "{result}");
+    assert_eq!(result["message"], "Vault secrets in commands aren't supported in the Windows sandbox yet. The command didn't run.", "{result}");
+    assert!(!fixture.project.join("vault.txt").exists());
+}
+
+#[test]
+fn windows_mxc_git_bash_uses_the_portable_git_installation() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let bash =
+        std::env::var_os("AFT_TEST_WINDOWS_MXC_BASH").expect("pinned Git Bash from CI setup");
+    let mut aft = fixture.daemon_with_shell(false, 0, &bash);
+    let command = r#"printf 'MXC_GIT_BASH %s\n' "$BASH_VERSION""#;
+    let response = run_with_shell(&mut aft, command, false, "bash");
+    expect_response(&response, command, "MXC_GIT_BASH 5.", 0);
+}

@@ -22,6 +22,10 @@
 # the Docker-based `cross` release builds (where sccache isn't installed) and
 # would break CI. See README (Development) for local sccache setup.
 
+[env]
+# An unset variable can select the SDK's bundled telemetry routing component.
+MXC_TELEMETRY_COMPONENT_PATH = { value = "", force = true }
+
 [profile.dev]
 debug = "line-tables-only"
 

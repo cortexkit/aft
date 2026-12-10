@@ -10,7 +10,7 @@ pub trait ConfigPin {}
 pub trait SandboxHost: PinnedConfig + Sync {
     fn access_policy(&self, id: &str) -> Result<AccessPolicy, Response>;
     fn storage_dir(&self) -> PathBuf;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn escalation_grants(&self) -> &std::sync::Arc<super::EscalationGrantState>;
     #[cfg(target_os = "linux")]
     fn pin_config(&self) -> Box<dyn ConfigPin + '_>;
@@ -25,7 +25,7 @@ impl<T: SandboxHost + Send + ?Sized> SandboxHost for Arc<T> {
         (**self).storage_dir()
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn escalation_grants(&self) -> &Arc<super::EscalationGrantState> {
         (**self).escalation_grants()
     }
