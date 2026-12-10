@@ -291,6 +291,13 @@ fn check_sort(args: Words<'_>, result: &mut Delegation) -> Known<()> {
         if text == "--" {
             break;
         }
+        if sort_takes_next(text) && index < args.len() {
+            // A separate value must stay one word. If it can split, only
+            // the first resulting word is consumed as the value.
+            scalar(args, index)?;
+            index += 1;
+            continue;
+        }
         let (name, value) = match text.split_once('=') {
             Some((name, value)) => (name, Some(value)),
             None => (text, None),
@@ -314,4 +321,29 @@ fn check_sort(args: Words<'_>, result: &mut Delegation) -> Known<()> {
         result.literal_argv(std::slice::from_ref(&program), true)?;
     }
     Ok(())
+}
+
+fn sort_takes_next(option: &str) -> bool {
+    if let Some(long) = option.strip_prefix("--") {
+        // Required arguments only; --check's optional mode is attached.
+        return matches!(
+            long,
+            "batch-size"
+                | "buffer-size"
+                | "field-separator"
+                | "files0-from"
+                | "key"
+                | "output"
+                | "parallel"
+                | "random-source"
+                | "sort"
+                | "temporary-directory"
+        );
+    }
+    option.strip_prefix('-').is_some_and(|flags| {
+        // The first short option that takes a value ends the bundle. Any
+        // remaining characters are its attached value, not more flags.
+        let mut flags = flags.chars();
+        flags.find(|flag| "kotTS".contains(*flag)).is_some() && flags.as_str().is_empty()
+    })
 }
