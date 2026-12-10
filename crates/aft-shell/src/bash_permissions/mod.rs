@@ -41,6 +41,7 @@ pub(crate) mod locale;
 mod msys_path;
 mod option_paths;
 mod parse_coverage;
+mod path_lookup;
 mod path_resolution;
 mod readability;
 #[cfg(test)]
@@ -68,6 +69,8 @@ mod review_six_tests;
 mod review_sixteen_tests;
 #[cfg(test)]
 mod review_ten_tests;
+#[cfg(test)]
+mod review_twenty_eight_tests;
 #[cfg(test)]
 mod review_twenty_five_tests;
 #[cfg(test)]
