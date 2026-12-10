@@ -315,9 +315,9 @@ fn inspect(ctx: &AppContext, payload: Value) -> Value {
             ctx.lsp().set_extra_env("AFT_FAKE_LSP_PULL", "1");
         }
     }
-    // The nonblocking path's Tier-1 soft-deadline refusal is re-asked by the
-    // shared helper; every other refusal comes back for the fixtures below.
-    crate::helpers::inspect_reasking_tier1_deadline(ctx, payload)
+    // Read the same warm diagnostics, but give the scanners time to finish.
+    // These fixtures assert on results, not the interactive soft deadline.
+    inspect_warm_event_driven(ctx, payload)
 }
 
 fn inspect_warm_event_driven(ctx: &AppContext, payload: Value) -> Value {
