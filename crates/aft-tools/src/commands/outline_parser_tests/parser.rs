@@ -1765,70 +1765,52 @@ pub(crate) mod outer {
     }
 
     #[test]
-    fn initialized_class_fields_are_methods_in_ts_and_tsx() {
+    fn callable_class_fields_are_methods_in_ts_and_tsx() {
         let source = r#"export class View {
   public onResize = throttle(() => 1, 100);
   private renderScene: (x: number) => number = memoize((x) => x + 1);
-  #handler = useCallback(handler, []);
+  #handler = useCallback(function () { return 1; }, []);
   static readonly arrow = () => 1;
   readonly fn = function () { return 1; };
-  generator = function* () { yield 1; };
   count = 0;
-  options = { enabled: true };
+  static value = initialize();
+  indirect = useCallback(callback, []);
   uninitialized: number;
 }"#;
-        let tsx = source.replace("{ enabled: true }", "<span>ready</span>");
+        let tsx = source.replace("(x) => x + 1", "(x) => <span>{x}</span>");
         for (lang, source) in [(LangId::TypeScript, source), (LangId::Tsx, tsx.as_str())] {
             let symbols = symbols_from_source(source, lang);
-            assert_initialized_class_fields(
+            assert_callable_class_fields(
                 &symbols,
                 source,
-                &[
-                    "onResize",
-                    "renderScene",
-                    "#handler",
-                    "arrow",
-                    "fn",
-                    "generator",
-                    "count",
-                    "options",
-                ],
+                &["onResize", "renderScene", "#handler", "arrow", "fn"],
             );
         }
     }
 
     #[test]
-    fn initialized_class_fields_are_methods_in_js_and_jsx() {
+    fn callable_class_fields_are_methods_in_js_and_jsx() {
         let source = r#"export class View {
   onResize = throttle(() => 1, 100);
   static renderScene = memoize((x) => x + 1);
-  #handler = useCallback(handler, []);
+  #handler = useCallback(function () { return 1; }, []);
   arrow = () => 1;
   fn = function () { return 1; };
-  generator = function* () { yield 1; };
   count = 0;
-  options = { enabled: true };
+  static value = initialize();
+  indirect = useCallback(callback, []);
   uninitialized;
 }"#;
-        let names = [
-            "onResize",
-            "renderScene",
-            "#handler",
-            "arrow",
-            "fn",
-            "generator",
-            "count",
-            "options",
-        ];
+        let names = ["onResize", "renderScene", "#handler", "arrow", "fn"];
         let symbols = symbols_from_source(source, LangId::JavaScript);
-        assert_initialized_class_fields(&symbols, source, &names);
+        assert_callable_class_fields(&symbols, source, &names);
 
         let jsx = source.replace("(x) => x + 1", "(x) => <span>{x}</span>");
         let symbols = symbols_from_source(&jsx, LangId::JavaScript);
-        assert_initialized_class_fields(&symbols, &jsx, &names);
+        assert_callable_class_fields(&symbols, &jsx, &names);
     }
 
-    fn assert_initialized_class_fields(symbols: &[Symbol], source: &str, names: &[&str]) {
+    fn assert_callable_class_fields(symbols: &[Symbol], source: &str, names: &[&str]) {
         for (index, &name) in names.iter().enumerate() {
             let mut matching = symbols.iter().filter(|symbol| symbol.name == name);
             let field = matching
@@ -1847,7 +1829,12 @@ pub(crate) mod outer {
                 "{name}"
             );
         }
-        assert!(symbols.iter().all(|symbol| symbol.name != "uninitialized"));
+        for excluded in ["count", "value", "indirect", "uninitialized"] {
+            assert!(
+                symbols.iter().all(|symbol| symbol.name != excluded),
+                "unexpected {excluded}: {symbols:?}"
+            );
+        }
     }
 
     #[test]

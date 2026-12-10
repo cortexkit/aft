@@ -35,20 +35,20 @@ pub(super) const QUERY: &str = r#"
 (class_declaration
   name: (type_identifier) @class.name) @class.def
 
-;; method definitions inside classes
+;; methods and function-valued fields inside classes
 (class_declaration
   name: (type_identifier) @method.class_name
-  body: (class_body
-    (method_definition
-      name: (property_identifier) @method.name) @method.def))
-
-;; initialized fields use the same symbol kind and scope as methods
-(class_declaration
-  name: (type_identifier) @method.class_name
-  body: (class_body
+  body: (class_body [
+    (method_definition name: (property_identifier) @method.name)
     (public_field_definition
       name: (_) @method.name
-      value: (_)) @method.def))
+      value: [
+        (arrow_function)
+        (function_expression)
+        (call_expression
+          arguments: (arguments [(arrow_function) (function_expression)]))
+      ])
+  ] @method.def))
 
 ;; interface declarations and callable members
 (interface_declaration

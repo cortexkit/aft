@@ -91,20 +91,20 @@ const JS_QUERY: &str = r#"
 (class_declaration
   name: (identifier) @class.name) @class.def
 
-;; method definitions inside classes
+;; methods and function-valued fields inside classes
 (class_declaration
   name: (identifier) @method.class_name
-  body: (class_body
-    (method_definition
-      name: (property_identifier) @method.name) @method.def))
-
-;; initialized fields use the same symbol kind and scope as methods
-(class_declaration
-  name: (identifier) @method.class_name
-  body: (class_body
+  body: (class_body [
+    (method_definition name: (property_identifier) @method.name)
     (field_definition
       property: (_) @method.name
-      value: (_)) @method.def))
+      value: [
+        (arrow_function)
+        (function_expression)
+        (call_expression
+          arguments: (arguments [(arrow_function) (function_expression)]))
+      ])
+  ] @method.def))
 
 ;; top-level const/let variable declarations
 (lexical_declaration
@@ -3041,7 +3041,7 @@ fn extract_ts_symbols<'tree>(
             });
         }
 
-        // Class method or initialized field
+        // Class method or function-valued field
         if let (Some(class_name_node), Some(name_node), Some(def_node)) =
             (method_class_name_node, method_name_node, method_def_node)
         {
