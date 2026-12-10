@@ -826,6 +826,60 @@ fn legacy_project_sources_keep_actual_file_paths() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn config_watch_read_does_not_queue_an_event_or_reload() {
+    use notify::Watcher;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("aft.jsonc");
+    std::fs::write(&file, "{}").unwrap();
+    let (tx, rx) = mpsc::channel();
+    let mut watcher = new_config_directory_watcher(tx, Default::default()).unwrap();
+    let mut attachment = DirAttachment::new(dir.path().to_path_buf());
+    assert!(attach_config_directory(&mut watcher, &mut attachment).0);
+
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}");
+    let queued = rx.recv_timeout(CONFIG_WATCH_POLL);
+    let reload = std::cell::Cell::new(false);
+    if let Ok(Ok(event)) = &queued {
+        handle_config_watch_event(&file, event, &mut attachment, &|| reload.set(true));
+    }
+    assert!(!reload.get(), "reading the config triggered a reload: {queued:?}");
+    assert!(matches!(queued, Err(mpsc::RecvTimeoutError::Timeout)));
+    watcher.unwatch(dir.path()).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn config_watch_bounds_a_burst_and_applies_the_last_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("aft.jsonc");
+    let (tx, rx) = mpsc::channel();
+    let mut watcher = new_config_directory_watcher(tx, Default::default()).unwrap();
+    let mut attachment = DirAttachment::new(dir.path().to_path_buf());
+    assert!(attach_config_directory(&mut watcher, &mut attachment).0);
+
+    // Unique rename sources prevent the kernel from merging the writes into
+    // one event. Leave the receiver idle until all the saves have finished.
+    const SAVES: usize = 128;
+    for version in 1..=SAVES {
+        let next = dir.path().join(format!("save-{version}"));
+        std::fs::write(&next, version.to_string()).unwrap();
+        std::fs::rename(next, &file).unwrap();
+    }
+    let applied = std::cell::RefCell::new(None);
+    let mut queued = 0;
+    while let Ok(event) = rx.recv_timeout(CONFIG_WATCH_POLL) {
+        queued += 1;
+        assert!(queued <= 16, "idle receiver retained {queued} events");
+        handle_config_watch_event(&file, &event.unwrap(), &mut attachment, &|| {
+            applied.replace(Some(std::fs::read_to_string(&file).unwrap()));
+        });
+    }
+    assert_eq!(applied.into_inner(), Some(SAVES.to_string()));
+}
+
 /// Stopping a config directory watch must never stall another thread's file
 /// I/O. notify 8's Windows backend could re-arm `ReadDirectoryChangesW` from
 /// a completion that arrived just before its stop cancelled the read, on the

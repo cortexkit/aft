@@ -947,6 +947,16 @@ impl StandingActor {
         ))
     }
 
+    #[cfg(test)]
+    fn submit_entry_pass_at(
+        &self,
+        entry: StandingRootEntry,
+        snapshot: &Config,
+        _now: std::time::Instant,
+    ) -> Option<tokio::sync::oneshot::Receiver<crate::protocol::Response>> {
+        self.submit_entry_pass(entry, snapshot)
+    }
+
     fn ensure_actor(&self, entry: &StandingRootEntry, snapshot: &Config) -> Option<ProjectRootId> {
         let root_id = match ProjectRootId::from_path(&entry.resolved_target) {
             Ok(root_id) => root_id,
@@ -2563,6 +2573,29 @@ mod tests {
             !fixture.search_cache().exists(),
             "a failed data layer build fell back to today's search cache"
         );
+    }
+
+    #[test]
+    fn a_current_standing_root_waits_between_verifications() {
+        let fixture = StandingFixture::new(vec![IndexKind::Search]);
+        fixture.pass(); // Publish the initial checkout.
+        let started = std::time::Instant::now();
+        fixture.pass(); // Verify the warmed checkout without publishing.
+        let completed = std::time::Instant::now();
+
+        let schedule = |now| {
+            fixture
+                .actor
+                .submit_entry_pass_at(fixture.entry.clone(), &fixture.config, now)
+        };
+        for tick in 1..240 {
+            assert!(schedule(started + STANDING_MAINTENANCE_INTERVAL * tick).is_none());
+        }
+        let reply = schedule(completed + std::time::Duration::from_secs(60))
+            .expect("a current root must be scheduled again after one minute")
+            .blocking_recv()
+            .unwrap();
+        assert!(reply.success);
     }
 
     /// A session bind that marks the root strict after the pass verified it,
