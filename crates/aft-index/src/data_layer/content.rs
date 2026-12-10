@@ -64,8 +64,10 @@ use crate::parser::LangId;
 /// exported destructuring binding as a symbol. 26 adds Rust `macro_rules!`
 /// definitions to the outline table. For call resolution, it also records
 /// Rust module scope and types that macro invocations declare without
-/// substituting arguments into the type names.
-pub const EXTRACTOR_VERSION: &str = "ruled-callgraph-v14-resolver-precision+record-26";
+/// substituting arguments into the type names. 27 adds JavaScript and
+/// TypeScript class fields initialized with functions or function-wrapping
+/// calls to the outline table.
+pub const EXTRACTOR_VERSION: &str = "ruled-callgraph-v15-callback-ownership+record-27";
 
 /// The language of a resolver configuration file the call graph reads raw,
 /// or the start of it. A configuration record also holds the TODO markers
