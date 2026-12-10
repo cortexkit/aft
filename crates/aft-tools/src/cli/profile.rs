@@ -2486,10 +2486,7 @@ fn thread_report(thread: &SampleThread) -> ThreadReport {
     let total_samples = thread.declared_samples;
     let running_paths = leaves
         .into_iter()
-        .filter(|(_, path)| {
-            path.last()
-                .is_some_and(|index| !is_wait_frame(&thread.nodes[*index].frame))
-        })
+        .filter(|(_, path)| is_running_path(thread, path))
         .collect::<Vec<_>>();
     let running_samples: u64 = running_paths.iter().map(|(samples, _)| *samples).sum();
     let heaviest_paths = heaviest_paths(thread, &running_paths, running_samples);
@@ -2652,11 +2649,51 @@ fn leaf_paths(thread: &SampleThread) -> Vec<(u64, Vec<usize>)> {
 fn running_leaf_paths(thread: &SampleThread) -> Vec<(u64, Vec<usize>)> {
     leaf_paths(thread)
         .into_iter()
-        .filter(|(_, path)| {
-            path.last()
-                .is_some_and(|index| !is_wait_frame(&thread.nodes[*index].frame))
-        })
+        .filter(|(_, path)| is_running_path(thread, path))
         .collect()
+}
+
+fn is_running_path(thread: &SampleThread, path: &[usize]) -> bool {
+    let Some((&leaf, ancestors)) = path.split_last() else {
+        return false;
+    };
+    let frame = &thread.nodes[leaf].frame;
+    if is_wait_frame(frame) {
+        return false;
+    }
+
+    // A nearby park or condition-variable wait can read the clock to set up its
+    // deadline. Don't treat unrelated clock reads deeper in the stack as idle.
+    const WAIT_SETUP_ANCESTOR_DEPTH: usize = 4;
+    let is_clock_read = matches!(
+        frame_symbol_name(frame),
+        "__gettimeofday"
+            | "gettimeofday"
+            | "clock_gettime"
+            | "mach_absolute_time"
+            | "mach_continuous_time"
+    );
+    !(is_clock_read
+        && ancestors[ancestors.len().saturating_sub(WAIT_SETUP_ANCESTOR_DEPTH)..]
+            .iter()
+            .any(|&index| is_park_or_condvar_wait(&thread.nodes[index].frame)))
+}
+
+fn is_park_or_condvar_wait(frame: &str) -> bool {
+    let name = frame_symbol_name(frame);
+    let Some((scope, method)) = name.rsplit_once("::") else {
+        return matches!(
+            name,
+            "pthread_cond_timedwait" | "_pthread_cond_timedwait" | "__psynch_cvwait"
+        );
+    };
+    let owner = scope.rsplit("::").next().unwrap_or(scope);
+    (owner == "Condvar" && method.starts_with("wait"))
+        || (matches!(method, "park" | "park_until" | "park_timeout")
+            && (owner == "ThreadParker"
+                || scope == "parking_lot_core::parking_lot"
+                || scope.starts_with("std::")
+                || scope.starts_with("tokio::")))
 }
 
 fn node_path(thread: &SampleThread, mut index: usize) -> Vec<usize> {
@@ -2669,13 +2706,24 @@ fn node_path(thread: &SampleThread, mut index: usize) -> Vec<usize> {
     path
 }
 
-fn is_wait_frame(frame: &str) -> bool {
-    let lower = frame.to_ascii_lowercase();
-    let symbol = lower
+fn frame_symbol(frame: &str) -> &str {
+    frame
         .split_whitespace()
         .find(|part| !part.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .unwrap_or("")
-        .trim_start_matches('`');
+        .trim_start_matches('`')
+}
+
+fn frame_symbol_name(frame: &str) -> &str {
+    frame_symbol(frame)
+        .split(['+', '$', '('])
+        .next()
+        .unwrap_or("")
+}
+
+fn is_wait_frame(frame: &str) -> bool {
+    let lower = frame.to_ascii_lowercase();
+    let symbol = frame_symbol(&lower);
     WAIT_MARKERS.iter().any(|marker| lower.contains(marker))
         || (symbol.contains("::condvar::") && symbol.contains("::wait"))
         || symbol.contains("::thread::sleep")
@@ -3964,6 +4012,86 @@ mod tests {
         let json = serde_json::to_value(&parked).unwrap();
         assert_eq!(json["running_samples"], 0);
         assert_eq!(json["waiting_samples"], 12);
+    }
+
+    #[test]
+    fn macos_sample_clock_read_counts_as_waiting_only_under_a_nearby_park() {
+        // Reconstruct the watcher's gettimeofday stack in the format of a live
+        // `sample` capture. The busy thread reads the same clock outside a wait.
+        let raw = r#"Call graph:
+    2910 Thread_9: aft-watcher-filter
+    + 2910 thread_start  (in libsystem_pthread.dylib) + 8  [0x19bc83cd0]
+    +   2910 _pthread_start  (in libsystem_pthread.dylib) + 136  [0x19bc88ce4]
+    +     2910 ???  (in ck-aft)  load address 0x10041c000 + 0x44010b4  [0x10481d0b4]
+    +       2910 parking_lot::condvar::Condvar::wait_until_internal  (in ck-aft)
+    +         2910 parking_lot_thread_parker::imp::ThreadParker::park_until  (in ck-aft)
+    +           2910 __gettimeofday  (in libsystem_kernel.dylib) + 12
+    7 Thread_10: busy-worker
+    + 7 thread_start  (in libsystem_pthread.dylib) + 8  [0x19bc83cd0]
+    +   7 _pthread_start  (in libsystem_pthread.dylib) + 136  [0x19bc88ce4]
+    +     7 app::update_timestamps  (in app)
+    +       7 __gettimeofday  (in libsystem_kernel.dylib) + 12
+"#;
+        let threads = parse_macos_sample(raw);
+        assert_eq!(threads.len(), 2);
+        let parked = thread_report(&threads[0]);
+        let busy = thread_report(&threads[1]);
+        assert!(!parked.parse_inconsistent);
+        assert!(!busy.parse_inconsistent);
+        assert_eq!((parked.running_samples, parked.waiting_samples), (0, 2910));
+        assert!(parked.heaviest_paths.is_empty());
+        assert!(running_leaf_paths(&threads[0]).is_empty());
+        assert_eq!((busy.running_samples, busy.waiting_samples), (7, 0));
+        assert_eq!(busy.heaviest_paths[0].samples, 7);
+        assert_eq!(running_leaf_paths(&threads[1])[0].0, 7);
+    }
+
+    #[test]
+    fn wait_setup_requires_a_clock_symbol_and_a_close_park_or_condvar_wait() {
+        let check = |frames: &[&str], running| {
+            let mut thread = SampleThread {
+                id: "9".to_string(),
+                name: "worker".to_string(),
+                declared_samples: 1,
+                nodes: Vec::new(),
+                symbols_unavailable: None,
+            };
+            append_stack(&mut thread, frames.iter().map(|frame| frame.to_string()));
+            assert_eq!(
+                !running_leaf_paths(&thread).is_empty(),
+                running,
+                "{frames:?}"
+            );
+        };
+
+        for ancestor in [
+            "parking_lot_thread_parker::imp::ThreadParker::park",
+            "parking_lot_thread_parker::imp::ThreadParker::park_timeout",
+            "parking_lot::condvar::Condvar::wait_until_internal",
+            "pthread_cond_timedwait (in libsystem_pthread.dylib)",
+            "__psynch_cvwait (in libsystem_kernel.dylib)",
+            "tokio::runtime::park::Inner::park",
+            "std::thread::functions::park_timeout (functions.rs:600)",
+        ] {
+            for clock in [
+                "__gettimeofday (in libsystem_kernel.dylib) + 12",
+                "gettimeofday (in libsystem_c.dylib) + 4",
+                "7fff1234 clock_gettime+0x10 (/lib/libc.so)",
+                "mach_absolute_time",
+                "mach_continuous_time",
+            ] {
+                check(&[ancestor, clock], false);
+            }
+        }
+
+        let park = "std::thread::park";
+        let bridge = "app::bridge";
+        let clock = "clock_gettime";
+        check(&[park, bridge, bridge, bridge, clock], false);
+        check(&[park, bridge, bridge, bridge, bridge, clock], true);
+        check(&["read", clock], true);
+        check(&["app::ThreadParker::park_work", clock], true);
+        check(&[park, "clock_gettime_wrapper"], true);
     }
 
     #[test]
