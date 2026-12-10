@@ -421,9 +421,16 @@ fn unreadable_tree_copy_keeps_resolved_targets_and_command_asks() {
 fn unreadable_code_files_and_signal_traps_keep_known_absolute_targets() {
     let project = tempfile::tempdir().unwrap();
     let project = project.path().canonicalize().unwrap();
-    for line in [
-        "source /proc/self/fd/0 > /usr/aft-known; touch relative",
-        "trap 'cd /' USR1; touch /usr/aft-known; touch relative",
+    let known = (PathBuf::from("/usr/aft-known"), Write);
+    for (line, expected) in [
+        (
+            "source /proc/self/fd/0 > /usr/aft-known; touch relative",
+            vec![known.clone()],
+        ),
+        (
+            "trap 'cd /' USR1; touch /usr/aft-known; touch relative",
+            vec![(PathBuf::from("/"), Read), known],
+        ),
     ] {
         let found = asks(line, &project, &project);
         assert!(found.iter().any(|ask| ask.unreadable), "{line}: {found:?}");
@@ -435,10 +442,6 @@ fn unreadable_code_files_and_signal_traps_keep_known_absolute_targets() {
                     .map(|grant| (grant.path, grant.operation))
             })
             .collect::<Vec<_>>();
-        assert_eq!(
-            targets,
-            [(PathBuf::from("/usr/aft-known"), Write)],
-            "{line}"
-        );
+        assert_eq!(targets, expected, "{line}");
     }
 }
