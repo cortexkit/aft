@@ -1,6 +1,7 @@
 //! Folder values joined to an earlier relative folder, git short-option
-//! clusters, and the files and folders tools write through an operand or
-//! an output option.
+//! clusters, the files and folders tools write through an operand or an
+//! output option, and redirects with no command (`true; > w`) or on an
+//! arithmetic or `[[ … ]]` command alone.
 //!
 //! Each row that expects an ask was run with bash 5.2 (Linux, GNU tools)
 //! and `/bin/bash` 3.2 (macOS, BSD tools) from a real `workspace/project`,
@@ -16,7 +17,7 @@ use super::{PermissionAsk, PermissionKind};
 
 /// The probe layout, below the crate's `target` folder rather than the
 /// system temp folder, whose paths the scan exempts from folder asks:
-/// `sub/inner` in the project and `workspace/other` next to it.
+/// `sub/inner` and the file `rc` in the project and `workspace/other` next to it.
 fn layout() -> (tempfile::TempDir, PathBuf) {
     let scratch = std::env::current_dir()
         .unwrap()
@@ -26,6 +27,7 @@ fn layout() -> (tempfile::TempDir, PathBuf) {
     let base = std::fs::canonicalize(temp.path()).unwrap();
     let project = base.join("workspace/project");
     std::fs::create_dir_all(project.join("sub/inner")).unwrap();
+    std::fs::write(project.join("rc"), "").unwrap();
     std::fs::create_dir_all(base.join("workspace/other")).unwrap();
     assert!(
         !super::is_system_temp_path(&base),
@@ -202,5 +204,85 @@ fn files_and_folders_named_by_outputs_are_write_targets() {
         ("cmake-define", "cmake -DX_B=../other -S . -B build"),
     ];
     let wrong = failures(&controls, &scan, reads_inside);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A redirect with no command still opens its file where it stands in the
+/// line: `true; > ../other/w` creates `other/w`.
+#[test]
+fn a_redirect_with_no_command_is_a_write_target() {
+    let (_temp, project) = layout();
+    let scan = scan_in(&project);
+    let rows = [
+        ("G8-1", "cat rc && > ../other/w"),
+        ("G8-2", "true; > ../other/w"),
+        ("G8-4", "cat rc; >| ../other/w"),
+        ("G8-5", "> ../other/w; cat rc"),
+        ("G8-7", "cat rc && < rc > ../other/w"),
+        ("G8-8", "cat rc && 2> ../other/w"),
+        ("G8-10", "cat rc | > ../other/w"),
+        ("G8-12", "if true; then > ../other/w; fi; cat rc"),
+        ("G8-13", "{ > ../other/w; }; cat rc"),
+        ("G8-14", "(> ../other/w); cat rc"),
+        ("G8-19", "cat rc && >../other/w <rc"),
+        ("G8-20", "cat rc && &> ../other/w"),
+        ("append", "true; >> ../other/w"),
+        ("read", "true; < ../other/f"),
+        ("after-cd", "cd sub && > ../../other/w"),
+        ("exec", "exec > ../other/w"),
+        ("exec-fd", "exec 3> ../other/w; cat rc"),
+    ];
+    let wrong = failures(&rows, &scan, asks_for_other(&project));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let unknown = [("tilde-plus", "true; > ~+/w")];
+    let wrong = failures(&unknown, &scan, unknown_cwd);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let controls = [
+        ("inside", "true; > w"),
+        ("pipeline", "cat rc | > sub/w"),
+        ("device", "true; > /dev/null"),
+        ("after-cd", "cd sub && > ../w"),
+    ];
+    let wrong = failures(&controls, &scan, reads_inside);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A line of only redirects, or of `(( … ))` and `[[ … ]]` commands with
+/// redirects, keeps its fail-closed `*` ask and also names the file each
+/// redirect opens.
+#[test]
+fn redirects_without_a_simple_command_name_their_targets() {
+    let (_temp, project) = layout();
+    let scan = scan_in(&project);
+    let rows = [
+        ("G7-14", "(( 1 )) > ../other/w"),
+        ("G7-15", "(( 1 )) < rc > ../other/w"),
+        ("G7-37", "(( 1 )) && (( 2 )) > ../other/w"),
+        ("G8-6", "> ../other/w"),
+        ("brace", "{ > ../other/w; }"),
+        ("test", "[[ a ]] > ../other/w"),
+        ("test-arith", "[[ a ]] && (( 1 )) > ../other/w"),
+    ];
+    let outside = asks_for_other(&project);
+    let wrong = failures(&rows, &scan, |asks| {
+        outside(asks) && folder_asks(asks).next().is_some()
+    });
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // Still fail-closed, so a rule for every command matches it.
+    let star = |asks: &[PermissionAsk]| {
+        asks.iter()
+            .any(|ask| ask.kind == PermissionKind::Bash && ask.patterns == ["*"])
+    };
+    let wrong = failures(&rows[..5], &scan, star);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let inside = [("arith", "(( 1 )) > w"), ("bare", "> w")];
+    let wrong = failures(&inside, &scan, |asks| {
+        star(asks) && folder_asks(asks).next().is_none() && !unknown_cwd(asks)
+    });
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let unknown = [("arith", "(( 1 )) > ~+/w")];
+    let wrong = failures(&unknown, &scan, |asks| {
+        asks.iter().any(|ask| ask.unreadable)
+    });
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

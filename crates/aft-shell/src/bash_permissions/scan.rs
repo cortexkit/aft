@@ -478,7 +478,33 @@ fn scan_at_depth(
     // and is intentional (cd has no externally visible effect beyond
     // updating scan_cwd, already handled).
     if command_nodes.is_empty() && builtins.is_empty() && !command.trim().is_empty() {
-        asks.push(parse_failed_ask(false));
+        // Bash still opens the line's redirects (`> w`, `(( 1 )) > w`), so
+        // their targets are checked like any command's. A target the scan
+        // can't place makes the line unreadable.
+        let mut unknown = false;
+        if let Some(project_root) = local_project {
+            for (statement, _) in super::redirect_args::compound_statements(root) {
+                let mut cursor = statement.walk();
+                for redirect in statement.children_by_field_name("redirect", &mut cursor) {
+                    collect_redirection_targets_from_node(
+                        source,
+                        redirect,
+                        scan_cwd.as_deref(),
+                        &mut |target| {
+                            push_redirect_target(
+                                &mut asks,
+                                &mut seen,
+                                project_root,
+                                read_exemption,
+                                &mut unknown,
+                                target,
+                            )
+                        },
+                    );
+                }
+            }
+        }
+        asks.push(parse_failed_ask(unknown));
         return asks;
     }
 
