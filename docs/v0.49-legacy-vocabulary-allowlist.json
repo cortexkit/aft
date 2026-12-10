@@ -6003,17 +6003,6 @@
     },
     {
       "path": "packages/pi-plugin/src/tools/hoisted.ts",
-      "line": 771,
-      "column": 55,
-      "token": "filePath",
-      "text": "throw githubWriteDisabledError(\"write\", filePathArg);",
-      "location": "line 771, column 55",
-      "ordinal": 1,
-      "class": "compatibility-boundary",
-      "reason": "The spelling is retained only for raw-input compatibility or an internal bridge payload."
-    },
-    {
-      "path": "packages/pi-plugin/src/tools/hoisted.ts",
       "line": 789,
       "column": 17,
       "token": "filePath",
@@ -6107,17 +6096,6 @@
       "token": "filePath",
       "text": "const rawArgs: Record<string, unknown> = { path: filePathArg, edits };",
       "location": "line 910, column 62",
-      "ordinal": 1,
-      "class": "compatibility-boundary",
-      "reason": "The spelling is retained only for raw-input compatibility or an internal bridge payload."
-    },
-    {
-      "path": "packages/pi-plugin/src/tools/hoisted.ts",
-      "line": 912,
-      "column": 54,
-      "token": "filePath",
-      "text": "throw githubWriteDisabledError(\"edit\", filePathArg);",
-      "location": "line 912, column 54",
       "ordinal": 1,
       "class": "compatibility-boundary",
       "reason": "The spelling is retained only for raw-input compatibility or an internal bridge payload."

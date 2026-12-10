@@ -12,11 +12,11 @@ fn windows_sandbox_warning_survives_pipe_and_pty_capture() {
         (BgMode::Pipes, TaskArtifact::Stderr),
         (BgMode::Pty, TaskArtifact::Pty),
     ] {
-        for (profile, worker, expected) in [
-            (SandboxMode::Credentials, false, "profile=credentials unenforced=[credential floor,sandbox.read_deny]"),
-            (SandboxMode::Credentials, true, "profile=credentials unenforced=[credential floor,sandbox.read_deny,operator gh fence: unenforced]"),
-            (SandboxMode::Standard, false, "profile=standard unenforced=[all filesystem read/write denies]"),
-            (SandboxMode::Standard, true, "profile=standard unenforced=[all filesystem read/write denies,operator gh fence: unenforced]"),
+        for (profile, worker) in [
+            (SandboxMode::Credentials, false),
+            (SandboxMode::Credentials, true),
+            (SandboxMode::Standard, false),
+            (SandboxMode::Standard, true),
         ] {
             let task = allocate_task_layout(root.path(), "warning-session").unwrap();
             let handles = TaskIoHandles::create(&task, mode.clone(), false).unwrap();
@@ -25,13 +25,21 @@ fn windows_sandbox_warning_survives_pipe_and_pty_capture() {
                 BgMode::Pty => &task.paths.pty,
             };
             write_unenforced_sandbox_warning(
-                &SpawnPlan::Unenforced { mode: profile, worker_gh_fence: worker },
+                &SpawnPlan::Unenforced {
+                    mode: profile,
+                    worker_gh_fence: worker,
+                },
                 &handles,
                 artifact,
-            ).unwrap();
-            handles.clone_file(artifact).unwrap().write_all(b"child-output\n").unwrap();
+            )
+            .unwrap();
+            handles
+                .clone_file(artifact)
+                .unwrap()
+                .write_all(b"child-output\n")
+                .unwrap();
             assert_eq!(std::fs::read_to_string(path).unwrap(),
-                format!("sandbox: {expected} (Windows has no native sandbox backend; command runs with full user rights)\nchild-output\n"));
+                "Windows cannot enforce the requested shell protections here, so this command ran with the user's full rights. Use an environment that can enforce them, or ask the person how to proceed.\nchild-output\n");
         }
     }
 }
@@ -706,6 +714,7 @@ fn windows_probe_diagnostics(
     };
     let bash_started_ms = witness_start_ms("AFT_BASH_WITNESS_STARTED_MS=");
     let powershell_started_ms = witness_start_ms("AFT_POWERSHELL_WITNESS_STARTED_MS=");
+    let rust_started_ms = witness_start_ms("AFT_RUST_WITNESS_STARTED_MS=");
     let record = match read_task(&paths.json) {
         Ok(record) => format!(
             "status={:?}, pid={:?}, root_alive={:?}, windows_job={}, exit_code={:?}, \
@@ -740,7 +749,7 @@ fn windows_probe_diagnostics(
          persisted task record ({}): {record}\n\
          pending exit marker (exit.tmp): {pending}\n\
          spawn requested at {launched_at_ms}, diagnostics at {} (Unix ms)\n\
-         time from spawn request to first witness statement (ms): Bash={bash_started_ms:?}, PowerShell={powershell_started_ms:?}\n\
+         time from spawn request to first witness statement (ms): Bash={bash_started_ms:?}, PowerShell={powershell_started_ms:?}, Rust={rust_started_ms:?}\n\
          {} (last {TAIL_BYTES} bytes): {}\n\
          {} (last {TAIL_BYTES} bytes): {}",
         paths.json.display(),
@@ -800,14 +809,18 @@ fn spawn_windows_registry_command_with_plan(
 }
 
 #[cfg(windows)]
+fn windows_bash_witness_command(probe: &str) -> String {
+    // A builtin marks Bash startup before the probe launches another process or reads stdin.
+    format!(
+        r#"printf 'AFT_BASH_WITNESS_STARTED_MS=%s\n' "$(( ${{EPOCHREALTIME/./}} / 1000 ))" >&2; {probe}"#,
+    )
+}
+
+#[cfg(windows)]
 fn assert_windows_piped_background_stdin_eof(probe: &str, expected_stdout: &[u8]) {
-    // Mark entry to the payload without reading or redirecting stdin.
-    let command = format!(
-        r#"stamp=${{EPOCHREALTIME/./}}; printf 'AFT_BASH_WITNESS_STARTED_MS=%s\n' "${{stamp%???}}" >&2; {probe}"#,
-    );
     assert_windows_piped_command_stdout(
         crate::bash_background::BashShell::Bash,
-        &command,
+        &windows_bash_witness_command(probe),
         HashMap::new(),
         expected_stdout,
     );
@@ -916,14 +929,29 @@ fn windows_relaxed_unenforced_pipe_spawn_strips_daemon_environment() {
         assert_stripped_environment_with_path_check, request_environment,
         with_configured_daemon_environment,
     };
-    use base64::Engine as _;
     use std::collections::BTreeSet;
+    use std::io::Write as _;
+
+    const TEST: &str = concat!(
+        module_path!(),
+        "::windows_relaxed_unenforced_pipe_spawn_strips_daemon_environment"
+    );
+    const WITNESS: &str = "AFT_TEST_WINDOWS_PIPE_ENV_WITNESS";
+    if std::env::var_os(WITNESS).as_deref() == Some(std::ffi::OsStr::new("1")) {
+        eprintln!("AFT_RUST_WITNESS_STARTED_MS={}", unix_millis());
+        let mut stdout = std::io::stdout().lock();
+        // Frame the native environment separately from libtest's status text.
+        stdout.write_all(b"\0").unwrap();
+        for (key, value) in std::env::vars() {
+            write!(stdout, "{key}\0{value}\0").unwrap();
+        }
+        return;
+    }
 
     with_configured_daemon_environment(
-        concat!(module_path!(), "::windows_relaxed_unenforced_pipe_spawn_strips_daemon_environment"),
+        TEST,
         |command| {
-            // Use a controlled PATH while keeping the installed shell and
-            // native probe discoverable. Put a unique directory at each end
+            // Put a unique directory at each end of the controlled PATH
             // so a reset or truncation cannot pass the membership check.
             let fixture = tempfile::tempdir().unwrap();
             let first = fixture.path().join("first tools");
@@ -953,22 +981,13 @@ fn windows_relaxed_unenforced_pipe_spawn_strips_daemon_environment() {
         },
         || {
             // Read the native environment after Git Bash converts PATH back
-            // to Windows form. cmd.exe's SET is not a reliable witness for
-            // an inherited PATH longer than cmd.exe's 8191-character limit.
-            // PowerShell 5.1 cmdlet discovery on hosted runners can outlast the test deadline.
-            let script = concat!(
-                "[Console]::OutputEncoding = [Text.UTF8Encoding]::new(); ",
-                "[Console]::Error.WriteLine(('AFT_POWERSHELL_WITNESS_STARTED_MS={0}' -f ",
-                "[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())); ",
-                "foreach ($entry in [Environment]::GetEnvironmentVariables().GetEnumerator()) { ",
-                "[Console]::Write(('{0}{1}{2}{1}' -f $entry.Key, [char]0, $entry.Value)) }",
-            );
-            // EncodedCommand preserves the script across Git Bash argument conversion.
-            let utf16le: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-            let probe = format!(
-                "powershell.exe -NoProfile -NonInteractive -EncodedCommand {}",
-                base64::engine::general_purpose::STANDARD.encode(utf16le),
-            );
+            // to Windows form. Re-enter the test binary to avoid PowerShell's
+            // cold start and cmd.exe's 8191-character environment limit.
+            let exe = std::env::current_exe().unwrap();
+            let exe = exe.to_str().unwrap().replace('\'', "'\\''");
+            let probe = windows_bash_witness_command(&format!(
+                "{WITNESS}=1 '{exe}' --exact {TEST} --nocapture"
+            ));
             let launched_at_ms = unix_millis();
             let (registry, _dir, task_id) = spawn_windows_registry_command_with_plan(
                 SpawnPlan::Unenforced {
@@ -979,6 +998,7 @@ fn windows_relaxed_unenforced_pipe_spawn_strips_daemon_environment() {
                 &probe,
                 request_environment(),
             );
+            let _reap = super::test_support::KillTasksOnDrop::new(registry.clone());
             let task = registry.task_for_session(&task_id, "session").unwrap();
             let marker = wait_for_nonempty_file(&task.paths.exit, Duration::from_secs(30));
             assert_eq!(
@@ -997,10 +1017,11 @@ fn windows_relaxed_unenforced_pipe_spawn_strips_daemon_environment() {
                 .unwrap();
             // NUL separates exact key and value fields, including multiline values.
             let stdout = String::from_utf8(stdout).unwrap();
-            let mut fields = stdout
-                .strip_suffix('\0')
-                .expect("unterminated environment dump")
-                .split('\0');
+            let (_, dump) = stdout.split_once('\0').expect("missing environment dump");
+            let (dump, _) = dump
+                .rsplit_once('\0')
+                .expect("unterminated environment dump");
+            let mut fields = dump.split('\0');
             let mut environment = HashMap::new();
             while let Some(key) = fields.next() {
                 let value = fields.next().expect("environment key without a value");

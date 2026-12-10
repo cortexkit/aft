@@ -1003,6 +1003,8 @@ mod cancelled_notices;
 mod completion_listener;
 mod promotion;
 pub use completion_listener::BgCompletion;
+#[path = "../poll_artifacts.rs"]
+mod poll_artifacts;
 #[path = "../scratch_retention.rs"]
 mod scratch_retention;
 #[path = "../shell_registry.rs"]

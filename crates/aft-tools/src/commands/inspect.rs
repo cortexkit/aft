@@ -11,8 +11,9 @@ use crate::alert_state::AcceptedDiagnosticSnapshot;
 use crate::config::Config;
 use crate::context::AppContext;
 use crate::inspect::diagnostics_category::{
-    inspect_request_timeout, run_diagnostics_category, scope_walk_gap, scoped_coverage_candidates,
-    start_inspect_rust_checks, InspectRustCheck, ScopeWalkBudget,
+    indexing_wait_reason, inspect_request_timeout, run_diagnostics_category, scope_walk_gap,
+    scoped_coverage_candidates, start_inspect_rust_checks, InspectProducerWaitGap,
+    InspectRustCheck, ScopeWalkBudget,
 };
 use crate::inspect::{
     format_wait_text, InspectCache, InspectCategory, InspectPhaseEntry, InspectPhaseId,
@@ -542,7 +543,7 @@ fn handle_inspect_payload(
     producer_failures: &[ApplicableServerFailure],
     not_applicable: &[NotApplicableServer],
     expected_producers: &[ServerKey],
-    indexing_gaps: &[(ServerKey, String)],
+    producer_wait_gaps: &[(ServerKey, InspectProducerWaitGap)],
     applicability_walk_pending: bool,
     phase_log: Option<&InspectPhaseLog>,
     request_deadline: Option<InspectRequestDeadline>,
@@ -782,7 +783,7 @@ fn handle_inspect_payload(
             // Read the warm LSP store with named gaps for producers whose wait
             // expired. A blocking scoped request first has its started servers
             // analyze the scoped files within the remaining request budget.
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             if let Some(deadline) = request_deadline {
                 wait_at_deferred_inspect_body_gate_for_test(
                     deadline,
@@ -800,7 +801,7 @@ fn handle_inspect_payload(
                 producer_failures,
                 not_applicable,
                 expected_producers,
-                indexing_gaps,
+                producer_wait_gaps,
                 request_deadline.map(InspectRequestDeadline::diagnostics_deadline),
                 rust_checks.take().unwrap_or_default(),
             )
@@ -1565,6 +1566,8 @@ fn run_blocking_inspect_body(
     }
 
     let mut start_outcomes = ApplicableServerStartOutcomes::default();
+    let mut producer_wait_gaps = Vec::new();
+    let startup_started = Instant::now();
     let startup_deadline = deadline.phase_deadline(INSPECT_PHASE_WAIT_CAP);
     let starts = applicability
         .server_keys
@@ -1592,6 +1595,10 @@ fn run_blocking_inspect_body(
                 .iter()
                 .any(|failure| failure.server_key == *server)
         {
+            producer_wait_gaps.push((
+                server.clone(),
+                InspectProducerWaitGap::StartupTimedOut(startup_started),
+            ));
             start_outcomes.failures.push(ApplicableServerFailure {
                 server_key: server.clone(),
                 result: crate::lsp::manager::ServerAttemptResult::SpawnFailed {
@@ -1701,6 +1708,11 @@ fn run_blocking_inspect_body(
             phase.complete();
         }
     }
+    producer_wait_gaps.extend(
+        indexing_gaps
+            .into_iter()
+            .map(|(key, reason)| (key, InspectProducerWaitGap::Quiescence(reason))),
+    );
     // A walk that finished while the servers were settling no longer leaves
     // diagnostics undetermined.
     let applicability_walk_pending =
@@ -1713,7 +1725,7 @@ fn run_blocking_inspect_body(
         &start_outcomes.failures,
         &applicability.not_applicable,
         &start_outcomes.successful,
-        &indexing_gaps,
+        &producer_wait_gaps,
         applicability_walk_pending,
         Some(&phase_log),
         Some(deadline),
@@ -1889,13 +1901,7 @@ fn wait_for_root_quiescence(
                 .iter()
                 .filter_map(|server| {
                     if !lsp.producer_has_settled(server) {
-                        Some((
-                            server.clone(),
-                            format!(
-                    "still indexing after {:.1}s; retry aft_inspect after the server settles",
-                    started.elapsed().as_secs_f64()
-                ),
-                        ))
+                        Some((server.clone(), indexing_wait_reason(started.elapsed())))
                     } else if rust_check_state(&lsp, server) != RustCheckState::Current {
                         Some((server.clone(), lsp.rust_check_running_reason(server)))
                     } else {
@@ -7012,7 +7018,7 @@ mod fresh_payload_tests {
             ("missing-docker-server", serde_json::json!({
                 "complete": false, "errors": null, "warnings": null, "info": null, "hints": null,
                 "items": [], "by_producer": {}, "gaps": [{"kind": "failed_producer", "producer": "dockerfile", "root": ".",
-                    "reason": "docker-langserver is unavailable; AFT plugins auto-install dockerfile-language-server-nodejs with lsp.auto_install enabled (user config) into <AFT cache>/lsp-packages/dockerfile-language-server-nodejs/node_modules/.bin; diagnose with `npx @cortexkit/aft doctor lsp <file>`",
+                    "reason": "docker-langserver is unavailable. Dockerfile diagnostics are unavailable. Ask the person to set up the Dockerfile language server.",
                     "affected_files": ["images/app.dockerfile", "images/base.dockerfile"]
                 }]
             }), vec![]),

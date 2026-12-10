@@ -1180,6 +1180,46 @@ async fn fleet_health_names_missing_daemon_settings_capability() {
 }
 
 #[tokio::test]
+async fn status_snapshot_does_not_panic_during_a_second_roots_first_bind() {
+    let (_first_dir, first) = test_support::test_root("status-bind-already-configured");
+    let (_second_dir, second) = test_support::test_root("status-bind-new-root");
+    let ctx = test_support::test_ctx();
+    let mut daemon = Daemon::start(first.as_path(), &ctx, &[], dispatch).await;
+    daemon.bind(first.as_path(), 1).await;
+    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(30))
+        .await;
+    assert!(
+        ctx.db().is_some(),
+        "the first root opens the shared database"
+    );
+
+    // Hold the real RouteBind configure after it publishes the project root.
+    // Background status publication may see that root while configure is held.
+    // The gate uses the canonical cache path, including the verbatim prefix on Windows.
+    let gate_root = std::fs::canonicalize(second.as_path()).expect("canonical second root");
+    let (published, release) = crate::tools_test_support::gate_configure_commit_for_test(gate_root);
+    let executor = daemon.executor.clone();
+    let root = second.clone();
+    let snapshot = tokio::task::spawn_blocking(move || {
+        published
+            .recv_timeout(Duration::from_secs(20))
+            .expect("second-root configure must publish");
+        let binding = executor.actor_context(&root).expect("binding root actor");
+        assert!(
+            binding.db().is_some(),
+            "the new root sees the shared database"
+        );
+        let snapshot = binding.build_status_snapshot();
+        release.send(()).unwrap();
+        snapshot
+    });
+    let ((), snapshot) = tokio::join!(daemon.bind(second.as_path(), 2), snapshot);
+    daemon.finish().await;
+    let snapshot = snapshot.expect("status snapshot must not panic during configure");
+    assert_eq!(snapshot["project_root"], json!(second.as_path()));
+}
+
+#[tokio::test]
 async fn route_close_retires_admission_before_dispatch() {
     let (_dir, root) = test_support::test_root("close-ledger-admission");
     let ctx = test_support::test_ctx();

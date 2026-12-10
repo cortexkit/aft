@@ -629,10 +629,15 @@ impl AppContext {
         let Some(project_root) = self.config().project_root.clone() else {
             return compression;
         };
+        // A bind can publish its root before selecting a harness, while a
+        // different root has already opened the process-wide database.
+        let Some(harness) = self.harness_opt() else {
+            return compression;
+        };
         let Some(db) = self.db() else {
             return compression;
         };
-        let harness = self.harness().storage_segment();
+        let harness = harness.storage_segment();
         let project_key = crate::path_identity::project_scope_key(&project_root);
         let cache = self.compression_aggregate_cache();
         // Status is polled with a short client timeout and must answer from

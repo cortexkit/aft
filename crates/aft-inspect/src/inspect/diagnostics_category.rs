@@ -53,6 +53,22 @@ const EXPLICIT_CHECK_RUNNING_REASON: &str = "cargo check running for aft_inspect
 pub const CURRENT_CONTENT_UNVERIFIED_REASON: &str =
     "no diagnostics for the current file content arrived in time; retry aft_inspect";
 
+#[doc(hidden)]
+pub enum InspectProducerWaitGap {
+    /// The startup wait expired, but the handshake can register the client later.
+    StartupTimedOut(Instant),
+    /// A started producer was still indexing or checking at the end of the wait.
+    Quiescence(String),
+}
+
+#[doc(hidden)]
+pub fn indexing_wait_reason(elapsed: Duration) -> String {
+    format!(
+        "still indexing after {:.1}s; retry aft_inspect after the server settles",
+        elapsed.as_secs_f64()
+    )
+}
+
 /// The cargo check inspect runs itself for one Rust producer whose automatic
 /// checks are off. Its outcome arrives on `outcome`: `Ok` once the result is
 /// saved and certified current, or the reason it is unknown together with any
@@ -268,7 +284,7 @@ pub fn run_diagnostics_category(
     producer_failures: &[ApplicableServerFailure],
     not_applicable: &[NotApplicableServer],
     expected_producers: &[ServerKey],
-    indexing_gaps: &[(ServerKey, String)],
+    producer_wait_gaps: &[(ServerKey, InspectProducerWaitGap)],
     sweep_deadline: Option<Instant>,
     rust_checks: Vec<InspectRustCheck>,
 ) -> JobOutcome {
@@ -355,6 +371,7 @@ pub fn run_diagnostics_category(
                     .as_ref()
                     .map(|(candidates, _)| candidates.files.as_slice()),
                 sweep,
+                producer_wait_gaps,
             )
         }
     };
@@ -440,10 +457,22 @@ pub fn run_diagnostics_category(
     };
     let reuse_saved = early_collection.is_some();
     let mut collection = early_collection.unwrap_or_else(|| collect(sweep.as_ref()));
-    collection.indexing_gaps = indexing_gaps
-        .iter()
-        .map(|(server, reason)| ((server_id(server), server.root.clone()), reason.clone()))
-        .collect();
+    // Collection may have replaced a startup timeout with a live indexing
+    // gap. Record only the failures it didn't replace before adding gaps
+    // from the earlier quiescence wait.
+    collection.record_producer_failures(producer_failures, &snapshot.project_root);
+    collection
+        .indexing_gaps
+        .extend(
+            producer_wait_gaps
+                .iter()
+                .filter_map(|(server, gap)| match gap {
+                    InspectProducerWaitGap::Quiescence(reason) => {
+                        Some(((server_id(server), server.root.clone()), reason.clone()))
+                    }
+                    InspectProducerWaitGap::StartupTimedOut(_) => None,
+                }),
+        );
     for key in expected_producers {
         if let Some(authority) = manager.lock().analysis_progress_authority(key) {
             collection.producer_authority.push((
@@ -484,7 +513,6 @@ pub fn run_diagnostics_category(
                 .map(|key| (server_id(key), key.root.clone())),
         );
     }
-    collection.record_producer_failures(producer_failures, &snapshot.project_root);
     if scoped.is_none() && !collection.producer_failures_by_key.is_empty() {
         collection.record_unscoped_failure_files(snapshot, scope, sweep_deadline);
     }
@@ -760,6 +788,7 @@ fn collect_warm_working_set(
     scope_producers: Option<&HashSet<ServerKey>>,
     scoped_files: Option<&[PathBuf]>,
     sweep: Option<&ScopedSweep>,
+    producer_wait_gaps: &[(ServerKey, InspectProducerWaitGap)],
 ) -> DiagnosticsCollection {
     let manager = ctx.lsp_manager();
     let mut collection = DiagnosticsCollection::default();
@@ -831,6 +860,31 @@ fn collect_warm_working_set(
         };
         if let Some(scope_producers) = scope_producers {
             producers.retain(|server| scope_producers.contains(server));
+        } else if producer_wait_gaps
+            .iter()
+            .any(|(_, gap)| matches!(gap, InspectProducerWaitGap::StartupTimedOut(_)))
+        {
+            // A detached handshake may register after the startup wait gave
+            // up. Observe it under the same lock as the settlement check so
+            // its live warming state and its gap agree.
+            let active = lsp.active_server_keys();
+            for (key, gap) in producer_wait_gaps {
+                let InspectProducerWaitGap::StartupTimedOut(started) = gap else {
+                    continue;
+                };
+                if active.contains(key)
+                    && lsp.server_is_warming(key)
+                    && !lsp.producer_has_settled(key)
+                {
+                    if !producers.contains(key) {
+                        producers.push(key.clone());
+                    }
+                    collection.indexing_gaps.insert(
+                        (server_id(key), key.root.clone()),
+                        indexing_wait_reason(started.elapsed()),
+                    );
+                }
+            }
         }
         for server in &producers {
             if let Some(note) = lsp.producer_warning(server) {
@@ -1207,6 +1261,13 @@ impl DiagnosticsCollection {
         project_root: &Path,
     ) {
         for failure in failures {
+            let key = &failure.server_key;
+            if self
+                .indexing_gaps
+                .contains_key(&(server_id(key), key.root.clone()))
+            {
+                continue;
+            }
             let mut reason = if failure.server_key.kind == ServerKind::Dockerfile
                 && matches!(
                     failure.result,
@@ -1226,9 +1287,7 @@ impl DiagnosticsCollection {
                     ServerAttemptResult::BinaryNotInstalled { .. }
                 )
             {
-                // Both plugins register this package in their npm auto-install
-                // table. The CLI has a doctor, not an `lsp install` command.
-                reason.push_str("; AFT plugins auto-install dockerfile-language-server-nodejs with lsp.auto_install enabled (user config) into <AFT cache>/lsp-packages/dockerfile-language-server-nodejs/node_modules/.bin; diagnose with `npx @cortexkit/aft doctor lsp <file>`");
+                reason.push_str(". Dockerfile diagnostics are unavailable. Ask the person to set up the Dockerfile language server.");
             }
             self.producer_failures_by_key
                 .entry(failure.server_key.clone())
@@ -2170,7 +2229,8 @@ mod payload_count_tests {
             store.publish(key.clone(), file.clone(), vec![diagnostic]);
             store.certify_content(key, &file, crate::lsp::document::file_content_hash(&file));
         }
-        let mut collected = super::collect_warm_working_set(&ctx, &snapshot, &[], None, None, None);
+        let mut collected =
+            super::collect_warm_working_set(&ctx, &snapshot, &[], None, None, None, &[]);
         assert_eq!(collected.diagnostics.len(), 3);
         for key in [&rust, &custom, &other_rust] {
             collected.scope_coverage_gaps.push(ScopedCoverageGap {
@@ -2228,7 +2288,8 @@ mod payload_count_tests {
             store.publish(rust.clone(), file.clone(), vec![diagnostic]);
             store.certify_content(&rust, &file, crate::lsp::document::file_content_hash(&file));
         }
-        let mut collected = super::collect_warm_working_set(&ctx, &snapshot, &[], None, None, None);
+        let mut collected =
+            super::collect_warm_working_set(&ctx, &snapshot, &[], None, None, None, &[]);
         assert_eq!(collected.diagnostics.len(), 1);
         collected.scope_coverage_gaps.push(ScopedCoverageGap {
             file: file.clone(),
@@ -2580,7 +2641,7 @@ mod payload_count_tests {
             root: PathBuf::from("/repo"),
         });
         let collection =
-            super::collect_warm_working_set(&ctx, &snapshot(), &expected, None, None, None);
+            super::collect_warm_working_set(&ctx, &snapshot(), &expected, None, None, None, &[]);
         assert!(!collection.is_complete());
         let payload = collection.into_payload(&snapshot());
         assert!(payload["errors"].is_null(), "{payload:#}");
@@ -2615,13 +2676,14 @@ mod payload_count_tests {
         }
         let files = [outside.clone()];
         let scoped =
-            super::collect_warm_working_set(&ctx, &snapshot(), &[], None, Some(&files), None);
+            super::collect_warm_working_set(&ctx, &snapshot(), &[], None, Some(&files), None, &[]);
         assert_eq!(scoped.diagnostics.len(), 1);
         assert_eq!(scoped.diagnostics[0].diagnostic.file, outside);
         assert_eq!(scoped.producer_reports.len(), 1);
         assert_eq!(scoped.producer_reports[0].1, outside);
 
-        let unscoped = super::collect_warm_working_set(&ctx, &snapshot(), &[], None, None, None);
+        let unscoped =
+            super::collect_warm_working_set(&ctx, &snapshot(), &[], None, None, None, &[]);
         assert!(unscoped.diagnostics.is_empty());
         assert!(unscoped.producer_reports.is_empty());
     }
@@ -2648,7 +2710,7 @@ mod payload_count_tests {
         let files = [alias.join("selected.rs")];
         assert_ne!(files[0], file);
         let scoped =
-            super::collect_warm_working_set(&ctx, &snapshot(), &[], None, Some(&files), None);
+            super::collect_warm_working_set(&ctx, &snapshot(), &[], None, Some(&files), None, &[]);
         assert_eq!(scoped.diagnostics.len(), 1);
         assert_eq!(scoped.diagnostics[0].diagnostic.file, file);
         assert_eq!(scoped.producer_reports[0].1, file);
@@ -2709,8 +2771,15 @@ mod payload_count_tests {
             .requested_reports
             .retain(|(file, _), _| file != &included);
         let files = [excluded.clone()];
-        let mut collected =
-            super::collect_warm_working_set(&ctx, &snapshot, &[], None, Some(&files), Some(&sweep));
+        let mut collected = super::collect_warm_working_set(
+            &ctx,
+            &snapshot,
+            &[],
+            None,
+            Some(&files),
+            Some(&sweep),
+            &[],
+        );
         collected.record_scope_coverage_gaps(&ctx, &snapshot, &files, Some(&sweep));
         assert_eq!(collected.scope_coverage_gaps.len(), 1);
         assert_eq!(collected.scope_coverage_gaps[0].file, excluded);
@@ -2726,8 +2795,15 @@ mod payload_count_tests {
     fn typescript_sync_membership_keeps_producer_counts_equal_to_diagnostic_totals() {
         let (_temp, ctx, snapshot, included, excluded, sweep) = typescript_sync_exclusion_fixture();
         let files = [included, excluded];
-        let collected =
-            super::collect_warm_working_set(&ctx, &snapshot, &[], None, Some(&files), Some(&sweep));
+        let collected = super::collect_warm_working_set(
+            &ctx,
+            &snapshot,
+            &[],
+            None,
+            Some(&files),
+            Some(&sweep),
+            &[],
+        );
         assert_eq!(collected.diagnostics.len(), 1);
         assert_eq!(
             collected
@@ -2765,8 +2841,15 @@ mod payload_count_tests {
             .requested_reports
             .insert((python.clone(), key.clone()), Ok(vec![diagnostic]));
         let files = [included.clone(), excluded.clone(), python.clone()];
-        let mut collected =
-            super::collect_warm_working_set(&ctx, &snapshot, &[], None, Some(&files), Some(&sweep));
+        let mut collected = super::collect_warm_working_set(
+            &ctx,
+            &snapshot,
+            &[],
+            None,
+            Some(&files),
+            Some(&sweep),
+            &[],
+        );
         collected.record_scope_coverage_gaps(&ctx, &snapshot, &files, Some(&sweep));
         assert_eq!(collected.diagnostics.len(), 2);
         assert_eq!(collected.producer_reports.len(), 2);
@@ -2783,8 +2866,15 @@ mod payload_count_tests {
             .requested_reports
             .insert((python.clone(), key), Err("python pull timed out".into()));
         let files = [included, python.clone()];
-        let mut collected =
-            super::collect_warm_working_set(&ctx, &snapshot, &[], None, Some(&files), Some(&sweep));
+        let mut collected = super::collect_warm_working_set(
+            &ctx,
+            &snapshot,
+            &[],
+            None,
+            Some(&files),
+            Some(&sweep),
+            &[],
+        );
         collected.record_scope_coverage_gaps(&ctx, &snapshot, &files, Some(&sweep));
         assert_eq!(collected.producer_reports.len(), 1);
         assert_eq!(collected.scope_coverage_gaps.len(), 1);
@@ -2987,7 +3077,7 @@ mod payload_count_tests {
     }
 
     #[test]
-    fn inspect_noise_missing_docker_server_names_files_and_install_path() {
+    fn inspect_noise_missing_docker_server_names_files_and_next_step() {
         let temp = tempfile::tempdir().expect("tempdir");
         let project = crate::path_identity::canonicalize_normalized(temp.path());
         std::fs::create_dir_all(project.join("images")).unwrap();
@@ -3042,17 +3132,7 @@ mod payload_count_tests {
             serde_json::json!(["images/app.dockerfile", "images/base.dockerfile"])
         );
         let reason = gap["reason"].as_str().unwrap();
-        assert!(reason.contains("docker-language-server"), "{reason}");
-        assert!(reason.contains("docker-langserver"), "{reason}");
-        assert!(reason.contains("is unavailable"), "{reason}");
-        assert!(
-            reason.contains("dockerfile-language-server-nodejs"),
-            "{reason}"
-        );
-        assert!(
-            reason.contains("lsp-packages/dockerfile-language-server-nodejs/node_modules/.bin"),
-            "{reason}"
-        );
+        assert_eq!(reason, "docker-language-server or docker-langserver is unavailable. Dockerfile diagnostics are unavailable. Ask the person to set up the Dockerfile language server.");
         let scope = JobScope::from_roots(&project, vec![project.join("images/app.dockerfile")]);
         let scoped = run(&scope, true);
         assert_eq!(scoped["complete"], false);

@@ -582,7 +582,10 @@ fn a_runon_job_receives_only_user_names_listed_in_runon_env() {
         &plan,
     );
     let text = disclosure.lines.join("\n");
-    assert!(text.contains("does not receive"), "{text}");
+    assert!(
+        text.contains("The build server did not receive these environment variables:"),
+        "{text}"
+    );
     assert!(text.contains("BASHENV_TEST_USER_ONLY"), "{text}");
     assert!(text.contains("BASHENV_TEST_PROJECT"), "{text}");
     assert!(!text.contains("user-value"), "{text}");
@@ -639,7 +642,7 @@ fn an_untrusted_project_gets_no_value_and_the_notice_says_why() {
     assert!(response.success, "{:?}", response.data);
     let text = response.data["_bash_env_keys"]["lines"].to_string();
     assert!(
-        text.contains("Project bash.env ignored: project not trusted"),
+        text.contains("This project's environment was not applied because the project is not trusted. If those variables are needed, ask the person to review and trust the project."),
         "{text}"
     );
     assert!(!text.contains("from-project"), "{text}");

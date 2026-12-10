@@ -112,15 +112,78 @@ fn bash_tool_views_paint_stops_neutral_but_keep_errors_red() {
                     &outcome.bash_sample(background, has_tail),
                 );
                 assert_row_failure(&row, outcome.tone == "danger");
-                assert_text_tone(&page, outcome.bash_text, outcome.tone);
+                assert_text_tone(&page.blocks, outcome.bash_text, outcome.tone);
                 if has_tail && background {
-                    assert_text_tone(&page, LAST_LINE, "danger");
+                    assert_text_tone(shell_output(&page).1, LAST_LINE, "danger");
                 }
                 checked += 1;
             }
         }
     }
     assert!(checked > 0, "no Bash view samples checked");
+}
+
+#[test]
+fn bash_pages_keep_the_previous_output_as_the_live_shell_fallback() {
+    for (pin, entry) in SHIPPED
+        .iter()
+        .filter(|(_, entry)| entry.tool.name == "bash")
+    {
+        let [.., previous, current] = entry.history.as_slice() else {
+            panic!("expected a live shell output revision for {pin}");
+        };
+        let schema = &current.record_schema;
+        let input = json!({"command":"printf ok", "description":"Print output"});
+        for (fields, task) in [
+            (json!({"callPhase":"running"}), None),
+            (json!({"output":"ok\n"}), None),
+            (json!({}), None),
+            (
+                json!({"record":{"phase":"background_started","taskId":"bash-record"}}),
+                Some("bash-record"),
+            ),
+            (
+                json!({"record":{"phase":"background_started","taskId":"bash-record"},
+                       "completion":{"phase":"background_finished","taskId":"bash-completion",
+                                     "tail":[{"text":LAST_LINE,"tone":"danger"}]}}),
+                Some("bash-completion"),
+            ),
+        ] {
+            let mut sample = fields;
+            sample["input"] = input.clone();
+            if !schema.completion_fields.contains_key("tail") && sample["completion"].is_object() {
+                sample["completion"].as_object_mut().unwrap().remove("tail");
+            }
+            let page = |manifest: &ViewManifest| {
+                evaluate(
+                    pin,
+                    &manifest.template["page"],
+                    schema,
+                    &entry.tool.input_schema,
+                    &sample,
+                    Profile::ToolPage,
+                )
+            };
+            let rendered = page(current);
+            let (shell, fallback) = shell_output(&rendered);
+            assert_eq!(
+                string_prop(shell, "ShellOutput", "task"),
+                task,
+                "{pin}: {sample}"
+            );
+            let mut without_live_shell = rendered.blocks[..rendered.blocks.len() - 1].to_vec();
+            without_live_shell.extend_from_slice(fallback);
+            assert_eq!(without_live_shell, page(previous).blocks, "{pin}: {sample}");
+        }
+    }
+}
+
+fn shell_output(page: &Tree) -> (&TreeNode, &[TreeNode]) {
+    let Some(node @ TreeNode::Component { name, children, .. }) = page.blocks.last() else {
+        panic!("expected shell output at the bottom of the bash page: {page:?}");
+    };
+    assert_eq!(name.as_str(), "ShellOutput", "{page:?}");
+    (node, children)
 }
 
 #[test]
@@ -141,7 +204,7 @@ fn bash_terminal_notices_paint_stops_neutral_but_keep_errors_red() {
         for outcome in OUTCOMES {
             let (row, page) = render_sample(&outcome.notice_sample(kind));
             assert_row_failure(&row, outcome.tone == "danger");
-            assert_text_tone(&page, outcome.notice_text, outcome.tone);
+            assert_text_tone(&page.blocks, outcome.notice_text, outcome.tone);
             if kind == "watch" {
                 assert_watch_link(&page);
             }
@@ -152,7 +215,7 @@ fn bash_terminal_notices_paint_stops_neutral_but_keep_errors_red() {
             sample["input"]["watch_match"] = json!("ready");
             let (row, page) = render_sample(&sample);
             assert_row_failure(&row, false);
-            assert_text_tone(&page, "Printed “ready”", "muted");
+            assert_text_tone(&page.blocks, "Printed “ready”", "muted");
             assert_watch_link(&page);
         }
     }
@@ -231,13 +294,13 @@ fn assert_row_failure(row: &Tree, expected: bool) {
     assert_eq!(actual, Some(&TreeValue::Boolean(expected)), "{row:?}");
 }
 
-fn assert_text_tone(page: &Tree, text: &str, tone: &str) {
-    let actual = page.blocks.iter().find_map(|node| {
+fn assert_text_tone(blocks: &[TreeNode], text: &str, tone: &str) {
+    let actual = blocks.iter().find_map(|node| {
         (string_prop(node, "ToolText", "text") == Some(text))
             .then(|| string_prop(node, "ToolText", "tone"))
             .flatten()
     });
-    assert_eq!(actual, Some(tone), "{text}: {page:?}");
+    assert_eq!(actual, Some(tone), "{text}: {blocks:?}");
 }
 
 fn assert_watch_link(page: &Tree) {

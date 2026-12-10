@@ -260,6 +260,21 @@ impl Segment {
         })
     }
 
+    /// Whether every section, including optional sections, is one of the
+    /// allowed kinds and versions. Unknown optional sections disqualify the
+    /// file even though readers normally ignore them.
+    pub fn has_only_sections(&self, allowed: impl IntoIterator<Item = KnownSection>) -> bool {
+        self.sections.len() == self.header.section_count as usize && {
+            let allowed = allowed.into_iter().collect::<HashSet<_>>();
+            self.sections().all(|(_, info)| {
+                allowed.contains(&KnownSection {
+                    kind: info.id.kind,
+                    version: info.version,
+                })
+            })
+        }
+    }
+
     #[must_use]
     pub fn info(&self, handle: SectionHandle) -> SectionInfo {
         self.open_section(handle).info

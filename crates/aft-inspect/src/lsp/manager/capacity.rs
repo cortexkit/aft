@@ -187,9 +187,11 @@ impl LspManager {
             })
     }
 
-    fn capacity_failure(max_servers: usize) -> StartFailure {
+    fn capacity_failure(_max_servers: usize) -> StartFailure {
         StartFailure {
-            error: LspError::ServerNotReady(format!("language server limit reached (lsp.max_servers={max_servers}); all running servers are starting or have pending requests")),
+            error: LspError::ServerNotReady(
+                "All language-server slots are busy. Retry later or narrow the request.".into(),
+            ),
             durability: FailureDurability::Capacity,
         }
     }
