@@ -1401,8 +1401,8 @@ fn parse_stringified_symbol_array(raw: &str) -> Option<Vec<String>> {
 
 /// Normalize `symbol` / `symbols` into one or more lookup names.
 ///
-/// For code files, a string is split at top-level commas and whitespace. Separators
-/// inside a signature's parentheses, brackets, or generic arguments stay intact.
+/// For code files, a string is split at top-level commas and whitespace. A
+/// declaration's prefix and groups within its signature stay intact.
 /// A pasted menu entry keeps only its selector before lookup. Markdown/HTML headings
 /// keep the full string (headings may contain spaces).
 fn parse_zoom_symbol_names(
@@ -1452,14 +1452,14 @@ fn parse_zoom_symbol_names(
         return Ok(vec![trimmed.to_string()]);
     }
 
-    Ok(split_zoom_symbol_list(raw))
+    Ok(split_zoom_symbol_list(raw, lang))
 }
 
-fn split_zoom_symbol_list(raw: &str) -> Vec<String> {
+fn split_zoom_symbol_list(raw: &str, lang: Option<LangId>) -> Vec<String> {
     let Some(raw) = normalize_zoom_symbol_entry(raw) else {
         return Vec::new();
     };
-    declaration_name::split_symbol_string(&raw)
+    declaration_name::split_symbol_string(&raw, lang)
         .iter()
         .filter_map(|name| normalize_zoom_symbol_entry(name))
         .collect()

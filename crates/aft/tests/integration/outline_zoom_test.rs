@@ -36,7 +36,8 @@ fn outline_zoom_retries_declaration_keywords_and_unique_swift_names() {
         &mut aft,
         json!({"id":"declarations", "command":"zoom", "targets":[
             {"file":rust, "symbols":["fn run(worker: Arc<Worker>)", "pub fn run(worker:",
-                "pub(crate) async fn run(", "const fn run(", "unsafe fn run("]},
+                "pub(crate) async fn run(", "const fn run(", "unsafe fn run(",
+                "unsafe extern \"C\" fn run(worker:"]},
             {"file":ts, "symbols":["function run(worker: Worker)", "async function run(worker:"]},
             {"file":swift, "symbols":["public static func validate(_ validation:",
                 "validate()", "validate(statusCode:)", "validate(contentType:)",
@@ -45,6 +46,7 @@ fn outline_zoom_retries_declaration_keywords_and_unique_swift_names() {
     );
     let entries = response["targets"].as_array().unwrap();
     let expected = [
+        "fn run(worker:",
         "fn run(worker:",
         "fn run(worker:",
         "fn run(worker:",
@@ -66,6 +68,53 @@ fn outline_zoom_retries_declaration_keywords_and_unique_swift_names() {
             response["content"].as_str().unwrap().contains(expected),
             "{entry}"
         );
+    }
+    for (file, paste, declaration) in [
+        (&rust, "pub fn run(worker: Arc<Worker>)", "fn run(worker:"),
+        (
+            &rust,
+            r#"pub(crate) unsafe extern "C" fn run(worker:"#,
+            "fn run(worker:",
+        ),
+        (
+            &ts,
+            "export default async function run(worker: Worker)",
+            "function run(worker:",
+        ),
+        (
+            &swift,
+            "private mutating func validate(_ validation:",
+            "func validate(_ validation:",
+        ),
+    ] {
+        for field in ["symbol", "symbols"] {
+            let mut request = json!({"id":"string-declaration", "command":"zoom", "file":file});
+            request[field] = json!(paste);
+            let result = send(&mut aft, request);
+            assert_eq!(result["success"], true, "{field}: {result}");
+            assert!(
+                result["content"]
+                    .as_str()
+                    .is_some_and(|body| body.contains(declaration)),
+                "{field}: {result}"
+            );
+
+            let mut target = json!({"file":file});
+            target[field] = json!(paste);
+            let result = send(
+                &mut aft,
+                json!({"id":"string-batch-declaration", "command":"zoom", "targets":[target]}),
+            );
+            let entries = result["targets"].as_array().unwrap();
+            assert_eq!(entries.len(), 1, "{field}: {result}");
+            assert_eq!(entries[0]["name"], paste, "{field}: {result}");
+            assert!(
+                entries[0]["response"]["content"]
+                    .as_str()
+                    .is_some_and(|body| body.contains(declaration)),
+                "{field}: {result}"
+            );
+        }
     }
     for (file, paste) in [
         (&rust, "Wrong::run(worker: Arc<Worker>)"),
