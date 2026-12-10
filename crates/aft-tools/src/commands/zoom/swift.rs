@@ -237,6 +237,32 @@ pub(super) fn matches_signature_prefix(source: &str, declaration: Node<'_>, pref
         .starts_with(prefix)
 }
 
+fn parameter_label<'a>(source: &'a str, param: Node<'_>, subscript: bool) -> Option<&'a str> {
+    match param.child_by_field_name("external_name") {
+        Some(name) => Some(node_text(source, &name).trim_matches('`')),
+        // A subscript parameter needs an explicit external label.
+        None if subscript => Some("_"),
+        None => param
+            .child_by_field_name("name")
+            .map(|name| node_text(source, &name).trim_matches('`')),
+    }
+}
+
+pub(super) fn format_selector(source: &str, declaration: Node<'_>, name: &str) -> Option<String> {
+    let mut selector = format!("{name}(");
+    let mut cursor = declaration.walk();
+    let subscript = declaration.kind() == "subscript_declaration";
+    for param in declaration
+        .named_children(&mut cursor)
+        .filter(|node| node.kind() == "parameter")
+    {
+        selector.push_str(parameter_label(source, param, subscript)?);
+        selector.push(':');
+    }
+    selector.push(')');
+    Some(selector)
+}
+
 impl Arguments<'_> {
     pub(super) fn allows_base_fallback(&self) -> bool {
         self.closed && !self.canonical
@@ -248,19 +274,11 @@ impl Arguments<'_> {
 
     pub(super) fn matches(&self, source: &str, declaration: Node<'_>) -> bool {
         let mut cursor = declaration.walk();
-        // A subscript parameter has no argument label unless it names
-        // one explicitly, so `subscript(index: Int)` is `subscript(_:)`.
-        let unlabeled_default = declaration.kind() == "subscript_declaration";
+        let subscript = declaration.kind() == "subscript_declaration";
         let mut parameters = declaration
             .named_children(&mut cursor)
             .filter(|node| node.kind() == "parameter")
-            .map(|param| match param.child_by_field_name("external_name") {
-                Some(name) => Some(node_text(source, &name).trim_matches('`')),
-                None if unlabeled_default => Some("_"),
-                None => param
-                    .child_by_field_name("name")
-                    .map(|name| node_text(source, &name).trim_matches('`')),
-            });
+            .map(|param| parameter_label(source, param, subscript));
         self.labels
             .iter()
             .all(|label| parameters.next() == Some(Some(*label)))

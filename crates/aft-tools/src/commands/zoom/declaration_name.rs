@@ -1,5 +1,47 @@
 use std::ops::{ControlFlow, Range};
 
+use crate::parser::LangId;
+
+/// A copied declaration can start with visibility or function modifiers.
+/// Strip them only when followed by that language's declaration keyword.
+pub(super) fn strip_prefix(query: &str, lang: Option<LangId>) -> Option<&str> {
+    let mut name = query;
+    loop {
+        if lang == Some(LangId::Rust) {
+            if let Some(visibility) = name.strip_prefix("pub(") {
+                let (scope, rest) = visibility.split_once(')')?;
+                if !matches!(scope, "crate" | "super" | "self") && !scope.starts_with("in ") {
+                    return None;
+                }
+                if !rest.starts_with(char::is_whitespace) {
+                    return None;
+                }
+                name = rest.trim_start();
+                continue;
+            }
+        }
+        // Swift initializers start directly with `init(`, not `func init(`.
+        if lang == Some(LangId::Swift) && name != query && name.starts_with("init(") {
+            return Some(name);
+        }
+        let (word, rest) = name.split_once(char::is_whitespace)?;
+        name = rest.trim_start();
+        match (lang, word) {
+            (Some(LangId::Rust), "fn")
+            | (Some(LangId::TypeScript | LangId::Tsx), "function")
+            | (Some(LangId::Swift), "func") => return (!name.is_empty()).then_some(name),
+            (Some(LangId::Rust), "pub" | "const" | "async" | "unsafe")
+            | (Some(LangId::TypeScript | LangId::Tsx), "async")
+            | (
+                Some(LangId::Swift),
+                "public" | "open" | "internal" | "private" | "fileprivate" | "package" | "static"
+                | "class" | "mutating" | "nonmutating" | "override" | "convenience" | "required",
+            ) => {}
+            _ => return None,
+        }
+    }
+}
+
 /// A pasted declaration split into the requested name and its parameter text.
 pub(super) struct Declaration<'a> {
     /// The name before the parameter list, with generic clauses removed. Its

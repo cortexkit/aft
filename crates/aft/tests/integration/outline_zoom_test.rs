@@ -18,6 +18,76 @@ fn send(aft: &mut AftProcess, request: serde_json::Value) -> serde_json::Value {
 }
 
 #[test]
+fn outline_zoom_retries_declaration_keywords_and_unique_swift_names() {
+    let dir = TempDir::new().unwrap();
+    let rust = write_file(dir.path(), "worker.rs", "fn run(worker: Arc<Worker>) {}\n");
+    let ts = write_file(
+        dir.path(),
+        "worker.ts",
+        "async function run(worker: Worker) {}\n",
+    );
+    let swift = write_file(
+        dir.path(),
+        "requests.swift",
+        "struct DataRequest {\n    public func validate(_ validation: Validation) {}\n    func performSetupOperations(for request: Request, using data: Data, isRetry: Bool) {}\n}\n",
+    );
+    let mut aft = AftProcess::spawn();
+    let response = send(
+        &mut aft,
+        json!({"id":"declarations", "command":"zoom", "targets":[
+            {"file":rust, "symbols":["fn run(worker: Arc<Worker>)", "pub fn run(worker:",
+                "pub(crate) async fn run(", "const fn run(", "unsafe fn run("]},
+            {"file":ts, "symbols":["function run(worker: Worker)", "async function run(worker:"]},
+            {"file":swift, "symbols":["public static func validate(_ validation:",
+                "validate()", "validate(statusCode:)", "validate(contentType:)",
+                "performSetupOperations(for:using:alreadyRetried:)"]}
+        ]}),
+    );
+    let entries = response["targets"].as_array().unwrap();
+    let expected = [
+        "fn run(worker:",
+        "fn run(worker:",
+        "fn run(worker:",
+        "fn run(worker:",
+        "fn run(worker:",
+        "function run(worker:",
+        "function run(worker:",
+        "func validate(_ validation:",
+        "func validate(_ validation:",
+        "func validate(_ validation:",
+        "func validate(_ validation:",
+        "func performSetupOperations(for request:",
+    ];
+    assert_eq!(entries.len(), expected.len(), "{response}");
+    for (entry, expected) in entries.iter().zip(expected) {
+        let response = &entry["response"];
+        assert_eq!(response["success"], true, "{entry}");
+        assert!(
+            response["content"].as_str().unwrap().contains(expected),
+            "{entry}"
+        );
+    }
+    for (file, paste) in [
+        (&rust, "Wrong::run(worker: Arc<Worker>)"),
+        (&ts, "Wrong.run(worker: Worker)"),
+    ] {
+        let miss = send(
+            &mut aft,
+            json!({"id":"wrong-owner", "command":"zoom", "file":file, "symbol":paste}),
+        );
+        assert_eq!(miss["code"], "symbol_not_found", "{miss}");
+        assert!(
+            miss["message"]
+                .as_str()
+                .unwrap()
+                .contains("`run#L1` (lines 1-1)"),
+            "{miss}"
+        );
+    }
+    assert!(aft.shutdown().success());
+}
+
+#[test]
 fn outline_zoom_accepts_qualified_swift_extension_methods() {
     let dir = TempDir::new().unwrap();
     let file = write_file(
