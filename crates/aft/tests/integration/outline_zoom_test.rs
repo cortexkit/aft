@@ -41,12 +41,14 @@ fn outline_zoom_accepts_qualified_swift_extension_methods() {
     let zoom = send(
         &mut aft,
         json!({"id":"lookup", "command":"zoom", "targets":[
-            {"file":file, "symbols":["DataRequest.validate(statusCode:)", "validate(contentType:)"]}
+            {"file":file, "symbols":["DataRequest.validate(statusCode:)", "validate(contentType:)",
+                "DataRequest::validate<S: Sequence>(statusCode acceptableStatusCodes"]}
         ]}),
     );
     for (index, declaration) in [
         "func validate(statusCode:",
         "func validate(contentType value:",
+        "func validate(statusCode:",
     ]
     .into_iter()
     .enumerate()
@@ -128,7 +130,11 @@ impl Run for CoreGuard<'_> {
     let text = outline["text"].as_str().unwrap();
     assert!(text.contains("struct CoreGuard"), "{text}");
     assert!(text.contains("fn block_on"), "{text}");
-    for name in ["CoreGuard.block_on", "CoreGuard::block_on"] {
+    for name in [
+        "CoreGuard.block_on",
+        "CoreGuard::block_on",
+        "CoreGuard<'_>::block_on(&mut self)",
+    ] {
         let menu = send(
             &mut aft,
             json!({"id":"menu", "command":"zoom", "file":file, "symbol":name}),
@@ -149,6 +155,83 @@ impl Run for CoreGuard<'_> {
                 "{response}"
             );
         }
+    }
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn outline_zoom_resolves_pasted_rust_names_and_keeps_run_ambiguous() {
+    let dir = TempDir::new().unwrap();
+    let file = write_file(
+        dir.path(),
+        "runtime.rs",
+        r#"pub(super) enum Scheduler { CurrentThread, MultiThread }
+mod runtime {
+    mod task {
+        fn run<T>(value: T) { drop(value); }
+    }
+    fn run() {}
+}
+"#,
+    );
+    let mut aft = AftProcess::spawn();
+    for (symbol, declaration) in [
+        ("Scheduler", "enum Scheduler"),
+        ("runtime::task.run<T>(value: T)", "fn run<T>(value: T)"),
+    ] {
+        let response = send(
+            &mut aft,
+            json!({"id":"lookup", "command":"zoom", "file":file, "symbol":symbol}),
+        );
+        assert_eq!(response["success"], true, "{symbol}: {response}");
+        assert!(
+            response["content"].as_str().unwrap().contains(declaration),
+            "{response}"
+        );
+    }
+    for symbol in ["run", "run(value: T)"] {
+        let response = send(
+            &mut aft,
+            json!({"id":"menu", "command":"zoom", "file":file, "symbol":symbol}),
+        );
+        assert_eq!(response["kind"], "ambiguous_symbol", "{response}");
+        assert_eq!(
+            response["candidates"].as_array().unwrap().len(),
+            2,
+            "{response}"
+        );
+    }
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn outline_zoom_resolves_pasted_typescript_names_after_exact_names() {
+    let dir = TempDir::new().unwrap();
+    let file = write_file(
+        dir.path(),
+        "scene.ts",
+        r#"const api = {
+    'updateScene<T>()': () => "exact name",
+    'updateScene()': () => "name without generics",
+    updateScene<T>(scene: T) { return "base name"; },
+};
+"#,
+    );
+    let mut aft = AftProcess::spawn();
+    for (symbol, body) in [
+        ("api.'updateScene<T>()'", "exact name"),
+        ("api.'updateScene<U>()'", "name without generics"),
+        ("api::updateScene<T>(scene: T)", "base name"),
+    ] {
+        let response = send(
+            &mut aft,
+            json!({"id":"lookup", "command":"zoom", "file":file, "symbol":symbol}),
+        );
+        assert_eq!(response["success"], true, "{symbol}: {response}");
+        assert!(
+            response["content"].as_str().unwrap().contains(body),
+            "{symbol}: {response}"
+        );
     }
     assert!(aft.shutdown().success());
 }
