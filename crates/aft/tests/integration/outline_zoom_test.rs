@@ -237,6 +237,50 @@ mod runtime {
 }
 
 #[test]
+fn outline_zoom_resolves_const_generic_shifts_in_single_and_batch_strings() {
+    let dir = TempDir::new().unwrap();
+    let file = write_file(
+        dir.path(),
+        "buffer.rs",
+        r#"struct Buffer<const N: usize>;
+impl<const N: usize> Buffer<N> {
+    fn run() {}
+}
+fn inspect() {}
+"#,
+    );
+    let mut aft = AftProcess::spawn();
+    let right_shift = "Buffer<{ N >> 1 }>::run()";
+    let response = send(
+        &mut aft,
+        json!({"id":"single", "command":"zoom", "file":file, "symbol":right_shift}),
+    );
+    assert_eq!(response["success"], true, "{response}");
+    assert_eq!(response["content"].as_str().unwrap().trim(), "fn run() {}");
+
+    let left_shift = "Buffer<{ N << 2 }>::run()";
+    let response = send(
+        &mut aft,
+        json!({"id":"batch", "command":"zoom", "file":file, "symbols":format!("{left_shift} inspect")}),
+    );
+    assert_eq!(response["success"], true, "{response}");
+    assert_eq!(response["complete"], true, "{response}");
+    let entries = response["symbols"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{response}");
+    for (entry, (name, content)) in entries
+        .iter()
+        .zip([(left_shift, "fn run() {}"), ("inspect", "fn inspect() {}")])
+    {
+        assert_eq!(entry["name"], name);
+        assert_eq!(
+            entry["response"]["content"].as_str().unwrap().trim(),
+            content
+        );
+    }
+    assert!(aft.shutdown().success());
+}
+
+#[test]
 fn outline_zoom_resolves_pasted_typescript_names_after_exact_names() {
     let dir = TempDir::new().unwrap();
     let file = write_file(
