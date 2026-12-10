@@ -4377,6 +4377,7 @@ fn language_name(language: crate::parser::LangId) -> &'static str {
         crate::parser::LangId::Php => "php",
         crate::parser::LangId::Lua => "lua",
         crate::parser::LangId::Luau => "luau",
+        crate::parser::LangId::Hlsl => "hlsl",
         crate::parser::LangId::Perl => "perl",
         crate::parser::LangId::Pascal => "pascal",
         crate::parser::LangId::R => "r",
