@@ -474,10 +474,11 @@ fn scan_at_depth(
         let code_cwd = code_cwds
             .get(&node.byte_range())
             .and_then(|cwd| cwd.as_deref());
-        unreadable |= readable
+        let unreadable_code_file = readable
             .code_files(node)
             .iter()
             .any(|file| !file.is_ordinary(code_cwd, local_project));
+        unreadable |= unreadable_code_file;
         let head = program_name(basename(decoded), names);
         let head = head.as_ref();
         parts[0].text = head.to_owned();
@@ -543,7 +544,7 @@ fn scan_at_depth(
                     unquote,
                     |arg| names_symbolic_link(arg, scan_cwd.as_deref()),
                 )
-            } else if FILE_COMMANDS.contains(&head) {
+            } else if FILE_COMMANDS.contains(&head) && !unreadable_code_file {
                 let operation = if head == "cat" {
                     AccessOperation::Read
                 } else {
@@ -636,6 +637,14 @@ fn scan_at_depth(
                 // above — match native OpenCode and rely on the bash approval.
                 RedirectTarget::Dynamic => {}
             });
+        }
+        if unreadable_code_file
+            && (matches!(decoded, "source" | "." | "builtin") || readable.unknown_cwd_effect(node))
+        {
+            // Sourced code may change directory. Keep the command's redirects,
+            // which were resolved before it ran, but not that base for later commands.
+            scan_cwd = None;
+            directory_stack.clear();
         }
 
         // Mirror OpenCode's `packages/opencode/src/tool/bash.ts`: only
