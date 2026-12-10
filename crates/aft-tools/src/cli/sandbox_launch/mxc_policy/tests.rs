@@ -335,7 +335,7 @@ fn mxc_policy_cwd_ancestors_deny_their_other_children_instead_of_themselves() {
         &[checkout.join(".mcp.json"), store.join("command.ps1")],
         &[store.clone(), unrelated.clone()],
     );
-    open_denied_cwd_ancestors(&mut policy, &checkout.join("sub")).unwrap();
+    open_denied_cwd_ancestors(&mut policy, &checkout.join("sub"), &[]).unwrap();
     let denied: BTreeSet<PathBuf> = serde_json::from_value(policy["deniedPaths"].clone()).unwrap();
     // Everything beside the path down to the checkout stays denied, including
     // the task directory whose own grant sits beneath its deny, as before.
@@ -357,6 +357,61 @@ fn mxc_policy_cwd_ancestors_deny_their_other_children_instead_of_themselves() {
 }
 
 #[test]
+fn mxc_policy_nested_linked_worktree_keeps_its_shared_git_exceptions() {
+    let fixture = tempfile::tempdir().unwrap();
+    let main = fixture.path().join("main");
+    let checkout = main.join(".worktrees/linked");
+    let sibling = main.join(".worktrees/other");
+    let common = main.join(".git");
+    let other_admin = common.join("worktrees/other");
+    let writable = [
+        checkout.clone(),
+        common.join("objects"),
+        common.join("refs"),
+        common.join("logs"),
+        common.join("worktrees/linked"),
+    ];
+    for dir in writable.iter().chain([&sibling, &other_admin]) {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let config = common.join("config");
+    let main_files = [main.join("source.txt"), common.join("HEAD")];
+    for file in main_files.iter().chain([&config]) {
+        std::fs::write(file, "fixture").unwrap();
+    }
+
+    let mut profile = profile(SandboxMode::Strict);
+    profile.writable_roots = writable.to_vec();
+    profile.data_policy.deny.push(main);
+    profile.data_policy.write_allow.extend(writable.clone());
+    profile.data_policy.read_allow.push(config.clone());
+    profile.write_deny.push(config.clone());
+    let mut policy = compile(&profile, Egress::Allow).unwrap().unwrap();
+    open_denied_cwd_ancestors(
+        &mut policy["filesystem"],
+        &checkout,
+        &profile.writable_roots,
+    )
+    .unwrap();
+
+    let expected_writes = writable
+        .into_iter()
+        .chain([profile.temp_dir])
+        .collect::<BTreeSet<_>>();
+    assert_eq!(paths(&policy, "readwritePaths"), expected_writes);
+    assert_eq!(paths(&policy, "readonlyPaths"), BTreeSet::from([config]));
+    assert_eq!(
+        paths(&policy, "deniedPaths"),
+        BTreeSet::from([
+            main_files[0].clone(),
+            main_files[1].clone(),
+            sibling,
+            other_admin
+        ])
+    );
+}
+
+#[test]
 fn mxc_policy_cwd_ancestors_stay_denied_when_the_rewrite_would_expose_them() {
     let (_root, store, checkout) = denied_store_fixture();
     // A broader grant would reach the ancestors once their deny is lifted.
@@ -370,7 +425,7 @@ fn mxc_policy_cwd_ancestors_stay_denied_when_the_rewrite_would_expose_them() {
     ] {
         let original = filesystem(&rw, &[], &[store.clone()]);
         let mut policy = original.clone();
-        open_denied_cwd_ancestors(&mut policy, &cwd).unwrap();
+        open_denied_cwd_ancestors(&mut policy, &cwd, &[]).unwrap();
         assert_eq!(policy, original, "{}", cwd.display());
     }
 }

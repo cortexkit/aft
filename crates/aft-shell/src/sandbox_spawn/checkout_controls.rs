@@ -49,6 +49,10 @@ pub(super) fn add_mxc_worker_controls(
 #[path = "windows_mxc/profile/project_controls_test.rs"]
 mod mxc_project_controls_test;
 
+#[cfg(all(test, not(windows)))]
+#[path = "windows_mxc/profile/controls.rs"]
+mod mxc_controls_test;
+
 #[cfg(unix)]
 pub(super) fn strict_control_roots(
     projects: &[PathBuf],

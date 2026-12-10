@@ -172,16 +172,21 @@ pub(super) fn compile(
 /// PowerShell then starts with no current location: it cannot resolve a working
 /// directory whose ancestor is denied, so `$PWD` is empty and `.\program` fails.
 /// `cmd.exe` is unaffected. Replace each denied ancestor of the working
-/// directory's grant with denies of its existing children, keeping only the path
-/// down to the grant open. The ancestors themselves stay ungranted.
+/// directory's grant with denies of existing children outside its carve-outs.
+/// The ancestors themselves stay ungranted.
 ///
 /// The rewrite is skipped while another grant covers one of those ancestors,
 /// because lifting the deny would then expose the ancestor through that grant.
-/// A child that is itself exactly granted keeps its grant and gets no deny, as
-/// before. Entries created in an ancestor after the launch are not denied by
-/// name; they get only the access the ancestor's own permissions give.
+/// Open paths down to explicit writable roots such as the shared Git store,
+/// without opening ancestors of the separate task temp or exact-file grants.
+/// Entries created in an ancestor after launch get only the access its own
+/// permissions give.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(super) fn open_denied_cwd_ancestors(filesystem: &mut Value, cwd: &Path) -> std::io::Result<()> {
+pub(super) fn open_denied_cwd_ancestors(
+    filesystem: &mut Value,
+    cwd: &Path,
+    writable_roots: &[PathBuf],
+) -> std::io::Result<()> {
     let list = |field: &str| -> std::io::Result<BTreeSet<PathBuf>> {
         serde_json::from_value(filesystem[field].clone()).map_err(std::io::Error::other)
     };
@@ -215,15 +220,29 @@ pub(super) fn open_denied_cwd_ancestors(filesystem: &mut Value, cwd: &Path) -> s
     }) {
         return Ok(());
     }
+    let Some(top_dir) = ancestors.last() else {
+        return Ok(());
+    };
+    let open_paths = rw
+        .iter()
+        .filter(|path| {
+            *path == grant
+                || writable_roots
+                    .iter()
+                    .any(|root| under(path, root) && under(root, path))
+        })
+        .collect::<Vec<_>>();
+    let mut pending = vec![top_dir.to_path_buf()];
     let mut children = Vec::new();
-    for ancestor in &ancestors {
+    while let Some(ancestor) = pending.pop() {
         for entry in std::fs::read_dir(ancestor)? {
-            let child = ancestor.join(entry?.file_name());
-            let exactly_granted = rw
-                .iter()
-                .chain(&ro)
-                .any(|path| under(&child, path) && under(path, &child));
-            if !under(grant, &child) && !exactly_granted {
+            let child = entry?.path();
+            if rw.iter().chain(&ro).any(|path| under(&child, path)) {
+                continue;
+            }
+            if open_paths.iter().any(|path| under(path, &child)) {
+                pending.push(child);
+            } else {
                 children.push(child);
             }
         }

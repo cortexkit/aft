@@ -1,9 +1,13 @@
-use super::*;
+use crate::sandbox_profile::SandboxProfile;
+use aft_base::policy_path::contains_resolved;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 
 pub(super) fn add(
     profile: &mut SandboxProfile,
     root: &Path,
     roots: &[PathBuf],
+    grant_linked_git: bool,
 ) -> Result<(), String> {
     profile.write_deny.extend([
         root.join(".cortexkit/aft.jsonc"),
@@ -19,18 +23,22 @@ pub(super) fn add(
             "--path-format=absolute",
             "--absolute-git-dir",
             "--git-common-dir",
+            "--show-toplevel",
         ],
     )?;
-    let (own, common) = git_dirs
-        .trim_end()
-        .split_once('\n')
-        .ok_or_else(|| "missing Git administrative directories".to_owned())?;
-    let own = PathBuf::from(own.trim_end_matches('\r'))
-        .canonicalize()
-        .map_err(|error| error.to_string())?;
-    let common = PathBuf::from(common)
-        .canonicalize()
-        .map_err(|error| error.to_string())?;
+    let mut dirs = git_dirs.lines();
+    let mut next_dir = || {
+        dirs.next()
+            .ok_or_else(|| "missing Git checkout or administrative directory".to_owned())
+            .and_then(|path| {
+                Path::new(path)
+                    .canonicalize()
+                    .map_err(|error| error.to_string())
+            })
+    };
+    let own = next_dir()?;
+    let common = next_dir()?;
+    let worktree = next_dir()?;
     let mut immutable = vec![
         own.join("config.worktree"),
         common.join("config"),
@@ -41,7 +49,7 @@ pub(super) fn add(
     if hooks.status.success() {
         let configured = String::from_utf8(hooks.stdout).map_err(|error| error.to_string())?;
         let hooks = PathBuf::from(configured.trim_end_matches(['\r', '\n']));
-        immutable.push(root.join(hooks));
+        immutable.push(worktree.join(hooks));
     } else if hooks.status.code() != Some(1) {
         return Err("Git could not resolve the checkout's hooks path".into());
     }
@@ -51,10 +59,15 @@ pub(super) fn add(
         }
     }
     profile.write_deny.extend(immutable);
-    if own != common {
-        profile
-            .write_deny
-            .extend([root.join(".git"), own.join("gitdir"), own.join("commondir")]);
+    let linked = own != common;
+    if linked {
+        profile.write_deny.extend([
+            worktree.join(".git"),
+            own.join("gitdir"),
+            own.join("commondir"),
+        ]);
+    }
+    if linked && grant_linked_git {
         let writes = [
             own,
             common.join("objects"),
@@ -73,6 +86,15 @@ pub(super) fn add(
             .write_allow
             .extend(writes.iter().cloned());
         profile.writable_roots.extend(writes);
+        // Git may replace packed refs through sibling lock and staging files.
+        let files =
+            ["packed-refs", "packed-refs.lock", "packed-refs.new"].map(|name| common.join(name));
+        profile.data_policy.read_allow.extend(files.iter().cloned());
+        profile
+            .data_policy
+            .write_allow
+            .extend(files.iter().cloned());
+        profile.writable_files.extend(files);
     }
     let worktrees = query(root, &["worktree", "list", "--porcelain", "-z"])?;
     for path in worktrees
@@ -83,10 +105,17 @@ pub(super) fn add(
         if !path.is_absolute() {
             return Err("Git returned a relative worktree path".into());
         }
-        if !roots.iter().any(|own| {
-            aft_base::policy_path::contains_resolved(&path, own)
-                && aft_base::policy_path::contains_resolved(own, &path)
-        }) {
+        if std::iter::once(&worktree)
+            .chain(roots)
+            .any(|own| contains_resolved(&path, own) && contains_resolved(own, &path))
+        {
+            continue;
+        }
+        if linked && contains_resolved(&common, &path) {
+            // This checkout contains the shared Git store. Deny its working
+            // files while keeping the explicit Git read and write exceptions.
+            profile.data_policy.deny.push(path);
+        } else {
             profile.read_deny.push(path.clone());
             profile.write_deny.push(path);
         }
@@ -102,13 +131,18 @@ fn query(root: &Path, args: &[&str]) -> Result<String, String> {
     String::from_utf8(output.stdout).map_err(|error| error.to_string())
 }
 
-fn command(root: &Path, args: &[&str]) -> Result<std::process::Output, String> {
-    let git = which::which("git.exe").map_err(|error| error.to_string())?;
-    Command::new(git)
-        .arg("-C")
+fn command(root: &Path, args: &[&str]) -> Result<Output, String> {
+    let name = if cfg!(windows) { "git.exe" } else { "git" };
+    let git = which::which(name).map_err(|error| error.to_string())?;
+    let mut git = Command::new(git);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        git.creation_flags(crate::sandbox_spawn::windows_mxc::NO_WINDOW);
+    }
+    git.arg("-C")
         .arg(root)
         .args(args)
-        .creation_flags(NO_WINDOW)
         .stdin(Stdio::null())
         .output()
         .map_err(|error| error.to_string())

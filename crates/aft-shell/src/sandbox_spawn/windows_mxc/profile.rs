@@ -1,9 +1,8 @@
 use super::*;
-use crate::access_policy::AccessOperation;
 use crate::agent_child_env;
 use crate::sandbox_profile::{SandboxProfile, CARGO_HOME_FILES};
 
-mod git;
+mod controls;
 pub(super) mod tool_homes;
 
 pub(super) fn build(
@@ -67,15 +66,7 @@ pub(super) fn build(
     profile
         .read_deny
         .extend(config.sandbox.read_deny.iter().cloned());
-    let mut control_roots = std::iter::once(checkout.clone())
-        .chain(access.shell_grants(AccessOperation::Write))
-        .collect::<Vec<_>>();
-    for root in &control_roots {
-        git::add(&mut profile, root, &access.roots)?;
-    }
-    control_roots.sort_unstable();
-    control_roots.dedup();
-    super::super::checkout_controls::add_mxc_worker_controls(&mut profile, &control_roots)?;
+    controls::add(&mut profile, &access)?;
     super::super::add_credential_floor(&mut profile, &home, &[checkout])?;
     for path in tool_homes::credential_paths(&home, |key| std::env::var_os(key)) {
         profile.read_deny.push(path.clone());
