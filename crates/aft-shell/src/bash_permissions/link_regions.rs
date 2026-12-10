@@ -39,6 +39,13 @@ pub(super) const LINK_COMMANDS: &[&str] = &[
     "rename.ul",
 ];
 
+/// Whether the command `head` may create symlinks: one of
+/// [`LINK_COMMANDS`], or an interpreter that may run code given on the
+/// command line (see `inline_code`).
+pub(super) fn makes_links(head: &str) -> bool {
+    LINK_COMMANDS.contains(&head) || super::inline_code::interpreter(head)
+}
+
 /// The folders below which `head args…`, run in `cwd`, may create
 /// symlinks: empty for a command that makes none, `None` for anywhere (the
 /// folder can't be told).
@@ -51,6 +58,14 @@ pub(super) fn regions(head: &str, args: &[&str], cwd: Option<&Path>) -> Option<V
         roots.map(|roots| roots.into_iter().map(|root| (root, false)).collect())
     };
     match head {
+        // Code given on the command line may make links anywhere.
+        _ if super::inline_code::interpreter(head) => {
+            if super::inline_code::runs_inline_code(head, args) {
+                None
+            } else {
+                Some(Vec::new())
+            }
+        }
         "tar" | "bsdtar" | "gtar" => below(tar(&words, cwd)),
         "unzip" => below(in_option_folder(&words, "-d", cwd)),
         "7z" | "7za" | "7zr" | "7zz" => below(seven_zip(&words, cwd)),
@@ -308,7 +323,8 @@ fn copies_links(reading: &super::copy_options::Reading) -> bool {
 }
 
 /// Whether `mv` moves a folder or a symlink, whose relative links lead
-/// elsewhere from their new place.
+/// elsewhere from their new place. A folder the line creates is not on
+/// disk yet, so one that may hold links the line made counts as well.
 fn moves_folder(reading: &super::copy_options::Reading, cwd: Option<&Path>) -> bool {
     let Some((_, sources)) = reading.split() else {
         return false;
@@ -326,5 +342,6 @@ fn moves_folder(reading: &super::copy_options::Reading, cwd: Option<&Path>) -> b
             || path
                 .symlink_metadata()
                 .is_ok_and(|metadata| metadata.is_dir())
+            || super::created_links::holds_links(source, cwd)
     })
 }

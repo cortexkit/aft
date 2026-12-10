@@ -822,6 +822,37 @@ fn scan_at_depth(
                     }
                 }
             }
+            // Folders a tool writes into, named by an option (`tar -C`,
+            // `git --work-tree`) or a `git clone` operand. A value the scan
+            // can't place leaves the directory unknown.
+            let folders = if function_call {
+                Vec::new()
+            } else {
+                super::folder_options::write_folders(head, &words)
+            };
+            for (folder, cwd) in folders
+                .iter()
+                .flat_map(|folder| tracked.bases().into_iter().map(move |cwd| (folder, cwd)))
+            {
+                let target = match folder {
+                    super::folder_options::FolderWord::Raw(raw) => path_arg_target(raw, cwd),
+                    super::folder_options::FolderWord::Unknown => PathArgTarget::RelativeToUnknown,
+                };
+                match target {
+                    PathArgTarget::Path(path) => {
+                        push_external_path(&mut asks, &mut seen, project_root, &path, None)
+                    }
+                    PathArgTarget::Paths(paths) => {
+                        for path in paths {
+                            push_external_path(&mut asks, &mut seen, project_root, &path, None);
+                        }
+                    }
+                    PathArgTarget::RelativeToUnknown | PathArgTarget::Dynamic => {
+                        unknown_cwd = true;
+                    }
+                    PathArgTarget::None => {}
+                }
+            }
 
             for cwd in tracked.bases() {
                 collect_redirection_targets(source, node, cwd, |target| {
@@ -838,7 +869,7 @@ fn scan_at_depth(
         }
         // Links this command makes change where later paths lead. Its own
         // operands are read before it makes any, so note them only now.
-        if !function_call && super::link_regions::LINK_COMMANDS.contains(&head) {
+        if !function_call && super::link_regions::makes_links(head) {
             let args: Vec<&str> = parts[1..].iter().map(|part| part.text.as_str()).collect();
             // A function the line defines may run its body, written
             // earlier, after this command, and so may a job started with
