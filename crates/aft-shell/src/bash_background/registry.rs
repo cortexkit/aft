@@ -986,6 +986,8 @@ mod cancelled_notices;
 mod completion_listener;
 mod promotion;
 pub use completion_listener::BgCompletion;
+#[path = "poll_artifacts.rs"]
+mod poll_artifacts;
 #[path = "scratch_retention.rs"]
 mod scratch_retention;
 #[path = "shell_registry.rs"]
@@ -5122,6 +5124,7 @@ impl BgTaskRegistry {
             terminal_notification_routed: Mutex::new(false),
             notice_registry: Mutex::new(None),
             exit_marker_probe: Mutex::new(Default::default()),
+            poll_artifacts: Default::default(),
             #[cfg(unix)]
             adopted_exit: Mutex::new(Default::default()),
             terminal_persist_dirty: AtomicBool::new(false),
@@ -5673,6 +5676,7 @@ impl BgTaskRegistry {
             terminal_notification_routed: Mutex::new(false),
             notice_registry: Mutex::new(None),
             exit_marker_probe: Mutex::new(Default::default()),
+            poll_artifacts: Default::default(),
             #[cfg(unix)]
             adopted_exit: Mutex::new(Default::default()),
             terminal_persist_dirty: AtomicBool::new(false),
@@ -11825,7 +11829,7 @@ impl BgTaskRegistry {
                     if let Some(warning) = snapshot
                         .kill_state_warning
                         .as_deref()
-                        .filter(|warning| warning.contains(windows_kill::UNCONFIRMED))
+                        .filter(|warning| warning.contains(verified_kill::WINDOWS_KILL_UNCONFIRMED))
                     {
                         errors.push(format!("{}: {warning}", task.task_id));
                         continue;
@@ -12078,6 +12082,7 @@ impl BgTaskRegistry {
             terminal_notification_routed: Mutex::new(terminal_already_delivered),
             notice_registry: Mutex::new(None),
             exit_marker_probe: Mutex::new(Default::default()),
+            poll_artifacts: Default::default(),
             #[cfg(unix)]
             adopted_exit: Mutex::new(Default::default()),
             terminal_persist_dirty: AtomicBool::new(false),
@@ -15527,19 +15532,7 @@ impl BgTask {
                 .is_terminal()
                 .then(|| self.elapsed_for_metadata(metadata).as_millis() as u64)
         });
-        let (output_preview, output_truncated) = if metadata.mode == BgMode::Pty {
-            (String::new(), false)
-        } else if metadata.status.is_terminal() {
-            state
-                .terminal_output_cache
-                .as_ref()
-                .map(|cache| (cache.output_preview.clone(), cache.output_truncated))
-                .unwrap_or_else(|| (String::new(), false))
-        } else if preview_bytes == 0 {
-            (String::new(), false)
-        } else {
-            state.buffer.read_tail(preview_bytes)
-        };
+        let (output_preview, output_truncated) = self.poll_output_preview(state, preview_bytes);
         BgTaskSnapshot {
             changed_files: None,
             info: BgTaskInfo {
@@ -15580,10 +15573,7 @@ impl BgTask {
             pty_screen: None,
             scanner_report: metadata.scanner_report.clone(),
             sandbox_native: metadata.sandbox_native,
-            sandbox_unavailable: metadata.sandbox_native
-                && open_task_artifact(&self.paths, TaskArtifact::SandboxUnavailable)
-                    .and_then(|mut file| file.read_all())
-                    .is_ok_and(|bytes| bytes == b"sandbox_unavailable"),
+            sandbox_unavailable: metadata.sandbox_native && self.sandbox_marker_present(),
             remote_refusal: remote::remote_refusal(metadata),
             remote_oom_kill: remote::remote_oom_kill(metadata),
             remote_inputs_captured: metadata
@@ -16349,11 +16339,11 @@ mod tests {
             (BgMode::Pipes, TaskArtifact::Stderr),
             (BgMode::Pty, TaskArtifact::Pty),
         ] {
-            for (profile, worker, expected) in [
-                (SandboxMode::Credentials, false, "profile=credentials unenforced=[credential floor,sandbox.read_deny]"),
-                (SandboxMode::Credentials, true, "profile=credentials unenforced=[credential floor,sandbox.read_deny,operator gh fence: unenforced]"),
-                (SandboxMode::Standard, false, "profile=standard unenforced=[all filesystem read/write denies]"),
-                (SandboxMode::Standard, true, "profile=standard unenforced=[all filesystem read/write denies,operator gh fence: unenforced]"),
+            for (profile, worker) in [
+                (SandboxMode::Credentials, false),
+                (SandboxMode::Credentials, true),
+                (SandboxMode::Standard, false),
+                (SandboxMode::Standard, true),
             ] {
                 let task = allocate_task_layout(root.path(), "warning-session").unwrap();
                 let handles = TaskIoHandles::create(&task, mode.clone(), false).unwrap();
@@ -16362,13 +16352,21 @@ mod tests {
                     BgMode::Pty => &task.paths.pty,
                 };
                 write_unenforced_sandbox_warning(
-                    &SpawnPlan::Unenforced { mode: profile, worker_gh_fence: worker },
+                    &SpawnPlan::Unenforced {
+                        mode: profile,
+                        worker_gh_fence: worker,
+                    },
                     &handles,
                     artifact,
-                ).unwrap();
-                handles.clone_file(artifact).unwrap().write_all(b"child-output\n").unwrap();
+                )
+                .unwrap();
+                handles
+                    .clone_file(artifact)
+                    .unwrap()
+                    .write_all(b"child-output\n")
+                    .unwrap();
                 assert_eq!(std::fs::read_to_string(path).unwrap(),
-                    format!("sandbox: {expected} (Windows has no native sandbox backend; command runs with full user rights)\nchild-output\n"));
+                    "Windows cannot enforce the requested shell protections here, so this command ran with the user's full rights. Use an environment that can enforce them, or ask the person how to proceed.\nchild-output\n");
             }
         }
     }

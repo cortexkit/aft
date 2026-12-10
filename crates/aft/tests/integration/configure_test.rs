@@ -361,6 +361,10 @@ fn configure_delivers_only_held_missing_lsp_warning_after_install_fails() {
             Err(error) => panic!("proxy accept failed: {error}"),
         }
     };
+    // On Windows an accepted socket inherits the listener's non-blocking mode,
+    // so the read below would fail with WouldBlock if the request line hasn't
+    // arrived yet. Read it in blocking mode, bounded by the read timeout.
+    connection.set_nonblocking(false).unwrap();
     connection
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();

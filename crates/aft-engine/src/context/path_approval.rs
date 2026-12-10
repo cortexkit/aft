@@ -2,7 +2,7 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use super::{path_error_response, AppContext, WorkerSearchTool};
-use crate::access_policy::{self, AccessGrant, AccessOperation, AskRoute, GrantKind};
+use crate::access_policy::{self, AccessGrant, AccessOperation, AccessPolicy, AskRoute, GrantKind};
 use crate::protocol::{Response, ERROR_PERMISSION_REQUIRED};
 
 pub(super) struct ReadAsk<'a> {
@@ -50,6 +50,42 @@ fn inspect_target(identity: &Path, read_path: Option<&Path>) -> io::Result<AskTa
         }
         Err(error) => Err(error),
     }
+}
+
+fn worker_checkout_refusal(
+    req_id: &str,
+    requested: &Path,
+    policy: &AccessPolicy,
+) -> Option<Response> {
+    // A `..` after a symlinked entry climbs from the link's target, not from
+    // the checkouts folder, so the lexical checkout name below could be wrong.
+    // Such a path keeps the normal outside-path handling.
+    if requested
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let spelled = crate::path_identity::normalize_path(requested);
+    let (own_checkout, requested_checkout) = policy.outside_worker_checkout(&spelled)?;
+    let missing = crate::bounded_io::run(&requested_checkout, None, |folder| {
+        // A dangling link is an existing entry, and an unreadable folder
+        // is not proof of a typo. Only replace the ask on a definite miss.
+        Ok(std::fs::symlink_metadata(folder)
+            .is_err_and(|error| error.kind() == ErrorKind::NotFound))
+    })
+    .ok()?;
+    missing.then(|| {
+        Response::error(
+            req_id,
+            "path_outside_checkout",
+            format!(
+                "{} is not in your checkout, and its checkout folder does not exist. Your checkout is {}; use a path inside it.",
+                requested.display(),
+                own_checkout.display()
+            ),
+        )
+    })
 }
 
 pub fn missing_read_response(
@@ -107,6 +143,7 @@ impl AppContext {
         identity: &Path,
         operation: AccessOperation,
         read: Option<ReadAsk<'_>>,
+        policy: &AccessPolicy,
     ) -> Result<(), Response> {
         #[cfg(any(test, all(unix, feature = "test-support")))]
         super::confinement::note_ask();
@@ -160,6 +197,12 @@ impl AppContext {
                 .any(|approved| approved.covers_kind(operation, identity, kind))
             {
                 return Ok(());
+            }
+        }
+        if matches!(route, AskRoute::Consent { .. }) {
+            let requested = self.resolve_relative_path(original);
+            if let Some(refusal) = worker_checkout_refusal(req_id, &requested, policy) {
+                return Err(refusal);
             }
         }
         // Prefer a checkout correction for missing paths when one is available.
@@ -232,5 +275,106 @@ impl AppContext {
             ),
             serde_json::json!({"ask": grant}),
         ))
+    }
+}
+
+#[cfg(test)]
+mod access_policy_tests {
+    use super::*;
+
+    #[test]
+    fn missing_worker_checkout_checks_the_entry_not_the_requested_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = crate::path_identity::canonicalize_normalized(temp.path());
+        let base = home.join(".local/share/cortexkit/alfonso/worktrees/repo/hash");
+        let own = base.join("own");
+        let sibling = base.join("sibling");
+        std::fs::create_dir_all(&own).unwrap();
+        let mut policy = AccessPolicy::from_config(
+            &crate::config::Config::default(),
+            &home.join("storage"),
+            vec![own],
+            &home,
+        );
+        policy.install_scope_grants(Vec::new(), true);
+
+        let missing_file = sibling.join("src/file.rs");
+        let refusal = worker_checkout_refusal("test", &missing_file, &policy).unwrap();
+        assert_eq!(refusal.data["code"], "path_outside_checkout");
+        std::fs::create_dir(&sibling).unwrap();
+        assert!(worker_checkout_refusal("test", &missing_file, &policy).is_none());
+
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir(&sibling).unwrap();
+            std::os::unix::fs::symlink(base.join("gone"), &sibling).unwrap();
+            assert!(worker_checkout_refusal("test", &missing_file, &policy).is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_worker_checkout_does_not_refuse_a_symlinked_sibling() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = crate::path_identity::canonicalize_normalized(temp.path());
+        let worktrees = home.join(".local/share/cortexkit/alfonso/worktrees");
+        let group = worktrees.join("repo/hash");
+        let own = group.join("own");
+        let sibling = group.join("sibling");
+        let shared = worktrees.join("shared");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir(&shared).unwrap();
+        std::os::unix::fs::symlink(&shared, &sibling).unwrap();
+
+        let mut policy = AccessPolicy::from_config(
+            &crate::config::Config::default(),
+            &home.join("storage"),
+            vec![own],
+            &home,
+        );
+        policy.install_scope_grants(Vec::new(), true);
+
+        let missing_file = sibling.join("src/new.rs");
+        assert!(worker_checkout_refusal("test", &missing_file, &policy).is_none());
+
+        // `sibling/..` is the link target's parent, not the checkouts group.
+        let through_link = sibling.join("../typo/file.rs");
+        assert!(worker_checkout_refusal("test", &through_link, &policy).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_worker_checkout_is_refused_through_a_symlinked_data_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = crate::path_identity::canonicalize_normalized(temp.path());
+        let data = home.join(".local/share/cortexkit");
+        let relocated_data = home.join("relocated-data");
+        let grouping = "alfonso/worktrees/repo/hash";
+        let real_base = relocated_data.join(grouping);
+        let own = real_base.join("own");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(data.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&relocated_data, &data).unwrap();
+
+        let alias_base = data.join(grouping);
+        let typo = alias_base.join("typo/src/file.rs");
+        for root in [&own, &alias_base.join("own")] {
+            let mut policy = AccessPolicy::from_config(
+                &crate::config::Config::default(),
+                &home.join("storage"),
+                vec![root.clone()],
+                &home,
+            );
+            policy.install_scope_grants(Vec::new(), true);
+
+            let refusal = worker_checkout_refusal("test", &typo, &policy).unwrap();
+            assert_eq!(refusal.data["code"], "path_outside_checkout");
+            assert_eq!(refusal.data["message"], format!(
+                "{} is not in your checkout, and its checkout folder does not exist. Your checkout is {}; use a path inside it.",
+                typo.display(), root.display()
+            ));
+            let missing_in_own = alias_base.join("own/src/file.rs");
+            assert!(policy.outside_worker_checkout(&missing_in_own).is_none());
+        }
     }
 }

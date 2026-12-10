@@ -60,7 +60,8 @@ impl IndentStyle {
             | LangId::Php
             | LangId::Perl
             | LangId::Groovy
-            | LangId::Luau => IndentStyle::Spaces(4),
+            | LangId::Luau
+            | LangId::Hlsl => IndentStyle::Spaces(4),
             LangId::Html => IndentStyle::Spaces(2),
             LangId::Markdown => IndentStyle::Spaces(4),
             LangId::Pascal | LangId::R => IndentStyle::Spaces(2),

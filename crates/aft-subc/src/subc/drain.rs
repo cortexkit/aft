@@ -313,7 +313,8 @@ struct HeldBashCall {
 pub(super) struct BashStartup {
     pub(super) session: cortexkit_role_tool_provider::stop_session::SessionKey,
     pub(super) root: ProjectRootId,
-    pub(super) receipt: Arc<crate::bash_background::SpawnReceipt>,
+    // A call waiting for its actor context has a cancellation token but no receipt yet.
+    pub(super) receipt: Option<Arc<crate::bash_background::SpawnReceipt>>,
     pub(super) cancel: JobCancellation,
 }
 
@@ -549,17 +550,33 @@ impl HeldBashCalls {
             .iter()
             .filter_map(|(&(route, corr), call)| {
                 let startup = call.startup.as_ref()?;
-                (&startup.session == session && call.detach.is_none())
-                    .then(|| (route, corr, startup.clone()))
+                if &startup.session != session || call.detach.is_some() {
+                    return None;
+                }
+                let stopped_before_admission = startup.receipt.is_none().then(|| {
+                    // Set the token before admission can install its receipt.
+                    // No executor job exists yet, so do not take its lock.
+                    if startup.cancel.cancel_already_requested() {
+                        SessionStopOutcome::AlreadyFinished
+                    } else {
+                        startup.cancel.request_cancel();
+                        SessionStopOutcome::Stopped
+                    }
+                });
+                Some((route, corr, startup.clone(), stopped_before_admission))
             })
             .collect();
         starting
             .into_iter()
-            .filter_map(|(route, corr, startup)| {
+            .filter_map(|(route, corr, startup, stopped_before_admission)| {
+                if let Some(stopped) = stopped_before_admission {
+                    return Some((route, corr, stopped));
+                }
+                let receipt = startup.receipt?;
                 // Expiring the existing startup receipt prevents a queued shell
                 // from publishing a task after the registry scan. A committed task
                 // instead belongs to the registry's process-kill path.
-                let stopped = match startup.receipt.expire_with_claim() {
+                let stopped = match receipt.expire_with_claim() {
                     (StartupOutcome::Task(_), _) => return None,
                     (StartupOutcome::Refused, true) => SessionStopOutcome::Stopped,
                     (StartupOutcome::Refused, false) => SessionStopOutcome::AlreadyFinished,
@@ -1047,6 +1064,35 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn pending_bash_admission_can_be_stopped() {
+        use cortexkit_role_tool_provider::stop_session::SessionKey;
+        let (_dir, root) = super::super::test_support::test_root("pending-bash-admission");
+        let session = SessionKey::new("direct", "runner", "session");
+        let calls = HeldBashCalls::default();
+        let route = RouteChannel {
+            channel: 1,
+            epoch: 1,
+        };
+        let cancel = JobCancellation::new();
+        calls.insert(route, 2);
+        calls.record_startup(
+            route,
+            2,
+            BashStartup {
+                session: session.clone(),
+                root,
+                receipt: None,
+                cancel: cancel.clone(),
+            },
+        );
+        let stopped = calls.stop_startups(&session, &Executor::new());
+        assert!(
+            matches!(stopped.as_slice(), [(key, 2, crate::bash_background::registry::SessionStopOutcome::Stopped)] if *key == route)
+        );
+        assert!(cancel.cancel_requested_before_commit());
+    }
 
     #[test]
     fn deadline_handoff_cannot_be_reclaimed_by_poll_or_promotion() {

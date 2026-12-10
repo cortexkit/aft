@@ -758,7 +758,7 @@ mod tests {
             rejection.data["message"]
                 .as_str()
                 .unwrap_or_default()
-                .contains("GitHub issue or pull-request address"),
+                .contains("Nothing changed: this tool requires a local file."),
             "{}",
             rejection.data
         );

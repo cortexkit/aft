@@ -1,0 +1,15 @@
+[
+  {
+    "tool": "callgraph",
+    "arguments": {
+      "op": "callers",
+      "path": ".cortexkit/aft.jsonc",
+      "symbol": "missing"
+    },
+    "code": "callgraph_off",
+    "approved_row": "Call-graph index off (9bbb2ff965, crates/aft-index/src/data_layer/callgraph_store_adapter.rs)",
+    "pre_flip_source": "tool_provider_legacy_replies.json, a209fc15f4ac5866ad3afe5ea111d7ca44ae74e9, callgraph_off",
+    "before": "callers: the callgraph index is off (indexes.callgraph: false); enable it with aft setup to use callgraph queries",
+    "after": "The call-graph index is off. Use zoom or grep for a local check, or ask the person to enable call-graph indexing."
+  }
+]

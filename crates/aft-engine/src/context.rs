@@ -9185,9 +9185,9 @@ impl AppContext {
             };
             identity.starts_with(crate::path_identity::normalize_path(&absolute))
         });
-        let decision = self
-            .access_policy(req_id)?
-            .decide(AccessOperation::Read, &identity, false);
+        let policy = self.access_policy(req_id)?;
+        let operation = AccessOperation::Read;
+        let decision = policy.decide(operation, &identity, false);
         if denied || matches!(decision, AccessDecision::Deny(_)) {
             return Err(crate::protocol::Response::error(
                 req_id,
@@ -9199,7 +9199,7 @@ impl AppContext {
             ));
         }
         if decision == AccessDecision::Ask {
-            self.answer_ask(req_id, location, &identity, AccessOperation::Read, None)?;
+            self.answer_ask(req_id, location, &identity, operation, None, &policy)?;
         }
         Ok(())
     }
@@ -9446,7 +9446,7 @@ impl AppContext {
                     path: resolved,
                     search_tool,
                 });
-                self.answer_ask(req_id, original, &identity, operation, read)?;
+                self.answer_ask(req_id, original, &identity, operation, read, &policy)?;
                 crate::bounded_io::probe_access(req_id, &identity).map(|()| identity)
             }
             AccessDecision::Deny(AccessDenial::ReadOnly) => Err(crate::protocol::Response::error(

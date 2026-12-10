@@ -25,7 +25,7 @@ use crate::secret_proxy::{ProxyConfig, SecretProxy};
 pub const REMOTE_REFUSED: &str = "Secret placeholders stay local; remote commands cannot use them.";
 #[doc(hidden)]
 pub const ENV_CONFLICT: &str =
-    "Secret placeholder commands cannot set proxy variables in env or bash.env.";
+    "Remove proxy overrides before running a command with secret placeholders. If a proxy is required, ask the person to arrange an approved connection.";
 #[cfg(unix)]
 pub(crate) const PROXY_UNAVAILABLE: &str =
     "The secret proxy or its trust bundle could not be prepared; no command was started.";

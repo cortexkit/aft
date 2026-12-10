@@ -94,7 +94,7 @@ pub fn call_node_kinds(lang: LangId) -> &'static [&'static str] {
         ],
         LangId::Perl => &["function_call_expression", "method_call_expression"],
         LangId::Lua | LangId::Luau => &["function_call"],
-        LangId::C | LangId::Cpp | LangId::Cuda | LangId::Metal | LangId::Zig => {
+        LangId::C | LangId::Cpp | LangId::Cuda | LangId::Metal | LangId::Hlsl | LangId::Zig => {
             &["call_expression"]
         }
         LangId::CSharp => &["invocation_expression"],

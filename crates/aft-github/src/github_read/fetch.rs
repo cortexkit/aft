@@ -74,8 +74,9 @@ impl GithubReadError {
 impl fmt::Display for GithubReadError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::GithubReadDisabled => formatter
-                .write_str("GitHub reads are disabled; set github.read: true in aft.jsonc"),
+            Self::GithubReadDisabled => formatter.write_str(
+                "GitHub reads are disabled for this session. Ask the person to enable GitHub reads if you need to open this issue or pull request.",
+            ),
             Self::InvalidResource(message)
             | Self::InvalidCommentSelector(message)
             | Self::FetchFailed(message)

@@ -489,6 +489,9 @@ jobs:
         # Build all enabled binary targets, including hashline-schema-artifact.
         run: cargo build --features wasm-grammars -p agent-file-tools
 
+      - name: Check Linux glibc imports
+        run: python3 scripts/check-glibc-floor.py --native-ci target/debug/aft
+
       # release-gate --check-inputs validates JS artifacts without Cargo.
       # This full check also compares the committed hashline schema to its Rust
       # generator, preventing stale native schemas from landing on main while
