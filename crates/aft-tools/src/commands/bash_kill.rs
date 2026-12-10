@@ -200,6 +200,37 @@ mod tests {
         fs::write(&paths.stderr, "").unwrap();
     }
 
+    #[cfg(windows)]
+    fn spawn_job_backed_replay_task(storage: &Path, project: &Path, session: &str) -> String {
+        use crate::bash_background::registry::BgTaskRegistry;
+        use crate::bash_background::{resolve_shell_path, BashShell, HardKill};
+        use crate::sandbox_spawn::SpawnPlan;
+        use std::time::Duration;
+
+        let original = BgTaskRegistry::default();
+        let task_id = original
+            .spawn_with_shell(
+                SpawnPlan::Unsandboxed,
+                "exec sleep 30",
+                BashShell::Bash,
+                resolve_shell_path(false, BashShell::Bash).unwrap(),
+                session.into(),
+                project.into(),
+                Default::default(),
+                HardKill::After(Duration::from_secs(30)),
+                // A memory limit makes the launch fail rather than fall back to taskkill.
+                Some(256),
+                storage.into(),
+                1,
+                false,
+                false,
+                Some(project.into()),
+            )
+            .expect("spawn a command with a Windows Job Object");
+        original.detach();
+        task_id
+    }
+
     fn kill_request(task_id: &str, session: &str) -> RawRequest {
         RawRequest {
             id: "kill-project-filter".to_string(),
@@ -219,35 +250,71 @@ mod tests {
         let ctx_a = actor(&app, project_a.path(), storage.path());
         let ctx_b = actor(&app, project_b.path(), storage.path());
         let session = "shared-session";
-        let task_id = "bash-2222222222222222";
-        let mut kill_target = spawn_disposable_kill_target();
-        write_running_project_task(
-            storage.path(),
-            project_a.path(),
-            session,
-            task_id,
-            kill_target.id(),
-        );
+        #[cfg(windows)]
+        let task_id = spawn_job_backed_replay_task(storage.path(), project_a.path(), session);
+        #[cfg(not(windows))]
+        let (task_id, mut kill_target) = {
+            let task_id = "bash-2222222222222222";
+            let kill_target = spawn_disposable_kill_target();
+            write_running_project_task(
+                storage.path(),
+                project_a.path(),
+                session,
+                task_id,
+                kill_target.id(),
+            );
+            (task_id.to_string(), kill_target)
+        };
+        let request = kill_request(&task_id, session);
 
-        let miss = serde_json::to_value(handle(&kill_request(task_id, session), &ctx_b)).unwrap();
+        let miss = serde_json::to_value(handle(&request, &ctx_b)).unwrap();
         assert_eq!(
             miss["success"], false,
             "wrong project killed task: {miss:?}"
         );
         assert_eq!(miss["code"], "task_not_found");
 
-        let killed = serde_json::to_value(handle(&kill_request(task_id, session), &ctx_a)).unwrap();
+        let killed = serde_json::to_value(handle(&request, &ctx_a)).unwrap();
         assert_eq!(
             killed["success"], true,
             "owning project kill failed: {killed:?}"
         );
         assert_eq!(killed["status"], "killed");
 
-        // Reap the disposable child: the product kill usually terminated it
-        // already, so both calls are best-effort (kill on a dead child errors,
-        // wait clears the zombie either way).
+        #[cfg(not(windows))]
+        {
+            // Reap the disposable child even if the product kill already stopped it.
+            let _ = kill_target.kill();
+            let _ = kill_target.wait();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bash_kill_replay_without_windows_job_is_unconfirmed() {
+        let project = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let ctx = actor(&crate::test_app(), project.path(), storage.path());
+        let session = "no-job-session";
+        let task_id = "bash-3333333333333333";
+        let mut kill_target = spawn_disposable_kill_target();
+        write_running_project_task(
+            storage.path(),
+            project.path(),
+            session,
+            task_id,
+            kill_target.id(),
+        );
+
+        let reply = serde_json::to_value(handle(&kill_request(task_id, session), &ctx)).unwrap();
         let _ = kill_target.kill();
         let _ = kill_target.wait();
+
+        let note = "killed; Windows did not confirm that every process the command started has stopped, so some may still be running";
+        assert_eq!(reply["success"], true, "{reply:?}");
+        assert_eq!(reply["status"], "fate_unknown", "{reply:?}");
+        assert_eq!(reply["status_reason"], note);
+        assert_eq!(reply["kill_state_warning"], note);
     }
 
     #[test]
