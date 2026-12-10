@@ -24,6 +24,8 @@ use crate::standing_roots::{StandingRootEntry, StandingRoots};
 /// The standing cadence is intentionally the same arm cadence that already
 /// drives `due_maintenance_jobs`; no standing timer or scheduler is created.
 pub(super) const STANDING_MAINTENANCE_INTERVAL: std::time::Duration = super::DRAIN_TICK_PERIOD;
+// Standing roots have no watcher; this bounds the wait to discover edits without a session.
+const CURRENT_STANDING_RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub(super) struct StandingWorker {
     requests: Option<std::sync::mpsc::SyncSender<()>>,
@@ -636,7 +638,7 @@ impl StandingActor {
                     format_args!("session lifecycle admission busy"),
                 );
             } else {
-                let _ = self.submit_entry_pass(entry, &snapshot);
+                let _ = self.submit_entry_pass_at(entry, &snapshot, now);
             }
         }
     }
@@ -764,12 +766,16 @@ impl StandingActor {
     }
 
     /// Queues one pass over `entry` and returns the receiver of its reply,
-    /// or `None` when the root cannot enter the executor.
-    fn submit_entry_pass(
+    /// or `None` when the root is not due or cannot enter the executor.
+    fn submit_entry_pass_at(
         &self,
         entry: StandingRootEntry,
         snapshot: &Config,
+        now: std::time::Instant,
     ) -> Option<tokio::sync::oneshot::Receiver<crate::protocol::Response>> {
+        if !self.roots.verification_due(&entry.literal_path, now) {
+            return None;
+        }
         let root_id = self.ensure_actor(&entry, snapshot)?;
         let roots = self.roots.clone();
         let pass_log = Arc::clone(&self.pass_log);
@@ -777,6 +783,13 @@ impl StandingActor {
         let executor_request_id = format!("subc-standing-pass-{}", entry.literal_path);
         let response_request_id = executor_request_id.clone();
         let job = Box::new(move |ctx: &AppContext| {
+            // A previous pass may have finished while this job was queued.
+            if !roots.verification_due(&literal_path, now.max(std::time::Instant::now())) {
+                return crate::protocol::Response::success(
+                    response_request_id,
+                    serde_json::json!({"standing": true, "entry": literal_path, "admitted": false}),
+                );
+            }
             if let Some(reason) = ctx.cache_unavailable_reason() {
                 pass_log.outcome(&literal_path, "cache_unavailable", format_args!("{reason}"));
                 return crate::protocol::Response::error(
@@ -785,7 +798,7 @@ impl StandingActor {
                     reason,
                 );
             }
-            let Some(admission) = roots.admit_build(&literal_path) else {
+            let Some(admission) = roots.admit_build_for_entry(&entry) else {
                 pass_log.outcome(
                     &literal_path,
                     "not_admitted",
@@ -835,6 +848,7 @@ impl StandingActor {
             let strict_revision = admission.strict_mark_revision();
             // One data-layer bind or build covers every kind it builds.
             let mut data_layer_verified = None;
+            let mut proof_recorded = true;
             for kind in IndexKind::ALL {
                 if !entry.indexes.contains(&kind) {
                     continue;
@@ -869,11 +883,13 @@ impl StandingActor {
                     false
                 };
                 if verified {
-                    match roots.record_strict_verification_unless_marked(
+                    let recorded = roots.record_strict_verification_unless_marked(
                         &literal_path,
                         kind,
                         strict_revision,
-                    ) {
+                    );
+                    proof_recorded &= matches!(recorded, Ok(true));
+                    match recorded {
                         Ok(true) => {}
                         Ok(false) => log::debug!(
                             "standing strict verification for {} {} predates a newer strict mark; flag kept",
@@ -895,6 +911,13 @@ impl StandingActor {
                     let outcome = if result.published {
                         "published"
                     } else {
+                        if proof_recorded && !cancelled() {
+                            admission.defer_current_verification(
+                                strict_revision,
+                                now.max(std::time::Instant::now())
+                                    + CURRENT_STANDING_RECHECK_INTERVAL,
+                            );
+                        }
                         "current"
                     };
                     pass_log.outcome(
@@ -945,16 +968,6 @@ impl StandingActor {
             MaintenanceCoalesceKey::StandingPass,
             job,
         ))
-    }
-
-    #[cfg(test)]
-    fn submit_entry_pass_at(
-        &self,
-        entry: StandingRootEntry,
-        snapshot: &Config,
-        _now: std::time::Instant,
-    ) -> Option<tokio::sync::oneshot::Receiver<crate::protocol::Response>> {
-        self.submit_entry_pass(entry, snapshot)
     }
 
     fn ensure_actor(&self, entry: &StandingRootEntry, snapshot: &Config) -> Option<ProjectRootId> {
@@ -2449,7 +2462,7 @@ mod tests {
         fn pass(&self) {
             let reply = self
                 .actor
-                .submit_entry_pass(self.entry.clone(), &self.config)
+                .submit_entry_pass_at(self.entry.clone(), &self.config, std::time::Instant::now())
                 .expect("the root enters the executor")
                 .blocking_recv()
                 .expect("the pass replies");
@@ -2579,23 +2592,49 @@ mod tests {
     fn a_current_standing_root_waits_between_verifications() {
         let fixture = StandingFixture::new(vec![IndexKind::Search]);
         fixture.pass(); // Publish the initial checkout.
-        let started = std::time::Instant::now();
-        fixture.pass(); // Verify the warmed checkout without publishing.
-        let completed = std::time::Instant::now();
+        let start = std::time::Instant::now() + std::time::Duration::from_secs(3600);
 
         let schedule = |now| {
             fixture
                 .actor
                 .submit_entry_pass_at(fixture.entry.clone(), &fixture.config, now)
         };
-        for tick in 1..240 {
-            assert!(schedule(started + STANDING_MAINTENANCE_INTERVAL * tick).is_none());
+        let verify = |now| {
+            let reply = schedule(now)
+                .expect("a current root must be scheduled again when due")
+                .blocking_recv()
+                .unwrap();
+            assert!(reply.success);
+            assert_ne!(reply.data["admitted"], false);
+        };
+        let interval = std::time::Duration::from_secs(60);
+        for recheck in 0..2 {
+            let now = start + interval * recheck;
+            verify(now);
+            for tick in 1..240 {
+                assert!(schedule(now + STANDING_MAINTENANCE_INTERVAL * tick).is_none());
+            }
         }
-        let reply = schedule(completed + std::time::Duration::from_secs(60))
-            .expect("a current root must be scheduled again after one minute")
-            .blocking_recv()
+
+        fixture
+            .actor
+            .roots
+            .mark_observation_gap(&fixture.entry.literal_path, &[IndexKind::Search])
             .unwrap();
-        assert!(reply.success);
+        verify(start + interval + STANDING_MAINTENANCE_INTERVAL);
+        assert!(!fixture.strict(IndexKind::Search));
+
+        fixture
+            .actor
+            .roots
+            .begin_case_a_bind(&fixture.entry.literal_path)
+            .unwrap();
+        fixture
+            .actor
+            .roots
+            .resume_after_session(&fixture.entry.literal_path, &[IndexKind::Search])
+            .unwrap();
+        verify(start + interval + STANDING_MAINTENANCE_INTERVAL * 2);
     }
 
     /// A session bind that marks the root strict after the pass verified it,
