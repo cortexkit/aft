@@ -189,72 +189,10 @@ impl BgTaskRegistry {
             Ok(state) => state.metadata.mode.clone(),
             Err(_) => return true,
         };
-        let open = |stream: &'static str, artifact| {
-            let file = open_task_artifact(&task.paths, artifact)
-                .inspect_err(|error| {
-                    crate::slog_debug!(
-                        "watch scan for {} could not open its {stream} capture: {error}",
-                        task.task_id
-                    );
-                })
-                .ok();
-            record_stream_readable(&task.task_id, stream, file.is_some());
-            file
-        };
-        // A stream that cannot be opened is left out of this scan; the other
-        // stream is still scanned, so its matches are not lost with it. The
-        // watch's exit notice names a stream the last scan could not read.
-        let mut files: Vec<_> = match mode {
-            BgMode::Pipes => vec![
-                ("stdout", open("stdout", TaskArtifact::Stdout)),
-                ("stderr", open("stderr", TaskArtifact::Stderr)),
-            ],
-            BgMode::Pty => vec![("pty", open("pty", TaskArtifact::Pty))],
-        }
-        .into_iter()
-        .filter_map(|(stream, file)| Some((stream, file?)))
-        .collect();
-        if files.is_empty() {
+        let Some((mut matches, at_end, drain)) = self.scan_watch_captures(task, &mode) else {
             // Nothing can be scanned; waiting would not change that.
             return true;
-        }
-        let deadline = Instant::now() + watch_scan_budget();
-        let drain = !task.is_running();
-        let mut matches = Vec::new();
-        // Catch up using the same fresh handles in stdout/stderr rounds of one
-        // chunk each. The chunk order matters: a once watch can match either
-        // stream, so a later stdout chunk must not overtake stderr's first
-        // chunk. Terminal drains keep their stdout-before-stderr ordering, so
-        // a drain the budget stops does not start the next stream.
-        let mut at_end;
-        loop {
-            let before = self.watch_stream_cursors(&task.task_id);
-            at_end = true;
-            for (stream, file) in &mut files {
-                if drain && !at_end {
-                    break;
-                }
-                let (found, reached_end) = self.scan_watch_file_until(
-                    &task.task_id,
-                    &format!("{}:{stream}", task.task_id),
-                    file,
-                    drain,
-                    Some(deadline),
-                );
-                matches.extend(found);
-                at_end &= reached_end;
-            }
-            if self.active_watch_count(&task.task_id) == 0 {
-                at_end = true;
-            }
-            if drain
-                || at_end
-                || Instant::now() >= deadline
-                || self.watch_stream_cursors(&task.task_id) == before
-            {
-                break;
-            }
-        }
+        };
         // Partial last lines are final only once the drain read everything.
         matches.extend(self.take_watch_line_batches(&task.task_id, drain && at_end));
         let (stdout_offset, stderr_offset, pty_offset) = self.watch_stream_cursors(&task.task_id);
@@ -298,6 +236,104 @@ impl BgTaskRegistry {
             );
         }
         at_end
+    }
+
+    fn scan_watch_captures(
+        &self,
+        task: &BgTask,
+        mode: &BgMode,
+    ) -> Option<(Vec<PatternMatch>, bool, bool)> {
+        #[cfg(unix)]
+        let before = {
+            use super::poll_artifacts::CaptureStamp;
+            // A terminal scan still verifies every capture and finalizes
+            // partial lines, even when a running scan was at EOF.
+            let before = if task.is_running() {
+                CaptureStamp::read(&task.paths, mode)
+            } else {
+                None
+            };
+            if before.as_ref().is_some_and(|stamp| {
+                task.watch_captures_unchanged(stamp, self.watch_stream_cursors(&task.task_id))
+            }) {
+                return Some((Vec::new(), true, false));
+            }
+            task.remember_watch_captures(None);
+            before
+        };
+        let open = |stream: &'static str, artifact| {
+            let file = open_task_artifact(&task.paths, artifact)
+                .inspect_err(|error| {
+                    crate::slog_debug!(
+                        "watch scan for {} could not open its {stream} capture: {error}",
+                        task.task_id
+                    );
+                })
+                .ok();
+            record_stream_readable(&task.task_id, stream, file.is_some());
+            file
+        };
+        // A stream that cannot be opened is left out of this scan; the other
+        // stream is still scanned, so its matches are not lost with it. The
+        // watch's exit notice names a stream the last scan could not read.
+        let mut files: Vec<_> = match mode {
+            BgMode::Pipes => vec![
+                ("stdout", open("stdout", TaskArtifact::Stdout)),
+                ("stderr", open("stderr", TaskArtifact::Stderr)),
+            ],
+            BgMode::Pty => vec![("pty", open("pty", TaskArtifact::Pty))],
+        }
+        .into_iter()
+        .filter_map(|(stream, file)| Some((stream, file?)))
+        .collect();
+        if files.is_empty() {
+            return None;
+        }
+        let deadline = Instant::now() + watch_scan_budget();
+        let drain = !task.is_running();
+        let mut matches = Vec::new();
+        // Catch up using the same fresh handles in stdout/stderr rounds of one
+        // chunk each. The chunk order matters: a once watch can match either
+        // stream, so a later stdout chunk must not overtake stderr's first
+        // chunk. Terminal drains keep their stdout-before-stderr ordering, so
+        // a drain the budget stops does not start the next stream.
+        let mut at_end;
+        loop {
+            let before = self.watch_stream_cursors(&task.task_id);
+            at_end = true;
+            for (stream, file) in &mut files {
+                if drain && !at_end {
+                    break;
+                }
+                let (found, reached_end) = self.scan_watch_file_until(
+                    &task.task_id,
+                    &format!("{}:{stream}", task.task_id),
+                    file,
+                    drain,
+                    Some(deadline),
+                );
+                matches.extend(found);
+                at_end &= reached_end;
+            }
+            if self.active_watch_count(&task.task_id) == 0 {
+                at_end = true;
+            }
+            if drain
+                || at_end
+                || Instant::now() >= deadline
+                || self.watch_stream_cursors(&task.task_id) == before
+            {
+                break;
+            }
+        }
+        #[cfg(unix)]
+        if at_end && !drain && files.len() == if *mode == BgMode::Pipes { 2 } else { 1 } {
+            let unchanged = before.filter(|stamp| {
+                super::poll_artifacts::CaptureStamp::read(&task.paths, mode).as_ref() == Some(stamp)
+            });
+            task.remember_watch_captures(unchanged);
+        }
+        Some((matches, at_end, drain))
     }
 
     pub(super) fn scan_watch_file(
