@@ -109,7 +109,7 @@ describe("subc tool schemas artifact", () => {
     expect(buildSubcToolPresetsJson()).toBe(fs.readFileSync(PRESETS_PATH, "utf8"));
   });
 
-  test("worker preset texts never promise a wake-up or tell the worker to end its turn", () => {
+  test("runner watch wording describes completion delivery and role-specific durations", () => {
     const presets = JSON.parse(fs.readFileSync(PRESETS_PATH, "utf8")) as Record<
       string,
       Record<string, Record<string, unknown>>
@@ -121,12 +121,26 @@ describe("subc tool schemas artifact", () => {
       "powershell",
     ]);
     for (const [tool, schema] of Object.entries(presets.worker)) {
+      if (tool === "bash_watch") continue;
       const text = JSON.stringify(schema).toLowerCase();
       for (const phrase of ["completion reminder", "end the turn", "end your turn", "remind you"]) {
         expect(text.includes(phrase), `${tool}: ${phrase}`).toBe(false);
       }
     }
-    expect(presets.worker.bash_watch.description as string).toContain("never wakes you");
+    expect(presets.worker.bash_watch.description).toBe(
+      "Wait for a background bash task to exit or print a pattern; a remote job ID works too. Leave out timeoutMs: the watch waits as long as it can, then says the task is still running. When a background task ends, its result reaches you even if you have ended your turn, so you can also end your turn and let it wake you. Don't report a result before the task finishes, and never loop bash_status to wait.",
+    );
+    expect(presets.head.bash_watch.description).toStartWith(
+      "Watch a background bash task; a remote job ID works too. Use a synchronous watch for a short remaining wait. If it returns while the task is still running, do other work or let the completion notice bring the result; don't poll status.",
+    );
+    expect(presets.worker.bash_watch.properties).toHaveProperty(
+      "timeoutMs.description",
+      "Optional, in milliseconds. Leave it out unless you want the watch to return sooner.",
+    );
+    expect(presets.head.bash_watch.properties).toHaveProperty(
+      "timeoutMs.description",
+      "Optional duration in milliseconds for a synchronous watch. Omit it for the normal short wait. If the watch returns while the task is still running, do remaining independent work or wait for the completion notice.",
+    );
   });
 
   test("all bare names present with object schemas", () => {

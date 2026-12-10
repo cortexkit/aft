@@ -1019,7 +1019,7 @@ fn user_bash_env_is_applied_and_disclosed_once_without_values() {
     );
     let first_reply = from_config["output"].as_str().unwrap();
     assert!(
-        first_reply.contains("Configured bash.env keys applied (values not shown):"),
+        first_reply.contains("Applied these environment variables; values are hidden:"),
         "{first_reply}"
     );
     assert!(
@@ -1119,7 +1119,7 @@ fn project_bash_env_applies_only_after_trust_and_is_disclosed_once() {
     );
     let reply = untrusted["output"].as_str().unwrap();
     assert!(
-        reply.contains("Project bash.env ignored: project not trusted"),
+        reply.contains("This project's environment was not applied because the project is not trusted. If those variables are needed, ask the person to review and trust the project."),
         "{reply}"
     );
     assert!(!reply.contains("project-secret-value"), "{reply}");
@@ -1556,18 +1556,9 @@ fn background_feature_flag_disabled_rejects_spawn() {
     );
     assert_eq!(response["success"], false);
     assert_eq!(response["code"], "feature_disabled");
-    // Regression: error message must point at the CURRENT user-facing config
-    // surface — top-level `bash: { background: true }` — not the deprecated
-    // `experimental.bash.*` block (legacy-fallback only) nor the flat internal
-    // key (`experimental_bash_background`) that v0.18 migrated away from.
-    let message = response["message"].as_str().unwrap_or_default();
-    assert!(
-        message.contains("bash: { background: true }"),
-        "feature-disabled message should point at the top-level bash config, got: {message}"
-    );
-    assert!(
-        !message.contains("experimental"),
-        "feature-disabled message must not reference the deprecated experimental config, got: {message}"
+    assert_eq!(
+        response["message"],
+        "Background commands are unavailable. Run in the foreground, or ask the person to enable background commands."
     );
 
     assert!(aft.shutdown().success());

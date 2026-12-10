@@ -58,7 +58,6 @@ export {
   WATCH_UNAVAILABLE_GIVE_UP_MS,
   type WatchCallerRole,
   WORKER_KEEP_WAITING,
-  WORKER_WAIT_LIMIT_PHRASE,
   watchClock,
   watchPollDelayMs,
   watchTimeoutSteer,

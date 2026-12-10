@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 mod audit2_tests;
 mod outside_roots_tests;
+mod worker_checkout_paths;
 
 #[path = "access_policy_task_tests.rs"]
 mod task_records;

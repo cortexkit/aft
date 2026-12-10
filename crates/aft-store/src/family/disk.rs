@@ -1,8 +1,8 @@
 //! Bounded, read-only accounting of the physical files in a family.
 
 use std::collections::HashSet;
-use std::fs::{self, DirEntry, ReadDir};
-use std::io::ErrorKind;
+use std::fs::{self, DirEntry, Metadata, ReadDir};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
@@ -226,8 +226,10 @@ struct Walk {
     current: Option<(ReadDir, bool)>,
     current_manifest: Option<PathBuf>,
     segments: PathBuf,
+    kept: PathBuf,
     manifest: Manifest,
     covered_states: HashSet<PathBuf>,
+    seen_segments: HashSet<FileId>,
 }
 
 impl Walk {
@@ -253,8 +255,10 @@ impl Walk {
             current: None,
             current_manifest: (manifest_bytes != 0).then(|| layout.manifest(manifest.generation())),
             segments: layout.segments_dir(),
+            kept: layout.dir.join("kept"),
             manifest,
             covered_states,
+            seen_segments: HashSet::new(),
         }
     }
 
@@ -267,7 +271,7 @@ impl Walk {
                 .as_ref()
                 .is_none_or(|path| entry.path() != *path)
             {
-                scan.measure_entry(entry, &mut self.pending)?;
+                self.measure_entry(entry, scan)?;
             }
         }
         loop {
@@ -290,11 +294,116 @@ impl Walk {
                 }
             };
             match scan.next_entry(entries, covered)? {
-                Some(entry) => scan.measure_entry(entry, &mut self.pending)?,
+                Some(entry) => self.measure_entry(entry, scan)?,
                 None => self.current = None,
             }
         }
     }
+
+    fn measure_entry(&mut self, entry: DirEntry, scan: &mut Scan) -> Result<(), DiskUsageStop> {
+        let kind = file_type(&entry)?;
+        let path = entry.path();
+        if kind.is_dir() {
+            self.pending.push(path);
+        } else if kind.is_file() {
+            let metadata = entry
+                .metadata()
+                .map_err(|_| DiskUsageStop::UnreadableEntry)?;
+            let kept_graph = path.starts_with(&self.kept) && entry.file_name() == "graph.seg";
+            let stray_segment =
+                path.parent() == Some(self.segments.as_path()) && segment_id(&entry).is_some();
+            if (kept_graph || stray_segment)
+                && !self
+                    .charge_segment(&path, &metadata, kept_graph)
+                    .map_err(|_| DiskUsageStop::UnreadableEntry)?
+            {
+                return Ok(());
+            }
+            scan.add(metadata.len());
+        }
+        Ok(())
+    }
+
+    fn charge_segment(&mut self, path: &Path, metadata: &Metadata, kept: bool) -> io::Result<bool> {
+        let Some((identity, linked)) = file_identity(path, metadata)? else {
+            return Ok(true);
+        };
+        if kept && linked {
+            let file = crate::fs::open_read(path)?;
+            let id = crate::segment::linked_id(&file)?;
+            if self.manifest.segment(id).is_some() {
+                // Current segments are already charged by the manifest. Only
+                // skip the alias if it really is the same file at both names.
+                let canonical = self.segments.join(format!("{id}.seg"));
+                match fs::symlink_metadata(&canonical) {
+                    Ok(meta) if meta.is_file() => {
+                        if file_identity(&canonical, &meta)?.is_some_and(|(id, _)| id == identity) {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(self.seen_segments.insert(identity))
+    }
+}
+
+#[derive(Debug, Hash, PartialEq, Eq)]
+struct FileId(u64, u128);
+
+#[cfg(unix)]
+fn file_identity(_path: &Path, metadata: &Metadata) -> io::Result<Option<(FileId, bool)>> {
+    use std::os::unix::fs::MetadataExt;
+
+    Ok(Some((
+        FileId(metadata.dev(), metadata.ino().into()),
+        metadata.nlink() > 1,
+    )))
+}
+
+#[cfg(windows)]
+fn file_identity(path: &Path, _metadata: &Metadata) -> io::Result<Option<(FileId, bool)>> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx,
+    };
+
+    let file = crate::fs::open_read(path)?;
+    let handle = file.as_raw_handle();
+    let mut basic = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the live file handle and output pointer are valid for the call.
+    if unsafe { GetFileInformationByHandle(handle, &raw mut basic) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut id = FILE_ID_INFO::default();
+    // SAFETY: the live handle and the sized FILE_ID_INFO buffer are valid.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            (&raw mut id).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    } == 0
+    {
+        if basic.nNumberOfLinks <= 1 {
+            // Some filesystems cannot supply an extended file ID and do
+            // not support hard links. Count their sole name normally.
+            return Ok(None);
+        }
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Some((
+        FileId(
+            id.VolumeSerialNumber,
+            u128::from_le_bytes(id.FileId.Identifier),
+        ),
+        basic.nNumberOfLinks > 1,
+    )))
 }
 
 impl Scan {
@@ -403,23 +512,6 @@ impl Scan {
         }
     }
 
-    fn measure_entry(
-        &mut self,
-        entry: DirEntry,
-        pending: &mut Vec<PathBuf>,
-    ) -> Result<(), DiskUsageStop> {
-        let kind = file_type(&entry)?;
-        if kind.is_dir() {
-            pending.push(entry.path());
-        } else if kind.is_file() {
-            let meta = entry
-                .metadata()
-                .map_err(|_| DiskUsageStop::UnreadableEntry)?;
-            self.add(meta.len());
-        }
-        Ok(())
-    }
-
     fn add(&mut self, len: u64) {
         self.bytes = self.bytes.saturating_add(len);
     }
@@ -442,12 +534,16 @@ pub(super) fn read_manifest(
 }
 
 fn published_segment(entry: &DirEntry, manifest: &Manifest) -> bool {
+    segment_id(entry).is_some_and(|id| manifest.segment(id).is_some())
+}
+
+fn segment_id(entry: &DirEntry) -> Option<SegmentId> {
     entry
         .file_name()
         .to_str()
         .and_then(|name| name.strip_suffix(".seg"))
         .and_then(canonical_number)
-        .is_some_and(|id| manifest.segment(SegmentId::new(id)).is_some())
+        .map(SegmentId::new)
 }
 
 #[cfg(test)]

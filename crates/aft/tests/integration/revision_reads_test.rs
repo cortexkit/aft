@@ -379,7 +379,7 @@ fn revision_reads_off_refuses_ref_on_every_tool() {
         assert_eq!(resp["success"], false, "{name}: {resp:?}");
         assert_eq!(resp["code"], "revision_reads_disabled", "{name}: {resp:?}");
         assert!(
-            resp["message"].as_str().unwrap().contains("revision_reads"),
+            resp["message"].as_str().unwrap().contains("Reading at a Git revision is off. Omit `ref` to read the working tree, or ask the person to enable revision reads."),
             "{name}: {resp:?}"
         );
     }

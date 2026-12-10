@@ -405,18 +405,20 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
     let requested_workdir = resolve_workdir(params.workdir.as_deref(), ctx);
     // A leading cd provides a base for interpreting relative paths, but the
     // shell must perform the cd to set PWD and OLDPWD itself.
+    // Bash can search CDPATH for a relative cd operand; it may come from the
+    // request, this process or a shell environment provider.
+    let may_use_cdpath = params
+        .env
+        .get("CDPATH")
+        .is_some_and(|value| !value.is_empty())
+        || std::env::var_os("CDPATH").is_some_and(|value| !value.is_empty())
+        || ctx.config().shell.env_provider.is_some();
     let inferred = if cfg!(unix)
         && !params.shell.is_powershell()
         && params.workdir.is_none()
         && !remote_requested
         && remote.is_none()
     {
-        let may_use_cdpath = params
-            .env
-            .get("CDPATH")
-            .is_some_and(|value| !value.is_empty())
-            || std::env::var_os("CDPATH").is_some_and(|value| !value.is_empty())
-            || ctx.config().shell.env_provider.is_some();
         infer_cd_workdir(&params.command, &requested_workdir, may_use_cdpath)
     } else {
         None
@@ -560,6 +562,7 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
                     // environment AFT doesn't fill, as a host request does.
                     None,
                     crate::agent_child_env::bash_launch_locale_is_safe(None),
+                    may_use_cdpath,
                 );
                 if let Err(response) =
                     ctx.filter_bash_outside_asks(&req.id, &mut asks, local_trusted_shell)
@@ -699,6 +702,7 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
         defer_permission_asks,
         launch_names.as_ref(),
         safe_locale,
+        may_use_cdpath,
     );
     if let Err(response) =
         ctx.filter_bash_outside_asks(&req.id, &mut permission_asks, local_trusted_shell)
@@ -995,6 +999,7 @@ fn scanner_permission_asks(
     force_scan: bool,
     launch_names: Option<&std::collections::HashSet<String>>,
     safe_locale: bool,
+    may_use_cdpath: bool,
 ) -> Vec<crate::bash_permissions::PermissionAsk> {
     // The bash scanner parses POSIX grammar and must not treat PowerShell
     // syntax as understood. PowerShell therefore takes an explicit, per-command
@@ -1009,6 +1014,7 @@ fn scanner_permission_asks(
             session,
             launch_names,
             safe_locale,
+            may_use_cdpath,
         )
     } else {
         Vec::new()
@@ -3712,7 +3718,7 @@ mod tests {
         assert_eq!(response.data["code"], "sandbox_unavailable");
         assert_eq!(
             response.data["message"],
-            "sandbox profile strict is not enforced on Windows; select sandbox.profile off or run on macOS/Linux"
+            "This sandbox cannot run on Windows. Use a Linux or macOS runner, or ask the person to authorize another environment."
         );
         assert!(observations.is_empty(), "no child spawn may be resolved");
     }

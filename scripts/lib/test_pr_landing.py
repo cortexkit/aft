@@ -372,8 +372,13 @@ if '/pulls?' in endpoint:
     answer([listed] if slurp else [pr()])
 if endpoint.endswith('/comments'):
     if s.get('fail_comments'): raise SystemExit('HTTP 502')
-    answer([{'created_at': '2025-01-01T00:00:00Z'}] if s.get('findings') else [])
-if '/pulls/7/reviews' in endpoint: answer(s.get('reviews', []))
+    comments = [{'created_at': '2025-01-01T00:00:00Z'}] if s.get('findings') else []
+    assert '--paginate' in a, a
+    pages = s.get('review_comment_pages', [comments])
+    answer(pages if '--slurp' in a else [item for page in pages for item in page])
+if '/pulls/7/reviews' in endpoint:
+    reviews = s.get('reviews', [])
+    answer([reviews] if '--slurp' in a else reviews)
 if '/commits/' in endpoint and '/git/commits/' not in endpoint:
     answer({'commit': {'committer': {'date': now() if s.get('recent') else '2000-01-01T00:00:00Z'}}})
 if '/git/commits/' in endpoint:
@@ -1214,6 +1219,52 @@ class MergeAdmissionTests(PRFixture):
         self.write_state(findings=True)
         self.assertNotEqual(self.merge().returncode, 0)
         self.assertEqual(self.merges(), [])
+
+    def post_head_reply_and_review(self, author):
+        after_head = "2025-01-01T00:00:00Z"
+        return ({"id": 12, "pull_request_review_id": 34, "in_reply_to_id": 11,
+                 "user": author, "created_at": after_head},
+                {"id": 34, "user": author, "state": "COMMENTED", "body": "", "submitted_at": after_head})
+
+    def test_repository_bot_reply_and_wrapper_after_head_do_not_count(self) -> None:
+        reply, review = self.post_head_reply_and_review(self.state["author"])
+        self.write_state(repo="cortexkit/aft", review_comment_pages=[[reply]], reviews=[review])
+        result = self.merge("-R", "cortexkit/aft")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.merges()), 1)
+
+    def test_repository_bot_top_level_review_after_head_counts(self) -> None:
+        reply, review = self.post_head_reply_and_review(self.state["author"])
+        for body, comments in (("One more issue to address", [reply]), ("", [])):
+            with self.subTest(body=body):
+                self.write_state(repo="cortexkit/aft", review_comment_pages=[comments],
+                                 reviews=[{**review, "body": body}])
+                result = self.merge("-R", "cortexkit/aft")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("1 review comment(s)/review(s) are newer", result.stderr)
+                self.assertEqual(self.merges(), [])
+
+    def test_top_level_comment_prevents_repository_bot_wrapper_exception(self) -> None:
+        reply, review = self.post_head_reply_and_review(self.state["author"])
+        for timestamp, count in (("1999-01-01T00:00:00Z", 1), (reply["created_at"], 2)):
+            with self.subTest(timestamp=timestamp):
+                top_level = {**reply, "id": 10, "in_reply_to_id": None, "created_at": timestamp}
+                self.write_state(repo="cortexkit/aft", review_comment_pages=[[top_level], [reply]], reviews=[review])
+                result = self.merge("-R", "cortexkit/aft")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{count} review comment(s)/review(s) are newer", result.stderr)
+                self.assertEqual(self.merges(), [])
+
+    def test_other_accounts_reply_after_head_counts(self) -> None:
+        for repo, author in (("cortexkit/aft", {"login": "reviewer", "type": "User", "id": 1}),
+                             ("example/repo", self.state["author"])):
+            with self.subTest(repo=repo, author=author["login"]):
+                reply, review = self.post_head_reply_and_review(author)
+                self.write_state(repo=repo, review_comment_pages=[[reply]], reviews=[review])
+                result = self.merge("-R", repo)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("2 review comment(s)/review(s) are newer", result.stderr)
+                self.assertEqual(self.merges(), [])
 
     def test_explicit_findings_acknowledgment_still_works(self) -> None:
         self.write_state(findings=True)

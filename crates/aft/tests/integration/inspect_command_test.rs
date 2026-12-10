@@ -1322,7 +1322,7 @@ fn inspect_command_ignores_retired_tier2_deadline_overrides() {
     let summary = &response["summary"];
     assert_eq!(
         summary["dead_code"]["reason"],
-        "call graph is disabled (indexes.callgraph=false)"
+        "The call-graph index is off, so dead-code results are unavailable."
     );
     // Counting uncached symbols can hit its own deadline; the metrics file tally still survives.
     assert_eq!(summary["metrics"]["files"], 2, "response: {response:#}");
@@ -4630,16 +4630,15 @@ fn server_capacity_inspect_is_partial_with_producer_and_file_gaps_then_retries()
             "missing {code}: {refused:#}"
         );
     }
-    assert!(gaps.iter().any(|gap| gap.to_string().contains("language server limit reached (lsp.max_servers=0); all running servers are starting or have pending requests")), "{refused:#}");
+    let busy = "All language-server slots are busy. Retry later or narrow the request.";
+    assert!(gaps.iter().any(|gap| gap.to_string().contains(busy)));
     ctx.update_config(|config| config.lsp_max_servers = 1);
     let retried = crate::helpers::inspect_retrying_cold_deadline(|| {
         scoped_diagnostics_inspect(&ctx, "capacity-retry", "broken.ts")
     });
     assert_eq!(retried["complete"], true, "{retried:#}");
-    assert_eq!(
-        retried["summary"]["diagnostics"]["errors"], 1,
-        "{retried:#}"
-    );
+    let errors = &retried["summary"]["diagnostics"]["errors"];
+    assert_eq!(errors, 1, "{retried:#}");
 }
 
 #[test]

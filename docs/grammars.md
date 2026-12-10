@@ -1,17 +1,21 @@
 # Downloadable grammars
 
-Most languages AFT understands are compiled into AFT itself. A downloadable grammar adds a language without a new AFT build: AFT fetches the language's grammar the first time a project uses it. Luau is the first language delivered this way. The 34 built-in languages work as before.
+Most languages AFT understands are compiled into AFT itself. A downloadable grammar adds a language without a new AFT build: AFT fetches the language's grammar the first time a project uses it. Luau and HLSL are delivered this way. The 34 built-in languages work as before.
 
 ## What Luau projects get
 
 Files ending in `.luau` get outlines, symbol navigation (`aft_outline`, `aft_zoom`), call graphs (`aft_callgraph`), search, and TODO inspection. `require` paths resolve through `.luaurc` aliases.
 
+## What HLSL projects get
+
+Shader files ending in `.hlsl` and `.hlsli` get outlines and symbol navigation (`aft_outline`, `aft_zoom`) for functions, structs, `cbuffer` and `tbuffer` blocks and their members, typedefs and namespaces, plus search and TODO inspection.
+
 ## How a grammar is fetched and stored
 
-- AFT carries a manifest for each downloadable grammar. It names the upstream grammar repository and commit, the license, the file size and its SHA-256 hash. Luau's grammar comes from [tree-sitter-luau](https://github.com/4teapo/tree-sitter-luau) and is published as an asset of this repository's `grammars-1` release.
+- AFT carries a manifest for each downloadable grammar. It names the upstream grammar repository and commit, the license, the file size and its SHA-256 hash. Luau's grammar comes from [tree-sitter-luau](https://github.com/4teapo/tree-sitter-luau) and HLSL's from [tree-sitter-hlsl](https://github.com/tree-sitter-grammars/tree-sitter-hlsl); both are published as assets of this repository's `grammars-1` release.
 - The first time a project needs the grammar, AFT downloads it once and checks its size and hash before using it. A file that doesn't match is never loaded.
 - The verified grammar is stored in a `grammars` folder in AFT's cache folder: `storage.cache_dir` when you set it, otherwise AFT's storage folder. It is named by its hash, so later sessions and other projects reuse it without any network access.
-- If the grammar can't be fetched (no network, or the download fails), Luau files are reported as unavailable, with the reason, rather than silently skipped. AFT tries again with growing delays, up to five attempts; after that, restarting AFT tries again.
+- If the grammar can't be fetched (no network, or the download fails), that language's files are reported as unavailable, with the reason, rather than silently skipped. AFT tries again with growing delays, up to five attempts; after that, restarting AFT tries again.
 
 ## How a grammar is kept safe
 
@@ -29,7 +33,7 @@ A source build includes it only with the `wasm-grammars` feature, which needs CM
 cargo install agent-file-tools --features wasm-grammars
 ```
 
-Without the feature, AFT works as before for every built-in language and reports Luau files as unsupported by that build.
+Without the feature, AFT works as before for every built-in language and reports Luau and HLSL files as unsupported by that build.
 
 ## Adding a downloadable grammar
 

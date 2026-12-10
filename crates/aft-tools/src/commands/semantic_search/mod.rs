@@ -145,8 +145,7 @@ use crate::search_index::{
 };
 use crate::semantic_index::{
     query_embedding_is_busy, query_embedding_timeout_budget, strip_query_embedding_busy_marker,
-    strip_query_embedding_timeout_marker, EmbeddingModel, QueryBudget, SemanticIndex,
-    SemanticResult,
+    EmbeddingModel, QueryBudget, SemanticIndex, SemanticResult,
 };
 use crate::symbols::{Range, Symbol, SymbolKind};
 use checkout_gaps::CheckoutSemanticGaps;
@@ -1752,7 +1751,7 @@ impl SearchLaneStatus {
         } else if both_off {
             (
                 "no_search_lanes_enabled",
-                "aft_search has no index lane enabled: indexes.trigram and indexes.semantic are both off. Enable one with aft setup, or use grep.",
+                "Search indexes are off. Use grep for exact matches, or ask the person to enable a search index.",
             )
         } else {
             (
@@ -8125,12 +8124,7 @@ fn classify_embed_query_error(error: &str) -> ClassifiedEmbedQueryError {
             footer_reason: "unavailable".into(),
         }
     } else if let Some(timeout_ms) = query_embedding_timeout_budget(error) {
-        let clean = strip_query_embedding_timeout_marker(error);
-        // Name the mechanism (the budget fired) and the remedy (raise the knob
-        // for slow providers) so the agent can act, not just observe.
-        let detail = format!(
-            "Semantic search unavailable: query embedding timed out after {timeout_ms}ms (semantic.query_timeout_ms; raise it for slow providers). {clean}"
-        );
+        let detail = "Meaning search timed out. Use exact search; if meaning search keeps timing out, ask the person to check the search service.".into();
         let footer_reason = format!("query embed timeout ({timeout_ms}ms)").into();
         ClassifiedEmbedQueryError {
             detail,
@@ -11764,8 +11758,8 @@ mod tests {
         let timeout_text = timeout_response["text"]
             .as_str()
             .expect("timeout fallback text");
-        assert!(timeout_text.contains("query embedding timed out after 200ms"));
-        assert!(timeout_text.contains("semantic.query_timeout_ms"));
+        assert!(timeout_text.contains("Meaning search timed out. Use exact search; if meaning search keeps timing out, ask the person to check the search service."));
+        assert!(!timeout_text.contains("semantic.query_timeout_ms"));
         assert!(timeout_text.contains("[semantic: query embed timeout (200ms)]"));
         assert!(timeout_response["warnings"]
             .as_array()
@@ -12134,21 +12128,7 @@ mod tests {
             aft_engine::test_bridge::search_misc::semantic::query_embedding_timeout_marker(3_000)
         );
         let classified = classify_embed_query_error(&timeout_error);
-        assert!(
-            classified.detail.contains("timed out after 3000ms"),
-            "timeout detail must name the budget: {}",
-            classified.detail
-        );
-        assert!(
-            classified.detail.contains("semantic.query_timeout_ms"),
-            "timeout detail must name the knob: {}",
-            classified.detail
-        );
-        assert!(
-            classified.detail.contains("raise it for slow providers"),
-            "timeout detail must name the remedy: {}",
-            classified.detail
-        );
+        assert_eq!(classified.detail, "Meaning search timed out. Use exact search; if meaning search keeps timing out, ask the person to check the search service.");
         assert_eq!(classified.footer_reason, "query embed timeout (3000ms)");
         assert!(matches!(
             classified.footer_reason,
@@ -12710,7 +12690,7 @@ mod tests {
         let text = response["text"].as_str().expect("text");
         assert!(
             text.contains(
-                "semantic: left 1 file(s) past semantic.max_files without vectors; they are not searched"
+                "Meaning search did not cover 1 files. Use exact search to check those files."
             ),
             "{text}"
         );
@@ -16517,7 +16497,7 @@ mod split_request_tests {
         git_init(&root);
         let ctx = external_context(session.path(), storage.path(), false);
         let query = "scheduler drains the work queue";
-        let notice_prefix = "semantic search is off for ";
+        let notice_prefix = "This repository is not open for meaning search.";
         let ask = |session_id: &str| {
             search(
                 &ctx,
@@ -16533,16 +16513,9 @@ mod split_request_tests {
             .filter(|line| line.starts_with(notice_prefix))
             .collect::<Vec<_>>();
         assert_eq!(notices.len(), 1, "{text}");
-        let canonical = crate::path_identity::ProjectRootId::from_path(&root)
-            .unwrap()
-            .into_path_buf();
         assert_eq!(
             notices[0],
-            format!(
-                "semantic search is off for {}: it is not open in any session. Ask the user before enabling it; they can add {} to index.roots in ~/.config/cortexkit/aft.jsonc.",
-                canonical.file_name().unwrap().to_string_lossy(),
-                canonical.display()
-            )
+            "This repository is not open for meaning search. Use exact search, or ask the person to include the repository in indexing."
         );
 
         let second = ask("ses_notice_first");

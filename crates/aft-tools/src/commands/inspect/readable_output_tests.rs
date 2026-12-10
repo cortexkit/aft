@@ -91,7 +91,8 @@ fn whole_repo_inspect_preview_orders_errors_and_warnings_before_findings_and_gap
 #[test]
 fn inspect_gap_wording_rolls_up_languages_without_rendering_internal_reasons() {
     let mut payloads = fresh_payloads_for_all_categories();
-    let limit = "server not ready: language server limit reached (lsp.max_servers=8); all running servers are starting or have pending requests";
+    let limit =
+        "server not ready: All language-server slots are busy. Retry later or narrow the request.";
     let mut gaps = vec![
         failure("yaml", limit, &["ci.yml", "release.yml"]),
         failure("python", limit, &["tool.py"]),

@@ -585,7 +585,7 @@ mod bash_background {
             response.data["output"]
                 .as_str()
                 .unwrap()
-                .contains("worker wait limit"),
+                .contains("It won't wake you when it finishes. Wait for it again to keep waiting"),
             wait
         );
         f.release();

@@ -1,0 +1,10 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs",
+    "crates/aft/tests/integration/outline_zoom_test.rs::outline_directory_and_array_match_real_structure_golden"
+  ],
+  "note": "The shared parser is ranking-fenced: JavaScript and TypeScript fields initialized by a function or a call with an inline function argument can change indexed symbols and chunks. The Linux replay preserves every row, including page-zero orders, and all metrics (exact, concept, and paged real-query MRR@10: 1.000000, 0.674679, 0.450408). Require strict equality with no order exceptions. The frozen reference changes only its manifest digest."
+}

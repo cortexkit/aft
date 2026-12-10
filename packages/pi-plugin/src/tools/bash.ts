@@ -121,13 +121,15 @@ function coerceConfiguredWatchTimeout(
   role: WatchCallerRole,
   cap: number,
 ): number | undefined {
+  const maximum = maxWatchTimeoutMs(role, cap);
   try {
-    return coerceOptionalInt(value, "timeoutMs", 1, maxWatchTimeoutMs(role, cap));
+    return coerceOptionalInt(value, "timeoutMs", 1, maximum);
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
     // Only a primary's timeout is bounded by the configured cap.
     if (role === "worker") throw error;
-    throw new Error(`${message} (bash.watch_sync_max_ms)`);
+    throw new Error(
+      `\`timeout_ms\` must be a whole number from 1 to ${maximum} milliseconds. Omit it if you do not need a specific duration.`,
+    );
   }
 }
 
@@ -399,7 +401,7 @@ function ptyParamDescription(c: RegisteredCompanions, subagentBackground: boolea
   }
   const workers = subagentBackground
     ? ""
-    : " Unavailable in worker sessions because bash.subagent_background is false.";
+    : " Unavailable to delegated sessions here; run the command without a PTY.";
   return `Spawn the command in a real PTY for interactive programs. Implies background: true automatically.${workers}${drive}`;
 }
 
@@ -765,7 +767,7 @@ export function registerBashTool(
       }
       if (params.runon !== undefined && !remoteRuns()) {
         throw new Error(
-          "runon refused: remote_exec.enabled is off or remote execution is unavailable in this session",
+          "Remote execution is unavailable for this session. Run locally if appropriate, or ask the person to provide remote build access.",
         );
       }
       const bridge = bridgeFor(ctx, extCtx.cwd);
@@ -820,7 +822,7 @@ export function registerBashTool(
         // rules out; running it in the foreground would just sit on the
         // interactive program until the hard timeout.
         throw new Error(
-          "pty:true is unavailable in this worker session because bash.subagent_background is false; run the command without pty.",
+          "Interactive terminals are unavailable to this delegated session. Run the command without `pty`.",
         );
       }
       const blockToCompletion = backgroundDisabled || requestedWait || workerForcedForeground;

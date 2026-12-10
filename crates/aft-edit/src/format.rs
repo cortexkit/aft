@@ -790,6 +790,7 @@ fn lang_key(lang: LangId) -> &'static str {
         LangId::Php => "php",
         LangId::Lua => "lua",
         LangId::Luau => "luau",
+        LangId::Hlsl => "hlsl",
         LangId::Perl => "perl",
         LangId::Html => "html",
         LangId::Markdown => "markdown",
@@ -1105,6 +1106,7 @@ fn detected_formatter_candidates(
         | LangId::ObjC
         | LangId::Toml
         | LangId::Luau
+        | LangId::Hlsl
         | LangId::Nix => Vec::new(),
         LangId::Html => Vec::new(),
         LangId::Markdown => Vec::new(),
@@ -1230,6 +1232,7 @@ fn checker_candidates(lang: LangId, config: &Config, file_str: &str) -> Vec<Tool
         | LangId::ObjC
         | LangId::Toml
         | LangId::Luau
+        | LangId::Hlsl
         | LangId::Nix => Vec::new(),
         LangId::Html => Vec::new(),
         LangId::Markdown => Vec::new(),
@@ -1487,6 +1490,7 @@ fn placeholder_file_for_language(project_root: &Path, lang: LangId) -> PathBuf {
         LangId::Php => "aft-tool-detection.php",
         LangId::Lua => "aft-tool-detection.lua",
         LangId::Luau => "aft-tool-detection.luau",
+        LangId::Hlsl => "aft-tool-detection.hlsl",
         LangId::Perl => "aft-tool-detection.pl",
         LangId::Html => "aft-tool-detection.html",
         LangId::Markdown => "aft-tool-detection.md",

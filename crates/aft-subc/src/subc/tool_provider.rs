@@ -1074,6 +1074,11 @@ fn drop_absent_sentences(line: &str, served: &[String]) -> String {
             out.push_str(sentence);
             continue;
         }
+        // The patch warning depends on the first clause to say what an edit
+        // result may omit. Drop both clauses when inspect is not served.
+        if sentence.trim() == "Call `aft_inspect` after a batch of edits to check diagnostics; don't assume an edit result includes them." {
+            continue;
+        }
         let sentence = drop_absent_parentheticals(sentence, served);
         let sentence = drop_absent_dash_lead(&sentence, served);
         if !names_absent_tool(&sentence, served) {
@@ -6266,8 +6271,7 @@ mod tests {
             .unwrap_or_else(|| panic!("{tool} is not served"))
     }
 
-    /// Wording that promises a later wake-up or tells the session to end its
-    /// turn: right for a primary, false for a worker that nothing wakes.
+    /// Primary-only wording in the shell launch and status help.
     const HEAD_ONLY_WORDING: &[&str] = &[
         "completion reminder",
         "end the turn",
@@ -6373,8 +6377,8 @@ mod tests {
             expected.insert(at, "bash_watch".into());
             assert_eq!(names(&worker), expected, "pwsh={available}");
             let watch = description(&worker, "bash_watch");
-            assert!(watch.contains("never wakes you"), "{watch}");
-            assert!(watch.contains("`bash.worker_wait_max_ms`, 30 minutes by default"));
+            assert!(watch.contains("Leave out timeoutMs: the watch waits as long as it can, then says the task is still running."), "{watch}");
+            assert!(watch.contains("When a background task ends, its result reaches you even if you have ended your turn, so you can also end your turn and let it wake you."), "{watch}");
             let mut worded = vec!["bash", "bash_status", "bash_watch"];
             if available {
                 worded.push("powershell");
@@ -6382,6 +6386,11 @@ mod tests {
             for tool in worded {
                 let text = description(&worker, tool).to_lowercase();
                 for phrase in HEAD_ONLY_WORDING {
+                    // The runner's worker watch describes how completed commands
+                    // can wake it. Other tool descriptions keep their own wording.
+                    if tool == "bash_watch" && *phrase == "end your turn" {
+                        continue;
+                    }
                     assert!(
                         !text.contains(phrase),
                         "worker {tool} says {phrase:?}: {text}"
@@ -6433,9 +6442,12 @@ mod tests {
                 worker["system_text"]["item_digest"].as_str().unwrap(),
                 system_text_digest(text)
             );
-            assert!(text.contains("bash_watch"), "{text}");
-            assert!(text.contains("bash.worker_wait_max_ms, 30 minutes by default"));
+            assert!(text.contains("Pass wait: true when you need a long command's result before going on. A command that runs past that wait continues in the background, and its result reaches you when it ends, even after you end your turn. Never loop bash_status to wait."), "{text}");
+            assert!(!text.contains("bash.worker_wait_max_ms"), "{text}");
             for phrase in HEAD_ONLY_WORDING {
+                if *phrase == "end your turn" {
+                    continue;
+                }
                 assert!(!text.to_lowercase().contains(phrase), "{phrase:?}: {text}");
             }
             let named: Vec<String> =
@@ -6505,6 +6517,21 @@ mod tests {
         assert!(text.contains("then wait on it with bash_watch before you report."));
         assert!(!text.contains("bash_status"));
         assert!(text.contains("use grep (every matching line), read, outline."));
+    }
+
+    #[test]
+    fn patch_catalog_drops_the_entire_diagnostics_sentence_without_inspect() {
+        let head = catalog(preset_request("head"), &[], false).unwrap();
+        let without_inspect =
+            catalog(preset_request("head"), &["aft_inspect".into()], false).unwrap();
+        assert!(names(&head).contains(&"inspect".into()));
+        assert!(!names(&without_inspect).contains(&"inspect".into()));
+        let with_note = description(&head, "patch");
+        let without_note = description(&without_inspect, "patch");
+        assert_eq!(
+            with_note.strip_suffix("\n\nCall `inspect` after a batch of edits to check diagnostics; don't assume an edit result includes them."),
+            Some(without_note),
+        );
     }
 
     #[test]
@@ -7457,7 +7484,7 @@ mod tests {
         let description = watch["description"].as_str().unwrap();
         assert!(
             description.starts_with(
-                "Watch a background bash task; a remote job ID works too. Sync waits default to 30s in a main session"
+                "Watch a background bash task; a remote job ID works too. Use a synchronous watch for a short remaining wait. If it returns while the task is still running, do other work or let the completion notice bring the result; don't poll status."
             ),
             "{description}"
         );
@@ -8081,7 +8108,7 @@ mod tests {
                 worker,
             );
             assert_eq!(
-                deadline.contains("each wait you make"),
+                deadline.contains("Keep watching to extend it, or set a longer `timeout` when launching a future command."),
                 worker,
                 "{deadline}"
             );

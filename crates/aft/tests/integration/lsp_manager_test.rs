@@ -2112,6 +2112,9 @@ fn transient_handshake_timeout_on_file_events_is_retried_after_backoff_window() 
         reason.starts_with("transient failure, will retry after 30s: "),
         "{reason}"
     );
+    // The short timeout only provokes the first failure. Give the retry the
+    // normal handshake budget, so a slow runner can't fail it a second time.
+    manager.set_extra_env("AFT_TEST_LSP_INITIALIZE_TIMEOUT_MS", "0");
 
     // Every file event inside the window replays the failure.
     for _ in 0..5 {

@@ -842,7 +842,7 @@ pub fn remote_for_runon(
     host_sandbox: bool,
 ) -> Result<RemoteLaunch, String> {
     if !config.remote_exec.enabled && !config.remote_exec.project_off {
-        return Err("runon is disabled by the user setting remote_exec.enabled".into());
+        return Err("Remote execution is disabled. Run locally if appropriate, or ask the person to enable remote builds.".into());
     }
     if cfg!(not(unix)) {
         return Err(
@@ -1270,7 +1270,7 @@ pub fn spawn_with_secrets(
         return Response::error(
             request_id,
             "feature_disabled",
-            "background bash is disabled; set `bash: { background: true }` (or `bash: true`) in aft.jsonc",
+            "Background commands are unavailable. Run in the foreground, or ask the person to enable background commands.",
         );
     }
 
@@ -1425,12 +1425,13 @@ pub fn spawn_with_secrets(
         {
             Ok(task) => task,
             Err(error) => {
+                crate::slog_warn!(
+                    "native sandbox failed to create the task artifact directory: {error}"
+                );
                 return Response::error(
                     request_id,
                     "sandbox_unavailable",
-                    format!(
-                        "native sandbox failed to create the task artifact directory: {error}; select sandbox.profile off to disable native sandboxing"
-                    ),
+                    "The sandbox could not prepare the task, so the command did not run. Ask the person to repair sandboxing or authorize a safe alternative.",
                 );
             }
         };
@@ -1884,10 +1885,11 @@ fn execution_error_response(request_id: &str, native: bool, message: String) -> 
         // ran or advise disabling sandbox protection.
         Response::error(request_id, "internal_error", message)
     } else if native {
+        crate::slog_warn!("native sandbox failed before command execution: {message}");
         Response::error(
             request_id,
             "sandbox_unavailable",
-            format!("native sandbox failed before command execution: {message}; select sandbox.profile off to disable native sandboxing"),
+            "The command did not run because sandbox setup failed. Ask the person to repair sandboxing or authorize a safe alternative.",
         )
     } else {
         Response::error(request_id, "execution_failed", message)

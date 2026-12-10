@@ -1,3 +1,4 @@
+use super::super::memory_limit::windows::{HandoffTest, HANDOFF_TEST};
 use super::super::persistence::{create_task_layout, read_task};
 use super::*;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -319,13 +320,75 @@ fn windows_job_assignment_refusal_does_not_release_capped_command() {
     }
 }
 
-pub(super) fn pause_piped_launch(phase: &str, paths: &TaskPaths, pid: u32) {
+thread_local! {
+    static HANDOFF_ROOT: std::cell::RefCell<Option<Process>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn pause_piped_launch(phase: &str, paths: &TaskPaths, child: &Child) {
+    if phase == "before-handoff" {
+        match HANDOFF_TEST.get() {
+            Some(HandoffTest::ExitFirst) => assert_eq!(
+                unsafe { WaitForSingleObject(child.as_raw_handle(), PROCESS_EXIT_WAIT_MS) },
+                WAIT_OBJECT_0,
+                "the fast child must exit before handoff"
+            ),
+            Some(HandoffTest::RefuseLive) => {
+                let root = Process::open(child.id());
+                assert_eq!(root.wait(0), WAIT_TIMEOUT);
+                HANDOFF_ROOT.with_borrow_mut(|slot| *slot = Some(root));
+            }
+            None => {}
+        }
+    }
     if std::env::var(STOP_PHASE).as_deref() == Ok(phase) {
-        std::fs::write(paths.dir.join("paused"), pid.to_string()).unwrap();
+        std::fs::write(paths.dir.join("paused"), child.id().to_string()).unwrap();
         // The parent kills this test process while it still owns the job.
         std::thread::sleep(Duration::from_secs(60));
         panic!("the test did not interrupt the launcher at {phase}");
     }
+}
+
+#[test]
+fn windows_job_piped_handoff_preserves_fast_exit_status_and_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = BgTaskRegistry::default();
+    HANDOFF_TEST.set(Some(HandoffTest::ExitFirst));
+    let result = spawn_with_memory(
+        &registry,
+        dir.path(),
+        "printf READY-BEFORE-HANDOFF; exit 42",
+        false,
+        Some(256),
+        HashMap::new(),
+    );
+    HANDOFF_TEST.set(None);
+    let id = result.expect("a root exiting during handoff still launched");
+    let done = registry.status(&id, SESSION, None, None, 8192).unwrap();
+    assert_eq!(done.exit_code, Some(42), "{done:?}");
+    assert!(
+        done.output_preview.contains("READY-BEFORE-HANDOFF"),
+        "{done:?}"
+    );
+    assert!(!done.output_preview.contains("spawn aborted"), "{done:?}");
+}
+
+#[test]
+fn windows_job_piped_handoff_refuses_and_kills_a_still_running_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = BgTaskRegistry::default();
+    HANDOFF_TEST.set(Some(HandoffTest::RefuseLive));
+    let result = spawn_with_memory(
+        &registry,
+        dir.path(),
+        "while [ ! -f release ]; do sleep 0.1; done",
+        false,
+        Some(256),
+        HashMap::new(),
+    );
+    HANDOFF_TEST.set(None);
+    let root = HANDOFF_ROOT.with_borrow_mut(Option::take).unwrap();
+    assert_eq!(result.unwrap_err(), "spawn aborted");
+    assert_eq!(root.wait(PROCESS_EXIT_WAIT_MS), WAIT_OBJECT_0);
 }
 
 #[test]

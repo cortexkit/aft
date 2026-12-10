@@ -60,134 +60,102 @@ enum Tool {
     Ditto,
 }
 
-pub(super) struct Copy<'a> {
+#[derive(PartialEq, Eq)]
+pub(super) struct Copy {
     tool: Tool,
-    pub sources: Vec<&'a str>,
-    dest: Option<&'a str>,
+    pub sources: Vec<String>,
+    dest: Option<String>,
     force_dir: bool,
     no_target_dir: bool,
     known_layout: bool,
 }
 
-impl<'a> Copy<'a> {
-    pub(super) fn parse(
+impl Copy {
+    pub(super) fn parses(
         head: &str,
-        args: &'a [String],
+        args: &[String],
         unquote: &impl Fn(&str) -> String,
-    ) -> Option<Self> {
+    ) -> Result<Vec<Self>, super::Unknown> {
         let tool = match head {
             "cp" => Tool::Cp,
             "rsync" => Tool::Rsync,
             "ditto" => Tool::Ditto,
-            _ => return None,
+            _ => return Ok(Vec::new()),
         };
-        let mut copies = tool == Tool::Ditto;
-        let mut copy = Self {
-            tool,
-            sources: Vec::new(),
-            dest: None,
-            force_dir: false,
-            no_target_dir: false,
-            known_layout: true,
+        let words: Vec<_> = args
+            .iter()
+            .map(|arg| crate::bash_parse::decode_literal_word(arg).or_else(|| Some(unquote(arg))))
+            .collect();
+        if tool == Tool::Ditto {
+            let mut plain = true;
+            let mut known_layout = true;
+            let mut sources = Vec::new();
+            for (raw, word) in args.iter().zip(words.iter().flatten()) {
+                if plain && word == "--" {
+                    plain = false;
+                } else if plain && word.starts_with('-') && word != "-" {
+                    known_layout &= matches!(word.as_str(), "-v" | "-V");
+                } else {
+                    sources.push(raw.clone());
+                }
+            }
+            let dest = sources.pop();
+            return Ok(vec![Self {
+                tool,
+                sources,
+                dest,
+                force_dir: false,
+                no_target_dir: false,
+                known_layout,
+            }]);
+        }
+        // Use the same GNU/BSD option readings as the folder and link-region
+        // checks. Keep the original spelling where the word has expansions.
+        let as_word = |word: &Option<String>| {
+            let word = word.as_ref()?;
+            Some(
+                words
+                    .iter()
+                    .position(|decoded| decoded.as_ref() == Some(word))
+                    .map_or_else(
+                        || super::super::indirect::quote(word),
+                        |index| args[index].clone(),
+                    ),
+            )
         };
-        let mut operands_only = false;
-        let mut args = args.iter().map(String::as_str);
-        while let Some(raw) = args.next() {
-            let word = unquote(raw);
-            if operands_only || word == "-" || !word.starts_with('-') {
-                copy.sources.push(raw);
+        let readings =
+            super::super::copy_options::readings(head, &words).ok_or(super::Unknown::Tree)?;
+        let mut copies = Vec::new();
+        for reading in readings {
+            let copies_links = match tool {
+                Tool::Cp => reading.has(&["-a", "-R", "-r", "--archive", "--recursive"]),
+                Tool::Rsync => reading.has(&["-a", "-l", "--archive", "--links"]),
+                Tool::Ditto => unreachable!(),
+            };
+            if !copies_links {
                 continue;
             }
-            // GNU can permute cp's operands, but BSD may interpret an option
-            // after a source as another operand, changing the destination.
-            if copy.tool == Tool::Cp && !copy.sources.is_empty() {
-                copy.known_layout = false;
-            }
-            if word == "--" {
-                operands_only = true;
-            } else if let Some(long) = word.strip_prefix("--") {
-                let (name, value) = long
-                    .split_once('=')
-                    .map_or((long, None), |(n, v)| (n, Some(v)));
-                match (&copy.tool, name) {
-                    (Tool::Cp | Tool::Rsync, "archive")
-                    | (Tool::Cp, "recursive")
-                    | (Tool::Rsync, "links") => copies = true,
-                    (Tool::Cp, "target-directory") => {
-                        copy.force_dir = true;
-                        copy.dest = if value.is_some() {
-                            raw.strip_prefix("--target-directory=")
-                        } else {
-                            args.next()
-                        };
-                    }
-                    (Tool::Cp, "no-target-directory") => copy.no_target_dir = true,
-                    (Tool::Cp, "no-preserve" | "sparse" | "suffix")
-                    | (
-                        Tool::Rsync,
-                        "exclude" | "include" | "filter" | "exclude-from" | "include-from"
-                        | "chmod" | "chown" | "bwlimit",
-                    ) => {
-                        if value.is_none() {
-                            args.next();
-                        }
-                    }
-                    (
-                        Tool::Cp,
-                        "backup" | "copy-contents" | "dereference" | "force" | "interactive"
-                        | "link" | "no-clobber" | "no-dereference" | "one-file-system" | "preserve"
-                        | "reflink" | "remove-destination" | "symbolic" | "update" | "verbose",
-                    )
-                    | (
-                        Tool::Rsync,
-                        "recursive" | "verbose" | "progress" | "delete" | "dry-run"
-                        | "ignore-existing" | "update",
-                    ) => {}
-                    // For example, cp --parents and rsync --relative change
-                    // the copied tree's path, and ditto -x extracts an archive.
-                    _ => copy.known_layout = false,
-                }
-            } else {
-                for (offset, option) in word.char_indices().skip(1) {
-                    let end = offset + option.len_utf8();
-                    match (&copy.tool, option) {
-                        (Tool::Cp, 'a' | 'R' | 'r') | (Tool::Rsync, 'a' | 'l') => copies = true,
-                        (Tool::Cp, 'T') => copy.no_target_dir = true,
-                        (Tool::Cp, 't') => {
-                            copy.force_dir = true;
-                            copy.dest = if end == word.len() {
-                                args.next()
-                            } else {
-                                raw.strip_prefix(&word[..end])
-                            };
-                            break;
-                        }
-                        (Tool::Cp, 'S') | (Tool::Rsync, 'e' | 'f' | 'B') => {
-                            if end == word.len() {
-                                args.next();
-                            }
-                            break;
-                        }
-                        (
-                            Tool::Cp,
-                            'b' | 'd' | 'f' | 'H' | 'i' | 'l' | 'L' | 'n' | 'P' | 'p' | 's' | 'u'
-                            | 'v' | 'x',
-                        )
-                        | (
-                            Tool::Rsync,
-                            'c' | 'D' | 'g' | 'H' | 'i' | 'k' | 'K' | 'n' | 'o' | 'p' | 'P' | 'q'
-                            | 'r' | 'S' | 't' | 'u' | 'v' | 'x' | 'z',
-                        )
-                        | (Tool::Ditto, 'v' | 'V') => {}
-                        _ => copy.known_layout = false,
-                    }
-                }
+            let Some((dest, sources)) = reading.split() else {
+                continue;
+            };
+            let copy = Self {
+                tool: if tool == Tool::Cp {
+                    Tool::Cp
+                } else {
+                    Tool::Rsync
+                },
+                sources: sources.iter().filter_map(as_word).collect(),
+                dest: as_word(dest),
+                force_dir: reading.folder.is_some(),
+                no_target_dir: reading.has(&["-T", "--no-target-directory"]),
+                known_layout: !reading.has(&["--parents", "--relative", "--files-from"])
+                    && !(tool == Tool::Rsync && reading.has(&["-R"])),
+            };
+            if !copies.contains(&copy) {
+                copies.push(copy);
             }
         }
-        if !copy.force_dir {
-            copy.dest = copy.sources.pop();
-        }
-        copies.then_some(copy)
+        Ok(copies)
     }
 
     pub(super) fn destination(
@@ -196,7 +164,7 @@ impl<'a> Copy<'a> {
         unquote: &impl Fn(&str) -> String,
         paths: &Paths<'_>,
     ) -> Option<PathBuf> {
-        let dest = self.dest?;
+        let dest = self.dest.as_deref()?;
         let word = unquote(dest);
         // The resolver can reduce a glob to its prefix. That prefix is not
         // the name of the destination the shell will pass to the program.

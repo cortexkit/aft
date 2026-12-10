@@ -16,6 +16,10 @@ pub(super) mod tar;
 
 use destination::Placement;
 
+pub(super) fn is_copy(head: &str) -> bool {
+    matches!(head, "cp" | "rsync" | "ditto") || tar::is_tar(head)
+}
+
 /// Bound the number of roots and directory entries inspected on one line.
 const ENTRY_LIMIT: usize = 10_000;
 
@@ -104,12 +108,14 @@ pub(super) fn link_targets(
     };
     if tar::is_tar(head) {
         tar::inspect(args, tar_reader, cwd, &unquote, paths, &mut inspect);
-    } else if let Some(copy) = destination::Copy::parse(head, args, &unquote) {
-        let dest = copy.destination(cwd, &unquote, paths);
-        for word in &copy.sources {
-            inspect(word, cwd, &|path| {
-                copy.place(word, path, dest.as_deref(), &unquote)
-            });
+    } else {
+        for copy in destination::Copy::parses(head, args, &unquote)? {
+            let dest = copy.destination(cwd, &unquote, paths);
+            for word in &copy.sources {
+                inspect(word, cwd, &|path| {
+                    copy.place(word, path, dest.as_deref(), &unquote)
+                });
+            }
         }
     }
     result

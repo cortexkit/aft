@@ -227,8 +227,8 @@ fn mutating_tools_refuse_github_addresses_without_touching_the_project_when_writ
     let mut aft = fixture.spawn(false);
     let before = project_entries(&fixture.project);
 
-    // (label, tool, arguments, required error code when the refusal must name
-    // the github.write setting)
+    // The comment-writing forms reach the write gate; other file mutations
+    // reject the address before they can write locally.
     let cases: Vec<(&str, &str, serde_json::Value, Option<&str>)> = vec![
         (
             "write issue",
@@ -348,10 +348,9 @@ fn mutating_tools_refuse_github_addresses_without_touching_the_project_when_writ
         );
         if let Some(code) = code {
             assert_eq!(response["code"], code, "{label}: {response:#}");
-            assert!(
-                response.to_string().contains("github.write"),
-                "{label}: refusal must name the setting: {response:#}"
-            );
+            assert_eq!(response["message"], "GitHub comment writes are off. Nothing was posted or written locally. Ask the person to enable them and reconnect the session.", "{label}: {response:#}");
+        } else if response["code"] == "github_resource_not_file" {
+            assert_eq!(response["message"], "Nothing changed: this tool requires a local file. To post a GitHub comment, use `write`; to edit a comment, use `edit` with one find/replace entry on the comment address. If comment writes are unavailable, ask the person to enable them and reconnect the session.", "{label}: {response:#}");
         }
         assert!(
             response["message"].as_str().unwrap_or_default().contains("GitHub"),
@@ -574,7 +573,7 @@ fn write_gate_refuses_before_any_gh_traffic() {
         );
         assert_eq!(response["success"], false);
         assert_eq!(response["code"], "github_write_disabled");
-        assert!(response.to_string().contains("github.write"));
+        assert_eq!(response["message"], "GitHub comment writes are off. Nothing was posted or written locally. Ask the person to enable them and reconnect the session.");
         assert!(!fixture.argv.exists(), "disabled write reached gh");
         assert!(!fixture.stdin.exists(), "disabled write sent a body");
         assert!(aft.shutdown().success());

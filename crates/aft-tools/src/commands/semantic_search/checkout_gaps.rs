@@ -187,7 +187,7 @@ impl CheckoutSemanticGaps {
         }
         if self.past_cap > 0 {
             lines.push(format!(
-                "semantic: left {} file(s) past semantic.max_files without vectors; they are not searched",
+                "Meaning search did not cover {} files. Use exact search to check those files.",
                 self.past_cap
             ));
         }

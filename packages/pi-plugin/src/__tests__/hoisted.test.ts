@@ -1175,14 +1175,18 @@ describe("GitHub resource mutation permissions", () => {
 
     await expect(
       executeTool(tools.get("write")!, { path: "issue://369", content: "x" }, makeExtContext()),
-    ).rejects.toThrow(/github\.write.*no local file was written/);
+    ).rejects.toThrow(
+      "GitHub comment writes are off. Nothing was posted or written locally. Ask the person to enable GitHub comment writes and reconnect the session.",
+    );
     await expect(
       executeTool(
         tools.get("edit")!,
         { path: "issue://7/comments/1", edits: [{ oldString: "a", newString: "b" }] },
         makeExtContext(),
       ),
-    ).rejects.toThrow(/github\.write/);
+    ).rejects.toThrow(
+      "GitHub comment writes are off. Nothing was posted or written locally. Ask the person to enable GitHub comment writes and reconnect the session.",
+    );
     expect(calls).toEqual([]);
   });
 });

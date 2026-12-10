@@ -43,10 +43,8 @@ pub(super) fn operation<'a, 'tree: 'a>(
                 return false;
             }
             let program = program_name(raw, names);
-            let mut words = argument_words(command);
-            words.extend_from_slice(extra);
             matches!(program.as_ref(), "cd" | "pushd" | "popd")
-                || reads_only(&program, source, &words)
+                || reads_command(command, source, extra, &program).unwrap_or(false)
         });
     if only_reads {
         AccessOperation::Read
@@ -81,46 +79,23 @@ fn plain_program(raw: &str) -> bool {
             }))
 }
 
-/// The words after the program name, in order, without redirects.
-fn argument_words(command: Node<'_>) -> Vec<Node<'_>> {
-    let mut words = Vec::new();
-    let mut cursor = command.walk();
-    let mut after_name = false;
-    if !cursor.goto_first_child() {
-        return words;
+/// Whether a modeled reader only reads with these arguments. Callers must
+/// first establish that the written command actually runs `program`.
+pub(super) fn reads_command<'tree>(
+    command: Node<'tree>,
+    source: &str,
+    extra: &[Node<'tree>],
+    program: &str,
+) -> Option<bool> {
+    let options = reader_options::for_program(program);
+    if options.is_none() && !matches!(program, "echo" | "true" | "false" | "git") {
+        return None;
     }
-    loop {
-        let node = cursor.node();
-        match cursor.field_name() {
-            Some("name") => after_name = true,
-            Some("argument") if after_name => words.push(node),
-            Some("redirect") => {}
-            _ if !after_name || !node.is_named() => {}
-            _ if node.kind() == "command_elements" => {
-                let mut items = node.walk();
-                words.extend(
-                    node.named_children(&mut items).filter(|item| {
-                        !matches!(item.kind(), "command_argument_sep" | "redirection")
-                    }),
-                );
-            }
-            _ if node.kind().ends_with("redirect")
-                || matches!(node.kind(), "redirection" | "comment") => {}
-            // Anything else is kept as a word, so a shape the checks below
-            // do not know is not a reader's operand.
-            _ => words.push(node),
-        }
-        if !cursor.goto_next_sibling() {
-            break;
-        }
-    }
-    words
-}
-
-/// Programs that read files and print, and never create, change or delete a
-/// file or run another program, given these arguments.
-fn reads_only(program: &str, source: &str, words: &[Node<'_>]) -> bool {
-    match program {
+    let Some(mut words) = super::redirect_args::arguments(command, source) else {
+        return Some(false);
+    };
+    words.extend_from_slice(extra);
+    let reads = match program {
         // These print or ignore every argument: no spelling of one can write,
         // change a variable or run anything.
         "echo" | "true" | "false" => true,
@@ -132,12 +107,12 @@ fn reads_only(program: &str, source: &str, words: &[Node<'_>]) -> bool {
                 && reader_options::GIT_SUBCOMMANDS.contains(&subcommand)
                 && parse(source, rest, &reader_options::GIT).is_some()
         }),
-        "sed" => reader_options::for_program("sed")
-            .and_then(|options| parse(source, words, &options))
+        "sed" => options
+            .and_then(|options| parse(source, &words, &options))
             .is_some_and(|parsed| sed_reads_only(&parsed)),
-        _ => reader_options::for_program(program)
-            .is_some_and(|options| parse(source, words, &options).is_some()),
-    }
+        _ => options.is_some_and(|options| parse(source, &words, &options).is_some()),
+    };
+    Some(reads)
 }
 
 /// `sed` without a script that can write (`w`, `W`) or run a command (`e`).

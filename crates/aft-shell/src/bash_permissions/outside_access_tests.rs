@@ -90,8 +90,7 @@ fn link_sources_are_written_through_the_new_link() {
     for (command, operation) in [
         ("ln /usr/aft-in h", Write),
         ("ln -P /usr/aft-in h", Write),
-        ("ln -s /usr/aft-in s", Write),
-        ("ln -s /usr/aft-in", Write),
+        ("link /usr/aft-in h", Write),
         ("cp -l /usr/aft-in h", Write),
         ("cp -al /usr/aft-in h", Write),
         ("cp --link /usr/aft-in h", Write),
@@ -103,6 +102,21 @@ fn link_sources_are_written_through_the_new_link() {
     ] {
         let found = targets(command, &project_path, &project_path);
         assert_eq!(found, [(source.clone(), operation)], "{command}");
+    }
+    // A symlink stores text; the outside path is checked when the link
+    // is used. A hard-linked inode loses that path identity at creation.
+    for command in ["ln -s /usr/aft-in s", "ln -s /usr/aft-in"] {
+        assert!(targets(command, &project_path, &project_path).is_empty());
+    }
+    let relative = source.strip_prefix("/").unwrap();
+    let prefix = "../".repeat(project_path.components().count() - 1);
+    let relative = format!("{prefix}{}", relative.display());
+    for head in ["ln", "link", "cp -l"] {
+        let command = format!("{head} {relative} hard-link");
+        assert_eq!(
+            targets(&command, &project_path, &project_path),
+            [(source.clone(), Write)]
+        );
     }
 
     // Copying an in-project link without following it makes another link to

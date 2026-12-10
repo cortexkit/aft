@@ -8,6 +8,8 @@ import sys
 import time
 from urllib.parse import quote
 
+from landing_policy import is_delivery_bot
+
 
 DEFAULTS = {
     "base": "main",
@@ -116,6 +118,31 @@ def pull(repo, pr, head):
     if result["head"]["sha"] != head:
         raise ValueError(f"PR head changed since {head} was pinned for admission; not overridable")
     return result
+
+
+def count_post_head_findings(repo, pr, head_ts):
+    endpoint = f"repos/{repo}/pulls/{pr}"
+    comments = pages(f"{endpoint}/comments")
+    reviews = pages(f"{endpoint}/reviews")
+    own_bot = repo.casefold() == "cortexkit/aft"
+    reply_only = {}
+    count = 0
+    # Check every comment in a review, even if it is older than the head.
+    for comment in comments:
+        reply = own_bot and is_delivery_bot(comment.get("user")) and comment.get("in_reply_to_id") is not None
+        review_id = comment.get("pull_request_review_id")
+        if review_id is not None:
+            reply_only[review_id] = reply_only.get(review_id, True) and reply
+        if not reply and comment["created_at"] > head_ts:
+            count += 1
+    for review in reviews:
+        if review["state"] in ("APPROVED", "PENDING") or review["submitted_at"] <= head_ts:
+            continue
+        if (reply_only.get(review.get("id"), False) and review.get("body") == ""
+                and is_delivery_bot(review.get("user"))):
+            continue
+        count += 1
+    return count
 
 
 def check_github_changes(repo, pr, head, ack):
@@ -253,6 +280,8 @@ def main(args):
             check_github_changes(*params)
         elif command == "closing-keywords":
             check_pr_messages(*params)
+        elif command == "post-head-findings":
+            print(count_post_head_findings(*params))
         elif command == "findings":
             return findings_check(*params)
         else:

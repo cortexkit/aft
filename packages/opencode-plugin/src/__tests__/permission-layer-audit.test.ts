@@ -1791,13 +1791,17 @@ describe("GitHub resource mutation permissions", () => {
 
     await expect(
       tools.write.execute({ filePath: "issue://369", content: "must not land" }, sdkCtx),
-    ).rejects.toThrow(/github\.write.*no local file was written/);
+    ).rejects.toThrow(
+      "GitHub comment writes are off. Nothing was posted or written locally. Ask the person to enable GitHub comment writes and reconnect the session.",
+    );
     await expect(
       tools.edit.execute(
         { filePath: "issue://7/comments/1", edits: [{ oldString: "a", newString: "b" }] },
         sdkCtx,
       ),
-    ).rejects.toThrow(/github\.write/);
+    ).rejects.toThrow(
+      "GitHub comment writes are off. Nothing was posted or written locally. Ask the person to enable GitHub comment writes and reconnect the session.",
+    );
 
     expect(calls).toEqual([]);
     expect(askCalls).toEqual([]);

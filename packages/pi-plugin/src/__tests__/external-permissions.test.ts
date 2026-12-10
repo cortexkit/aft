@@ -294,7 +294,7 @@ describe("session-owned bash artifact reads", () => {
           observations[reader.name] = "allowed";
         } catch (error) {
           observations[reader.name] =
-            error instanceof Error && BLOCK_MESSAGE.test(error.message) ? "blocked" : String(error);
+            error instanceof Error && error.message === BLOCK_MESSAGE ? "blocked" : String(error);
         }
         if (observations[reader.name] === "allowed" && scenario === "own") {
           expect(
