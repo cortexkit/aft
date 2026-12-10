@@ -347,7 +347,7 @@ impl BgTaskRegistry {
             terminal_at: Mutex::new(None),
             terminal_published: AtomicBool::new(false),
             terminal_image_cleaned: AtomicBool::new(false),
-            terminal_notification_routed: Mutex::new(false),
+            terminal_notification: Mutex::default(),
             notice_registry: Mutex::new(None),
             exit_marker_probe: Mutex::new(Default::default()),
             poll_artifacts: Default::default(),

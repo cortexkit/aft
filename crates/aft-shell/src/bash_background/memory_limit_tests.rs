@@ -1106,7 +1106,7 @@ fn memory_limit_terminal_accounting_failure_still_samples_and_notifies() {
         .unwrap()
         .insert(id, monitor);
     registry.inner.completions.lock().unwrap().clear();
-    *task.terminal_notification_routed.lock().unwrap() = false;
+    task.terminal_notification.lock().unwrap().routed = false;
 
     // An unwritable metadata destination must not suppress an observed terminal result.
     let original_metadata = std::fs::read(&task.paths.json).unwrap();
