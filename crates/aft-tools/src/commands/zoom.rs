@@ -1391,7 +1391,7 @@ fn split_zoom_symbol_list(raw: &str) -> Vec<String> {
     let Some(raw) = normalize_zoom_symbol_entry(raw) else {
         return Vec::new();
     };
-    split_zoom_symbol_string(&raw)
+    declaration_name::split_symbol_string(&raw)
         .iter()
         .filter_map(|name| normalize_zoom_symbol_entry(name))
         .collect()
@@ -1409,48 +1409,6 @@ fn normalize_zoom_symbol_entry(raw: &str) -> Option<String> {
         .unwrap_or(entry)
         .trim();
     (!entry.is_empty()).then(|| entry.to_string())
-}
-
-fn split_zoom_symbol_string(raw: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    let mut start = None;
-    let (mut parentheses, mut brackets) = (0usize, 0usize);
-    let mut generic = declaration_name::GenericClause::default();
-    let mut chars = raw.char_indices().peekable();
-
-    while let Some((index, ch)) = chars.next() {
-        let nested = parentheses > 0 || brackets > 0;
-        if !nested && generic.consume(ch, chars.peek().map(|&(_, next)| next)) {
-            start.get_or_insert(index);
-            continue;
-        }
-        if !nested && (ch == ',' || ch.is_whitespace()) {
-            if let Some(segment_start) = start.take() {
-                let name = raw[segment_start..index].trim();
-                if !name.is_empty() {
-                    names.push(name.to_string());
-                }
-            }
-            continue;
-        }
-
-        start.get_or_insert(index);
-        match ch {
-            '(' => parentheses += 1,
-            ')' => parentheses = parentheses.saturating_sub(1),
-            '[' => brackets += 1,
-            ']' => brackets = brackets.saturating_sub(1),
-            _ => {}
-        }
-    }
-
-    if let Some(segment_start) = start {
-        let name = raw[segment_start..].trim();
-        if !name.is_empty() {
-            names.push(name.to_string());
-        }
-    }
-    names
 }
 
 fn zoom_batch_symbols(
@@ -2238,20 +2196,36 @@ fn resolve_zoom_symbol(
     if !matches.is_empty() {
         return Ok(matches);
     }
-    let without_generics = without_generics(name);
-    if let Some(stripped) = &without_generics {
+    let stripped_name = without_generics(name);
+    if let Some(stripped) = stripped_name
+        .as_deref()
+        .filter(|stripped| *stripped != name)
+    {
         matches = lookup(stripped)?;
     }
     if !matches.is_empty() {
         return Ok(matches);
     }
 
-    let normalized = without_generics.as_deref().unwrap_or(name);
+    let normalized = stripped_name.as_deref().unwrap_or(name);
     let swift_selector = (lang == Some(LangId::Swift))
         .then(|| swift::split_selector(normalized))
         .flatten();
-    if let Some((base, text)) = swift_selector {
+    if let Some((mut base, text)) = swift_selector {
         matches = lookup(base)?;
+        // Swift supports incomplete parameter text. Retry the selector's
+        // name separately so an open parameter list cannot hide its labels.
+        let stripped_base;
+        if matches.is_empty() {
+            stripped_base = without_generics(base);
+            if let Some(stripped) = stripped_base
+                .as_deref()
+                .filter(|stripped| *stripped != base)
+            {
+                base = stripped;
+                matches = lookup(base)?;
+            }
+        }
         if matches.is_empty() {
             return Ok(matches);
         }
