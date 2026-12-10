@@ -165,7 +165,10 @@ fn semantic_language(path: &[u8]) -> Option<Option<&'static str>> {
     #[cfg(not(unix))]
     let path = Path::new(std::str::from_utf8(path).ok()?);
     let downloaded = super::grammar::downloaded_language(path);
-    (downloaded == Some("luau") || is_semantic_indexed_extension(path)).then_some(downloaded)
+    // SystemVerilog is outlined and zoomed but not embedded for meaning search.
+    (downloaded.is_some_and(|language| language != "systemverilog")
+        || is_semantic_indexed_extension(path))
+    .then_some(downloaded)
 }
 
 fn downloaded_language(path: &[u8]) -> Option<&'static str> {
@@ -2941,6 +2944,8 @@ mod tests {
             assert!(!is_semantic_path(path.as_bytes()));
         }
         assert!(is_semantic_path(b"design.luau"));
+        assert!(is_semantic_path(b"shader.hlsl"));
+        assert!(is_semantic_path(b"common.hlsli"));
     }
     use crate::data_layer::checkout::DataLayer;
     use crate::semantic_index::SemanticIndex;
