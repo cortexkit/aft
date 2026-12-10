@@ -219,6 +219,15 @@ mod tests {
     use super::super::test_support::{inspect_context, route_identity, test_ctx, test_root};
     use super::*;
 
+    fn project_free_admission() -> ManagementAdmission {
+        ManagementAdmission::ProjectFree {
+            workdir: None,
+            legacy_root: None,
+            model_only: false,
+            held_updates: false,
+        }
+    }
+
     async fn project_free_catalog(
         arguments: Value,
         app: &Arc<App>,
@@ -234,12 +243,7 @@ mod tests {
         )
         .unwrap();
         let identity = ManagementIdentity {
-            admission: ManagementAdmission::ProjectFree {
-                workdir: None,
-                legacy_root: None,
-                model_only: false,
-                held_updates: false,
-            },
+            admission: project_free_admission(),
             ..Default::default()
         };
         let (tx, mut rx) = mpsc::channel(1);
@@ -261,6 +265,33 @@ mod tests {
             FrameType::Error => Err(body),
             other => panic!("unexpected reply type {other:?}"),
         }
+    }
+
+    #[test]
+    fn project_free_catalog_refuses_allow_paths_without_resolving_them() {
+        use crate::policy_path::path_probe::{self, Kind};
+
+        let storage = tempfile::tempdir().unwrap();
+        let path = storage.path().join("missing-grant-target");
+        let body = json!({
+            "preset": "worker",
+            "params": {"allow_paths": [{"path": path, "mode": "read"}]}
+        });
+        let error = path_probe::capture(
+            |kind, path| {
+                assert_ne!(kind, Kind::Resolve, "unexpected resolution of {path:?}");
+            },
+            || metadata_catalog(body, &project_free_admission(), &Default::default()),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "plan_param_refused");
+        assert_eq!(error.message, "allow_paths[0]: head_policy_unknown");
+        assert_eq!(
+            error.detail,
+            Some(
+                json!({"param":"allow_paths", "index":0, "path":path, "reason":"head_policy_unknown"})
+            ),
+        );
     }
 
     #[tokio::test]
