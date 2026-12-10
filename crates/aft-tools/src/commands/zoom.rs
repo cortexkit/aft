@@ -1414,10 +1414,16 @@ fn normalize_zoom_symbol_entry(raw: &str) -> Option<String> {
 fn split_zoom_symbol_string(raw: &str) -> Vec<String> {
     let mut names = Vec::new();
     let mut start = None;
-    let (mut parentheses, mut brackets, mut angles) = (0usize, 0usize, 0usize);
+    let (mut parentheses, mut brackets) = (0usize, 0usize);
+    let mut generic = declaration_name::GenericClause::default();
+    let mut chars = raw.char_indices().peekable();
 
-    for (index, ch) in raw.char_indices() {
-        let nested = parentheses > 0 || brackets > 0 || angles > 0;
+    while let Some((index, ch)) = chars.next() {
+        let nested = parentheses > 0 || brackets > 0;
+        if !nested && generic.consume(ch, chars.peek().map(|&(_, next)| next)) {
+            start.get_or_insert(index);
+            continue;
+        }
         if !nested && (ch == ',' || ch.is_whitespace()) {
             if let Some(segment_start) = start.take() {
                 let name = raw[segment_start..index].trim();
@@ -1434,8 +1440,6 @@ fn split_zoom_symbol_string(raw: &str) -> Vec<String> {
             ')' => parentheses = parentheses.saturating_sub(1),
             '[' => brackets += 1,
             ']' => brackets = brackets.saturating_sub(1),
-            '<' => angles += 1,
-            '>' => angles = angles.saturating_sub(1),
             _ => {}
         }
     }
