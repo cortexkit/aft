@@ -1,7 +1,8 @@
-//! A checkout's one earlier graph, copied out of the family while its
-//! source snapshot is leased. Queries only read graphs installed in the
+//! A checkout's one earlier graph, projected or linked from the family
+//! while its source snapshot is leased. Queries only read graphs installed in the
 //! family, where the normal snapshot lease protects them.
 
+use super::fold::GraphProjection;
 use super::refresh::RefreshWork;
 use super::*;
 use crate::data_layer::content;
@@ -60,24 +61,46 @@ impl Slot {
     }
 
     fn replace(&self, family: &Family, published: &Published) -> Result<(), DataError> {
+        self.replace_with(family, published, |source, target| {
+            fs::hard_link(source, target)
+        })
+    }
+
+    fn replace_with(
+        &self,
+        family: &Family,
+        published: &Published,
+        link: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    ) -> Result<(), DataError> {
         self.remove().map_err(DataError::store)?;
         fs::create_dir(&self.pending).map_err(DataError::store)?;
         let result = (|| {
             let graph = self.pending.join(GRAPH);
-            let mut writer = SegmentWriter::create(
-                &graph,
-                SegmentMeta {
-                    family: family.id(),
-                    segment: SegmentId::new(0),
-                    incarnation: WriterIncarnation::new(published._snapshot.generation().get()),
-                    created_unix_ms: 0,
-                },
-            )
-            .map_err(DataError::store)?;
-            Checkout::project_graph(published, &mut writer)?;
-            let summary = writer.finish().map_err(DataError::store)?;
-            write_manifest(&self.pending, &published.state, summary.len)
+            let projection = GraphProjection::load(published)?;
+            let linked = projection.exact_source().and_then(|source| {
+                let entry = published._snapshot.manifest().segment(source.id())?;
+                // The snapshot pins the immutable source until this link
+                // exists. Reclamation can then unlink either name alone.
+                link(source.path(), &graph).ok()?;
+                Some(entry.len)
+            });
+            let len = if let Some(len) = linked {
+                len
+            } else {
+                let mut writer = SegmentWriter::create(
+                    &graph,
+                    SegmentMeta {
+                        family: family.id(),
+                        segment: SegmentId::new(0),
+                        incarnation: WriterIncarnation::new(published._snapshot.generation().get()),
+                        created_unix_ms: 0,
+                    },
+                )
                 .map_err(DataError::store)?;
+                projection.write(&mut writer).map_err(DataError::store)?;
+                writer.finish().map_err(DataError::store)?.len
+            };
+            write_manifest(&self.pending, &published.state, len).map_err(DataError::store)?;
             fs::rename(&self.pending, &self.dir).map_err(DataError::store)
         })();
         if result.is_err() {
