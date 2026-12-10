@@ -19,6 +19,7 @@ mod bracket_command_tests;
 mod comparison_word;
 #[cfg(test)]
 mod comparison_word_tests;
+mod copy_options;
 mod created_links;
 mod executable_case;
 mod function_scope;
@@ -75,6 +76,8 @@ mod review_twenty_four_precision_tests;
 mod review_twenty_four_tests;
 #[cfg(test)]
 mod review_twenty_one_tests;
+#[cfg(test)]
+mod review_twenty_seven_tests;
 #[cfg(test)]
 mod review_twenty_six_tests;
 #[cfg(test)]

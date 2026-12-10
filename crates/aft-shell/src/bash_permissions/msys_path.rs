@@ -118,6 +118,71 @@ pub(super) fn leaves_root(path: &Path) -> bool {
     climbs_above_root(path)
 }
 
+/// `relative` joined to the folder `cwd`. On Windows a `\\?\C:\` folder
+/// (the scan's working folder comes from `canonicalize`) loses that prefix
+/// first: Rust folds `.` and `..` in a path pushed onto such a folder, as
+/// text, which would hide a junction that `..` climbs out of (see
+/// [`readings_differ`]).
+pub(super) fn join(cwd: &Path, relative: &Path) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        let text = cwd.to_string_lossy();
+        if let Some(rest) = text
+            .strip_prefix(r"\\?\")
+            .filter(|rest| rest.as_bytes().get(1) == Some(&b':'))
+        {
+            return Path::new(rest).join(relative);
+        }
+    }
+    cwd.join(relative)
+}
+
+/// Whether Windows and Git Bash may open `path` (absolute, as joined) at
+/// different places. Windows folds `..` against the text before it opens
+/// a path (`jout\..\w` is the `w` next to `jout`), and so does the scan's
+/// first lookup, while Git Bash follows a junction or symlink before it
+/// applies `..` (the `w` next to the folder `jout` leads to). Where the two
+/// readings differ, which one a command gets depends on the program, so
+/// the path is unknown. Always false on other systems.
+pub(super) fn readings_differ(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use super::path_resolution::{resolve, same_path};
+        use crate::windows_path::normalize_windows_path;
+        // One separator, so a `..` after a `/` is a component, and no `\\?\`
+        // prefix (the scan's working folder has one), below which Windows
+        // reads `/` as part of a name and `..` as written.
+        let text = path.to_string_lossy().replace('/', "\\");
+        let path = match text.strip_prefix(r"\\?\") {
+            Some(rest) if rest.as_bytes().get(1) == Some(&b':') => std::path::PathBuf::from(rest),
+            _ => std::path::PathBuf::from(&text),
+        };
+        if !path.is_absolute()
+            || !path
+                .components()
+                .any(|component| component == std::path::Component::ParentDir)
+        {
+            return false;
+        }
+        match (
+            resolve(&path, false),
+            resolve(&super::normalize_path(&path), false),
+        ) {
+            (Some(physical), Some(lexical)) => !same_path(
+                &normalize_windows_path(&physical),
+                &normalize_windows_path(&lexical),
+            ),
+            (None, None) => false,
+            _ => true,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 fn climbs_above_root(path: &Path) -> bool {
     use std::path::Component;
     let mut depth = 0usize;
@@ -178,5 +243,66 @@ mod tests {
         assert!(!climbs_above_root(Path::new("/c/../x")));
         assert!(!climbs_above_root(Path::new("/a/b/../x")));
         assert!(!climbs_above_root(Path::new("/a/./x")));
+    }
+
+    /// Git Bash follows a junction before `..` (bash wrote
+    /// `workspace\other\w` for `jout/../w` on the build server), Windows and
+    /// the scan's first lookup fold `..` first (`project\w`).
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_before_dot_dot_is_unknown() {
+        use crate::bash_permissions::review_twenty_four_tests::{reads_inside, unknown_cwd};
+        let scratch = std::env::current_dir()
+            .unwrap()
+            .join("target/bash-review-27-windows");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let temp = tempfile::tempdir_in(scratch).unwrap();
+        let base = crate::windows_path::normalize_windows_path(
+            &std::fs::canonicalize(temp.path()).unwrap(),
+        );
+        let project = base.join("workspace").join("project");
+        let inner = project.join("sub").join("inner");
+        let deep = base.join("workspace").join("other").join("deep");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(project.join("rc"), "").unwrap();
+        for (name, target) in [("jout", &deep), ("deep2", &inner)] {
+            let status = std::process::Command::new("cmd")
+                .arg("/c")
+                .arg("mklink")
+                .arg("/J")
+                .arg(project.join(name))
+                .arg(target)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J {name}");
+        }
+        let joined = super::join(
+            &std::fs::canonicalize(&project).unwrap(),
+            Path::new("jout/../w"),
+        );
+        let found = format!(
+            "{}: differ={} physical={:?} lexical={:?}",
+            joined.display(),
+            super::readings_differ(&joined),
+            super::super::path_resolution::resolve(&joined, false),
+            super::super::path_resolution::resolve(&super::super::normalize_path(&joined), false),
+        );
+        let scan = |line: &str| {
+            crate::bash_permissions::scan::scan_with_project_root(line, &project, &project)
+        };
+        for line in [
+            "echo x > jout/../w",
+            "cp rc jout/../",
+            "rm -r jout/../deep",
+            "echo x > deep2/../../w",
+        ] {
+            let asks = scan(line);
+            assert!(unknown_cwd(&asks), "{line:?}: {asks:?}; {found}");
+        }
+        // No `..` after the junction: both readings agree.
+        let asks = scan("echo x > deep2/w");
+        assert!(reads_inside(&asks), "{asks:?}");
     }
 }

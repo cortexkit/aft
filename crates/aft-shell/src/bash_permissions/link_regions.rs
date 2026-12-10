@@ -12,6 +12,33 @@ use std::path::{Path, PathBuf};
 
 use super::path_resolution::Region;
 
+/// Commands that can create symlinks (see `created_links`).
+pub(super) const LINK_COMMANDS: &[&str] = &[
+    "ln",
+    "link",
+    "cp",
+    "mv",
+    "tar",
+    "bsdtar",
+    "gtar",
+    "unzip",
+    "7z",
+    "7za",
+    "7zr",
+    "7zz",
+    "git",
+    "rsync",
+    "cmake",
+    "cpio",
+    "pax",
+    "ditto",
+    "unar",
+    "jar",
+    "patch",
+    "rename",
+    "rename.ul",
+];
+
 /// The folders below which `head args…`, run in `cwd`, may create
 /// symlinks: empty for a command that makes none, `None` for anywhere (the
 /// folder can't be told).
@@ -28,12 +55,14 @@ pub(super) fn regions(head: &str, args: &[&str], cwd: Option<&Path>) -> Option<V
         "unzip" => below(in_option_folder(&words, "-d", cwd)),
         "7z" | "7za" | "7zr" | "7zz" => below(seven_zip(&words, cwd)),
         "git" => below(git(&words, cwd)),
-        "rsync" => copy(&words, cwd, true),
-        "cp" if copies_links(&words) => copy(&words, cwd, false),
-        "mv" if moves_folder(&words, cwd) => copy(&words, cwd, false),
+        "rsync" | "cp" | "mv" => copy(head, &words, cwd),
         "cmake" => cmake(&words, cwd),
         // Archivers and copiers the scan doesn't read the options of.
         "cpio" | "pax" | "ditto" | "unar" => None,
+        // `patch` makes the symlinks a git diff adds (mode 120000), and
+        // `rename` moves names, links the line made among them, to names
+        // computed from its words.
+        "patch" | "rename" | "rename.ul" => None,
         "jar"
             if words
                 .first()
@@ -70,22 +99,46 @@ fn folder(text: &str, cwd: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// The region of a copy or move: its destination, and the destination
-/// itself when a source may be a symlink, which lands there as a link.
-fn copy(words: &[Option<String>], cwd: Option<&Path>, remote: bool) -> Option<Vec<Region>> {
-    let roots = destination(words, cwd, remote)?;
-    let operands: Vec<&Option<String>> = words
-        .iter()
-        .filter(|word| word.as_deref().is_none_or(|word| !word.starts_with('-')))
-        .collect();
-    let sources = match operands.split_last() {
-        Some((_, sources)) => sources,
-        None => &[][..],
+/// itself when a source may be a symlink, which lands there as a link. A
+/// `cp` that copies neither folders nor links, and an `mv` of neither,
+/// makes none. Every way the tools read the words counts (see
+/// `copy_options`); `None` when the scan can't read them.
+fn copy(program: &str, words: &[Option<String>], cwd: Option<&Path>) -> Option<Vec<Region>> {
+    let readings = super::copy_options::readings(program, words)?;
+    let makes_links = match program {
+        "cp" => readings.iter().any(copies_links),
+        "mv" => readings.iter().any(|reading| moves_folder(reading, cwd)),
+        _ => true,
     };
-    let itself = sources.iter().any(|source| match source.as_deref() {
-        Some(source) => super::created_links::may_be_symlink(source, cwd),
-        None => true,
-    });
-    Some(roots.into_iter().map(|root| (root, itself)).collect())
+    if !makes_links {
+        return Some(Vec::new());
+    }
+    let mut regions: Vec<Region> = Vec::new();
+    for reading in &readings {
+        // Without operands nothing is copied.
+        let Some((destination, sources)) = reading.split() else {
+            continue;
+        };
+        let destination = destination.as_deref()?;
+        // An rsync `host:path` destination isn't local.
+        if program == "rsync"
+            && destination
+                .split_once(':')
+                .is_some_and(|(host, _)| !host.contains('/'))
+        {
+            continue;
+        }
+        let root = folder(destination, cwd)?;
+        let itself = sources.iter().any(|source| match source.as_deref() {
+            Some(source) => super::created_links::may_be_symlink(source, cwd),
+            None => true,
+        });
+        match regions.iter_mut().find(|(known, _)| *known == root) {
+            Some(region) => region.1 |= itself,
+            None => regions.push((root, itself)),
+        }
+    }
+    Some(regions)
 }
 
 fn tar(words: &[Option<String>], cwd: Option<&Path>) -> Option<Vec<PathBuf>> {
@@ -241,41 +294,23 @@ fn repository_root(dir: &Path) -> PathBuf {
 /// Whether `cp` copies folders (`-r`, `-R`, `-a`), which keeps the
 /// symlinks inside them, or copies a symlink as a link (`-P`, `-d`,
 /// `--no-dereference`, `-a`).
-fn copies_links(words: &[Option<String>]) -> bool {
-    words
-        .iter()
-        .flatten()
-        .take_while(|word| word.as_str() != "--")
-        .any(|word| {
-            if matches!(
-                word.as_str(),
-                "--recursive" | "--archive" | "--no-dereference"
-            ) {
-                return true;
-            }
-            let Some(flags) = word
-                .strip_prefix('-')
-                .filter(|flags| !flags.starts_with('-'))
-            else {
-                return false;
-            };
-            // The rest of a cluster after `-S` (suffix) or `-t` (folder) is
-            // that option's value.
-            flags
-                .chars()
-                .take_while(|flag| !matches!(flag, 'S' | 't'))
-                .any(|flag| matches!(flag, 'r' | 'R' | 'a' | 'P' | 'd'))
-        })
+fn copies_links(reading: &super::copy_options::Reading) -> bool {
+    reading.has(&[
+        "-r",
+        "-R",
+        "-a",
+        "-P",
+        "-d",
+        "--recursive",
+        "--archive",
+        "--no-dereference",
+    ])
 }
 
 /// Whether `mv` moves a folder or a symlink, whose relative links lead
 /// elsewhere from their new place.
-fn moves_folder(words: &[Option<String>], cwd: Option<&Path>) -> bool {
-    let operands: Vec<&Option<String>> = words
-        .iter()
-        .filter(|word| word.as_deref().is_none_or(|word| !word.starts_with('-')))
-        .collect();
-    let Some((_, sources)) = operands.split_last() else {
+fn moves_folder(reading: &super::copy_options::Reading, cwd: Option<&Path>) -> bool {
+    let Some((_, sources)) = reading.split() else {
         return false;
     };
     // A source with an expansion is a path the scan doesn't follow, as
@@ -292,34 +327,4 @@ fn moves_folder(words: &[Option<String>], cwd: Option<&Path>) -> bool {
                 .symlink_metadata()
                 .is_ok_and(|metadata| metadata.is_dir())
     })
-}
-
-/// The destination of a copy: `-t dir` or the last operand. `remote` allows
-/// an rsync `host:path` destination, which isn't local.
-fn destination(words: &[Option<String>], cwd: Option<&Path>, remote: bool) -> Option<Vec<PathBuf>> {
-    let mut words_iter = words.iter();
-    while let Some(word) = words_iter.next() {
-        match word.as_deref() {
-            Some("-t" | "--target-directory") => {
-                return Some(vec![folder(words_iter.next()?.as_deref()?, cwd)?]);
-            }
-            Some(word) if word.starts_with("--target-directory=") => {
-                return Some(vec![folder(&word["--target-directory=".len()..], cwd)?]);
-            }
-            _ => {}
-        }
-    }
-    let last = words
-        .iter()
-        .rev()
-        .find(|word| word.as_deref().is_none_or(|word| !word.starts_with('-')))?
-        .as_deref()?;
-    if remote
-        && last
-            .split_once(':')
-            .is_some_and(|(host, _)| !host.contains('/'))
-    {
-        return Some(Vec::new());
-    }
-    Some(vec![folder(last, cwd)?])
 }
