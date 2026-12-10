@@ -1764,6 +1764,10 @@ fn run_with_timeout<T: Send + 'static>(
     probe: Option<Arc<Probe>>,
     work: impl FnOnce(PathBuf) -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
+    #[cfg(all(test, unix))]
+    let limiter = regression_tests::NEXT_CALL_LIMITER
+        .take()
+        .unwrap_or(limiter);
     let _reading = reading_path(path);
     if let Some(error) = prior_failure() {
         return Err(error);
