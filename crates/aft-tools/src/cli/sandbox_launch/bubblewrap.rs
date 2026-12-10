@@ -220,6 +220,13 @@ struct InnerProfile {
     listing_dirs: Vec<PathBuf>,
 }
 
+#[derive(Deserialize, Serialize)]
+struct InnerLaunch {
+    #[serde(flatten)]
+    inner: InnerProfile,
+    signals: handoff::PayloadSignals,
+}
+
 impl InnerProfile {
     fn mount_report(&self) -> String {
         let backend = if self.profile.mode == SandboxMode::Strict {
@@ -310,10 +317,7 @@ fn exec_bwrap(args: &LaunchArgs, mut profile: SandboxProfile) -> Result<(), Sand
         Snapshot::take(&profile, &executable).map_err(SandboxLaunchError::unavailable)?;
     let inner = prepare_inner(profile, &snapshot);
     let handoff = handoff::Handoff::new().map_err(unavailable)?;
-    let mut profile_fd = memfd(c"aft-bwrap-profile").map_err(unavailable)?;
-    serde_json::to_writer(&mut profile_fd, &inner)
-        .map_err(|error| SandboxLaunchError::unavailable(error.to_string()))?;
-    profile_fd.rewind().map_err(unavailable)?;
+    let profile_fd = write_inner_launch(inner, handoff.payload_signals())?;
 
     let mut command = bwrap_command(Path::new(BWRAP));
     let (_mount_args, _empty_files) = append_mounts(&mut command, snapshot).map_err(unavailable)?;
@@ -330,8 +334,19 @@ fn exec_bwrap(args: &LaunchArgs, mut profile: SandboxProfile) -> Result<(), Sand
         .arg(handoff::INNER_FD.to_string())
         .arg("--")
         .args(&args.command);
-    let status = handoff.supervise(&mut command)?;
-    handoff::exit_with_status(status)
+    handoff.supervise(&mut command)
+}
+
+fn write_inner_launch(
+    inner: InnerProfile,
+    signals: handoff::PayloadSignals,
+) -> Result<File, SandboxLaunchError> {
+    let unavailable = |error: io::Error| SandboxLaunchError::unavailable(error.to_string());
+    let mut fd = memfd(c"aft-bwrap-profile").map_err(unavailable)?;
+    serde_json::to_writer(&mut fd, &InnerLaunch { inner, signals })
+        .map_err(|error| SandboxLaunchError::unavailable(error.to_string()))?;
+    fd.rewind().map_err(unavailable)?;
+    Ok(fd)
 }
 
 fn append_mounts(command: &mut Command, snapshot: Snapshot) -> io::Result<(File, Vec<File>)> {
@@ -420,7 +435,7 @@ pub(super) fn apply_inner(args: &LaunchArgs) -> Result<(), SandboxLaunchError> {
         .ok_or_else(|| {
             SandboxLaunchError::unavailable("--bwrap-inner needs its setup descriptor")
         })?;
-    let inner: InnerProfile =
+    let InnerLaunch { inner, signals } =
         read_profile(fd).map_err(|error| SandboxLaunchError::unavailable(error.to_string()))?;
     let profile = &inner.profile;
     let applied = landlock_backend::apply(profile, &inner.listing_dirs, &[]).map_err(|error| {
@@ -436,10 +451,17 @@ pub(super) fn apply_inner(args: &LaunchArgs) -> Result<(), SandboxLaunchError> {
         );
     }
     eprintln!("{}", inner.mount_report());
+    seal_failure_fd(failure_fd).map_err(SandboxLaunchError::unavailable)?;
+    // A terminal interrupt after acknowledgement is a payload exit, not a
+    // sandbox setup failure. Keep the ignores until setup has been reported.
     super::write_marker_fd(failure_fd, handoff::COMPLETE).map_err(|error| {
         SandboxLaunchError::unavailable(format!("cannot acknowledge bubblewrap setup: {error}"))
     })?;
-    seal_failure_fd(failure_fd).map_err(SandboxLaunchError::unavailable)
+    signals.restore().map_err(|error| {
+        SandboxLaunchError::unavailable(format!(
+            "cannot restore payload signal dispositions: {error}"
+        ))
+    })
 }
 
 pub(super) fn mark_inner_failure(fd: i32) -> io::Result<()> {
