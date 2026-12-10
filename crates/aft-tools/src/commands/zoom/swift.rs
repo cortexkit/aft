@@ -9,49 +9,57 @@ pub(super) struct Arguments<'a> {
     canonical: bool,
 }
 
-pub(super) fn split_selector(query: &str) -> Option<(&str, Arguments<'_>)> {
+pub(super) fn split_selector(query: &str) -> Option<(&str, &str)> {
     let (name, arguments) = query.split_once('(')?;
     let name = name.trim_end();
-    if name.is_empty() {
-        return None;
+    (!name.is_empty()).then_some((name, arguments))
+}
+
+pub(super) fn signature_prefix(arguments: &str) -> Option<&str> {
+    if let Some(closed) = arguments.strip_suffix(')') {
+        // A closed selector specifies external labels, not declaration text.
+        if closed.trim().is_empty()
+            || closed.trim_end().strip_suffix(':').is_some_and(|labels| {
+                labels
+                    .split(':')
+                    .all(|label| selector_label(label).is_some())
+            })
+        {
+            return None;
+        }
     }
+    (!arguments.trim().is_empty()).then(|| arguments.trim_start())
+}
+
+pub(super) fn parse_selector<'a>(name: &str, arguments: &'a str) -> Option<Arguments<'a>> {
     let arguments = arguments.trim_end();
     let closed = arguments.strip_suffix(')');
     let compact = closed.unwrap_or(arguments).trim_end();
     if closed.is_some() && compact.is_empty() {
-        return Some((
-            name,
-            Arguments {
-                labels: Vec::new(),
-                closed: true,
-                canonical: true,
-            },
-        ));
+        return Some(Arguments {
+            labels: Vec::new(),
+            closed: true,
+            canonical: true,
+        });
     }
     // Handle both canonical selectors and hybrids such as `(_ request:forRetry:)`.
     if let Some(compact) = compact.strip_suffix(':') {
         let fields = || compact.split(':');
         if let Some(labels) = fields().map(|text| external_label(text, false)).collect() {
-            return Some((
-                name,
-                Arguments {
-                    labels,
-                    closed: closed.is_some(),
-                    canonical: fields().all(|text| selector_label(text).is_some()),
-                },
-            ));
+            return Some(Arguments {
+                labels,
+                closed: closed.is_some(),
+                canonical: fields().all(|text| selector_label(text).is_some()),
+            });
         }
     }
     let subscript = name.rsplit(['.', ':']).next() == Some("subscript");
     let (labels, closed) = declaration_labels(arguments, subscript)?;
-    Some((
-        name,
-        Arguments {
-            labels,
-            closed,
-            canonical: false,
-        },
-    ))
+    Some(Arguments {
+        labels,
+        closed,
+        canonical: false,
+    })
 }
 
 fn selector_label(text: &str) -> Option<&str> {
@@ -181,7 +189,7 @@ fn declaration_labels(arguments: &str, subscript: bool) -> Option<(Vec<&str>, bo
     }
     // An incomplete signature such as `perform(task` can still name a label.
     if let Some(partial) = field.map(|start| &arguments[start..]) {
-        labels.extend(external_label(partial, false));
+        labels.extend(external_label(partial, subscript));
     }
     Some((labels, false))
 }
@@ -221,6 +229,20 @@ fn keyword(declaration: Node<'_>) -> Option<Node<'_>> {
     result
 }
 
+pub(super) fn matches_signature_prefix(source: &str, declaration: Node<'_>, prefix: &str) -> bool {
+    let mut cursor = declaration.walk();
+    let mut children = declaration.children(&mut cursor);
+    let Some(open) = children.find(|node| node.kind() == "(") else {
+        return false;
+    };
+    let Some(close) = children.find(|node| node.kind() == ")") else {
+        return false;
+    };
+    source[open.end_byte()..close.end_byte()]
+        .trim_start()
+        .starts_with(prefix)
+}
+
 impl Arguments<'_> {
     pub(super) fn allows_base_fallback(&self) -> bool {
         self.closed && !self.canonical
@@ -254,12 +276,25 @@ impl Arguments<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::split_selector;
+    use super::{parse_selector, split_selector};
 
     fn assert_closed_labels(query: &str, expected: &[&str]) {
-        let (_, arguments) = split_selector(query).unwrap_or_else(|| panic!("{query}"));
+        let (name, text) = split_selector(query).unwrap_or_else(|| panic!("{query}"));
+        let arguments = parse_selector(name, text).unwrap_or_else(|| panic!("{query}"));
         assert_eq!(arguments.labels, expected, "{query}");
         assert!(arguments.closed, "{query}");
+    }
+
+    #[test]
+    fn zoom_swift_partial_subscript_uses_declaration_labels() {
+        for (text, labels) in [
+            ("index", vec!["_"]),
+            ("row row: Int, column", vec!["row", "_"]),
+        ] {
+            let arguments = parse_selector("Grid::subscript", text).unwrap();
+            assert_eq!(arguments.labels, labels, "{text}");
+            assert!(!arguments.closed, "{text}");
+        }
     }
 
     #[test]

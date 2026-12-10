@@ -108,6 +108,12 @@ fn outline_zoom_selects_swift_subscripts_by_argument_label() {
     let mut aft = AftProcess::spawn();
     for (selector, declaration) in [
         ("Grid.subscript(_:)", "subscript(index: Int)"),
+        ("Grid.subscript(index", "subscript(index: Int)"),
+        ("Grid.subscript(index:", "subscript(index: Int)"),
+        (
+            "Grid::subscript(row",
+            "subscript(row row: Int, column: Int)",
+        ),
         (
             "Grid.subscript(row:_:)",
             "subscript(row row: Int, column: Int)",

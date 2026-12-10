@@ -57,3 +57,8 @@ struct Transport {
 struct DataResponse {
     func _response<Serializer>(queue: String, using serializer: Serializer) {}
 }
+
+struct InitializerExample {
+    init(using value: Int) {}
+    init(using value: String) {}
+}
