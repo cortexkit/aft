@@ -373,8 +373,9 @@ fn permissions_program_table_is_optional_for_readonly_listing() {
     assert_eq!(found[2]["id"], id);
     assert_eq!(
         found[2]["holder"],
-        json!({"kind": "agent", "agent_id": "agent-alf"})
+        json!({"kind": "project", "project_root": dir.path()})
     );
+    assert!(found[2].get("agent_id").is_none());
     assert!(found[2].get("ends_with_holder").is_none());
 }
 

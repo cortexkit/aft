@@ -82,7 +82,7 @@ impl AlwaysPrograms {
             .to_str()
             .filter(|s| Self::path_is_representable(s))?
             .to_owned();
-        // The wire order is the order of the strings, not of path components.
+        // Cingulate sorts programs by their path strings, not their components.
         let mut programs = paths_for_offer(programs.iter())?;
         programs.sort_unstable();
         let worktrees = super::host_lane_bounds::registered_worktrees(root)

@@ -78,8 +78,8 @@ pub(super) fn analyze_card(
     // old authority bound as well until the active configuration catches up.
     if tiers
         .iter()
-        .map(|t| &t.doc)
-        .ne(current.iter().map(|t| &t.doc))
+        .map(|t| (&t.tier, &t.doc))
+        .ne(current.iter().map(|t| (&t.tier, &t.doc)))
         && analyze(&tiers)? != result
     {
         return None;

@@ -270,26 +270,85 @@ async fn sandbox_escape_always_resend_uses_live_member_and_never_rebuilds_after_
 }
 
 #[cfg(unix)]
+struct ObservedFake {
+    transport: SharedFake,
+    awaiting: Arc<tokio::sync::Notify>,
+    answered: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(unix)]
+impl ConsentTransport for ObservedFake {
+    fn sandbox_escape_always(&self) -> Pin<Box<dyn Future<Output = bool> + Send>> {
+        self.transport.sandbox_escape_always()
+    }
+
+    fn call(&self, call: ConsentCall) -> ConsentFuture {
+        let is_await = call.method == "consent.await";
+        let reply = self.transport.call(call);
+        let awaiting = self.awaiting.clone();
+        let answered = self.answered.clone();
+        Box::pin(async move {
+            if is_await {
+                awaiting.notify_one();
+            }
+            let record = reply.await?;
+            if is_await && record["state"] == "answered" {
+                answered.notify_one();
+            }
+            Ok(record)
+        })
+    }
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn sandbox_escape_always_two_observers_wait_for_one_save_even_when_it_fails() {
     use aft_engine::test_bridge::display_data::late_result_bus;
+    use rusqlite::functions::FunctionFlags;
+    use std::sync::atomic::AtomicUsize;
+
     let _lock = CONSENT_TEST_LOCK.lock().await;
     for fail_save in [false, true] {
         let f = fixture(FakeCingulate::up());
         f.fake.state.lock().unwrap().sandbox_escape_always = true;
+        let awaiting = Arc::new(tokio::sync::Notify::new());
+        let answered = Arc::new(tokio::sync::Notify::new());
+        install_test_transport(Some(Arc::new(ObservedFake {
+            transport: SharedFake(f.fake.clone()),
+            awaiting: awaiting.clone(),
+            answered: answered.clone(),
+        })));
         let identity = head(&f);
         let gate = f.ctx.app().grant_revoke_gate().clone();
         let _running = gate.start_for_test();
         gate.drain_for_test();
         let worktree = add_worktree(&identity.project_root.canonicalize().unwrap());
         let db = f.ctx.db().unwrap();
-        if fail_save {
-            db.lock().unwrap().execute_batch("CREATE TRIGGER refuse_test_save BEFORE INSERT ON program_grants BEGIN SELECT RAISE(FAIL, 'save failed'); END;").unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        {
+            let counted = attempts.clone();
+            let conn = db.lock().unwrap();
+            conn.create_scalar_function(
+                "count_test_save",
+                0,
+                FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_INNOCUOUS,
+                move |_| {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    Ok(0)
+                },
+            )
+            .unwrap();
+            let fault = if fail_save {
+                "SELECT RAISE(FAIL, 'save failed');"
+            } else {
+                ""
+            };
+            conn.execute_batch(&format!("CREATE TRIGGER count_test_save BEFORE INSERT ON program_grants BEGIN SELECT count_test_save(); {fault} END;")).unwrap();
         }
         let _attached = late_result_bus::readers::TestAttachment::new("el_1", true);
         let (first, args, grant_id) = analyzed_plan(&f, &identity);
         let call = held_call(&f, &identity, args.clone());
-        let launched = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let launched = Arc::new(AtomicUsize::new(0));
         let running = tokio::spawn({
             let db = db.clone();
             let launched = launched.clone();
@@ -325,7 +384,9 @@ async fn sandbox_escape_always_two_observers_wait_for_one_save_even_when_it_fail
             json!([worktree])
         );
         let key = filed["sandbox_escape"]["call_key"].as_str().unwrap();
-        wait_for_method(&f.fake, "consent.await").await;
+        tokio::time::timeout(Duration::from_secs(5), awaiting.notified())
+            .await
+            .expect("requester should start its await");
         std::fs::remove_file(worktree.join(".git")).unwrap();
         let pause = db.lock().unwrap();
         let mut record = answer(&filed, "answered", Some("always_programs"));
@@ -340,6 +401,9 @@ async fn sandbox_escape_always_two_observers_wait_for_one_save_even_when_it_fail
             .await
         });
         wait_for_method(&f.fake, "consent.get").await;
+        tokio::time::timeout(Duration::from_secs(5), answered.notified())
+            .await
+            .expect("requester should receive the same answer");
         assert!(
             !wake.is_finished(),
             "the bus receipt waits for the save attempt"
@@ -359,6 +423,7 @@ async fn sandbox_escape_always_two_observers_wait_for_one_save_even_when_it_fail
             .0;
         assert!(done.success, "{done:?}");
         assert_eq!(launched.load(Ordering::SeqCst), 1);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
         {
             let conn = db.lock().unwrap();
             let rows = crate::db::program_grants::list(&conn, None).unwrap();
@@ -373,6 +438,7 @@ async fn sandbox_escape_always_two_observers_wait_for_one_save_even_when_it_fail
         )
         .await
         .unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
         assert!(crate::db::program_grants::list(&db.lock().unwrap(), None)
             .unwrap()
             .is_empty());
@@ -387,5 +453,5 @@ async fn wait_for_method(fake: &FakeCingulate, method: &str) {
         }
     })
     .await
-    .expect("requester method should be called");
+    .unwrap_or_else(|_| panic!("expected a call to {method}"));
 }
