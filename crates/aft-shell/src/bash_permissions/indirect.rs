@@ -165,6 +165,41 @@ impl Delegation {
         self.argv(args, same_directory)
     }
 
+    /// Direct launchers run an executable, not shell syntax or a builtin.
+    /// Reject heads a shell reparse could interpret as control flow or a
+    /// directory-change builtin that the scanner skips for shell rules.
+    fn executable_argv(&mut self, args: Words<'_>, same_directory: bool) -> Known<()> {
+        let target = word(args, 0)?;
+        if target.is_empty()
+            || target.starts_with('-')
+            || matches!(
+                target,
+                "cd" | "pushd"
+                    | "popd"
+                    | "if"
+                    | "then"
+                    | "else"
+                    | "elif"
+                    | "fi"
+                    | "for"
+                    | "while"
+                    | "until"
+                    | "do"
+                    | "done"
+                    | "case"
+                    | "in"
+                    | "esac"
+                    | "function"
+                    | "select"
+                    | "coproc"
+                    | "exec"
+            )
+        {
+            return Err(());
+        }
+        self.argv(args, same_directory)
+    }
+
     fn mark_remote(&mut self) {
         if let Some(script) = self.scripts.last_mut() {
             script.remote = true;
@@ -208,8 +243,12 @@ pub(super) fn inspect(
     // macOS ships executable wrappers for some shell builtins. Match those
     // by basename too, so using an explicit path does not change the model.
     let basename = program_name(basename(&head), names);
-    let Some(name) = launcher_name(&basename) else {
-        return result;
+    let name = match head.as_str() {
+        "exec" => "exec", // An explicit path is not the builtin.
+        _ => match launcher_name(&basename) {
+            Some(name) => name,
+            None => return result,
+        },
     };
     let mut args: Vec<_> = raw[1..]
         .iter()
@@ -230,6 +269,7 @@ fn inspect_launcher(
     time_keyword: bool,
 ) -> Known<()> {
     match name {
+        "exec" => return result.executable_argv(args, true),
         "command" => {
             let target = word(args, 0)?;
             return if target == "-v" {

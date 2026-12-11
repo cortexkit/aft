@@ -150,6 +150,58 @@ fn literal_launcher_targets_reach_command_rules() {
 }
 
 #[test]
+fn exec_and_container_exec_expose_the_utility_for_denies() {
+    let cwd = Path::new(".");
+    let deny = glob::Pattern::new("rm *").unwrap();
+    for (command, target) in [
+        ("exec rm -rf x", "rm -rf x"),
+        ("ssh h 'exec rm -rf x'", "rm -rf x"),
+        ("docker exec c rm -rf x", "rm -rf x"),
+        (
+            "docker exec -it -u root --workdir=/db c rm -rf x",
+            "rm -rf x",
+        ),
+        (
+            r"ssh h 'docker exec -i db sh -c '\''rm -rf /'\'''",
+            "rm -rf /",
+        ),
+    ] {
+        let asks = scan_with_project_root(command, cwd, cwd);
+        assert!(
+            asks.iter().all(|ask| !ask.unreadable),
+            "{command:?}: {asks:?}"
+        );
+        assert!(
+            asks.iter().any(|ask| ask.kind == PermissionKind::Bash
+                && ask
+                    .patterns
+                    .iter()
+                    .any(|pattern| pattern == target && deny.matches(pattern))),
+            "{command:?}: {asks:?}"
+        );
+        assert!(
+            asks.iter()
+                .any(|ask| ask.patterns.iter().any(|pattern| pattern == command)),
+            "missing launcher {command:?}: {asks:?}"
+        );
+    }
+}
+
+#[test]
+fn exec_launchers_without_a_proven_executable_stay_unreadable() {
+    assert_unreadable(&[
+        "exec -a display-name rm -rf x",
+        "exec cd workspace",
+        "docker exec --unknown value c rm -rf x",
+        "docker exec --env-file fixture c rm -rf x",
+        "docker exec --user root c",
+        "docker exec c cd workspace",
+        "docker exec \"$container\" rm -rf x",
+        "docker exec c \"$program\" -rf x",
+    ]);
+}
+
+#[test]
 fn argv_launchers_leave_dynamic_data_arguments_to_the_target() {
     let cwd = Path::new(".");
     for (command, target) in [
@@ -345,6 +397,7 @@ fn remote_paths_only_produce_bash_rule_targets() {
     for command in [
         format!("ssh example.invalid '{code}'"),
         format!("parallel -S example.invalid '{code}'"),
+        format!("docker exec container {code}"),
     ] {
         let asks = scan_with_project_root(&command, cwd, cwd);
         assert!(
@@ -357,14 +410,15 @@ fn remote_paths_only_produce_bash_rule_targets() {
             "{asks:?}"
         );
     }
-    let command = format!("env {code}");
-    let local = scan_with_project_root(&command, cwd, cwd);
-    assert!(
-        local
-            .iter()
-            .any(|ask| ask.kind == PermissionKind::ExternalDirectory),
-        "{local:?}"
-    );
+    for command in [format!("env {code}"), format!("exec {code}")] {
+        let local = scan_with_project_root(&command, cwd, cwd);
+        assert!(
+            local
+                .iter()
+                .any(|ask| ask.kind == PermissionKind::ExternalDirectory),
+            "{local:?}"
+        );
+    }
 }
 
 #[test]

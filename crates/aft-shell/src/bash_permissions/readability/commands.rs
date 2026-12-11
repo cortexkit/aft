@@ -231,14 +231,21 @@ impl Checker<'_> {
         match head.as_str() {
             "set" => set_options(&args, self.source)?,
             "exec" => {
-                if !args.is_empty()
-                    || !(redirected
-                        || node.parent().is_some_and(|p| {
-                            p.kind() == "redirected_statement"
-                                && p.child_by_field_name("body") == Some(node)
-                        }))
-                {
+                let redirected = redirected
+                    || node.parent().is_some_and(|p| {
+                        p.kind() == "redirected_statement"
+                            && p.child_by_field_name("body") == Some(node)
+                    });
+                if args.is_empty() {
+                    if !redirected {
+                        return None;
+                    }
+                } else if redirected || self.functions.contains("exec") {
+                    // Keep the redirect-only builtin model separate from an
+                    // argv launch. A shadowing function is not the builtin.
                     return None;
+                } else {
+                    self.launcher(node, &head, &args, false)?;
                 }
             }
             "source" | "." => {
