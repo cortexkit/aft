@@ -156,7 +156,15 @@ fn standalone_configure_replays_completed_task_before_queued_completion_drain() 
     assert!(aft.shutdown().success());
 }
 
-fn read_http_request(stream: &mut TcpStream) -> String {
+/// Reads one HTTP request from a fake embedding connection. Returns `None`
+/// when that client attempt went away before sending a well-formed request:
+/// a reset/aborted connection (the client legitimately gives up on an
+/// attempt when it times out and retries, which surfaces as
+/// `ConnectionReset`/`ConnectionAborted` here, e.g. Os 10054 on Windows),
+/// or a read timeout that produced no bytes. The caller skips such attempts
+/// and goes back to accepting the next connection; the test still fails if no
+/// well-formed request arrives within its own overall bound.
+fn read_http_request(stream: &mut TcpStream) -> Option<String> {
     // On macOS an accepted socket inherits O_NONBLOCK from a nonblocking
     // listener, so a read before the request arrives fails with WouldBlock
     // instead of waiting. Make the timeout below the only limit.
@@ -169,28 +177,56 @@ fn read_http_request(stream: &mut TcpStream) -> String {
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
-        let count = stream.read(&mut chunk).expect("read embedding request");
-        if count == 0 {
-            break;
-        }
-        bytes.extend_from_slice(&chunk[..count]);
-        let Some(header_end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") else {
-            continue;
-        };
-        let headers = String::from_utf8_lossy(&bytes[..header_end]);
-        let content_length = headers
-            .lines()
-            .find_map(|line| {
-                line.to_ascii_lowercase()
-                    .strip_prefix("content-length:")
-                    .and_then(|value| value.trim().parse::<usize>().ok())
-            })
-            .unwrap_or(0);
-        if bytes.len() >= header_end + 4 + content_length {
-            break;
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                // Clean EOF before a complete request: the client went away
+                // (a complete request would have returned via the length
+                // check below).
+                return None;
+            }
+            Ok(count) => {
+                bytes.extend_from_slice(&chunk[..count]);
+                let Some(header_end) = bytes.windows(4).position(|window| window == b"\r\n\r\n")
+                else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&bytes[..header_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if bytes.len() >= header_end + 4 + content_length {
+                    break;
+                }
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ConnectionReset
+                    || error.kind() == std::io::ErrorKind::ConnectionAborted =>
+            {
+                // The client gave up on this attempt before the server read
+                // it; timeouts and retries make this legitimate.
+                return None;
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                if bytes.is_empty() {
+                    // Nothing arrived within the read timeout.
+                    return None;
+                }
+                // A partial request that stalled; keep waiting for the rest.
+                continue;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => panic!("read embedding request: {error}"),
         }
     }
-    String::from_utf8(bytes).expect("embedding request is utf-8")
+    Some(String::from_utf8(bytes).expect("embedding request is utf-8"))
 }
 
 fn write_embedding_response(stream: &mut TcpStream) {
@@ -221,7 +257,11 @@ fn start_embedding_server() -> (
         let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline {
             let (mut stream, _) = listener.accept().expect("accept embedding request");
-            let request = read_http_request(&mut stream);
+            let Some(request) = read_http_request(&mut stream) else {
+                // That client attempt went away before sending a request;
+                // wait for the retry within the deadline below.
+                continue;
+            };
             if request.contains(SEARCH_QUERY) {
                 query_started_tx
                     .send(())
@@ -694,7 +734,11 @@ fn standalone_control_replies_while_meaning_fill_holds_members() {
     let embedder = thread::spawn(move || loop {
         match listener.accept() {
             Ok((mut stream, _)) => {
-                read_http_request(&mut stream);
+                if read_http_request(&mut stream).is_none() {
+                    // That client attempt went away before sending a request;
+                    // go back to accepting the next connection.
+                    continue;
+                }
                 write_embedding_response(&mut stream);
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
