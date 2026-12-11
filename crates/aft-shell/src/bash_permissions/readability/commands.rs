@@ -2,7 +2,7 @@ use super::super::{
     executable_case::{basename, program_name},
     heredoc_args,
     indirect::{self, ShellSyntax},
-    indirect_word, locale, redirect_args,
+    indirect_word, locale, path_lookup, redirect_args,
 };
 use super::words::{name_operand, path_head};
 use super::{
@@ -245,6 +245,15 @@ impl Checker<'_> {
                     // argv launch. A shadowing function is not the builtin.
                     return None;
                 } else {
+                    // Exec searches PATH even for names like echo. The
+                    // delegated scan treats those names as shell builtins
+                    // and would not check the local executable's path.
+                    if self.check_local_paths
+                        && fixed(args[0], self.source)
+                            .is_some_and(|target| path_lookup::builtin(&target))
+                    {
+                        return None;
+                    }
                     self.launcher(node, &head, &args, false)?;
                 }
             }

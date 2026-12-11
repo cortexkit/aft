@@ -75,6 +75,7 @@ struct Checker<'a> {
     input_tail: bool,
     names: ExecutableNames,
     launch_names: Option<&'a HashSet<String>>,
+    check_local_paths: bool,
     functions: HashSet<&'a str>,
     may_change_cwd: bool,
     readable: Readable,
@@ -87,6 +88,7 @@ pub(super) fn check(
     syntax: ShellSyntax,
     names: ExecutableNames,
     launch_names: Option<&HashSet<String>>,
+    check_local_paths: bool,
 ) -> Option<Readable> {
     // The Bash grammar does not model zsh, whether it runs the line or a payload.
     if syntax == ShellSyntax::Zsh {
@@ -125,6 +127,7 @@ pub(super) fn check(
             input_tail,
             names,
             launch_names,
+            check_local_paths,
             functions: HashSet::new(),
             may_change_cwd: false,
             readable: Readable::default(),

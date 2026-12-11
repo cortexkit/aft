@@ -394,9 +394,15 @@ fn scan_at_depth(
     let Some((command_nodes, heredoc_args)) = super::heredoc_args::permission_commands(root) else {
         return vec![parse_failed_ask(true)];
     };
-    let Some(readable) =
-        super::readability::check(root, source, input_tail, syntax, names, launch_names)
-    else {
+    let Some(readable) = super::readability::check(
+        root,
+        source,
+        input_tail,
+        syntax,
+        names,
+        launch_names,
+        local_project.is_some(),
+    ) else {
         return vec![parse_failed_ask(true)];
     };
     // A signal trap's handler may `cd` between any two commands, so no

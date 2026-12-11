@@ -188,6 +188,47 @@ fn exec_and_container_exec_expose_the_utility_for_denies() {
 }
 
 #[test]
+fn exec_with_a_builtin_name_requires_approval_with_a_path_deny() {
+    let project = tempfile::tempdir().unwrap();
+    let cwd = project.path();
+    std::fs::create_dir(cwd.join("bin")).unwrap();
+    let deny = glob::Pattern::new("./bin/echo *").unwrap();
+    for (command, expected) in [
+        ("PATH=./bin; exec echo hi", "ask"),
+        ("PATH=./bin; exec ./bin/echo hi", "deny"),
+        ("PATH=./bin; echo hi", "allow"),
+    ] {
+        let asks = scan_with_project_root(command, cwd, cwd);
+        // An unreadable command asks when the rules contain a deny. Otherwise
+        // the deny applies to a concrete pattern and the default allows it.
+        let decision = if asks.iter().any(|ask| ask.unreadable) {
+            "ask"
+        } else if asks
+            .iter()
+            .filter(|ask| ask.kind == PermissionKind::Bash)
+            .flat_map(|ask| &ask.patterns)
+            .any(|pattern| deny.matches(pattern))
+        {
+            "deny"
+        } else {
+            "allow"
+        };
+        assert_eq!(decision, expected, "{command}: {asks:?}");
+    }
+}
+
+#[test]
+fn exec_builtin_names_are_unreadable_without_a_path_change() {
+    assert_unreadable(&[
+        "exec printf x",
+        "exec test -f a",
+        "exec kill 1",
+        "exec echo hi",
+        "exec 'echo' hi",
+    ]);
+}
+
+#[test]
 fn exec_launchers_without_a_proven_executable_stay_unreadable() {
     assert_unreadable(&[
         "exec -a display-name rm -rf x",
