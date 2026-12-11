@@ -74,6 +74,23 @@ fn hard_kill_for(params: &BashParams) -> crate::bash_background::HardKill {
 }
 
 pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
+    handle_with_preflight(
+        req,
+        ctx,
+        #[cfg(unix)]
+        crate::shell_env_provider::host_preflight,
+    )
+}
+
+fn handle_with_preflight(
+    req: &RawRequest,
+    ctx: &AppContext,
+    #[cfg(unix)] host_preflight: impl FnOnce(
+        &dyn crate::sandbox_spawn::SandboxHost,
+        &Path,
+        &mut HashMap<String, String>,
+    ) -> host_lane::ProviderPreflight,
+) -> Response {
     super::register_shell_handlers();
     let launch_started = std::time::Instant::now();
     let raw_params = req
@@ -574,6 +591,7 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
                 &child_storage,
                 &params.env,
                 req.worker_session(),
+                host_preflight,
             ) {
                 Ok(snapshot) => snapshot,
                 Err(error) => {

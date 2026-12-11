@@ -14,16 +14,21 @@ use crate::sandbox_spawn::sandbox_escape::{self, EscapePayload};
 use crate::sandbox_spawn::{self, AuthenticatedPrincipal, ProviderApprovalSnapshot};
 use aft_engine::db::program_grants;
 
+pub(super) type ProviderPreflight = (
+    Option<String>,
+    Option<std::sync::Arc<crate::shell_env_provider::PreflightLayout>>,
+);
+
 pub(super) fn prepare_environment(
     ctx: &AppContext,
     cwd: &Path,
     storage: &Path,
     input: &HashMap<String, String>,
     worker: bool,
+    host_preflight: impl FnOnce(&dyn sandbox_spawn::SandboxHost, &Path, &mut HashMap<String, String>) -> ProviderPreflight,
 ) -> Result<ProviderApprovalSnapshot, String> {
     let mut overrides = input.clone();
-    let (failure, preflight_layout) =
-        crate::shell_env_provider::host_preflight(ctx, cwd, &mut overrides);
+    let (failure, preflight_layout) = host_preflight(ctx, cwd, &mut overrides);
     if worker {
         crate::agent_child_env::inject_worker_host_shims(storage, &mut overrides)?;
     }
@@ -102,7 +107,7 @@ impl Escape<'_> {
                     .map(Some);
             }
             drop(conn);
-            if waited || !gate.wait_for_drain(None) {
+            if waited || !gate.wait_for_drain(aft_base::bounded_io::current().map(|budget| budget.deadline)) {
                 return Ok(None);
             }
             waited = true;

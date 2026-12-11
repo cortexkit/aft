@@ -88,6 +88,14 @@ fn sandbox_escape_list_uses_live_coverage_and_never_replaces_a_spent_token() {
     let _reader = gate.start_for_test();
     gate.drain_for_test();
     let card_id = card(&handle(&req, &ctx));
+    let task_storage = crate::bash_background::task_storage_dir(&ctx);
+    let session_dir = crate::bash_background::persistence::session_tasks_dir(&task_storage, req.session());
+    let payloads = fs::read_dir(session_dir).unwrap().filter_map(Result::ok)
+        .filter(|entry| entry.file_type().unwrap().is_dir()).count();
+    assert_eq!(payloads, 1, "only the fallback card's payload may remain");
+    use aft_engine::test_bridge::bash_remote::EscalationGrantStoreTestExt as _;
+    use aft_engine::test_bridge::display_data::AppContextTestExt as _;
+    assert_eq!(ctx.escalation_grants().lock().len_for_test(), 1);
     let second = grant(&ctx, &project, &[], &["head"]);
     let duplicate = grant(&ctx, &project, &[], &["seq"]);
 
@@ -132,4 +140,198 @@ fn sandbox_escape_list_header_survives_compression_and_status_truncation() {
         assert!(rendered.contains("20000"));
         assert!(rendered.len() < 108894);
     }
+}
+
+fn linked_worktree(main: &Path, worktree: &Path) {
+    let registration = main.join(".git/worktrees").join(worktree.file_name().unwrap());
+    fs::create_dir_all(&registration).unwrap();
+    fs::create_dir(worktree).unwrap();
+    fs::write(registration.join("commondir"), "../..\n").unwrap();
+    fs::write(registration.join("gitdir"), worktree.join(".git").as_os_str().as_encoded_bytes()).unwrap();
+    fs::write(worktree.join(".git"), format!("gitdir: {}\n", registration.display())).unwrap();
+}
+
+#[test]
+fn sandbox_escape_list_covers_only_the_bound_project_and_current_saved_worktrees() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let main = base.join("main");
+    let saved = base.join("saved");
+    let newer = base.join("newer");
+    linked_worktree(&main, &saved);
+    linked_worktree(&main, &newer);
+    let ctx = context(&saved, &base.join("saved-store"));
+    let other = context(&newer, &base.join("newer-store"));
+    other.set_db(ctx.db().unwrap());
+    let gate = ctx.app().grant_revoke_gate().clone();
+    let _reader = gate.start_for_test();
+    gate.drain_for_test();
+    let other_gate = other.app().grant_revoke_gate().clone();
+    let _other_reader = other_gate.start_for_test();
+    other_gate.drain_for_test();
+    grant(&ctx, &main, std::slice::from_ref(&saved), &["seq"]);
+    let req = request("seq 2");
+    assert_header(&output(&ctx, &req, &handle(&req, &ctx)));
+    card(&handle(&req, &other));
+
+    let mut from_newer = req.clone();
+    from_newer.params["params"]["workdir"] = json!(main);
+    card(&handle(&from_newer, &other));
+
+    fs::remove_file(saved.join(".git")).unwrap();
+    card(&handle(&req, &ctx));
+    other.update_config(|cfg| cfg.project_root = None);
+    card(&handle(&from_newer, &other));
+}
+
+#[test]
+fn sandbox_escape_list_requires_a_drained_reader_and_ignores_disallowed_launches() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    fs::create_dir(&project).unwrap();
+    let project = project.canonicalize().unwrap();
+    let ctx = context(&project, &dir.path().join("storage"));
+    grant(&ctx, &project, &[], &["seq"]);
+    let gate = ctx.app().grant_revoke_gate().clone();
+    let req = request("seq 2");
+    card(&handle(&req, &ctx));
+    let _reader = gate.start_for_test();
+    card(&handle(&req, &ctx));
+    gate.drain_for_test();
+
+    for name in ["POSIXLY_CORRECT", "POSIX_PEDANTIC"] {
+        let mut posix = req.clone();
+        posix.params["params"]["env"][name] = json!("1");
+        card(&handle(&posix, &ctx));
+    }
+    let mut remote = req.clone();
+    remote.params["params"]["runon"] = json!("linux");
+    assert_eq!(handle(&remote, &ctx).data["code"], "sandbox_escape_refused");
+    let principal = crate::sandbox_spawn::AuthenticatedPrincipal::RouteBind {
+        trust: crate::sandbox_spawn::PrincipalTrust::Untrusted,
+        route_channel: 4,
+        route_epoch: 2,
+        project_root: project.clone(),
+        harness: "mcp:fixture".into(),
+        session_id: req.session().into(),
+        principal_id: None,
+    };
+    assert_eq!(crate::sandbox_spawn::with_authenticated_principal(principal, || handle(&req, &ctx)).data["code"], "sandbox_escalation_denied");
+    ctx.update_config(|cfg| cfg.sandbox.profile.head = crate::config::SandboxMode::Off);
+    assert_eq!(handle(&req, &ctx).data["code"], "sandbox_escape_unavailable");
+}
+
+#[test]
+fn sandbox_escape_list_keeps_preflight_failure_without_rerunning_the_provider() {
+    use aft_engine::test_bridge::bash_remote::with_spawn_plan_for_test;
+    use crate::sandbox_spawn::SpawnPlan;
+
+    for (early_failure, covered) in [(true, true), (true, false), (false, true), (false, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let project = project.canonicalize().unwrap();
+        let ctx = context(&project, &dir.path().join("storage"));
+        ctx.update_config(|cfg| {
+            cfg.shell.env_provider = Some(crate::config::ShellEnvProvider {
+                kind: crate::config::ShellEnvProviderKind::Custom,
+                command: Some(vec!["/bin/sh".into(), "-c".into(), "printf 'ran\\n' >> provider-runs; exit 19".into()]),
+                timeout_ms: 2000,
+                watch: Vec::new(),
+            });
+        });
+        let gate = ctx.app().grant_revoke_gate().clone();
+        let _reader = gate.start_for_test();
+        gate.drain_for_test();
+        if covered {
+            grant(&ctx, &project, &[], &["seq"]);
+        }
+        let mut req = request("seq 2");
+        let preflights = std::cell::Cell::new(0);
+        let failure = std::cell::OnceCell::new();
+        let response = handle_with_preflight(&req, &ctx, |ctx, cwd, env| {
+            preflights.set(preflights.get() + 1);
+            // Only the provider's resolver is simulated. The subsequent host
+            // launch still has to verify and consume its real one-shot grant.
+            let plan = if early_failure {
+                SpawnPlan::Refused {
+                    code: "sandbox_unavailable",
+                    message: "fixture could not prepare the provider".into(),
+                    mismatch_class: None,
+                }
+            } else {
+                SpawnPlan::Unsandboxed
+            };
+            let result = with_spawn_plan_for_test(plan, || crate::shell_env_provider::host_preflight(ctx, cwd, env));
+            assert!(result.1.is_none());
+            failure.set(result.0.clone().expect("provider failure was lost")).unwrap();
+            result
+        });
+        let launch = if covered {
+            response
+        } else {
+            let id = card(&response);
+            crate::sandbox_spawn::sandbox_escape::approve_worker_grant(&ctx, &id);
+            req.params["params"]["permissions_granted"] = json!([id]);
+            handle_with_preflight(&req, &ctx, |_, _, _| panic!("card consume repeated preflight"))
+        };
+        let rendered = output(&ctx, &req, &launch);
+        if covered { assert_header(&rendered); } else { assert_eq!(rendered.trim(), "1\n2"); }
+        assert_eq!(launch.data["_bash_env_provider_failure"].as_str(), failure.get().map(String::as_str));
+        assert_eq!(preflights.get(), 1);
+        if early_failure {
+            assert!(!project.join("provider-runs").exists());
+        } else {
+            assert_eq!(fs::read_to_string(project.join("provider-runs")).unwrap(), "ran\n");
+        }
+    }
+}
+
+#[test]
+fn sandbox_escape_list_revoke_cannot_stop_a_previously_bound_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    fs::create_dir(&project).unwrap();
+    let project = project.canonicalize().unwrap();
+    let ctx = context(&project, &dir.path().join("storage"));
+    let gate = ctx.app().grant_revoke_gate().clone();
+    let _reader = gate.start_for_test();
+    gate.drain_for_test();
+    let id = grant(&ctx, &project, &[], &["sleep"]);
+    let mut req = request("sleep 60");
+    req.params["params"]["background"] = json!(true);
+    let launch = handle(&req, &ctx);
+    assert!(launch.success, "{:?}", launch.data);
+    let task = launch.data["task_id"].as_str().unwrap();
+    assert!(program_grants::revoke(&ctx.db().unwrap().lock().unwrap(), &id).unwrap());
+    let mut fresh = req.clone();
+    fresh.session_id = Some("different-session".into());
+    card(&handle(&fresh, &ctx));
+    let state = ctx.bash_background().status(task, req.session(), None, None, 4096).unwrap();
+    stop_spawned_test_task(&ctx, &launch);
+    assert_eq!(state.exit_code, None);
+    assert_eq!(state.info.status, crate::bash_background::BgTaskStatus::Running);
+}
+
+#[test]
+fn sandbox_escape_list_asks_the_scanner_before_provider_or_mint() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    fs::create_dir(&project).unwrap();
+    let project = project.canonicalize().unwrap();
+    let outside = project.with_file_name("outside.txt");
+    fs::write(&outside, "not approved").unwrap();
+    let ctx = context(&project, &dir.path().join("storage"));
+    ctx.update_config(|cfg| {
+        cfg.bash_permissions = true;
+        cfg.restrict_to_project_root = true;
+    });
+    let gate = ctx.app().grant_revoke_gate().clone();
+    let _reader = gate.start_for_test();
+    gate.drain_for_test();
+    grant(&ctx, &project, &[], &["cat"]);
+    let req = request(&format!("cat '{}'", outside.display()));
+    let refused = handle_with_preflight(&req, &ctx, |_, _, _| panic!("the scanner did not run first"));
+    assert_eq!(refused.data["code"], "scanner_permission_required", "{:?}", refused.data);
+    assert_eq!(ctx.bash_background().try_health_counts().unwrap().running, 0);
 }
