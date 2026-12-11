@@ -250,7 +250,7 @@ pub(crate) mod tests {
     use super::remote_fixture::*;
     use super::*;
 
-    fn paid_rerank_fixture(
+    pub(crate) fn paid_rerank_fixture(
         fixture_url: String,
         model: &str,
         api_key_env: Option<String>,
