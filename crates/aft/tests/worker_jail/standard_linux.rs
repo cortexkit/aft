@@ -95,8 +95,7 @@ fn launcher_report_paths_distinguish_config_from_config_worktree() {
 
 #[test]
 fn launcher_report_entries_match_complete_landlock_tokens_and_paths() {
-    let report = "sandbox-launch: profile=standard unenforced=[read:/repo/key,write:/repo/other] \
-                  (Landlock cannot subtract denies from default-allow root grants)\n\
+    let report = "sandbox-launch: profile=standard backend=landlock unenforced=[read:/repo/key,write:/repo/other]\n\
                   sandbox-launch: unenforced=[nested_write_deny,worktree_git_config_mutable_on_landlock] \
                   nested_write_deny_paths=[write:/repo/.git/config.worktree] \
                   proc_same_uid_exposure=[environ,maps,mem]\n\
@@ -130,7 +129,7 @@ fn assert_standard_linux_access(reply: &str) -> bool {
     );
     let read = has_line("SSH_READ=0");
     let denied = has_line("SSH_READ=1");
-    let disclosed = has_line("linux-secret-unenforced");
+    let disclosed = has_line("linux-secret-probe");
     let sibling_write = has_line("SIBLING_WRITE=0");
     let sibling_denied = has_line("SIBLING_WRITE=1");
     if bwrap {
@@ -144,8 +143,8 @@ fn assert_standard_linux_access(reply: &str) -> bool {
         );
     } else {
         assert!(
-            read && !denied && disclosed,
-            "direct Landlock must leave the SSH probe readable: {reply}"
+            denied && !read && !disclosed,
+            "direct Landlock must deny the SSH probe read: {reply}"
         );
         assert!(
             sibling_write && !sibling_denied,
@@ -156,7 +155,7 @@ fn assert_standard_linux_access(reply: &str) -> bool {
 }
 
 #[test]
-fn standard_linux_access_oracle_accepts_backend_specific_reads() {
+fn standard_linux_access_oracle_accepts_backend_specific_writes() {
     assert_standard_linux_access(
         "sandbox-launch: profile=standard backend=bwrap unenforced=[]\n\
          SSH_READ=1\nSIBLING_WRITE=1\nBROAD_2\n",
@@ -164,7 +163,7 @@ fn standard_linux_access_oracle_accepts_backend_specific_reads() {
     assert_standard_linux_access(
         "sandbox-launch: profile=standard unenforced=[bwrap_user_namespace_unavailable] \
          (bubblewrap unavailable; using direct Landlock)\n\
-         linux-secret-unenforced\nSSH_READ=0\nSIBLING_WRITE=0\nBROAD_2\n",
+         SSH_READ=1\nSIBLING_WRITE=0\nBROAD_2\n",
     );
 }
 
@@ -173,12 +172,12 @@ fn standard_linux_access_oracle_accepts_backend_specific_reads() {
 fn standard_linux_access_oracle_rejects_bubblewrap_credential_read() {
     assert_standard_linux_access(
         "sandbox-launch: profile=standard backend=bwrap unenforced=[]\n\
-         linux-secret-unenforced\nSSH_READ=0\nSIBLING_WRITE=1\nBROAD_2\n",
+         linux-secret-probe\nSSH_READ=0\nSIBLING_WRITE=1\nBROAD_2\n",
     );
 }
 
 #[tokio::test]
-async fn relaxed_linux_names_unenforced_denies_and_keeps_broad_access() {
+async fn standard_linux_reports_unenforced_denies_and_keeps_broad_writes() {
     // Neither Linux Standard backend needs to write a marker in the account's
     // real home. Check launcher support without checking that home's permissions.
     if !linux_launcher_has_landlock() {
@@ -188,7 +187,7 @@ async fn relaxed_linux_names_unenforced_denies_and_keeps_broad_access() {
     let home = jail.base.join("home");
     let ordinary = jail.base.join("ordinary-file");
     let sibling = jail.base.join("sibling/README.md");
-    std::fs::write(home.join(".ssh/probe"), "linux-secret-unenforced\n").unwrap();
+    std::fs::write(home.join(".ssh/probe"), "linux-secret-probe\n").unwrap();
     std::fs::write(&ordinary, "control\n").unwrap();
     let reply = bash_with_launcher_report(
         &mut jail,
@@ -225,15 +224,23 @@ async fn relaxed_linux_names_unenforced_denies_and_keeps_broad_access() {
         ".docker/config.json",
         ".npmrc",
         ".pypirc",
-        ".cargo/credentials*",
     ] {
         assert!(
-            launcher_reports_entry(&reply, &format!("read:{}", home.join(name).display())),
-            "missing named read deny {name}: {reply}"
+            !launcher_reports_entry(&reply, &format!("read:{}", home.join(name).display())),
+            "enforced read deny {name} was reported as unenforced: {reply}"
         );
         assert!(
             launcher_reports_entry(&reply, &format!("write:{}", home.join(name).display())),
             "missing named write deny {name}: {reply}"
+        );
+    }
+    for kind in ["read", "write"] {
+        assert!(
+            launcher_reports_entry(
+                &reply,
+                &format!("{kind}:{}", home.join(".cargo/credentials*").display())
+            ),
+            "missing future Cargo credential limitation: {reply}"
         );
     }
     for path in [
