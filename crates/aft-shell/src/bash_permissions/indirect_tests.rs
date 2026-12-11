@@ -377,6 +377,31 @@ fn syntax_review_bun_uses_path_rules_for_external_bash_builtin_names() {
 }
 
 #[test]
+fn bun_argv_launcher_targets_reach_the_path_deny() {
+    let project = tempfile::tempdir().unwrap();
+    let cwd = project.path();
+    std::fs::create_dir(cwd.join("bin")).unwrap();
+    let deny = "./bin/ls *";
+    let glob = glob::Pattern::new(deny).unwrap();
+    for command in [
+        r#"bun exec '/usr/bin/env "PATH=./bin" ls -1'"#,
+        "bun exec 'env PATH=./bin ls'",
+        "PATH=./bin:$PATH; bun exec 'nohup ls'",
+    ] {
+        let asks = scan_with_project_root(command, cwd, cwd);
+        assert!(
+            asks.iter().any(|ask| ask.kind == PermissionKind::Bash
+                && !ask.unreadable
+                && ask.patterns.iter().any(|pattern| {
+                    // The host treats a trailing space and wildcard as optional.
+                    glob.matches(pattern) || deny.strip_suffix(" *") == Some(pattern.as_str())
+                })),
+            "{command}: {asks:?}"
+        );
+    }
+}
+
+#[test]
 fn syntax_review_posix_and_bun_do_not_assume_directory_stack_builtins() {
     assert_unreadable(&[
         "sh -c 'PATH=./bin:$PATH; pushd .'",
