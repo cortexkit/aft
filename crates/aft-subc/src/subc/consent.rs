@@ -516,7 +516,7 @@ impl SubcConsentTransport {
                 "the daemon has no subc module identity to ask with".into(),
             ));
         }
-        let consumer = crate::fleet_status::connect_subc_consumer(
+        let consumer = aft_base::registration::connect_consumer(
             "consent",
             &self.connection_file,
             subc_client_rs::ConsumerOptions::default(),

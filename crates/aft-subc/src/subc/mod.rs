@@ -30,7 +30,6 @@ use crate::config::Config;
 use crate::context::Executor;
 use crate::context::{App, AppContext, ProgressSender, RootHealthSnapshot};
 use crate::executor::{JobCancellation, Lane, PreExecutionCancelOutcome};
-use crate::fleet_status::{spawn_fleet_status_dial, FleetStatusClient};
 use crate::log_ctx;
 use crate::path_identity::ProjectRootId;
 use crate::protocol::{ProgressKind, PushFrame, RawRequest, Response};
@@ -981,7 +980,6 @@ struct PushSenders {
     reliable_tx: push::ReliableIngress,
     lossy_overflow: Arc<push::LossyOverflow>,
     lossy_seq: Arc<AtomicU64>,
-    fleet_status_client: FleetStatusClient,
 }
 
 #[derive(Clone)]
@@ -4663,10 +4661,8 @@ async fn run_module_loop_with_task_scopes(
     let lossy_seq = Arc::new(AtomicU64::new(0));
     let (reliable_tx, mut reliable_rx) =
         push::ReliableIngress::channel(dispatch_path_metrics.completion_delivery.ingress.clone());
-    let (fleet_status_client, fleet_status_task) =
-        spawn_fleet_status_dial(connection_file_path, 64);
     // Serves the gh shim's bot-write relay on management routes; it dials
-    // prefrontal and plexus over its own connection, off the frame loop.
+    // Plexus over its own connection, off the frame loop.
     let (_worker_read_service, mut worker_read_scopes) =
         crate::gh_shim_worker_broker::install(Arc::clone(&gh_relay));
     consent::install_subc_transport(connection_file_path, &shared_app);
@@ -4684,7 +4680,6 @@ async fn run_module_loop_with_task_scopes(
         reliable_tx,
         lossy_overflow: Arc::clone(&lossy_overflow),
         lossy_seq,
-        fleet_status_client: fleet_status_client.clone(),
     };
     let connection_cancel = PersistentCancelSignal::new();
     let mut installed_route_epochs: HashMap<u16, u32> = HashMap::new();
@@ -6439,10 +6434,6 @@ async fn run_module_loop_with_task_scopes(
         &shared_app.route_delivery_sessions,
         connection_end_lsp,
     );
-
-    fleet_status_client.set_route_live(false);
-    fleet_status_task.abort();
-    let _ = fleet_status_task.await;
 
     let mut loop_result = loop_result;
     if !pending_bash_asks.is_empty() {

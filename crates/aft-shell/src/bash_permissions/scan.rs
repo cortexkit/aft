@@ -341,6 +341,7 @@ fn scan_with_cdpath(
                     false,
                     false,
                     syntax,
+                    syntax,
                     names,
                     launch_names,
                     cdpath,
@@ -358,6 +359,10 @@ fn scan_with_cdpath(
     })
 }
 
+/// `path_syntax` is the shell whose builtin names run without a `PATH`
+/// lookup. It differs from `syntax` when a launcher such as `env` runs a
+/// program file from Bun Shell code: the launcher looks the name up in `PATH`
+/// even when Bun Shell has a builtin of that name.
 #[allow(clippy::too_many_arguments)]
 fn scan_at_depth(
     command: &str,
@@ -368,6 +373,7 @@ fn scan_at_depth(
     input_tail: bool,
     quoted_argv_time: bool,
     syntax: ShellSyntax,
+    path_syntax: ShellSyntax,
     names: ExecutableNames,
     launch_names: Option<&HashSet<String>>,
     cdpath: bool,
@@ -394,9 +400,15 @@ fn scan_at_depth(
     let Some((command_nodes, heredoc_args)) = super::heredoc_args::permission_commands(root) else {
         return vec![parse_failed_ask(true)];
     };
-    let Some(readable) =
-        super::readability::check(root, source, input_tail, syntax, names, launch_names)
-    else {
+    let Some(readable) = super::readability::check(
+        root,
+        source,
+        input_tail,
+        syntax,
+        names,
+        launch_names,
+        local_project.is_some(),
+    ) else {
         return vec![parse_failed_ask(true)];
     };
     // A signal trap's handler may `cd` between any two commands, so no
@@ -530,7 +542,8 @@ fn scan_at_depth(
     // run any file.
     let known_program = |node: Node<'_>, decoded: &str| {
         !decoded.contains(['/', '\\'])
-            && (super::path_lookup::builtin(decoded) || !path_changes.lookup(node).changed())
+            && (super::path_lookup::skips_path_lookup(decoded, path_syntax)
+                || !path_changes.lookup(node).changed())
     };
     // Which commands may run before which: a command that removes, renames
     // or creates names changes where a later `cd` through `..` or `ln` goes.
@@ -1003,7 +1016,7 @@ fn scan_at_depth(
         if let Some(project_root) = local_project.filter(|_| {
             !function_call
                 && !decoded.contains(['/', '\\'])
-                && !super::path_lookup::builtin(decoded)
+                && !super::path_lookup::skips_path_lookup(decoded, path_syntax)
         }) {
             match path_changes.lookup(node) {
                 super::path_lookup::Lookup::Unchanged => {}
@@ -1049,6 +1062,18 @@ fn scan_at_depth(
             let cwd = code_cwd
                 .filter(|_| script.same_directory)
                 .map(Path::to_owned);
+            let nested_syntax = script.syntax.unwrap_or(syntax);
+            // A launcher that runs a program file finds it through `PATH`
+            // whatever builtins Bun Shell has, so its target gets the Bash
+            // and POSIX exemptions. Readability still follows the shell
+            // that parses the copy. A delegate that names no shell of its own
+            // keeps this scan's PATH rules, so code below a file-running
+            // launcher never gets Bun's exemptions back.
+            let nested_path_syntax = match script.syntax {
+                _ if script.runs_file && nested_syntax == ShellSyntax::Bun => ShellSyntax::Posix,
+                None => path_syntax,
+                Some(own) => own,
+            };
             let nested = super::path_lookup::inheriting(path_changes.launch(node), || {
                 scan_at_depth(
                     &script.code,
@@ -1058,7 +1083,8 @@ fn scan_at_depth(
                     depth + 1,
                     script.input_tail,
                     script.quoted_argv_time,
-                    script.syntax.unwrap_or(syntax),
+                    nested_syntax,
+                    nested_path_syntax,
                     names,
                     // A launcher can change the environment or source startup files.
                     None,

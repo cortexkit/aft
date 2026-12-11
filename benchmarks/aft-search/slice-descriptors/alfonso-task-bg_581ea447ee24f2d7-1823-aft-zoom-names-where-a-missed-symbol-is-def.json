@@ -1,0 +1,7 @@
+{
+  "fixtures": ["harness-goldens"],
+  "kind": "harness",
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "note": "Zoom uses existing indexed names in its miss reply without changing search routing, ranking, or rendering."
+}
