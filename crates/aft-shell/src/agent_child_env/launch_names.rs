@@ -87,7 +87,7 @@ pub fn bash_launch_locale_is_safe(overrides: Option<&HashMap<String, String>>) -
     })
 }
 
-fn launch_locale_is_safe(mut value: impl FnMut(&str) -> Option<OsString>) -> bool {
+pub(crate) fn launch_locale_is_safe(mut value: impl FnMut(&str) -> Option<OsString>) -> bool {
     ["LC_ALL", "LC_CTYPE", "LANG"]
         .into_iter()
         .filter_map(|name| value(name))
