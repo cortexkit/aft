@@ -24,10 +24,11 @@ use super::{
     ManagementIdentity, ResponseTaskGuard, SubcError, WriterSender,
 };
 use crate::access_policy::{AccessOperation, GrantKind};
-use crate::db::access_grant_rows::{GrantHolder, GrantRow};
+use crate::db::access_grant_rows::{self, GrantHolder, GrantRow, Revoke};
 use crate::db::access_grants::ScopeKey;
 use crate::db::{program_grants, remote_grant_rows};
 use crate::executor::Executor;
+use crate::late_result_bus::grant_revokes::{self, Outcome};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -58,9 +59,8 @@ pub(super) fn spawn_request(
         let result = match admitted {
             Err(error) => Err(error),
             Ok(request) => tokio::task::spawn_blocking(move || {
-                answer(db.as_deref(), &request, |grant| match grant {
-                    RevokedGrant::Remote(id) => bash.revoke(id),
-                    RevokedGrant::Local(row) => stop_folder_tasks(&executor, &row.scope, &row.path),
+                answer(db.as_deref(), &request, |grant| {
+                    stop_revoked(&executor, &bash, grant)
                 })
             })
             .await
@@ -464,6 +464,43 @@ pub(super) enum RevokedGrant<'a> {
     Remote(&'a str),
 }
 
+fn stop_revoked(
+    executor: &Executor,
+    bash: &remote_calls::RunningBash,
+    grant: RevokedGrant<'_>,
+) -> usize {
+    match grant {
+        RevokedGrant::Remote(id) => bash.revoke(id),
+        RevokedGrant::Local(row) => stop_folder_tasks(executor, &row.scope, &row.path),
+    }
+}
+
+pub(super) fn start_revoke_reader(
+    connection: &Path,
+    app: Arc<App>,
+    executor: Arc<Executor>,
+    bash: remote_calls::RunningBash,
+    storage: &Path,
+    using_registration: bool,
+) -> Option<grant_revokes::Worker> {
+    if !using_registration && !aft_base::registration::module_consumer_allowed() {
+        return None;
+    }
+    let path = storage.join("aft.db");
+    let gate = app.grant_revoke_gate().clone();
+    grant_revokes::start(connection.to_owned(), &gate, move |request| {
+        let db = app.open_db(&path).map_err(|error| error.to_string())?;
+        apply_revoke(
+            &db,
+            &request.grant_id,
+            Some(request.requested_at_ms),
+            |grant| stop_revoked(&executor, &bash, grant),
+        )
+        .map(|(outcome, _)| outcome)
+        .map_err(|error| error.message)
+    })
+}
+
 /// Delete before stopping commands, so later calls cannot get the revoked grant.
 pub(super) fn answer(
     db: Option<&std::sync::Mutex<crate::db::TrackedConnection>>,
@@ -471,28 +508,49 @@ pub(super) fn answer(
     stop: impl FnOnce(RevokedGrant<'_>) -> usize,
 ) -> Result<Value, ErrorBody> {
     let db = db.ok_or_else(|| unavailable("aft.db is not open"))?;
-    let lock = || {
-        db.lock()
-            .map_err(|_| unavailable("grant database lock poisoned"))
-    };
     if request.operation() == LIST_OPERATION {
-        let conn = lock()?;
+        let conn = db
+            .lock()
+            .map_err(|_| unavailable("grant database lock poisoned"))?;
         return list(&conn, request.agent_id(), &home_folders());
     }
-    let id = request.grant_id();
-    let conn = lock()?;
-    if program_grants::revoke(&conn, id).map_err(unavailable)? {
-        return Ok(revoked(0));
+    let (outcome, stopped) = apply_revoke(db, request.grant_id(), None, stop)?;
+    Ok(if outcome == Outcome::Revoked {
+        revoked(stopped)
+    } else {
+        not_found()
+    })
+}
+
+fn apply_revoke(
+    db: &std::sync::Mutex<crate::db::TrackedConnection>,
+    id: &str,
+    requested_at_ms: Option<i64>,
+    stop: impl FnOnce(RevokedGrant<'_>) -> usize,
+) -> Result<(Outcome, usize), ErrorBody> {
+    let conn = db
+        .lock()
+        .map_err(|_| unavailable("grant database lock poisoned"))?;
+    match program_grants::revoke_through(&conn, id, requested_at_ms).map_err(unavailable)? {
+        Revoke::Revoked(()) => return Ok((Outcome::Revoked, 0)),
+        Revoke::KeptRegranted => return Ok((Outcome::KeptRegranted, 0)),
+        Revoke::NotFound => {}
     }
-    if remote_grant_rows::revoke(&conn, id).map_err(unavailable)? {
-        drop(conn);
-        return Ok(revoked(stop(RevokedGrant::Remote(id))));
+    match remote_grant_rows::revoke_through(&conn, id, requested_at_ms).map_err(unavailable)? {
+        Revoke::Revoked(()) => {
+            drop(conn);
+            return Ok((Outcome::Revoked, stop(RevokedGrant::Remote(id))));
+        }
+        Revoke::KeptRegranted => return Ok((Outcome::KeptRegranted, 0)),
+        Revoke::NotFound => {}
     }
-    let row = crate::db::access_grant_rows::revoke_live(&conn, id).map_err(unavailable)?;
+    let revoked =
+        access_grant_rows::revoke_live_through(&conn, id, requested_at_ms).map_err(unavailable)?;
     drop(conn);
-    Ok(match row {
-        None => not_found(),
-        Some(row) => revoked(stop(RevokedGrant::Local(&row))),
+    Ok(match revoked {
+        Revoke::NotFound => (Outcome::NotFound, 0),
+        Revoke::KeptRegranted => (Outcome::KeptRegranted, 0),
+        Revoke::Revoked(row) => (Outcome::Revoked, stop(RevokedGrant::Local(&row))),
     })
 }
 

@@ -1,8 +1,8 @@
 //! Standing program grants are separate from scope-bound file permissions.
-use super::access_grant_rows::{self, GrantHolder};
+use super::access_grant_rows::{self, GrantHolder, Revoke};
 use super::access_grants::ScopeKey;
 use super::grant_ids;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -217,11 +217,34 @@ pub fn covers(
 
 /// Revocation ends future coverage only; this store does not track running tasks.
 pub fn revoke(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
-    if !id.starts_with("aftg_") || !exists(conn, id)? {
-        return Ok(false);
+    Ok(matches!(
+        revoke_through(conn, id, None)?,
+        Revoke::Revoked(())
+    ))
+}
+
+pub fn revoke_through(
+    conn: &Connection,
+    id: &str,
+    requested_at_ms: Option<i64>,
+) -> rusqlite::Result<Revoke<()>> {
+    if !id.starts_with("aftg_") || !present(conn)? {
+        return Ok(Revoke::NotFound);
     }
-    conn.execute("DELETE FROM program_grants WHERE id=?1", [id])
-        .map(|count| count != 0)
+    let timestamp = if requested_at_ms.is_some() {
+        conn.query_row(
+            "SELECT granted_at_ms FROM program_grants WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    access_grant_rows::revoke_through(timestamp, requested_at_ms, || {
+        conn.execute("DELETE FROM program_grants WHERE id=?1", [id])
+            .map(|count| count != 0)
+    })
 }
 
 #[cfg(test)]

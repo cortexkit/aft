@@ -34,6 +34,8 @@ use crate::db::call_ledger::{Key, LATE_RESULTS_PAGE_MAX, UNACKED_RESULTS_MAX};
 
 mod connection_health;
 mod database;
+#[doc(hidden)]
+pub mod grant_revokes;
 
 pub use connection_health::ConnectionHealth;
 

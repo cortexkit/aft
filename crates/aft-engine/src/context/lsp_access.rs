@@ -28,6 +28,7 @@ impl App {
         let test_cache = None;
         Self {
             db: parking_lot::Mutex::new(None),
+            grant_revokes: Arc::default(),
             subc_connection_file: parking_lot::RwLock::new(None),
             provider_vault: std::sync::OnceLock::new(),
             route_delivery_sessions: Arc::default(),

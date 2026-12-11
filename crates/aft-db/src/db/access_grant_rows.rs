@@ -360,6 +360,26 @@ pub fn live_rows(conn: &Connection) -> rusqlite::Result<Vec<GrantRow>> {
 /// grant has the id: never issued, already revoked, or its scope has ended
 /// or been superseded by a newer epoch.
 pub fn revoke_live(conn: &Connection, grant_id: &str) -> rusqlite::Result<Option<GrantRow>> {
+    Ok(match revoke_live_through(conn, grant_id, None)? {
+        Revoke::Revoked(row) => Some(row),
+        _ => None,
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Revoke<T> {
+    NotFound,
+    KeptRegranted,
+    Revoked(T),
+}
+
+/// Revoke the live row unless it was granted after the operator requested it.
+/// A grant written in the same millisecond is revoked.
+pub fn revoke_live_through(
+    conn: &Connection,
+    grant_id: &str,
+    requested_at_ms: Option<i64>,
+) -> rusqlite::Result<Revoke<GrantRow>> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let raw = tx
         .query_row(
@@ -369,15 +389,32 @@ pub fn revoke_live(conn: &Connection, grant_id: &str) -> rusqlite::Result<Option
         )
         .optional()?;
     let Some(raw) = raw else {
-        return Ok(None);
+        return Ok(Revoke::NotFound);
     };
+    if requested_at_ms.is_some_and(|requested| raw.row.granted_at_ms > requested) {
+        return Ok(Revoke::KeptRegranted);
+    }
     let row = resolve(&tx, raw)?;
     tx.execute(
         "DELETE FROM access_grants WHERE grant_id=?1",
         params![grant_id],
     )?;
     tx.commit()?;
-    Ok(Some(row))
+    Ok(Revoke::Revoked(row))
+}
+
+/// The caller holds the owning connection lock through this check and delete.
+pub(super) fn revoke_through(
+    timestamp: Option<i64>,
+    requested_at_ms: Option<i64>,
+    delete: impl FnOnce() -> rusqlite::Result<bool>,
+) -> rusqlite::Result<Revoke<()>> {
+    match (timestamp, requested_at_ms) {
+        (Some(granted), Some(requested)) if granted > requested => Ok(Revoke::KeptRegranted),
+        (None, Some(_)) => Ok(Revoke::NotFound),
+        _ if delete()? => Ok(Revoke::Revoked(())),
+        _ => Ok(Revoke::NotFound),
+    }
 }
 
 #[cfg(test)]

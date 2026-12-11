@@ -199,9 +199,32 @@ pub fn exists(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
 }
 
 pub fn revoke(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
+    Ok(matches!(
+        revoke_through(conn, id, None)?,
+        super::access_grant_rows::Revoke::Revoked(())
+    ))
+}
+
+pub fn revoke_through(
+    conn: &Connection,
+    id: &str,
+    requested_at_ms: Option<i64>,
+) -> rusqlite::Result<super::access_grant_rows::Revoke<()>> {
     if !id.starts_with("aftrg_") || !present(conn)? {
-        return Ok(false);
+        return Ok(super::access_grant_rows::Revoke::NotFound);
     }
-    conn.execute("DELETE FROM remote_folder_grants WHERE id=?1", [id])
-        .map(|count| count != 0)
+    let timestamp = if requested_at_ms.is_some() {
+        conn.query_row(
+            "SELECT granted_at_ms FROM remote_folder_grants WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    super::access_grant_rows::revoke_through(timestamp, requested_at_ms, || {
+        conn.execute("DELETE FROM remote_folder_grants WHERE id=?1", [id])
+            .map(|count| count != 0)
+    })
 }

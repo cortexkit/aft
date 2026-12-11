@@ -1143,8 +1143,14 @@ async fn try_apply_covering_grant(
     let covered: bool = tokio::task::spawn_blocking(move || {
         let conn = db.lock().ok()?;
         let scope = access_grants::policy_scope_key(&identity);
-        let grants = crate::db::access_grants::list(&conn, &scope).ok()?;
-        Some(grants.into_iter().any(|grant| {
+        let rows = crate::db::access_grants::list_for_policy(
+            &conn,
+            &scope,
+            ctx.grant_revoke_gate().hold_person(),
+            |_| false,
+        )
+        .ok()?;
+        Some(rows.grants.into_iter().any(|grant| {
             grant.operation == pending.operation && grant.covers(pending.operation, &pending.path)
         }))
     })
@@ -1859,22 +1865,45 @@ fn with_head_policy<T, R>(
     db: &std::sync::Mutex<crate::db::TrackedConnection>,
     ctx: &AppContext,
     identity: &RouteIdentity,
-    needed: bool,
+    requested: Option<&AccessGrant>,
     check: impl Fn(Option<AccessPolicy>) -> R,
     commit: impl FnOnce(&rusqlite::Connection, R) -> rusqlite::Result<T>,
 ) -> Result<T, String> {
     let storage = ctx.storage_dir();
+    let gate = ctx.grant_revoke_gate();
+    let waited = std::cell::Cell::new(false);
+    let timed_out = std::cell::Cell::new(false);
     access_grants::resolve_unlocked(
         db,
         |conn| {
-            if needed {
-                access_grants::consent_head_snapshot(conn, identity)
-                    .map_err(|error| error.to_string())
+            if let Some(requested) = requested {
+                access_grants::consent_head_snapshot(
+                    conn,
+                    identity,
+                    timed_out.get() || gate.hold_person(),
+                    requested,
+                )
+                .map_err(|error| error.to_string())
             } else {
                 Ok(access_grants::HeadSnapshot::default())
             }
         },
-        |head| check(head.resolve(&storage)),
+        |head| {
+            let policy = head.resolve(&storage);
+            if head.person_could_cover()
+                && requested
+                    .is_some_and(|grant| head_policy(policy.as_ref(), grant) != HeadPolicy::Allow)
+                && !waited.replace(true)
+            {
+                timed_out
+                    .set(!gate.wait_for_drain(
+                        crate::bounded_io::current().map(|budget| budget.deadline),
+                    ));
+                // resolve_unlocked re-reads after a drain and discards this result
+                // if the stored authority changed. A timeout uses the ungated copy.
+            }
+            check(policy)
+        },
         |conn, checked| commit(conn, checked).map_err(|error| error.to_string()),
         || POISONED.to_string(),
     )
@@ -1912,7 +1941,7 @@ fn prepare(
         db,
         ctx,
         identity,
-        worker,
+        worker.then_some(grant),
         |head| head,
         |conn, head| {
             prepare_locked(
@@ -3137,7 +3166,8 @@ fn apply_allow(
         }
     };
     let mut granted_card = None;
-    let result = with_head_policy(db, ctx, identity, !by_user, check, |conn, checked| {
+    let requested = if by_user { None } else { grant.file() };
+    let result = with_head_policy(db, ctx, identity, requested, check, |conn, checked| {
         let mut apply = || -> rusqlite::Result<Applied> {
             let tx = rusqlite::Transaction::new_unchecked(
                 conn,

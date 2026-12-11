@@ -4443,27 +4443,32 @@ async fn run_module_loop_with_task_scopes(
 ) -> Result<ModuleLoopExit, SubcError> {
     let spawn_role = readiness::SpawnRole::from_process_env();
     let manage_settings = startup_ctx.is_some();
+    let remote_bash = remote_calls::RunningBash::default();
+    let _revoke_reader = permissions::start_revoke_reader(
+        connection_file_path,
+        shared_app.clone(),
+        executor.clone(),
+        remote_bash.clone(),
+        storage_dir,
+        using_registration,
+    );
     let hello = settings::negotiate(
         &mut read,
         &mut write,
         user_config_path.as_deref(),
         manage_settings,
         using_registration,
+        shared_app.grant_revoke_gate(),
     )
     .await?;
     let (gated, project_views) = hello.settings_modes(manage_settings);
-    let rich_ui_proofs = hello.rich_ui;
-    let hello_at = hello.at;
+    let (rich_ui_proofs, hello_at) = (hello.rich_ui, hello.at);
 
-    let dispatch_path_metrics =
-        runtime_metrics.unwrap_or_else(|| Arc::new(DispatchPathMetrics::new()));
-    dispatch_path_metrics.watch_delivery.install(&executor);
-    if let Some(probe) = lifecycle_probe.clone() {
-        *dispatch_path_metrics
-            .lifecycle_probe
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(probe);
-    }
+    let dispatch_path_metrics = task_scope_runtime::initial_dispatch_metrics(
+        runtime_metrics,
+        &executor,
+        lifecycle_probe.as_ref(),
+    );
     shared_app.set_subc_connection_file(connection_file_path.to_path_buf());
 
     #[cfg(test)]
@@ -4522,13 +4527,8 @@ async fn run_module_loop_with_task_scopes(
         control_replies.clone(),
         HELLO_CORR + 1,
     ));
-    let claim_lifetime = if using_registration {
-        let minter = registration::install_minter(&control)?;
-        crate::agent_commands::enable(storage_dir);
-        Some(minter)
-    } else {
-        None
-    };
+    let claim_lifetime =
+        task_scope_runtime::start_claim_services(using_registration, &control, storage_dir)?;
     // A dedicated reader keeps frame reads intact across a settings timeout.
     let (reader_tx, mut reader_rx) = mpsc::channel::<Result<DecodedFrame, SubcError>>(256);
     let reader_task = spawn_reader_task(read, reader_tx);
@@ -4678,7 +4678,6 @@ async fn run_module_loop_with_task_scopes(
         storage_dir,
         lifecycle_probe.as_ref(),
     );
-    runner_notices::install(connection_file_path.to_path_buf());
     let push_senders = PushSenders {
         lossy_tx,
         reliable_tx,
@@ -4701,6 +4700,7 @@ async fn run_module_loop_with_task_scopes(
         dispatch,
         tool_response_body_limit,
     );
+    remote_calls.bash = remote_bash;
     let mut bg_subs: HashMap<RouteChannel, BgSub> = HashMap::new();
     let shells_service = shells::Service::new(shared_app.clone(), executor.clone());
     let mut bg_sub_by_session: BgSubsBySession = HashMap::new();

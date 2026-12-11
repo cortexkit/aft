@@ -624,7 +624,10 @@ pub(super) fn policy_for_scope(
     key: &ScopeKey,
     ctx: &AppContext,
 ) -> rusqlite::Result<Option<AccessPolicy>> {
-    Ok(policy_snapshot(conn, key)?.map(|snapshot| snapshot.resolve(&ctx.storage_dir())))
+    Ok(
+        policy_snapshot(conn, key, ctx.grant_revoke_gate().hold_person(), None)?
+            .map(|snapshot| snapshot.resolve(&ctx.storage_dir())),
+    )
 }
 
 #[derive(Clone)]
@@ -633,6 +636,7 @@ pub(super) struct PolicySnapshot {
     mode: crate::access_policy::ApprovalMode,
     grants: Vec<AccessGrant>,
     worker: bool,
+    pub(super) person_could_cover: bool,
 }
 
 /// Two snapshots are equal when they hold the same stored authority. `Config`
@@ -644,6 +648,7 @@ impl PartialEq for PolicySnapshot {
         self.mode == other.mode
             && self.worker == other.worker
             && self.grants == other.grants
+            && self.person_could_cover == other.person_could_cover
             && match (
                 serde_json::to_value(&self.config),
                 serde_json::to_value(&other.config),
@@ -658,15 +663,23 @@ impl PartialEq for PolicySnapshot {
 pub(super) fn policy_snapshot(
     conn: &rusqlite::Connection,
     key: &ScopeKey,
+    hold_person: bool,
+    requested: Option<&AccessGrant>,
 ) -> rusqlite::Result<Option<PolicySnapshot>> {
     let Some(config) = store::scope_config(conn, key)? else {
         return Ok(None);
     };
+    let rows = store::list_for_policy(conn, key, hold_person, |grant| {
+        requested.is_some_and(|request| {
+            grant.covers_kind(request.operation, &request.path, request.kind)
+        })
+    })?;
     Ok(Some(PolicySnapshot {
         config,
         mode: store::mode(conn, key)?,
-        grants: store::list(conn, key)?,
+        grants: rows.grants,
         worker: store::is_worker(conn, key)?,
+        person_could_cover: rows.person_could_cover,
     }))
 }
 
@@ -751,17 +764,25 @@ impl HeadSnapshot {
     pub(super) fn resolve(&self, storage: &Path) -> Option<AccessPolicy> {
         self.policy.clone().map(|policy| policy.resolve(storage))
     }
+
+    pub(super) fn person_could_cover(&self) -> bool {
+        self.policy
+            .as_ref()
+            .is_some_and(|policy| policy.person_could_cover)
+    }
 }
 
 /// Read the stored policy of the head that `consent_head` names.
 pub(super) fn consent_head_snapshot(
     conn: &rusqlite::Connection,
     identity: &RouteIdentity,
+    hold_person: bool,
+    requested: &AccessGrant,
 ) -> rusqlite::Result<HeadSnapshot> {
     let Some(key) = consent_head(conn, identity)? else {
         return Ok(HeadSnapshot::default());
     };
-    let policy = policy_snapshot(conn, &key)?;
+    let policy = policy_snapshot(conn, &key, hold_person, Some(requested))?;
     Ok(HeadSnapshot {
         key: Some(key),
         policy,
@@ -1070,7 +1091,14 @@ pub(super) fn restore_launch_before(
             .as_ref()
             .map(|key| {
                 store::head_policy_scope(conn, key)?
-                    .map(|resolved| policy_snapshot(conn, &resolved))
+                    .map(|resolved| {
+                        policy_snapshot(
+                            conn,
+                            &resolved,
+                            ctx.grant_revoke_gate().hold_person(),
+                            None,
+                        )
+                    })
                     .transpose()
                     .map(Option::flatten)
             })
@@ -1255,7 +1283,14 @@ pub(super) fn catalog(
             .as_ref()
             .map(|key| {
                 store::head_policy_scope(conn, key)?
-                    .map(|resolved| policy_snapshot(conn, &resolved))
+                    .map(|resolved| {
+                        policy_snapshot(
+                            conn,
+                            &resolved,
+                            ctx.grant_revoke_gate().hold_person(),
+                            None,
+                        )
+                    })
                     .transpose()
                     .map(Option::flatten)
             })

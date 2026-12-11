@@ -1,0 +1,155 @@
+use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::Notify;
+
+fn request() -> Request {
+    decode(br#"{"revoke_id":"rvk_42","module":"aft","grant_id":"aftg_example","granted_at_ms":1000000,"requested_at_ms":1500000}"#).unwrap()
+}
+
+#[test]
+fn revoke_subjects_and_wire_names_match_the_holder_contract() {
+    let names = AccountNames::derive("box_example").unwrap();
+    let subjects = Subjects::new(&names);
+    assert_eq!(subjects.durable, "m_aft_revokes");
+    assert_eq!(
+        subjects.request,
+        names
+            .parse_event_subject("ck.box_example.event.cingulate.grant_revoke.v1.aft")
+            .unwrap()
+    );
+    assert_eq!(
+        subjects.confirmation,
+        names
+            .parse_event_subject("ck.box_example.event.aft.grant_revoke_applied.v1.cingulate")
+            .unwrap()
+    );
+    assert_eq!(request().requested_at_ms, 1500000);
+    assert!(decode(br#"{"revoke_id":"rvk_42","module":"plexus","grant_id":"aftg_example","requested_at_ms":1500000}"#).is_none());
+}
+
+#[derive(Default)]
+struct FakeBus {
+    polled: Notify,
+    acked: AtomicBool,
+    reject_publish: AtomicBool,
+    trace: Mutex<Vec<&'static str>>,
+    bodies: Mutex<Vec<serde_json::Value>>,
+}
+
+impl Bus for FakeBus {
+    async fn pending(&self) -> Result<(u64, usize), &'static str> {
+        // The dead instance fetched the only message, but never acked it.
+        self.polled.notify_one();
+        Ok((0, usize::from(!self.acked.load(Ordering::Acquire))))
+    }
+
+    async fn publish(&self, sequence: u64, body: Vec<u8>) -> Result<(), &'static str> {
+        assert_eq!(sequence, 42);
+        self.trace.lock().push("publish");
+        if self.reject_publish.load(Ordering::Relaxed) {
+            return Err("test outage");
+        }
+        self.bodies
+            .lock()
+            .push(serde_json::from_slice(&body).unwrap());
+        Ok(())
+    }
+}
+
+struct FakeDelivery(Arc<FakeBus>);
+
+impl Delivery for FakeDelivery {
+    fn sequence(&self) -> u64 {
+        42
+    }
+
+    async fn ack(&self) -> Result<(), &'static str> {
+        self.0.trace.lock().push("ack");
+        self.0.acked.store(true, Ordering::Release);
+        Ok(())
+    }
+}
+
+struct FakeReader {
+    bus: Arc<FakeBus>,
+    redeliver: Arc<Notify>,
+    delivered: bool,
+}
+
+impl Pull for FakeReader {
+    type Delivery = FakeDelivery;
+
+    async fn pull(&mut self) -> Result<Self::Delivery, &'static str> {
+        if self.delivered {
+            return std::future::pending().await;
+        }
+        self.redeliver.notified().await;
+        self.delivered = true;
+        Ok(FakeDelivery(self.bus.clone()))
+    }
+}
+
+#[tokio::test]
+async fn restart_keeps_programs_gated_until_ack_pending_revoke_is_applied_and_confirmed() {
+    let gate = Arc::new(Gate::default());
+    let _running = gate.begin().unwrap();
+    let bus = Arc::new(FakeBus::default());
+    let redeliver = Arc::new(Notify::new());
+    let mut reader = FakeReader {
+        bus: bus.clone(),
+        redeliver: redeliver.clone(),
+        delivered: false,
+    };
+    let apply = {
+        let bus = bus.clone();
+        Arc::new(move |_: &Request| {
+            bus.trace.lock().push("apply");
+            Ok(Outcome::Revoked)
+        }) as Arc<Apply>
+    };
+    let event = {
+        let pull = next(&mut reader, bus.as_ref(), &gate);
+        tokio::pin!(pull);
+        tokio::select! {
+            biased;
+            _ = &mut pull => panic!("the delayed revoke must not have arrived"),
+            _ = bus.polled.notified() => {},
+        }
+        assert!(
+            !gate.programs_ready(),
+            "zero undelivered is not yet a drain"
+        );
+        redeliver.notify_one();
+        pull.await.unwrap()
+    };
+    bus.reject_publish.store(true, Ordering::Relaxed);
+    assert_eq!(
+        apply_and_confirm(bus.as_ref(), &event, request(), apply.clone()).await,
+        Err("test outage")
+    );
+    assert!(!gate.programs_ready());
+    assert_eq!(*bus.trace.lock(), ["apply", "publish"]);
+    bus.reject_publish.store(false, Ordering::Relaxed);
+    apply_and_confirm(bus.as_ref(), &event, request(), apply)
+        .await
+        .unwrap();
+    assert_eq!(
+        *bus.trace.lock(),
+        ["apply", "publish", "apply", "publish", "ack"]
+    );
+    let body = &bus.bodies.lock()[0];
+    assert_eq!(
+        body,
+        &serde_json::json!({"revoke_id":"rvk_42", "grant_id":"aftg_example", "outcome":"revoked", "applied_at_ms":body["applied_at_ms"]})
+    );
+    assert!(body["applied_at_ms"].as_i64().unwrap() >= 1500000);
+    let pull = next(&mut reader, bus.as_ref(), &gate);
+    tokio::pin!(pull);
+    tokio::select! {
+        biased;
+        _ = &mut pull => panic!("no new revoke is waiting"),
+        _ = bus.polled.notified() => {},
+    }
+    assert!(gate.programs_ready());
+    assert!(!gate.hold_person());
+}

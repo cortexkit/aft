@@ -328,12 +328,28 @@ pub fn authorized(
 }
 
 pub fn list(conn: &Connection, key: &ScopeKey) -> rusqlite::Result<Vec<AccessGrant>> {
-    let mut stmt = conn.prepare("SELECT path,kind,mode FROM access_grants WHERE owner=?1 AND scope_ref=?2 AND epoch=?3 ORDER BY path,kind")?;
-    let rows = stmt
-        .query_map(
-            params![key.owner, key.scope_ref, key.epoch.to_string()],
-            |r| {
-                Ok(AccessGrant {
+    Ok(list_for_policy(conn, key, false, |_| false)?.grants)
+}
+
+pub struct PolicyGrants {
+    pub grants: Vec<AccessGrant>,
+    pub person_could_cover: bool,
+}
+
+/// Copy only usable grants. Record possible coverage before discarding person
+/// grants, so a caller can wait without holding or reusing their authority.
+pub fn list_for_policy(
+    conn: &Connection,
+    key: &ScopeKey,
+    hold_person: bool,
+    mut could_cover: impl FnMut(&AccessGrant) -> bool,
+) -> rusqlite::Result<PolicyGrants> {
+    let mut stmt = conn.prepare("SELECT path,kind,mode,COALESCE(source='person',0) FROM access_grants WHERE owner=?1 AND scope_ref=?2 AND epoch=?3 ORDER BY path,kind")?;
+    let rows = stmt.query_map(
+        params![key.owner, key.scope_ref, key.epoch.to_string()],
+        |r| {
+            Ok((
+                AccessGrant {
                     path: PathBuf::from(r.get::<_, String>(0)?),
                     kind: match r.get::<_, String>(1)?.as_str() {
                         "subtree" => GrantKind::Subtree,
@@ -343,11 +359,24 @@ pub fn list(conn: &Connection, key: &ScopeKey) -> rusqlite::Result<Vec<AccessGra
                         "write" => AccessOperation::Write,
                         _ => AccessOperation::Read,
                     },
-                })
-            },
-        )?
-        .collect();
-    rows
+                },
+                r.get::<_, bool>(3)?,
+            ))
+        },
+    )?;
+    let mut policy = PolicyGrants {
+        grants: Vec::new(),
+        person_could_cover: false,
+    };
+    for row in rows {
+        let (grant, from_person) = row?;
+        if hold_person && from_person {
+            policy.person_could_cover |= could_cover(&grant);
+        } else {
+            policy.grants.push(grant);
+        }
+    }
+    Ok(policy)
 }
 
 pub fn insert(conn: &Connection, key: &ScopeKey, grant: &AccessGrant) -> rusqlite::Result<()> {

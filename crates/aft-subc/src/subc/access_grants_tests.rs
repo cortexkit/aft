@@ -1052,7 +1052,7 @@ fn grants_head_policy_tombstone_returns_no_scope_and_refuses_surviving_authority
             1
         );
         assert!(store::scope_config(&conn, &key).unwrap().is_none());
-        assert!(policy_snapshot(&conn, &key).unwrap().is_none());
+        assert!(policy_snapshot(&conn, &key, false, None).unwrap().is_none());
         let retained_project_root: String = conn
             .query_row(
                 "SELECT json_extract(config, '$.project_root') FROM access_scopes

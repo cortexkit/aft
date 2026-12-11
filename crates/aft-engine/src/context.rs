@@ -72,6 +72,7 @@ mod read_policy_cache {
         route_generation: u64,
         policy: RefCell<Option<Arc<AccessPolicy>>>,
         unrestored: RefCell<Option<Vec<crate::context::launch_grants::UnrestoredGrant>>>,
+        drain_waited: std::cell::Cell<bool>,
     }
 
     impl Entry {
@@ -85,6 +86,9 @@ mod read_policy_cache {
         }
         pub(super) fn set(&self, policy: Arc<AccessPolicy>) {
             *self.policy.borrow_mut() = Some(policy);
+        }
+        pub(super) fn first_drain_wait(&self) -> bool {
+            !self.drain_waited.replace(true)
         }
         pub(super) fn unrestored(
             &self,
@@ -137,6 +141,7 @@ mod read_policy_cache {
             route_generation: crate::access_policy::ask_route_generation(),
             policy: RefCell::new(None),
             unrestored: RefCell::new(None),
+            drain_waited: std::cell::Cell::new(false),
         });
         let previous = CURRENT.with(|slot| slot.replace(Some(entry)));
         let _restore = Restore(previous);
@@ -1966,6 +1971,7 @@ pub struct App {
     /// actor points at this handle so roots do not open duplicate SQLite/WAL
     /// descriptors for the same database.
     db: parking_lot::Mutex<Option<(PathBuf, Arc<Mutex<TrackedConnection>>)>>,
+    grant_revokes: Arc<aft_shell::late_result_bus::grant_revokes::Gate>,
     /// The authenticated module connection's endpoint, independent of model
     /// backend configuration. Consumer routes must use this same daemon.
     subc_connection_file: parking_lot::RwLock<Option<PathBuf>>,
@@ -2788,6 +2794,7 @@ pub fn callgraph_cold_build_spawn_count_for_test() -> usize {
 mod lsp_access;
 mod lsp_applicability;
 mod post_edit_diagnostics;
+mod revoke_policy;
 mod route_lifetime;
 pub use route_lifetime::MeaningOpenerGuard;
 #[path = "context/runtime_handles.rs"]
@@ -8892,6 +8899,15 @@ impl AppContext {
         &self,
         req_id: &str,
     ) -> Result<crate::access_policy::AccessPolicy, crate::protocol::Response> {
+        self.build_access_policy_snapshot(req_id, None)
+            .map(|(policy, _)| policy)
+    }
+
+    fn build_access_policy_snapshot(
+        &self,
+        req_id: &str,
+        requested: Option<&crate::access_policy::AccessGrant>,
+    ) -> Result<(crate::access_policy::AccessPolicy, bool), crate::protocol::Response> {
         #[cfg(any(test, feature = "test-support"))]
         policy_load_probe::policy(req_id);
         use crate::access_policy::{AccessDecision, AccessDenial, AccessPolicy, OutsideRoots};
@@ -8929,48 +8945,12 @@ impl AppContext {
             .map(PathBuf::from)
             .unwrap_or_default();
         let storage = self.storage_dir();
-        let (grants, mode, worker) = if let Some(scope) = crate::access_policy::current_scope() {
-            #[cfg(any(test, feature = "test-support"))]
-            policy_load_probe::grants(req_id);
-            match self.db() {
-                Some(db) => {
-                    let conn = db.lock().map_err(|_| {
-                        crate::protocol::Response::error(
-                            req_id,
-                            "grants_unavailable",
-                            "grant database lock poisoned",
-                        )
-                    })?;
-                    let grants =
-                        crate::db::access_grants::list(&conn, &scope).map_err(|error| {
-                            crate::protocol::Response::error(
-                                req_id,
-                                "grants_unavailable",
-                                error.to_string(),
-                            )
-                        })?;
-                    let mode = crate::db::access_grants::mode(&conn, &scope).map_err(|error| {
-                        crate::protocol::Response::error(
-                            req_id,
-                            "grants_unavailable",
-                            error.to_string(),
-                        )
-                    })?;
-                    let worker =
-                        crate::db::access_grants::is_worker(&conn, &scope).map_err(|error| {
-                            crate::protocol::Response::error(
-                                req_id,
-                                "grants_unavailable",
-                                error.to_string(),
-                            )
-                        })?;
-                    (grants, mode, worker)
-                }
-                None => (Vec::new(), Default::default(), false),
-            }
-        } else {
-            (Vec::new(), Default::default(), false)
-        };
+        let revoke_policy::StoredPolicy {
+            grants,
+            mode,
+            worker,
+            person_could_cover,
+        } = self.stored_policy_for_revoke_gate(req_id, requested)?;
         let elicitation = matches!(
             crate::access_policy::current_ask_route(),
             crate::access_policy::AskRoute::Elicitation { .. }
@@ -9010,7 +8990,7 @@ impl AppContext {
             if force_restrict && !elicitation {
                 policy.outside = AccessDecision::Deny(AccessDenial::OutsideRoots);
             }
-            policy
+            (policy, person_could_cover)
         };
         if crate::bounded_io::current().is_some() {
             crate::bounded_io::run(Path::new("."), None, move |_| Ok(build())).map_err(|error| {
@@ -9085,8 +9065,10 @@ impl AppContext {
             };
             identity.starts_with(crate::path_identity::normalize_path(&absolute))
         });
-        let policy = self.access_policy(req_id)?;
         let operation = AccessOperation::Read;
+        let policy = self.policy_for_saved_path(req_id, operation, &identity, false, |policy| {
+            !denied && policy.decide(operation, &identity, false) == AccessDecision::Ask
+        })?;
         let decision = policy.decide(operation, &identity, false);
         if denied || matches!(decision, AccessDecision::Deny(_)) {
             return Err(crate::protocol::Response::error(
@@ -9219,14 +9201,6 @@ impl AppContext {
             ));
         }
         self.check_unrestored_path(req_id, &identity, artifact_session, preserve_final)?;
-        let mut policy = self.shared_access_policy(req_id)?;
-        path_access::check_read_link_floor(self, req_id, original, &links, &policy)?;
-        // A lost thread-local route must not turn a known plugin host into the
-        // legacy CLI allow path, even if that root's config has no harness yet.
-        // It is reported after the policy decision so a path the policy denies
-        // anyway (outside a restricted root, under a floor) keeps that answer.
-        let route_missing = self.missing_plugin_route()
-            && !policy.roots.iter().any(|root| identity.starts_with(root));
         let decide = |policy: &crate::access_policy::AccessPolicy| {
             path_access::decide(
                 self,
@@ -9238,6 +9212,19 @@ impl AppContext {
                 owned_artifact,
             )
         };
+        let mut policy =
+            self.policy_for_saved_path(req_id, operation, &identity, preserve_final, |policy| {
+                decide(policy) == AccessDecision::Ask
+                    && path_access::check_read_link_floor(self, req_id, original, &links, policy)
+                        .is_ok()
+            })?;
+        path_access::check_read_link_floor(self, req_id, original, &links, &policy)?;
+        // A lost thread-local route must not turn a known plugin host into the
+        // legacy CLI allow path, even if that root's config has no harness yet.
+        // It is reported after the policy decision so a path the policy denies
+        // anyway (outside a restricted root, under a floor) keeps that answer.
+        let route_missing = self.missing_plugin_route()
+            && !policy.roots.iter().any(|root| identity.starts_with(root));
         let mut decision = decide(&policy);
         if let crate::access_policy::AskRoute::Plugin { scope, .. } =
             crate::access_policy::current_ask_route()

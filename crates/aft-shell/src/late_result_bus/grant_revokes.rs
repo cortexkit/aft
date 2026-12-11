@@ -1,0 +1,458 @@
+//! Durable revocation transport. The module supplies the owning database and
+//! the same task-stop behavior used by its direct revoke endpoint.
+use super::{backoff, IO_TIMEOUT};
+use cortexkit_bus_client::{BusClient, BusClientOptions, EventDelivery, EventItem, EventReader};
+use cortexkit_bus_naming::{AccountNames, EventConsumer, EventSubject, EVENT_CONSUMERS};
+use parking_lot::{Condvar, Mutex};
+use serde::{Deserialize, Serialize};
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use subc_client_rs::ConsumerOptions;
+use tokio::sync::oneshot;
+
+pub const CAPABILITY: &str = "grant-revoke/v1";
+const MODULE: &str = "aft";
+const CINGULATE: &str = "cingulate";
+const POLL: Duration = Duration::from_secs(1);
+const WAIT: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct State {
+    started: bool,
+    running: bool,
+    drained: bool,
+}
+
+/// Shared by the reader and all policy snapshots in the same AFT module.
+#[derive(Default)]
+pub struct Gate {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+impl Gate {
+    fn begin(self: &Arc<Self>) -> Option<Running> {
+        let mut state = self.state.lock();
+        if state.running {
+            return None;
+        }
+        *state = State {
+            started: true,
+            running: true,
+            drained: false,
+        };
+        Some(Running(Arc::clone(self)))
+    }
+
+    pub fn running(&self) -> bool {
+        self.state.lock().running
+    }
+
+    /// Builds without a reader preserve their existing folder and file authority.
+    pub fn hold_person(&self) -> bool {
+        let state = self.state.lock();
+        state.started && !state.drained
+    }
+
+    pub fn programs_ready(&self) -> bool {
+        let state = self.state.lock();
+        state.running && state.drained
+    }
+
+    /// Call only after an ungated check failed and a gated grant could cover it.
+    /// No database lock may be held while waiting.
+    pub fn wait_for_drain(&self, deadline: Option<Instant>) -> bool {
+        let limit = Instant::now() + WAIT;
+        let limit = deadline.map_or(limit, |deadline| deadline.min(limit));
+        let mut state = self.state.lock();
+        while state.running && !state.drained && Instant::now() < limit {
+            self.changed.wait_until(&mut state, limit);
+        }
+        state.running && state.drained
+    }
+
+    fn drained(&self) {
+        self.state.lock().drained = true;
+        self.changed.notify_all();
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn start_for_test(self: &Arc<Self>) -> impl Drop {
+        self.begin().expect("only one test reader per app")
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn drain_for_test(&self) {
+        self.drained();
+    }
+}
+
+struct Running(Arc<Gate>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.state.lock().running = false;
+        self.0.changed.notify_all();
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Request {
+    pub revoke_id: String,
+    module: String,
+    pub grant_id: String,
+    pub requested_at_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Revoked,
+    NotFound,
+    KeptRegranted,
+}
+
+#[derive(Serialize)]
+struct Confirmation<'a> {
+    revoke_id: &'a str,
+    grant_id: &'a str,
+    outcome: Outcome,
+    applied_at_ms: i64,
+}
+
+type Apply = dyn Fn(&Request) -> Result<Outcome, String> + Send + Sync;
+
+pub struct Worker(Option<oneshot::Sender<()>>);
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.0.take();
+    }
+}
+
+/// Start before HELLO so the capability is advertised only with a live worker.
+/// Credential issuance and the first drain must not block module attachment.
+pub fn start(
+    path: PathBuf,
+    gate: &Arc<Gate>,
+    apply: impl Fn(&Request) -> Result<Outcome, String> + Send + Sync + 'static,
+) -> Option<Worker> {
+    let gate = gate.clone();
+    let (stop, stopped) = oneshot::channel();
+    let (ready, started) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("aft-grant-revokes".into())
+        .spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                log::warn!("grant revoke reader could not initialize its runtime");
+                return;
+            };
+            let Some(running) = gate.begin() else { return };
+            if ready.send(()).is_err() {
+                return;
+            }
+            runtime.block_on(async {
+                tokio::select! {
+                    _ = stopped => {},
+                    _ = run(&path, &running.0, Arc::new(apply)) => {},
+                }
+            });
+        })
+        .map_err(|error| log::warn!("grant revoke reader did not start: {error}"))
+        .ok()?;
+    started.recv_timeout(IO_TIMEOUT).ok()?;
+    Some(Worker(Some(stop)))
+}
+
+fn consumer_row(module: &str, action: &str) -> &'static EventConsumer {
+    EVENT_CONSUMERS
+        .iter()
+        .find(|row| {
+            row.module_id == module
+                && row
+                    .filter_subjects
+                    .iter()
+                    .any(|subject| subject.split('.').nth(2) == Some(action))
+        })
+        .expect("bus naming declares the revoke durables")
+}
+
+fn subject(names: &AccountNames, filter: &str) -> EventSubject {
+    names
+        .parse_event_subject(&format!("ck.{}.{filter}", names.account()))
+        .expect("literal revoke filter")
+}
+
+struct Subjects {
+    request: EventSubject,
+    request_filter: String,
+    confirmation: EventSubject,
+    durable: String,
+    stream: String,
+}
+
+impl Subjects {
+    fn new(names: &AccountNames) -> Self {
+        let row = consumer_row(MODULE, "grant_revoke");
+        let confirm = consumer_row(CINGULATE, "grant_revoke_applied")
+            .filter_subjects
+            .iter()
+            .map(|filter| subject(names, filter))
+            .find(|event| event.module == MODULE)
+            .expect("Cingulate reads AFT's confirmations");
+        Self {
+            request: subject(names, row.filter_subjects[0]),
+            request_filter: format!("ck.{}.{}", names.account(), row.filter_subjects[0]),
+            confirmation: confirm,
+            durable: row.durable_name().expect("reviewed durable"),
+            stream: names.streams().event.clone(),
+        }
+    }
+}
+
+async fn run(path: &std::path::Path, gate: &Gate, apply: Arc<Apply>) {
+    let mut delay = POLL;
+    let consumer = loop {
+        match tokio::time::timeout(
+            IO_TIMEOUT,
+            aft_base::registration::connect_consumer(
+                "grant_revokes",
+                path,
+                ConsumerOptions::default(),
+            ),
+        )
+        .await
+        {
+            Ok(Ok(consumer)) => break Arc::new(consumer),
+            _ => log::debug!("grant revoke reader waiting for daemon consumer"),
+        }
+        tokio::time::sleep(delay).await;
+        delay = backoff(delay);
+    };
+    loop {
+        let mut options = BusClientOptions::new(MODULE).expect("static module id");
+        options.startup_grace = Duration::ZERO;
+        match tokio::time::timeout(IO_TIMEOUT, BusClient::connect(consumer.clone(), options)).await
+        {
+            Ok(Ok(client)) => {
+                let names = AccountNames::derive(client.acct()).expect("validated bus account");
+                let subjects = Subjects::new(&names);
+                let mut changes = client.connection_changes();
+                let disconnected = async { while changes.changed().await.is_ok() {} };
+                tokio::select! {
+                    _ = disconnected => {},
+                    _ = read(&client, &subjects, gate, &apply) => {},
+                }
+                delay = POLL;
+            }
+            _ => log::debug!("grant revoke reader waiting for bus credentials"),
+        }
+        tokio::time::sleep(delay).await;
+        delay = backoff(delay);
+    }
+}
+
+async fn read(client: &BusClient, subjects: &Subjects, gate: &Gate, apply: &Arc<Apply>) {
+    let mut delay = POLL;
+    loop {
+        let result = async {
+            let mut reader = io("attach", client.event_reader(&subjects.durable)).await?;
+            let bus = RealBus { client, subjects };
+            loop {
+                match next(&mut reader, &bus, gate).await? {
+                    EventItem::Delivery(event) if event.subject == subjects.request => {
+                        if let Some(request) = decode(&event.body) {
+                            let apply = apply.clone();
+                            apply_and_confirm(&bus, &event, request, apply).await?;
+                        } else {
+                            log::warn!("ignoring malformed grant revoke body");
+                            io("terminate malformed body", event.term()).await?;
+                        }
+                    }
+                    EventItem::Delivery(_) => return Err("unexpected revoke subject"),
+                    EventItem::Malformed(event) => {
+                        log::warn!(
+                            "ignoring malformed grant revoke envelope: {:?}",
+                            event.reason
+                        );
+                        io("terminate malformed envelope", event.term()).await?;
+                    }
+                    _ => return Err("unexpected revoke delivery"),
+                }
+                delay = POLL;
+            }
+        }
+        .await;
+        if let Err(reason) = result {
+            log::debug!("grant revoke reader retrying: {reason}");
+        }
+        tokio::time::sleep(delay).await;
+        delay = backoff(delay);
+    }
+}
+
+fn decode(body: &[u8]) -> Option<Request> {
+    serde_json::from_slice::<Request>(body)
+        .ok()
+        .filter(|request| {
+            request.module == MODULE
+                && !request.revoke_id.is_empty()
+                && !request.grant_id.is_empty()
+        })
+}
+
+async fn io<T, E>(
+    reason: &'static str,
+    action: impl Future<Output = Result<T, E>>,
+) -> Result<T, &'static str> {
+    tokio::time::timeout(IO_TIMEOUT, action)
+        .await
+        .map_err(|_| reason)?
+        .map_err(|_| reason)
+}
+
+trait Pull {
+    type Delivery;
+    async fn pull(&mut self) -> Result<Self::Delivery, &'static str>;
+}
+
+impl Pull for EventReader {
+    type Delivery = EventItem;
+
+    async fn pull(&mut self) -> Result<EventItem, &'static str> {
+        self.next().await.map_err(|_| "pull")
+    }
+}
+
+trait Bus {
+    async fn pending(&self) -> Result<(u64, usize), &'static str>;
+    async fn publish(&self, sequence: u64, body: Vec<u8>) -> Result<(), &'static str>;
+}
+
+struct RealBus<'a> {
+    client: &'a BusClient,
+    subjects: &'a Subjects,
+}
+
+impl Bus for RealBus<'_> {
+    async fn pending(&self) -> Result<(u64, usize), &'static str> {
+        let js = async_nats::jetstream::new(self.client.connection().client());
+        let consumer: async_nats::jetstream::consumer::PullConsumer = io(
+            "read durable counts",
+            js.get_consumer_from_stream(&self.subjects.durable, &self.subjects.stream),
+        )
+        .await?;
+        let info = consumer.cached_info();
+        let filters = info
+            .config
+            .filter_subjects
+            .iter()
+            .map(String::as_str)
+            .chain(
+                (!info.config.filter_subject.is_empty())
+                    .then_some(info.config.filter_subject.as_str()),
+            );
+        if !filters.eq([self.subjects.request_filter.as_str()]) {
+            return Err("revoke durable filter does not match bus naming");
+        }
+        Ok((info.num_pending, info.num_ack_pending))
+    }
+
+    async fn publish(&self, sequence: u64, body: Vec<u8>) -> Result<(), &'static str> {
+        let subject = &self.subjects.confirmation;
+        // A redelivery can reuse a confirmed publish. A fresh publish of the
+        // same revoke id still receives its own confirmation.
+        let msg_id = format!("aft:grant-revoke-applied:{sequence}");
+        io(
+            "publish confirmation",
+            self.client.publish_event(
+                &subject.event,
+                subject.version,
+                subject.reader.as_deref(),
+                &msg_id,
+                body,
+            ),
+        )
+        .await
+        .map(|_| ())
+    }
+}
+
+async fn next<P: Pull>(
+    reader: &mut P,
+    bus: &impl Bus,
+    gate: &Gate,
+) -> Result<P::Delivery, &'static str> {
+    let pull = reader.pull();
+    tokio::pin!(pull);
+    if gate.hold_person() {
+        let probe = async {
+            // Pull in parallel: an earlier process may have fetched all messages
+            // already. The durable still owes us those unacknowledged deliveries.
+            loop {
+                if bus.pending().await? == (0, 0) {
+                    return Ok(());
+                }
+                tokio::time::sleep(POLL).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            delivery = &mut pull => return delivery,
+            drained = probe => {
+                drained?;
+                gate.drained();
+            }
+        }
+    }
+    pull.await
+}
+
+trait Delivery {
+    fn sequence(&self) -> u64;
+    async fn ack(&self) -> Result<(), &'static str>;
+}
+
+impl Delivery for EventDelivery {
+    fn sequence(&self) -> u64 {
+        self.stream_sequence
+    }
+
+    async fn ack(&self) -> Result<(), &'static str> {
+        io("ack revoke", EventDelivery::ack(self)).await
+    }
+}
+
+async fn apply_and_confirm(
+    bus: &impl Bus,
+    event: &impl Delivery,
+    request: Request,
+    apply: Arc<Apply>,
+) -> Result<(), &'static str> {
+    let (request, outcome, applied_at_ms) = tokio::task::spawn_blocking(move || {
+        let outcome = apply(&request).map_err(|error| {
+            log::warn!("could not apply grant revoke: {error}");
+            "apply revoke"
+        })?;
+        Ok((request, outcome, aft_db::db::call_ledger::now_ms()))
+    })
+    .await
+    .map_err(|_| "revoke apply worker")??;
+    let body = serde_json::to_vec(&Confirmation {
+        revoke_id: &request.revoke_id,
+        grant_id: &request.grant_id,
+        outcome,
+        applied_at_ms,
+    })
+    .map_err(|_| "encode confirmation")?;
+    bus.publish(event.sequence(), body).await?;
+    event.ack().await
+}
+
+#[cfg(test)]
+mod tests;

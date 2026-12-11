@@ -330,6 +330,19 @@ pub(super) fn build_manifest_without(disabled: &[String]) -> ModuleManifest {
     filter_manifest_tools(build_manifest(), disabled)
 }
 
+pub(super) fn declare_grant_revokes(
+    manifest: &mut ModuleManifest,
+    revokes: &crate::late_result_bus::grant_revokes::Gate,
+) {
+    if revokes.running() {
+        if let Some(capabilities) = &mut manifest.capabilities {
+            capabilities
+                .provides
+                .push(crate::late_result_bus::grant_revokes::CAPABILITY.to_owned());
+        }
+    }
+}
+
 /// Attach the provenance AFT declares on its HELLO. `None` (no launch nonce)
 /// leaves the manifest without a provenance block, as before.
 pub(super) fn declare_provenance(

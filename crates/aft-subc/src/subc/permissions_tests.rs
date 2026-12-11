@@ -69,6 +69,190 @@ fn revoke(db: &Mutex<crate::db::TrackedConnection>, id: &str, stopped: usize) ->
 }
 
 #[test]
+fn grant_revoke_bus_obeys_timestamps_and_replays_for_every_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(dir.path());
+    let folder = crate::policy_path::policy_path(dir.path());
+    {
+        let conn = db.lock().unwrap();
+        for kind in [GrantKind::Subtree, GrantKind::File] {
+            store::insert_with_source(
+                &conn,
+                &head(),
+                &grant(&folder, kind, AccessOperation::Read),
+                Some("el_path"),
+                Some(access_grant_rows::GrantSource::Person),
+            )
+            .unwrap();
+        }
+        program_grants::insert(
+            &conn,
+            &program_grants::NewGrant {
+                project_root: &folder,
+                worktrees: &[],
+                programs: &[folder.join("tool")],
+                card_ref: "el_escape",
+                scope: &head(),
+                holder: &GrantHolder::Agent {
+                    agent_id: Some("agent-alf".into()),
+                },
+            },
+        )
+        .unwrap();
+        remote_grant_rows::save(
+            &conn,
+            &remote_grant_rows::Key {
+                pairing_id: "pair".into(),
+                caller_id: "caller".into(),
+                project_id: "project".into(),
+                root_kind: "main",
+                root_key: "root".into(),
+            },
+            &folder.to_string_lossy(),
+            remote_grant_rows::Mode::Read,
+            "read",
+            "el_remote",
+        )
+        .unwrap();
+        for table in ["access_grants", "remote_folder_grants", "program_grants"] {
+            conn.execute(&format!("UPDATE {table} SET granted_at_ms=2000"), [])
+                .unwrap();
+        }
+    }
+    let rows = list_all(&db);
+    assert_eq!(rows.len(), 4);
+    for row in rows {
+        let id = row["id"].as_str().unwrap();
+        let scope = row["scope"].as_str().unwrap();
+        let no_stop = |_: RevokedGrant<'_>| panic!("a kept or absent row never stops work");
+        assert_eq!(
+            apply_revoke(&db, id, Some(1999), no_stop).unwrap(),
+            (Outcome::KeptRegranted, 0)
+        );
+        assert_eq!(
+            apply_revoke(&db, id, Some(1999), no_stop).unwrap(),
+            (Outcome::KeptRegranted, 0)
+        );
+        let stop = |grant: RevokedGrant<'_>| {
+            assert!(
+                db.try_lock().is_ok(),
+                "stop must run after releasing the DB lock"
+            );
+            match grant {
+                RevokedGrant::Local(local) => {
+                    assert_eq!(local.path, folder);
+                    assert_eq!(local.scope, head());
+                    assert_eq!(scope, scope_token(local));
+                }
+                RevokedGrant::Remote(remote) => assert_eq!(remote, id),
+            }
+            assert_ne!(scope, PROGRAM_SCOPE, "a program grant stops nothing");
+            1
+        };
+        let at = if scope == PROGRAM_SCOPE { 2001 } else { 2000 };
+        assert_eq!(
+            apply_revoke(&db, id, Some(at), stop).unwrap(),
+            (Outcome::Revoked, usize::from(scope != PROGRAM_SCOPE))
+        );
+        assert_eq!(
+            apply_revoke(&db, id, Some(at), no_stop).unwrap(),
+            (Outcome::NotFound, 0)
+        );
+    }
+    assert!(list_all(&db).is_empty());
+}
+
+#[test]
+fn grant_revoke_pending_snapshot_omits_person_but_keeps_all_other_sources() {
+    use super::super::access_grants::policy_snapshot;
+    use access_grant_rows::GrantSource;
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(dir.path());
+    let folder = crate::policy_path::policy_path(dir.path());
+    let person = grant(
+        &folder.join("person"),
+        GrantKind::Subtree,
+        AccessOperation::Read,
+    );
+    let conn = db.lock().unwrap();
+    for (name, source) in [
+        ("head-grant", Some(GrantSource::HeadGrant)),
+        ("head-policy", Some(GrantSource::HeadPolicy)),
+        ("unknown", Some(GrantSource::Unknown)),
+        ("legacy", None),
+    ] {
+        store::insert_with_source(
+            &conn,
+            &head(),
+            &grant(
+                &folder.join(name),
+                GrantKind::Subtree,
+                AccessOperation::Read,
+            ),
+            None,
+            source,
+        )
+        .unwrap();
+    }
+    store::insert_with_source(
+        &conn,
+        &head(),
+        &person,
+        Some("el_path"),
+        Some(GrantSource::Person),
+    )
+    .unwrap();
+    let file = grant(
+        &person.path.join("file"),
+        GrantKind::File,
+        AccessOperation::Read,
+    );
+    let snapshot = policy_snapshot(&conn, &head(), true, Some(&file))
+        .unwrap()
+        .unwrap();
+    assert!(snapshot.person_could_cover);
+    let snapshot_no_cover = policy_snapshot(
+        &conn,
+        &head(),
+        true,
+        Some(&grant(
+            &folder.join("other"),
+            GrantKind::File,
+            AccessOperation::Read,
+        )),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(!snapshot_no_cover.person_could_cover);
+    let storage = folder.join("store");
+    drop(conn);
+    let policy = snapshot.resolve(&storage);
+    assert!(!policy.grants.contains(&person));
+    assert_eq!(policy.grants.len(), 4);
+}
+
+#[test]
+fn grant_revoke_capability_requires_a_running_reader() {
+    let gate = Arc::new(grant_revokes::Gate::default());
+    let declared = || {
+        let mut manifest = super::super::manifest::build_manifest();
+        super::super::manifest::declare_grant_revokes(&mut manifest, &gate);
+        manifest
+            .capabilities
+            .unwrap()
+            .provides
+            .iter()
+            .any(|token| token == grant_revokes::CAPABILITY)
+    };
+    assert!(!declared());
+    let running = gate.start_for_test();
+    assert!(declared());
+    assert!(!gate.programs_ready());
+    drop(running);
+    assert!(!declared());
+}
+
+#[test]
 fn permissions_program_rows_have_card_provenance_and_revoke_without_stopping() {
     let dir = tempfile::tempdir().unwrap();
     let db = database(dir.path());
