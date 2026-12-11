@@ -32,7 +32,7 @@ use aft_store::text::{
 };
 
 use super::callgraph::{CheckoutInputs, EncodedResolution, FileResolution};
-use super::content::language_for;
+use super::content::language_for_extraction;
 #[cfg(test)]
 use super::content::EXTRACTOR_VERSION;
 use super::graph_store::{Held, SectionsWriter, StoredSlices};
@@ -4468,14 +4468,14 @@ impl ContentSink for BuildSink {
         let Ok(path_text) = std::str::from_utf8(path) else {
             return;
         };
-        let Some(language) = language_for(path_text, bytes) else {
+        let Some(classified) = language_for_extraction(path_text, bytes) else {
             return;
         };
         self.languages
             .lock()
             .expect("no panics while holding it")
-            .insert(path.to_vec(), language.clone());
-        let record_key = crate::data_layer::content::record_key(key, &language);
+            .insert(path.to_vec(), classified.name.clone());
+        let record_key = crate::data_layer::content::record_key(key, &classified.name);
         let parse_key = record_key.digest().to_string();
         let held = if self.stage.is_some() {
             self.staged
@@ -4515,14 +4515,7 @@ impl ContentSink for BuildSink {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 Ok(record)
             }
-            None => {
-                super::grammar::extract(bytes, &language, Path::new(path_text)).map(|mut record| {
-                    // Without them a configuration file's TODOs are reported
-                    // unread; the resolver still reads its bytes.
-                    let _ = super::content::add_config_markers(&mut record, path_text, bytes);
-                    record
-                })
-            }
+            None => super::grammar::extract_classified(bytes, path_text, classified),
         };
         match extracted {
             Ok(record) if self.stage.is_some() => {
