@@ -93,6 +93,38 @@ fn unscoped_inspect_names_rust_that_starts_after_its_startup_wait() {
     assert_eq!(gaps[0]["kind"], "failed_producer", "{response:#}");
 }
 
+/// When `cargo check` is still running at the end of the budget, the Rust files
+/// are named as incomplete with that cause first (a slow runner may add a
+/// freshness gap after it), not certified from reports lacking compiler errors.
+#[test]
+fn scoped_blocking_inspect_names_an_unfinished_cargo_check() {
+    let (_temp_dir, root, file) = single_crate_fixture("sweep-flycheck-slow");
+    let ctx = configured_context_with_diagnostics_timeout(&root, 10_000);
+    configure_fake_rust_lsp(&ctx);
+    ctx.lsp().set_extra_env("AFT_FAKE_LSP_FLYCHECK", "never");
+    wait_for_rust_server_startup(&ctx, &file);
+    // The fake emits BEGIN during initialization and never emits END in this mode.
+    let progress = collect_lsp_notifications(&ctx, "$/progress", 1);
+    assert_eq!(progress[0]["token"], "rust-analyzer/flycheck/0");
+    assert_eq!(progress[0]["value"]["kind"], "begin");
+
+    let response = scoped_diagnostics_inspect(&ctx, "inspect-sweep-flycheck-slow", "src");
+
+    assert_eq!(response["complete"], false, "response: {response:#}");
+    let uncovered = uncovered_files(&response);
+    assert_eq!(uncovered.len(), 1, "response: {response:#}");
+    assert_eq!(uncovered[0].0, "src/lib.rs");
+    assert!(
+        uncovered[0].1.starts_with("still checking:"),
+        "response: {response:#}"
+    );
+    let text = response["text"].as_str().expect("rendered text");
+    assert!(
+        text.starts_with(RUST_CHECK_RUNNING_LEAD) && names_running_rust_check(text),
+        "{text}"
+    );
+}
+
 /// An unscoped inspect makes a whole-project claim, so it too must wait for
 /// rust-analyzer's `cargo check`. The fake's check never finishes: the
 /// answer names the running check instead of certifying the published
@@ -321,7 +353,7 @@ fn only_the_named_cargo_delay_is_retried() {
 /// BEGIN reaches the reader before the sender records the acknowledged input.
 #[test]
 fn scoped_rust_inspect_reports_an_unstarted_first_check_as_unknown_then_asks_again() {
-    let (_temp_dir, root, _lib) = single_crate_fixture("first-check-dropped");
+    let (temp_dir, root, file) = single_crate_fixture("first-check-dropped");
     write_file(
         &root,
         "src/lib.rs",
@@ -331,7 +363,25 @@ fn scoped_rust_inspect_reports_an_unstarted_first_check_as_unknown_then_asks_aga
     configure_fake_rust_lsp(&ctx);
     ctx.lsp().set_extra_env("AFT_FAKE_LSP_CHECK_ON_SAVE", "0");
     ctx.lsp().set_extra_env("AFT_FAKE_LSP_CHECK_DROP", "load");
+    let check_log = temp_dir.path().join("check-log");
+    ctx.lsp()
+        .set_extra_env("AFT_FAKE_LSP_CHECK_LOG", check_log.to_str().unwrap());
     let trace = aft::lsp::CompletedRustCheckTrace::wait_for_run_flycheck_begin(&root);
+    wait_for_rust_server_startup(&ctx, &file);
+    // The log marks the fake's decision without draining the quiescence
+    // notification that tells inspect to expect the load check.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let checks = checks_asked_for(&check_log);
+        if checks == ["load dropped"] {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "fake server did not log its dropped load check: {checks:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
 
     let first = scoped_diagnostics_inspect(&ctx, "first-check-dropped", "src/lib.rs");
     assert!(

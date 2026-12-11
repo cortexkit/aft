@@ -4014,34 +4014,6 @@ fn scoped_blocking_inspect_waits_to_pull_native_rust_diagnostics_until_current_c
 #[path = "inspect_command_test/sweep_cap.rs"]
 mod sweep_cap;
 
-/// When `cargo check` is still running at the end of the budget, the Rust files
-/// are named as incomplete with that cause first (a slow runner may add a
-/// freshness gap after it), not certified from reports lacking compiler errors.
-#[test]
-fn scoped_blocking_inspect_names_an_unfinished_cargo_check() {
-    let (_temp_dir, root, _lib) = single_crate_fixture("sweep-flycheck-slow");
-    let ctx = configured_context_with_diagnostics_timeout(&root, 10_000);
-    configure_fake_rust_lsp(&ctx);
-    ctx.lsp().set_extra_env("AFT_FAKE_LSP_FLYCHECK", "never");
-
-    let response = scoped_diagnostics_inspect(&ctx, "inspect-sweep-flycheck-slow", "src");
-
-    assert_eq!(response["complete"], false, "response: {response:#}");
-    let uncovered = uncovered_files(&response);
-    assert_eq!(uncovered.len(), 1, "response: {response:#}");
-    assert_eq!(uncovered[0].0, "src/lib.rs");
-    assert!(
-        uncovered[0].1.starts_with("still checking:"),
-        "response: {response:#}"
-    );
-    let text = response["text"].as_str().expect("rendered text");
-    assert!(
-        text.starts_with(rust_readiness::RUST_CHECK_RUNNING_LEAD)
-            && rust_readiness::names_running_rust_check(text),
-        "{text}"
-    );
-}
-
 /// A TypeScript server started for an earlier request keeps its runtime note
 /// (which SDK it runs). An inspect scoped to Rust files must not repeat it.
 /// The fake is installed as the project's `typescript-language-server` so the
@@ -5009,22 +4981,21 @@ fn blocking_inspect_returns_before_the_configured_request_deadline() {
         "Cargo.toml",
         "[package]\nname = \"diag-blocking-deadline\"\n",
     );
-    write_file(&root, "src/main.rs", "fn main() {}\n");
+    let file = write_file(&root, "src/main.rs", "fn main() {}\n");
     let ctx = configured_context_with_diagnostics_timeout(&root, 10_000);
     configure_fake_rust_lsp(&ctx);
     // Warming mode without any later edit: the server declares warming at
     // startup and nothing ever declares quiescence.
     ctx.lsp().set_extra_env("AFT_FAKE_LSP_SERVER_STATUS", "1");
+    rust_readiness::wait_for_rust_server_startup(&ctx, &file);
+    let status = collect_lsp_notifications(&ctx, "experimental/serverStatus", 1);
+    assert_eq!(status[0]["quiescent"], false);
 
     let started = Instant::now();
-    let response = serde_json::to_value(handle_inspect_tool_call(
-        &request(json!({
-            "id": "inspect-blocking-deadline",
-            "command": "inspect",
-        })),
+    let response = inspect_tool_call(
         &ctx,
-    ))
-    .expect("inspect response serializes");
+        json!({"id": "inspect-blocking-deadline", "command": "inspect"}),
+    );
 
     assert_eq!(response["success"], true, "response: {response:#}");
     assert_eq!(response["complete"], false);
