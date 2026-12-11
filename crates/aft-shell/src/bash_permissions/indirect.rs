@@ -66,6 +66,10 @@ pub(super) struct Script {
     pub syntax: Option<ShellSyntax>,
     /// Only argv rendering adds quotes around `time` to avoid parsing a keyword.
     pub quoted_argv_time: bool,
+    /// Whether a launcher such as `env` or `nohup` runs the code's first word
+    /// as a program file. Such a launcher looks the name up in `PATH` itself,
+    /// so the builtins of the shell that parsed the launcher line don't apply.
+    pub runs_file: bool,
 }
 
 pub(super) const QUOTED_ARGV_TIME: &str = "'time'";
@@ -115,6 +119,7 @@ impl Delegation {
                 input_tail,
                 syntax,
                 quoted_argv_time: false,
+                runs_file: false,
             });
         }
     }
@@ -126,10 +131,16 @@ impl Delegation {
         if args.first().and_then(Word::as_deref) == Some("exec") {
             return Err(());
         }
-        self.shell_argv(args, same_directory)
+        self.push_argv(args, same_directory, true)
     }
 
+    /// An argv that a shell runs as a simple command, such as the operand of
+    /// the `command` builtin, so the shell's own builtins can still run it.
     fn shell_argv(&mut self, args: Words<'_>, same_directory: bool) -> Known<()> {
+        self.push_argv(args, same_directory, false)
+    }
+
+    fn push_argv(&mut self, args: Words<'_>, same_directory: bool, runs_file: bool) -> Known<()> {
         if !args.is_empty() {
             // The executable must be known. Its arguments can keep their
             // shell spelling as input to the scanner, which applies the
@@ -163,6 +174,7 @@ impl Delegation {
                 input_tail: args.last().is_some_and(|word| word.input_placeholder),
                 syntax: None,
                 quoted_argv_time,
+                runs_file,
             });
         }
         Ok(())
