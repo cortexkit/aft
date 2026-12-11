@@ -30,9 +30,10 @@ use crate::commands::bash_orchestrate::{
 use crate::commands::bash_status::{
     format_erased_task_message, format_unknown_polled_task_message,
 };
+use crate::commands::blocking_wait::ReplyBudget;
 use crate::context::AppContext;
 use crate::protocol::{RawRequest, Response};
-use crate::response_finalize::{DispatchOutcome, PendingResponse};
+use crate::response_finalize::{DispatchOutcome, PendingResponse, PendingResponseSender};
 use crate::task_watch_lines::EACH_LINE_NEEDS_BACKGROUND;
 
 /// The wait a primary session's watch gets when it passes no timeout. Mirrors
@@ -62,7 +63,7 @@ const PREVIEW_BYTES: usize = crate::bash_background::output::RUNNING_OUTPUT_PREV
 #[doc(hidden)]
 pub type WatchReplyTimingSink = Arc<OnceLock<WatchReplyTiming>>;
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 #[doc(hidden)]
 pub struct WatchReplyTiming {
     recovery: Duration,
@@ -70,6 +71,10 @@ pub struct WatchReplyTiming {
     status: Duration,
     preview: Duration,
     format: Duration,
+    last_park: Duration,
+    last_park_overrun: Duration,
+    last_status: Duration,
+    settle: Duration,
 }
 
 impl WatchReplyTiming {
@@ -84,6 +89,39 @@ impl WatchReplyTiming {
             self.preview.as_millis(),
             self.format.as_millis(),
         );
+    }
+
+    fn send(
+        &self,
+        tx: PendingResponseSender<Response>,
+        response: Response,
+        budget: ReplyBudget,
+        worker_task_id: Option<&str>,
+    ) {
+        // Sending consumes the sender, which notifies the transport after enqueueing.
+        let started = Instant::now();
+        if tx.send(response).is_err() {
+            return;
+        }
+        let enqueue_notify = started.elapsed();
+        if let Some((task_id, late)) =
+            worker_task_id.and_then(|id| budget.client_deadline_overrun().map(|late| (id, late)))
+        {
+            crate::slog_warn!(
+                "bash_watch queued reply after client deadline: task_id={task_id:?} late_us={} recovery_us={} scan_us={} status_us={} last_park_us={} last_park_overrun_us={} last_status_us={} snapshot_us={} render_us={} settle_us={} enqueue_notify_us={}",
+                late.as_micros(),
+                self.recovery.as_micros(),
+                self.scan.as_micros(),
+                self.status.as_micros(),
+                self.last_park.as_micros(),
+                self.last_park_overrun.as_micros(),
+                self.last_status.as_micros(),
+                self.preview.as_micros(),
+                self.format.as_micros(),
+                self.settle.as_micros(),
+                enqueue_notify.as_micros(),
+            );
+        }
     }
 }
 
@@ -358,15 +396,14 @@ fn poll_delay(elapsed: Duration) -> Duration {
 /// that would deliver an async watch's notification, so `background` only
 /// changes how long a worker waits (see [`effective_wait_ms`]).
 pub fn handle_deferred(req: &RawRequest, ctx: Arc<AppContext>) -> DispatchOutcome {
-    let budget =
-        crate::commands::blocking_wait::ReplyBudget::from_envelope(Instant::now(), &req.params);
+    let budget = ReplyBudget::from_envelope(Instant::now(), &req.params);
     handle_deferred_with_budget(req, ctx, budget)
 }
 
 pub(crate) fn handle_deferred_with_budget(
     req: &RawRequest,
     ctx: Arc<AppContext>,
-    budget: crate::commands::blocking_wait::ReplyBudget,
+    budget: ReplyBudget,
 ) -> DispatchOutcome {
     handle_deferred_with_observation_only(req, ctx, budget, false)
 }
@@ -376,7 +413,7 @@ pub(crate) fn handle_deferred_with_budget(
 pub fn handle_deferred_with_observation_only(
     req: &RawRequest,
     ctx: Arc<AppContext>,
-    budget: crate::commands::blocking_wait::ReplyBudget,
+    budget: ReplyBudget,
     observation_only: bool,
 ) -> DispatchOutcome {
     handle_deferred_yieldable(req, ctx, budget, observation_only, None, None)
@@ -509,7 +546,7 @@ impl YieldSignal {
 pub fn handle_deferred_yieldable(
     req: &RawRequest,
     ctx: Arc<AppContext>,
-    budget: crate::commands::blocking_wait::ReplyBudget,
+    budget: ReplyBudget,
     observation_only: bool,
     yield_signal: Option<Arc<YieldSignal>>,
     timing_sink: Option<WatchReplyTimingSink>,
@@ -601,6 +638,9 @@ pub fn handle_deferred_yieldable(
             let _grant_scope = crate::access_policy::scope_guard(grant_scope);
             crate::sandbox_spawn::with_authenticated_principal(principal, || {
                 let mut timing = WatchReplyTiming::default();
+                let send = |response, task_id: &str, timing: &WatchReplyTiming| {
+                    timing.send(tx, response, budget, worker.then_some(task_id));
+                };
                 let recovery_started = Instant::now();
                 // Configure acknowledges the route before its replay tail finishes.
                 // Resolve the durable record before starting the wait, off executor
@@ -620,12 +660,14 @@ pub fn handle_deferred_yieldable(
                         project_root.as_deref(),
                         harness.as_deref(),
                     ) {
+                        timing.recovery = recovery_started.elapsed();
                         let response = Response::error(&thread_id, "task_recovery_failed", error);
-                        if !yield_signal
-                            .as_ref()
-                            .is_some_and(|signal| restart::watch_finished(signal, &response))
-                        {
-                            let _ = tx.send(response);
+                        if !measure(&mut timing.settle, || {
+                            yield_signal
+                                .as_ref()
+                                .is_some_and(|signal| restart::watch_finished(signal, &response))
+                        }) {
+                            send(response, &task_id, &timing);
                         }
                         return;
                     }
@@ -652,12 +694,13 @@ pub fn handle_deferred_yieldable(
                         "task_not_found",
                         format_unknown_polled_task_message(&watch.task_id, &shell_tool),
                     );
-                    if !watch
-                        .yield_signal
-                        .as_ref()
-                        .is_some_and(|signal| restart::watch_finished(signal, &response))
-                    {
-                        let _ = tx.send(response);
+                    if !measure(&mut timing.settle, || {
+                        watch
+                            .yield_signal
+                            .as_ref()
+                            .is_some_and(|signal| restart::watch_finished(signal, &response))
+                    }) {
+                        send(response, &watch.task_id, &timing);
                     }
                     return;
                 }
@@ -689,8 +732,10 @@ pub fn handle_deferred_yieldable(
                             let response = measure(&mut timing.format, || {
                                 watch.reply(&thread_id, snapshot, &waited)
                             });
-                            if restart::offer_release(signal, &response) {
-                                let _ = tx.send(response);
+                            if measure(&mut timing.settle, || {
+                                restart::offer_release(signal, &response)
+                            }) {
+                                send(response, &watch.task_id, &timing);
                                 return;
                             }
                         }
@@ -720,15 +765,12 @@ pub fn handle_deferred_yieldable(
                 if let Some(sink) = timing_sink {
                     let _ = sink.set(timing);
                 }
-                if watch
-                    .yield_signal
-                    .as_ref()
-                    .is_some_and(|signal| restart::watch_finished(signal, &response))
-                {
-                    let _ = tx.send(response);
-                    return;
+                if let Some(signal) = &watch.yield_signal {
+                    measure(&mut timing.settle, || {
+                        restart::watch_finished(signal, &response)
+                    });
                 }
-                let _ = tx.send(response);
+                send(response, &watch.task_id, &timing);
             })
         },
     ) {
@@ -778,7 +820,7 @@ struct WatchJob {
     worker: bool,
     worker_limit_ms: u64,
     primary_cap_ms: u64,
-    budget: crate::commands::blocking_wait::ReplyBudget,
+    budget: ReplyBudget,
     observation_only: bool,
     storage_dir: std::path::PathBuf,
     project_root: Option<std::path::PathBuf>,
@@ -854,16 +896,17 @@ impl WatchJob {
             // A worker waiting on its task keeps the task's default hard kill
             // at least one worker wait limit away, as every other worker wait
             // does (see `BgTaskRegistry::renew_hard_kill`).
-            let snapshot = measure(&mut timing.status, || {
-                if self.worker && !self.observation_only {
-                    self.registry.renew_hard_kill(
-                        &self.task_id,
-                        &self.session,
-                        Duration::from_millis(self.worker_limit_ms),
-                    );
-                }
-                self.observed_status(0)
-            });
+            let status_started = Instant::now();
+            if self.worker && !self.observation_only {
+                self.registry.renew_hard_kill(
+                    &self.task_id,
+                    &self.session,
+                    Duration::from_millis(self.worker_limit_ms),
+                );
+            }
+            let snapshot = self.observed_status(0);
+            timing.last_status = status_started.elapsed();
+            timing.status += timing.last_status;
             let mut terminal = snapshot
                 .as_ref()
                 .is_none_or(|snapshot| snapshot.info.status.is_terminal());
@@ -969,6 +1012,7 @@ impl WatchJob {
                 let requested = poll_tests::before_park(pause, requested);
                 requested
             };
+            let park_started = Instant::now();
             if held {
                 cancellation.wait_for_wake(pause, yielded);
             } else if cancellation.wait_for_cancellation_or(pause, yielded)
@@ -979,6 +1023,8 @@ impl WatchJob {
             {
                 return None;
             }
+            timing.last_park = park_started.elapsed();
+            timing.last_park_overrun = timing.last_park.saturating_sub(pause);
         }
     }
 
@@ -2349,10 +2395,11 @@ mod tests {
                 + 800
         );
         let started = Instant::now();
+        let watchdog = Duration::from_secs(5);
         // Dispatch on the test thread so Tokio blocking-pool startup is not
-        // charged to the client's window. Still include the entire watch,
-        // final snapshot, reply rendering, and completion notification.
-        let response = tokio::time::timeout(Duration::from_secs(30), async {
+        // charged to the watch. Check delivery separately from the precise
+        // cutoff, which the paused-clock poll test checks without scheduling noise.
+        let response = tokio::time::timeout(watchdog, async {
             match with_authenticated_principal(worker, || handle_deferred(&watch, Arc::clone(&ctx)))
             {
                 DispatchOutcome::Immediate(response) => response,
@@ -2366,8 +2413,8 @@ mod tests {
         .expect("worker watch must answer before the test deadline, not its 30-minute window");
         let elapsed = started.elapsed();
         assert!(
-            elapsed < Duration::from_millis(700),
-            "reply arrived after safety cutoff: elapsed={elapsed:?}, client deadline=800ms"
+            elapsed < watchdog,
+            "worker watch missed the delivery watchdog: elapsed={elapsed:?}"
         );
         assert!(response.success, "{response:?}");
         assert_eq!(response.data["status"], "running", "{response:?}");
