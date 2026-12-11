@@ -773,6 +773,10 @@ fn scan_at_depth(
                                 cwd_operation,
                                 None,
                             );
+                        } else {
+                            // A folder the scan can't place, such as one
+                            // through `/proc/self/cwd`, is unknown.
+                            *cwd = None;
                         }
                     });
                 }
@@ -1011,6 +1015,8 @@ fn scan_at_depth(
                         cwd_operation,
                         None,
                     );
+                } else {
+                    *cwd = None;
                 }
             });
         }
@@ -3616,10 +3622,23 @@ fn dynamic(text: &str) -> bool {
 /// with `lnk -> ../other` is the `w` next to `other`. A part that doesn't
 /// exist yet is appended as written.
 fn resolve_existing(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| {
+    // A per-process folder would resolve to the scanner's own; keep such a
+    // path as written (see `resolve_physical`).
+    on_disk(path).unwrap_or_else(|| super::normalize_path(path))
+}
+
+/// [`resolve_existing`], or `None` for a path through `/proc/self/cwd` or
+/// one of its kin (see `path_resolution::reaches_own_process`): the shell
+/// that runs the command finds its own folders there, not the scanner's,
+/// which resolving here would give.
+fn on_disk(path: &Path) -> Option<PathBuf> {
+    if super::path_resolution::reaches_own_process(path) {
+        return None;
+    }
+    Some(std::fs::canonicalize(path).unwrap_or_else(|_| {
         let resolved = super::path_resolution::resolve(path, false);
         super::normalize_path(resolved.as_deref().unwrap_or(path))
-    })
+    }))
 }
 
 /// [`resolve_existing`]: `path` as the folders on disk lead now, without
@@ -3631,13 +3650,13 @@ pub(super) fn resolve_on_disk(path: &Path) -> PathBuf {
 /// [`resolve_existing`] for a path the line uses, which also follows the
 /// symlinks and hard links that commands earlier in the line create (see
 /// `created_links`). `None` when it leads through one whose target the
-/// scan can't tell.
+/// scan can't tell, or through a per-process folder (see [`on_disk`]).
 pub(super) fn resolve_physical(path: &Path) -> Option<PathBuf> {
     if super::msys_path::readings_differ(path) {
         return None;
     }
     match super::created_links::resolve(path) {
-        super::created_links::Resolved::Unaffected => Some(resolve_existing(path)),
+        super::created_links::Resolved::Unaffected => on_disk(path),
         super::created_links::Resolved::Through(path) => Some(super::normalize_path(&path)),
         super::created_links::Resolved::Unknown => None,
     }
@@ -5013,13 +5032,16 @@ mod tests {
                 "expected {arg} to be skipped as a device path"
             );
         }
+        // Every other path below `/dev/fd` leads through this process's own
+        // descriptors, which the shell running the command does not share,
+        // so the scan can't place it and asks for the exact command.
         for arg in ["/dev/fd/../sda", "/dev/fd/", "/dev/fd/2x", "/dev/fd/2/x"] {
             assert!(
                 matches!(
                     path_arg_target(arg, Some(Path::new("/tmp"))),
-                    PathArgTarget::Path(_)
+                    PathArgTarget::RelativeToUnknown
                 ),
-                "expected {arg} to be treated as a regular path (fail closed)"
+                "expected {arg} to be unknown (fail closed)"
             );
         }
     }

@@ -69,12 +69,17 @@ fn may_write_in_cwd(node: Node<'_>, source: &str) -> bool {
     }
     // A redirect need not belong to a command. An output path that isn't a
     // known absolute path may be opened in any of the line's working folders.
+    // So may one through `/proc/self/cwd` or a kin of it, which leads to the
+    // shell's own folder however it is spelled.
     if node.kind() == "file_redirect"
         && super::scan::writes_file(source, node)
         && !node
             .child_by_field_name("destination")
             .and_then(|target| decode_literal_word(text(source, target)))
-            .is_some_and(|target| Path::new(&target).is_absolute())
+            .is_some_and(|target| {
+                let target = Path::new(&target);
+                target.is_absolute() && !super::path_resolution::reaches_own_process(target)
+            })
     {
         return true;
     }

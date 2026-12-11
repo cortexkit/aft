@@ -99,6 +99,8 @@ mod review_twenty_tests;
 mod review_twenty_three_tests;
 #[cfg(test)]
 mod review_twenty_two_tests;
+#[cfg(all(test, unix))]
+mod scanner_review_one_tests;
 #[cfg(test)]
 mod token_boundaries_tests;
 #[cfg(test)]
