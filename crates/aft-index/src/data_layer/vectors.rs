@@ -51,6 +51,10 @@ use crate::semantic_index::{
 };
 use crate::symbols::SymbolKind;
 
+mod compaction_log;
+
+use compaction_log::{Check as MergeCheck, Outcome as MergeOutcome, Phase as MergePhase};
+
 /// What the vector plane reads and publishes through, lent by
 /// [`Checkout::vector_parts`].
 pub(crate) struct VectorParts<'c> {
@@ -165,7 +169,10 @@ fn semantic_language(path: &[u8]) -> Option<Option<&'static str>> {
     #[cfg(not(unix))]
     let path = Path::new(std::str::from_utf8(path).ok()?);
     let downloaded = super::grammar::downloaded_language(path);
-    (downloaded.is_some() || is_semantic_indexed_extension(path)).then_some(downloaded)
+    // SystemVerilog is outlined and zoomed but not embedded for meaning search.
+    (downloaded.is_some_and(|language| language != "systemverilog")
+        || is_semantic_indexed_extension(path))
+    .then_some(downloaded)
 }
 
 fn downloaded_language(path: &[u8]) -> Option<&'static str> {
@@ -249,9 +256,9 @@ fn cut_stored(
 /// The code a chunk's kind is stored as.
 fn kind_code(kind: &SymbolKind) -> u8 {
     match kind {
-        SymbolKind::Function => 0,
+        SymbolKind::Function | SymbolKind::Task => 0,
         SymbolKind::Kernel => 1,
-        SymbolKind::Class => 2,
+        SymbolKind::Class | SymbolKind::Module | SymbolKind::Package => 2,
         SymbolKind::Method => 3,
         SymbolKind::Struct => 4,
         SymbolKind::Interface => 5,
@@ -2265,29 +2272,57 @@ impl VectorPlane {
         round_lock: Option<&FillLock>,
         report: &mut FillReport,
     ) -> Result<(), DataError> {
+        let family = self.checkout.family_dir();
+        let mut check = MergeCheck::new(family);
         if !self.merge_ready(loaded) {
+            check.outcome(MergeOutcome::NotReady);
             return Ok(());
         }
         let taken = if round_lock.is_none() {
-            FillLock::try_take(self.checkout.family_dir())?
+            FillLock::try_take(family)?
         } else {
             None
         };
-        if round_lock.is_some() || taken.is_some() {
-            match self.merge_segments_inner(attempt) {
-                Ok(Some(merged)) => {
-                    report.merges += 1;
-                    report.merged_segments += merged.merged;
-                    report.merge_ms += merged.ms;
-                    *loaded = self.load()?;
-                }
-                Ok(None) => {}
-                Err(error @ DataError::DiskFull) => return Err(error),
-                Err(error) => crate::slog_warn!(
-                    "data layer could not merge the vector segments of {}: {error}",
-                    self.checkout.root().display(),
-                ),
+        if round_lock.is_none() && taken.is_none() {
+            check.outcome(MergeOutcome::FillLockBusy);
+            return Ok(());
+        }
+        let parts = self.checkout.vector_parts();
+        if let Some(snapshot) = &loaded._snapshot {
+            let segments = loaded.open.values().map(|segment| {
+                let entry = snapshot
+                    .manifest()
+                    .segment(segment.id())
+                    .expect("loaded segment");
+                (segment.as_ref(), entry.len)
+            });
+            let rejected = merge_group(segments, self.merge, merge_now_ms()).is_err();
+            // Confirm only a rejection. A concurrent publication, a damaged
+            // manifest, or an unreadable directory leaves the decision to
+            // the writer rather than letting an old view veto the merge.
+            if rejected
+                && parts
+                    .family
+                    .newest_generation()
+                    .is_ok_and(|newest| newest == loaded.generation)
+            {
+                check.outcome(MergeOutcome::PrecheckRejected);
+                return Ok(());
             }
+        }
+        match self.merge_segments_inner(attempt, &parts, Some(loaded), &mut check) {
+            Ok(Some(merged)) => {
+                report.merges += 1;
+                report.merged_segments += merged.merged;
+                report.merge_ms += merged.ms;
+                *loaded = self.load()?;
+            }
+            Ok(None) => {}
+            Err(error @ DataError::DiskFull) => return Err(error),
+            Err(error) => crate::slog_warn!(
+                "data layer could not merge the vector segments of {}: {error}",
+                self.checkout.root().display(),
+            ),
         }
         Ok(())
     }
@@ -2365,24 +2400,37 @@ impl VectorPlane {
     pub fn merge_segments(&self) -> Result<Option<MergeReport>, DataError> {
         self.checkout
             .disk_write_attempt(WriteClass::Large, |attempt| {
-                self.merge_segments_inner(attempt)
+                let parts = self.checkout.vector_parts();
+                self.merge_segments_inner(
+                    attempt,
+                    &parts,
+                    None,
+                    &mut MergeCheck::new(parts.family.dir()),
+                )
             })
     }
 
     fn merge_segments_inner(
         &self,
         attempt: &mut DiskWrite<'_>,
+        parts: &VectorParts<'_>,
+        loaded: Option<&Loaded>,
+        check: &mut MergeCheck<'_>,
     ) -> Result<Option<MergeReport>, DataError> {
         let bound = self.checkout.bound_states();
         let merged = merge_vector_segments(
             attempt,
-            &self.checkout.vector_parts(),
+            parts,
             &self.producer.model,
             &bound,
             self.merge,
-        )?;
+            loaded,
+            check,
+        );
+        check.finish_phase();
+        let merged = merged?;
         if let Some(report) = &merged {
-            crate::slog_info!(
+            crate::slog_debug!(
                 "data layer merged vector segments of {}: examined {} segments of the model; merged {} ({} bytes) into one of {} bytes ({} chunk maps, {} vectors; left out {} chunk maps and {} vectors no checkout reaches), {:.0} ms",
                 self.checkout.root().display(),
                 report.examined,
@@ -2452,6 +2500,45 @@ struct MergeCandidate {
 
 fn same_merge_tier(smaller_bytes: u64, next_size: u64) -> bool {
     next_size <= smaller_bytes.saturating_mul(MERGE_SIZE_RATIO)
+}
+
+struct MergeGroup {
+    eligible: Vec<(usize, u64)>,
+    pressure: bool,
+}
+
+/// A group starts with two segments within the size ratio. If every sorted
+/// adjacent pair fails that test and there is no fan-out pressure, no group
+/// can merge even if the vectors that checkouts still use fit the copy budget.
+fn merge_group<'s>(
+    segments: impl ExactSizeIterator<Item = (&'s Segment, u64)>,
+    limits: MergeLimits,
+    now: u64,
+) -> Result<MergeGroup, MergeOutcome> {
+    if segments.len() <= limits.merge_at {
+        return Err(MergeOutcome::InsufficientAgeOrCount);
+    }
+    let grace = limits.grace_ms();
+    let mut eligible = segments
+        .enumerate()
+        .filter_map(|(place, (segment, len))| {
+            (vector_only(segment) && now.saturating_sub(segment.created_unix_ms()) >= grace)
+                .then_some((place, len))
+        })
+        .collect::<Vec<_>>();
+    if eligible.len() < 2 {
+        return Err(MergeOutcome::InsufficientAgeOrCount);
+    }
+    eligible.sort_unstable_by_key(|&(place, len)| (len, place));
+    let pressure = eligible.len() > limits.merge_at;
+    if !pressure
+        && !eligible
+            .windows(2)
+            .any(|pair| same_merge_tier(pair[0].1, pair[1].1))
+    {
+        return Err(MergeOutcome::TierRejected);
+    }
+    Ok(MergeGroup { eligible, pressure })
 }
 
 /// Scan candidates in on-disk size order so small edits coalesce before
@@ -2532,76 +2619,89 @@ fn merge_vector_segments(
     model: &ModelIdentity,
     bound: &[CheckoutState],
     limits: MergeLimits,
+    loaded: Option<&Loaded>,
+    check: &mut MergeCheck<'_>,
 ) -> Result<Option<MergeReport>, DataError> {
     #[cfg(test)]
     MERGE_WRITER_ATTEMPTS.with(|attempts| attempts.set(attempts.get() + 1));
     let started = Instant::now();
+    check.phase(MergePhase::WriterOpenValidation);
     let mut session = writer(parts.family)?;
-    // With the writer held, this is the generation the merge changes.
-    let snapshot = parts.family.snapshot().map_err(store_error)?;
-    let entries = snapshot.manifest().segments().to_vec();
-    // Read once, in order: a small cache of its own, as a fold does.
-    let copying = Arc::new(BlockCache::new(16 << 20));
-    let mut opened = Vec::with_capacity(entries.len());
-    for entry in &entries {
-        match snapshot.open_segment(entry.id, &parts.known, Arc::clone(&copying)) {
-            Ok(segment) => opened.push(segment),
-            Err(error) if error.is_unusable_file() => return Ok(None),
-            Err(error) => return Err(store_error(error)),
+    let prior = loaded.and_then(|loaded| {
+        let snapshot = loaded._snapshot.as_ref()?;
+        let shared = loaded.shared.as_ref()?;
+        (snapshot.manifest() == session.base()).then_some((snapshot, shared))
+    });
+    let fresh;
+    let opened;
+    let vectors;
+    let index;
+    let (snapshot, ours): (_, Vec<&VectorSegment<'_>>) = if let Some((snapshot, shared)) = prior {
+        // The matching lease pins the same immutable files the writer names.
+        // The index lends the original validated segment instances and the
+        // loaded view has already ruled out other models. The scan rows are
+        // rebuilt, not copied; reads of maps and exact vectors still use
+        // checksum-verified blocks from the segment reader.
+        index = shared.index();
+        (snapshot, index.segments().iter().collect())
+    } else {
+        // If another writer advanced the generation, open and validate the
+        // new snapshot as usual, with a small private cache as for a fold.
+        fresh = parts.family.snapshot().map_err(store_error)?;
+        let entries = fresh.manifest().segments();
+        let copying = Arc::new(BlockCache::new(16 << 20));
+        let mut segments = Vec::with_capacity(entries.len());
+        for entry in entries {
+            match fresh.open_segment(entry.id, &parts.known, Arc::clone(&copying)) {
+                Ok(segment) => segments.push(segment),
+                Err(error) if error.is_unusable_file() => return Ok(None),
+                Err(error) => return Err(store_error(error)),
+            }
         }
-    }
-    let vectors = opened
-        .iter()
-        .map(|segment| VectorSegment::open(segment).map_err(store_error))
-        .collect::<Result<Vec<_>, _>>()?;
-    let ours = (0..opened.len())
-        .filter(|&place| {
-            vectors[place]
-                .as_ref()
-                .is_some_and(|vectors| vectors.model() == model)
-        })
-        .collect::<Vec<_>>();
+        opened = segments;
+        vectors = opened
+            .iter()
+            .map(|segment| VectorSegment::open(segment).map_err(store_error))
+            .collect::<Result<Vec<_>, _>>()?;
+        (
+            &fresh,
+            vectors
+                .iter()
+                .flatten()
+                .filter(|segment| segment.model() == model)
+                .collect(),
+        )
+    };
     let mut report = MergeReport {
         examined: ours.len(),
         ..MergeReport::default()
     };
-    if ours.len() <= limits.merge_at {
-        return Ok(None);
-    }
     let now = merge_now_ms();
-    let mut eligible = ours
-        .iter()
-        .copied()
-        .filter(|&place| {
-            let segment = &opened[place];
-            vector_only(segment)
-                && now.saturating_sub(segment.created_unix_ms()) >= limits.grace_ms()
-        })
-        .collect::<Vec<_>>();
-    if eligible.len() < 2 {
-        return Ok(None);
-    }
-    eligible.sort_unstable_by_key(|&place| (entries[place].len, place));
-    let pressure = eligible.len() > limits.merge_at;
-    // A group starts with two segments within the size ratio. If every
-    // adjacent pair fails that test, a reachability scan cannot find a group.
-    if !pressure
-        && !eligible
-            .windows(2)
-            .any(|pair| same_merge_tier(entries[pair[0]].len, entries[pair[1]].len))
-    {
-        return Ok(None);
-    }
-    let ours_at = |place: usize| vectors[place].as_ref().expect("a segment of the model");
+    let manifest = snapshot.manifest();
+    let lengths = ours.iter().map(|vectors| {
+        let segment = vectors.segment();
+        let entry = manifest
+            .segment(segment.id())
+            .expect("opened under this manifest");
+        (segment, entry.len)
+    });
+    let MergeGroup { eligible, pressure } = match merge_group(lengths, limits, now) {
+        Ok(group) => group,
+        Err(outcome) => {
+            check.outcome(outcome);
+            return Ok(None);
+        }
+    };
+    check.phase(MergePhase::ReachabilitySelection);
 
     // The newest holder of each chunk map and vector of the model.
     let mut maps = HashMap::new();
     let mut texts = HashMap::new();
-    for &place in &ours {
-        for key in ours_at(place).chunk_map_keys().map_err(store_error)? {
+    for (place, segment) in ours.iter().enumerate() {
+        for key in segment.chunk_map_keys().map_err(store_error)? {
             maps.insert(key, place);
         }
-        for text in ours_at(place).texts().map_err(store_error)? {
+        for text in segment.texts().map_err(store_error)? {
             texts.insert(text, place);
         }
     }
@@ -2622,10 +2722,10 @@ fn merge_vector_segments(
             reached_texts.entry(holder).or_default().insert(text);
         }
     };
-    for &place in &ours {
+    for segment in &ours {
         visit_young_map_texts(
-            &opened[place],
-            ours_at(place),
+            segment.segment(),
+            segment,
             now,
             limits.grace_ms(),
             &mut reach_text,
@@ -2644,7 +2744,7 @@ fn merge_vector_segments(
             let Some(&holder) = maps.get(&key) else {
                 continue;
             };
-            let chunks = ours_at(holder)
+            let chunks = ours[holder]
                 .chunk_map(map_content(record.content, &record.path), &record.path)
                 .map_err(store_error)?
                 .unwrap_or_default();
@@ -2661,9 +2761,9 @@ fn merge_vector_segments(
     let per_vector = VectorSectionsBuilder::bytes_per_vector(model.dimensions as usize);
     let mut candidates: Vec<MergeCandidate> = eligible
         .into_iter()
-        .map(|place| MergeCandidate {
+        .map(|(place, size)| MergeCandidate {
             place,
-            size: entries[place].len,
+            size,
             copy_bytes: reached_texts
                 .get(&place)
                 .map_or(0, HashSet::len)
@@ -2672,13 +2772,15 @@ fn merge_vector_segments(
         .collect();
     let mut taken = choose_merge(&mut candidates, limits.budget, pressure);
     if taken.is_empty() {
+        check.outcome(MergeOutcome::BudgetRejected);
         return Ok(None);
     }
+    check.phase(MergePhase::CopyPublish);
     taken.sort_unstable();
 
     let mut builder = VectorSectionsBuilder::new(model.clone()).map_err(store_error)?;
     for &place in &taken {
-        let segment = ours_at(place);
+        let segment = ours[place];
         let maps_here = reached_maps.remove(&place).unwrap_or_default();
         report.dropped_chunk_maps += usize::try_from(segment.chunk_map_count())
             .unwrap_or(usize::MAX)
@@ -2709,7 +2811,10 @@ fn merge_vector_segments(
                 .map_err(store_error)?;
         }
         report.merged += 1;
-        report.merged_bytes += entries[place].len;
+        report.merged_bytes += manifest
+            .segment(segment.segment().id())
+            .expect("victim from manifest")
+            .len;
     }
     report.chunk_maps = builder.chunk_maps();
     report.vectors = builder.vectors();
@@ -2721,7 +2826,10 @@ fn merge_vector_segments(
         &mut session,
         &Publication {
             add_segments: vec![id],
-            remove_segments: taken.iter().map(|&place| entries[place].id).collect(),
+            remove_segments: taken
+                .iter()
+                .map(|&place| ours[place].segment().id())
+                .collect(),
             ..Publication::default()
         },
     )?;
@@ -2735,6 +2843,8 @@ fn merge_vector_segments(
         Err(error) => report.reclaim_error = Some(error.to_string()),
     }
     report.ms = elapsed_ms(started);
+    check.finish_phase();
+    check.committed(&report);
     Ok(Some(report))
 }
 
@@ -2931,6 +3041,19 @@ mod tests {
     use aft_store::ids::{Digest128, FamilyId};
 
     use super::*;
+
+    #[cfg(feature = "wasm-grammars")]
+    #[test]
+    fn grammar_outline_only_files_are_not_admitted_to_meaning_search() {
+        for path in ["design.sv", "header.svh", "design.v", "header.vh"] {
+            assert_eq!(downloaded_language(path.as_bytes()), Some("systemverilog"));
+            assert!(!is_semantic_indexed_extension(Path::new(path)));
+            assert!(!is_semantic_path(path.as_bytes()));
+        }
+        assert!(is_semantic_path(b"design.luau"));
+        assert!(is_semantic_path(b"shader.hlsl"));
+        assert!(is_semantic_path(b"common.hlsli"));
+    }
     use crate::data_layer::checkout::DataLayer;
     use crate::semantic_index::SemanticIndex;
 
@@ -3949,6 +4072,68 @@ mod tests {
     }
 
     #[test]
+    fn fill_compaction_skips_the_writer_for_a_current_tier_rejection() {
+        let store = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let checkout = bind(store.path(), root.path());
+        let mut plane = VectorPlane::new(Arc::clone(&checkout), producer(), 100);
+        plane.merge.merge_at = 2;
+        let publish = |count: usize| {
+            let mut segment = VectorSectionsBuilder::new(producer().model).unwrap();
+            for i in 0..count {
+                segment
+                    .add_vector(TextDigest::of(&i.to_le_bytes()), &vector_of("stored"))
+                    .unwrap();
+            }
+            publish_vectors(&checkout, segment).unwrap();
+        };
+        publish(1);
+        publish(300);
+        let last_old = plane
+            .load()
+            .unwrap()
+            .open
+            .values()
+            .map(|segment| segment.created_unix_ms())
+            .max()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while unix_ms() <= last_old {
+            assert!(Instant::now() < deadline, "segment clock did not advance");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        publish(1);
+        let mut loaded = plane.load().unwrap();
+        assert_eq!(loaded.open.len(), 3);
+        let mut report = FillReport::default();
+        MERGE_NOW_MS.with(|clock| clock.set(Some(last_old + plane.merge.grace_ms())));
+        assert!(plane.merge_ready(&loaded));
+        // The authoritative check also declines: only the two differently
+        // sized segments are old enough, so there is no fan-out fallback.
+        assert!(plane.merge_segments().unwrap().is_none());
+        MERGE_WRITER_ATTEMPTS.with(|attempts| attempts.set(0));
+        checkout
+            .disk_write_attempt(WriteClass::Large, |attempt| {
+                plane.maybe_merge(attempt, &mut loaded, None, &mut report)
+            })
+            .unwrap();
+        assert_eq!(MERGE_WRITER_ATTEMPTS.with(std::cell::Cell::get), 0);
+        assert_eq!(report.merges, 0);
+
+        // The same old descriptors are not allowed to veto a writer once
+        // the family has published again, even if the latest check declines.
+        publish(1);
+        checkout
+            .disk_write_attempt(WriteClass::Large, |attempt| {
+                plane.maybe_merge(attempt, &mut loaded, None, &mut report)
+            })
+            .unwrap();
+        MERGE_NOW_MS.with(|clock| clock.set(None));
+        assert_eq!(MERGE_WRITER_ATTEMPTS.with(std::cell::Cell::get), 1);
+        assert_eq!(report.merges, 0);
+    }
+
+    #[test]
     fn a_fill_round_waits_for_the_second_eligible_vector_segment() {
         let store = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
@@ -4214,6 +4399,8 @@ mod tests {
                     producer().model(),
                     &bound,
                     limits,
+                    None,
+                    &mut MergeCheck::new(first.family_dir()),
                 )
             })
             .unwrap()

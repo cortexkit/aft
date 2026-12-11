@@ -36,18 +36,19 @@ fn bwrap_failures_child() {
             )
         }
         "inner" => {
-            let mut input = memfd(c"aft-test-inner-profile").unwrap();
-            serde_json::to_writer(
-                &mut input,
-                &InnerProfile {
-                    profile,
-                    unenforced: vec![],
-                    listing_dirs: vec![],
+            let input = write_inner_launch(
+                test_inner_profile(profile),
+                handoff::PayloadSignals {
+                    ignore_int: false,
+                    ignore_quit: false,
                 },
             )
             .unwrap();
-            input.rewind().unwrap();
             sandbox_launch::run(inner_argv(input.into_raw_fd(), &marker, payload))
+        }
+        "handoff-inner" => {
+            let fd = std::env::var("PROFILE_FD").unwrap().parse().unwrap();
+            sandbox_launch::run(inner_argv(fd, &marker, payload))
         }
         "remote" => {
             let mut args = vec![
@@ -82,18 +83,21 @@ fn bwrap_failures_child() {
                 ..Default::default()
             };
             let handoff = handoff::Handoff::new().unwrap();
-            match handoff.supervise(&mut command) {
-                Ok(status) => handoff::exit_with_status(status),
-                Err(error) => report_failure(&args, Err(error)),
-            }
+            report_failure(&args, handoff.supervise(&mut command))
         }
-        "pty" => {
+        "supervisor" => {
             let handoff = handoff::Handoff::new().unwrap();
-            let mut command = Command::new("/bin/sh");
+            let input =
+                write_inner_launch(test_inner_profile(profile), handoff.payload_signals()).unwrap();
+            let inner = child_test();
+            let mut command = Command::new("/usr/bin/python3");
             command
-                .args(["-c", "printf C >&4; exec 4>&-; exec \"$@\"", "sh"])
-                .args(payload);
-            handoff::exit_with_status(handoff.supervise(&mut command).unwrap());
+                .args(["-I", "-c", MONITOR])
+                .arg(inner.get_program())
+                .args(inner.get_args())
+                .env(CHILD, "handoff-inner")
+                .env("PROFILE_FD", input.as_raw_fd().to_string());
+            handoff.supervise(&mut command)
         }
         _ => panic!("unknown subprocess stage {stage}"),
     };
@@ -103,6 +107,14 @@ fn bwrap_failures_child() {
             eprintln!("{error}");
             std::process::exit(error.exit_code());
         }
+    }
+}
+
+fn test_inner_profile(profile: SandboxProfile) -> InnerProfile {
+    InnerProfile {
+        profile,
+        unenforced: vec![],
+        listing_dirs: vec![],
     }
 }
 
@@ -121,13 +133,18 @@ fn inner_argv(fd: RawFd, marker: &Path, payload: Vec<OsString>) -> Vec<OsString>
     args
 }
 
-fn child(stage: &str, profile: &SandboxProfile, marker: &Path, payload: &[&str]) -> Command {
+fn child_test() -> Command {
     let (_, test_path) = concat!(module_path!(), "::bwrap_failures_child")
         .split_once("::")
         .unwrap();
     let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", test_path, "--ignored", "--nocapture"]);
     command
-        .args(["--exact", test_path, "--ignored", "--nocapture"])
+}
+
+fn child(stage: &str, profile: &SandboxProfile, marker: &Path, payload: &[&str]) -> Command {
+    let mut command = child_test();
+    command
         .env(CHILD, stage)
         .env("PROFILE", serde_json::to_string(profile).unwrap())
         .env("PAYLOAD", serde_json::to_string(payload).unwrap())
@@ -255,7 +272,7 @@ fn bwrap_failures_only_trusted_path_absence_and_explicit_userns_refusal_fall_bac
 }
 
 #[test]
-fn bwrap_failures_relaxed_fallback_runs_once_with_broad_access_and_full_report() {
+fn bwrap_failures_permissive_fallback_enforces_read_denies_but_keeps_broad_writes() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let denied = root.join("denied-bwrap");
@@ -287,7 +304,6 @@ fn bwrap_failures_relaxed_fallback_runs_once_with_broad_access_and_full_report()
             };
             let mut expected = vec![
                 reason.code().into(),
-                format!("mask:{}", credential.display()),
                 format!("mask:{}*", cargo.join("credentials").display()),
                 format!("operator gh fence: unenforced ({mode} profile)"),
                 "session_dbus_keyring".into(),
@@ -327,7 +343,12 @@ fn bwrap_failures_relaxed_fallback_runs_once_with_broad_access_and_full_report()
 from pathlib import Path
 import errno, os, sys
 credential, broad, parent = sys.argv[-3:]
-assert Path(credential).read_text() == 's5-disposable-secret'
+try:
+    Path(credential).read_text()
+except PermissionError as error:
+    assert error.errno == errno.EACCES, error
+else:
+    raise AssertionError('credential is readable')
 Path(broad).write_text('broad write allowed')
 try:
     os.kill(int(parent), 0)
@@ -371,6 +392,12 @@ del sys.argv[-3:]
                 "{stderr}"
             );
             assert!(!stderr.contains(UNAVAILABLE), "{stderr}");
+            for kind in ["mask", "read"] {
+                assert!(
+                    !stderr.contains(&format!("{kind}:{}", credential.display())),
+                    "{stderr}"
+                );
+            }
             let stdout = String::from_utf8_lossy(&output.stdout);
             let signal = stdout
                 .lines()
@@ -383,6 +410,82 @@ del sys.argv[-3:]
                 assert!(stderr.contains(&block), "missing {block} in {stderr}");
             }
         }
+    }
+}
+
+#[test]
+fn bwrap_failures_missing_bwrap_landlock_enforces_credential_and_configured_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let missing = root.join("missing-bwrap");
+    let home = root.join("home");
+    let ssh = home.join(".ssh");
+    let key = ssh.join("id_probe");
+    let project_file = root.join("checkout/project-file");
+    let denied = root.join("checkout/denied-file");
+    let unrelated = home.join("notes");
+    let new_file = home.join("new-notes");
+    for path in [&key, &project_file, &denied, &unrelated] {
+        seed(path);
+    }
+    let script = r#"
+from pathlib import Path
+import errno, sys
+
+project, ordinary, denied, key, new = map(Path, sys.argv[1:])
+assert project.read_text() == 's5-disposable-secret'
+assert ordinary.read_text() == 's5-disposable-secret'
+assert key in key.parent.iterdir(), 'Landlock should still allow directory listings'
+new.write_text('writes remain allowed')
+for path in (denied, key, new):
+    try:
+        path.read_text()
+    except PermissionError as error:
+        assert error.errno == errno.EACCES, error
+    else:
+        raise AssertionError(f'{path} is readable')
+"#;
+    for mode in [SandboxMode::Credentials, SandboxMode::Standard] {
+        let mut profile = fixture(root, mode);
+        // The profile carries exact read denies for built-in credential paths.
+        profile.read_deny = vec![ssh.clone()];
+        if mode == SandboxMode::Credentials {
+            profile.read_deny.push(denied.clone());
+        }
+        // Standard carries configured read denies in the mount policy.
+        profile.linux_mounts = Some(LinuxMountPolicy {
+            credential_masks: vec![denied.clone(), ssh.clone()],
+            ..Default::default()
+        });
+        let marker = root.join("failure-marker");
+        let fd_contents = root.join("fd-contents");
+        let payload = [
+            "/usr/bin/python3",
+            "-I",
+            "-B",
+            "-c",
+            script,
+            project_file.to_str().unwrap(),
+            unrelated.to_str().unwrap(),
+            denied.to_str().unwrap(),
+            key.to_str().unwrap(),
+            new_file.to_str().unwrap(),
+        ];
+        let mut cmd = child("fallback", &profile, &marker, &payload);
+        install_marker(&mut cmd, &fd_contents, 4);
+        let output = cmd.env(STATUS_PROBE, &missing).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{mode}: {stderr}");
+        assert!(stderr.contains(Fallback::Missing.code()), "{stderr}");
+        assert!(
+            stderr.lines().any(|line| line
+                == format!("sandbox-launch: profile={mode} backend=landlock unenforced=[]")),
+            "{stderr}"
+        );
+        for path in [&denied, &ssh] {
+            assert!(!stderr.contains(path.to_str().unwrap()), "{stderr}");
+        }
+        fs::remove_file(&new_file).unwrap();
     }
 }
 
@@ -713,6 +816,62 @@ fn bwrap_failures_live_inner_refusal_and_payload_status_reach_outer_callers() {
     );
 }
 
+// Stand in for bwrap without creating namespaces. The monitor inherits the
+// ignores across exec and waits while the inner launcher runs in the same group.
+const MONITOR: &str = r#"
+import os, signal, sys
+assert signal.getsignal(signal.SIGINT) == signal.SIG_IGN
+assert signal.getsignal(signal.SIGQUIT) == signal.SIG_IGN
+pid = os.fork()
+if pid == 0:
+    os.execv(sys.argv[1], sys.argv[1:])
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+"#;
+
+const CHECK_DISPOSITIONS: &str = r#"
+import signal, sys
+for signum, default, expected in zip(
+    (signal.SIGINT, signal.SIGQUIT), (signal.default_int_handler, signal.SIG_DFL), sys.argv[1:]
+):
+    actual = signal.getsignal(signum)
+    assert actual == (signal.SIG_IGN if expected == 'ignore' else default), (signum, expected, actual)
+"#;
+
+#[test]
+fn bwrap_failures_supervisor_transfers_inherited_signal_dispositions() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = fixture(dir.path(), SandboxMode::Credentials);
+    // Exercise both original dispositions for each signal, including a caller
+    // that explicitly ignored SIGINT.
+    for (int, quit) in [("default", "ignore"), ("ignore", "default")] {
+        let payload = [
+            "/usr/bin/python3",
+            "-I",
+            "-c",
+            CHECK_DISPOSITIONS,
+            int,
+            quit,
+        ];
+        let mut command = child("supervisor", &profile, &dir.path().join("marker"), &payload);
+        unsafe {
+            command.pre_exec(move || {
+                for (signal, action) in [(libc::SIGINT, int), (libc::SIGQUIT, quit)] {
+                    let disposition = if action == "ignore" {
+                        libc::SIG_IGN
+                    } else {
+                        libc::SIG_DFL
+                    };
+                    if libc::signal(signal, disposition) == libc::SIG_ERR {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        passed(command.output().unwrap());
+    }
+}
+
 // pty.fork creates an isolated session and controlling terminal. Ctrl-C is
 // generated by that terminal, not by broadcasting a signal from the test.
 const PTY_ORACLE: &str = r#"
@@ -748,8 +907,8 @@ try:
     while True:
         waited, status = os.waitpid(pid, os.WNOHANG)
         if waited:
-            if mode == 'job':
-                assert status == 0, (status, seen)
+            expected = 0 if mode == 'job' else 35
+            assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == expected, (status, seen)
             break
         assert time.monotonic() < deadline, seen
         time.sleep(0.02)
@@ -825,7 +984,7 @@ fn bwrap_failures_supervisor_preserves_process_group_signals_and_pty_job_control
     let dir = tempfile::tempdir().unwrap();
     let profile = fixture(dir.path(), SandboxMode::Credentials);
     check_pty(
-        |payload| child("pty", &profile, &dir.path().join("marker"), payload),
+        |payload| child("supervisor", &profile, &dir.path().join("marker"), payload),
         dir.path(),
     );
 }

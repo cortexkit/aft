@@ -1422,6 +1422,7 @@ pub struct RouteCensusTask {
 pub(crate) mod task_types;
 #[doc(hidden)]
 pub use task_types::BgTask;
+use task_types::TerminalNotification;
 pub(crate) use task_types::{BgTaskState, TaskRuntime};
 pub struct ForegroundWaitGuard {
     registry: BgTaskRegistry,
@@ -1788,7 +1789,7 @@ struct SavedRemoteTaskClaim {
 /// worker thread, which runs without this mutex. It never renders or
 /// queues a completion: `publish_registered_task_notices` and every
 /// `enqueue_completion_from_parts` (which nests a task's
-/// `terminal_notification_routed`, then its `state`, then the registry's
+/// `terminal_notification`, then its `state`, then the registry's
 /// `completions`) run without it. Since no path takes this mutex while
 /// holding another lock, it is outermost in every nesting and cannot be
 /// part of a lock cycle. `notice_registry` is a leaf: no other lock is

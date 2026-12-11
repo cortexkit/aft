@@ -23,7 +23,6 @@ pub(super) struct PushSenders {
     pub(super) reliable_tx: push::ReliableIngress,
     pub(super) lossy_overflow: Arc<push::LossyOverflow>,
     pub(super) lossy_seq: Arc<AtomicU64>,
-    pub(super) fleet_status_client: FleetStatusClient,
 }
 
 #[derive(Clone)]

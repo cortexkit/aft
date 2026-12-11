@@ -133,7 +133,7 @@ impl ManagementSession {
         connection_file: &std::path::Path,
         test_principal: Option<ConsumerIdentity>,
     ) -> Result<Self, ()> {
-        let consumer = crate::fleet_status::connect_subc_consumer(
+        let consumer = crate::registration::connect_consumer(
             "secret_transport",
             connection_file,
             ConsumerOptions::default(),
@@ -405,7 +405,7 @@ impl SubcSecretUseTransport {
                 }
                 if consumer.is_none() {
                     consumer = Some(
-                        crate::fleet_status::connect_subc_consumer(
+                        crate::registration::connect_consumer(
                             "secret_use",
                             &config.connection_file,
                             ConsumerOptions::default(),

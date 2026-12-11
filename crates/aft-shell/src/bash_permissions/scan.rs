@@ -478,7 +478,25 @@ fn scan_at_depth(
     // and is intentional (cd has no externally visible effect beyond
     // updating scan_cwd, already handled).
     if command_nodes.is_empty() && builtins.is_empty() && !command.trim().is_empty() {
-        asks.push(parse_failed_ask(false));
+        // Bash still opens the line's redirects (`> w`, `(( 1 )) > w`), so
+        // their targets are checked like any command's. A target the scan
+        // can't place makes the line unreadable.
+        let mut unknown = false;
+        if let Some(project_root) = local_project {
+            for (statement, _) in super::redirect_args::compound_statements(root) {
+                collect_statement_redirects(source, statement, scan_cwd.as_deref(), |target| {
+                    push_redirect_target(
+                        &mut asks,
+                        &mut seen,
+                        project_root,
+                        read_exemption,
+                        &mut unknown,
+                        target,
+                    )
+                });
+            }
+        }
+        asks.push(parse_failed_ask(unknown));
         return asks;
     }
 
@@ -569,19 +587,16 @@ fn scan_at_depth(
         let Some(project_root) = local_project else {
             return;
         };
-        let mut cursor = statement.walk();
-        for redirect in statement.children_by_field_name("redirect", &mut cursor) {
-            collect_redirection_targets_from_node(source, redirect, scan_cwd, &mut |target| {
-                push_redirect_target(
-                    asks,
-                    seen,
-                    project_root,
-                    read_exemption,
-                    unknown_cwd,
-                    target,
-                )
-            });
-        }
+        collect_statement_redirects(source, statement, scan_cwd, |target| {
+            push_redirect_target(
+                asks,
+                seen,
+                project_root,
+                read_exemption,
+                unknown_cwd,
+                target,
+            )
+        });
     };
     // What the command before may have changed, noted once the scan has
     // read it (and before the next command is checked).
@@ -822,6 +837,36 @@ fn scan_at_depth(
                     }
                 }
             }
+            // Folders a tool writes into, named by an option (`tar -C`,
+            // `git --work-tree`) or a `git clone` operand, and the files and
+            // folders a tool writes through an operand or output option
+            // (`rsync`'s destination, `tar -cf`, `curl -o`). A value the scan
+            // can't place leaves the directory unknown.
+            let folders = if function_call {
+                Vec::new()
+            } else {
+                super::folder_options::write_folders(head, &words)
+            };
+            for (folder, cwd) in folders
+                .iter()
+                .flat_map(|folder| tracked.bases().into_iter().map(move |cwd| (folder, cwd)))
+            {
+                let target = super::folder_options::target(folder, cwd);
+                match target {
+                    PathArgTarget::Path(path) => {
+                        push_external_path(&mut asks, &mut seen, project_root, &path, None)
+                    }
+                    PathArgTarget::Paths(paths) => {
+                        for path in paths {
+                            push_external_path(&mut asks, &mut seen, project_root, &path, None);
+                        }
+                    }
+                    PathArgTarget::RelativeToUnknown | PathArgTarget::Dynamic => {
+                        unknown_cwd = true;
+                    }
+                    PathArgTarget::None => {}
+                }
+            }
 
             for cwd in tracked.bases() {
                 collect_redirection_targets(source, node, cwd, |target| {
@@ -838,7 +883,7 @@ fn scan_at_depth(
         }
         // Links this command makes change where later paths lead. Its own
         // operands are read before it makes any, so note them only now.
-        if !function_call && super::link_regions::LINK_COMMANDS.contains(&head) {
+        if !function_call && super::link_regions::makes_links(head) {
             let args: Vec<&str> = parts[1..].iter().map(|part| part.text.as_str()).collect();
             // A function the line defines may run its body, written
             // earlier, after this command, and so may a job started with
@@ -2511,6 +2556,22 @@ fn is_last_named_child(parent: Node<'_>, child: Node<'_>) -> bool {
         .is_some_and(|last| last.id() == child.id())
 }
 
+fn collect_statement_redirects(
+    source: &str,
+    statement: Node<'_>,
+    cwd: Option<&Path>,
+    mut on_target: impl FnMut(RedirectTarget),
+) {
+    if statement.kind() == "file_redirect" {
+        collect_redirection_targets_from_node(source, statement, cwd, &mut on_target);
+    } else {
+        let mut cursor = statement.walk();
+        for redirect in statement.children_by_field_name("redirect", &mut cursor) {
+            collect_redirection_targets_from_node(source, redirect, cwd, &mut on_target);
+        }
+    }
+}
+
 fn collect_redirection_targets_from_node(
     source: &str,
     node: Node<'_>,
@@ -3096,13 +3157,24 @@ pub(super) fn change_directory_for_tests(words: &[&str], cwd: &mut Option<PathBu
 }
 
 fn path_arg_target(arg: &str, cwd: Option<&Path>) -> PathArgTarget {
+    path_arg_target_from(arg, cwd, cwd)
+}
+
+/// The target of the argument word `arg`, which bash expands in `cwd` and
+/// the command reads from the folder `base` when the result is relative
+/// (`tar -C a -C b` reads `b` from `a`).
+pub(super) fn path_arg_target_from(
+    arg: &str,
+    cwd: Option<&Path>,
+    base: Option<&Path>,
+) -> PathArgTarget {
     // A word without expansions or glob characters is exactly its decoded
     // text, whatever quoting spells it (`$'\x2e\x2e'`, `'$x'`).
     if let Some(text) = crate::bash_parse::decode_literal_word(arg) {
-        return literal_path_target(&text, cwd);
+        return literal_path_target(&text, base);
     }
     match expanded_text(arg, cwd) {
-        Ok(text) => path_text_target(&text, cwd, true),
+        Ok(text) => path_text_target(&text, base, true),
         Err(target) => target,
     }
 }

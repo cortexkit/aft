@@ -1,14 +1,14 @@
 {
   "crates/aft-shell/src/bash_background/remote_tests.rs": {
-    "lines": 9007,
+    "lines": 9004,
     "reason": "Split remote execution tests by scenario pending; AFT crate split lane."
   },
   "crates/aft/tests/integration/subc_bridge_test.rs": {
-    "lines": 15874,
+    "lines": 15325,
     "reason": "Split bridge integration tests by tool family pending; AFT crate split lane."
   },
   "crates/aft-engine/src/context.rs": {
-    "lines": 9898,
+    "lines": 9877,
     "reason": "Split workspace context responsibilities pending; AFT crate split lane."
   },
   "crates/aft-inspect/src/lsp/manager.rs": {
@@ -16,23 +16,23 @@
     "reason": "Split language-server lifecycle and requests pending; AFT crate split lane."
   },
   "crates/aft-shell/src/sandbox_spawn.rs": {
-    "lines": 7884,
+    "lines": 7419,
     "reason": "Split sandbox spawning by platform pending; AFT crate split lane."
   },
   "crates/aft-tools/src/commands/semantic_search/mod.rs": {
-    "lines": 9973,
+    "lines": 9861,
     "reason": "Split semantic search command responsibilities pending; AFT crate split lane."
   },
   "crates/aft-index/src/semantic_index.rs": {
-    "lines": 10244,
+    "lines": 10229,
     "reason": "Split semantic indexing by area pending; AFT crate split lane."
   },
   "crates/aft-parse/src/parser.rs": {
-    "lines": 8862,
+    "lines": 8858,
     "reason": "Split parser support by language pending; AFT crate split lane."
   },
   "crates/aft-github/src/gh_shim.rs": {
-    "lines": 7798,
+    "lines": 7796,
     "reason": "Split GitHub shim policy and commands pending; AFT crate split lane."
   },
   "crates/aft-subc/src/subc/consent_tests.rs": {
@@ -40,7 +40,7 @@
     "reason": "Split consent tests by policy scenario pending; AFT crate split lane."
   },
   "crates/aft/tests/integration/inspect_command_test.rs": {
-    "lines": 7490,
+    "lines": 7393,
     "reason": "Split inspect integration tests by diagnostic area pending; AFT crate split lane."
   },
   "crates/aft-inspect/src/inspect/scanners/dead_code.rs": {
@@ -52,7 +52,7 @@
     "reason": "Split backup storage and recovery pending; AFT crate split lane."
   },
   "crates/aft-index/src/data_layer/checkout.rs": {
-    "lines": 5657,
+    "lines": 5647,
     "reason": "Split checkout lifecycle and storage pending; AFT crate split lane."
   },
   "crates/aft-shell/src/bash_background/remote.rs": {

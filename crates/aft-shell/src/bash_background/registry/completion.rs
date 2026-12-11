@@ -1022,41 +1022,6 @@ impl BgTaskRegistry {
         });
     }
 
-    pub(super) fn sync_memory_watches_from_persistence(&self, task_id: &str) {
-        let Some(task) = self.task(task_id) else {
-            return;
-        };
-        let Some((harness, pool)) = self.db_harness_and_pool_for_task(&task) else {
-            return;
-        };
-        let session_id = task.session_id.clone();
-        let Ok(conn) = pool.lock() else {
-            return;
-        };
-        let Ok(rows) = crate::db::bash_watches::list_bash_pattern_watches_for_task(
-            &conn,
-            &harness,
-            &session_id,
-            task_id,
-        ) else {
-            return;
-        };
-        let has_pending_match = rows.iter().any(|row| {
-            row.pending_match
-                && row
-                    .match_batch
-                    .as_deref()
-                    .and_then(|value| {
-                        serde_json::from_str::<super::super::watch_lines::LineBatch>(value).ok()
-                    })
-                    .is_none_or(|batch| batch.has_matches())
-        });
-        let remaining: HashSet<String> = rows.into_iter().map(|row| row.watch_id).collect();
-        if let Ok(mut registry) = self.inner.watch_registry.lock() {
-            registry.reconcile_watch_ids(task_id, &remaining, has_pending_match);
-        }
-    }
-
     pub fn runner_completion_delivery_cutover(&self) -> Result<u64, String> {
         self.inner
             .runner_completion_delivery_cutover

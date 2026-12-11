@@ -30,7 +30,6 @@ use crate::config::Config;
 use crate::context::Executor;
 use crate::context::{App, AppContext, ProgressSender, RootHealthSnapshot};
 use crate::executor::{JobCancellation, Lane, PreExecutionCancelOutcome};
-use crate::fleet_status::{spawn_fleet_status_dial, FleetStatusClient};
 use crate::log_ctx;
 use crate::path_identity::ProjectRootId;
 use crate::protocol::{ProgressKind, PushFrame, RawRequest, Response};

@@ -1858,6 +1858,7 @@ enum SemanticEmbeddingEngine {
         model: String,
         base_url: String,
         api_key: Option<model::OpenAiApiKey>,
+        usage: Option<aft_base::spend_usage::Provider>,
     },
     Ollama {
         client: Client,
@@ -1868,40 +1869,6 @@ enum SemanticEmbeddingEngine {
     /// makes. The client keeps circuit-breaker state across calls, so its
     /// calls take turns on this mutex.
     Synapse(Arc<Mutex<SynapseEmbeddingClient>>),
-}
-
-impl SemanticEmbeddingEngine {
-    /// The same backend for a query handle: the local query worker, the
-    /// Synapse client and the HTTP connection pool are shared, not rebuilt.
-    fn share(&self) -> Self {
-        match self {
-            Self::Local(engine) => Self::Local(LocalEmbeddingEngine {
-                model: Arc::clone(&engine.model),
-                query_worker: Arc::clone(&engine.query_worker),
-            }),
-            Self::OpenAiCompatible {
-                client,
-                model,
-                base_url,
-                api_key,
-            } => Self::OpenAiCompatible {
-                client: client.clone(),
-                model: model.clone(),
-                base_url: base_url.clone(),
-                api_key: api_key.clone(),
-            },
-            Self::Ollama {
-                client,
-                model,
-                base_url,
-            } => Self::Ollama {
-                client: client.clone(),
-                model: model.clone(),
-                base_url: base_url.clone(),
-            },
-            Self::Synapse(client) => Self::Synapse(Arc::clone(client)),
-        }
-    }
 }
 
 pub struct SemanticEmbeddingModel {
@@ -2657,6 +2624,7 @@ thread_local! {
 fn execute_embedding_exchange(
     request: reqwest::blocking::RequestBuilder,
     authenticated: bool,
+    mut usage: Option<aft_base::spend_usage::Attempt>,
 ) -> EmbeddingExchange {
     #[cfg(test)]
     REFUSED_EXCHANGE_OBSERVER.with(|slot| {
@@ -2667,6 +2635,9 @@ fn execute_embedding_exchange(
     });
     #[cfg(any(debug_assertions, feature = "test-timing-hooks"))]
     observe_query_embedding_phase("request_send");
+    if let Some(usage) = &mut usage {
+        usage.mark_send_time();
+    }
     let exchange = match request.send() {
         Ok(response) => EmbeddingExchange::Response {
             status: response.status(),
@@ -2693,15 +2664,19 @@ fn execute_embedding_exchange(
             observe_query_embedding_phase("deadline_fire_observed");
         }
     }
+    if let Some(usage) = usage {
+        model::report_exchange(usage, &exchange);
+    }
     exchange
 }
 
 fn execute_query_embedding_exchange(
     request: reqwest::blocking::RequestBuilder,
     authenticated: bool,
+    usage: Option<aft_base::spend_usage::Attempt>,
 ) -> Result<EmbeddingExchange, String> {
     let Some(cancellation) = crate::executor::current_job_cancellation() else {
-        return Ok(execute_embedding_exchange(request, authenticated));
+        return Ok(execute_embedding_exchange(request, authenticated, usage));
     };
     if cancellation.cancel_requested_before_commit() {
         return Err(QUERY_EMBEDDING_CANCELLED_MARKER.to_string());
@@ -2709,7 +2684,7 @@ fn execute_query_embedding_exchange(
 
     let (tx, rx) = crossbeam_channel::bounded(1);
     std::thread::spawn(move || {
-        let _ = tx.send(execute_embedding_exchange(request, authenticated));
+        let _ = tx.send(execute_embedding_exchange(request, authenticated, usage));
     });
     loop {
         match rx.try_recv() {
@@ -2735,6 +2710,10 @@ fn send_embedding_request<F>(
     backend_label: &str,
     policy: EmbeddingRequestPolicy,
     api_key: Option<&model::OpenAiApiKey>,
+    usage: Option<(
+        &aft_base::spend_usage::Provider,
+        aft_base::spend_usage::Owner,
+    )>,
 ) -> Result<String, String>
 where
     F: FnMut() -> reqwest::blocking::RequestBuilder,
@@ -2747,12 +2726,15 @@ where
             if let Some(header) = header {
                 request = request.header(reqwest::header::AUTHORIZATION, header);
             }
+            let usage = usage
+                .as_ref()
+                .and_then(|(provider, owner)| provider.prepare(owner.clone()));
             match policy {
                 EmbeddingRequestPolicy::Build(_) => {
-                    Ok(execute_embedding_exchange(request, authenticated))
+                    Ok(execute_embedding_exchange(request, authenticated, usage))
                 }
                 EmbeddingRequestPolicy::Query(_) => {
-                    execute_query_embedding_exchange(request, authenticated)
+                    execute_query_embedding_exchange(request, authenticated, usage)
                 }
             }
         };
@@ -3645,9 +3627,24 @@ impl SemanticEmbeddingModel {
                 model,
                 base_url,
                 api_key,
+                usage,
             } => {
-                let vectors =
-                    model::embed_openai(client, model, base_url, api_key.as_ref(), &texts, policy)?;
+                let owner = match policy {
+                    EmbeddingRequestPolicy::Build(_) => aft_base::spend_usage::background_owner(
+                        self.query_instruction_root.as_deref(),
+                    ),
+                    EmbeddingRequestPolicy::Query(_) => aft_base::spend_usage::current_owner(),
+                };
+                let usage = usage.as_ref().map(|provider| (provider, owner));
+                let vectors = model::embed_openai(
+                    client,
+                    model,
+                    base_url,
+                    api_key.as_ref(),
+                    &texts,
+                    policy,
+                    usage,
+                )?;
                 self.dimension = vectors.first().map(Vec::len);
                 Ok(vectors)
             }
@@ -3680,6 +3677,7 @@ impl SemanticEmbeddingModel {
                     },
                     "ollama",
                     policy,
+                    None,
                     None,
                 )?;
 
@@ -9474,20 +9472,7 @@ fn build_embed_text_with_lines_and_caps(
         .unwrap_or(file)
         .to_string_lossy();
 
-    let kind_label = match &symbol.kind {
-        SymbolKind::Function => "function",
-        SymbolKind::Kernel => "kernel",
-        SymbolKind::Class => "class",
-        SymbolKind::Method => "method",
-        SymbolKind::Struct => "struct",
-        SymbolKind::Interface => "interface",
-        SymbolKind::Enum => "enum",
-        SymbolKind::TypeAlias => "type",
-        SymbolKind::Variable => "variable",
-        SymbolKind::Heading => "heading",
-        SymbolKind::FileSummary => "file-summary",
-        SymbolKind::Macro => "macro",
-    };
+    let kind_label = symbol_encoding::embedding_kind_label(&symbol.kind);
 
     // Build: "file:relative/path kind:function name:validateAuth signature:fn validateAuth(token: &str) -> bool"
     let name = &symbol.name;
@@ -10972,6 +10957,7 @@ pub(crate) mod tests {
                 timeout_ms: 600_000,
             }),
             None,
+            None,
         );
 
         #[cfg(target_os = "linux")]
@@ -11818,6 +11804,7 @@ Connection: close
                 batch_size: 1,
                 deadline_ms: 5_000,
             }),
+            None,
             None,
         )
         .expect_err("truncated body should fail");
@@ -15310,6 +15297,237 @@ public class Greeter {
         }
 
         assert_eq!(model.adaptive_build_batch_size, config.max_batch_size);
+    }
+
+    fn use_paid_embedding_fixture(model: &mut SemanticEmbeddingModel, fixture_url: String) {
+        // Keep the configured provider's metadata, but send HTTP only to the fixture.
+        let SemanticEmbeddingEngine::OpenAiCompatible { base_url, .. } = &mut model.engine else {
+            panic!("expected an OpenAI-compatible test model");
+        };
+        *base_url = fixture_url;
+    }
+
+    #[test]
+    #[ignore = "writes Astrocyte replay fixtures to AFT_SPEND_SAMPLES_DIR"]
+    fn spend_usage_generate_replay_samples() {
+        use crate::search_state::rerank::remote::{remote_fixture, tests::paid_rerank_fixture};
+        use crate::search_state::rerank::{RerankBackend, RerankDoc};
+        use aft_base::spend_usage::{self, testing::with_recorder, Owner};
+
+        let output = PathBuf::from(
+            env::var_os("AFT_SPEND_SAMPLES_DIR").expect("set the replay sample output directory"),
+        );
+        fs::create_dir_all(&output).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let _project = spend_usage::track_project(root.path(), "project_sample");
+        let _owner = spend_usage::enter_owner(Owner {
+            agent_id: Some("agent_sample".into()),
+            project_id: Some("project_sample".into()),
+        });
+        let openai = SemanticBackendConfig {
+            backend: SemanticBackend::OpenAiCompatible,
+            base_url: Some("https://api.openai.com".into()),
+            model: "text-embedding-3-small".into(),
+            route_project_root: Some(root.path().to_owned()),
+            query_timeout_ms: 5_000,
+            ..SemanticBackendConfig::default()
+        };
+        let other = SemanticBackendConfig {
+            base_url: Some("https://embeddings.example.net".into()),
+            model: "sample-embedding".into(),
+            ..openai.clone()
+        };
+
+        with_recorder(|recorder| {
+            let write_sample = |name| {
+                let body = recorder.pop_body().expect(name);
+                fs::write(output.join(format!("{name}.request.json")), body).unwrap();
+            };
+            for (name, config, background, reply) in [
+                (
+                    "openai-embedding-query",
+                    &openai,
+                    false,
+                    r#"{"data":[{"embedding":[0.5]}],"usage":{"total_tokens":12}}"#,
+                ),
+                (
+                    "openai-embedding-background-fill",
+                    &openai,
+                    true,
+                    r#"{"data":[{"embedding":[0.5]}],"usage":{"total_tokens":36}}"#,
+                ),
+                (
+                    "embedding-no-usage",
+                    &openai,
+                    false,
+                    r#"{"data":[{"embedding":[0.5]}]}"#,
+                ),
+                (
+                    "other-endpoint-embedding",
+                    &other,
+                    false,
+                    r#"{"data":[{"embedding":[0.5]}],"usage":{"total_tokens":7}}"#,
+                ),
+            ] {
+                let (endpoint, provider) = start_mock_http_server(move |_, _, _| reply.into());
+                let mut model = SemanticEmbeddingModel::from_config(config).unwrap();
+                use_paid_embedding_fixture(&mut model, endpoint);
+                if background {
+                    model.embed(vec!["sample index row".into()]).unwrap();
+                } else {
+                    model
+                        .embed_query_cached("sample query", QueryBudget::from_config(config))
+                        .unwrap();
+                }
+                provider.join().unwrap();
+                write_sample(name);
+            }
+
+            let (endpoint, provider) = remote_fixture::serve(
+                r#"{"results":[{"index":0,"relevance_score":0.6}],"usage":{"total_tokens":24}}"#,
+                200,
+                Duration::ZERO,
+            );
+            paid_rerank_fixture(endpoint, "rerank-2.5", None, None)
+                .score(
+                    "sample query",
+                    &[RerankDoc {
+                        text: "sample result",
+                    }],
+                    Instant::now() + Duration::from_secs(5),
+                )
+                .unwrap();
+            provider.join().unwrap();
+            write_sample("voyage-rerank-query");
+
+            let provider = ProgrammableEmbeddingServer::start(Duration::ZERO);
+            provider.set_never_answer(true);
+            let config = SemanticBackendConfig {
+                query_timeout_ms: 1_000,
+                ..openai
+            };
+            let mut model = SemanticEmbeddingModel::from_config_for_query(&config).unwrap();
+            use_paid_embedding_fixture(&mut model, provider.base_url.clone());
+            let error = model
+                .embed_query_cached("sample query", QueryBudget::from_config(&config))
+                .expect_err("fixture does not answer");
+            assert_eq!(
+                query_embedding_timeout_budget(&error),
+                Some(1_000),
+                "{error}"
+            );
+            assert_eq!(
+                provider.request_sizes(),
+                vec![1],
+                "timeout must follow a sent request"
+            );
+            write_sample("embedding-outcome-unknown");
+            assert!(recorder.pop_body().is_none());
+        });
+    }
+
+    #[test]
+    fn spend_usage_embedding_finishes_with_an_unanswered_tracker_call() {
+        use aft_base::spend_usage::{self, testing::with_recorder, Owner};
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let runtime_handle = runtime.handle().clone();
+        let (pushed_tx, pushed_rx) = std::sync::mpsc::channel();
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            with_recorder(|recorder| {
+                let stub = recorder.start_stub(&runtime_handle, move |body| {
+                    pushed_tx.send(body).unwrap();
+                    std::future::pending()
+                });
+                let (base_url, provider) = start_mock_http_server(|_, path, _| {
+                    assert_eq!(path, "/v1/embeddings");
+                    r#"{"data":[{"embedding":[0.5]}],"usage":{"total_tokens":19}}"#.into()
+                });
+                let config = SemanticBackendConfig {
+                    backend: SemanticBackend::OpenAiCompatible,
+                    base_url: Some("https://api.openai.com".into()),
+                    model: "paid-test-model".into(),
+                    query_timeout_ms: 5_000,
+                    ..SemanticBackendConfig::default()
+                };
+                let _owner = spend_usage::enter_owner(Owner {
+                    agent_id: Some("fixture-agent".into()),
+                    project_id: Some("fixture-project".into()),
+                });
+                let mut model = SemanticEmbeddingModel::from_config_for_query(&config).unwrap();
+                use_paid_embedding_fixture(&mut model, base_url);
+                let vector = model
+                    .embed_query_cached("test", QueryBudget::from_config(&config))
+                    .unwrap();
+                finished_tx.send(vector).unwrap();
+                provider.join().unwrap();
+                // Return the task so it remains unanswered until both assertions finish.
+                stub
+            })
+        });
+        let body = pushed_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let vector = finished_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(vector, vec![0.5]);
+        assert_eq!(request["params"]["provider"], "openai");
+        assert_eq!(request["params"]["measurements"][0]["quantity_units"], 19);
+        assert_eq!(
+            request["params"]["owner"],
+            serde_json::json!({"agent_id":"fixture-agent","project_id":"fixture-project"})
+        );
+        let task = worker.join().unwrap();
+        task.abort();
+    }
+
+    #[test]
+    fn spend_usage_embedding_fill_reports_project_but_not_agent_and_omits_unknown_tokens() {
+        use aft_base::spend_usage::{self, testing::with_recorder, Owner};
+
+        let root = tempfile::tempdir().unwrap();
+        let _stamp = spend_usage::track_project(root.path(), "fixture-project");
+        let _owner = spend_usage::enter_owner(Owner {
+            agent_id: Some("fixture-agent".into()),
+            project_id: None,
+        });
+        let (base_url, provider) =
+            start_mock_http_server(|_, _, _| r#"{"data":[{"embedding":[0.5]}]}"#.into());
+        let config = SemanticBackendConfig {
+            backend: SemanticBackend::OpenAiCompatible,
+            base_url: Some("https://api.openai.com".into()),
+            route_project_root: Some(root.path().to_owned()),
+            ..SemanticBackendConfig::default()
+        };
+        with_recorder(|recorder| {
+            let mut model = SemanticEmbeddingModel::from_config(&config).unwrap();
+            use_paid_embedding_fixture(&mut model, base_url);
+            assert_eq!(model.embed(vec!["test".into()]).unwrap(), vec![vec![0.5]]);
+            let request: serde_json::Value =
+                serde_json::from_slice(&recorder.pop_body().unwrap()).unwrap();
+            assert_eq!(
+                request["params"]["owner"],
+                serde_json::json!({"project_id":"fixture-project"})
+            );
+            assert_eq!(
+                request["params"]["measurements"][0],
+                serde_json::json!({"role":"input","unit":"token","kind":"billed","source":"provider"})
+            );
+            assert!(recorder.pop_body().is_none());
+        });
+        provider.join().unwrap();
+    }
+
+    #[test]
+    fn spend_usage_local_embedding_backends_emit_nothing() {
+        aft_base::spend_usage::testing::with_recorder(|recorder| {
+            local_build_embeddings_stay_on_the_build_caller_and_run_once();
+            ollama_backend_embeds_with_mock_server();
+            openai_compatible_backend_embeds_with_mock_server();
+            assert!(recorder.pop_body().is_none());
+        });
     }
 
     #[test]

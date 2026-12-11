@@ -108,7 +108,7 @@ pub(super) struct RootMeta {
     /// in flight, and quiescing the root cancels it, as route teardown
     /// cancels a route's own pending bind.
     pub(super) identity_replay: Option<JobCancellation>,
-    pub(super) project_holds: HashMap<RouteChannel, ProjectRootId>,
+    pub(super) project_holds: HashMap<RouteChannel, project_folders::RouteHold>,
     pub(super) project_owner: Option<RouteChannel>,
     pub(super) project_bind: Option<project_folders::Bind>,
     pub(super) project_meaning: Option<project_folders::MeaningHold>,

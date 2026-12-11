@@ -128,8 +128,7 @@ impl PlainToolRun {
             let _io = crate::bounded_io::enter(Some(io_budget.clone()));
             let _fetch_deadline = secret_consent::FetchReplyDeadline::enter(reply_deadline);
             let _secret_scope = secret_consent::SecretScopeGuard::install(secret_scopes);
-            let _secret_identity =
-                secret_consent::SecretIdentityGuard::install(identity_for_run.clone());
+            let _identity = installed_routes::ToolIdentity::enter(&identity_for_run);
             // Translation resolves tool paths before dispatch. Keep the agent's
             // spelling for messages about folders a walk could not read, without
             // changing the translated paths.
@@ -1608,8 +1607,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
             let _fetch_deadline = secret_consent::FetchReplyDeadline::enter(fetch_reply_deadline);
             let _deferred_wake_scope = completion_wake.install();
             let _secret_scope = secret_consent::SecretScopeGuard::install(secret_scopes.clone());
-            let _secret_identity =
-                secret_consent::SecretIdentityGuard::install(identity_for_run.clone());
+            let _identity = installed_routes::ToolIdentity::enter(&identity_for_run);
             let _grant_scope = crate::access_policy::scope_guard(Some(
                 access_grants::policy_scope_key(&identity_for_run),
             ));

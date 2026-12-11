@@ -1,5 +1,4 @@
 use super::*;
-use crate::commands::blocking_wait::ReplyBudget;
 use crate::executor::JobCancellation;
 use aft_engine::test_bridge::bash_remote::ReplyBudgetTestExt as _;
 use std::cell::{Cell, RefCell};
@@ -100,16 +99,55 @@ impl Drop for RunningWatch {
     }
 }
 
-#[test]
-fn bash_watch_thirty_minute_watch_polls_at_the_grown_intervals() {
-    let mut watch = RunningWatch::new();
-    let clock = Rc::new(
+fn paused_clock() -> Rc<tokio::runtime::Runtime> {
+    Rc::new(
         tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .start_paused(true)
             .build()
             .unwrap(),
-    );
+    )
+}
+
+#[test]
+fn bash_watch_worker_reserves_half_a_short_client_window() {
+    let mut watch = RunningWatch::new();
+    let clock = paused_clock();
+    let _entered = clock.enter();
+    let started = tokio::time::Instant::now().into_std();
+    let client_window = Duration::from_millis(800);
+    let wall_ms = 10_000;
+    let envelope = json!({"deadline_ms": wall_ms + client_window.as_millis() as u64});
+    watch.job.budget =
+        ReplyBudget::from_clocks(started, &envelope, started, wall_ms).with_runtime_clock();
+    let cutoff = Duration::from_millis(400);
+    let _hook = on_park({
+        let clock = clock.clone();
+        move |pause, _| {
+            assert!(!pause.is_zero());
+            clock.block_on(tokio::time::advance(pause));
+            assert!(tokio::time::Instant::now().into_std() <= started + cutoff);
+            true
+        }
+    });
+
+    let result = watch.job.wait(&JobCancellation::new()).unwrap();
+    assert_eq!(result.reason, WaitReason::Timeout);
+    assert_eq!(result.limit_ms, 400);
+    assert_eq!(result.elapsed_ms, 400);
+
+    // Reply preparation can use the reserved time without being reported late.
+    clock.block_on(tokio::time::advance(client_window - cutoff));
+    assert_eq!(watch.job.budget.client_deadline_overrun(), None);
+    let late = Duration::from_millis(1);
+    clock.block_on(tokio::time::advance(late));
+    assert_eq!(watch.job.budget.client_deadline_overrun(), Some(late));
+}
+
+#[test]
+fn bash_watch_thirty_minute_watch_polls_at_the_grown_intervals() {
+    let mut watch = RunningWatch::new();
+    let clock = paused_clock();
     let _entered = clock.enter();
     let started = tokio::time::Instant::now().into_std();
     watch.job.budget = ReplyBudget::with_deadline(started, started + WINDOW).with_runtime_clock();

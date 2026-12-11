@@ -110,7 +110,8 @@ pub fn call_node_kinds(lang: LangId) -> &'static [&'static str] {
         | LangId::Groovy
         | LangId::ObjC
         | LangId::Toml
-        | LangId::Nix => &[],
+        | LangId::Nix
+        | LangId::SystemVerilog => &[],
     }
 }
 

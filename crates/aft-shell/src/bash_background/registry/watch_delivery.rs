@@ -996,8 +996,13 @@ impl BgTaskRegistry {
             .unwrap_or(0);
         let pty_len = pty.as_ref().and_then(|file| file.len().ok()).unwrap_or(0);
         let mut terminal_matches = Vec::new();
-        let scanned_terminal = terminal_at_registration;
+        let completion_registry = match self.notice_target(&task_id) {
+            NoticeTarget::Elsewhere(registry) => registry,
+            _ => self.clone(),
+        };
+        let mut completion = None;
         let watch_id = {
+            let mut notice = task.lock_terminal_notification_for_watch()?;
             let mut registry = self
                 .inner
                 .watch_registry
@@ -1032,9 +1037,15 @@ impl BgTaskRegistry {
                     }
                 }
             }
+            drop(registry);
+            if terminal_at_registration {
+                completion = completion_registry.take_over_terminal_notice(&task_id, &mut notice);
+            }
             watch_id
         };
         if terminal_at_registration {
+            #[cfg(test)]
+            completion_queue::after_terminal_watch_install_for_test();
             match mode {
                 BgMode::Pipes => {
                     terminal_matches.extend(self.scan_watch_file(
@@ -1090,7 +1101,12 @@ impl BgTaskRegistry {
         }
 
         if task.is_terminal() {
-            if !scanned_terminal {
+            if !terminal_at_registration {
+                {
+                    let mut notice = task.lock_terminal_notification_for_watch()?;
+                    completion =
+                        completion_registry.take_over_terminal_notice(&task_id, &mut notice);
+                }
                 {
                     let mut registry = self
                         .inner
@@ -1129,7 +1145,7 @@ impl BgTaskRegistry {
                 }
             }
 
-            if !scanned_terminal {
+            if !terminal_at_registration {
                 terminal_matches.extend(self.take_watch_line_batches(&task_id, true));
             }
             let (stdout_offset, stderr_offset, pty_offset) = self.watch_stream_cursors(&task_id);
@@ -1141,12 +1157,11 @@ impl BgTaskRegistry {
                 return Ok(watch_id);
             }
 
-            let completion = self
-                .remove_pending_completion(&task_id)
-                .or_else(|| self.completion_snapshot_for_task(&task));
             if terminal_matches.is_empty() {
-                if let Some(completion) = completion.as_ref() {
-                    self.record_bash_watch_exit(completion, true);
+                if let Some(completion) =
+                    completion.or_else(|| self.completion_snapshot_for_task(&task))
+                {
+                    self.record_bash_watch_exit(&completion, true);
                 }
             } else {
                 for pattern_match in &mut terminal_matches {

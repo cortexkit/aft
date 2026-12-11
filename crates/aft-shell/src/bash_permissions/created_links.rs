@@ -198,47 +198,54 @@ pub(super) enum Resolved {
     Unknown,
 }
 
+/// The links and regions that apply to the paths the scan is checking now,
+/// and whether a link is made where the scan can't tell.
+fn applicable(state: &State) -> (Vec<CreatedLink>, Vec<&Region>, bool) {
+    let assumed = &state.assumed;
+    let position = state.position;
+    // A region applies from the command that makes it on, and from the
+    // start of the line when the line may come back to it.
+    let regions: Vec<&Region> = assumed
+        .regions
+        .iter()
+        .filter(|region| region.order.region_applies(false, position))
+        .chain(
+            state
+                .found
+                .regions
+                .iter()
+                .filter(|region| region.order.region_applies(true, position)),
+        )
+        .collect();
+    // A link applies from the command that makes it on, in the order
+    // the line runs; one that may run out of that order applies to the
+    // whole line from the second pass on (the first reads the line
+    // without it).
+    let links: Vec<CreatedLink> = assumed
+        .links
+        .iter()
+        .filter(|link| link.order.applies(false, position))
+        .chain(
+            state
+                .found
+                .links
+                .iter()
+                .filter(|link| link.order.applies(true, position)),
+        )
+        .map(|link| link.link.clone())
+        .collect();
+    // A link whose place can't be told counts for the whole line.
+    let anywhere = assumed.anywhere || state.found.anywhere;
+    (links, regions, anywhere)
+}
+
 pub(super) fn resolve(path: &Path) -> Resolved {
     STATE.with(|state| {
         let state = state.borrow();
         let Some(state) = state.as_ref() else {
             return Resolved::Unaffected;
         };
-        let assumed = &state.assumed;
-        let position = state.position;
-        // A region applies from the command that makes it on, and from the
-        // start of the line when the line may come back to it.
-        let regions: Vec<&Region> = assumed
-            .regions
-            .iter()
-            .filter(|region| region.order.region_applies(false, position))
-            .chain(
-                state
-                    .found
-                    .regions
-                    .iter()
-                    .filter(|region| region.order.region_applies(true, position)),
-            )
-            .collect();
-        // A link applies from the command that makes it on, in the order
-        // the line runs; one that may run out of that order applies to the
-        // whole line from the second pass on (the first reads the line
-        // without it).
-        let links: Vec<CreatedLink> = assumed
-            .links
-            .iter()
-            .filter(|link| link.order.applies(false, position))
-            .chain(
-                state
-                    .found
-                    .links
-                    .iter()
-                    .filter(|link| link.order.applies(true, position)),
-            )
-            .map(|link| link.link.clone())
-            .collect();
-        // A link whose place can't be told counts for the whole line.
-        let anywhere = assumed.anywhere || state.found.anywhere;
+        let (links, regions, anywhere) = applicable(state);
         if links.is_empty() && !anywhere && regions.is_empty() {
             return Resolved::Unaffected;
         }
@@ -732,4 +739,43 @@ pub(super) fn may_be_symlink(text: &str, cwd: Option<&Path>) -> bool {
         }
         _ => true,
     }
+}
+
+/// Whether the folder the operand `text` (read from `cwd`) names may hold
+/// links the line made before the command the scan is at: a link or
+/// region that applies there lies below it, or the place of one can't be
+/// told. A folder the line itself creates and fills (`mkdir -p x && ln -s
+/// ../.. x/up`) is no folder on disk when the scan reads the line, so
+/// moving it must be decided from these.
+pub(super) fn holds_links(text: &str, cwd: Option<&Path>) -> bool {
+    STATE.with(|state| {
+        let state = state.borrow();
+        let Some(state) = state.as_ref() else {
+            return false;
+        };
+        let (links, regions, anywhere) = applicable(state);
+        if links.is_empty() && regions.is_empty() && !anywhere {
+            return false;
+        }
+        if anywhere {
+            return true;
+        }
+        let Some(folder) = super::scan::joined_path(text, cwd)
+            .and_then(|joined| super::scan::resolve_physical(&joined))
+        else {
+            return true;
+        };
+        let below = |place: &Path| {
+            super::path_resolution::path_starts_with(
+                place,
+                &folder,
+                super::path_resolution::FOLD_CASE,
+            ) && !super::path_resolution::same_path(place, &folder)
+        };
+        links.iter().any(|(location, _)| below(location))
+            || regions.iter().any(|region| match &region.root {
+                Some((root, _)) => below(root) || super::path_resolution::same_path(root, &folder),
+                None => true,
+            })
+    })
 }

@@ -1,4 +1,5 @@
 use super::{SandboxLaunchError, BWRAP};
+use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
@@ -13,6 +14,8 @@ pub(super) const FAILED: &[u8; 1] = b"F";
 pub(super) struct Handoff {
     reader: File,
     writer: File,
+    sigint: IgnoredSignal,
+    sigquit: IgnoredSignal,
 }
 
 impl Handoff {
@@ -39,11 +42,25 @@ impl Handoff {
         Ok(Self {
             reader: unsafe { File::from_raw_fd(fds[0]) },
             writer: unsafe { File::from_raw_fd(fds[1]) },
+            // Both the supervisor and bwrap's monitor are in the terminal's
+            // foreground group. Install the ignores before spawn so the
+            // monitor inherits them and waits for the payload's real status.
+            sigint: IgnoredSignal::new(libc::SIGINT)?,
+            sigquit: IgnoredSignal::new(libc::SIGQUIT)?,
         })
     }
 
-    pub(super) fn supervise(self, command: &mut Command) -> Result<ExitStatus, SandboxLaunchError> {
-        let Self { mut reader, writer } = self;
+    pub(super) fn payload_signals(&self) -> PayloadSignals {
+        PayloadSignals {
+            ignore_int: self.sigint.previous.sa_sigaction == libc::SIG_IGN,
+            ignore_quit: self.sigquit.previous.sa_sigaction == libc::SIG_IGN,
+        }
+    }
+
+    pub(super) fn supervise(self, command: &mut Command) -> Result<(), SandboxLaunchError> {
+        let Self {
+            mut reader, writer, ..
+        } = self;
         let fd = writer.as_raw_fd();
         // Remap only in the bwrap child: slot 4 in this process may still
         // belong to the engine. The pipe was created before the mount inputs,
@@ -67,21 +84,12 @@ impl Handoff {
             SandboxLaunchError::unavailable(format!("cannot execute {BWRAP}: {error}"))
         })?;
         drop(writer);
-        // Like system(3): a terminal SIGINT or SIGQUIT goes to the whole
-        // foreground group, this supervisor included. Ignore both while
-        // waiting, so the payload alone decides and its real exit status is
-        // reported. The child was spawned first and keeps default handlers;
-        // exit_with_status restores the default before re-raising a signal.
-        unsafe {
-            libc::signal(libc::SIGINT, libc::SIG_IGN);
-            libc::signal(libc::SIGQUIT, libc::SIG_IGN);
-        }
         let status = child.wait().map_err(|error| {
             SandboxLaunchError::unavailable(format!("cannot wait for bubblewrap: {error}"))
         })?;
         let mut bytes = [0; 2];
         match reader.read(&mut bytes) {
-            Ok(1) if &bytes[..1] == COMPLETE => return Ok(status),
+            Ok(1) if &bytes[..1] == COMPLETE => exit_with_status(status),
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
             Err(error) => {
@@ -100,7 +108,68 @@ impl Handoff {
     }
 }
 
-pub(super) fn exit_with_status(status: ExitStatus) -> ! {
+#[derive(Deserialize, Serialize)]
+pub(super) struct PayloadSignals {
+    pub(super) ignore_int: bool,
+    pub(super) ignore_quit: bool,
+}
+
+impl PayloadSignals {
+    pub(super) fn restore(&self) -> io::Result<()> {
+        // Only SIG_IGN survives exec; a caught signal becomes SIG_DFL.
+        for (signal, ignored) in [
+            (libc::SIGINT, self.ignore_int),
+            (libc::SIGQUIT, self.ignore_quit),
+        ] {
+            let disposition = if ignored {
+                libc::SIG_IGN
+            } else {
+                libc::SIG_DFL
+            };
+            replace_disposition(signal, disposition)?;
+        }
+        Ok(())
+    }
+}
+
+struct IgnoredSignal {
+    signal: libc::c_int,
+    previous: libc::sigaction,
+}
+
+impl IgnoredSignal {
+    fn new(signal: libc::c_int) -> io::Result<Self> {
+        Ok(Self {
+            signal,
+            previous: replace_disposition(signal, libc::SIG_IGN)?,
+        })
+    }
+}
+
+impl Drop for IgnoredSignal {
+    fn drop(&mut self) {
+        // If setup fails and supervision returns, restore the caller's action.
+        unsafe { libc::sigaction(self.signal, &self.previous, std::ptr::null_mut()) };
+    }
+}
+
+fn replace_disposition(
+    signal: libc::c_int,
+    disposition: libc::sighandler_t,
+) -> io::Result<libc::sigaction> {
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        let mut previous = std::mem::zeroed();
+        action.sa_sigaction = disposition;
+        libc::sigemptyset(&mut action.sa_mask);
+        if libc::sigaction(signal, &action, &mut previous) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(previous)
+    }
+}
+
+fn exit_with_status(status: ExitStatus) -> ! {
     if let Some(signal) = status.signal() {
         // Do not send a second signal to the group. Reproduce the child's
         // signal status on the supervisor only, even if it inherited a mask.

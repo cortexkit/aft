@@ -605,7 +605,11 @@ impl BgTaskRegistry {
             terminal_at: Mutex::new(metadata.finished_at.map(started_instant_from_unix_millis)),
             terminal_published: AtomicBool::new(metadata.is_terminal()),
             terminal_image_cleaned: AtomicBool::new(false),
-            terminal_notification_routed: Mutex::new(terminal_already_delivered),
+            terminal_notification: Mutex::new(TerminalNotification {
+                routed: terminal_already_delivered,
+                ..TerminalNotification::default()
+            }),
+            terminal_notification_sent: Default::default(),
             notice_registry: Mutex::new(None),
             exit_marker_probe: Mutex::new(Default::default()),
             poll_artifacts: Default::default(),

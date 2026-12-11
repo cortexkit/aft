@@ -211,6 +211,7 @@ mod callgraph_store_for_ops_tests {
 mod status_emitter_tests {
     use crate::config::Config;
     use crate::parser::TreeSitterProvider;
+    use aft_base::runner_status_state::{route_bound, route_unbound, segment_for_test};
     use aft_engine::test_bridge::display_data::AppContextTestExt as _;
     use std::path::PathBuf;
     use std::sync::{mpsc, Arc};
@@ -218,6 +219,7 @@ mod status_emitter_tests {
 
     #[test]
     fn status_counts_do_not_acquire_a_held_lsp_manager() {
+        const SESSION: &str = "response-finalize:contended-counts";
         let fixture = tempfile::tempdir().unwrap();
         let file = fixture.path().join("main.rs");
         std::fs::write(&file, "fn main() {}\n").unwrap();
@@ -239,24 +241,20 @@ mod status_emitter_tests {
             vec![],
         );
         ctx.lsp().certify_diagnostic_content_for_test(&file);
-        let (client, mut fleet_rx) = crate::fleet_status::FleetStatusClient::dial_channel(2);
-        ctx.install_fleet_status_client(Some(client));
+        route_bound(1, SESSION);
         let mut first = String::from("first");
         let mut response = crate::protocol::Response::success("status", serde_json::json!({}));
         crate::response_finalize::finalize_tool_response(
             &mut response,
             &mut first,
             &ctx,
-            "s",
+            SESSION,
             "read",
             false,
         );
         assert!(first.contains("T4"));
         assert!(first.contains("E0 W0"));
-        fleet_rx
-            .try_recv()
-            .expect("initial fleet publish")
-            .complete_unavailable();
+        let initial_segment = segment_for_test(SESSION).expect("initial runner segment");
         ctx.update_status_bar_todos(Some(9));
         let held = ctx.lsp();
         let worker_ctx = Arc::clone(&ctx);
@@ -269,7 +267,7 @@ mod status_emitter_tests {
                 &mut response,
                 &mut text,
                 &worker_ctx,
-                "s",
+                SESSION,
                 "read",
                 false,
             );
@@ -282,9 +280,12 @@ mod status_emitter_tests {
         let (text, counts_unavailable, push_unavailable) =
             values.expect("status counts must not acquire a contended manager");
         assert!(counts_unavailable && push_unavailable);
-        assert!(
-            fleet_rx.try_recv().is_err(),
-            "a contended publish must not clear the fleet segment"
+        assert_eq!(
+            segment_for_test(SESSION)
+                .expect("retained runner segment")
+                .generation,
+            initial_segment.generation,
+            "a contended snapshot must leave the runner segment unchanged"
         );
         assert_eq!(
             text, "file contents",
@@ -296,7 +297,7 @@ mod status_emitter_tests {
             &mut response,
             &mut retry,
             &ctx,
-            "s",
+            SESSION,
             "read",
             false,
         );
@@ -304,5 +305,6 @@ mod status_emitter_tests {
             retry.contains("T9"),
             "a skipped emission must not consume the change"
         );
+        route_unbound(1, SESSION);
     }
 }
