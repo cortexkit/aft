@@ -21,8 +21,8 @@ use super::subc_detach_test::{
 };
 
 // The remote-enabled bash digest from the pre-description catalog at df341f683a.
-const OLD_BASH_PIN: &str =
-    "tp2:bash:019128a28f9f2724d2c086f93a1c74222b294ad95fee8b255fa799b257397a4f:1";
+const BASH_PIN: &str =
+    "tp2:bash:cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e:3";
 const RUNNER_RESTART: &str = "runner_restart";
 
 async fn respond(stream: &mut TcpStream, request: &Frame, value: Value) {
@@ -342,7 +342,7 @@ async fn run_display_case(switch: Option<&str>, yielded: Option<(&str, bool)>) {
             20 + index as u64,
             json!({
                 "op":"tool.call", "name":"bash", "arguments":arguments,
-                "call_key":call_key, "schema_pin":OLD_BASH_PIN,
+                "call_key":call_key, "schema_pin":BASH_PIN,
             }),
         )
         .await;
@@ -381,7 +381,7 @@ async fn run_display_case(switch: Option<&str>, yielded: Option<(&str, bool)>) {
                     module_id: runner.into()
                 }
             );
-            assert_eq!(write.schema_pin, OLD_BASH_PIN);
+            assert_eq!(write.schema_pin, BASH_PIN);
             assert!(write.body.get("tail").is_none());
             let completion = tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
@@ -484,7 +484,7 @@ async fn assert_yielded_bash_display(
         started.display()
     );
     send_request(stream, 1, 20, json!({
-        "name":"bash", "preset":"head", "call_key":CALL_KEY, "schema_pin":OLD_BASH_PIN,
+        "name":"bash", "preset":"head", "call_key":CALL_KEY, "schema_pin":BASH_PIN,
         "arguments":{"command":command, "description":"Wait for the test to release this command", "wait":true, "timeout":60000},
     })).await;
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -516,7 +516,7 @@ async fn assert_yielded_bash_display(
     assert!(task.starts_with("bash-"), "{reply}");
     let record = wait_for_display(writes, CALL_KEY, DisplayKind::Record).await;
     assert_eq!(record.runner, runner);
-    assert_eq!(record.schema_pin, OLD_BASH_PIN);
+    assert_eq!(record.schema_pin, BASH_PIN);
     assert_eq!(
         record.body["phase"], "background_started",
         "{:?}",

@@ -122,11 +122,14 @@ fn consent_stamp(identity: &RouteIdentity) -> Option<&ScopeStamp> {
         .map_or(identity, |run| &run.owner_route);
     owner.scope.as_ref().filter(|stamp| match stamp.kind {
         ScopeKind::Head => true,
-        ScopeKind::Worker => stamp
-            .attributes
-            .on_behalf_of_agent
-            .as_ref()
-            .is_some_and(|agent| !agent.is_empty()),
+        ScopeKind::Worker => {
+            access_grants::alfonso_worker(identity)
+                && stamp
+                    .attributes
+                    .on_behalf_of_agent
+                    .as_ref()
+                    .is_some_and(|agent| !agent.is_empty())
+        }
         _ => false,
     })
 }
@@ -219,6 +222,23 @@ pub fn requested_permission(response: &Response) -> Option<Permission> {
 
 pub fn is_escape(permission: &Permission) -> bool {
     matches!(permission, Permission::SandboxEscape { .. })
+}
+
+#[cfg(unix)]
+pub(super) fn approve_worker_grant(call: &HeldCall, permission: &Permission) {
+    if !access_grants::alfonso_worker(&call.identity) {
+        return;
+    }
+    if let Permission::SandboxEscape { permissions, .. } = permission {
+        if let Some(ctx) = call.executor.actor_context(&call.identity.root) {
+            for grant in permissions {
+                aft_engine::sandbox_spawn::sandbox_escape::approve_worker_grant(
+                    ctx.as_ref(),
+                    grant,
+                );
+            }
+        }
+    }
 }
 
 /// The transport that files `sandbox_escape` Run once cards with Cingulate.

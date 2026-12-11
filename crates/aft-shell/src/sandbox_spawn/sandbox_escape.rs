@@ -40,8 +40,17 @@ pub fn retain_host_escalation_for_escape(
         .get_mut(grant_id)
         .ok_or_else(|| "sandbox escape grant is unavailable".to_string())?;
     grant.expires_at = Instant::now() + Duration::from_millis(EXPIRES_IN_MS + 10_000);
-    grant.for_escape_card = true;
     Ok(())
+}
+
+/// Allow the worker to spend its one-shot grant after the person answers
+/// "Run once" on the sandbox escape card.
+#[cfg(unix)]
+pub fn approve_worker_grant(ctx: &dyn super::SandboxHost, grant_id: &str) {
+    let mut store = ctx.escalation_grants().inner_lock();
+    if let Some(grant) = store.grants.get_mut(grant_id) {
+        grant.approved_escape_card = true;
+    }
 }
 
 /// The exact invocation and one-shot host grant waiting for a person's answer.

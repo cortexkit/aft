@@ -5,11 +5,11 @@ that does nothing, or a description that points at a tool or parameter the model
 call, costs the model calls. This note lists every agent-facing part of the shell surface in
 both plugins and the setting it follows. `shell-surface-matrix.test.ts`
 (`packages/opencode-plugin/src/__tests__/`) checks every combination of `bash.compress`,
-`bash.background` and `sandbox.enabled` for both plugins: the `bash` schema keys, the
+`bash.background` and `sandbox.profile.head` for both plugins: the `bash` schema keys, the
 registered companion names, and that no shell description, parameter text, prompt snippet
 or workflow hint names an absent tool or parameter.
 
-The feature flags are the resolved ones (`resolveBashConfig`; `sandbox.enabled === true`).
+The feature flags come from the resolved configuration.
 They are read when the tools are registered, so changing one takes effect on the next plugin
 load. A tool named in `disabled_tools` is not registered, whatever its feature says.
 

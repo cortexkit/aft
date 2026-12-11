@@ -284,6 +284,15 @@ fn legacy_refusal(
     let head_watch = head_watch.filter(|entry| entry.schema_digest == pin.schema_digest);
     if pin.schema_digest == validator_tool.schema_digest
         || pin.schema_digest == served.catalog.schema_digest
+        || served
+            .without_escape
+            .as_ref()
+            .is_some_and(|(local, remote)| {
+                pin.schema_digest == local.schema_digest
+                    || remote
+                        .as_ref()
+                        .is_some_and(|remote| pin.schema_digest == remote.schema_digest)
+            })
         || legacy_file_path_digests(&pin.tool).contains(&pin.schema_digest)
         || head_watch.is_some()
     {

@@ -2568,13 +2568,13 @@ fn submit_admitted_bash(
                         }
                     };
                     if let Some(grants) = permissions_granted {
-                        // Re-entering a trusted program's preflight does not
-                        // enable the Bash permission scanner when the same
-                        // command issued directly would not use that scanner.
-                        if !program_call || matches!(bind_trust, BindTrust::Untrusted) {
+                        // Programs and worker escapes honor `bash_permissions`.
+                        // Plugin heads still need asks for their host's shell rules.
+                        let worker_escape = worker_jail && translated.args.contains_key("escape_sandbox");
+                        if (!program_call && !worker_escape) || matches!(bind_trust, BindTrust::Untrusted) {
                             translated.args.insert("permissions_requested".to_string(), Value::Bool(true));
                         }
-                        let head = !program_call && matches!(bind_trust, BindTrust::FirstParty);
+                        let head = !program_call && !worker_escape && matches!(bind_trust, BindTrust::FirstParty);
                         let grants = program_approval::rerun_grants(grants, &translated.args, head);
                         translated.args.insert("permissions_granted".to_string(), Value::Array(grants.into_iter().map(Value::String).collect()));
                     }

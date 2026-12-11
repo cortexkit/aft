@@ -8318,7 +8318,7 @@ mod tests {
         );
         assert_eq!(
             admit_plain(
-                &call("bash", json!({"command": "echo", "sandbox": "host"})),
+                &call("bash", json!({"command": "echo"})),
                 &[],
                 true,
                 "session",

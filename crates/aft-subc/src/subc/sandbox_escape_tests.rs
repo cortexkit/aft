@@ -37,6 +37,18 @@ fn escape_worker(f: &Fixture) -> RouteIdentity {
 #[tokio::test]
 async fn sandbox_escape_worker_files_with_its_own_scope_and_runs_once_outside_the_sandbox() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
+    worker_escape(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_worker_gets_configured_scanner_approval_before_its_escape_card() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    worker_escape(true).await;
+}
+
+#[cfg(unix)]
+async fn worker_escape(scan: bool) {
     let f = fixture(FakeCingulate::up());
     head(&f);
     let worker = escape_worker(&f);
@@ -47,7 +59,7 @@ async fn sandbox_escape_worker_files_with_its_own_scope_and_runs_once_outside_th
         config.sandbox.profile.head = SandboxMode::Off;
         config.sandbox.profile.worker = SandboxMode::Strict;
         config.sandbox.read_deny = vec![blocked.clone()];
-        config.bash_permissions = false;
+        config.bash_permissions = scan;
         config.experimental_bash_background = true;
     });
     f.ctx.bash_background().set_db_pool(f.ctx.db().unwrap());
@@ -57,13 +69,28 @@ async fn sandbox_escape_worker_files_with_its_own_scope_and_runs_once_outside_th
         escape::preflight_response(&f.executor, &worker, "worker-escape", &arguments).is_none()
     );
     let (mut complete, _touch) = submit_scoped_bash(&f, &worker, "worker-escape", arguments);
+    let card_index = if scan { 1 } else { 0 };
+    if scan {
+        let ask = tokio::select! {
+            ask = wait_for_request(&f.fake) => ask,
+            done = complete.recv() => panic!("worker escape returned before the scanner ask: {:?}", done.as_ref().map(|done| done.response_for_test())),
+        };
+        assert_eq!(ask["operation"], "exec", "{ask}");
+        assert!(!marker.exists());
+        f.fake.answer(
+            ask["call_key"].as_str().unwrap(),
+            json!({
+                "state":"settled", "outcome":"allow_once", "answered_by":"user",
+            }),
+        );
+    }
     let card = tokio::select! {
-        card = wait_for_request(&f.fake) => card,
+        card = wait_for_request_at(&f.fake, card_index) => card,
         done = complete.recv() => panic!("worker escape returned before filing: {:?}", done.as_ref().map(|done| done.response_for_test())),
     };
     assert_eq!(
         f.fake.state.lock().unwrap().filing_scopes,
-        [selector(worker.scope.as_ref().unwrap())]
+        vec![selector(worker.scope.as_ref().unwrap()); 1 + card_index]
     );
     assert_eq!(card["sandbox_escape"]["escapes_level"], "strict");
     assert_eq!(card["sandbox_escape"]["command"], command);
@@ -184,16 +211,21 @@ fn held_call(f: &Fixture, identity: &RouteIdentity, arguments: Value) -> HeldCal
 
 #[cfg(unix)]
 async fn wait_for_request(fake: &FakeCingulate) -> Value {
+    wait_for_request_at(fake, 0).await
+}
+
+#[cfg(unix)]
+async fn wait_for_request_at(fake: &FakeCingulate, index: usize) -> Value {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let Some(request) = fake.calls("consent.request").into_iter().next() {
+            if let Some(request) = fake.calls("consent.request").into_iter().nth(index) {
                 return request;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("sandbox escape card was filed")
+    .expect("consent request was filed")
 }
 
 #[cfg(unix)]
@@ -1251,6 +1283,18 @@ async fn sandbox_escape_run_once_reads_a_blocked_path_at_off() {
 async fn sandbox_escape_windows_is_refused_before_filing() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
+    f.ctx
+        .update_config(|config| config.sandbox.profile.head = crate::config::SandboxMode::Strict);
+    let catalog = super::super::remote_policy::catalog(json!({}), &f.head, &f.ctx).unwrap();
+    let bash = catalog["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "bash")
+        .unwrap();
+    assert!(bash["input_schema"]["properties"]
+        .get("escape_sandbox")
+        .is_none());
     let response = escape::preflight_response(
         &f.executor,
         &f.head,
