@@ -932,10 +932,10 @@ fn windows_relaxed_unenforced_pipe_spawn_strips_daemon_environment() {
     use std::collections::BTreeSet;
     use std::io::Write as _;
 
-    const TEST: &str = concat!(
-        module_path!(),
-        "::windows_relaxed_unenforced_pipe_spawn_strips_daemon_environment"
-    );
+    // libtest's exact name for this test; `module_path!()` would add the
+    // crate name, which `--exact` doesn't match, and the child would run nothing.
+    const TEST: &str =
+        "bash_background::registry::tests::windows_relaxed_unenforced_pipe_spawn_strips_daemon_environment";
     const WITNESS: &str = "AFT_TEST_WINDOWS_PIPE_ENV_WITNESS";
     if std::env::var_os(WITNESS).as_deref() == Some(std::ffi::OsStr::new("1")) {
         eprintln!("AFT_RUST_WITNESS_STARTED_MS={}", unix_millis());
