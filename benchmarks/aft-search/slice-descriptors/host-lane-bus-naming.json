@@ -1,0 +1,10 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft-shell/src/late_result_bus/tests.rs",
+    "crates/aft-shell/src/late_result_bus/readers/tests.rs"
+  ],
+  "note": "Update the bus naming registry to include AFT's grant-revoke durable and align the Thalamus send-state filter with the reader-suffixed subject already provisioned on the bus. No search ranking or reader dispatch code changes."
+}

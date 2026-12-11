@@ -113,17 +113,29 @@ async fn prefrontal_rename_bus_preserves_custody_and_reader_subjects() {
 
 #[test]
 fn prefrontal_rename_aft_subscriptions_do_not_filter_on_head_identity() {
-    let filters: Vec<_> = cortexkit_bus_naming::EVENT_CONSUMERS
+    let rows: Vec<_> = cortexkit_bus_naming::EVENT_CONSUMERS
         .iter()
         .filter(|row| row.module_id == "aft")
-        .flat_map(|row| row.filter_subjects.iter().copied())
+        .map(|row| (row.durable_name().unwrap(), row.filter_subjects))
         .collect();
     assert_eq!(
-        filters,
+        rows,
         [
-            "event.thalamus-harness.send_state.v1",
-            "event.broca.send_state.v1.aft",
-            "event.cingulate.card_settled.v1.aft",
+            (
+                String::from("m_aft_sendstate"),
+                &[
+                    "event.thalamus-harness.send_state.v1.aft",
+                    "event.broca.send_state.v1.aft",
+                ][..],
+            ),
+            (
+                String::from("m_aft_cards"),
+                &["event.cingulate.card_settled.v1.aft"][..],
+            ),
+            (
+                String::from("m_aft_revokes"),
+                &["event.cingulate.grant_revoke.v1.aft"][..],
+            ),
         ]
     );
 }
