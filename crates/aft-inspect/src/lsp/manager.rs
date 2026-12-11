@@ -8861,9 +8861,15 @@ fn is_windows_verbatim(path: &Path) -> bool {
     )
 }
 
-/// In debug builds, delay the walk until the configured timeout or release file.
-/// With SCOPED_ONLY set, a configure's whole-project walk cannot signal or hold
-/// a test that is waiting for a scoped inspect to reach its walk.
+/// Test hook: hold the applicability walk so a test can prove that other work
+/// does not wait for it. Debug builds only. `AFT_TEST_APPLICABILITY_WALK_DELAY_MS`
+/// caps the hold in milliseconds. When `AFT_TEST_APPLICABILITY_WALK_SIGNAL`
+/// names a file, it is written as the hold starts; when
+/// `AFT_TEST_APPLICABILITY_WALK_RELEASE` names a file, the hook waits for it to
+/// appear or until the cap expires. With `AFT_TEST_APPLICABILITY_WALK_SCOPED_ONLY`
+/// set, only scoped walks (an inspect with a scope) are held and signalled, so
+/// configure's whole-project background walk can't trip a test waiting for an
+/// inspect. `_scoped` is unused in release builds, hence the underscore.
 fn delay_applicability_walk_for_test(_scoped: bool) {
     #[cfg(debug_assertions)]
     if let Some(delay_ms) = std::env::var("AFT_TEST_APPLICABILITY_WALK_DELAY_MS")
