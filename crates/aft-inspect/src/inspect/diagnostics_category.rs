@@ -54,6 +54,30 @@ pub const CURRENT_CONTENT_UNVERIFIED_REASON: &str =
     "no diagnostics for the current file content arrived in time; retry aft_inspect";
 
 #[doc(hidden)]
+pub const OUTSIDE_PROJECT_FOLDERS: &str = "outside_project_folders";
+const OUTSIDE_PROJECT_REASON: &str = "outside this project's folders";
+const TSCONFIG_EXCLUDED_REASON: &str = "the file is excluded from diagnostics by its tsconfig";
+
+/// Build the same outside-folder gap for missing reports and deadline replies.
+/// Both the snapshot root and the scoped file use normalized path identities.
+#[doc(hidden)]
+pub fn outside_project_file_gap(snapshot: &InspectSnapshot, file: &Path) -> Option<Value> {
+    (!file.starts_with(&snapshot.project_root)).then(|| {
+        serde_json::json!({
+            "kind": "uncovered_file",
+            "file": display_path(snapshot, file),
+            "reason": format!("outside_project_root_unverified: {OUTSIDE_PROJECT_REASON}"),
+            "cause": {
+                "producer": (file.extension().is_some_and(|ext| ext == "rs")).then_some("rust"),
+                "root": null,
+                "reason_code": OUTSIDE_PROJECT_FOLDERS,
+                "reason": OUTSIDE_PROJECT_REASON,
+            },
+        })
+    })
+}
+
+#[doc(hidden)]
 pub enum InspectProducerWaitGap {
     /// The startup wait expired, but the handshake can register the client later.
     StartupTimedOut(Instant),
@@ -1481,9 +1505,7 @@ impl DiagnosticsCollection {
                 ScopedFileCoverage::Warming => {
                     "the reporting LSP server has not reached quiescence yet"
                 }
-                ScopedFileCoverage::ExcludedByTsconfig => {
-                    "the file is excluded from diagnostics by its tsconfig"
-                }
+                ScopedFileCoverage::ExcludedByTsconfig => TSCONFIG_EXCLUDED_REASON,
             };
             let cause = if matches!(
                 coverage,
@@ -1802,14 +1824,21 @@ impl DiagnosticsCollection {
                 }),
         );
         gaps.extend(self.scope_coverage_gaps.iter().map(|gap| {
+            if let Some(mut outside) = outside_project_file_gap(snapshot, &gap.file) {
+                // Keep the known tsconfig exclusion in the structured row without
+                // using it to describe the outside-folder boundary in the text.
+                if gap.reason == TSCONFIG_EXCLUDED_REASON {
+                    outside["reason"] = serde_json::json!(format!(
+                        "outside_project_root_unverified: {}",
+                        gap.reason
+                    ));
+                }
+                return outside;
+            }
             serde_json::json!({
                 "kind": "uncovered_file",
                 "file": display_path(snapshot, &gap.file),
-                "reason": if gap.file.starts_with(&snapshot.project_root) {
-                    gap.reason.to_string()
-                } else {
-                    format!("outside_project_root_unverified: {}", gap.reason)
-                },
+                "reason": gap.reason,
                 "cause": {
                     "producer": gap.cause.producer,
                     "root": gap.cause.root.as_deref().map(|root| display_root(snapshot, root)),
@@ -2169,6 +2198,32 @@ mod payload_count_tests {
             inspect_request_timeout(&config),
             std::time::Duration::from_millis(15_000)
         );
+    }
+
+    #[test]
+    fn file_gaps_distinguish_outside_scope_from_missing_workspace() {
+        let mut collection = DiagnosticsCollection::default();
+        for path in ["/repo/src/lib.rs", "/repo-sibling/src/lib.rs"] {
+            collection.scope_coverage_gaps.push(ScopedCoverageGap {
+                file: PathBuf::from(path),
+                reason: "no current diagnostic report",
+                cause: CoverageCause {
+                    producer: Some("rust".into()),
+                    root: None,
+                    reason: "no workspace root marker found (looked for Cargo.toml)".into(),
+                },
+            });
+        }
+        let payload = collection.into_payload(&snapshot());
+        let gaps = payload["gaps"].as_array().unwrap();
+        assert_eq!(gaps[0]["file"], "src/lib.rs");
+        assert_eq!(
+            gaps[0]["cause"]["reason"],
+            "no workspace root marker found (looked for Cargo.toml)"
+        );
+        assert_eq!(gaps[1]["file"], "/repo-sibling/src/lib.rs");
+        assert_eq!(gaps[1]["cause"]["reason_code"], "outside_project_folders");
+        assert_eq!(gaps[1]["cause"]["producer"], "rust");
     }
 
     fn saved_rust_fixture() -> (tempfile::TempDir, InspectSnapshot, PathBuf, [ServerKey; 2]) {

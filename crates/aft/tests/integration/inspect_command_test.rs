@@ -4208,9 +4208,7 @@ fn scoped_diagnostics_external_directory_without_workspace_marker_counts_uncheck
                     && gap["reason"]
                         .as_str()
                         .is_some_and(|reason| reason.contains("outside_project_root_unverified"))
-                    && gap["cause"]["reason"]
-                        .as_str()
-                        .is_some_and(|reason| reason.contains("no workspace root marker found"))
+                    && gap["cause"]["reason_code"] == "outside_project_folders"
             }),
             "{response:#}"
         );

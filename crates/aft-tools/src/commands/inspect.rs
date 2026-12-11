@@ -2353,6 +2353,7 @@ fn diagnostics_unknown_causes(diagnostics: &Value) -> Option<Vec<InspectIncomple
         producer: &'a str,
         root: &'a str,
         reason: &'a str,
+        code: Option<&'a str>,
         files: usize,
         retryable: bool,
         suggestion: Option<&'a str>,
@@ -2375,8 +2376,14 @@ fn diagnostics_unknown_causes(diagnostics: &Value) -> Option<Vec<InspectIncomple
             let reason = cause["reason"]
                 .as_str()
                 .unwrap_or("no authoritative report");
-            let retryable =
-                cause["reason_code"].as_str() != Some("cargo_check_disabled_for_worker");
+            let code = cause["reason_code"].as_str();
+            let retryable = !matches!(
+                code,
+                Some(
+                    "cargo_check_disabled_for_worker"
+                        | crate::inspect::diagnostics_category::OUTSIDE_PROJECT_FOLDERS
+                )
+            );
             let files = if uncovered {
                 1
             } else {
@@ -2386,7 +2393,7 @@ fn diagnostics_unknown_causes(diagnostics: &Value) -> Option<Vec<InspectIncomple
             };
             if let Some(existing) = causes.iter_mut().find(|entry| {
                 entry.producer == producer
-                    && entry.retryable == retryable
+                    && entry.code == code
                     && (entry.root == root || entry.root.is_empty() || root.is_empty())
             }) {
                 existing.files += files;
@@ -2398,6 +2405,7 @@ fn diagnostics_unknown_causes(diagnostics: &Value) -> Option<Vec<InspectIncomple
                     producer,
                     root,
                     reason,
+                    code,
                     files,
                     retryable,
                     suggestion: cause["suggestion"].as_str(),
@@ -2989,11 +2997,11 @@ fn scope_root_display(project_root: &Path, root: &Path) -> String {
     if relative.as_os_str().is_empty() {
         return ".".to_string();
     }
-    relative
-        .components()
-        .map(|component| component.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/")
+    let display = relative.to_string_lossy();
+    #[cfg(windows)]
+    return display.replace('\\', "/");
+    #[cfg(not(windows))]
+    display.into_owned()
 }
 
 #[cfg(test)]
@@ -7405,6 +7413,37 @@ mod deferred_terminal_tests {
             assert_eq!(paths, uncovered, "{data:#}");
         }
 
+        fn assert_rust_outside_gap(data: &Value) {
+            let text = data["text"].as_str().unwrap();
+            let line = text
+                .strip_prefix("PARTIAL: ")
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap();
+            assert!(
+                line.starts_with("Rust: 1 file wasn't checked for errors;"),
+                "{text}"
+            );
+            assert!(line.contains("outside this project's folders"), "{text}");
+            assert!(
+                line.ends_with("Run cargo check in that checkout."),
+                "{text}"
+            );
+            assert!(
+                text.contains(&format!("\nNot checked:\n- {line}\n")),
+                "{text}"
+            );
+            assert!(
+                !text.contains("Retry")
+                    && !data["partial_reason"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("retry"),
+                "{data:#}"
+            );
+        }
+
         #[test]
         fn outside_rust_checkout_reports_outside_not_missing_manifest() {
             let (_root, ctx, mut req) = fixture(true);
@@ -7422,15 +7461,17 @@ mod deferred_terminal_tests {
                 "{text}\n{}",
                 data["summary"]["diagnostics"]["gaps"]
             );
+            assert_rust_outside_gap(&data);
         }
 
         #[test]
         fn outside_rust_checkout_at_cutoff_does_not_suggest_retry() {
             let (_root, ctx, mut req) = fixture(true);
             let (_checkout, _file) = outside_rust_checkout(&mut req);
-            let data = cutoff(ctx, &req, true);
-            let text = data["text"].as_str().unwrap();
-            assert!(!text.contains("Retry"), "{text}");
+            for after_inventory in [false, true] {
+                let data = cutoff(Arc::clone(&ctx), &req, after_inventory);
+                assert_rust_outside_gap(&data);
+            }
         }
 
         #[test]
@@ -7444,7 +7485,27 @@ mod deferred_terminal_tests {
                 .iter()
                 .find(|gap| gap["kind"] == "uncovered_file")
                 .unwrap();
-            assert_eq!(gap["file"], file.to_string_lossy().replace('\\', "/"));
+            let expected = file.to_string_lossy().replace('\\', "/");
+            assert_eq!(gap["file"], expected);
+            assert_eq!(data["scope_roots"], serde_json::json!([expected]));
+        }
+
+        #[test]
+        fn outside_rust_checkout_mixed_cutoff_keeps_retry_for_inside_files() {
+            let (_root, ctx, mut req) = fixture(true);
+            let (checkout, rust) = outside_rust_checkout(&mut req);
+            let python = checkout.path().join("module.py");
+            std::fs::write(&python, "x = 1\n").unwrap();
+            req.params["scope"] = serde_json::json!(["document/first.rs", rust, python]);
+            let data = cutoff(ctx, &req, true);
+            let text = data["text"].as_str().unwrap();
+            assert!(text.contains("Diagnostics: 2 files weren't checked for errors; they are outside this project's folders."), "{text}");
+            assert!(!text.contains("cargo check"), "{text}");
+            assert!(
+                text.contains("couldn't confirm the files are current. Retry."),
+                "{text}"
+            );
+            assert!(text.contains("didn't finish this time. Retry."), "{text}");
         }
 
         #[test]
