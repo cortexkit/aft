@@ -112,7 +112,7 @@ pub(super) fn start_publication_services(
 
 pub(super) fn initial_dispatch_metrics(
     runtime_metrics: Option<Arc<DispatchPathMetrics>>,
-    executor: &Executor,
+    executor: &Arc<Executor>,
     probe: Option<&SubcTestLifecycleProbe>,
 ) -> Arc<DispatchPathMetrics> {
     let metrics = runtime_metrics.unwrap_or_else(|| Arc::new(DispatchPathMetrics::new()));

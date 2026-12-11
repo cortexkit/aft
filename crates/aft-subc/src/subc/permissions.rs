@@ -522,7 +522,7 @@ pub(super) fn answer(
     })
 }
 
-fn apply_revoke(
+pub(super) fn apply_revoke(
     db: &std::sync::Mutex<crate::db::TrackedConnection>,
     id: &str,
     requested_at_ms: Option<i64>,

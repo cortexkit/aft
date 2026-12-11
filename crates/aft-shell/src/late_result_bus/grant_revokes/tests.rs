@@ -27,6 +27,19 @@ fn revoke_subjects_and_wire_names_match_the_holder_contract() {
     assert!(decode(br#"{"revoke_id":"rvk_42","module":"plexus","grant_id":"aftg_example","requested_at_ms":1500000}"#).is_none());
 }
 
+#[test]
+fn grant_revoke_gate_ignores_a_drain_after_the_call_deadline() {
+    let gate = Arc::new(Gate::default());
+    let _running = gate.begin().unwrap();
+    let deadline = Instant::now() - Duration::from_millis(1);
+    gate.drained();
+    assert!(!gate.wait_for_drain(Some(deadline)));
+    assert!(
+        gate.programs_ready(),
+        "later calls may use the drained store"
+    );
+}
+
 #[derive(Default)]
 struct FakeBus {
     polled: Notify,

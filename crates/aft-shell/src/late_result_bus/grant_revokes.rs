@@ -22,7 +22,7 @@ const WAIT: Duration = Duration::from_secs(2);
 struct State {
     started: bool,
     running: bool,
-    drained: bool,
+    drained_at: Option<Instant>,
 }
 
 /// Shared by the reader and all policy snapshots in the same AFT module.
@@ -41,7 +41,7 @@ impl Gate {
         *state = State {
             started: true,
             running: true,
-            drained: false,
+            drained_at: None,
         };
         Some(Running(Arc::clone(self)))
     }
@@ -53,12 +53,12 @@ impl Gate {
     /// Builds without a reader preserve their existing folder and file authority.
     pub fn hold_person(&self) -> bool {
         let state = self.state.lock();
-        state.started && !state.drained
+        state.started && state.drained_at.is_none()
     }
 
     pub fn programs_ready(&self) -> bool {
         let state = self.state.lock();
-        state.running && state.drained
+        state.running && state.drained_at.is_some()
     }
 
     /// Call only after an ungated check failed and a gated grant could cover it.
@@ -67,14 +67,17 @@ impl Gate {
         let limit = Instant::now() + WAIT;
         let limit = deadline.map_or(limit, |deadline| deadline.min(limit));
         let mut state = self.state.lock();
-        while state.running && !state.drained && Instant::now() < limit {
+        while state.running && state.drained_at.is_none() && Instant::now() < limit {
             self.changed.wait_until(&mut state, limit);
         }
-        state.running && state.drained
+        state.running && state.drained_at.is_some_and(|drained| drained <= limit)
     }
 
     fn drained(&self) {
-        self.state.lock().drained = true;
+        self.state
+            .lock()
+            .drained_at
+            .get_or_insert_with(Instant::now);
         self.changed.notify_all();
     }
 
@@ -260,7 +263,7 @@ async fn run(path: &std::path::Path, gate: &Gate, apply: Arc<Apply>) {
 async fn read(client: &BusClient, subjects: &Subjects, gate: &Gate, apply: &Arc<Apply>) {
     let mut delay = POLL;
     loop {
-        let result = async {
+        let result: Result<(), &'static str> = async {
             let mut reader = io("attach", client.event_reader(&subjects.durable)).await?;
             let bus = RealBus { client, subjects };
             loop {
@@ -396,7 +399,7 @@ async fn next<P: Pull>(
             // already. The durable still owes us those unacknowledged deliveries.
             loop {
                 if bus.pending().await? == (0, 0) {
-                    return Ok(());
+                    return Ok::<(), &'static str>(());
                 }
                 tokio::time::sleep(POLL).await;
             }
@@ -439,7 +442,7 @@ async fn apply_and_confirm(
             log::warn!("could not apply grant revoke: {error}");
             "apply revoke"
         })?;
-        Ok((request, outcome, aft_db::db::call_ledger::now_ms()))
+        Ok::<_, &'static str>((request, outcome, aft_db::db::call_ledger::now_ms()))
     })
     .await
     .map_err(|_| "revoke apply worker")??;

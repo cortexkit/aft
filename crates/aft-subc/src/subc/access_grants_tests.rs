@@ -245,6 +245,74 @@ fn grants_revoke_resolves_an_alias_with_database_unlocked() {
 #[cfg(unix)]
 #[test]
 fn grants_revoke_by_path_stops_only_shells_using_the_saved_grant() {
+    revoke_stops_only_shells_using_saved_grant(GrantKind::Subtree, |ctx, head, granted| {
+        assert_eq!(
+            operation(json!({"path":granted}), "grants.revoke", head, ctx).unwrap(),
+            json!({"scope":"head", "scope_epoch":7, "path":granted, "revoked":1})
+        );
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn grant_revoke_bus_and_direct_stop_the_same_folder_and_file_shells() {
+    use crate::late_result_bus::grant_revokes::Outcome;
+    for kind in [GrantKind::Subtree, GrantKind::File] {
+        for bus in [true, false] {
+            revoke_stops_only_shells_using_saved_grant(kind, |ctx, _, _| {
+                let db = ctx.db().unwrap();
+                let row = crate::db::access_grant_rows::live_rows(&db.lock().unwrap())
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+                let stop = |grant: permissions::RevokedGrant<'_>| {
+                    let permissions::RevokedGrant::Local(row) = grant else {
+                        panic!("expected a local grant")
+                    };
+                    permissions::stop_folder_tasks_in(
+                        std::slice::from_ref(ctx.bash_background()),
+                        &row.scope,
+                        &row.path,
+                    )
+                };
+                if bus {
+                    assert_eq!(
+                        permissions::apply_revoke(
+                            &db,
+                            &row.grant_id,
+                            Some(row.granted_at_ms),
+                            stop
+                        )
+                        .unwrap(),
+                        (Outcome::Revoked, 1)
+                    );
+                } else {
+                    let identity = ManagementIdentity {
+                        principal: Some(Principal::Reserved {
+                            module_id: "cingulate".into(),
+                        }),
+                        ..Default::default()
+                    };
+                    let request = permissions::admit(
+                        &identity,
+                        &json!({"method":"permissions.revoke", "params":{"id":row.grant_id}}),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        permissions::answer(Some(&db), &request, stop).unwrap(),
+                        json!({"outcome":"revoked", "stopping":true})
+                    );
+                }
+            });
+        }
+    }
+}
+
+#[cfg(unix)]
+fn revoke_stops_only_shells_using_saved_grant(
+    kind: GrantKind,
+    revoke: impl FnOnce(&AppContext, &RouteIdentity, &Path),
+) {
     use crate::bash_background::{
         registry::folder_grants::FOLDER_ACCESS_REVOKED_REASON, BgTaskStatus,
     };
@@ -257,14 +325,17 @@ fn grants_revoke_by_path_stops_only_shells_using_the_saved_grant() {
     });
     let key = scope_key(&head);
     let granted = policy_path(&dir.path().join("shared"));
-    std::fs::create_dir(&granted).unwrap();
+    match kind {
+        GrantKind::Subtree => std::fs::create_dir(&granted).unwrap(),
+        GrantKind::File => std::fs::write(&granted, "file").unwrap(),
+    }
     let db = ctx.db().unwrap();
     store::insert(
         &db.lock().unwrap(),
         &key,
         &AccessGrant {
             path: granted.clone(),
-            kind: GrantKind::Subtree,
+            kind,
             operation: AccessOperation::Read,
         },
     )
@@ -330,7 +401,7 @@ fn grants_revoke_by_path_stops_only_shells_using_the_saved_grant() {
         [&held]
     );
 
-    let reply = operation(json!({"path":granted}), "grants.revoke", &head, &ctx).unwrap();
+    revoke(&ctx, &head, &granted);
     let status = |id| {
         registry
             .status(id, &head.session, None, None, 0)
@@ -350,10 +421,6 @@ fn grants_revoke_by_path_stops_only_shells_using_the_saved_grant() {
     if !stopped.status.is_terminal() {
         let _ = registry.kill(&held, &head.session);
     }
-    assert_eq!(
-        reply,
-        json!({"scope":"head", "scope_epoch":7, "path":granted, "revoked":1})
-    );
     assert_eq!(stopped.status, BgTaskStatus::Killed);
     assert_eq!(
         stopped.status_reason.as_deref(),
