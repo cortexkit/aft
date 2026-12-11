@@ -105,5 +105,25 @@ fn spend_usage_reply_recognizes_recorded_duplicate_and_quarantine() {
         classify_reply(br#"{"result":{"disposition":"quarantined_redelivery"}}"#),
         Delivery::Quarantined
     );
-    assert_eq!(classify_reply(br#"{"result":{}}"#), Delivery::Retry);
+    assert_eq!(
+        classify_reply(br#"{"result":{}}"#),
+        Delivery::Refused("invalid_reply".into())
+    );
+}
+
+#[test]
+fn spend_usage_retries_transport_but_not_explicit_module_refusals() {
+    assert_eq!(
+        classify_reply(br#"{"error":{"code":"caller_not_admitted"}}"#),
+        Delivery::Refused("caller_not_admitted".into()),
+    );
+    assert_eq!(
+        classify_code("malformed"),
+        Delivery::Refused("malformed".into())
+    );
+    assert_eq!(classify_code(error_codes::MODULE_TIMEOUT), Delivery::Retry);
+    assert_eq!(
+        classify_code(error_codes::TARGET_UNAVAILABLE),
+        Delivery::Retry
+    );
 }
