@@ -20,6 +20,12 @@ pub(super) fn transport_fixture_arguments(root: &Path, description: &str) -> Val
     })
 }
 
+fn ndjson_glob_response_timeout(call_index: usize) -> Duration {
+    // The first request after configure waits for the database to open and
+    // session state to replay. Later glob calls reuse that initialization.
+    Duration::from_secs(if call_index == 0 { 30 } else { 5 })
+}
+
 /// File the rewritten-grep fixtures search; one line matches the needle.
 pub(super) const REWRITE_FIXTURE_FILE: &str = "historian.repeat-fixture";
 
@@ -280,7 +286,7 @@ fn repeat_breaker_ndjson_carries_the_worker_role_on_tool_call_and_raw_bash() {
                 "arguments": transport_fixture_arguments(project.path(), description),
             }))
             .expect("serialize worker tool call"),
-            Duration::from_secs(5),
+            ndjson_glob_response_timeout(index),
         );
         tool_texts.push(response["text"].as_str().unwrap_or_default().to_string());
 
@@ -987,7 +993,7 @@ fn repeat_breaker_ndjson_real_binary_uses_shared_transport_fixture() {
                 "arguments": transport_fixture_arguments(project.path(), description),
             }))
             .expect("serialize repeat request"),
-            Duration::from_secs(5),
+            ndjson_glob_response_timeout(index),
         );
         let text = response["text"]
             .as_str()
