@@ -2,6 +2,22 @@
 use super::*;
 use crate::subc_config::BindConfigCache;
 
+pub(super) struct ToolIdentity {
+    _secrets: secret_consent::SecretIdentityGuard,
+    _usage: aft_base::spend_usage::OwnerGuard,
+}
+
+impl ToolIdentity {
+    pub(super) fn enter(identity: &RouteIdentity) -> Self {
+        Self {
+            _secrets: secret_consent::SecretIdentityGuard::install(identity.clone()),
+            _usage: aft_base::spend_usage::enter_owner(aft_base::spend_usage::Owner::from_stamp(
+                identity.scope.as_ref(),
+            )),
+        }
+    }
+}
+
 /// A new actor starts from the storage root covered by the daemon's lease.
 /// An empty storage path could fall back to the default data home and split
 /// the module's data when it was started with an explicit storage path.
@@ -39,7 +55,6 @@ pub(super) fn register_actor_for_bind(
         },
     ));
     install_bash_compressor(&actor_ctx);
-    actor_ctx.install_fleet_status_client(Some(push_senders.fleet_status_client.clone()));
     actor_ctx.set_progress_sender(Some(push::progress_sender_for_root(
         push_senders.clone(),
         bind_root_id.clone(),
@@ -80,6 +95,7 @@ pub(super) struct RouteBindCompletion {
 pub(super) struct RouteIdentity(
     pub(super) Arc<RouteIdentityData>,
     Option<aft_engine::context::MeaningOpenerGuard>,
+    Option<aft_base::spend_usage::ProjectStamp>,
 );
 
 impl RouteIdentityData {
@@ -117,11 +133,12 @@ impl RouteIdentity {
     }
 
     pub(super) fn new(data: Arc<RouteIdentityData>) -> Self {
-        Self(data, None)
+        Self(data, None, None)
     }
 
     fn into_snapshot(self) -> Self {
         drop(self.1);
+        drop(self.2);
         Self::new(self.0)
     }
 }
@@ -341,6 +358,13 @@ pub(super) fn insert_route_channel_with_actor(
     mut identity: RouteIdentity,
     ctx: Option<&AppContext>,
 ) {
+    identity.2 = identity.scope.as_ref().and_then(|stamp| {
+        stamp
+            .project_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(|id| aft_base::spend_usage::track_project(identity.root.as_path(), id))
+    });
     if opens_meaning_root(&identity) {
         crate::semantic_admission::note_opened(&identity.session, identity.root.as_path());
         identity.1 = ctx.map(AppContext::track_meaning_opener);
@@ -424,6 +448,46 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn spend_usage_owner_comes_from_the_stamp_and_is_scoped_to_the_tool() {
+        use aft_base::spend_usage::{self, Owner};
+
+        let (_dir, root) = test_root("spend-usage-owner");
+        let mut route = meaning_route(&root, "opencode", Some("head"));
+        let scope = Arc::get_mut(&mut route.0).unwrap().scope.as_mut().unwrap();
+        scope.project_id = Some("project-stamp".into());
+        scope.attributes.agent_id = Some("agent-stamp".into());
+        let mut routes = HashMap::new();
+        let mut roots = HashMap::new();
+        let key = route_key(61, 1);
+        insert_route_channel(&mut routes, &mut roots, key, route);
+        let snapshot = routes[&key].clone();
+        {
+            let _identity = ToolIdentity::enter(&snapshot);
+            assert_eq!(
+                spend_usage::current_owner(),
+                Owner {
+                    agent_id: Some("agent-stamp".into()),
+                    project_id: Some("project-stamp".into()),
+                }
+            );
+        }
+        assert_eq!(spend_usage::current_owner(), Owner::default());
+        assert_eq!(
+            spend_usage::background_owner(Some(root.as_path())),
+            Owner {
+                agent_id: None,
+                project_id: Some("project-stamp".into()),
+            }
+        );
+        clear_installed_routes(&mut routes);
+        assert_eq!(
+            spend_usage::background_owner(Some(root.as_path())),
+            Owner::default()
+        );
+        assert!(snapshot.scope.is_some());
     }
 
     #[test]
@@ -685,8 +749,8 @@ mod tests {
             second,
             route_identity(&root, session),
         );
-        let client = crate::fleet_status::FleetStatusClient::dial_channel(4).0;
-        client.publish(root.as_path(), "opencode", session, "[AFT E0 W0 | T1]");
+        use aft_base::runner_status_state::publish;
+        publish(session, "[AFT E0 W0 | T1]");
         assert_eq!(
             aft_engine::test_bridge::display_data::late_result_bus::status::test_value(session)
                 .unwrap()["segment"],
@@ -713,12 +777,12 @@ mod tests {
                 .is_none(),
             "a bound route alone does not publish a segment"
         );
-        client.publish(root.as_path(), "opencode", session, "late completion");
+        publish(session, "late completion");
         assert!(
             aft_engine::test_bridge::display_data::late_result_bus::status::test_value(session)
                 .is_none()
         );
-        client.publish(root.as_path(), "opencode", other, "[AFT E1 W0 | T2]");
+        publish(other, "[AFT E1 W0 | T2]");
         assert!(
             aft_engine::test_bridge::display_data::late_result_bus::status::test_value(other)
                 .is_some()

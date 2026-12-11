@@ -189,6 +189,26 @@ pub(super) struct Hold {
 }
 
 #[derive(Debug)]
+pub(super) struct RouteHold {
+    origin: ProjectRootId,
+    _spend_stamp: Option<aft_base::spend_usage::ProjectStamp>,
+}
+
+impl RouteHold {
+    fn new(root: &ProjectRootId, route: &RouteIdentity) -> Self {
+        Self {
+            origin: route.root.clone(),
+            // Count each route separately: the folder may be held by more than one project.
+            _spend_stamp: route
+                .scope
+                .as_ref()
+                .and_then(project_id)
+                .map(|id| aft_base::spend_usage::track_project(root.as_path(), id)),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub(super) struct Bind {
     id: u64,
     cancellation: JobCancellation,
@@ -253,7 +273,7 @@ pub(super) fn remove_route_hold(
     executor: &Arc<Executor>,
 ) {
     for (root, meta) in live_roots {
-        if let Some(origin) = meta.project_holds.remove(&channel) {
+        if let Some(origin) = meta.project_holds.remove(&channel).map(|hold| hold.origin) {
             evict_origin_search(executor, &origin);
             if meta.project_holds.is_empty() {
                 release(root, meta, root_channels, pending, executor);
@@ -287,8 +307,8 @@ pub(super) fn reclaim_deleted_root(
     if (meta.goodbye_quiesce_at.is_some() || !meta.project_holds.is_empty())
         && !root_quiesce::has_live_route_bind(root, pending)
     {
-        for origin in meta.project_holds.values() {
-            evict_origin_search(executor, origin);
+        for hold in meta.project_holds.values() {
+            evict_origin_search(executor, &hold.origin);
         }
         meta.project_holds.clear();
         meta.project_owner = None;
@@ -361,13 +381,15 @@ impl Projects {
         let executor = runtime.executor;
         for (root, meta) in live_roots.iter_mut() {
             let next = holds.get(root);
-            for (channel, origin) in &meta.project_holds {
-                if next.is_none_or(|hold| !hold.channels.contains(channel)) {
-                    evict_origin_search(executor, origin);
+            let had_holds = !meta.project_holds.is_empty();
+            meta.project_holds.retain(|channel, hold| {
+                let keep = next.is_some_and(|next| next.channels.contains(channel));
+                if !keep {
+                    evict_origin_search(executor, &hold.origin);
                 }
-            }
-            if !meta.project_holds.is_empty() && next.is_none() {
-                meta.project_holds.clear();
+                keep
+            });
+            if had_holds && next.is_none() {
                 release(root, meta, root_channels, pending, executor);
             } else if meta
                 .project_owner
@@ -441,11 +463,11 @@ impl Projects {
             let owner = owner_of(&hold).expect("retained hold has a route");
             meta.project_owner = Some(owner);
             let owner = &routes[&owner];
-            meta.project_holds = hold
-                .channels
-                .into_iter()
-                .map(|channel| (channel, routes[&channel].root.clone()))
-                .collect();
+            for channel in hold.channels {
+                meta.project_holds
+                    .entry(channel)
+                    .or_insert_with(|| RouteHold::new(&root, &routes[&channel]));
+            }
             if !executor.actor_registered(&root) {
                 register_actor_for_bind(
                     runtime.app,

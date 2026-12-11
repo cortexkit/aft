@@ -1,7 +1,5 @@
 //! URL fetches against local test servers: deadlines for servers that stall
-//! in one phase, remembered failures, and reuse of the document cache. Most
-//! tests run the fetch under a short call budget, the same way a tool call
-//! does, and check the typed timeout and how long it took.
+//! in one phase, remembered failures, and reuse of the document cache.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,6 +11,8 @@ use std::time::Instant;
 
 #[cfg(unix)]
 use crate::url_fetch::{cache_content_path_for_url, URL_REPLY_MARGIN};
+
+use super::with_fixture_budget;
 
 #[allow(unused_imports)]
 pub(crate) use aft_base::url_fetch::deadline_tests::*;
@@ -42,7 +42,7 @@ fn outline_html_viewers_use_html_even_with_source_suffixes_and_zoom_reuses_the_c
             "id": "source-viewer", "command": "outline", "file": target,
         }))
         .unwrap();
-        let response = crate::commands::outline::handle_outline(&req, &ctx);
+        let response = with_fixture_budget(|| crate::commands::outline::handle_outline(&req, &ctx));
         assert!(response.success, "{:?}", response.data);
         assert_eq!(
             response.data,
@@ -57,7 +57,7 @@ fn outline_html_viewers_use_html_even_with_source_suffixes_and_zoom_reuses_the_c
             "id": "follow-heading", "command": "zoom", "file": target, "symbol": "Probe",
         }))
         .unwrap();
-        let response = crate::commands::zoom::handle_zoom(&req, &ctx);
+        let response = with_fixture_budget(|| crate::commands::zoom::handle_zoom(&req, &ctx));
         assert!(response.success, "{:?}", response.data);
         assert_eq!(response.data["content"], "# Probe\n\n## Section\n\nbody");
     }
@@ -96,7 +96,8 @@ fn outline_and_zoom_use_readable_json_and_markdown_media_types_before_the_suffix
             "id": "mime-outline", "command": "outline", "file": target,
         }))
         .unwrap();
-        let outline = crate::commands::outline::handle_outline(&request, &ctx);
+        let outline =
+            with_fixture_budget(|| crate::commands::outline::handle_outline(&request, &ctx));
         assert!(outline.success, "{:?}", outline.data);
         assert!(
             outline.data["text"]
@@ -112,7 +113,7 @@ fn outline_and_zoom_use_readable_json_and_markdown_media_types_before_the_suffix
             "id": "mime-zoom", "command": "zoom", "file": target, "symbol": symbol,
         }))
         .unwrap();
-        let zoom = crate::commands::zoom::handle_zoom(&request, &ctx);
+        let zoom = with_fixture_budget(|| crate::commands::zoom::handle_zoom(&request, &ctx));
         assert!(zoom.success, "{:?}", zoom.data);
         assert_eq!(zoom.data["content"], zoom_content);
     }
@@ -193,11 +194,11 @@ fn outline_says_a_repeated_failure_is_cached_and_when_it_is_fetched_again() {
         "file": url(address, "/503"),
     }))
     .unwrap();
-    let first = crate::commands::outline::handle_outline(&req, &ctx);
+    let first = with_fixture_budget(|| crate::commands::outline::handle_outline(&req, &ctx));
     assert_eq!(first.data["code"], "url_fetch_failed", "{:?}", first.data);
     assert!(first.data.get("cached").is_none(), "{:?}", first.data);
 
-    let second = crate::commands::outline::handle_outline(&req, &ctx);
+    let second = with_fixture_budget(|| crate::commands::outline::handle_outline(&req, &ctx));
     assert_eq!(second.data["code"], "url_fetch_failed", "{:?}", second.data);
     assert_eq!(second.data["cached"], true, "{:?}", second.data);
     assert!(

@@ -39,6 +39,27 @@ fn catalog_state_gates_synapse_embedding_and_rerank_routes() {
 }
 
 #[test]
+fn spend_usage_synapse_embedding_emits_nothing() {
+    use crate::semantic_index::{QueryBudget, SemanticEmbeddingModel};
+
+    let daemon = Daemon::start(1, false);
+    let mut config = daemon.config(0);
+    config.query_timeout_ms = 5_000;
+    aft_base::spend_usage::testing::with_recorder(|recorder| {
+        let mut model = SemanticEmbeddingModel::from_config_for_query(&config).unwrap();
+        assert_eq!(
+            model
+                .embed_query_cached("healthy", QueryBudget::from_config(&config))
+                .unwrap(),
+            vec![1.0, 0.0]
+        );
+        assert!(recorder.pop_body().is_none());
+    });
+    daemon.wait_closed();
+    daemon.finish();
+}
+
+#[test]
 fn synapse_semantic_models_share_one_route_across_roots() {
     let daemon = Daemon::start(1, false);
     let models = (0..12)

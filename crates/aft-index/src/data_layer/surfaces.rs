@@ -2881,6 +2881,9 @@ mod status_disk_tests {
         let temp = dir.path().join("growing.tmp");
         std::fs::write(&temp, b"first").unwrap();
         let sample = DiskMeasurement::for_family(dir.path(), family_id());
+        // Even a reuse probe reads the directory before it can keep the last sample.
+        // Leave the short production I/O deadline to the partial-walk tests.
+        sample.set_walk_budget_for_test(Duration::from_secs(60));
         assert!(Arc::ptr_eq(
             &sample,
             &DiskMeasurement::for_family(dir.path(), family_id())
@@ -2892,38 +2895,41 @@ mod status_disk_tests {
             let _ = tx.send(());
         });
         sample.on_change(&listener);
+
+        let observe = |at| sample.observe_with_clock(dir.path(), move || at);
+        let start = Instant::now();
         for _ in 0..50 {
-            assert_eq!(sample.observe(dir.path()), (None, true));
+            assert_eq!(observe(start), (None, true));
         }
         *gate.0.lock().unwrap() = false;
         gate.1.notify_all();
-        rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
-        assert_eq!(sample.observe(dir.path()), (Some(5), false));
+        rx.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert_eq!(observe(start), (Some(5), false));
         assert_eq!(sample.sample.lock().unwrap().walks, 1);
         std::fs::write(&temp, b"a substantially larger temporary file").unwrap();
+        let refresh = start + DISK_REFRESH_INTERVAL;
         for _ in 0..50 {
-            assert_eq!(sample.observe(dir.path()), (Some(5), false));
+            assert_eq!(observe(refresh - Duration::from_secs(1)), (Some(5), false));
         }
         assert_eq!(sample.sample.lock().unwrap().walks, 1, "60-second throttle");
-        sample.expire_for_test();
         *gate.0.lock().unwrap() = true;
         for _ in 0..50 {
-            assert_eq!(sample.observe(dir.path()), (Some(5), true));
+            assert_eq!(observe(refresh), (Some(5), true));
         }
         *gate.0.lock().unwrap() = false;
         gate.1.notify_all();
-        rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
-        assert_eq!(sample.observe(dir.path()), (Some(5), false));
+        rx.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert_eq!(observe(refresh), (Some(5), false));
         assert_eq!(sample.sample.lock().unwrap().walks, 1, "unchanged family");
 
         let builds = dir.path().join("builds");
         std::fs::create_dir(&builds).unwrap();
         std::fs::write(builds.join("new"), b"scratch").unwrap();
-        sample.expire_for_test();
-        assert_eq!(sample.observe(dir.path()), (Some(5), true));
+        let changed = refresh + DISK_REFRESH_INTERVAL;
+        assert_eq!(observe(changed), (Some(5), true));
         rx.recv_timeout(Duration::from_secs(60)).unwrap();
         assert_eq!(
-            sample.observe(dir.path()),
+            observe(changed),
             (Some(std::fs::metadata(temp).unwrap().len() + 7), false)
         );
         assert_eq!(sample.sample.lock().unwrap().walks, 2);

@@ -10,6 +10,26 @@ use subc_protocol::Principal;
 
 use super::super::{announce_retained, read_for_reader, tests::test_writer};
 
+// These tests cover publication after storage succeeds, not the caller's
+// preparation budget. Wait for each SQLite operation, including a cold open.
+async fn stage_for_display(writer: &Writer, PullRecord { id, bytes }: PullRecord) {
+    assert!(writer
+        .store
+        .prepare_awaited_notice(id.clone(), bytes)
+        .await
+        .expect("prepare awaited notice"));
+    assert!(writer
+        .store
+        .commit_awaited_notice(id.clone())
+        .await
+        .expect("commit awaited notice"));
+    writer
+        .store
+        .activate_awaited_notice(id)
+        .await
+        .expect("activate awaited notice");
+}
+
 #[tokio::test]
 async fn tool_provider_awaited_finish_announces_its_record_once_across_restart() {
     use crate::bash_background::{
@@ -53,12 +73,7 @@ async fn tool_provider_awaited_finish_announces_its_record_once_across_restart()
     let registry = BgTaskRegistry::new(Default::default());
     let record = || for_awaited_work(&registry, &frame, &task, task.started_at).unwrap();
     let id = record().id;
-    assert_eq!(
-        stage_for_display(&writer, record(), Duration::from_secs(5))
-            .await
-            .as_deref(),
-        Some(id.as_str())
-    );
+    stage_for_display(&writer, record()).await;
     let bytes = writer
         .store
         .read(id.clone(), crate::db::display_records::now_ms())
@@ -85,10 +100,7 @@ async fn tool_provider_awaited_finish_announces_its_record_once_across_restart()
     drop(writer);
     let writer = test_writer(path);
     assert_eq!(writer.store.restore_awaited_count().await.unwrap(), 0);
-    assert_eq!(
-        stage_for_display(&writer, record(), Duration::from_secs(5)).await,
-        Some(id)
-    );
+    stage_for_display(&writer, record()).await;
     assert_eq!(
         publish_awaited_with(&writer, |_| async {
             panic!("duplicate display_record_ready.v1")
@@ -139,11 +151,7 @@ async fn a_failed_awaited_record_announcement_does_not_block_the_next_record() {
     let first = "notice:awaited:01";
     let second = "notice:awaited:02";
     for id in [first, second] {
-        assert!(
-            stage_for_display(&writer, record(id), Duration::from_secs(5))
-                .await
-                .is_some()
-        );
+        stage_for_display(&writer, record(id)).await;
     }
     assert_eq!(
         publish_awaited_with(&writer, |id| async move {

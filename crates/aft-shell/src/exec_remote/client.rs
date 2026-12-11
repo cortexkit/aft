@@ -175,7 +175,7 @@ impl ExecRemoteClient {
     }
 
     pub async fn connect(connection_file: &Path, identity: BindIdentity) -> Result<Self, Error> {
-        let consumer = crate::fleet_status::connect_subc_consumer(
+        let consumer = aft_base::registration::connect_consumer(
             "exec_remote",
             connection_file,
             ConsumerOptions::default(),
