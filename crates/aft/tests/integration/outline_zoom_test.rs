@@ -2541,7 +2541,8 @@ fn zoom_symbol_miss_names_indexed_definition_until_host_excludes_it() {
     );
     assert_eq!(response["targets"][0]["response"]["message"], message);
     assert!(response["text"].as_str().unwrap().contains(message));
-    assert_eq!(response["content_files"], json!([definition, target]));
+    let files = serde_json::from_value::<Vec<PathBuf>>(response["content_files"].clone()).unwrap();
+    assert_eq!(files, [definition.clone(), target.clone()]);
 
     request["arguments"]["_exclude_read_paths"] = json!([definition]);
     let response = send(&mut aft, request);
@@ -2554,7 +2555,8 @@ fn zoom_symbol_miss_names_indexed_definition_until_host_excludes_it() {
         !response.to_string().contains("definition.ts"),
         "{response}"
     );
-    assert_eq!(response["content_files"], json!([target]));
+    let files = serde_json::from_value::<Vec<PathBuf>>(response["content_files"].clone()).unwrap();
+    assert_eq!(files, [target]);
     assert!(aft.shutdown().success());
 }
 

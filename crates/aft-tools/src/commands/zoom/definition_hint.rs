@@ -250,7 +250,8 @@ mod tests {
         let miss = zoom("commonName");
         assert_eq!(miss["code"], "symbol_not_found");
         assert_eq!(miss["message"], "symbol 'commonName' not found. Retrying this exact zoom call will fail again. Read a symbol-less local file or choose a different `target` and `symbols` in the batch.");
-        assert_eq!(miss["content_files"], json!([target]));
+        let files = serde_json::from_value::<Vec<PathBuf>>(miss["content_files"].clone()).unwrap();
+        assert_eq!(files, [target]);
     }
 
     #[test]
@@ -289,6 +290,7 @@ mod tests {
         let close = zoom("quasa");
         assert_eq!(close["code"], "symbol_not_found");
         assert_eq!(close["message"], "symbol 'quasa' not found. Retrying this exact zoom call will fail again. Choose one of these names from the file outline: `quasar` (lines 1-1).");
-        assert_eq!(close["content_files"], json!([target]));
+        let files = serde_json::from_value::<Vec<PathBuf>>(close["content_files"].clone()).unwrap();
+        assert_eq!(files, [target]);
     }
 }
