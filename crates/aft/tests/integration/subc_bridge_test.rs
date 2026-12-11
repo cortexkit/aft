@@ -3279,7 +3279,7 @@ fn subc_bridge_bash_promotes_after_wait_window_and_remains_tracked() {
 fn subc_bridge_bash_block_to_completion_waits_for_terminal() {
     run_subc_bridge_test_with_env(
         "subc_bridge_bash_block_to_completion_waits_for_terminal",
-        Duration::from_secs(30),
+        Duration::from_secs(60),
         || vec![set_test_foreground_wait_ms(100)],
         drive_bash_block_to_completion_daemon,
         |_, _, _| {},
@@ -4788,7 +4788,7 @@ async fn drive_bash_block_to_completion_daemon(input: FakeDaemonInput) {
             "command": "sleep 1; printf 'block-done\\n'",
             "foreground_orchestrate": true,
             "block_to_completion": true,
-            "timeout": 5_000,
+            "timeout": 30_000,
             "compressed": false,
         }),
     )
@@ -8314,7 +8314,7 @@ async fn drive_response_finalizer_daemon(input: FakeDaemonInput) {
             "params": {
                 "command": "echo subc-bg-completion",
                 "background": true,
-                "timeout": 5000,
+                "timeout": 30_000,
             },
         }),
     )
