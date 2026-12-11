@@ -59,7 +59,11 @@ pub(super) fn targets_pull_patch(args: &[OsString]) -> bool {
     if verb != "api" {
         return false;
     }
-    parse_api_request_shape(&args[index..], true).is_some_and(|shape| {
+    parse_api_request_shape(&args[index..], |value| {
+        matches!(value, "--hostname" | "--header" | "-H" | "--cache")
+            || is_separate_api_output_filter(value)
+    })
+    .is_some_and(|shape| {
         shape.method.as_deref() == Some(PULL_EDIT_METHOD)
             && matches_segment_glob(
                 PULL_EDIT_PATH_GLOB,
@@ -91,12 +95,39 @@ impl ApiRequestShape {
 }
 
 pub(super) fn api_request_shape(args: &[OsString]) -> Option<ApiRequestShape> {
-    parse_api_request_shape(args, false)
+    let shape = parse_api_request_shape(args, |_| false);
+    if shape.as_ref().is_some_and(|shape| shape.path == "/graphql")
+        || !args
+            .iter()
+            .any(|arg| arg.to_str().is_some_and(is_separate_api_output_filter))
+    {
+        return shape;
+    }
+    // A filter can precede `graphql`, so its value is not necessarily the
+    // endpoint. Only GraphQL uses this fallback; its readers check the full
+    // argument list and decide whether the filter is allowed.
+    parse_api_request_shape(args, is_separate_api_output_filter)
+        .filter(|shape| shape.path == "/graphql")
+        .or(shape)
+}
+
+pub(super) fn is_separate_api_output_filter(value: &str) -> bool {
+    matches!(value, "--jq" | "-q" | "--template" | "-t")
+}
+
+/// Show the flag without its `=value` when that spelling names the flag exactly.
+pub(super) fn api_output_filter_flag(value: &str) -> Option<&str> {
+    let flag = match value.split_once('=') {
+        Some((flag, _)) if is_separate_api_output_filter(flag) => flag,
+        _ => value,
+    };
+    (is_separate_api_output_filter(flag) || flag.starts_with("-q") || flag.starts_with("-t"))
+        .then_some(flag)
 }
 
 fn parse_api_request_shape(
     args: &[OsString],
-    skip_other_option_values: bool,
+    skip_option_value: impl Fn(&str) -> bool,
 ) -> Option<ApiRequestShape> {
     let mut method = None;
     let mut path = None;
@@ -128,14 +159,7 @@ fn parse_api_request_shape(
             }
             continue;
         }
-        // For the operator guard, a hostname or header before the endpoint
-        // must not hide it. Leave governed classification's reader unchanged.
-        if skip_other_option_values
-            && matches!(
-                value,
-                "--hostname" | "--header" | "-H" | "--cache" | "--jq" | "-q" | "--template" | "-t"
-            )
-        {
+        if skip_option_value(value) {
             args.get(index + 1)?;
             index += 2;
             continue;
