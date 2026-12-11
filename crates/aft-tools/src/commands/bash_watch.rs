@@ -1749,13 +1749,13 @@ mod tests {
         let at = LAST_PAGE_MATCH as usize;
         output[at..at + 11].copy_from_slice(b"FINAL-MATCH");
         let (dir, mut job) = terminal_watch_with_stdout(&output);
-        let wall_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        job.budget = crate::commands::blocking_wait::ReplyBudget::from_envelope(
-            Instant::now(),
+        let received_at = Instant::now();
+        let wall_ms = 10_000;
+        job.budget = ReplyBudget::from_clocks(
+            received_at,
             &json!({ "deadline_ms": wall_ms + client_window.as_millis() as u64 }),
+            received_at,
+            wall_ms,
         );
         job.limit_ms = 30_000;
         (dir, job)
@@ -2122,11 +2122,11 @@ mod tests {
 
     /// Runs the wait on its own thread with slowed page reads. The hard
     /// deadline keeps a wait that ignores its budget from hanging the suite.
-    fn wait_with_slow_pages(job: WatchJob) -> (WatchJob, Waited, Duration) {
+    fn wait_with_slow_pages(job: WatchJob) -> (WatchJob, Waited) {
         wait_with_page_delay(job, PAGE_DELAY)
     }
 
-    fn wait_with_page_delay(job: WatchJob, page_delay: Duration) -> (WatchJob, Waited, Duration) {
+    fn wait_with_page_delay(job: WatchJob, page_delay: Duration) -> (WatchJob, Waited) {
         wait_with_page_delay_and_access_budget(job, page_delay, None)
     }
 
@@ -2134,7 +2134,7 @@ mod tests {
         job: WatchJob,
         page_delay: Duration,
         access_budget: Option<Duration>,
-    ) -> (WatchJob, Waited, Duration) {
+    ) -> (WatchJob, Waited) {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _io = crate::bounded_io::enter(access_budget.map(|duration| {
@@ -2143,33 +2143,34 @@ mod tests {
             }));
             aft_engine::test_bridge::bash_remote::bash_background::registry::ARTIFACT_PAGE_DELAY
                 .with(|delay| delay.set(Some(page_delay)));
-            let started = Instant::now();
             let waited = job.wait(&crate::executor::JobCancellation::new());
-            let _ = tx.send((job, waited, started.elapsed()));
+            let _ = tx.send((job, waited));
         });
         // The hard deadline must outlast the longest reply budget a test gives
         // its watch (20 s), or a slow runner trips this guard while the watch
         // is still inside its own budget.
-        let (job, waited, elapsed) = rx
+        let (job, waited) = rx
             .recv_timeout(Duration::from_secs(60))
             .expect("watch did not answer within the test's hard deadline");
-        (job, waited.expect("watch was not cancelled"), elapsed)
+        (job, waited.expect("watch was not cancelled"))
     }
 
     #[test]
     fn approved_terminal_drain_answers_within_short_reply_budget() {
-        // A 1s client window leaves a 500ms reply deadline. Even one 1200ms
-        // artifact read must not consume the time reserved for reply delivery.
-        let client_window = Duration::from_millis(1_000);
-        let (_dir, job) = budgeted_terminal_watch(client_window);
-        let (job, waited, elapsed) = wait_with_page_delay(job, Duration::from_millis(1_200));
-        assert!(
-            elapsed + Duration::from_millis(100) < client_window,
-            "reply took {elapsed:?}, too close to the {client_window:?} client deadline"
-        );
+        use std::sync::atomic::AtomicU64;
+
+        static ELAPSED_MS: AtomicU64 = AtomicU64::new(0);
+        let (_dir, mut job) = budgeted_terminal_watch(Duration::from_secs(1));
+        // Freeze the watch loop's clock so only the real filesystem timeout can
+        // stop the drain. The injected read exceeds the 500 ms reply cutoff but
+        // would finish within the default filesystem access cap.
+        job.budget = job.budget.with_manual_clock(&ELAPSED_MS);
+        let (job, waited) = wait_with_page_delay(job, Duration::from_millis(1_200));
+        assert_eq!(waited.limit_ms, 500);
+        assert_eq!(waited.elapsed_ms, 0);
         assert!(
             matches!(waited.reason, WaitReason::Timeout),
-            "the backlog could not be drained inside the budget, so the scan is incomplete"
+            "the page read must time out at the reply cutoff"
         );
         assert!(waited.matched.is_none());
         let snapshot = job
@@ -2190,7 +2191,7 @@ mod tests {
     #[test]
     fn approved_terminal_drain_finds_last_page_match_within_long_reply_budget() {
         let (_dir, job) = budgeted_terminal_watch(Duration::from_secs(20));
-        let (_job, waited, _elapsed) = wait_with_slow_pages(job);
+        let (_job, waited) = wait_with_slow_pages(job);
         assert!(matches!(waited.reason, WaitReason::Matched));
         assert_eq!(
             waited.matched,
@@ -2201,7 +2202,7 @@ mod tests {
     #[test]
     fn approved_terminal_drain_access_timeout_keeps_scan_incomplete() {
         let (_dir, job) = budgeted_terminal_watch(Duration::from_secs(20));
-        let (job, waited, _elapsed) = wait_with_page_delay_and_access_budget(
+        let (job, waited) = wait_with_page_delay_and_access_budget(
             job,
             Duration::from_millis(150),
             Some(Duration::from_millis(50)),
