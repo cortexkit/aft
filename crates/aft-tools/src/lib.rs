@@ -115,7 +115,6 @@ pub(crate) use aft_base::error;
 pub(crate) use aft_base::executable_cache;
 #[cfg(test)]
 pub(crate) use aft_base::file_identity;
-pub(crate) use aft_base::fleet_status;
 pub(crate) use aft_base::gh_shim_paths;
 pub(crate) use aft_base::git_head;
 pub(crate) use aft_base::git_probe;
