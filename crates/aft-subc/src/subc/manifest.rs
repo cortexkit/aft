@@ -409,13 +409,10 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
     // is added at HELLO time by `declare_provenance`, because where the launch
     // nonce came from is a fact about the running process, not the build.
     //
-    // `consumes` is descriptive:
-    // the daemon doesn't read it. It lists the modules AFT opens routes to: the
-    // fleet status holder always, and synapse only when it is the configured
-    // embedding backend. The manifest is static, so the config-dependent synapse
-    // route is declared unconditionally. Neither is a `capabilities.requires`
-    // entry, because a required capability with no provider would hold AFT
-    // not-ready.
+    // `consumes` lists the service routes AFT can open: Prefrontal for fleet
+    // status, Synapse for configured inference, and Astrocyte for paid usage
+    // reporting. These are not `capabilities.requires` entries:
+    // their absence must not hold AFT not-ready.
     //
     // The Subconscious transport requires daemon 0.39 for project-free route
     // opens. The manifest's wire shape itself first required daemon 0.17.20.
@@ -719,6 +716,9 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
             },
             ConsumerRole::ServiceClient {
                 of: vec!["synapse".to_string()],
+            },
+            ConsumerRole::ServiceClient {
+                of: vec![aft_base::spend_usage::MODULE_ID.to_string()],
             },
         ])
         .build();
@@ -1409,7 +1409,8 @@ mod tests {
             "consumes".to_string(),
             json!([
                 {"role": "service_client", "of": ["prefrontal"]},
-                {"role": "service_client", "of": ["synapse"]}
+                {"role": "service_client", "of": ["synapse"]},
+                {"role": "service_client", "of": ["astrocyte"]}
             ]),
         );
         // The scheduled-task vocabulary was retired from the manifest.
