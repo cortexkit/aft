@@ -367,6 +367,6 @@ fn sandbox_escape_list_asks_the_scanner_before_provider_or_mint() {
     grant(&ctx, &project, &[], &["cat"]);
     let req = request(&format!("cat '{}'", outside.display()));
     let refused = handle_with_preflight(&req, &ctx, |_, _, _| panic!("the scanner did not run first"));
-    assert_eq!(refused.data["code"], "scanner_permission_required", "{:?}", refused.data);
+    assert_eq!(refused.data["code"], ERROR_PERMISSION_REQUIRED, "{:?}", refused.data);
     assert_eq!(ctx.bash_background().try_health_counts().unwrap().running, 0);
 }
