@@ -251,3 +251,17 @@ fn tools_that_write_their_operands_report_what_they_write() {
     ];
     assert_rows(&inside, scan, super::review_twenty_four_tests::reads_inside);
 }
+
+/// Git's nominal readers can run programs from repository configuration,
+/// which may create links or remove names, so for line ordering they count
+/// as commands that may change names, as on the folder check.
+#[test]
+fn git_readers_may_change_names() {
+    for line in ["git status", "git diff", "git log -1", "git rev-parse HEAD"] {
+        let tree = super::scan::parse_tree(line).unwrap();
+        let mut commands = Vec::new();
+        super::scan::collect_commands(tree.root_node(), &mut commands);
+        let reads = super::working_directory::reads_command(commands[0], line, &[], "git");
+        assert_eq!(reads, Some(false), "{line}");
+    }
+}

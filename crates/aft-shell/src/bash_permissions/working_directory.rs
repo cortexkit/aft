@@ -46,9 +46,6 @@ pub(super) fn operation<'a, 'tree: 'a>(
             let program = program_name(raw, names);
             match program.as_ref() {
                 "cd" | "pushd" | "popd" => true,
-                // Repository configuration can run programs even for Git's
-                // nominal readers, such as diff and status.
-                "git" => false,
                 _ => reads_command(command, source, extra, &program).unwrap_or(false),
             }
         });
@@ -108,8 +105,14 @@ pub(super) fn reads_command<'tree>(
     extra: &[Node<'tree>],
     program: &str,
 ) -> Option<bool> {
+    // Repository configuration can run programs even for Git's nominal
+    // readers, such as diff and status (fsmonitor, textconv, an external
+    // diff), and those programs may write or change names.
+    if program == "git" {
+        return Some(false);
+    }
     let options = reader_options::for_program(program);
-    if options.is_none() && !matches!(program, "echo" | "true" | "false" | "git") {
+    if options.is_none() && !matches!(program, "echo" | "true" | "false") {
         return None;
     }
     let Some(mut words) = super::redirect_args::arguments(command, source) else {
@@ -120,14 +123,6 @@ pub(super) fn reads_command<'tree>(
         // These print or ignore every argument: no spelling of one can write,
         // change a variable or run anything.
         "echo" | "true" | "false" => true,
-        // Only a subcommand right after `git`: options before it (`-c`, `-C`)
-        // can run other programs or change the folder.
-        "git" => words.split_first().is_some_and(|(subcommand, rest)| {
-            let subcommand = text(source, *subcommand);
-            plain_program(subcommand)
-                && reader_options::GIT_SUBCOMMANDS.contains(&subcommand)
-                && parse(source, rest, &reader_options::GIT).is_some()
-        }),
         "sed" => options
             .and_then(|options| parse(source, &words, &options))
             .is_some_and(|parsed| sed_reads_only(&parsed)),
