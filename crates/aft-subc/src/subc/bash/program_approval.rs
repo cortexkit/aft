@@ -276,6 +276,8 @@ pub(super) fn submit(
                 ),
                 String::new(),
             ))
+        } else if let Some(pending) = consent::sandbox_escape::resume_live_escape(&held).await {
+            Some(pending)
         } else {
             launch(initial_route, Vec::new()).await
         };

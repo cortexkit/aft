@@ -285,8 +285,7 @@ fn permissions_program_rows_have_card_provenance_and_revoke_without_stopping() {
     assert!(hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
     let expected = json!({
         "id": id,
-        "holder": {"kind": "worker", "agent_id": "agent-alf", "scope_ref": "scope:wkr-7f3a"},
-        "agent_id": "agent-alf",
+        "holder": {"kind": "project", "project_root": root},
         "module": "aft",
         "subject_label": "project",
         "scope": "programs",
@@ -295,7 +294,7 @@ fn permissions_program_rows_have_card_provenance_and_revoke_without_stopping() {
         "card_ref": "el_escape",
         "source": "person"
     });
-    assert_eq!(list_all(&db), [expected.clone()]);
+    assert_eq!(list_all(&db), [expected]);
     let filtered = |agent_id| {
         answer(
             Some(&db),
@@ -304,7 +303,7 @@ fn permissions_program_rows_have_card_provenance_and_revoke_without_stopping() {
         )
         .unwrap()
     };
-    assert_eq!(filtered("agent-alf"), json!({"grants": [expected]}));
+    assert_eq!(filtered("agent-alf"), json!({"grants": []}));
     assert_eq!(filtered("agent-other"), json!({"grants": []}));
 
     let desktop = ManagementIdentity {

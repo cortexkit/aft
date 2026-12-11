@@ -7,6 +7,78 @@ use std::path::{Path, PathBuf};
 
 use super::{existing_dir, WriteBounds};
 
+/// The offer only includes registrations for which Git's two pointers still
+/// refer to each other in the same repository.
+pub(crate) fn registered_worktrees(root: &Path) -> io::Result<Vec<PathBuf>> {
+    let Some((checkout, git_dir)) = find_checkout(root)? else {
+        return Ok(Vec::new());
+    };
+    if checkout != root {
+        return Ok(Vec::new());
+    }
+    let common = common_dir(&git_dir)?;
+    let registry = common.join("worktrees");
+    if git_dir != common && !registered(&registry, &git_dir, root, &common)? {
+        return Ok(Vec::new());
+    }
+    let mut roots = Vec::new();
+    if git_dir != common && common.file_name() == Some(OsStr::new(".git")) {
+        if let Some(main) = common.parent().filter(|main| *main != root) {
+            if find_checkout(main)?.is_some_and(|(folder, dir)| folder == main && dir == common) {
+                roots.push(main.to_path_buf());
+            }
+        }
+    }
+    if metadata_if_present(&registry)?.is_some() {
+        for entry in fs::read_dir(&registry)? {
+            let entry = entry?.path();
+            if !entry.symlink_metadata()?.is_dir() {
+                continue;
+            }
+            let dot_git = entry.join(pointer(&entry.join("gitdir"), b"")?);
+            let Some(folder) = dot_git
+                .parent()
+                .filter(|_| dot_git.file_name() == Some(OsStr::new(".git")))
+            else {
+                continue;
+            };
+            let folder = match existing_dir(folder) {
+                Ok(folder) => folder,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if folder != root && registered(&registry, &entry, &folder, &common)? {
+                roots.push(folder);
+            }
+        }
+    }
+    roots.sort_unstable();
+    roots.dedup();
+    Ok(roots)
+}
+
+fn registered(registry: &Path, git_dir: &Path, folder: &Path, common: &Path) -> io::Result<bool> {
+    let dot_git = folder.join(".git");
+    if git_dir.parent() != Some(registry)
+        || !git_dir.symlink_metadata()?.is_dir()
+        || !metadata_if_present(&dot_git)?.is_some_and(|meta| meta.is_file())
+    {
+        return Ok(false);
+    }
+    let backlink = git_dir.join(pointer(&git_dir.join("gitdir"), b"")?);
+    let forward = folder.join(pointer(&dot_git, b"gitdir: ")?);
+    Ok(backlink.canonicalize().ok() == Some(dot_git)
+        && forward.canonicalize().is_ok_and(|dir| dir == git_dir)
+        && common_dir(git_dir)? == common)
+}
+
+fn common_dir(git_dir: &Path) -> io::Result<PathBuf> {
+    match metadata_if_present(&git_dir.join("commondir"))? {
+        Some(_) => existing_dir(&git_dir.join(pointer(&git_dir.join("commondir"), b"")?)),
+        None => Ok(git_dir.to_path_buf()),
+    }
+}
+
 /// Read Git's registration files without running Git or importing its config.
 /// Stale registrations are fine for a write bound: include the recorded root,
 /// even if it is missing. This roster is not an authority to offer worktrees.
@@ -16,10 +88,7 @@ pub(super) fn checkout_roots(root: &Path, bounds: &mut WriteBounds) -> io::Resul
         return Ok(roots);
     };
     roots.push(checkout);
-    let common = match metadata_if_present(&git_dir.join("commondir"))? {
-        Some(_) => existing_dir(&git_dir.join(pointer(&git_dir.join("commondir"), b"")?))?,
-        None => git_dir.clone(),
-    };
+    let common = common_dir(&git_dir)?;
     if common != git_dir {
         if common.file_name() != Some(OsStr::new(".git")) {
             return Err(io::Error::other("cannot identify the Git main checkout"));

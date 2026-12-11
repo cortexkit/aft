@@ -334,9 +334,9 @@ fn program_row_json(row: program_grants::Row) -> Value {
             paths(&row.worktrees)
         ));
     }
-    let mut value = json!({
+    json!({
         "id": row.id,
-        "holder": holder_json(&row.holder),
+        "holder": {"kind": "project", "project_root": row.project_root},
         "module": MODULE_ID,
         "subject_label": subject.to_string_lossy(),
         "scope": PROGRAM_SCOPE,
@@ -344,11 +344,7 @@ fn program_row_json(row: program_grants::Row) -> Value {
         "granted_at_ms": row.granted_at_ms,
         "source": "person",
         "card_ref": row.card_ref,
-    });
-    if let Some(agent_id) = row.holder.agent_id() {
-        value["agent_id"] = json!(agent_id);
-    }
-    value
+    })
 }
 
 /// `permissions.list`: every live saved grant, or one agent's.
@@ -377,12 +373,14 @@ pub(super) fn list(
             "card_ref": row.card_ref,
         }));
     }
-    grants.extend(
-        program_grants::list(conn, agent_id)
-            .map_err(unavailable)?
-            .into_iter()
-            .map(program_row_json),
-    );
+    if agent_id.is_none() {
+        grants.extend(
+            program_grants::list(conn, None)
+                .map_err(unavailable)?
+                .into_iter()
+                .map(program_row_json),
+        );
+    }
     Ok(json!({ "grants": grants }))
 }
 

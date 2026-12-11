@@ -258,6 +258,10 @@ pub(super) struct ConsentCall {
 pub(super) trait ConsentTransport: Send + Sync {
     fn call(&self, call: ConsentCall) -> ConsentFuture;
 
+    fn sandbox_escape_always(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>> {
+        Box::pin(async { false })
+    }
+
     /// Apply a reply before asynchronous transport cleanup can release or
     /// delay the held call. Simple transports have no separate cleanup phase.
     fn call_with_receipt(&self, call: ConsentCall, receipt: ConsentReceipt) -> ConsentFuture {
@@ -758,6 +762,26 @@ impl ConsentTransport for SharedSubcConsent {
 
     fn call_with_receipt(&self, call: ConsentCall, receipt: ConsentReceipt) -> ConsentFuture {
         Box::pin(Arc::clone(&self.0).send_with_receipt(call, Some(receipt)))
+    }
+
+    fn sandbox_escape_always(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>> {
+        let transport = Arc::clone(&self.0);
+        Box::pin(async move {
+            let Ok(consumer) = transport.consumer().await else {
+                return false;
+            };
+            consumer.catalog_list().await.is_ok_and(|catalog| {
+                catalog.modules.iter().any(|module| {
+                    module.is_running()
+                        && module.module_id == CINGULATE_MODULE_ID
+                        && module.capabilities.as_ref().is_some_and(|caps| {
+                            caps.provides
+                                .iter()
+                                .any(|claim| claim == sandbox_escape::ALWAYS_CAPABILITY)
+                        })
+                })
+            })
+        })
     }
 
     fn withdraw_idle(&self, id: String, timeout: Duration) -> ConsentFuture {
@@ -1519,7 +1543,7 @@ impl ClaimedAsk {
                         &holder,
                         &original.call_key,
                         Some(&elicitation),
-                        &original.request,
+                        &sandbox_escape::stored_request(&original.request),
                         &original.grant,
                     ),
                     None => asks::consume(&conn, &key, &holder),
@@ -1822,6 +1846,8 @@ enum Prep {
     Ask(Prepared),
     /// Another dispatch of the same call is running with this call's approvals.
     Busy,
+    /// The process that owned the offered escape token is gone.
+    LostEscape,
 }
 
 pub(super) fn selector(stamp: &subc_protocol::scope::ScopeStamp) -> ScopeSelector {
@@ -2065,9 +2091,6 @@ fn prepare_shell(
     permission: &Permission,
     own_holder: Option<&str>,
 ) -> rusqlite::Result<Prep> {
-    if sandbox_escape::is_escape(permission) {
-        return sandbox_escape::prepare(conn, identity, tool, arguments, permission, own_holder);
-    }
     let stamp = identity
         .scope
         .as_ref()
@@ -2571,6 +2594,7 @@ fn consent_call(
 }
 
 async fn withdraw(call: &HeldCall, prep: &Prepared, elicitation: &str) {
+    sandbox_escape::refuse_token(call, &prep.grant);
     if let Some(transport) = transport() {
         if let Err(error) = transport
             .call(consent_call(
@@ -2627,6 +2651,7 @@ async fn withdraw(call: &HeldCall, prep: &Prepared, elicitation: &str) {
 }
 
 async fn discard(call: &HeldCall, prep: &Prepared) {
+    sandbox_escape::refuse_token(call, &prep.grant);
     let key = prep.key.clone();
     let _ = with_db(call, move |conn, _| asks::discard(conn, &key).map(|_| ())).await;
 }
@@ -2672,6 +2697,17 @@ async fn hold(
         ),
         None => None,
     };
+    let advertised_always = if sandbox_escape::is_escape(&asked) {
+        if let Some(transport) = sandbox_escape::card_transport() {
+            tokio::time::timeout(UNARY_TIMEOUT, transport.sandbox_escape_always())
+                .await
+                .unwrap_or(false)
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     let prepared = with_db_handle(call, move |db, ctx| match &asked {
         Permission::File(grant) => prepare(
             db,
@@ -2683,7 +2719,20 @@ async fn hold(
             directory_scope.as_ref().expect("file scope was probed"),
             own_holder.as_deref(),
         ),
-        Permission::Shell { .. } | Permission::SandboxEscape { .. } => {
+        Permission::SandboxEscape { .. } => {
+            let conn = db.lock().map_err(|error| error.to_string())?;
+            sandbox_escape::prepare(
+                &conn,
+                &identity,
+                &tool,
+                &arguments,
+                &asked,
+                own_holder.as_deref(),
+                Some((ctx, advertised_always)),
+            )
+            .map_err(|error| error.to_string())
+        }
+        Permission::Shell { .. } => {
             let conn = db.lock().map_err(|error| error.to_string())?;
             prepare_shell(
                 &conn,
@@ -2699,6 +2748,9 @@ async fn hold(
     .await;
     let prep = match prepared {
         Ok(Prep::Ask(prep)) => prep,
+        Ok(Prep::LostEscape) => {
+            return Hold::Answer(sandbox_escape::unavailable_answer(call));
+        }
         Ok(Prep::Busy) => {
             return match flight.other_settled(false) {
                 Some(other) => match other.result(call, &grant, route_hold).await {
@@ -2768,6 +2820,7 @@ async fn hold(
         withdraw_covered_ask(&covered, &covering).await;
     }
     sandbox_escape::note_filed(call, &prep, &elicitation).await;
+    sandbox_escape::watch_offer(call, &prep, &elicitation, Arc::clone(&transport));
     // Await at least once, even with no budget left, so an ask that already
     // settled (a retry after the answer) is applied rather than parked.
     let mut first = true;
@@ -2810,7 +2863,9 @@ async fn hold(
             ),
             Box::new(move |record| {
                 Box::pin(async move {
-                    if let Ok(settled) = decode_record(&record) {
+                    if let Ok((settled, save_worktrees)) =
+                        sandbox_escape::decode_for_prep(&receipt_prep, &record, &ask_id)
+                    {
                         if settled != Settlement::Pending {
                             receipt_settled.store(true, Ordering::SeqCst);
                             if let Some(other) = receipt_flight.other_settled(true) {
@@ -2834,6 +2889,7 @@ async fn hold(
                                 &receipt_call,
                                 &receipt_prep,
                                 settled,
+                                save_worktrees,
                                 receipt_retry,
                                 &ask_id,
                             )
@@ -2905,10 +2961,20 @@ async fn hold(
         {
             return result;
         }
-        match reply.map(|reply| reply.and_then(|record| decode_record(&record))) {
-            None | Some(Ok(Settlement::Pending)) => {}
-            Some(Ok(settled)) => {
-                return finish(call, &prep, settled, retry_after_deadline, &elicitation).await
+        match reply.map(|reply| {
+            reply.and_then(|record| sandbox_escape::decode_for_prep(&prep, &record, &elicitation))
+        }) {
+            None | Some(Ok((Settlement::Pending, _))) => {}
+            Some(Ok((settled, save_worktrees))) => {
+                return finish(
+                    call,
+                    &prep,
+                    settled,
+                    save_worktrees,
+                    retry_after_deadline,
+                    &elicitation,
+                )
+                .await
             }
             Some(Err(error)) => return failed(call, &prep, error).await,
         }
@@ -2948,9 +3014,12 @@ async fn finish(
     call: &HeldCall,
     prep: &Prepared,
     settled: Settlement,
+    save_worktrees: Option<bool>,
     retry_after_deadline: Arc<AtomicBool>,
     elicitation: &str,
 ) -> Hold {
+    let settled =
+        sandbox_escape::save_observed(call, prep, elicitation, settled, save_worktrees).await;
     sandbox_escape::note_settlement(call, prep, &settled, elicitation).await;
     if call.identity.run_owner.is_some() {
         if call
@@ -3334,6 +3403,13 @@ static REATTACHED: LazyLock<StdMutex<HashSet<(String, String, u64)>>> =
     LazyLock::new(|| StdMutex::new(HashSet::new()));
 
 fn open_prepared(record: asks::AskRecord) -> Option<(Prepared, Option<String>)> {
+    if record
+        .request
+        .as_ref()
+        .is_some_and(sandbox_escape::recovery_is_live_only)
+    {
+        return None;
+    }
     Some((
         Prepared {
             key: record.key,

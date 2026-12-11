@@ -1,0 +1,326 @@
+use super::*;
+
+fn samples() -> Value {
+    // Cingulate 0c899ef's sandbox-escape-v1 always.json requester cases.
+    serde_json::from_str(include_str!(
+        "../fixtures/sandbox-escape-v1/always-requester.json"
+    ))
+    .unwrap()
+}
+
+#[test]
+fn sandbox_escape_always_wire_matches_cingulate_requests() {
+    for (name, sample) in samples().as_object().unwrap() {
+        if sample["method"] != "consent.request" {
+            continue;
+        }
+        let params = &sample["params"];
+        let decoded = serde_json::from_value::<escape::CardRequest>(params.clone())
+            .ok()
+            .filter(|card| card.sandbox_escape.validate().is_ok());
+        if sample["reply"].get("error").is_some() {
+            assert!(decoded.is_none(), "{name}");
+        } else {
+            assert_eq!(
+                serde_json::to_value(decoded.unwrap()).unwrap(),
+                *params,
+                "{name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sandbox_escape_always_choice_and_checkbox_are_validated_against_the_local_offer() {
+    let vectors = samples();
+    let answered = &vectors["requester-get"]["reply"]["result"];
+    let feed = &vectors["requester-answers"]["reply"]["result"]["records"][0];
+    let allowed = Settlement::Allow {
+        scope: false,
+        by_user: true,
+    };
+    let declined = Settlement::Refused("sandbox_escape_declined".into());
+    for record in [answered, feed] {
+        assert_eq!(
+            escape::decode_answer(record, Some(true)).unwrap(),
+            (allowed.clone(), Some(true))
+        );
+        assert_eq!(
+            escape::decode_answer(record, None).unwrap(),
+            (declined.clone(), None)
+        );
+    }
+    for offered in [None, Some(false), Some(true)] {
+        for choice in ["run_once", "decline", "always_programs"] {
+            for flag in [
+                None,
+                Some(json!(false)),
+                Some(json!(true)),
+                Some(json!("true")),
+                Some(Value::Null),
+            ] {
+                let mut record = answered.clone();
+                record["answered_choice_id"] = json!(choice);
+                let object = record.as_object_mut().unwrap();
+                object.remove("include_worktrees");
+                if let Some(flag) = &flag {
+                    object.insert("include_worktrees".into(), flag.clone());
+                }
+                let saved = match (choice, offered, &flag) {
+                    ("always_programs", Some(false), None) => Some(false),
+                    ("always_programs", Some(true), Some(Value::Bool(include))) => Some(*include),
+                    _ => None,
+                };
+                let expected = if saved.is_some() || (choice == "run_once" && flag.is_none()) {
+                    &allowed
+                } else {
+                    &declined
+                };
+                assert_eq!(
+                    escape::decode_answer(&record, offered).unwrap(),
+                    (expected.clone(), saved),
+                    "{choice} {offered:?} {flag:?}"
+                );
+            }
+        }
+    }
+    let mut impersonated = answered.clone();
+    impersonated["answered_by"] = json!("head");
+    assert_eq!(
+        escape::decode_answer(&impersonated, Some(true)).unwrap(),
+        (declined, None)
+    );
+}
+
+#[cfg(unix)]
+fn analyzed_plan(f: &Fixture, identity: &RouteIdentity) -> (Response, Value, String) {
+    use aft_engine::bash_background::BashShell;
+    use aft_engine::bash_permissions::host_lane_analyzer::analyze;
+    use aft_engine::sandbox_spawn::{self, sandbox_escape as host};
+    let root = identity.project_root.canonicalize().unwrap();
+    let shell = Path::new("/bin/bash").canonicalize().unwrap();
+    let command = "/bin/pwd";
+    let (mut plan, args) = request_plan("always-test", command, &root);
+    let env =
+        sandbox_spawn::approved_payload_environment(&Default::default(), &std::env::temp_dir());
+    let grant = host::mint_host_escape_card(
+        f.ctx.as_ref(),
+        &sandbox_spawn::AuthenticatedPrincipal::FirstParty,
+        command.as_bytes(),
+        &root,
+        &root,
+        &shell,
+        &env,
+        &root.join("store"),
+        "always-test",
+        |env| analyze(command, BashShell::Bash, &shell, &root, env, |_, _| Ok(())).ok(),
+    )
+    .unwrap();
+    host::retain_host_escalation_for_escape(f.ctx.as_ref(), &grant).unwrap();
+    plan.data["sandbox_escape"]["grant_id"] = json!(grant);
+    plan.data["sandbox_escape"]["shell"] = json!(shell);
+    (plan, args, grant)
+}
+
+#[cfg(unix)]
+fn add_worktree(root: &Path) -> PathBuf {
+    // A linked worktree must have both Git pointers. No Git process needs to run.
+    let git = root.join(".git");
+    let registration = git.join("worktrees/other");
+    std::fs::create_dir_all(&registration).unwrap();
+    let worktree = root.with_file_name("other");
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::write(registration.join("commondir"), "../..\n").unwrap();
+    std::fs::write(
+        registration.join("gitdir"),
+        worktree.join(".git").as_os_str().as_encoded_bytes(),
+    )
+    .unwrap();
+    std::fs::write(
+        worktree.join(".git"),
+        format!("gitdir: {}\n", registration.display()),
+    )
+    .unwrap();
+    worktree
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_always_resend_uses_live_member_and_never_rebuilds_after_loss() {
+    use aft_engine::sandbox_spawn::sandbox_escape as host;
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    let identity = head(&f);
+    let gate = f.ctx.app().grant_revoke_gate();
+    let _running = gate.start_for_test();
+    gate.drain_for_test();
+    let root = identity.project_root.canonicalize().unwrap();
+    let worktree = add_worktree(&root);
+    let (first, args, token) = analyzed_plan(&f, &identity);
+    let permission = escape::requested_permission(&first).unwrap();
+    let db = f.ctx.db().unwrap();
+    let conn = db.lock().unwrap();
+    let prepare = |permission, advertised| {
+        escape::prepare(
+            &conn,
+            &identity,
+            "bash",
+            &args,
+            permission,
+            None,
+            Some((&f.ctx, advertised)),
+        )
+        .unwrap()
+    };
+    let Prep::Ask(filed) = prepare(&permission, true) else {
+        panic!("card should file")
+    };
+    assert_eq!(
+        filed.request["sandbox_escape"]["always_programs"]["worktrees"],
+        json!([worktree])
+    );
+    let row = crate::db::access_asks::get(&conn, &filed.key)
+        .unwrap()
+        .unwrap();
+    assert!(row.request.unwrap()["sandbox_escape"]
+        .get("always_programs")
+        .is_none());
+    std::fs::remove_file(worktree.join(".git")).unwrap();
+    let (second, _, _) = analyzed_plan(&f, &identity);
+    let fresh = escape::requested_permission(&second).unwrap();
+    let Prep::Ask(resent) = prepare(&fresh, false) else {
+        panic!("live card should resend")
+    };
+    assert_eq!(resent.call_key, filed.call_key);
+    assert_eq!(resent.request, filed.request);
+    assert_eq!(resent.grant, permission);
+
+    host::refuse_host_escape(f.ctx.as_ref(), &token);
+    let (third, _, _) = analyzed_plan(&f, &identity);
+    let third = escape::requested_permission(&third).unwrap();
+    assert!(matches!(prepare(&third, true), Prep::LostEscape));
+    assert!(crate::db::program_grants::list(&conn, None)
+        .unwrap()
+        .is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_always_two_observers_wait_for_one_save_even_when_it_fails() {
+    use aft_engine::test_bridge::display_data::late_result_bus;
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    for fail_save in [false, true] {
+        let f = fixture(FakeCingulate::up());
+        f.fake.state.lock().unwrap().sandbox_escape_always = true;
+        let identity = head(&f);
+        let gate = f.ctx.app().grant_revoke_gate();
+        let _running = gate.start_for_test();
+        gate.drain_for_test();
+        let worktree = add_worktree(&identity.project_root.canonicalize().unwrap());
+        let db = f.ctx.db().unwrap();
+        if fail_save {
+            db.lock().unwrap().execute_batch("CREATE TRIGGER refuse_test_save BEFORE INSERT ON program_grants BEGIN SELECT RAISE(FAIL, 'save failed'); END;").unwrap();
+        }
+        let _attached = late_result_bus::readers::TestAttachment::new("el_1", true);
+        let (first, args, grant_id) = analyzed_plan(&f, &identity);
+        let call = held_call(&f, &identity, args.clone());
+        let launched = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let running = tokio::spawn({
+            let db = db.clone();
+            let launched = launched.clone();
+            let expected_worktree = worktree.clone();
+            async move {
+                let id = call.request_id.clone();
+                run_with_consent(call, (first, String::new()), move |_, grants| {
+                    assert_eq!(grants, [grant_id.clone()]);
+                    let rows = crate::db::program_grants::list(&db.lock().unwrap(), None).unwrap();
+                    assert_eq!(
+                        rows.len(),
+                        usize::from(!fail_save),
+                        "save must finish before launch"
+                    );
+                    if let Some(row) = rows.first() {
+                        assert_eq!(row.worktrees, [expected_worktree.clone()]);
+                        assert_eq!(
+                            row.programs,
+                            [Path::new("/bin/pwd").canonicalize().unwrap()]
+                        );
+                        assert_eq!(row.card_ref, "el_1");
+                        assert_eq!(row.holder.agent_id(), Some("agent-escape"));
+                    }
+                    launched.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(Some((Response::success(&id, json!({})), String::new())))
+                })
+                .await
+            }
+        });
+        let filed = wait_for_request(&f.fake).await;
+        assert_eq!(
+            filed["sandbox_escape"]["always_programs"]["worktrees"],
+            json!([worktree])
+        );
+        let key = filed["sandbox_escape"]["call_key"].as_str().unwrap();
+        wait_for_method(&f.fake, "consent.await").await;
+        std::fs::remove_file(worktree.join(".git")).unwrap();
+        let pause = db.lock().unwrap();
+        let mut record = answer(&filed, "answered", Some("always_programs"));
+        record["elicitation_id"] = json!("el_1");
+        record["include_worktrees"] = json!(true);
+        f.fake.answer(key, record.clone());
+        let wake = tokio::spawn(async {
+            late_result_bus::card_wake(
+                br#"{"elicitation_id":"el_1","feed":"answers","seq":1}"#,
+                "el_1:aft:1",
+            )
+            .await
+        });
+        wait_for_method(&f.fake, "consent.get").await;
+        assert!(
+            !wake.is_finished(),
+            "the bus receipt waits for the save attempt"
+        );
+        assert_eq!(launched.load(Ordering::SeqCst), 0);
+        drop(pause);
+        tokio::time::timeout(Duration::from_secs(5), wake)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let done = tokio::time::timeout(Duration::from_secs(5), running)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .0;
+        assert!(done.success, "{done:?}");
+        assert_eq!(launched.load(Ordering::SeqCst), 1);
+        {
+            let conn = db.lock().unwrap();
+            let rows = crate::db::program_grants::list(&conn, None).unwrap();
+            assert_eq!(rows.len(), usize::from(!fail_save));
+            if let Some(row) = rows.first() {
+                crate::db::program_grants::revoke(&conn, &row.id).unwrap();
+            }
+        }
+        late_result_bus::card_wake(
+            br#"{"elicitation_id":"el_1","feed":"answers","seq":2}"#,
+            "el_1:aft:2",
+        )
+        .await
+        .unwrap();
+        assert!(crate::db::program_grants::list(&db.lock().unwrap(), None)
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[cfg(unix)]
+async fn wait_for_method(fake: &FakeCingulate, method: &str) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fake.calls(method).is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("requester method should be called");
+}

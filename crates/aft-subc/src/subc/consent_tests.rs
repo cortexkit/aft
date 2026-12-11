@@ -477,6 +477,7 @@ struct FakeState {
     withdrawn: std::collections::HashSet<String>,
     /// Pending sandbox approval requests, keyed by their elicitation ID.
     sandbox_requests: HashMap<String, Value>,
+    sandbox_escape_always: bool,
     report_refusal: Option<String>,
     macos: bool,
     cards: HashMap<(String, String), String>,
@@ -487,24 +488,6 @@ impl FakeState {
     fn new_id(&mut self) -> String {
         self.next_id += 1;
         format!("acc_{}", self.next_id)
-    }
-
-    fn new_escape_id(&mut self) -> String {
-        self.next_id += 1;
-        format!("el_{}", self.next_id)
-    }
-
-    fn sandbox_record(&self, id: &str, state: &str, choice: Option<&str>) -> Value {
-        let mut record = json!({
-            "kind": "sandbox_escape",
-            "state": state,
-            "sandbox_escape": self.sandbox_requests[id]["sandbox_escape"],
-            "answered_device": choice.map(|_| "fixture-device"),
-        });
-        if let Some(choice) = choice {
-            record["answered_choice_id"] = json!(choice);
-        }
-        record
     }
 }
 
@@ -725,6 +708,15 @@ impl FakeCingulate {
                 };
                 Ok(Some(json!({"elicitation_id":id})))
             }
+            "consent.get" => {
+                let id = params["elicitation_id"].as_str().unwrap();
+                Ok(state.answers.get(id).cloned().or_else(|| {
+                    state
+                        .sandbox_requests
+                        .contains_key(id)
+                        .then(|| state.sandbox_record(id, "pending", None))
+                }))
+            }
             "consent.await" => {
                 let id = params["elicitation_id"].as_str().unwrap();
                 if state.cards.values().any(|card| card == id) {
@@ -793,6 +785,11 @@ struct SharedFake(Arc<FakeCingulate>);
 const ANSWER_APPLICATION_DELAY: Duration = Duration::ZERO;
 
 impl ConsentTransport for SharedFake {
+    fn sandbox_escape_always(&self) -> Pin<Box<dyn Future<Output = bool> + Send>> {
+        let advertised = self.0.state.lock().unwrap().sandbox_escape_always;
+        Box::pin(async move { advertised })
+    }
+
     fn call(&self, call: ConsentCall) -> ConsentFuture {
         let fake = Arc::clone(&self.0);
         Box::pin(async move {

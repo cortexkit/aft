@@ -232,6 +232,7 @@ struct EscalationGrant {
     session_dir: PathBuf,
     task_id: String,
     provider_snapshot: Option<ProviderApprovalSnapshot>,
+    pin_prefix: Arc<str>,
 }
 
 #[cfg(unix)]
@@ -337,6 +338,8 @@ impl EscalationGrantStore {
             }
             grant.payload_reclaimed = true;
             grant.provider_snapshot = None;
+            grant.escape_card.programs = None;
+            grant.escape_card.offer = None;
             payloads.push((grant.session_dir.clone(), grant.task_id.clone()));
         }
         payloads
@@ -962,193 +965,13 @@ pub fn approved_payload_environment(
 }
 
 #[cfg(unix)]
-#[allow(clippy::too_many_arguments)]
-pub fn mint_host_escalation_grant(
-    ctx: &dyn SandboxHost,
-    principal: &AuthenticatedPrincipal,
-    command: &[u8],
-    root: &Path,
-    cwd: &Path,
-    shell_path: &Path,
-    environment: &ChildEnvironment,
-    storage_dir: &Path,
-    session_id: &str,
-) -> Result<String, String> {
-    mint_host_escalation_grant_at(
-        ctx,
-        principal,
-        command,
-        root,
-        cwd,
-        shell_path,
-        environment,
-        storage_dir,
-        session_id,
-        Instant::now(),
-    )
-}
-
+use sandbox_escape::consume_host_escalation_grant_at;
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
-fn mint_host_escalation_grant_at(
-    ctx: &dyn SandboxHost,
-    principal: &AuthenticatedPrincipal,
-    command: &[u8],
-    root: &Path,
-    cwd: &Path,
-    shell_path: &Path,
-    environment: &ChildEnvironment,
-    storage_dir: &Path,
-    session_id: &str,
-    now: Instant,
-) -> Result<String, String> {
-    let task = crate::bash_background::persistence::allocate_task_layout(storage_dir, session_id)
-        .map_err(|error| format!("failed to allocate escalation payload bundle: {error}"))?;
-    let prepared = match prepare_task_payload(
-        &task,
-        command,
-        root,
-        cwd,
-        principal,
-        shell_path,
-        environment,
-    ) {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            let _ = crate::bash_background::persistence::delete_resolved_task(&task);
-            return Err(error);
-        }
-    };
-    let mut store = ctx.escalation_grants().inner_lock();
-    let unclaimable = store.take_unclaimable_payloads(now);
-    let grant_id = loop {
-        let mut random = [0_u8; 16];
-        getrandom::fill(&mut random)
-            .map_err(|error| format!("failed to mint sandbox escalation grant: {error}"))?;
-        let candidate = format!("esc_{}", hex_bytes(&random));
-        if !store.grants.contains_key(&candidate) {
-            break candidate;
-        }
-    };
-    let grant = EscalationGrant {
-        principal: principal.clone(),
-        root: root.to_path_buf(),
-        digest: prepared.0.digest,
-        expires_at: now + ESCALATION_GRANT_TTL,
-        consumed: false,
-        escape_card: sandbox_escape::EscapeCardApproval::at_mint(),
-        refused: false,
-        payload_reclaimed: false,
-        session_dir: prepared.0.paths.session_dir.clone(),
-        task_id: prepared.0.paths.task_id.clone(),
-        provider_snapshot: None,
-    };
-    store.grants.insert(grant_id.clone(), grant);
-    drop(store);
-    delete_unclaimable_payloads(unclaimable);
-    Ok(grant_id)
-}
-
-/// Validate one consume attempt and mark the grant used. A refusal that uses
-/// up the grant also marks it refused, so its payload bundle is reclaimed.
-
 #[cfg(unix)]
-fn check_escalation_grant(
-    store: &mut EscalationGrantStore,
-    principal: &AuthenticatedPrincipal,
-    attempt: &HostEscalationAttempt,
-    now: Instant,
-) -> Result<
-    (
-        blake3::Hash,
-        PathBuf,
-        String,
-        Option<Arc<crate::shell_env_provider::PreflightLayout>>,
-    ),
-    EscalationRefusal,
-> {
-    let Some(grant) = store.grants.get_mut(&attempt.grant_id) else {
-        return Err(EscalationRefusal::DigestMismatch);
-    };
-    if grant.escape_card.approval_missing() {
-        return Err(EscalationRefusal::WrongPrincipal);
-    }
-    if grant.consumed {
-        return Err(EscalationRefusal::Consumed);
-    }
-    let refusal = if now >= grant.expires_at {
-        Some(EscalationRefusal::Expired)
-    } else if grant.principal != *principal {
-        Some(EscalationRefusal::WrongPrincipal)
-    } else if grant.root != attempt.root {
-        Some(EscalationRefusal::DigestMismatch)
-    } else {
-        None
-    };
-    grant.consumed = true;
-    let preflight = grant
-        .provider_snapshot
-        .take()
-        .and_then(|snapshot| snapshot.preflight_layout);
-    if let Some(refusal) = refusal {
-        grant.refused = true;
-        return Err(refusal);
-    }
-    Ok((
-        grant.digest,
-        grant.session_dir.clone(),
-        grant.task_id.clone(),
-        preflight,
-    ))
-}
-
-#[cfg(unix)]
-fn consume_host_escalation_grant_at(
-    ctx: &dyn SandboxHost,
-    principal: &AuthenticatedPrincipal,
-    attempt: &HostEscalationAttempt,
-    now: Instant,
-) -> Result<PreparedTask, EscalationRefusal> {
-    let (digest, session_dir, task_id, preflight) = {
-        let mut store = ctx.escalation_grants().inner_lock();
-        let checked = check_escalation_grant(&mut store, principal, attempt, now);
-        let unclaimable = store.take_unclaimable_payloads(now);
-        drop(store);
-        delete_unclaimable_payloads(unclaimable);
-        checked?
-    };
-
-    let task = crate::bash_background::persistence::resolve_uninitialized_task_layout(
-        &session_dir,
-        &task_id,
-    )
-    .map_err(|_| EscalationRefusal::DigestMismatch)?;
-    let mut environment = attempt.environment.clone();
-    crate::pinned_executable::task_environment(
-        &crate::pinned_executable::task_executable(&task.paths.io_dir),
-        &mut environment,
-    );
-    verify_payload(
-        task,
-        &attempt.command,
-        &attempt.root,
-        &attempt.cwd,
-        principal,
-        &attempt.shell_path,
-        &environment,
-        Some(digest),
-        true,
-    )
-    .map(|prepared| {
-        *prepared
-            .0
-            .provider_preflight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = preflight;
-        prepared
-    })
-    .map_err(|_| EscalationRefusal::DigestMismatch)
-}
+pub use sandbox_escape::mint_host_escalation_grant;
+#[cfg(all(unix, test))]
+use sandbox_escape::mint_host_escalation_grant_at;
 
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
@@ -1161,17 +984,14 @@ pub(crate) fn prepare_task_payload(
     shell_path: &Path,
     environment: &ChildEnvironment,
 ) -> Result<PreparedTask, String> {
-    let mut environment = environment.clone();
-    crate::pinned_executable::task_environment(
-        &crate::pinned_executable::task_executable(&task.paths.io_dir),
-        &mut environment,
-    );
+    let environment = task_payload_environment(task, environment);
     materialize_payload(
         crate::bash_background::persistence::ResolvedTask {
             paths: task.paths.clone(),
             dirs: task.dirs.clone(),
         },
         command,
+        b"",
         root,
         cwd,
         principal,
@@ -1181,10 +1001,24 @@ pub(crate) fn prepare_task_payload(
 }
 
 #[cfg(unix)]
+fn task_payload_environment(
+    task: &crate::bash_background::persistence::ResolvedTask,
+    base: &ChildEnvironment,
+) -> ChildEnvironment {
+    let mut environment = base.clone();
+    crate::pinned_executable::task_environment(
+        &crate::pinned_executable::task_executable(&task.paths.io_dir),
+        &mut environment,
+    );
+    environment
+}
+
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn materialize_payload(
     task: crate::bash_background::persistence::ResolvedTask,
     command_bytes: &[u8],
+    pin_prefix: &[u8],
     root: &Path,
     cwd: &Path,
     principal: &AuthenticatedPrincipal,
@@ -1195,6 +1029,7 @@ fn materialize_payload(
     let digest = payload_digest(
         &task.paths.task_id,
         command_bytes,
+        pin_prefix,
         crate::bash_background::process::PAYLOAD_WRAPPER,
         &environment_bytes,
         root,
@@ -1206,7 +1041,7 @@ fn materialize_payload(
     crate::bash_background::persistence::create_control_file(
         &task.dirs,
         crate::bash_background::persistence::COMMAND_FILE,
-        command_bytes,
+        &[pin_prefix, command_bytes].concat(),
     )
     .map_err(|error| format!("failed to materialize command payload: {error}"))?;
     crate::bash_background::persistence::create_control_file(
@@ -1230,6 +1065,7 @@ fn materialize_payload(
     verify_payload(
         task,
         command_bytes,
+        pin_prefix,
         root,
         cwd,
         principal,
@@ -1245,6 +1081,7 @@ fn materialize_payload(
 fn verify_payload(
     task: crate::bash_background::persistence::ResolvedTask,
     expected_command: &[u8],
+    expected_prefix: &[u8],
     root: &Path,
     cwd: &Path,
     principal: &AuthenticatedPrincipal,
@@ -1279,13 +1116,17 @@ fn verify_payload(
     .map_err(|error| format!("failed to open payload manifest: {error}"))?;
 
     let command_bytes = read_held_payload(&mut command)?;
+    let user_bytes = command_bytes
+        .strip_prefix(expected_prefix)
+        .ok_or_else(|| "escalation payload pin prefix mismatch".to_string())?;
     let wrapper_bytes = read_held_payload(&mut wrapper)?;
     let environment_bytes = read_held_payload(&mut environment_file)?;
     let manifest_bytes = read_held_payload(&mut manifest)?;
     let environment = decode_environment(&environment_bytes)?;
     let digest = payload_digest(
         &task.paths.task_id,
-        &command_bytes,
+        user_bytes,
+        expected_prefix,
         &wrapper_bytes,
         &environment_bytes,
         root,
@@ -1294,7 +1135,7 @@ fn verify_payload(
         shell_path,
         expected_environment,
     );
-    if command_bytes != expected_command
+    if user_bytes != expected_command
         || environment != *expected_environment
         || manifest_bytes.as_slice() != digest.as_bytes()
         || expected_digest.is_some_and(|expected| expected != digest)
@@ -1371,6 +1212,7 @@ fn read_held_payload(file: &mut File) -> Result<Vec<u8>, String> {
 fn payload_digest(
     task_id: &str,
     command: &[u8],
+    pin_prefix: &[u8],
     wrapper: &[u8],
     environment_bytes: &[u8],
     root: &Path,
@@ -1382,6 +1224,7 @@ fn payload_digest(
     let mut hasher = blake3::Hasher::new();
     hash_field(&mut hasher, ESCALATION_DIGEST_TAG);
     hash_field(&mut hasher, task_id.as_bytes());
+    hash_field(&mut hasher, pin_prefix);
     for (role, name, bytes) in [
         (
             b"command".as_slice(),
@@ -8353,6 +8196,7 @@ mod policy_tests {
             &project.join(".aft-test-storage"),
             "test-session",
             now,
+            |_| None,
         )
         .unwrap()
     }

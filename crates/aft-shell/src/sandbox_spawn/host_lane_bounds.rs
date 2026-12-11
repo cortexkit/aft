@@ -13,6 +13,7 @@ use aft_db::db::{access_grant_rows, remote_grant_rows};
 use crate::bash_permissions::host_lane_analyzer::ProjectInputs;
 
 mod worktrees;
+pub(crate) use worktrees::registered_worktrees;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct WriteBounds {

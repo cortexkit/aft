@@ -8,6 +8,9 @@ use serde_json::json;
 use crate::context::AppContext;
 use crate::protocol::{RawRequest, Response, ERROR_PERMISSION_REQUIRED};
 
+#[cfg(unix)]
+mod host_lane;
+
 // Foreground bash no longer has a 30s default kill cap. When `params.timeout`
 // is `None`, the spawn path passes `None` through and the registry applies
 // `DEFAULT_BG_TIMEOUT` (30 min) — same default as explicit `background: true`.
@@ -491,7 +494,9 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
                 );
             }
         };
-        let shell_path = std::fs::canonicalize(&shell_path).unwrap_or_else(|_| shell_path.clone());
+        let shell_spelling = &shell_path;
+        let shell_path =
+            std::fs::canonicalize(shell_spelling).unwrap_or_else(|_| shell_spelling.clone());
         let mut overrides = params.env.clone();
         let child_storage =
             crate::bash_background::storage_dir(ctx.config().storage_dir.as_deref());
@@ -579,7 +584,7 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
                 });
             }
             let storage_dir = crate::bash_background::task_storage_dir(ctx);
-            let grant_id = match crate::sandbox_spawn::mint_host_escalation_grant(
+            let grant_id = match crate::sandbox_spawn::sandbox_escape::mint_host_escape_card(
                 ctx,
                 &principal,
                 execution_command.as_bytes(),
@@ -589,6 +594,22 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
                 &environment,
                 &storage_dir,
                 req.session(),
+                |environment| {
+                    if crate::sandbox_spawn::principal_requires_strict(&principal) {
+                        return None;
+                    }
+                    host_lane::analyze_card(
+                        ctx,
+                        &root,
+                        &child_storage,
+                        &storage_dir,
+                        params.shell,
+                        shell_spelling,
+                        &cwd,
+                        &execution_command,
+                        environment,
+                    )
+                },
             ) {
                 Ok(grant_id) => grant_id,
                 Err(error) => {
@@ -606,9 +627,16 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
                     aft_engine::sandbox_spawn::sandbox_escape::UNAVAILABLE,
                 );
             }
-            if let Some(snapshot) = snapshot {
-                crate::sandbox_spawn::save_provider_approval(ctx, &grant_id, snapshot);
-            }
+            crate::sandbox_spawn::save_provider_approval(
+                ctx,
+                &grant_id,
+                snapshot.unwrap_or_else(|| crate::sandbox_spawn::ProviderApprovalSnapshot {
+                    input: params.env.clone(),
+                    environment,
+                    failure: None,
+                    preflight_layout: None,
+                }),
+            );
             let plan = aft_engine::sandbox_spawn::sandbox_escape::EscapePlan {
                 grant_id,
                 command: params.command.clone(),

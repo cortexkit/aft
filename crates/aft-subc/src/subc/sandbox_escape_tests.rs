@@ -9,6 +9,30 @@ use aft_engine::sandbox_spawn::sandbox_escape::EscapePlan;
 #[cfg(unix)]
 use std::sync::atomic::AtomicU64;
 
+#[path = "sandbox_escape_tests/always.rs"]
+mod always;
+
+impl FakeState {
+    pub(super) fn new_escape_id(&mut self) -> String {
+        self.next_id += 1;
+        format!("el_{}", self.next_id)
+    }
+
+    pub(super) fn sandbox_record(&self, id: &str, state: &str, choice: Option<&str>) -> Value {
+        let mut record = json!({
+            "kind": "sandbox_escape",
+            "elicitation_id": id,
+            "state": state,
+            "sandbox_escape": self.sandbox_requests[id]["sandbox_escape"],
+            "answered_device": choice.map(|_| "fixture-device"),
+        });
+        if let Some(choice) = choice {
+            record["answered_choice_id"] = json!(choice);
+        }
+        record
+    }
+}
+
 #[cfg(unix)]
 static CORR: AtomicU64 = AtomicU64::new(20_000);
 
@@ -767,9 +791,16 @@ async fn sandbox_escape_card_approved_after_a_restart_runs_with_the_retry_grant(
     let saved_call_key = {
         let db = f.ctx.db().unwrap();
         let conn = db.lock().unwrap();
-        let Prep::Ask(prep) =
-            escape::prepare(&conn, &identity, "bash", &arguments, &before_restart, None).unwrap()
-        else {
+        let Prep::Ask(prep) = escape::prepare(
+            &conn,
+            &identity,
+            "bash",
+            &arguments,
+            &before_restart,
+            None,
+            None,
+        )
+        .unwrap() else {
             panic!("the saved card was not opened");
         };
         prep.call_key
