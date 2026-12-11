@@ -2543,20 +2543,87 @@ mod tests {
 
     #[test]
     fn agent_process_creation_sites_cannot_bypass_the_child_environment_funnel() {
-        // Normalize line endings first: Windows checkouts materialize these
-        // sources with CRLF, and a split marker containing a bare \n would
-        // silently never match there - leaving the test half in the counted
-        // text and failing the inventory with test-code spawn sites.
-        let registry_source = include_str!("bash_background/registry.rs").replace("\r\n", "\n");
-        let registry = registry_source
-            .split("#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap();
-        let detached = format!(
-            "{registry}\n{}\n{}",
-            include_str!("bash_background/scope_spawn.rs").replace("\r\n", "\n"),
-            include_str!("bash_background/windows_piped_spawn.rs").replace("\r\n", "\n")
+        use std::collections::BTreeSet;
+        use std::ffi::OsString;
+
+        macro_rules! registry_sources {
+            ($($name:literal),+ $(,)?) => {
+                [$(($name, include_str!(concat!("bash_background/registry/", $name)))),+]
+            };
+        }
+        let registry_sources = registry_sources!(
+            "artifact_access.rs",
+            "cancelled_notices.rs",
+            "child_exit.rs",
+            "completion.rs",
+            "completion_listener.rs",
+            "composition.rs",
+            "database.rs",
+            "foreground_wait.rs",
+            "garbage_collection.rs",
+            "git_blob.rs",
+            "kill.rs",
+            "kill_state.rs",
+            "launch.rs",
+            "live_delivery.rs",
+            "live_process_count.rs",
+            "mod.rs",
+            "persisted_exit_recovery.rs",
+            "promotion.rs",
+            "pty_capture.rs",
+            "recovered_output.rs",
+            "recovery.rs",
+            "saved_delivery.rs",
+            "scope_control.rs",
+            "session_cleanup.rs",
+            "session_stop.rs",
+            "status.rs",
+            "task_index.rs",
+            "task_poll.rs",
+            "task_records.rs",
+            "task_row_mirror.rs",
+            "terminal_output.rs",
+            "terminal_preview.rs",
+            "terminal_watch_ack.rs",
+            "watch_delivery.rs",
         );
+        let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo package directory");
+        let registry_dir = Path::new(&manifest_dir).join("src/bash_background/registry");
+        let on_disk: BTreeSet<_> = fs::read_dir(&registry_dir)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "read registry directory {}: {error}",
+                    registry_dir.display()
+                )
+            })
+            .map(|entry| entry.expect("read registry directory entry"))
+            .filter(|entry| entry.path().is_file())
+            .map(|entry| entry.file_name())
+            .filter(|name| {
+                let name = name.to_string_lossy();
+                name.ends_with(".rs") && !name.ends_with("_tests.rs")
+            })
+            .collect();
+        let included: BTreeSet<_> = registry_sources
+            .iter()
+            .map(|&(name, _)| OsString::from(name))
+            .collect();
+        assert_eq!(
+            on_disk,
+            included,
+            "Registry source inventory drifted: add missing files {:?} to the include_str! list; remove stale entries {:?}",
+            on_disk.difference(&included).collect::<Vec<_>>(),
+            included.difference(&on_disk).collect::<Vec<_>>(),
+        );
+
+        let detached: String = registry_sources
+            .into_iter()
+            .map(|(_, source)| source)
+            .chain([
+                include_str!("bash_background/scope_spawn.rs"),
+                include_str!("bash_background/windows_piped_spawn.rs"),
+            ])
+            .collect();
         let pty_source = include_str!("bash_background/pty_process.rs").replace("\r\n", "\n");
         let pty = pty_source
             .split("// Every test in this module")
