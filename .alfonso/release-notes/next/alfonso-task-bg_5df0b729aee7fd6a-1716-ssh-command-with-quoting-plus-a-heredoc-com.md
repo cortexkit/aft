@@ -1,0 +1,1 @@
+- Shell permission checks now read `exec` and `docker exec` commands, including inside `ssh` (#1716, thanks @alessai).
