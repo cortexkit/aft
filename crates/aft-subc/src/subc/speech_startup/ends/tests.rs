@@ -6,6 +6,13 @@ use tokio::sync::mpsc as async_mpsc;
 
 type Attempt = (String, bool);
 
+/// How long a test waits for something that must happen. These waits run on
+/// real time and only bound a hang: a busy Windows arm64 runner has taken over
+/// five seconds just to start the store worker, so they are kept well above
+/// that. They are unrelated to the product's own five-second busy budget,
+/// which the tests drive with Tokio's paused clock.
+const POSITIVE_WAIT: Duration = Duration::from_secs(30);
+
 struct BlockedWrite {
     startup: Startup,
     ready: Readiness,
@@ -36,7 +43,7 @@ async fn start_with_write_conflict(after_write: Hook<Attempt>, conflict_sql: &st
         hooks.after_write = Some(after_write);
     }
     drop(release_open);
-    tokio::time::timeout(Duration::from_secs(5), worker_registered)
+    tokio::time::timeout(POSITIVE_WAIT, worker_registered)
         .await
         .unwrap()
         .unwrap();
@@ -64,7 +71,7 @@ async fn start_with_write_conflict(after_write: Hook<Attempt>, conflict_sql: &st
 }
 
 async fn next_attempt(attempts: &mut async_mpsc::UnboundedReceiver<Attempt>) -> Attempt {
-    tokio::time::timeout(Duration::from_secs(5), attempts.recv())
+    tokio::time::timeout(POSITIVE_WAIT, attempts.recv())
         .await
         .unwrap()
         .unwrap()
@@ -135,7 +142,7 @@ async fn registered_startup_reports_a_nonbusy_failure_and_reaches_ready() {
         .connection
         .execute_batch("DROP TRIGGER reject_startup_end")
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(POSITIVE_WAIT, async {
         while persisted_count(&fixture.connection, "first-end") == 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

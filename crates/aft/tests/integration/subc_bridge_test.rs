@@ -11769,7 +11769,7 @@ async fn drive_cross_bind_trust_isolation_daemon(input: FakeDaemonInput) {
             "params": {
                 "command": "sleep 0.2; printf cross-bind-completion",
                 "background": true,
-                "timeout": 5000,
+                "timeout": 30000, // Allow the fixture shell to exit on loaded runners.
             },
         }),
         "trusted background bash",
@@ -14016,7 +14016,8 @@ async fn wait_for_bash_completion_without_bg_event(
     bg_channel: u16,
     bg_corr: u64,
 ) {
-    for attempt in 0_u64..120 {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    for attempt in (0_u64..).take_while(|_| Instant::now() < deadline) {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let corr = first_corr + attempt;
         send_tool_call(
@@ -14037,10 +14038,7 @@ async fn wait_for_bash_completion_without_bg_event(
         .await;
         assert_no_finalizer_fields(&response);
         if response["success"].as_bool() == Some(true)
-            && response
-                .get("status")
-                .and_then(Value::as_str)
-                .is_some_and(is_terminal_status)
+            && response["status"].as_str().is_some_and(is_terminal_status)
         {
             return;
         }

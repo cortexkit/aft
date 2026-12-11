@@ -8,6 +8,8 @@ use aft_base::url_fetch::deadline_tests::{serve, url};
 use crate::context::AppContext;
 use crate::protocol::RawRequest;
 
+use super::with_fixture_budget;
+
 fn context(storage: &std::path::Path) -> AppContext {
     crate::test_context(
         Box::new(crate::parser::TreeSitterProvider::new()),
@@ -27,7 +29,8 @@ fn request(command: &str, target: &str, symbol: &str) -> RawRequest {
 }
 
 fn outline(ctx: &AppContext, target: &str) -> String {
-    let response = crate::commands::outline::handle_outline(&request("outline", target, ""), ctx);
+    let req = request("outline", target, "");
+    let response = with_fixture_budget(|| crate::commands::outline::handle_outline(&req, ctx));
     assert!(response.success, "{:?}", response.data);
     response.data["text"].as_str().unwrap().to_string()
 }
@@ -58,7 +61,8 @@ fn outline_follows_only_the_first_meta_refresh_and_zoom_reuses_both_fetches() {
     let text = outline(&ctx, &target);
     assert_eq!(text, format!("Followed the page's redirect to {destination}.\n{target}\nSections are read with aft_zoom using the same url plus a heading.\n\n  # Guide 1:3\n"));
 
-    let zoom = crate::commands::zoom::handle_zoom(&request("zoom", &target, "Guide"), &ctx);
+    let req = request("zoom", &target, "Guide");
+    let zoom = with_fixture_budget(|| crate::commands::zoom::handle_zoom(&req, &ctx));
     assert!(zoom.success, "{:?}", zoom.data);
     assert_eq!(zoom.data["content"], "# Guide\n\nGuide body.");
     assert_eq!(*requests.lock().unwrap(), ["/docs/start", "/docs/guide"]);
@@ -77,10 +81,8 @@ fn zoom_follows_an_immediate_meta_refresh_from_a_cold_cache() {
     });
     let storage = tempfile::tempdir().unwrap();
     let ctx = context(storage.path());
-    let zoom = crate::commands::zoom::handle_zoom(
-        &request("zoom", &url(address, "/start"), "Guide"),
-        &ctx,
-    );
+    let req = request("zoom", &url(address, "/start"), "Guide");
+    let zoom = with_fixture_budget(|| crate::commands::zoom::handle_zoom(&req, &ctx));
     assert!(zoom.success, "{:?}", zoom.data);
     assert_eq!(zoom.data["content"], "# Guide\n\nMarkdown body.");
 }
