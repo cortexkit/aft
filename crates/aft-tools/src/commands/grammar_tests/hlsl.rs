@@ -129,11 +129,16 @@ fn hlsl_outline_and_zoom_with_a_staged_grammar() {
                 row["symbols"].as_u64().is_some_and(|count| count > 0),
                 "{row}"
             );
+            // Compare canonical paths: on Windows the fixture root is a
+            // verbatim (`\\?\`) path while the reply lists the plain form.
+            let expected = path.canonicalize().unwrap();
             assert!(
                 files.data["content_files"]
                     .as_array()
                     .unwrap()
-                    .contains(&json!(path)),
+                    .iter()
+                    .filter_map(|file| file.as_str())
+                    .any(|file| Path::new(file).canonicalize().ok().as_ref() == Some(&expected)),
                 "{:?}",
                 files.data
             );
