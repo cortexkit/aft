@@ -99,6 +99,9 @@ fn applies_to_user(principal: NonNull<u8>, uid: libc::uid_t) -> io::Result<bool>
     match kind {
         ID_TYPE_UID => Ok(id == uid),
         ID_TYPE_GID => {
+            if has_process_group(id)? {
+                return Ok(true);
+            }
             let mut user = [0u8; 16];
             let mut member = 0;
             // SAFETY: the UUID buffers are both 16 bytes, and member is a
@@ -111,6 +114,29 @@ fn applies_to_user(principal: NonNull<u8>, uid: libc::uid_t) -> io::Result<bool>
         }
         _ => Err(io::Error::other("unrecognized Darwin ACL principal type")),
     }
+}
+
+fn has_process_group(group: libc::gid_t) -> io::Result<bool> {
+    // Include explicit supplementary groups in the current credentials, even
+    // when the directory service has a different group list for the account.
+    if unsafe { libc::getgid() } == group {
+        return Ok(true);
+    }
+    // SAFETY: count zero asks the kernel for the size, without an output buffer.
+    let count = unsafe { libc::getgroups(0, ptr::null_mut()) };
+    if count < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if count == 0 {
+        return Ok(false);
+    }
+    let mut groups = vec![0; count as usize];
+    // SAFETY: groups can receive count elements of gid_t.
+    let read = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
+    if read < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(groups[..read as usize].contains(&group))
 }
 
 fn membership_result(code: c_int) -> io::Result<()> {

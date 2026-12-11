@@ -276,6 +276,41 @@ fn bounds_include_task_artifacts_and_linux_settings_without_a_backend_probe() {
 }
 
 #[test]
+fn refuses_a_managed_shim_even_when_its_canonical_target_is_protected() {
+    use crate::bash_background::BashShell;
+    use crate::bash_permissions::host_lane_analyzer::{
+        analyze_for_project, NotProvable, ProgramRefusal,
+    };
+    let f = Fixture::new();
+    let task_shims = f
+        .storage
+        .join("bash-tasks/session/task/io/startup-image/shims");
+    let legacy_shims = f.storage.join("shims");
+    for shims in [task_shims, legacy_shims] {
+        fs::create_dir_all(&shims).unwrap();
+        std::os::unix::fs::symlink("/bin/ls", shims.join("gh")).unwrap();
+        let configs = [tier(
+            json!({"profile":{"head":"strict","worker":"strict"}}),
+            json!({}),
+        )];
+        let environment =
+            std::collections::BTreeMap::from([("PATH".into(), shims.into_os_string())]);
+        let result = analyze_for_project(
+            "gh",
+            BashShell::Bash,
+            Path::new("/bin/bash"),
+            &f.project,
+            &environment,
+            f.inputs(&configs),
+        );
+        assert_eq!(
+            result,
+            Err(NotProvable::ProgramPolicy(ProgramRefusal::PinOrTaskImage))
+        );
+    }
+}
+
+#[test]
 #[ignore = "requires a built aft launcher and working native sandbox"]
 fn host_lane_native_writability_uses_configured_levels() {
     use crate::bash_background::BashShell;

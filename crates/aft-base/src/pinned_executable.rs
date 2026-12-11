@@ -50,10 +50,14 @@ thread_local! {
 const OWNER_LOCK: &str = "owner.lock";
 pub const TASK_IMAGE_DIR: &str = "startup-image";
 
-/// The daemon's installed image directory, without initializing the pin or
-/// substituting the current executable in a standalone process.
-pub fn initialized_pin_directory() -> Option<&'static Path> {
-    PINNED.get().map(|pin| pin.directory.as_path())
+/// Directories used by the initialized pin. The image may live separately
+/// from the owner directory on Linux. Looking these up never initializes or
+/// repairs the pin or substitutes the current executable in a standalone host.
+pub fn initialized_pin_directories() -> impl Iterator<Item = &'static Path> {
+    PINNED
+        .get()
+        .into_iter()
+        .flat_map(|pin| std::iter::once(pin.directory.as_path()).chain(pin.executable.parent()))
 }
 
 #[cfg(target_os = "macos")]

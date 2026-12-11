@@ -6,7 +6,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
-use aft_base::pinned_executable::{initialized_pin_directory, TASK_IMAGE_DIR};
+use aft_base::pinned_executable::{initialized_pin_directories, TASK_IMAGE_DIR};
 
 use super::{authority, Analysis, NotProvable, ProgramRefusal, ProjectInputs};
 use crate::bash_background::BashShell;
@@ -25,8 +25,17 @@ pub fn analyze_for_project(
     if shell != BashShell::Bash {
         return Err(NotProvable::LaunchShell);
     }
+    let legacy_shims = project
+        .storage_root
+        .join(aft_base::gh_shim_paths::SHIMS_DIR_NAME);
     let policy = host_lane_bounds::derive(project)
         .and_then(ProgramPolicy::new)
+        .and_then(|mut policy| {
+            // Standalone hosts can install their managed shim without an
+            // initialized startup pin; that layout is also one-shot only.
+            policy.pin.insert(&legacy_shims, true)?;
+            Ok(policy)
+        })
         .map_err(|_| NotProvable::ProgramPolicy(ProgramRefusal::AgentWritable))?;
     super::analyze(
         command,
@@ -59,7 +68,7 @@ impl ProgramPolicy {
         for path in bounds.files {
             policy.write.insert(&path, false)?;
         }
-        if let Some(pin) = initialized_pin_directory() {
+        for pin in initialized_pin_directories() {
             policy.pin.insert(pin, true)?;
         }
         for root in bounds.task_roots {
