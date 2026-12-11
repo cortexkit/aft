@@ -29,7 +29,18 @@ fn context(root: &Path, storage: &Path) -> AppContext {
 }
 
 fn grant(ctx: &AppContext, root: &Path, trees: &[PathBuf], programs: &[&str]) -> String {
-    let programs = programs.iter().map(|name| Path::new("/usr/bin").join(name).canonicalize().unwrap()).collect::<Vec<_>>();
+    let programs = programs
+        .iter()
+        .map(|name| {
+            ["/usr/bin", "/bin"]
+                .into_iter()
+                .map(|folder| Path::new(folder).join(name))
+                .find(|path| path.is_file())
+                .unwrap_or_else(|| panic!("fixture program {name} is unavailable"))
+                .canonicalize()
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
     let db = ctx.db().unwrap();
     let conn = db.lock().unwrap();
     program_grants::insert(&conn, &NewGrant {
