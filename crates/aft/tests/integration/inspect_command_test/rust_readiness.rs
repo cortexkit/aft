@@ -482,13 +482,18 @@ fn scoped_rust_inspect_does_not_certify_a_cancelled_pull_with_a_saved_compiler_c
         lsp.set_extra_env("AFT_FAKE_LSP_PULL", "1");
         lsp.set_extra_env("AFT_FAKE_LSP_DISABLE_PUSH", "1");
         lsp.set_extra_env("AFT_FAKE_LSP_PULL_CANCEL", "always-with-pending-check");
+        // Saved-check validation reruns the tool version probes under a short
+        // deadline. Use the fixture's `-vV` response rather than asking rustup
+        // to launch a real compiler on a busy runner.
+        lsp.set_extra_env("RUSTC", fake_server_path().to_str().unwrap());
+        lsp.set_extra_env("AFT_FAKE_CARGO_CHECK", "1");
     }
 
     let response = scoped_diagnostics_inspect(&ctx, "cancelled-pull-saved-check", "src/lib.rs");
     let diagnostics = &response["summary"]["diagnostics"];
     assert!(
         has_saved_compiler_check(diagnostics),
-        "the compiler check must be saved before the cancelled retry: {response:#}\n{trace}"
+        "inspect must retain the validated compiler check alongside the cancelled retry: {response:#}\n{trace}"
     );
     assert_eq!(diagnostics["coverage"]["files"], 1, "{response:#}");
     assert_eq!(diagnostics["coverage"]["examined"], 1, "{response:#}");
