@@ -237,6 +237,8 @@ impl BgTaskRegistry {
         emit_frame: bool,
         token_policy: CompletionTokenPolicy,
     ) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        self.settle_project_controls(task);
         #[cfg(unix)]
         task.provider_preflight
             .lock()

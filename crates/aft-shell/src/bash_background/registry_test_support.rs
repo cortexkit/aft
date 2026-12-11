@@ -119,6 +119,14 @@ pub fn display_bodies(
 #[path = "ordering_fixture.rs"]
 pub mod ordering;
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn finish_terminal_transition(
+    registry: &BgTaskRegistry,
+    task: &Arc<BgTask>,
+) -> Result<(), String> {
+    registry.finish_terminal_transition(task, true, CompletionTokenPolicy::Skip)
+}
+
 pub fn set_completion_secrets(task: &BgTask, values: crate::log_redact::SecretValues) {
     *task.completion_secrets.lock().unwrap() = Some(values);
 }
