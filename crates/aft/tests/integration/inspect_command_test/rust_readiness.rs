@@ -93,6 +93,98 @@ fn unscoped_inspect_names_rust_that_starts_after_its_startup_wait() {
     assert_eq!(gaps[0]["kind"], "failed_producer", "{response:#}");
 }
 
+/// An unscoped inspect makes a whole-project claim, so it too must wait for
+/// rust-analyzer's `cargo check`. The fake's check never finishes: the
+/// answer names the running check instead of certifying the published
+/// reports, and does not call the producer failed.
+#[test]
+fn unscoped_inspect_names_an_unfinished_cargo_check() {
+    let (_temp_dir, root, file) = single_crate_fixture("unscoped-flycheck-slow");
+    let ctx = configured_context_with_diagnostics_timeout(&root, 10_000);
+    // Disable the unrelated configurable scanners. Unscoped inspect still
+    // collects Metrics, so prime its file and symbol caches before it runs.
+    ctx.update_config(|config| {
+        config.inspect.categories = aft::config::InspectCategories {
+            diagnostics: true,
+            todos: false,
+            dead_code: false,
+            unused_exports: false,
+            duplicates: false,
+            cycles: false,
+            complexity: false,
+        };
+    });
+    // A scoped Metrics request over the root exercises the same filesystem
+    // census and final stat check without spending time on Rust diagnostics.
+    let warmup = inspect_tool_call(
+        &ctx,
+        json!({
+            "id": "warm-unscoped-flycheck-fixture",
+            "command": "inspect",
+            "scope": ".",
+            "sections": "metrics",
+        }),
+    );
+    assert_eq!(warmup["inspect_terminal"], "fresh", "{warmup:#}");
+    let metrics = &warmup["summary"]["metrics"];
+    assert_eq!(metrics["symbols_complete"], true, "{warmup:#}");
+    assert!(
+        metrics["symbols_counted_files"].as_u64().unwrap_or(0) > 0,
+        "{warmup:#}"
+    );
+    assert!(
+        ctx.wait_for_project_applicability(Duration::from_secs(30)),
+        "project applicability walk did not finish"
+    );
+
+    configure_fake_rust_lsp(&ctx);
+    ctx.lsp().set_extra_env("AFT_FAKE_LSP_FLYCHECK", "never");
+    // Leave time between workspace readiness and the first compiler check.
+    // An idle analyzer has not yet proved that the workspace compiles.
+    ctx.lsp()
+        .set_extra_env("AFT_FAKE_LSP_FLYCHECK_BEGIN_DELAY_MS", "500");
+    wait_for_rust_server_startup(&ctx, &file);
+
+    let response = inspect_tool_call(
+        &ctx,
+        json!({
+            "id": "inspect-unscoped-flycheck-slow",
+            "command": "inspect",
+            "sections": "diagnostics",
+        }),
+    );
+
+    assert_eq!(response["complete"], false, "response: {response:#}");
+    let gaps: Vec<&Value> = response["gaps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|gap| gap["producer"] == "rust")
+        .collect();
+    assert_eq!(gaps.len(), 1, "response: {response:#}");
+    assert_eq!(gaps[0]["kind"], "checking_producer", "{response:#}");
+    assert!(
+        response["summary"]["diagnostics"]["errors"].is_null(),
+        "{response:#}"
+    );
+    let text = response["text"].as_str().expect("rendered text");
+    // The unscoped status line must name why Rust diagnostics are unknown.
+    assert!(
+        text.lines()
+            .next()
+            .is_some_and(|line| line.starts_with(RUST_CHECK_RUNNING_LEAD)
+                && names_running_rust_check(line)
+                && line.contains("Retry in about")),
+        "{text}"
+    );
+    assert!(!text.contains("producer rust failed"), "{text}");
+    assert!(!text.contains("unknown producer"), "{text}");
+    assert!(response["summary"]["diagnostics"]["by_producer"]
+        .as_object()
+        .expect("producer counts")
+        .contains_key("rust"));
+}
+
 /// A pending Rust check must not certify diagnostics for the current files.
 pub(super) fn reported_check_still_running(response: &Value) -> bool {
     let still_checking = response["gaps"]
