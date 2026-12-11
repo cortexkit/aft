@@ -3451,12 +3451,12 @@ class CortexkitTrackingGateTests(unittest.TestCase):
                 ".cortexkit/internal-docs/investigations/note.md",
                 ".cortexkit/scripts/tool.sh",
                 ".cortexkit/new-private-folder/file.txt",
+                ".cortexkit/skills/example/SKILL.md",
             ):
                 with self.subTest(private=path):
                     self.assertTrue(ignored(path))
             for path in (
                 ".cortexkit/release-notes/v1.0.0.md",
-                ".cortexkit/skills/example/SKILL.md",
                 ".cortexkit/rules/example.md",
                 ".cortexkit/WORKER.md",
                 ".cortexkit/aft.jsonc",
@@ -3500,6 +3500,19 @@ class CortexkitTrackingGateTests(unittest.TestCase):
             self.assertIn(".cortexkit/notes.md", red.stderr)
             self.assertIn("outside the .cortexkit/ allowlist", red.stderr)
 
+    def test_check_rejects_a_force_added_legacy_skill(self) -> None:
+        # Skills now live in .agents/skills; .cortexkit/skills is no longer shared.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._fixture(Path(tmp))
+            legacy = repo / ".cortexkit/skills/example/SKILL.md"
+            legacy.parent.mkdir(parents=True)
+            legacy.write_text("skill\n")
+            self._git(repo, "add", "-f", ".cortexkit/skills/example/SKILL.md")
+
+            red = self._check(repo)
+            self.assertEqual(red.returncode, 1, red.stdout + red.stderr)
+            self.assertIn(".cortexkit/skills/example/SKILL.md", red.stderr)
+
     def test_check_rejects_jsonc_settings_in_subfolders(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = self._fixture(Path(tmp))
@@ -3531,7 +3544,6 @@ class CortexkitTrackingGateTests(unittest.TestCase):
         for path in (
             ".cortexkit/release-notes/v1.0.0.md",
             ".cortexkit/release-notes/日本語.md",
-            ".cortexkit/skills/example/SKILL.md",
             ".cortexkit/rules/example.md",
             ".cortexkit/WORKER.md",
             ".cortexkit/aft.jsonc",
