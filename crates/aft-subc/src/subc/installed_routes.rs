@@ -55,7 +55,6 @@ pub(super) fn register_actor_for_bind(
         },
     ));
     install_bash_compressor(&actor_ctx);
-    actor_ctx.install_fleet_status_client(Some(push_senders.fleet_status_client.clone()));
     actor_ctx.set_progress_sender(Some(push::progress_sender_for_root(
         push_senders.clone(),
         bind_root_id.clone(),
@@ -750,8 +749,8 @@ mod tests {
             second,
             route_identity(&root, session),
         );
-        let client = crate::fleet_status::FleetStatusClient::dial_channel(4).0;
-        client.publish(root.as_path(), "opencode", session, "[AFT E0 W0 | T1]");
+        use aft_base::runner_status_state::publish;
+        publish(session, "[AFT E0 W0 | T1]");
         assert_eq!(
             aft_engine::test_bridge::display_data::late_result_bus::status::test_value(session)
                 .unwrap()["segment"],
@@ -778,12 +777,12 @@ mod tests {
                 .is_none(),
             "a bound route alone does not publish a segment"
         );
-        client.publish(root.as_path(), "opencode", session, "late completion");
+        publish(session, "late completion");
         assert!(
             aft_engine::test_bridge::display_data::late_result_bus::status::test_value(session)
                 .is_none()
         );
-        client.publish(root.as_path(), "opencode", other, "[AFT E1 W0 | T2]");
+        publish(other, "[AFT E1 W0 | T2]");
         assert!(
             aft_engine::test_bridge::display_data::late_result_bus::status::test_value(other)
                 .is_some()

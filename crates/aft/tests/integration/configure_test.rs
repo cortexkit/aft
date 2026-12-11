@@ -470,11 +470,11 @@ fn configure_delivers_held_missing_lsp_warning_only_if_peer_install_leaves_no_bi
         }
         drop(peer);
 
-        let matching =
-            collect_lsp_binary_warnings(&mut aft, "pyright-langserver", Duration::from_secs(3));
+        let expected = usize::from(!success && !rebind);
+        let matching = collect_lsp_binary_warnings(&mut aft, "pyright-langserver", expected);
         assert_eq!(
             matching.len(),
-            usize::from(!success && !rebind),
+            expected,
             "success={success}, rebind={rebind}: {matching:#?}"
         );
         if let Some(warning) = matching.first() {
@@ -492,9 +492,21 @@ fn configure_delivers_held_missing_lsp_warning_only_if_peer_install_leaves_no_bi
     }
 }
 
-fn collect_lsp_binary_warnings(aft: &mut AftProcess, binary: &str, wait: Duration) -> Vec<Value> {
+/// Collects `lsp_binary_missing` warnings for `binary`. When `expected` is
+/// zero this is a negative check and reads for a short window. When a warning
+/// is expected, it waits up to 30 s for it (a busy Windows arm64 runner has
+/// taken more than 3 s to deliver it), then keeps reading for the short window
+/// so a duplicate would still be caught.
+fn collect_lsp_binary_warnings(aft: &mut AftProcess, binary: &str, expected: usize) -> Vec<Value> {
+    const QUIET: Duration = Duration::from_secs(3);
     let mut matching = Vec::new();
-    let deadline = Instant::now() + wait;
+    let mut deadline = Instant::now()
+        + if expected == 0 {
+            QUIET
+        } else {
+            Duration::from_secs(30)
+        };
+    let mut settled = expected == 0;
     while let Some(frame) =
         aft.try_read_next_timeout(deadline.saturating_duration_since(Instant::now()))
     {
@@ -508,6 +520,10 @@ fn collect_lsp_binary_warnings(aft: &mut AftProcess, binary: &str, wait: Duratio
                     })
                     .cloned(),
             );
+        }
+        if !settled && matching.len() >= expected {
+            settled = true;
+            deadline = Instant::now() + QUIET;
         }
         if Instant::now() >= deadline {
             break;
