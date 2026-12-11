@@ -86,11 +86,11 @@ import {
   warmSessionDirectory,
 } from "./shared/session-directory.js";
 import { coerceAftStatus, formatStatusMarkdown, NOT_STARTED_STATUS_TEXT } from "./shared/status.js";
+import { resolveIsSubagent } from "./shared/subagent-detect.js";
 import { registerShutdownCleanup, schedulePassiveTimer } from "./shutdown-hooks.js";
 import { instrumentToolMap } from "./tool-perf.js";
 import { buildAftToolDefinitions, openCodeHashlineEffective } from "./tool-registration.js";
 import { sandboxEscapeAvailable } from "./tools/bash.js";
-import { resolveIsSubagent } from "./shared/subagent-detect.js";
 import type { PluginContext } from "./types.js";
 import { appendHintsToSystem, buildHintsForRegisteredTools } from "./workflow-hints.js";
 

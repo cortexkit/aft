@@ -323,8 +323,7 @@ export function createBashTool(
   const waitArg = initialBashCfg.background
     ? { wait: z.boolean().optional().describe(BASH_WAIT_DESCRIPTION) }
     : {};
-  const escapeOffered =
-    schemaKind === "runner" || sandboxEscapeAvailable(ctx.config);
+  const escapeOffered = schemaKind === "runner" || sandboxEscapeAvailable(ctx.config);
   const escapeArg = escapeOffered
     ? { escape_sandbox: z.string().optional().describe(ESCAPE_SANDBOX_DESCRIPTION) }
     : {};

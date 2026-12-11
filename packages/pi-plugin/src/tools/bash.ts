@@ -400,6 +400,10 @@ function nativeSandboxEnabled(config: PluginContext["config"]): boolean {
   );
 }
 
+// Pi re-registers bash when the live remote-run gate changes. Keep the
+// session's original escape schema even if that reload also changes its level.
+const escapeSchemaBySession = new WeakMap<PluginContext, boolean>();
+
 const BashTaskParams = Type.Object({
   task_id: Type.String({
     description:
@@ -698,7 +702,12 @@ export function registerBashTool(
     !isPowerShell &&
     nativeSandboxEnabled(ctx.config) &&
     Boolean(ctx.config.subc?.connection_file?.trim());
-  const escapeOffered = !isPiWorkerSession(undefined) && canFileEscape();
+  let escapeOffered = false;
+  if (!isPowerShell) {
+    escapeOffered =
+      escapeSchemaBySession.get(ctx) ?? (!isPiWorkerSession(undefined) && canFileEscape());
+    escapeSchemaBySession.set(ctx, escapeOffered);
+  }
   const remoteRuns = () => !isPowerShell && remoteRunsOffered(ctx.config);
   pi.registerTool<typeof BashParams, BashDetails>({
     name: registeredName,

@@ -734,9 +734,15 @@ describe("OpenCode bash adapter", () => {
   test("a stale sandbox argument is not sent to the bridge", async () => {
     const ask = mockAsk();
     const { calls, tool: bash } = createHarness(() => ({
-      success: true, output: "ran normally", exit_code: 0, truncated: false,
+      success: true,
+      output: "ran normally",
+      exit_code: 0,
+      truncated: false,
     }));
-    await bash.execute({ command: "printf marker", sandbox: "host" }, createMockSdkContext({ ask }));
+    await bash.execute(
+      { command: "printf marker", sandbox: "host" },
+      createMockSdkContext({ ask }),
+    );
     expect(calls).toHaveLength(1);
     expect(calls[0].params).not.toHaveProperty("sandbox");
     expect(ask).not.toHaveBeenCalled();
@@ -3333,6 +3339,27 @@ function createSubagentHarness(
 }
 
 describe("OpenCode bash adapter — subagent gating", () => {
+  test("a plugin-hosted subagent cannot file a sandbox escape card", async () => {
+    _resetSubagentCacheForTest();
+    const { calls, tool: bash } = createSubagentHarness(
+      () => ({ success: true, output: "should not run", exit_code: 0 }),
+      "ses_parent_xyz",
+      {
+        sandbox: { profile: { head: "strict" } },
+        subc: { connection_file: "/run/subc-connection.json" },
+      } as PluginContext["config"],
+    );
+    await expect(
+      bash.execute(
+        { command: "pwd", escape_sandbox: "Check the fixture." },
+        createMockSdkContext({ sessionID: "escape-subagent" }),
+      ),
+    ).rejects.toThrow(
+      "Sandbox escape needs the person's approval, but this session can't show an approval card. The command did not run.",
+    );
+    expect(calls).toHaveLength(0);
+  });
+
   test("subagent + background: true is honoured by default", async () => {
     _resetSubagentCacheForTest();
     const { calls, tool: bash } = createSubagentHarness(() => ({

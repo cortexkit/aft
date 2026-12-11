@@ -799,6 +799,8 @@ describe("bash tool adapter", () => {
     expect(properties(bash).sandbox).toBeUndefined();
     expect(properties(bash).escape_sandbox).toEqual(originallyOffered);
     registerBashTool(api, ctx);
+    expect(properties(tools.get("bash")!).escape_sandbox).toEqual(originallyOffered);
+    registerBashTool(api, { ...ctx });
     expect(properties(tools.get("bash")!).escape_sandbox).toBeUndefined();
     await expect(bash.execute("off", escapeArgs, undefined, undefined, extCtx)).rejects.toThrow(
       "Sandbox escape is unavailable; the command did not run.",
