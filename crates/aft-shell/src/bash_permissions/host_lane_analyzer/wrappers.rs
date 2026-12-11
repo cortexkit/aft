@@ -1,0 +1,426 @@
+use std::path::Path;
+
+use super::syntax::{assignment_name, Word};
+use super::NotProvable as Refusal;
+
+mod find;
+
+#[derive(Clone, Copy)]
+pub(super) struct Invocation<'a> {
+    pub program: &'a Word,
+    pub args: &'a [Word],
+    pub find_action: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wrapper {
+    Env,
+    Timeout,
+    Nice,
+    Nohup,
+    Stdbuf,
+    Setsid,
+    Time,
+    Arch,
+    Caffeinate,
+    Flock,
+    Find,
+    Open,
+}
+
+pub(super) fn children<'a>(
+    invocation: Invocation<'a>,
+    canonical: &Path,
+) -> Result<Vec<Invocation<'a>>, Refusal> {
+    let Invocation {
+        program,
+        args,
+        find_action,
+    } = invocation;
+    let typed = basename(Path::new(&program.text))?;
+    let real = basename(canonical)?;
+    for name in [typed, real] {
+        if dispatcher(name, args, find_action)? {
+            return Err(Refusal::Dispatcher);
+        }
+    }
+    let wrapper = match (Wrapper::named(typed), Wrapper::named(real)) {
+        (Some(a), Some(b)) if a != b => return Err(Refusal::ConflictingWrappers),
+        (Some(wrapper), _) | (_, Some(wrapper)) => wrapper,
+        (None, None) => return Ok(Vec::new()),
+    };
+    if wrapper == Wrapper::Find {
+        return find::actions(invocation);
+    }
+    let mut words = Operands {
+        rest: args,
+        find_action,
+    };
+    match wrapper {
+        Wrapper::Env => env(&mut words)?,
+        Wrapper::Timeout => timeout(&mut words)?,
+        Wrapper::Nice => nice(&mut words)?,
+        Wrapper::Nohup => {
+            words.flag("--")?;
+        }
+        Wrapper::Stdbuf => stdbuf(&mut words)?,
+        Wrapper::Setsid => setsid(&mut words)?,
+        Wrapper::Time if Path::new(&program.text).is_absolute() => time(&mut words)?,
+        Wrapper::Time | Wrapper::Open => return Err(Refusal::WrapperGrammar),
+        Wrapper::Arch => arch(&mut words)?,
+        Wrapper::Caffeinate => {
+            caffeinate(&mut words)?;
+            if words.rest.is_empty() {
+                return Ok(Vec::new());
+            }
+        }
+        Wrapper::Flock => {
+            if !flock(&mut words)? {
+                return Ok(Vec::new());
+            }
+        }
+        Wrapper::Find => unreachable!("find was handled separately"),
+    }
+    Ok(vec![words.program()?])
+}
+
+fn basename(path: &Path) -> Result<&str, Refusal> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .ok_or(Refusal::ProgramPath)
+}
+
+impl Wrapper {
+    fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "env" => Self::Env,
+            "timeout" => Self::Timeout,
+            "nice" => Self::Nice,
+            "nohup" => Self::Nohup,
+            "stdbuf" => Self::Stdbuf,
+            "setsid" => Self::Setsid,
+            "time" => Self::Time,
+            "arch" => Self::Arch,
+            "caffeinate" => Self::Caffeinate,
+            "flock" => Self::Flock,
+            "find" => Self::Find,
+            "open" => Self::Open,
+            _ => return None,
+        })
+    }
+}
+
+fn dispatcher(name: &str, args: &[Word], find_action: bool) -> Result<bool, Refusal> {
+    let mut words = Operands {
+        rest: args,
+        find_action,
+    };
+    if name == "env" {
+        return Ok(matches!(env(&mut words), Err(Refusal::Dispatcher)));
+    }
+    if name == "flock" {
+        return Ok(matches!(flock(&mut words), Err(Refusal::Dispatcher)));
+    }
+    if name == "swift" {
+        let Some(arg) = args.first() else {
+            return Ok(false);
+        };
+        if find_action && arg.text.contains("{}") {
+            return Err(Refusal::FindSubstitution);
+        }
+        return Ok(arg.glob || arg.text.starts_with('-') || arg.text == "run");
+    }
+    let python = name.strip_prefix("python").is_some_and(|suffix| {
+        let version = suffix.strip_suffix('w').unwrap_or(suffix);
+        version
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    });
+    Ok(python
+        || matches!(
+            name,
+            "bash"
+                | "sh"
+                | "zsh"
+                | "dash"
+                | "fish"
+                | "ksh"
+                | "mksh"
+                | "csh"
+                | "tcsh"
+                | "pwsh"
+                | "docker"
+                | "podman"
+                | "nix"
+                | "nix-shell"
+                | "nix-build"
+                | "awk"
+                | "gawk"
+                | "mawk"
+                | "nawk"
+                | "sed"
+                | "xargs"
+                | "parallel"
+                | "watch"
+                | "script"
+                | "sudo"
+                | "doas"
+                | "xcrun"
+                | "npx"
+                | "bunx"
+                | "uvx"
+                | "node"
+                | "bun"
+                | "deno"
+                | "ruby"
+                | "perl"
+                | "php"
+                | "osascript"
+        ))
+}
+
+struct Operands<'a> {
+    rest: &'a [Word],
+    find_action: bool,
+}
+
+impl<'a> Operands<'a> {
+    fn peek(&self) -> Option<&'a str> {
+        self.rest.first().map(|word| word.text.as_str())
+    }
+
+    fn option(&self) -> Option<&'a str> {
+        self.peek().filter(|word| word.starts_with('-'))
+    }
+
+    fn flag(&mut self, flag: &str) -> Result<bool, Refusal> {
+        if self.peek() == Some(flag) {
+            self.take()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn take(&mut self) -> Result<&'a str, Refusal> {
+        let (word, rest) = self.rest.split_first().ok_or(Refusal::WrapperGrammar)?;
+        self.rest = rest;
+        if word.glob {
+            return Err(Refusal::WrapperGrammar);
+        }
+        if self.find_action && word.text.contains("{}") {
+            return Err(Refusal::FindSubstitution);
+        }
+        Ok(&word.text)
+    }
+
+    fn program(mut self) -> Result<Invocation<'a>, Refusal> {
+        let program = self.rest.first().ok_or(Refusal::WrapperGrammar)?;
+        if !Path::new(self.take()?).is_absolute() {
+            return Err(Refusal::WrapperGrammar);
+        }
+        Ok(Invocation {
+            program,
+            args: self.rest,
+            find_action: self.find_action,
+        })
+    }
+}
+
+fn assignment(text: &str) -> Result<(), Refusal> {
+    let (name, _) = text.split_once('=').ok_or(Refusal::WrapperAssignment)?;
+    if !assignment_name(name)
+        || super::is_loader_key(name)
+        || name == "LANG"
+        || name.starts_with("LC_")
+    {
+        return Err(Refusal::WrapperAssignment);
+    }
+    Ok(())
+}
+
+fn env(words: &mut Operands<'_>) -> Result<(), Refusal> {
+    while words.option().is_some() {
+        match words.take()? {
+            "--" => break,
+            "-i" => {}
+            "-u" if assignment_name(words.take()?) => {}
+            opt if env_split_string(opt) => return Err(Refusal::Dispatcher),
+            _ => return Err(Refusal::WrapperGrammar),
+        }
+    }
+    // env consumes every leading operand containing '=', not merely operands
+    // that resemble shell assignments. A path with '=' is not a program here.
+    while words.peek().is_some_and(|word| word.contains('=')) {
+        assignment(words.take()?)?;
+    }
+    Ok(())
+}
+
+fn env_split_string(option: &str) -> bool {
+    if option.starts_with("--") {
+        let name = option.split_once('=').map_or(option, |(name, _)| name);
+        return name.starts_with("--s") && "--split-string".starts_with(name);
+    }
+    for flag in option.trim_start_matches('-').chars() {
+        match flag {
+            'S' => return true,
+            // These flags consume the rest of the option as an operand.
+            'u' | 'C' | 'a' => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn timeout(words: &mut Operands<'_>) -> Result<(), Refusal> {
+    while words.option().is_some() {
+        match words.take()? {
+            "-s" => nonempty(words.take()?)?,
+            "-k" => duration(words.take()?)?,
+            "--preserve-status" | "--foreground" | "-v" => {}
+            opt if opt.starts_with("--signal=") => nonempty(&opt["--signal=".len()..])?,
+            opt if opt.starts_with("--kill-after=") => duration(&opt["--kill-after=".len()..])?,
+            _ => return Err(Refusal::WrapperGrammar),
+        }
+    }
+    duration(words.take()?)
+}
+
+fn nice(words: &mut Operands<'_>) -> Result<(), Refusal> {
+    while words.option().is_some() {
+        match words.take()? {
+            "-n" => integer(words.take()?)?,
+            opt if opt.starts_with("--adjustment=") => integer(&opt["--adjustment=".len()..])?,
+            legacy if digits(&legacy[1..]) => {}
+            _ => return Err(Refusal::WrapperGrammar),
+        }
+    }
+    Ok(())
+}
+
+fn stdbuf(words: &mut Operands<'_>) -> Result<(), Refusal> {
+    while words.option().is_some() {
+        match words.take()? {
+            "-i" | "-o" | "-e" => nonempty(words.take()?)?,
+            opt if ["-i", "-o", "-e"]
+                .iter()
+                .any(|prefix| opt.starts_with(prefix)) => {}
+            opt if ["--input=", "--output=", "--error="]
+                .iter()
+                .any(|prefix| opt.starts_with(prefix)) =>
+            {
+                nonempty(opt.split_once('=').ok_or(Refusal::WrapperGrammar)?.1)?;
+            }
+            _ => return Err(Refusal::WrapperGrammar),
+        }
+    }
+    Ok(())
+}
+
+fn setsid(words: &mut Operands<'_>) -> Result<(), Refusal> {
+    while words.option().is_some() {
+        if !matches!(
+            words.take()?,
+            "-c" | "-f" | "-w" | "--ctty" | "--fork" | "--wait"
+        ) {
+            return Err(Refusal::WrapperGrammar);
+        }
+    }
+    Ok(())
+}
+
+fn time(words: &mut Operands<'_>) -> Result<(), Refusal> {
+    while words.option().is_some() {
+        match words.take()? {
+            "--" => break,
+            "-p" | "-l" | "-v" | "-a" | "--portability" | "--verbose" | "--append" => {}
+            "-o" | "-f" | "--output" | "--format" => {
+                words.take()?;
+            }
+            opt if opt.starts_with("--output=") || opt.starts_with("--format=") => {}
+            _ => return Err(Refusal::WrapperGrammar),
+        }
+    }
+    Ok(())
+}
+
+fn arch(words: &mut Operands<'_>) -> Result<(), Refusal> {
+    while words.option().is_some() {
+        match words.take()? {
+            "-arch" => nonempty(words.take()?)?,
+            "-e" => assignment(words.take()?)?,
+            "-i386" | "-x86_64" | "-x86_64h" | "-arm64" | "-arm64e" | "-arm64_32" | "-ppc"
+            | "-ppc64" => {}
+            _ => return Err(Refusal::WrapperGrammar),
+        }
+    }
+    Ok(())
+}
+
+fn caffeinate(words: &mut Operands<'_>) -> Result<(), Refusal> {
+    while words.option().is_some() {
+        match words.take()? {
+            "-d" | "-i" | "-m" | "-s" | "-u" => {}
+            "-t" | "-w" if digits(words.take()?) => {}
+            _ => return Err(Refusal::WrapperGrammar),
+        }
+    }
+    Ok(())
+}
+
+fn flock(words: &mut Operands<'_>) -> Result<bool, Refusal> {
+    while words.option().is_some() {
+        match words.take()? {
+            "--" => break,
+            "-s" | "-x" | "-n" | "-o" | "-u" => {}
+            "-w" => duration(words.take()?)?,
+            "-E" => integer(words.take()?)?,
+            opt if flock_command(opt) => return Err(Refusal::Dispatcher),
+            _ => return Err(Refusal::WrapperGrammar),
+        }
+    }
+    let lock = words.take()?;
+    if words.peek().is_some_and(flock_command) {
+        return Err(Refusal::Dispatcher);
+    }
+    if words.rest.is_empty() && digits(lock) {
+        return Ok(false);
+    }
+    nonempty(lock)?;
+    Ok(true)
+}
+
+fn flock_command(word: &str) -> bool {
+    word == "--command"
+        || word.starts_with("--command=")
+        || word.strip_prefix('-').is_some_and(|short| {
+            short
+                .trim_start_matches(['s', 'x', 'n', 'o', 'u'])
+                .starts_with('c')
+        })
+}
+
+fn digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn integer(text: &str) -> Result<(), Refusal> {
+    digits(text.strip_prefix(['+', '-']).unwrap_or(text))
+        .then_some(())
+        .ok_or(Refusal::WrapperGrammar)
+}
+
+fn nonempty(text: &str) -> Result<(), Refusal> {
+    (!text.is_empty())
+        .then_some(())
+        .ok_or(Refusal::WrapperGrammar)
+}
+
+fn duration(text: &str) -> Result<(), Refusal> {
+    let number = text.strip_suffix(['s', 'm', 'h', 'd']).unwrap_or(text);
+    number
+        .parse::<f64>()
+        .is_ok_and(|value| value.is_finite() && value >= 0.0)
+        .then_some(())
+        .ok_or(Refusal::WrapperGrammar)
+}

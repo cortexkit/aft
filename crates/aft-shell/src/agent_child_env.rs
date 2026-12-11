@@ -17,6 +17,8 @@ use crate::config::Config;
 mod launch_names;
 #[cfg(test)]
 pub(crate) use launch_names::bounded_bash_names;
+#[cfg(unix)]
+pub(crate) use launch_names::launch_locale_is_safe;
 #[doc(hidden)]
 pub use launch_names::{bash_launch_environment_names, bash_launch_locale_is_safe};
 
