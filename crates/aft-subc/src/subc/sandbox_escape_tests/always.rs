@@ -150,7 +150,7 @@ async fn sandbox_escape_always_requires_advertisement_analysis_and_a_usable_stor
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
     let identity = head(&f);
-    let gate = f.ctx.app().grant_revoke_gate();
+    let gate = f.ctx.app().grant_revoke_gate().clone();
     let db = f.ctx.db().unwrap();
     let make_card = |advertised| {
         let (first, args, _) = analyzed_plan(&f, &identity);
@@ -216,7 +216,7 @@ async fn sandbox_escape_always_resend_uses_live_member_and_never_rebuilds_after_
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
     let identity = head(&f);
-    let gate = f.ctx.app().grant_revoke_gate();
+    let gate = f.ctx.app().grant_revoke_gate().clone();
     let _running = gate.start_for_test();
     gate.drain_for_test();
     let root = identity.project_root.canonicalize().unwrap();
@@ -278,7 +278,7 @@ async fn sandbox_escape_always_two_observers_wait_for_one_save_even_when_it_fail
         let f = fixture(FakeCingulate::up());
         f.fake.state.lock().unwrap().sandbox_escape_always = true;
         let identity = head(&f);
-        let gate = f.ctx.app().grant_revoke_gate();
+        let gate = f.ctx.app().grant_revoke_gate().clone();
         let _running = gate.start_for_test();
         gate.drain_for_test();
         let worktree = add_worktree(&identity.project_root.canonicalize().unwrap());

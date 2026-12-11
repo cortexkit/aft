@@ -82,7 +82,9 @@ impl AlwaysPrograms {
             .to_str()
             .filter(|s| Self::path_is_representable(s))?
             .to_owned();
-        let programs = paths_for_offer(programs.iter())?;
+        // The wire order is the order of the strings, not of path components.
+        let mut programs = paths_for_offer(programs.iter())?;
+        programs.sort_unstable();
         let worktrees = super::host_lane_bounds::registered_worktrees(root)
             .ok()
             .and_then(|trees| paths_for_offer(trees.iter()));
@@ -91,6 +93,28 @@ impl AlwaysPrograms {
             programs,
             worktrees,
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod offer_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn sandbox_escape_program_offer_validates_path_bytes_before_sending() {
+        let programs = BTreeSet::from([PathBuf::from("/a/tool"), PathBuf::from("/a-tool")]);
+        let root = format!("/{}", "a/".repeat(511)) + "a";
+        assert_eq!(root.len(), 1024);
+        let offer = AlwaysPrograms::for_project(Path::new(&root), &programs).unwrap();
+        assert_eq!(offer.project_root, root);
+        assert_eq!(offer.programs, ["/a-tool", "/a/tool"]);
+        assert!(offer.is_valid());
+        assert!(AlwaysPrograms::for_project(Path::new(&format!("{root}a")), &programs).is_none());
+        let invalid = PathBuf::from(std::ffi::OsString::from_vec(b"/bad-\xff".to_vec()));
+        assert!(AlwaysPrograms::for_project(&invalid, &programs).is_none());
+        assert!(AlwaysPrograms::for_project(Path::new("/a"), &BTreeSet::from([invalid])).is_none());
     }
 }
 

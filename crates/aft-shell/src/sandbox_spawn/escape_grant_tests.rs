@@ -95,7 +95,7 @@ fn sandbox_escape_card_binds_task_environment_and_exact_pin_prefix() {
     let ctx = SandboxFixture::new(crate::config::Config::default());
     let principal = AuthenticatedPrincipal::FirstParty;
     let shell = Path::new("/bin/bash").canonicalize().unwrap();
-    let command = "pwd";
+    let command = "id";
     let mut environment = approved_payload_environment(&HashMap::new(), &root);
     environment.insert("PATH".into(), "/bin:/usr/bin".into());
     environment.retain(|name, _| !name.to_string_lossy().starts_with("LC_") && name != "LANG");
