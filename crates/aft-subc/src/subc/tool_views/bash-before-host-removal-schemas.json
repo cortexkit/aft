@@ -1,0 +1,144 @@
+{
+  "7a7fc45cf76278648e4272981a54bcb78f7287fd56c1c797a5993f436021923a": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "background": {
+        "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+        "type": "boolean"
+      },
+      "command": {
+        "description": "Shell command to execute. Supports pipes, redirection, and normal shell syntax.",
+        "type": "string"
+      },
+      "compressed": {
+        "description": "When true or omitted, return compressed output with noisy terminal control sequences reduced. Set to false for raw output.",
+        "type": "boolean"
+      },
+      "description": {
+        "description": "Human-readable description shown in UI (5-10 words)",
+        "type": "string"
+      },
+      "escape_sandbox": {
+        "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
+        "type": "string"
+      },
+      "pty": {
+        "description": "When true, spawn the command in a real PTY for interactive programs (python/node/bash REPLs, vim). Implies background: true automatically. Inspect with bash_status({ taskId, outputMode: \"screen\" }) and drive interactively with bash_write — its input accepts either a string OR an array like [ \"iHello\", { key: \"esc\" }, \":wq\", { key: \"enter\" } ] for atomic text+key sequences.",
+        "type": "boolean"
+      },
+      "ptyCols": {
+        "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+        "maximum": 140,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "ptyRows": {
+        "description": "PTY terminal height in rows — ignored when pty is false. Defaults to 24 when pty: true. Minimum 1, maximum 60.",
+        "maximum": 60,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "return_paths": {
+        "description": "With runon: up to 64 files to copy back from the build server after the command, as paths relative to workdir inside the project (up to 128 MiB in total). Each verified file replaces the local file at the same path; the result lists every path as returned or not returned, with the reason.",
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 64,
+        "type": "array"
+      },
+      "runon": {
+        "description": "Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add \",net\" for outbound internet (offline by default). `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). On Linux and Windows, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,16gb` or `windows,16gb` for a Rust build.",
+        "type": "string"
+      },
+      "sandbox": {
+        "const": "host",
+        "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
+        "type": "string"
+      },
+      "timeout": {
+        "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
+        "maximum": 9007199254740991,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "wait": {
+        "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
+        "type": "boolean"
+      },
+      "workdir": {
+        "description": "Working directory for command execution. Relative paths resolve through the bridge; defaults to the current tool context/project root when omitted.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "command",
+      "description"
+    ],
+    "type": "object"
+  },
+  "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "background": {
+        "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+        "type": "boolean"
+      },
+      "command": {
+        "description": "Shell command to execute. Supports pipes, redirection, and normal shell syntax.",
+        "type": "string"
+      },
+      "compressed": {
+        "description": "When true or omitted, return compressed output with noisy terminal control sequences reduced. Set to false for raw output.",
+        "type": "boolean"
+      },
+      "description": {
+        "description": "Human-readable description shown in UI (5-10 words)",
+        "type": "string"
+      },
+      "escape_sandbox": {
+        "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
+        "type": "string"
+      },
+      "pty": {
+        "description": "When true, spawn the command in a real PTY for interactive programs (python/node/bash REPLs, vim). Implies background: true automatically. Inspect with bash_status({ taskId, outputMode: \"screen\" }) and drive interactively with bash_write — its input accepts either a string OR an array like [ \"iHello\", { key: \"esc\" }, \":wq\", { key: \"enter\" } ] for atomic text+key sequences.",
+        "type": "boolean"
+      },
+      "ptyCols": {
+        "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+        "maximum": 140,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "ptyRows": {
+        "description": "PTY terminal height in rows — ignored when pty is false. Defaults to 24 when pty: true. Minimum 1, maximum 60.",
+        "maximum": 60,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "sandbox": {
+        "const": "host",
+        "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
+        "type": "string"
+      },
+      "timeout": {
+        "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
+        "maximum": 9007199254740991,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "wait": {
+        "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
+        "type": "boolean"
+      },
+      "workdir": {
+        "description": "Working directory for command execution. Relative paths resolve through the bridge; defaults to the current tool context/project root when omitted.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "command",
+      "description"
+    ],
+    "type": "object"
+  }
+}

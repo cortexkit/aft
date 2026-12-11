@@ -4,7 +4,7 @@ import type { ToolDomain } from "@opencode/plugin/effect/tool";
 import { Effect, Schema } from "effect";
 import { appendInTurnBgCompletions, hasHeldBgCompletions } from "./bg-notifications.js";
 import { sessionWarn } from "./logger.js";
-import { prepareOpenCodeArguments } from "./normalize-schemas.js";
+import { prepareOpenCodeArguments, requestsSandboxEscape } from "./normalize-schemas.js";
 import { keepAskingForUnreadableCommand } from "./permissions/unreadable.js";
 import { maybeAppendConflictsHint } from "./shared/bash-hints.js";
 import { rememberReadModel } from "./shared/read-vision.js";
@@ -153,13 +153,16 @@ export function registerV2ToolHooks(
         }),
       );
       yield* host.tool.hook("execute.before", (event) =>
-        Effect.try({
-          try: () => {
+        Effect.tryPromise({
+          try: async () => {
             const name = aftToolNameForV2Host(event.tool);
             if (!registeredTools.has(name)) return;
             event.input = prepareOpenCodeArguments(name, event.input, {
               hashlineEffective: runtime.hashlineEffective,
               sandboxEscapeAvailable: runtime.config && sandboxEscapeAvailable(runtime.config),
+              sandboxEscapeWorker:
+                requestsSandboxEscape(name, event.input) &&
+                (await resolveSubagentStatus(context, event.sessionID)) === true,
             });
           },
           // Reject before the host can strip unknown fields from the raw input.

@@ -821,13 +821,9 @@ fn requested_permission(call: &HeldCall, response: &Response) -> Option<Permissi
     let asks = response.data.get("asks")?.as_array()?;
     let mut permissions = Vec::new();
     for ask in asks {
-        if let Some(id) = ask.get("grant_id").and_then(Value::as_str) {
-            permissions.push(id.to_owned());
-        } else {
-            let ask: crate::bash_permissions::PermissionAsk =
-                serde_json::from_value(ask.clone()).ok()?;
-            permissions.extend(super::bash::permission_grants_for_retry(&[ask]));
-        }
+        let ask: crate::bash_permissions::PermissionAsk =
+            serde_json::from_value(ask.clone()).ok()?;
+        permissions.extend(super::bash::permission_grants_for_retry(&[ask]));
     }
     if permissions.is_empty() {
         return None;

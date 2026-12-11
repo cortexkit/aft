@@ -274,14 +274,14 @@ fn code(response: &Response) -> Option<&str> {
 }
 
 #[test]
-fn secret_bash_sandbox_raise_host_refuses_before_scope_or_execution() {
+fn secret_bash_sandbox_escape_refuses_before_scope_or_execution() {
     let root = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();
     let ctx = context(root.path(), storage.path());
-    ctx.update_config(|config| config.sandbox = Default::default());
+    ctx.update_config(|config| config.sandbox.profile.head = crate::config::SandboxMode::Strict);
     let vault = Vault::new(443);
     let mut req = request("echo '{{ck-secret:test}}' > must-not-run");
-    req.params["params"]["sandbox"] = json!("host");
+    req.params["params"]["escape_sandbox"] = json!("Check the fixture.");
     let reply = with_vault(vault.clone(), || crate::commands::bash::handle(&req, &ctx));
     assert_eq!(code(&reply), Some("secrets_sandbox_required"));
     assert_eq!(reply.data["message"], "This command needs the strict sandbox because it uses a vault key, but a host-escalation request would bypass the strict sandbox. No command was started.");

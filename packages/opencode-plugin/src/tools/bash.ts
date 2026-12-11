@@ -15,8 +15,8 @@ import {
   classifyBashHostFallbackError,
   coerceBoolean,
   ESCAPE_SANDBOX_DESCRIPTION,
+  ESCAPE_SANDBOX_NO_CARD,
   ESCAPE_SANDBOX_UNAVAILABLE,
-  escalationAskText,
   formatBashOutputPages,
   formatUnknownPtyExit,
   groupBashPermissionAsks,
@@ -244,7 +244,6 @@ async function withPermissionLoop(
     approve: async (asks: readonly BashPermissionAsk[]) => {
       for (const ask of groupBashPermissionAsks(asks)) {
         const permission = ask.kind === "external_directory" ? "external_directory" : "bash";
-        const escalation = ask.kind === "escalation";
         const unreadable = ask.kind === "bash" && ask.unreadable;
         const runon = params.runon !== undefined;
         if (
@@ -262,21 +261,14 @@ async function withPermissionLoop(
           runtime.hostVersion === 2 && ask.kind === "bash" && !unreadable ? "aftReason" : "reason";
         const request = {
           permission,
-          patterns: escalation ? [escalationAskText(ask)] : (ask.patterns ?? []),
-          always: escalation ? [] : (ask.always ?? []),
-          metadata: escalation
-            ? {
-                command: ask.command ?? "",
-                cwd: ask.cwd ?? "",
-                grant_id: ask.grant_id ?? "",
-                unsandboxed: true,
-              }
-            : {
-                ...(ask.reason ? { [reasonKey]: ask.reason } : {}),
-                ...(unreadable && runtime.hostVersion === 2
-                  ? { input: { command: params.command } }
-                  : {}),
-              },
+          patterns: ask.patterns ?? [],
+          always: ask.always ?? [],
+          metadata: {
+            ...(ask.reason ? { [reasonKey]: ask.reason } : {}),
+            ...(unreadable && runtime.hostVersion === 2
+              ? { input: { command: params.command } }
+              : {}),
+          },
         };
         await runAsk(runtime.ask(unreadable ? tagUnreadableCommand(request, runon) : request));
       }
@@ -296,21 +288,16 @@ function ptyDriveParamSentence(statusRegistered: boolean, writeRegistered: boole
   return "";
 }
 
-/**
- * Whether the native bash sandbox is on for this configuration. The `sandbox`
- * argument only asks to leave that sandbox for one command, so it is offered
- * only when there is a sandbox to leave.
- */
-export function nativeSandboxEnabled(config: PluginContext["config"]): boolean {
-  return process.platform !== "win32" && sandboxConfigured(config);
-}
-
 function sandboxConfigured(config: PluginContext["config"]): boolean {
   return config.sandbox?.profile?.head !== undefined && config.sandbox.profile.head !== "off";
 }
 
 export function sandboxEscapeAvailable(config: PluginContext["config"]): boolean {
-  return nativeSandboxEnabled(config) && Boolean(config.subc?.connection_file?.trim());
+  return (
+    (process.platform === "darwin" || process.platform === "linux") &&
+    sandboxConfigured(config) &&
+    Boolean(config.subc?.connection_file?.trim())
+  );
 }
 
 export function createBashTool(
@@ -329,29 +316,17 @@ export function createBashTool(
   // Each optional argument exists only while the feature it controls is on, so
   // a model is never offered a knob that does nothing: `wait`, `background` and
   // the PTY arguments need `bash.background`, `compressed` needs
-  // `bash.compress`, and `sandbox` needs a non-Off head sandbox. In a live
-  // session, `escape_sandbox` also needs a daemon to file the approval card.
+  // `bash.compress`. In a live session, `escape_sandbox` needs a non-Off
+  // head sandbox and a daemon to file the approval card.
   // These keys are fixed when the tool is built. A stale escape request is
   // refused rather than running the command normally.
   const waitArg = initialBashCfg.background
     ? { wait: z.boolean().optional().describe(BASH_WAIT_DESCRIPTION) }
     : {};
-  const sandboxEnabled =
-    schemaKind === "runner" ? sandboxConfigured(ctx.config) : nativeSandboxEnabled(ctx.config);
   const escapeOffered =
-    schemaKind === "runner" ? sandboxEnabled : sandboxEscapeAvailable(ctx.config);
+    schemaKind === "runner" || sandboxEscapeAvailable(ctx.config);
   const escapeArg = escapeOffered
     ? { escape_sandbox: z.string().optional().describe(ESCAPE_SANDBOX_DESCRIPTION) }
-    : {};
-  const sandboxArg = sandboxEnabled
-    ? {
-        sandbox: z
-          .literal("host")
-          .optional()
-          .describe(
-            "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-          ),
-      }
     : {};
   const compressedArg = initialBashCfg.compress
     ? {
@@ -415,7 +390,6 @@ export function createBashTool(
     description: z.string().describe(BASH_DESCRIPTION),
     ...escapeArg,
     ...waitArg,
-    ...sandboxArg,
     ...backgroundFlagArg,
     ...compressedArg,
     ...ptyArgs,
@@ -459,11 +433,13 @@ export function createBashTool(
       }).args;
     },
     execute: async (args, context) => {
-      if (
-        args.escape_sandbox !== undefined &&
-        (!escapeOffered || !sandboxEscapeAvailable(ctx.config))
-      ) {
-        throw new Error(ESCAPE_SANDBOX_UNAVAILABLE);
+      if (args.escape_sandbox !== undefined) {
+        if (await resolveIsSubagent(ctx.client, context.sessionID, context.directory)) {
+          throw new Error(ESCAPE_SANDBOX_NO_CARD);
+        }
+        if (!escapeOffered || !sandboxEscapeAvailable(ctx.config)) {
+          throw new Error(ESCAPE_SANDBOX_UNAVAILABLE);
+        }
       }
       const bashCfg = resolveBashConfig(ctx.config);
       const startedEpoch = v2StopEpoch(ctx.client, context.sessionID);
@@ -598,7 +574,6 @@ export function createBashTool(
             foreground_orchestrate: true,
             block_to_completion: blockToCompletion,
             wait: requestedWait,
-            sandbox: args.sandbox,
             escape_sandbox: args.escape_sandbox,
             ...(runon !== undefined ? { runon } : {}),
             ...(returnPaths !== undefined ? { return_paths: returnPaths } : {}),

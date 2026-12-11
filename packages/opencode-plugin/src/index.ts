@@ -57,7 +57,7 @@ import {
 } from "./configure-warnings.js";
 import { createAutoUpdateCheckerHook } from "./hooks/auto-update-checker/index.js";
 import { bridgeLogger, error, log, warn } from "./logger.js";
-import { prepareOpenCodeArguments } from "./normalize-schemas.js";
+import { prepareOpenCodeArguments, requestsSandboxEscape } from "./normalize-schemas.js";
 import {
   cleanupWarnings,
   type NotificationOptions,
@@ -90,6 +90,7 @@ import { registerShutdownCleanup, schedulePassiveTimer } from "./shutdown-hooks.
 import { instrumentToolMap } from "./tool-perf.js";
 import { buildAftToolDefinitions, openCodeHashlineEffective } from "./tool-registration.js";
 import { sandboxEscapeAvailable } from "./tools/bash.js";
+import { resolveIsSubagent } from "./shared/subagent-detect.js";
 import type { PluginContext } from "./types.js";
 import { appendHintsToSystem, buildHintsForRegisteredTools } from "./workflow-hints.js";
 
@@ -968,11 +969,14 @@ async function initializePluginForDirectory(input: Parameters<Plugin>[0]) {
     ) => {
       // Prepare raw arguments before the host schema can strip retired path
       // spellings or a stale escape request.
+      const localTool = registeredTools.has(toolInput.tool);
       output.args = prepareOpenCodeArguments(toolInput.tool, output.args, {
         hashlineEffective: ctx.hashlineEffective,
-        sandboxEscapeAvailable: registeredTools.has(toolInput.tool)
-          ? sandboxEscapeAvailable(ctx.config)
-          : undefined,
+        sandboxEscapeAvailable: localTool ? sandboxEscapeAvailable(ctx.config) : undefined,
+        sandboxEscapeWorker:
+          localTool &&
+          requestsSandboxEscape(toolInput.tool, output.args) &&
+          (await resolveIsSubagent(input.client, toolInput.sessionID, input.directory)),
       });
     },
     "command.execute.before": async (

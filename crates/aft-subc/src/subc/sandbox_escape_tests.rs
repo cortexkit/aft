@@ -23,6 +23,120 @@ fn head(f: &Fixture) -> RouteIdentity {
 }
 
 #[cfg(unix)]
+fn escape_worker(f: &Fixture) -> RouteIdentity {
+    let root = f.ctx.config().project_root.clone().unwrap();
+    let mut stamp = stamp("escape-worker", "worker", Some("escape-head"));
+    stamp.attributes.on_behalf_of_agent = Some("agent-escape".into());
+    let worker = identity(&root, Some(stamp));
+    access_grants::register(&worker, &f.ctx).unwrap();
+    assert!(access_grants::alfonso_worker(&worker));
+    worker
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_worker_files_with_its_own_scope_and_runs_once_outside_the_sandbox() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    head(&f);
+    let worker = escape_worker(&f);
+    let blocked = f.dir.path().join("blocked-fixture");
+    let marker = worker.project_root.join("worker-escaped");
+    std::fs::write(&blocked, "worker escape output\n").unwrap();
+    f.ctx.update_config(|config| {
+        config.sandbox.profile.head = SandboxMode::Off;
+        config.sandbox.profile.worker = SandboxMode::Strict;
+        config.sandbox.read_deny = vec![blocked.clone()];
+        config.bash_permissions = false;
+        config.experimental_bash_background = true;
+    });
+    f.ctx.bash_background().set_db_pool(f.ctx.db().unwrap());
+    let command = format!("/bin/cat '{}' >> '{}'", blocked.display(), marker.display());
+    let arguments = json!({"command":command, "escape_sandbox":"Read the blocked fixture once.", "background":true});
+    assert!(
+        escape::preflight_response(&f.executor, &worker, "worker-escape", &arguments).is_none()
+    );
+    let (mut complete, _touch) = submit_scoped_bash(&f, &worker, "worker-escape", arguments);
+    let card = tokio::select! {
+        card = wait_for_request(&f.fake) => card,
+        done = complete.recv() => panic!("worker escape returned before filing: {:?}", done.as_ref().map(|done| done.response_for_test())),
+    };
+    assert_eq!(
+        f.fake.state.lock().unwrap().filing_scopes,
+        [selector(worker.scope.as_ref().unwrap())]
+    );
+    assert_eq!(card["sandbox_escape"]["escapes_level"], "strict");
+    assert_eq!(card["sandbox_escape"]["command"], command);
+    assert!(
+        !marker.exists(),
+        "worker command ran before the card was answered"
+    );
+    f.fake.answer(
+        card["sandbox_escape"]["call_key"].as_str().unwrap(),
+        answer(&card, "answered", Some("run_once")),
+    );
+    let done = tokio::time::timeout(Duration::from_secs(10), complete.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        done.response_for_test().success,
+        "{:?}",
+        done.response_for_test()
+    );
+    let terminal = wait_task(&f, &worker, done.response_for_test()).await;
+    assert_eq!(terminal.exit_code, Some(0), "{terminal:?}");
+    assert_eq!(
+        std::fs::read_to_string(marker).unwrap(),
+        "worker escape output\n"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_catalog_uses_the_stamped_sessions_own_level() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    let head = head(&f);
+    let worker = escape_worker(&f);
+    let schema = |identity| {
+        let reply = super::super::remote_policy::catalog(json!({}), identity, &f.ctx).unwrap();
+        reply["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "bash")
+            .unwrap()["input_schema"]["properties"]
+            .clone()
+    };
+    f.ctx.update_config(|config| {
+        config.sandbox.profile.head = SandboxMode::Off;
+        config.sandbox.profile.worker = SandboxMode::Strict;
+    });
+    let worker_schema = schema(&worker);
+    assert!(schema(&head).get("escape_sandbox").is_none());
+    assert_eq!(worker_schema["escape_sandbox"]["type"], "string");
+    assert!(worker_schema.get("sandbox").is_none());
+    f.ctx.update_config(|config| {
+        config.sandbox.profile.head = SandboxMode::Strict;
+        config.sandbox.profile.worker = SandboxMode::Off;
+    });
+    assert_eq!(schema(&head)["escape_sandbox"]["type"], "string");
+    assert!(schema(&worker).get("escape_sandbox").is_none());
+    let refusal = escape::preflight_response(
+        &f.executor,
+        &worker,
+        "stale-worker-escape",
+        &json!({"command":"true","escape_sandbox":"Check the fixture."}),
+    )
+    .unwrap();
+    assert_eq!(
+        refusal.data["message"],
+        aft_engine::sandbox_spawn::sandbox_escape::UNAVAILABLE
+    );
+}
+
+#[cfg(unix)]
 fn request_plan(request_id: &str, command: &str, cwd: &Path) -> (Response, Value) {
     let arguments = json!({
         "command": command,
@@ -323,10 +437,10 @@ async fn sandbox_escape_keyed_head_without_run_owner_files_card() {
     .unwrap();
 }
 
-/// Submit a top-level head's bash call through the subc deferred path, with the
+/// Submit a session's bash call through the subc deferred path, with the
 /// real bash handler as the dispatch, and return the call's completion channel.
 #[cfg(unix)]
-fn submit_head_bash(
+fn submit_scoped_bash(
     f: &Fixture,
     identity: &RouteIdentity,
     request_id: &str,
@@ -339,6 +453,7 @@ fn submit_head_bash(
 
     let (done, completed) = mpsc::channel(2);
     let (touch, touched) = mpsc::channel(2);
+    let worker = access_grants::alfonso_worker(identity);
     let _identity = super::super::secret_consent::SecretIdentityGuard::install(identity.clone());
     bash::submit_deferred_bash(
         false,
@@ -378,9 +493,9 @@ fn submit_head_bash(
         None,
         None,
         None,
-        false,
-        false,
-        false,
+        worker,
+        worker,
+        worker,
         false,
         remote_policy::RemoteSource::None,
         Instant::now(),
@@ -412,7 +527,7 @@ async fn sandbox_escape_head_scanner_asks_before_the_card_and_keeps_its_approval
     });
 
     let (mut completed, _touched) =
-        submit_head_bash(&f, &identity, "head-scanner-escape", arguments.clone());
+        submit_scoped_bash(&f, &identity, "head-scanner-escape", arguments.clone());
     let first = tokio::select! {
         done = completed.recv() => done.expect("first head reply"),
         card = wait_for_request(&f.fake) => {
@@ -452,7 +567,7 @@ async fn sandbox_escape_head_scanner_asks_before_the_card_and_keeps_its_approval
     let mut retry = arguments;
     retry["permissions_granted"] = json!(grants);
     let (mut completed, _touched) =
-        submit_head_bash(&f, &identity, "head-scanner-escape-retry", retry);
+        submit_scoped_bash(&f, &identity, "head-scanner-escape-retry", retry);
     let card = tokio::select! {
         card = wait_for_request(&f.fake) => card,
         done = completed.recv() => panic!(
@@ -797,13 +912,14 @@ async fn sandbox_escape_inapplicable_calls_are_refused_before_filing() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
     let head = head(&f);
+    let unstamped = identity(&head.project_root, None);
     let long = "x".repeat(2_001);
     let long_reason = "y".repeat(161);
     let cases = [
         (
-            &f.worker,
+            &unstamped,
             json!({"command":"pwd", "escape_sandbox":"worker request"}),
-            aft_engine::sandbox_spawn::sandbox_escape::HEAD_ONLY,
+            "Sandbox escape needs the person's approval, but this session can't show an approval card. The command did not run.",
         ),
         (
             &head,

@@ -20,12 +20,6 @@ const DEFAULT_PTY_COLS: u16 = 80;
 const MAX_PTY_ROWS: u16 = 60;
 const MAX_PTY_COLS: u16 = 140;
 
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum BashSandbox {
-    Host,
-}
-
 #[derive(Debug, Deserialize)]
 struct BashParams {
     command: String,
@@ -49,8 +43,6 @@ struct BashParams {
     notify_on_completion: bool,
     #[serde(default = "default_compressed")]
     compressed: bool,
-    #[serde(default)]
-    sandbox: Option<BashSandbox>,
     #[serde(default)]
     escape_sandbox: Option<String>,
     #[serde(default)]
@@ -143,11 +135,11 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
                 aft_engine::sandbox_spawn::sandbox_escape::LOCAL_ONLY,
             );
         }
-        if crate::sandbox_spawn::worker_jail_active() {
+        if req.worker_session() && !crate::sandbox_spawn::worker_jail_active() {
             return Response::error(
                 &req.id,
                 aft_engine::sandbox_spawn::sandbox_escape::REFUSED_CODE,
-                aft_engine::sandbox_spawn::sandbox_escape::HEAD_ONLY,
+                aft_engine::sandbox_spawn::sandbox_escape::NO_CARD,
             );
         }
         if !cfg!(any(target_os = "macos", target_os = "linux"))
@@ -166,7 +158,7 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
         );
     }
     if let Some(requirement) = sandbox_requirement {
-        let tier = if params.sandbox.is_some() || params.escape_sandbox.is_some() {
+        let tier = if params.escape_sandbox.is_some() {
             crate::sandbox_spawn::RequestedSandboxTier::Host
         } else {
             crate::sandbox_spawn::RequestedSandboxTier::Native
@@ -307,7 +299,6 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
             runon,
             params.pty,
             params.shell.is_powershell(),
-            matches!(params.sandbox, Some(BashSandbox::Host)),
         ) {
             Ok(launch) => Some(launch),
             Err(message) => {
@@ -440,22 +431,12 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
         .clone()
         .unwrap_or_else(|| default_workdir(ctx));
     crate::bash_background::enter_runon_phase("permission_preflight");
-    let host_requested =
-        matches!(params.sandbox, Some(BashSandbox::Host)) || params.escape_sandbox.is_some();
+    let host_requested = params.escape_sandbox.is_some();
     if host_requested && !crate::sandbox_spawn::principal_is_first_party(&principal) {
         return Response::error(
             &req.id,
             "sandbox_escalation_denied",
             "sandbox host escalation is unavailable to untrusted principals",
-        );
-    }
-    // A jailed worker has no host prompt to approve an escalation with, and its
-    // shells never leave the sandbox, so refuse before minting a grant.
-    if host_requested && crate::sandbox_spawn::worker_jail_active() {
-        return Response::error(
-            &req.id,
-            "sandbox_escalation_denied",
-            "sandbox host escalation is unavailable to worker shells, which always run in the native sandbox",
         );
     }
     if host_requested && crate::bash_background::worker_preset_active() {
@@ -480,7 +461,11 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
     #[cfg(not(unix))]
     let host_provider_failure: Option<String> = None;
     #[cfg(unix)]
-    if host_requested && crate::sandbox_spawn::sandbox_required(ctx) {
+    if let Some(reason) = params
+        .escape_sandbox
+        .clone()
+        .filter(|_| crate::sandbox_spawn::sandbox_required(ctx))
+    {
         let configured_root = ctx
             .config()
             .project_root
@@ -547,23 +532,19 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
             // shell scanner still checks that rerun. Ask the scanner's
             // questions first, so the caller answers them before the person
             // is asked to approve the escape.
-            if params.escape_sandbox.is_some() {
-                let asks = scanner_permission_asks(
-                    &params,
-                    ctx,
-                    analysis_command,
-                    analysis_workdir,
-                    req.session(),
-                    false,
-                    // The approved escape reruns on the host, whose launch
-                    // environment AFT doesn't fill, as a host request does.
-                    None,
-                    crate::agent_child_env::bash_launch_locale_is_safe(None),
-                    may_use_cdpath,
-                );
-                if !permissions_granted_cover(&asks, &params.permissions_granted) {
-                    return scanner_permission_required(&req.id, asks);
-                }
+            let asks = scanner_permission_asks(
+                &params,
+                ctx,
+                analysis_command,
+                analysis_workdir,
+                req.session(),
+                false,
+                None,
+                crate::agent_child_env::bash_launch_locale_is_safe(None),
+                may_use_cdpath,
+            );
+            if !permissions_granted_cover(&asks, &params.permissions_granted) {
+                return scanner_permission_required(&req.id, asks);
             }
             let mut snapshot = None;
             if ctx.config().shell.env_provider.is_some() {
@@ -614,11 +595,10 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
                     return Response::error(&req.id, "sandbox_escalation_denied", error);
                 }
             };
-            if params.escape_sandbox.is_some()
-                && crate::sandbox_spawn::sandbox_escape::retain_host_escalation_for_escape(
-                    ctx, &grant_id,
-                )
-                .is_err()
+            if crate::sandbox_spawn::sandbox_escape::retain_host_escalation_for_escape(
+                ctx, &grant_id,
+            )
+            .is_err()
             {
                 return Response::error(
                     &req.id,
@@ -629,37 +609,21 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
             if let Some(snapshot) = snapshot {
                 crate::sandbox_spawn::save_provider_approval(ctx, &grant_id, snapshot);
             }
-            return if let Some(reason) = params.escape_sandbox.clone() {
-                let plan = aft_engine::sandbox_spawn::sandbox_escape::EscapePlan {
-                    grant_id,
-                    command: params.command.clone(),
-                    cwd,
-                    shell: shell_path,
-                    escapes_level: crate::sandbox_spawn::effective_sandbox_mode(ctx, &principal),
-                    background: params.background || params.pty,
-                    reason,
-                };
-                Response::error_with_data(
-                    &req.id,
-                    aft_engine::sandbox_spawn::sandbox_escape::REQUIRED_CODE,
-                    aft_engine::sandbox_spawn::sandbox_escape::APPROVAL_REQUIRED,
-                    json!({"sandbox_escape": plan}),
-                )
-            } else {
-                Response::error_with_data(
-                    &req.id,
-                    ERROR_PERMISSION_REQUIRED,
-                    "bash command requires host escalation approval",
-                    json!({
-                        "asks": [{
-                            "kind": "escalation",
-                            "command": params.command,
-                            "cwd": cwd,
-                            "grant_id": grant_id,
-                        }]
-                    }),
-                )
+            let plan = aft_engine::sandbox_spawn::sandbox_escape::EscapePlan {
+                grant_id,
+                command: params.command.clone(),
+                cwd,
+                shell: shell_path,
+                escapes_level: crate::sandbox_spawn::effective_sandbox_mode(ctx, &principal),
+                background: params.background || params.pty,
+                reason,
             };
+            return Response::error_with_data(
+                &req.id,
+                aft_engine::sandbox_spawn::sandbox_escape::REQUIRED_CODE,
+                aft_engine::sandbox_spawn::sandbox_escape::APPROVAL_REQUIRED,
+                json!({"sandbox_escape": plan}),
+            );
         }
     }
     if params.escape_sandbox.is_some() && host_escalation.is_none() {
@@ -3497,7 +3461,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn host_request_returns_exact_escalation_ask_and_untrusted_request_is_denied() {
+    fn sandbox_escape_binds_the_exact_command_and_refuses_untrusted_requests() {
         let project = tempfile::tempdir().unwrap();
         let storage = tempfile::tempdir().unwrap();
         let ctx = spawn_test_context(project.path(), storage.path());
@@ -3506,7 +3470,7 @@ mod tests {
         });
         crate::sandbox_spawn::install_sandbox_spawn_test_seam(project.path().to_path_buf());
         let mut request = spawn_test_request("host-ask", "printf 'exact  value'", false);
-        request.params["params"]["sandbox"] = json!("host");
+        request.params["params"]["escape_sandbox"] = json!("Check the fixture.");
 
         let response = handle(&request, &ctx);
         assert!(!response.success);
@@ -3515,10 +3479,9 @@ mod tests {
                 .data
                 .get("code")
                 .and_then(serde_json::Value::as_str),
-            Some(ERROR_PERMISSION_REQUIRED)
+            Some(crate::sandbox_spawn::sandbox_escape::REQUIRED_CODE)
         );
-        let ask = &response.data["asks"][0];
-        assert_eq!(ask["kind"], "escalation");
+        let ask = &response.data["sandbox_escape"];
         assert_eq!(ask["command"], "printf 'exact  value'");
         let canonical_project = project.path().canonicalize().unwrap();
         assert_eq!(ask["cwd"].as_str(), canonical_project.to_str());
@@ -3526,7 +3489,7 @@ mod tests {
         assert!(grant_id.starts_with("esc_"));
 
         let mut changed = spawn_test_request("host-changed", "printf 'exact  valuE'", false);
-        changed.params["params"]["sandbox"] = json!("host");
+        changed.params["params"]["escape_sandbox"] = json!("Check the fixture.");
         changed.params["params"]["permissions_granted"] = json!([grant_id]);
         let changed_response = handle(&changed, &ctx);
         assert!(!changed_response.success);
@@ -3538,7 +3501,7 @@ mod tests {
         );
 
         let mut approved = spawn_test_request("host-approved", "printf 'exact  value'", false);
-        approved.params["params"]["sandbox"] = json!("host");
+        approved.params["params"]["escape_sandbox"] = json!("Check the fixture.");
         approved.params["params"]["permissions_granted"] = json!([grant_id]);
         let invalidated_response = handle(&approved, &ctx);
         assert!(!invalidated_response.success);
@@ -3550,8 +3513,11 @@ mod tests {
             .remove("permissions_granted");
         let remint_response = handle(&approved, &ctx);
         assert!(!remint_response.success);
-        assert_eq!(remint_response.data["code"], ERROR_PERMISSION_REQUIRED);
-        let fresh_grant = remint_response.data["asks"][0]["grant_id"]
+        assert_eq!(
+            remint_response.data["code"],
+            crate::sandbox_spawn::sandbox_escape::REQUIRED_CODE
+        );
+        let fresh_grant = remint_response.data["sandbox_escape"]["grant_id"]
             .as_str()
             .unwrap()
             .to_string();

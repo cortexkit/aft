@@ -694,9 +694,9 @@ async fn remote_edit_and_scope_end_enforce_attributed_authority() {
             ),
             (
                 782,
-                json!({"command":"exit 9", "sandbox":"host"}),
+                json!({"command":"exit 9", "escape_sandbox":"read a fixture"}),
                 "remote_tool_not_available",
-                "'sandbox' isn't available for shells on another computer.",
+                "'escape_sandbox' isn't available for shells on another computer.",
             ),
         ] {
             let error = refusal(peer.call(4, corr, tool("bash", args, corr)).await, code);

@@ -128,6 +128,7 @@ pub mod remote;
 pub mod remote_shell_guard;
 
 mod requirement;
+use requirement::worker_jail_refusal;
 
 #[cfg(unix)]
 mod settings_grants;
@@ -218,6 +219,7 @@ struct EscalationGrant {
     digest: blake3::Hash,
     expires_at: Instant,
     consumed: bool,
+    for_escape_card: bool,
     /// The grant was used up by a refused consume attempt, so its payload
     /// bundle was never handed to a task.
     refused: bool,
@@ -930,16 +932,6 @@ pub fn sandbox_required(ctx: &dyn SandboxHost) -> bool {
         || (cfg!(unix) && worker_jail_active())
 }
 
-fn worker_jail_refusal(reason: &str) -> SpawnPlan {
-    SpawnPlan::Refused {
-        code: "sandbox_unavailable",
-        message: format!(
-            "worker shells must run in the native sandbox, which cannot be enforced here: {reason}"
-        ),
-        mismatch_class: None,
-    }
-}
-
 /// Current dispatch principal. Standalone requests are first-party by construction.
 
 pub fn current_authenticated_principal() -> AuthenticatedPrincipal {
@@ -1042,6 +1034,7 @@ fn mint_host_escalation_grant_at(
         digest: prepared.0.digest,
         expires_at: now + ESCALATION_GRANT_TTL,
         consumed: false,
+        for_escape_card: false,
         refused: false,
         payload_reclaimed: false,
         session_dir: prepared.0.paths.session_dir.clone(),
@@ -1075,6 +1068,9 @@ fn check_escalation_grant(
     let Some(grant) = store.grants.get_mut(&attempt.grant_id) else {
         return Err(EscalationRefusal::DigestMismatch);
     };
+    if worker_jail_active() && !grant.for_escape_card {
+        return Err(EscalationRefusal::WrongPrincipal);
+    }
     if grant.consumed {
         return Err(EscalationRefusal::Consumed);
     }
@@ -1660,9 +1656,11 @@ fn resolve_sandbox_spawn_with_mode(
     }
 
     if mode != SandboxMode::Off && (worker_jail_active() || !principal_is_first_party(principal)) {
-        // A jailed worker never runs unconfined: neither an unsandboxed tier
-        // nor a host escalation, nor a principal the native launcher refuses.
-        if requested_tier != RequestedSandboxTier::Native {
+        // A worker can leave the sandbox only with a one-shot escape card grant.
+        // The host tier still verifies that grant before returning a spawn plan.
+        let escape_attempt =
+            requested_tier == RequestedSandboxTier::Host && host_escalation.is_some();
+        if requested_tier != RequestedSandboxTier::Native && !escape_attempt {
             return worker_jail_refusal("the command asked to leave the sandbox");
         }
         if !cfg!(unix) {

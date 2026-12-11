@@ -11,7 +11,7 @@ pub const DECLINED_CODE: &str = "sandbox_escape_declined";
 pub const EXPIRED_CODE: &str = "sandbox_escape_expired";
 pub const WITHDRAWN_CODE: &str = "sandbox_escape_withdrawn";
 
-pub const HEAD_ONLY: &str = "Sandbox escape is available only to a head agent.";
+pub const NO_CARD: &str = "Sandbox escape needs the person's approval, but this session can't show an approval card. The command did not run.";
 pub const LOCAL_ONLY: &str = "Sandbox escape is local only; remove `runon`.";
 pub const COMMAND_INVALID: &str =
     "Sandbox escape needs a nonblank command of at most 2,000 characters.";
@@ -40,6 +40,7 @@ pub fn retain_host_escalation_for_escape(
         .get_mut(grant_id)
         .ok_or_else(|| "sandbox escape grant is unavailable".to_string())?;
     grant.expires_at = Instant::now() + Duration::from_millis(EXPIRES_IN_MS + 10_000);
+    grant.for_escape_card = true;
     Ok(())
 }
 

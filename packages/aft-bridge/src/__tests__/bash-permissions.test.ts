@@ -329,29 +329,6 @@ test("permission loop reports a later refusal with only the newly asked parts", 
   expect(approvals).toBe(2);
 });
 
-test("permission loop describes refused escalation with its command and working directory", async () => {
-  await expect(
-    withBashPermissionLoop({
-      request: async () => ({
-        ...required,
-        asks: [
-          {
-            kind: "escalation",
-            command: "mkdir -p x && rm -rf x",
-            cwd: "/workspace",
-            grant_id: "host-escalation",
-          },
-        ],
-      }),
-      approve: async () => {
-        throw new Error("Permission denied: host");
-      },
-    }),
-  ).rejects.toThrow(
-    "Permission denied for this shell command: one or more of these parts was denied: `mkdir -p x && rm -rf x @ /workspace` (Permission denied: host). The parts are checked together, so one denied part denies the whole command; run the allowed parts in a separate call.",
-  );
-});
-
 test.each([
   new Error(),
   undefined,

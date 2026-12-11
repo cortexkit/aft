@@ -22,7 +22,7 @@ load. A tool named in `disabled_tools` is not registered, whatever its feature s
 | `wait` | `bash.background` | ignored: the call is sent with `wait: false`, so it never errors and never becomes detachable into a background task |
 | `background` | `bash.background` | ignored (already the case) |
 | `pty`, `ptyRows`, `ptyCols` | `bash.background` | ignored (already the case) |
-| `sandbox` | `sandbox.enabled` | forwarded as before; the engine acts on `sandbox: "host"` only while the sandbox is enabled |
+| `escape_sandbox` | the plugin has a daemon connection and its head uses a sandbox on macOS or Linux; omitted in known delegated Pi processes | refused if the session lacks a sandbox or cannot show an approval card |
 
 With background off, a stale `wait: true` together with `background: true` or `pty: true`
 used to fail the wait/background contradiction check. Those checks now only run while
@@ -80,14 +80,11 @@ Both plugins refuse `pty: true` in a subagent (Pi: worker) session only when
 With the default (true) a subagent can start a PTY task and drive it with `bash_write` and
 `bash_status` like a primary session.
 
-## Module catalog (`crates/aft/src/subc_tool_schemas.json`)
+## Module catalog (`crates/aft-subc/src/subc_tool_schemas.json`)
 
-The catalog is compiled into the binary and serves every project a subc consumer binds, so it
-is one contract rather than a per-project surface. It is generated with compression,
-background and the sandbox all on and every tool registered, because a consumer working in a
-project that enables a feature must be able to see it. It has no `bash_watch`, and its `bash`
-and `bash_status` descriptions do not mention one. Its `pty` description no longer says
-"Unavailable in subagent sessions".
+The schema templates are compiled into the binary. Session catalogs offer `escape_sandbox`
+only on macOS and Linux to stamped heads and workers whose shell uses a sandbox and whose
+route can file an approval card. The module manifest has no session and does not offer it.
 
 ## Not covered here
 

@@ -34,6 +34,9 @@ pub(super) use catalog_contract::{
     describe_with_overrides, validate_catalog_request, validate_catalog_request_with_default,
 };
 mod catalog_guides;
+mod offered_schemas;
+pub(super) use offered_schemas::tools_for_session;
+use offered_schemas::tools_for_session_with_escape;
 mod guidance;
 mod ledger_admission;
 mod ledger_stop;
@@ -317,7 +320,8 @@ pub(crate) const READER_TOOLS: &[&str] = &[
 /// The settings a runner head's catalog follows, so it is offered what an
 /// OpenCode plugin head on the same settings registers. They are read from the
 /// project's resolved configuration when the catalog is fetched, and change
-/// nothing in a catalog whose request names no model.
+/// nothing in a catalog whose request names no model, except for sandbox
+/// escape, which follows the session's shell even without a model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HeadSettings {
     /// `bash.background`: the plugin registers `bash_watch` only while it is on.
@@ -328,6 +332,7 @@ pub(crate) struct HeadSettings {
     /// `bash.rewrite`: rewritten `cat`/`head`/`tail` commands mint hashline
     /// tags too, so the hashline wording names them only while it is on.
     pub(crate) bash_rewrite: bool,
+    pub(crate) escape_sandbox: bool,
 }
 
 impl HeadSettings {
@@ -336,6 +341,7 @@ impl HeadSettings {
             background_bash: config.experimental_bash_background,
             hashline: config.hashline_enabled,
             bash_rewrite: config.experimental_bash_rewrite,
+            escape_sandbox: false,
         }
     }
 }
@@ -345,37 +351,6 @@ impl HeadSettings {
 /// were), so they are listed apart from [`METADATA`].
 pub(super) const PRESET_ONLY_METADATA: &[(&str, &str, bool)] =
     &[("bash_watch", "shell.exec/v1", false)];
-
-/// The catalog entries `preset` serves, in manifest order, with a worker-only
-/// tool placed after the head tool it accompanies.
-///
-/// A session that may run commands on the remote runner (`runon`) also sees
-/// bash's `runon` argument; no other session does. Likewise only a session
-/// whose `revision_reads` is on sees the `ref` argument of read, outline and
-/// zoom.
-pub(super) fn tools_for_session(
-    preset: CatalogPreset,
-    disabled: &[String],
-    powershell_available: bool,
-    runon: bool,
-    revision_reads: bool,
-) -> Vec<CatalogTool> {
-    served_tools(preset)
-        .iter()
-        .filter(|tool| powershell_available || tool.catalog.name != "powershell")
-        .filter(|tool| crate::tool_gate::catalog_keeps(&tool.catalog.name, disabled))
-        .filter(|tool| {
-            tool.catalog.name != "bash_watch" || crate::tool_gate::catalog_keeps("bash", disabled)
-        })
-        .map(
-            |tool| match (&tool.with_runon, runon, &tool.with_ref, revision_reads) {
-                (Some(with_runon), true, _, _) => with_runon.clone(),
-                (_, _, Some(with_ref), true) => with_ref.clone(),
-                _ => tool.catalog.clone(),
-            },
-        )
-        .collect()
-}
 
 // Schemas and semantics are embedded in the executable. Host availability and
 // disabled-tool policy select from this immutable catalog; they do not change
@@ -391,6 +366,9 @@ struct ServedTool {
     /// Admission validates those calls against it, and the command refuses
     /// `ref` by name when the setting is off.
     with_ref: Option<CatalogTool>,
+    /// Local and remote bash catalogs for sessions that cannot escape. The
+    /// validator still accepts escape so a stale caller gets the usual refusal.
+    without_escape: Option<(CatalogTool, Option<CatalogTool>)>,
     /// Filled by module preparation, not by catalog discovery. Metadata only
     /// needs schemas and digests; compiling call validators can be much slower.
     validator: OnceLock<jsonschema::Validator>,
@@ -401,11 +379,26 @@ static SERVED_TOOLS: [OnceLock<Vec<ServedTool>>; 3] = [const { OnceLock::new() }
 fn build_served_tools(preset: CatalogPreset) -> Vec<ServedTool> {
     build_tools(preset)
         .into_iter()
-        .map(|(catalog, with_runon, with_ref)| ServedTool {
-            catalog,
-            with_runon,
-            with_ref,
-            validator: OnceLock::new(),
+        .map(|(catalog, with_runon, with_ref)| {
+            let without_escape = (catalog.name == "bash").then(|| {
+                let hide = |tool: &CatalogTool| {
+                    let mut tool = tool.clone();
+                    tool.input_schema["properties"]
+                        .as_object_mut()
+                        .expect("bash schema has properties")
+                        .remove("escape_sandbox");
+                    tool.schema_digest = schema_digest(&tool.input_schema).expect("bash schema");
+                    tool
+                };
+                (hide(&catalog), with_runon.as_ref().map(hide))
+            });
+            ServedTool {
+                catalog,
+                with_runon,
+                with_ref,
+                without_escape,
+                validator: OnceLock::new(),
+            }
         })
         .collect()
 }
@@ -511,7 +504,12 @@ fn build_tools(preset: CatalogPreset) -> Vec<ServedVariants> {
         // tool set, so it starts from the full text and renders it for that set.
         .map(|tool| {
             let description = manifest::tool_description(&tool.name);
-            (tool.name, tool.schema, description)
+            let schema = if tool.name == "bash" {
+                manifest::catalog_tool_schema(&tool.name)
+            } else {
+                tool.schema
+            };
+            (tool.name, schema, description)
         })
         .collect();
     match preset {
@@ -634,6 +632,7 @@ static RUNNER_HEAD_TOOLS: LazyLock<RunnerHeadTools> = LazyLock::new(|| {
         catalog,
         with_runon: None,
         with_ref: None,
+        without_escape: None,
         validator: OnceLock::new(),
     };
     let (schema, description) = manifest::preset_tool(CatalogPreset::Head.name(), "bash_watch")
@@ -728,6 +727,7 @@ impl HeadSettings {
         background_bash: true,
         hashline: false,
         bash_rewrite: true,
+        escape_sandbox: false,
     };
 }
 
@@ -1337,12 +1337,13 @@ fn render_catalog_answer(
     CATALOG_RENDERS.set(CATALOG_RENDERS.get() + 1);
     let text_override = selection.map(|selected| selected.text.as_ref());
     let (runon, revision_reads) = offers;
-    let mut answer = CatalogAnswer::new("", "").with_tools(tools_for_session(
+    let mut answer = CatalogAnswer::new("", "").with_tools(tools_for_session_with_escape(
         preset,
         disabled,
         powershell_available,
         runon,
         revision_reads,
+        options.head.escape_sandbox,
     ));
     let model = requested_model_id(&request);
     if let Some(model) = model {
@@ -2864,9 +2865,7 @@ impl LedgerEdge {
             && matches!(call.name.as_str(), "bash" | "powershell");
         if held {
             let mut plan_args = copy_call_json(&call.arguments, 1);
-            if !identity.consumer_elicitation_capable
-                || plan_args.get("sandbox").and_then(Value::as_str) == Some("host")
-            {
+            if !identity.consumer_elicitation_capable {
                 return Err(decoded);
             };
             if call.name == "powershell" {
@@ -6032,6 +6031,7 @@ mod tests {
             background_bash: flag("background_bash", defaults.background_bash),
             hashline: flag("hashline", defaults.hashline),
             bash_rewrite: flag("bash_rewrite", defaults.bash_rewrite),
+            escape_sandbox: flag("escape_sandbox", defaults.escape_sandbox),
         }
     }
 

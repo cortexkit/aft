@@ -158,7 +158,7 @@ fn strip_consumer_only_properties(schema: &mut Value) {
     }
 }
 
-fn tool_schema(name: &str) -> Value {
+pub(super) fn catalog_tool_schema(name: &str) -> Value {
     let mut schema = SUBC_TOOL_SCHEMAS.get(name).cloned().unwrap_or_else(|| {
         log::warn!(
             "subc build_manifest: missing embedded schema for tool {name:?}; using placeholder"
@@ -172,6 +172,18 @@ fn tool_schema(name: &str) -> Value {
     // schema would double the description text a consumer hands a model.
     if let Some(object) = schema.as_object_mut() {
         object.remove("description");
+    }
+    schema
+}
+
+fn tool_schema(name: &str) -> Value {
+    let mut schema = catalog_tool_schema(name);
+    // HELLO is not a session catalog and does not have a sandbox level.
+    if name == "bash" {
+        schema["properties"]
+            .as_object_mut()
+            .expect("bash schema has properties")
+            .remove("escape_sandbox");
     }
     schema
 }

@@ -4,9 +4,6 @@ export interface BashPermissionAsk {
   kind?: string;
   patterns?: string[];
   always?: string[];
-  command?: string;
-  cwd?: string;
-  grant_id?: string;
   operation?: string;
   reason?: string;
   /**
@@ -29,7 +26,6 @@ export const BASH_PERMISSION_DENIED_KNOWN =
 export class BashPermissionLoopError extends Error {}
 
 export function bashPermissionRetryGrants(ask: BashPermissionAsk): string[] {
-  if (ask.kind === "escalation") return ask.grant_id ? [ask.grant_id] : [];
   return ask.always?.length ? ask.always : (ask.patterns ?? []);
 }
 
@@ -51,17 +47,9 @@ export function groupBashPermissionAsks(asks: readonly BashPermissionAsk[]): Bas
   return grouped;
 }
 
-export function escalationAskText(ask: BashPermissionAsk): string {
-  return `This command will run UNSANDBOXED on the host.\n\nExact command:\n${ask.command ?? ""}\n\nWorking directory:\n${ask.cwd ?? ""}`;
-}
-
 function permissionAskParts(ask: BashPermissionAsk): string[] {
   const paths = ask.patterns?.length ? ask.patterns : bashPermissionRetryGrants(ask);
-  return ask.kind === "escalation" && ask.command
-    ? [`${ask.command}${ask.cwd ? ` @ ${ask.cwd}` : ""}`]
-    : paths.length
-      ? paths
-      : ["<no asks returned>"];
+  return paths.length ? paths : ["<no asks returned>"];
 }
 
 function permissionAskPath(ask: BashPermissionAsk): string {

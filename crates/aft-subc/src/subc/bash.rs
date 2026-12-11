@@ -28,19 +28,6 @@ use self::handoff::build_detached_frame;
 #[cfg(all(test, unix))]
 mod step_order_tests;
 
-pub(super) fn requests_host(tool: &str, arguments: &Value) -> bool {
-    matches!(tool, "bash" | "powershell")
-        && arguments
-            .get("sandbox")
-            .or_else(|| {
-                arguments
-                    .get("params")
-                    .and_then(|params| params.get("sandbox"))
-            })
-            .and_then(Value::as_str)
-            == Some("host")
-}
-
 #[derive(Clone)]
 pub(super) struct BashWaitCancel {
     pub(super) keepalive: Option<crate::tool_progress::Progress>,
@@ -2049,7 +2036,7 @@ mod run_permission_tests {
             "run-shell",
             crate::protocol::ERROR_PERMISSION_REQUIRED,
             "bash command requires permission",
-            json!({"asks": [{"kind": "escalation", "command": "make"}]}),
+            json!({"asks": [{"kind": "bash", "patterns": ["make"]}]}),
         )
     }
 
@@ -2061,7 +2048,7 @@ mod run_permission_tests {
         assert_eq!(refused.data["permission"], "bash");
         assert_eq!(
             refused.data["resource"],
-            json!([{"kind": "escalation", "command": "make"}])
+            json!([{"kind": "bash", "patterns": ["make"]}])
         );
         // The head's direct call keeps its ordinary approval request.
         let direct = refuse_run_permission_ask(permission_required(), false);

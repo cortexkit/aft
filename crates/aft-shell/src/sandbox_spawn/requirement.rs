@@ -2,6 +2,16 @@
 
 use super::*;
 
+pub(super) fn worker_jail_refusal(reason: &str) -> SpawnPlan {
+    SpawnPlan::Refused {
+        code: "sandbox_unavailable",
+        message: format!(
+            "worker shells must run in the native sandbox, which cannot be enforced here: {reason}"
+        ),
+        mismatch_class: None,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SandboxRequirementReason {
     SecretPlaceholder,

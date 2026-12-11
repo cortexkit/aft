@@ -29,7 +29,7 @@ describe("Pi bash family registration", () => {
           throw new Error("registration must not start a bridge");
         },
       },
-      // Pin the full surface, including `sandbox` and `escape_sandbox`.
+      // Pin the sandboxed head's full surface, including `escape_sandbox`.
       config: {
         sandbox: { profile: { head: "strict" } },
         subc: { connection_file: "/run/subc-connection.json" },

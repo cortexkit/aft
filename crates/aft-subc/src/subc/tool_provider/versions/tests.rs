@@ -100,33 +100,28 @@ fn bash_call(schema_pin: Option<String>, arguments: Value) -> ToolCallRequest {
 }
 
 #[test]
-fn bash_admission_accepts_old_pin_without_description() {
+fn bash_admission_refuses_old_major_with_or_without_description() {
     let pin = format!("tp2:bash:{BASH_V1_LOCAL}:1");
-    let call = bash_call(Some(pin), json!({"command":"printf old-bash"}));
-    assert_eq!(admit(&call).unwrap(), CallerRole::Head);
-}
-
-#[test]
-fn bash_admission_accepts_old_pin_with_description() {
-    let pin = format!("tp2:bash:{BASH_V1_LOCAL}:1");
-    let call = bash_call(
-        Some(pin),
+    for arguments in [
+        json!({"command":"printf old-bash"}),
         json!({"command":"printf old-bash","description":"Print the bash marker"}),
-    );
-    assert_eq!(admit(&call).unwrap(), CallerRole::Head);
-}
-
-#[test]
-fn previous_bash_major_one_pins_call_current_bash_without_the_escape_argument() {
-    for digest in [BASH_V2_LOCAL, BASH_V2_REMOTE] {
-        let pin = format!("tp2:bash:{digest}:1");
-        let call = bash_call(Some(pin), json!({"command":"printf existing-session"}));
-        assert_eq!(admit(&call).unwrap(), CallerRole::Head);
+    ] {
+        let call = bash_call(Some(pin.clone()), arguments);
+        assert_eq!(admit(&call).unwrap_err().code, "tool_major_changed");
     }
 }
 
 #[test]
-fn bash_admission_accepts_legacy_pins_without_description() {
+fn previous_bash_major_one_pins_are_refused_even_without_the_removed_argument() {
+    for digest in [BASH_V2_LOCAL, BASH_V2_REMOTE] {
+        let pin = format!("tp2:bash:{digest}:1");
+        let call = bash_call(Some(pin), json!({"command":"printf existing-session"}));
+        assert_eq!(admit(&call).unwrap_err().code, "tool_major_changed");
+    }
+}
+
+#[test]
+fn bash_admission_maps_legacy_pins_to_their_old_major_and_refuses_them() {
     for (digest, semantics) in [
         (BASH_V1_LOCAL, 2),
         (BASH_V1_LOCAL, 3),
@@ -135,7 +130,7 @@ fn bash_admission_accepts_legacy_pins_without_description() {
     ] {
         let pin = format!("tp1:bash:{digest}:{semantics}");
         let call = bash_call(Some(pin), json!({"command":"printf old-bash"}));
-        assert_eq!(admit(&call).unwrap(), CallerRole::Head);
+        assert_eq!(admit(&call).unwrap_err().code, "tool_major_changed");
     }
 }
 
@@ -143,7 +138,7 @@ fn bash_admission_accepts_legacy_pins_without_description() {
 fn bash_admission_only_relaxes_the_advertised_description_requirement() {
     let served = head_tool("bash");
     for tool in [&served.catalog, served.with_runon.as_ref().unwrap()] {
-        assert_eq!(tool.version, Some(ToolVersion::new(1, 6, 0)));
+        assert_eq!(tool.version, Some(ToolVersion::new(3, 0, 0)));
         assert_eq!(
             tool.input_schema["required"],
             json!(["command", "description"])
@@ -165,6 +160,21 @@ fn bash_admission_only_relaxes_the_advertised_description_requirement() {
             assert_eq!(refusal.code, "invalid_request");
             assert_eq!(refusal.detail, Some(json!({"field":field})));
         }
+    }
+}
+
+#[test]
+fn bash_and_powershell_refuse_the_removed_sandbox_argument_like_other_unknown_arguments() {
+    for name in ["bash", "powershell"] {
+        let pin = head_tool(name).catalog.schema_pin().encode().unwrap();
+        let mut call = ToolCallRequest::new(name, json!({"command":"echo", "sandbox":"host"}));
+        call.schema_pin = Some(pin);
+        let error = admit(&call).unwrap_err();
+        assert_eq!(error.code, "invalid_request");
+        assert_eq!(error.detail, Some(json!({"field":"sandbox"})));
+        assert!(error
+            .message
+            .starts_with("Argument \"sandbox\" is not in the served schema."));
     }
 }
 
@@ -307,6 +317,10 @@ fn every_served_legacy_variant_and_permanent_view_is_in_the_history() {
             Some(&tool.catalog),
             tool.with_runon.as_ref(),
             tool.with_ref.as_ref(),
+            tool.without_escape.as_ref().map(|(local, _)| local),
+            tool.without_escape
+                .as_ref()
+                .and_then(|(_, remote)| remote.as_ref()),
         ]
         .into_iter()
         .flatten()
@@ -316,7 +330,7 @@ fn every_served_legacy_variant_and_permanent_view_is_in_the_history() {
                 .encode()
                 .unwrap();
             // These history entries also back views of calls made with the
-            // short-lived bash major 2, even though new calls use major 1.
+            // short-lived bash major 2, even though new calls use major 3.
             let major = if variant.name == "bash"
                 && matches!(
                     variant.schema_digest.as_str(),
