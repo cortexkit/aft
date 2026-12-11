@@ -323,6 +323,72 @@ fn external_history_target_reaches_the_path_deny() {
 }
 
 #[test]
+fn syntax_review_bun_exec_does_not_use_the_bash_builtin_model() {
+    assert_unreadable(&[
+        "bun exec 'exec ls'",
+        "PATH=./bin:$PATH; bun exec 'exec ls'",
+        "PATH=./bin:$PATH bun exec 'exec ls'",
+        "env PATH=./bin bun exec 'exec ls'",
+    ]);
+}
+
+#[test]
+fn syntax_review_bun_uses_path_rules_for_external_bash_builtin_names() {
+    let project = tempfile::tempdir().unwrap();
+    let cwd = project.path();
+    std::fs::create_dir(cwd.join("bin")).unwrap();
+    for (script, path_pattern) in [
+        ("printf hi", "./bin/printf hi"),
+        ("test -e x", "./bin/test -e x"),
+        ("kill -l", "./bin/kill -l"),
+        ("type ls", "./bin/type ls"),
+        ("cat x", "./bin/cat x"),
+        ("cp x y", "./bin/cp x y"),
+    ] {
+        let command = format!("PATH=./bin:$PATH; bun exec '{script}'");
+        let asks = scan_with_project_root(&command, cwd, cwd);
+        assert!(
+            asks.iter().all(|ask| !ask.unreadable),
+            "{command}: {asks:?}"
+        );
+        assert!(
+            asks.iter().any(|ask| ask.kind == PermissionKind::Bash
+                && ask.patterns.iter().any(|pattern| pattern == path_pattern)),
+            "{command}: {asks:?}"
+        );
+    }
+    for builtin in ["echo hi", "ls -1"] {
+        let command = format!("PATH=./bin:$PATH; bun exec '{builtin}'");
+        let asks = scan_with_project_root(&command, cwd, cwd);
+        assert!(
+            asks.iter().all(|ask| !ask.unreadable),
+            "{command}: {asks:?}"
+        );
+        assert!(
+            asks.iter().any(|ask| ask.patterns == [builtin]),
+            "{command}: {asks:?}"
+        );
+        let path_pattern = format!("./bin/{builtin}");
+        assert!(
+            !asks.iter().any(|ask| ask.patterns.contains(&path_pattern)),
+            "{command}: {asks:?}"
+        );
+    }
+}
+
+#[test]
+fn syntax_review_posix_and_bun_do_not_assume_directory_stack_builtins() {
+    assert_unreadable(&[
+        "sh -c 'PATH=./bin:$PATH; pushd .'",
+        "dash -c 'PATH=./bin:$PATH; popd'",
+        "sh -c 'pushd .'",
+        "sh -c 'popd'",
+        "bun exec 'PATH=./bin:$PATH; pushd .'",
+        "PATH=./bin:$PATH; bun exec 'popd'",
+    ]);
+}
+
+#[test]
 fn exec_launchers_without_a_proven_executable_stay_unreadable() {
     assert_unreadable(&[
         "exec -a display-name rm -rf x",

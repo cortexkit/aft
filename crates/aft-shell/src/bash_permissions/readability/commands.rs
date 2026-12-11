@@ -153,6 +153,13 @@ impl Checker<'_> {
         {
             return None;
         }
+        // A POSIX shell or Bun Shell can run external programs with these
+        // names. The directory stack model would skip asking about them.
+        if matches!(self.syntax, ShellSyntax::Posix | ShellSyntax::Bun)
+            && matches!(head.as_str(), "pushd" | "popd")
+        {
+            return None;
+        }
         // Unicode case-insensitive lookup can resolve a non-ASCII spelling to
         // a different executable. Neither the parser nor the host can tell
         // which, so the scan marks the line unreadable. The command's words
@@ -233,6 +240,11 @@ impl Checker<'_> {
         match head.as_str() {
             "set" => set_options(&args, self.source)?,
             "exec" => {
+                // Bun Shell has no exec builtin. Rewriting the command as
+                // its operand would miss the executable named exec.
+                if self.syntax == ShellSyntax::Bun {
+                    return None;
+                }
                 let redirected = redirected
                     || node.parent().is_some_and(|p| {
                         p.kind() == "redirected_statement"
