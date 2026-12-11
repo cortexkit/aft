@@ -323,21 +323,18 @@ fn with_id(mut response: Response, id: &str) -> Response {
 /// A delegated worker cannot be woken once its turn ends, so without a timeout
 /// it waits up to the worker wait limit (`bash.worker_wait_max_ms`), and an
 /// explicit timeout cannot extend that wait beyond the configured limit. A primary
-/// keeps the short default and the `bash.watch_sync_max_ms` cap. A worker's
-/// `background: true` keeps the async request's meaning ("tell me when it's
-/// done") as a wait up to the worker limit, exactly like the plugins when
-/// they turn a worker's async watch into a sync one.
+/// keeps the short default and clamps an explicit timeout to the
+/// `bash.watch_sync_max_ms` cap. A worker's `background: true` keeps the async
+/// request's meaning ("tell me when it's done") as a wait up to the worker
+/// limit, exactly like the plugins when they turn a worker's async watch into
+/// a sync one.
 fn effective_wait_ms(
     params: &BashWatchParams,
     worker: bool,
     worker_limit_ms: u64,
     primary_cap_ms: u64,
 ) -> Result<u64, String> {
-    let max = if worker {
-        MAX_WATCH_TIMEOUT_MS
-    } else {
-        primary_cap_ms
-    };
+    let max = MAX_WATCH_TIMEOUT_MS;
     let requested = match &params.timeout_ms {
         None | Some(Value::Null) => None,
         Some(value) => {
@@ -2529,9 +2526,22 @@ mod tests {
         );
         assert_eq!(limit(json!({}), false), Ok(30_000));
         assert_eq!(limit(json!({"timeout_ms": 90_000}), false), Ok(90_000));
-        assert_eq!(limit(json!({"timeout_ms": 200_000}), false).unwrap_err(),
-            "timeoutMs must be an integer from 1 to 120000; omit it if you do not need a specific duration.");
-        assert!(limit(json!({"timeout_ms": 0}), true).is_err());
+        // A primary's timeout above the session cap waits up to the cap
+        // instead of refusing the call.
+        assert_eq!(limit(json!({"timeout_ms": 200_000}), false), Ok(120_000));
+        assert_eq!(limit(json!({"timeout_ms": 600_000}), false), Ok(120_000));
+        assert_eq!(limit(json!({"timeout_ms": 600_000}), true), Ok(600_000));
+        // Outside the schema range stays refused, naming the schema maximum.
+        assert_eq!(limit(json!({"timeout_ms": 2_000_000}), false).unwrap_err(),
+            "timeoutMs must be an integer from 1 to 1800000; omit it if you do not need a specific duration.");
+        assert_eq!(
+            limit(json!({"timeout_ms": 2_000_000}), true).unwrap_err(),
+            "timeoutMs must be an integer from 1 to 1800000"
+        );
+        for bad in [json!({"timeout_ms": 0}), json!({"timeout_ms": "abc"})] {
+            assert!(limit(bad.clone(), false).is_err());
+            assert!(limit(bad, true).is_err());
+        }
         assert!(limit(json!({"timeout_ms": 1_800_001}), true).is_err());
     }
 
@@ -2546,9 +2556,16 @@ mod tests {
                 );
                 let explicit = params(json!({"background":background,"timeout_ms":cap}));
                 assert_eq!(effective_wait_ms(&explicit, false, 3_600_000, cap), Ok(cap));
-                let too_long = params(json!({"background":background,"timeout_ms":cap+1}));
-                assert_eq!(effective_wait_ms(&too_long, false, 3_600_000, cap).unwrap_err(),
-                    format!("timeoutMs must be an integer from 1 to {cap}; omit it if you do not need a specific duration."));
+                if cap + 1 <= MAX_WATCH_TIMEOUT_MS {
+                    // Above the session cap but inside the schema range: clamp.
+                    let too_long = params(json!({"background":background,"timeout_ms":cap+1}));
+                    assert_eq!(effective_wait_ms(&too_long, false, 3_600_000, cap), Ok(cap));
+                } else {
+                    // Above the schema maximum stays refused, naming that maximum.
+                    let too_long = params(json!({"background":background,"timeout_ms":cap+1}));
+                    assert_eq!(effective_wait_ms(&too_long, false, 3_600_000, cap).unwrap_err(),
+                        format!("timeoutMs must be an integer from 1 to {MAX_WATCH_TIMEOUT_MS}; omit it if you do not need a specific duration."));
+                }
             }
         }
     }
