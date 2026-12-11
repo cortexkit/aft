@@ -912,7 +912,7 @@ async fn runon_transport_failure_still_reports_remote_unavailable() {
 
 #[tokio::test]
 async fn runon_non_git_workdir_is_refused_by_name_before_dispatch() {
-    let daemon = daemon(Script::Plain, "exec-remote/v1").await;
+    let background_daemon = daemon(Script::Plain, "exec-remote/v1").await;
     let project = tempfile::tempdir().unwrap();
     let ctx = Arc::new(restarted_context(project.path()));
     ctx.update_config(|config| config.experimental_bash_background = true);
@@ -937,7 +937,7 @@ async fn runon_non_git_workdir_is_refused_by_name_before_dispatch() {
     });
     let response = handle_with_policy(
         &ctx,
-        Some(launch(daemon.connection().clone())),
+        Some(launch(background_daemon.connection().clone())),
         params.clone(),
     );
     assert!(response.success, "{response:?}");
@@ -995,7 +995,8 @@ async fn runon_non_git_workdir_is_refused_by_name_before_dispatch() {
     foreground_params["background"] = false.into();
     foreground_params["wait"] = true.into();
     foreground_params["foreground_orchestrate"] = true.into();
-    let (foreground, _) = orchestrated_reply(&ctx, &daemon, foreground_params).await;
+    let foreground_daemon = daemon(Script::Plain, "exec-remote/v1").await;
+    let (foreground, _) = orchestrated_reply(&ctx, &foreground_daemon, foreground_params).await;
 
     for (command, reply) in [
         ("bash_status", &status),
@@ -1033,7 +1034,7 @@ async fn runon_non_git_workdir_is_refused_by_name_before_dispatch() {
     assert_completion(replayed);
     assert!(!marker.exists(), "a refused runon must never spawn locally");
     assert!(
-        exec_runs(&daemon).is_empty(),
+        exec_runs(&background_daemon).is_empty() && exec_runs(&foreground_daemon).is_empty(),
         "a non-git cwd must never dispatch"
     );
 }
