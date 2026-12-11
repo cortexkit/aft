@@ -286,7 +286,10 @@ fn refuses_a_managed_shim_even_when_its_canonical_target_is_protected() {
         .storage
         .join("bash-tasks/session/task/io/startup-image/shims");
     let legacy_shims = f.storage.join("shims");
-    for shims in [task_shims, legacy_shims] {
+    for (shims, expected) in [
+        (task_shims, ProgramRefusal::AgentWritable),
+        (legacy_shims, ProgramRefusal::PinOrTaskImage),
+    ] {
         fs::create_dir_all(&shims).unwrap();
         std::os::unix::fs::symlink("/bin/ls", shims.join("gh")).unwrap();
         let configs = [tier(
@@ -303,10 +306,7 @@ fn refuses_a_managed_shim_even_when_its_canonical_target_is_protected() {
             &environment,
             f.inputs(&configs),
         );
-        assert_eq!(
-            result,
-            Err(NotProvable::ProgramPolicy(ProgramRefusal::PinOrTaskImage))
-        );
+        assert_eq!(result, Err(NotProvable::ProgramPolicy(expected)));
     }
 }
 
