@@ -863,11 +863,8 @@ pub(super) fn validate(
         if !Path::new(path).is_absolute() {
             return Err(param_refused(index, path_value, "not_absolute", head_key));
         }
-        let grant = AccessGrant {
-            path: policy_path(Path::new(path)),
-            kind: GrantKind::Subtree,
-            operation: mode,
-        };
+        // A catalog preview without a project has no head policy to authorize
+        // grants. Refuse before path resolution can block on filesystem I/O.
         let Some(head) = head else {
             return Err(param_refused(
                 index,
@@ -875,6 +872,11 @@ pub(super) fn validate(
                 "head_policy_unknown",
                 head_key,
             ));
+        };
+        let grant = AccessGrant {
+            path: policy_path(Path::new(path)),
+            kind: GrantKind::Subtree,
+            operation: mode,
         };
         if let Some(floor) = head.capability_floor(mode, GrantKind::Subtree, &grant.path) {
             let mut error = param_refused(index, path_value, "denied_floor", head_key);

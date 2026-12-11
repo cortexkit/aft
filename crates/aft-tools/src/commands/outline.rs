@@ -332,7 +332,7 @@ fn outline_single_file(
     file: &str,
     redirect_to: Option<&str>,
 ) -> Response {
-    if let Err(error) = crate::data_layer::grammar::prepare(ctx, &path) {
+    if let Err(error) = crate::data_layer::grammar::prepare_for_read(ctx, &path) {
         return crate::data_layer::grammar::error_response_for_path(&req.id, &error, &path);
     }
     let symbols = match crate::parser::list_symbols_shared(
@@ -2289,7 +2289,7 @@ fn populate_downloaded_file_symbols(
                 }
             }
         }
-        let symbols = crate::data_layer::grammar::prepare(ctx, path).and_then(|_| {
+        let symbols = crate::data_layer::grammar::prepare_for_read(ctx, path).and_then(|_| {
             let parsed = dynamic_parser.parse_snapshot(path)?;
             if ambiguous {
                 entry.language = language_id(parsed.lang).to_string();
@@ -3066,7 +3066,7 @@ fn outline_many_files(
         }
 
         if downloaded_language(&path).is_some() {
-            let parsed = crate::data_layer::grammar::prepare(ctx, &path).and_then(|_| {
+            let parsed = crate::data_layer::grammar::prepare_for_read(ctx, &path).and_then(|_| {
                 batch_parser
                     .as_mut()
                     .unwrap_or(&mut fallback_parser)

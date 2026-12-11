@@ -1057,6 +1057,7 @@ fn complete_status_publish_call(request: StatusWireRequest, body: &[u8]) -> bool
 fn status_holder(entries: &[subc_client_rs::CatalogEntry]) -> Option<&'static str> {
     entries
         .iter()
+        .filter(|entry| entry.is_running())
         .any(|entry| {
             entry.module_id == STATUS_HOLDER_MODULE && entry.roles.iter().any(|role| {
             matches!(
@@ -1231,6 +1232,24 @@ pub mod tests {
             "control_ops": [],
         }))
         .unwrap()
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn catalog_state_gates_fleet_status_holder() {
+        let legacy = status_catalog_entry(STATUS_HOLDER_MODULE, STATUS_LINE_OPERATION);
+        assert_eq!(
+            status_holder(std::slice::from_ref(&legacy)),
+            Some(STATUS_HOLDER_MODULE)
+        );
+        for (state, expected) in [("stopped", None), ("running", Some(STATUS_HOLDER_MODULE))] {
+            let mut entry = serde_json::to_value(&legacy).unwrap();
+            entry["state"] = json!(state);
+            assert_eq!(
+                status_holder(&[serde_json::from_value(entry).unwrap()]),
+                expected
+            );
+        }
     }
 
     #[derive(Default)]

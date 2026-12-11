@@ -1,5 +1,65 @@
 use std::ops::{ControlFlow, Range};
 
+use crate::parser::LangId;
+
+/// A copied declaration can start with visibility or function modifiers.
+/// Strip them only when followed by that language's declaration keyword.
+pub(super) fn strip_prefix(query: &str, lang: Option<LangId>) -> Option<&str> {
+    let lang = lang?;
+    if !matches!(
+        lang,
+        LangId::Rust | LangId::TypeScript | LangId::Tsx | LangId::Swift
+    ) {
+        return None;
+    }
+    let mut name = query;
+    let mut modifiers = Vec::new();
+    loop {
+        // Swift initializers start directly with `init(`, not `func init(`.
+        if lang == LangId::Swift && !modifiers.is_empty() && name.starts_with("init(") {
+            return Some(name);
+        }
+        let word_end = name.find(|ch: char| !ch.is_ascii_lowercase())?;
+        let (word, mut rest) = name.split_at(word_end);
+        if lang == LangId::Rust && word == "pub" {
+            if let Some(visibility) = rest.strip_prefix('(') {
+                let (scope, after_visibility) = visibility.split_once(')')?;
+                if !matches!(scope, "crate" | "super" | "self") && !scope.starts_with("in ") {
+                    return None;
+                }
+                rest = after_visibility;
+            }
+        }
+        if !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        name = rest.trim_start();
+        if lang == LangId::Rust && word == "extern" && name.starts_with('"') {
+            let abi_end = quoted_segment_len(name, '"')?;
+            name = &name[abi_end..];
+            if !name.starts_with(char::is_whitespace) {
+                return None;
+            }
+            name = name.trim_start();
+        }
+        match (lang, word) {
+            (LangId::Rust, "fn")
+            | (LangId::TypeScript | LangId::Tsx, "function")
+            | (LangId::Swift, "func") => {
+                return (!name.is_empty() && !name.starts_with(',')).then_some(name);
+            }
+            (LangId::Rust, "pub" | "const" | "async" | "unsafe" | "extern")
+            | (LangId::TypeScript | LangId::Tsx, "export" | "default" | "declare" | "async")
+            | (
+                LangId::Swift,
+                "public" | "open" | "internal" | "private" | "fileprivate" | "package" | "static"
+                | "class" | "mutating" | "nonmutating" | "override" | "convenience" | "required",
+            ) if !modifiers.contains(&word) => modifiers.push(word),
+            _ => return None,
+        }
+    }
+}
+
 /// A pasted declaration split into the requested name and its parameter text.
 pub(super) struct Declaration<'a> {
     /// The name before the parameter list, with generic clauses removed. Its
@@ -269,41 +329,55 @@ fn char_literal_len(body: &str) -> Option<usize> {
     body.get(end..)?.starts_with('\'').then_some(end + 2)
 }
 
-/// Splits a batch at top-level commas and whitespace. Each entry that the
-/// scanner closes cleanly is kept. From the first entry it cannot scan, the
-/// rest of the input uses the original, more tolerant splitter, so a
-/// malformed entry never changes how the entries before it were split.
-pub(super) fn split_symbol_string(raw: &str) -> Vec<String> {
+/// Splits a batch at top-level commas and whitespace outside a declaration
+/// prefix. From the first entry the scanner cannot finish, the rest uses the
+/// more tolerant splitter without changing the entries already split.
+pub(super) fn split_symbol_string(raw: &str, lang: Option<LangId>) -> Vec<String> {
     let mut names = Vec::new();
     let mut start = None;
+    let mut name_start = 0;
     // Everything before this offset belongs to entries that closed cleanly.
     let mut completed = 0;
     let result = scan(raw, |span, token| {
         if matches!(token, Token::TopLevel(ch) if ch == ',' || ch.is_whitespace()) {
+            if span.start < name_start {
+                return ControlFlow::Continue(());
+            }
             if let Some(segment_start) = start.take() {
                 names.push(raw[segment_start..span.start].to_string());
             }
             completed = span.end;
         } else {
-            start.get_or_insert(span.start);
+            start.get_or_insert_with(|| {
+                name_start = declaration_name_start(raw, span.start, lang);
+                span.start
+            });
         }
         ControlFlow::Continue(())
     });
     match result {
         Ok(()) => names.extend(start.map(|segment_start| raw[segment_start..].to_string())),
-        Err(_) => names.extend(split_legacy(&raw[completed..])),
+        Err(_) => names.extend(split_legacy(&raw[completed..], lang)),
     }
     names
 }
 
+fn declaration_name_start(raw: &str, start: usize, lang: Option<LangId>) -> usize {
+    strip_prefix(&raw[start..], lang).map_or(start, |name| raw.len() - name.len())
+}
+
 // The original splitter tolerates unmatched delimiters. It splits whatever
 // remains from the first entry the stricter scanner cannot balance.
-fn split_legacy(raw: &str) -> Vec<String> {
+fn split_legacy(raw: &str, lang: Option<LangId>) -> Vec<String> {
     let mut names = Vec::new();
     let mut start = None;
+    let mut name_start = 0;
     let (mut parentheses, mut brackets, mut angles) = (0usize, 0usize, 0usize);
 
     for (index, ch) in raw.char_indices() {
+        if index < name_start {
+            continue;
+        }
         let nested = parentheses > 0 || brackets > 0 || angles > 0;
         if !nested && (ch == ',' || ch.is_whitespace()) {
             if let Some(segment_start) = start.take() {
@@ -315,7 +389,13 @@ fn split_legacy(raw: &str) -> Vec<String> {
             continue;
         }
 
-        start.get_or_insert(index);
+        start.get_or_insert_with(|| {
+            name_start = declaration_name_start(raw, index, lang);
+            index
+        });
+        if index < name_start {
+            continue;
+        }
         match ch {
             '(' => parentheses += 1,
             ')' => parentheses = parentheses.saturating_sub(1),
@@ -338,7 +418,73 @@ fn split_legacy(raw: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse, split_symbol_string};
+    use super::{parse, LangId};
+
+    fn split_symbol_string(raw: &str) -> Vec<String> {
+        super::split_symbol_string(raw, None)
+    }
+
+    #[test]
+    fn batches_keep_declaration_prefixes_with_their_names() {
+        for (lang, raw, expected) in [
+            (
+                LangId::Rust,
+                r#"inspect, pub(crate) unsafe extern "C" fn run(worker: Arc<Worker>) poll async"#,
+                vec![
+                    "inspect",
+                    r#"pub(crate) unsafe extern "C" fn run(worker: Arc<Worker>)"#,
+                    "poll",
+                    "async",
+                ],
+            ),
+            (
+                LangId::Rust,
+                r#"inspect), pub(in crate::worker) extern "C-unwind" fn run(worker:"#,
+                vec![
+                    "inspect)",
+                    r#"pub(in crate::worker) extern "C-unwind" fn run(worker:"#,
+                ],
+            ),
+            (
+                LangId::Rust,
+                "pub, fn, inspect pub fn",
+                vec!["pub", "fn", "inspect", "pub", "fn"],
+            ),
+            (
+                LangId::Swift,
+                "public override func inspect() open func run(_ worker: Worker",
+                vec![
+                    "public override func inspect()",
+                    "open func run(_ worker: Worker",
+                ],
+            ),
+            (
+                LangId::Swift,
+                "open close, private, internal convenience init(using:",
+                vec![
+                    "open",
+                    "close",
+                    "private",
+                    "internal convenience init(using:",
+                ],
+            ),
+            (
+                LangId::TypeScript,
+                "inspect export default async function run(worker: Worker), default",
+                vec![
+                    "inspect",
+                    "export default async function run(worker: Worker)",
+                    "default",
+                ],
+            ),
+        ] {
+            assert_eq!(
+                super::split_symbol_string(raw, Some(lang)),
+                expected,
+                "{raw}"
+            );
+        }
+    }
 
     fn without_generics(query: &str) -> Option<String> {
         parse(query).map(|declared| declared.without_generics())

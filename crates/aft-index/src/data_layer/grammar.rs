@@ -11,14 +11,38 @@ pub(crate) fn meaning_callgraph_off_reason(language: &str) -> String {
 
 #[doc(hidden)]
 pub fn prepare(ctx: &dyn super::host::IndexHost, path: &std::path::Path) -> Result<(), AftError> {
-    crate::parser::downloaded::check_file_size(path)?;
-    if let Some(entry) = crate::grammar::manifest_for_path(path) {
-        crate::grammar::configure(&ctx.config());
-        if let Some(registry) = crate::grammar::registry(&entry.language) {
-            registry.request()?;
-        }
+    if let Some(registry) = registry_for_source(ctx, path)? {
+        registry.request()?;
     }
     Ok(())
+}
+
+#[doc(hidden)]
+pub fn prepare_for_read(
+    ctx: &dyn super::host::IndexHost,
+    path: &std::path::Path,
+) -> Result<(), AftError> {
+    if let Some(registry) = registry_for_source(ctx, path)? {
+        aft_base::bounded_io::with_grammar_preparation(path, || registry.request()).map_err(
+            |error| AftError::IoError {
+                path: path.display().to_string(),
+                message: error.to_string(),
+            },
+        )??;
+    }
+    Ok(())
+}
+
+fn registry_for_source(
+    ctx: &dyn super::host::IndexHost,
+    path: &std::path::Path,
+) -> Result<Option<&'static std::sync::Arc<crate::grammar::GrammarRegistry>>, AftError> {
+    crate::parser::downloaded::check_file_size(path)?;
+    let Some(entry) = crate::grammar::manifest_for_path(path) else {
+        return Ok(None);
+    };
+    crate::grammar::configure(&ctx.config());
+    Ok(crate::grammar::registry(&entry.language))
 }
 
 pub(crate) fn error_response(id: &str, error: &AftError) -> crate::protocol::Response {

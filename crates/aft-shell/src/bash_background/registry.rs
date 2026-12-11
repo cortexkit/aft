@@ -1407,6 +1407,7 @@ pub struct RouteCensusTask {
 pub(crate) mod task_types;
 #[doc(hidden)]
 pub use task_types::BgTask;
+use task_types::TerminalNotification;
 pub(crate) use task_types::{BgTaskState, TaskRuntime};
 pub struct ForegroundWaitGuard {
     registry: BgTaskRegistry,
@@ -5121,7 +5122,8 @@ impl BgTaskRegistry {
             terminal_at: Mutex::new(None),
             terminal_published: AtomicBool::new(false),
             terminal_image_cleaned: AtomicBool::new(false),
-            terminal_notification_routed: Mutex::new(false),
+            terminal_notification: Mutex::default(),
+            terminal_notification_sent: Default::default(),
             notice_registry: Mutex::new(None),
             exit_marker_probe: Mutex::new(Default::default()),
             poll_artifacts: Default::default(),
@@ -5673,7 +5675,8 @@ impl BgTaskRegistry {
             terminal_at: Mutex::new(None),
             terminal_published: AtomicBool::new(false),
             terminal_image_cleaned: AtomicBool::new(false),
-            terminal_notification_routed: Mutex::new(false),
+            terminal_notification: Mutex::default(),
+            terminal_notification_sent: Default::default(),
             notice_registry: Mutex::new(None),
             exit_marker_probe: Mutex::new(Default::default()),
             poll_artifacts: Default::default(),
@@ -7700,8 +7703,13 @@ impl BgTaskRegistry {
             .unwrap_or(0);
         let pty_len = pty.as_ref().and_then(|file| file.len().ok()).unwrap_or(0);
         let mut terminal_matches = Vec::new();
-        let scanned_terminal = terminal_at_registration;
+        let completion_registry = match self.notice_target(&task_id) {
+            NoticeTarget::Elsewhere(registry) => registry,
+            _ => self.clone(),
+        };
+        let mut completion = None;
         let watch_id = {
+            let mut notice = task.lock_terminal_notification_for_watch()?;
             let mut registry = self
                 .inner
                 .watch_registry
@@ -7736,9 +7744,15 @@ impl BgTaskRegistry {
                     }
                 }
             }
+            drop(registry);
+            if terminal_at_registration {
+                completion = completion_registry.take_over_terminal_notice(&task_id, &mut notice);
+            }
             watch_id
         };
         if terminal_at_registration {
+            #[cfg(test)]
+            completion_queue::after_terminal_watch_install_for_test();
             match mode {
                 BgMode::Pipes => {
                     terminal_matches.extend(self.scan_watch_file(
@@ -7794,7 +7808,12 @@ impl BgTaskRegistry {
         }
 
         if task.is_terminal() {
-            if !scanned_terminal {
+            if !terminal_at_registration {
+                {
+                    let mut notice = task.lock_terminal_notification_for_watch()?;
+                    completion =
+                        completion_registry.take_over_terminal_notice(&task_id, &mut notice);
+                }
                 {
                     let mut registry = self
                         .inner
@@ -7833,7 +7852,7 @@ impl BgTaskRegistry {
                 }
             }
 
-            if !scanned_terminal {
+            if !terminal_at_registration {
                 terminal_matches.extend(self.take_watch_line_batches(&task_id, true));
             }
             let (stdout_offset, stderr_offset, pty_offset) = self.watch_stream_cursors(&task_id);
@@ -7845,12 +7864,11 @@ impl BgTaskRegistry {
                 return Ok(watch_id);
             }
 
-            let completion = self
-                .remove_pending_completion(&task_id)
-                .or_else(|| self.completion_snapshot_for_task(&task));
             if terminal_matches.is_empty() {
-                if let Some(completion) = completion.as_ref() {
-                    self.record_bash_watch_exit(completion, true);
+                if let Some(completion) =
+                    completion.or_else(|| self.completion_snapshot_for_task(&task))
+                {
+                    self.record_bash_watch_exit(&completion, true);
                 }
             } else {
                 for pattern_match in &mut terminal_matches {
@@ -10465,41 +10483,6 @@ impl BgTaskRegistry {
         });
     }
 
-    fn sync_memory_watches_from_persistence(&self, task_id: &str) {
-        let Some(task) = self.task(task_id) else {
-            return;
-        };
-        let Some((harness, pool)) = self.db_harness_and_pool_for_task(&task) else {
-            return;
-        };
-        let session_id = task.session_id.clone();
-        let Ok(conn) = pool.lock() else {
-            return;
-        };
-        let Ok(rows) = crate::db::bash_watches::list_bash_pattern_watches_for_task(
-            &conn,
-            &harness,
-            &session_id,
-            task_id,
-        ) else {
-            return;
-        };
-        let has_pending_match = rows.iter().any(|row| {
-            row.pending_match
-                && row
-                    .match_batch
-                    .as_deref()
-                    .and_then(|value| {
-                        serde_json::from_str::<super::watch_lines::LineBatch>(value).ok()
-                    })
-                    .is_none_or(|batch| batch.has_matches())
-        });
-        let remaining: HashSet<String> = rows.into_iter().map(|row| row.watch_id).collect();
-        if let Ok(mut registry) = self.inner.watch_registry.lock() {
-            registry.reconcile_watch_ids(task_id, &remaining, has_pending_match);
-        }
-    }
-
     pub fn runner_completion_delivery_cutover(&self) -> Result<u64, String> {
         self.inner
             .runner_completion_delivery_cutover
@@ -12079,7 +12062,11 @@ impl BgTaskRegistry {
             terminal_at: Mutex::new(metadata.finished_at.map(started_instant_from_unix_millis)),
             terminal_published: AtomicBool::new(metadata.is_terminal()),
             terminal_image_cleaned: AtomicBool::new(false),
-            terminal_notification_routed: Mutex::new(terminal_already_delivered),
+            terminal_notification: Mutex::new(TerminalNotification {
+                routed: terminal_already_delivered,
+                ..TerminalNotification::default()
+            }),
+            terminal_notification_sent: Default::default(),
             notice_registry: Mutex::new(None),
             exit_marker_probe: Mutex::new(Default::default()),
             poll_artifacts: Default::default(),
@@ -14968,7 +14955,7 @@ struct SavedRemoteTaskClaim {
 /// worker thread, which runs without this mutex. It never renders or
 /// queues a completion: `publish_registered_task_notices` and every
 /// `enqueue_completion_from_parts` (which nests a task's
-/// `terminal_notification_routed`, then its `state`, then the registry's
+/// `terminal_notification`, then its `state`, then the registry's
 /// `completions`) run without it. Since no path takes this mutex while
 /// holding another lock, it is outermost in every nesting and cannot be
 /// part of a lock cycle. `notice_registry` is a leaf: no other lock is

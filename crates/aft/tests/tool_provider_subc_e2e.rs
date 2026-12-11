@@ -631,7 +631,7 @@ async fn wait_for_aft_ready(consumer: &SubcConsumer) {
             last_state = match catalog
                 .modules
                 .iter()
-                .find(|module| module.module_id == "aft")
+                .find(|module| module.is_running() && module.module_id == "aft")
             {
                 Some(module) if module.ready => return,
                 Some(_) => "registered but not ready",

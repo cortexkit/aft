@@ -1186,13 +1186,12 @@ fn outline_symbol_name(symbol: &Symbol, is_heading: bool) -> String {
 /// tokens without adding addressability - the long-standing suggestion
 /// contract strips it.
 fn format_outline_symbol_labeled(symbol: &Symbol, is_heading: bool) -> String {
+    format_outline_selector(symbol, &outline_symbol_name(symbol, is_heading))
+}
+
+fn format_outline_selector(symbol: &Symbol, name: &str) -> String {
     let start = symbol.range.start_line.saturating_add(1);
     let end = symbol.range.end_line.saturating_add(1).max(start);
-    let name = if is_heading {
-        normalize_heading_label(&symbol.name)
-    } else {
-        symbol.name.clone()
-    };
     format!("`{name}` (lines {start}-{end})")
 }
 
@@ -1201,6 +1200,7 @@ fn nearest_outline_symbols(
     all_symbols: &[Symbol],
     is_heading: bool,
     k: usize,
+    preferred: Vec<(&Symbol, String)>,
 ) -> Vec<String> {
     let normalized_query = if is_heading {
         normalize_heading_label(query)
@@ -1211,20 +1211,26 @@ fn nearest_outline_symbols(
         return Vec::new();
     }
 
-    let candidates: Vec<(&Symbol, String)> = all_symbols
-        .iter()
-        .filter(|symbol| !is_heading || symbol.kind == SymbolKind::Heading)
-        .map(|symbol| (symbol, outline_symbol_name(symbol, is_heading)))
-        .filter(|(_, name)| !name.is_empty())
-        .collect();
-    let available: Vec<String> = candidates.iter().map(|(_, name)| name.clone()).collect();
-    let names = suggest_close_symbols(&normalized_query, &available, k);
+    let (candidates, names) = if preferred.is_empty() {
+        let candidates: Vec<_> = all_symbols
+            .iter()
+            .filter(|symbol| !is_heading || symbol.kind == SymbolKind::Heading)
+            .map(|symbol| (symbol, outline_symbol_name(symbol, is_heading)))
+            .filter(|(_, name)| !name.is_empty())
+            .collect();
+        let available: Vec<_> = candidates.iter().map(|(_, name)| name.clone()).collect();
+        let names = suggest_close_symbols(&normalized_query, &available, k);
+        (candidates, names)
+    } else {
+        let names = preferred.iter().map(|(_, name)| name.clone()).collect();
+        (preferred, names)
+    };
     let mut suggestions = Vec::with_capacity(names.len());
 
     for name in names {
         for (symbol, candidate_name) in &candidates {
             if candidate_name == &name {
-                let rendered = format_outline_symbol_labeled(symbol, is_heading);
+                let rendered = format_outline_selector(symbol, candidate_name);
                 if !suggestions.contains(&rendered) {
                     suggestions.push(rendered);
                 }
@@ -1273,13 +1279,75 @@ fn closest_outline_symbol<'a>(
         })
 }
 
-fn symbol_not_found_message(symbol_name: &str, all_symbols: &[Symbol], is_heading: bool) -> String {
+fn preferred_declaration_suggestions<'a>(
+    query: &str,
+    all_symbols: &'a [Symbol],
+    lang: Option<LangId>,
+    swift_root: Option<tree_sitter::Node<'_>>,
+    source: &str,
+) -> Vec<(&'a Symbol, String)> {
+    let Some(lang @ (LangId::Rust | LangId::TypeScript | LangId::Tsx | LangId::Swift)) = lang
+    else {
+        return Vec::new();
+    };
+    let query = split_zoom_line_anchor(query).0;
+    let name = declaration_name::strip_prefix(query, Some(lang)).unwrap_or(query);
+    let Some(declaration) = declaration_name::parse(name).filter(|d| d.parameters.is_some()) else {
+        return Vec::new();
+    };
+    let base = declaration.member().replace("::", ".");
+    let mut candidates: Vec<_> = all_symbols
+        .iter()
+        .filter_map(|symbol| {
+            let qualified = qualified_symbol_name_with_separator(symbol, ".");
+            let name =
+                outline_owner_alias(symbol, lang).map(|owner| format!("{owner}.{}", symbol.name));
+            if lang == LangId::Swift {
+                if base != symbol.name
+                    && base != qualified
+                    && name.as_deref() != Some(base.as_str())
+                {
+                    return None;
+                }
+                let node = swift::declaration(swift_root?, source, symbol)?;
+                return Some((symbol, swift::format_selector(source, node, &qualified)?));
+            }
+            let matches_member = base == symbol.name
+                || base
+                    .strip_suffix(&symbol.name)
+                    .is_some_and(|owner| owner.ends_with('.'));
+            if matches_member && matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method) {
+                Some((symbol, name.unwrap_or(qualified)))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut counts = HashMap::new();
+    for (_, name) in &candidates {
+        *counts.entry(name.clone()).or_insert(0usize) += 1;
+    }
+    for (symbol, name) in &mut candidates {
+        if lang != LangId::Swift || counts[name.as_str()] > 1 {
+            *name = format!("{name}#L{}", symbol.range.start_line.saturating_add(1));
+        }
+    }
+    candidates
+}
+
+fn symbol_not_found_message(
+    symbol_name: &str,
+    all_symbols: &[Symbol],
+    is_heading: bool,
+    preferred: Vec<(&Symbol, String)>,
+) -> String {
     let item_label = if is_heading { "heading" } else { "symbol" };
     let suggestions = nearest_outline_symbols(
         symbol_name,
         all_symbols,
         is_heading,
         MAX_ZOOM_SYMBOL_SUGGESTIONS,
+        preferred,
     );
     if !suggestions.is_empty() {
         let outline_label = if is_heading {
@@ -1341,8 +1409,8 @@ fn parse_stringified_symbol_array(raw: &str) -> Option<Vec<String>> {
 
 /// Normalize `symbol` / `symbols` into one or more lookup names.
 ///
-/// For code files, a string is split at top-level commas and whitespace. Separators
-/// inside a signature's parentheses, brackets, or generic arguments stay intact.
+/// For code files, a string is split at top-level commas and whitespace. A
+/// declaration's prefix and groups within its signature stay intact.
 /// A pasted menu entry keeps only its selector before lookup. Markdown/HTML headings
 /// keep the full string (headings may contain spaces).
 fn parse_zoom_symbol_names(
@@ -1392,14 +1460,14 @@ fn parse_zoom_symbol_names(
         return Ok(vec![trimmed.to_string()]);
     }
 
-    Ok(split_zoom_symbol_list(raw))
+    Ok(split_zoom_symbol_list(raw, lang))
 }
 
-fn split_zoom_symbol_list(raw: &str) -> Vec<String> {
+fn split_zoom_symbol_list(raw: &str, lang: Option<LangId>) -> Vec<String> {
     let Some(raw) = normalize_zoom_symbol_entry(raw) else {
         return Vec::new();
     };
-    declaration_name::split_symbol_string(&raw)
+    declaration_name::split_symbol_string(&raw, lang)
         .iter()
         .filter_map(|name| normalize_zoom_symbol_entry(name))
         .collect()
@@ -1593,7 +1661,7 @@ fn zoom_one_symbol_inner(
         );
     }
 
-    if let Err(error) = crate::data_layer::grammar::prepare(ctx, path) {
+    if let Err(error) = crate::data_layer::grammar::prepare_for_read(ctx, path) {
         return crate::data_layer::grammar::error_response_for_path(&req.id, &error, path);
     }
     let matches = match resolve_zoom_symbol(
@@ -1667,7 +1735,20 @@ fn zoom_one_symbol_inner(
             path,
             cfg!(feature = "wasm-grammars"),
         ) {
-            Ok(all_symbols) => symbol_not_found_message(symbol_name, &all_symbols, is_heading),
+            Ok(all_symbols) => {
+                let swift_root = analysis
+                    .swift_trees
+                    .get(file)
+                    .map(tree_sitter::Tree::root_node);
+                let preferred = preferred_declaration_suggestions(
+                    symbol_name,
+                    &all_symbols,
+                    lang,
+                    swift_root,
+                    source,
+                );
+                symbol_not_found_message(symbol_name, &all_symbols, is_heading, preferred)
+            }
             Err(error) if crate::data_layer::grammar::is_grammar_error(&error) => {
                 return crate::data_layer::grammar::error_response_for_path(&req.id, &error, path)
             }
@@ -2214,6 +2295,15 @@ fn resolve_zoom_symbol(
     if !matches.is_empty() {
         return Ok(matches);
     }
+    let name = if let Some(signature) = declaration_name::strip_prefix(name, lang) {
+        matches = lookup(signature)?;
+        if !matches.is_empty() {
+            return Ok(matches);
+        }
+        signature
+    } else {
+        name
+    };
     // Every retry keeps the requested member: the last segment before the
     // parameter list. A name that cannot be split that way gets no retry,
     // because a cut in the wrong place could look up the member's owner.
@@ -2255,16 +2345,34 @@ fn resolve_zoom_symbol(
             }
         }
         if let Some(arguments) = swift::parse_selector(base, text) {
-            if !arguments.is_empty_prefix() {
-                let root = swift_zoom_tree(analysis, file, path, source)?.root_node();
-                matches.retain(|candidate| {
-                    swift::declaration(root, source, &candidate.symbol)
-                        .is_some_and(|node| arguments.matches(source, node))
-                });
+            if arguments.is_empty_prefix() {
+                return Ok(matches);
             }
-            if arguments.allows_base_fallback() && matches.is_empty() {
-                return lookup(base);
+            let root = swift_zoom_tree(analysis, file, path, source)?.root_node();
+            let declarations = matches.iter().filter_map(|candidate| {
+                swift::declaration(root, source, &candidate.symbol).map(|node| (candidate, node))
+            });
+            let selected: Vec<_> = declarations
+                .clone()
+                .filter(|(_, node)| arguments.matches(source, *node))
+                .map(|(candidate, _)| candidate.clone())
+                .collect();
+            if !selected.is_empty() {
+                return Ok(selected);
             }
+            if arguments.allows_base_fallback() {
+                return Ok(matches);
+            }
+            // A wrong label can still identify one in-file declaration by its
+            // name. Don't choose between overloads or return a same-named property.
+            if anchor_line.is_none() {
+                let mut in_file =
+                    declarations.filter(|(candidate, _)| Path::new(&candidate.file) == path);
+                if let (Some((only, _)), None) = (in_file.next(), in_file.next()) {
+                    return Ok(vec![only.clone()]);
+                }
+            }
+            return Ok(selected);
         }
         return Ok(matches);
     }
@@ -3513,6 +3621,37 @@ mod tests {
             assert_eq!(response["success"], true, "{paste}: {response}");
             let content = response["content"].as_str().unwrap();
             assert_eq!(content.trim(), format!("{declaration} {{}}"), "{paste}");
+        }
+    }
+
+    #[test]
+    fn zoom_swift_mismatched_selectors_suggest_pasteable_overloads() {
+        let ctx = make_ctx();
+        let path = fixture_path("zoom_selectors.swift");
+        for (miss, expected) in [
+            (
+                "DataRequest.validate(_:)",
+                vec![
+                    "DataRequest.validate(statusCode:)",
+                    "DataRequest.validate(contentType:)",
+                    "DataRequest.validate()",
+                ],
+            ),
+            (
+                "check(wrong:)",
+                vec!["check(using:)#L36", "check(using:)#L37"],
+            ),
+        ] {
+            let response = zoom_fixture(&ctx, &path, miss);
+            assert_eq!(response["code"], "symbol_not_found", "{response}");
+            let message = response["message"].as_str().unwrap();
+            let selectors: Vec<_> = message.split('`').skip(1).step_by(2).collect();
+            assert_eq!(selectors, expected, "{response}");
+            for selector in selectors {
+                let retry = zoom_fixture(&ctx, &path, selector);
+                assert_eq!(retry["success"], true, "{selector}: {retry}");
+                assert_ne!(retry["kind"], AMBIGUOUS_SYMBOL_KIND, "{selector}: {retry}");
+            }
         }
     }
 

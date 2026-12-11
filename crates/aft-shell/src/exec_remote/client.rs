@@ -417,7 +417,7 @@ impl ExecRemoteClient {
         let provided: Arc<[String]> = catalog
             .modules
             .iter()
-            .filter(|module| module.module_id == route.module_id)
+            .filter(|module| module.is_running() && module.module_id == route.module_id)
             .inspect(|_| listed = true)
             .filter_map(|module| module.capabilities.as_ref())
             .flat_map(|capabilities| capabilities.provides.iter().cloned())
