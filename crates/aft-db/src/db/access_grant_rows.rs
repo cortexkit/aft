@@ -168,6 +168,22 @@ const LIVE: &str = "FROM access_grants g
 
 const ROW: &str = "g.grant_id,g.owner,g.scope_ref,g.epoch,g.path,g.kind,g.mode,g.granted_at_ms,g.card_ref,a.kind,a.agent_id,s.parent_owner,s.parent,s.parent_epoch,g.source";
 
+/// Live write authority regardless of the holder or source, including legacy
+/// rows that have not yet been assigned a grant id. Never backfills rows.
+pub fn live_write_paths(conn: &Connection) -> rusqlite::Result<Vec<(PathBuf, GrantKind)>> {
+    let mut statement = conn.prepare(&format!("SELECT g.path,g.kind {LIVE} AND g.mode='write'"))?;
+    let rows = statement.query_map([], |row| {
+        let path = PathBuf::from(row.get::<_, String>(0)?);
+        let kind = match row.get::<_, String>(1)?.as_str() {
+            "subtree" => GrantKind::Subtree,
+            "file" => GrantKind::File,
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        };
+        Ok((path, kind))
+    })?;
+    rows.collect()
+}
+
 struct RawRow {
     row: GrantRow,
     role: String,

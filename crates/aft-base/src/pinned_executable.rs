@@ -50,6 +50,12 @@ thread_local! {
 const OWNER_LOCK: &str = "owner.lock";
 pub const TASK_IMAGE_DIR: &str = "startup-image";
 
+/// The daemon's installed image directory, without initializing the pin or
+/// substituting the current executable in a standalone process.
+pub fn initialized_pin_directory() -> Option<&'static Path> {
+    PINNED.get().map(|pin| pin.directory.as_path())
+}
+
 #[cfg(target_os = "macos")]
 struct StartupSource {
     path: PathBuf,

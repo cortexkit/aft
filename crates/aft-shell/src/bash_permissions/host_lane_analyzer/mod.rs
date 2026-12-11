@@ -6,12 +6,43 @@ use std::path::{Path, PathBuf};
 
 use crate::bash_background::BashShell;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod authority;
 #[cfg(unix)]
 mod resolve;
 #[cfg(unix)]
 mod syntax;
 #[cfg(unix)]
 mod wrappers;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod writability;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use writability::analyze_for_project;
+
+/// A fresh project's complete input set, not just the active harness's
+/// effective configuration. The caller must supply the live owning connection
+/// and all task artifact roots (including layouts outside the storage root).
+pub struct ProjectInputs<'a> {
+    pub project_root: &'a Path,
+    pub tiers: &'a [aft_base::config_resolve::ConfigTier],
+    pub config_mode: aft_base::config_resolve::ConfigMode<'a>,
+    pub storage_root: &'a Path,
+    pub task_roots: &'a [PathBuf],
+    pub db: &'a rusqlite::Connection,
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn analyze_for_project(
+    _command: &str,
+    _shell: BashShell,
+    _shell_path: &Path,
+    _working_folder: &Path,
+    _environment: &BTreeMap<OsString, OsString>,
+    _project: ProjectInputs<'_>,
+) -> Result<Analysis, NotProvable> {
+    Err(NotProvable::UnsupportedPlatform)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]

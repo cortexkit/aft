@@ -141,6 +141,8 @@ pub use remote::run_for_test as run_remote_shell_for_test;
 
 mod tool_launch_policy;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) mod host_lane_bounds;
 #[cfg(unix)]
 mod worker_reads;
 
@@ -2053,24 +2055,7 @@ fn build_native_profile(
         }
         shell_write_deny.extend(managed_paths);
 
-        let mut cache_roots = vec![
-            home.join(".cargo/registry"),
-            home.join(".cargo/git"),
-            home.join(".rustup/downloads"),
-            home.join(".npm"),
-            home.join(".bun/install/cache"),
-            home.join(".cache/pip"),
-            home.join(".cache/uv"),
-            home.join(".cache/go-build"),
-            home.join(".gradle/caches"),
-            home.join(".m2/repository"),
-        ];
-        #[cfg(target_os = "macos")]
-        cache_roots.extend([
-            home.join("Library/Caches/pip"),
-            home.join("Library/Caches/uv"),
-            home.join("Library/Caches/go-build"),
-        ]);
+        let mut cache_roots = worker_reads::default_cache_roots(&home);
         #[cfg(test)]
         cache_roots.extend(candidate_snapshot::cache_candidates());
         cache_roots.retain(|path| profile_candidate_is_dir(path));

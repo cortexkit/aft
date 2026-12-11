@@ -1,0 +1,231 @@
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::{CString, OsString};
+use std::fs::{self, Metadata};
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
+
+use aft_base::pinned_executable::{initialized_pin_directory, TASK_IMAGE_DIR};
+
+use super::{authority, Analysis, NotProvable, ProgramRefusal, ProjectInputs};
+use crate::bash_background::BashShell;
+use crate::sandbox_spawn::host_lane_bounds::{self, WriteBounds};
+
+/// Analyze the command and its launch shell with the bound on every sandboxed
+/// session's write authority. Call afresh at filing and at each list check.
+pub fn analyze_for_project(
+    command: &str,
+    shell: BashShell,
+    shell_path: &Path,
+    working_folder: &Path,
+    environment: &BTreeMap<OsString, OsString>,
+    project: ProjectInputs<'_>,
+) -> Result<Analysis, NotProvable> {
+    if shell != BashShell::Bash {
+        return Err(NotProvable::LaunchShell);
+    }
+    let policy = host_lane_bounds::derive(project)
+        .and_then(ProgramPolicy::new)
+        .map_err(|_| NotProvable::ProgramPolicy(ProgramRefusal::AgentWritable))?;
+    super::analyze(
+        command,
+        shell,
+        shell_path,
+        working_folder,
+        environment,
+        |spelling, canonical| policy.check(spelling, canonical),
+    )
+}
+
+struct ProgramPolicy {
+    broad: bool,
+    write: PathSet,
+    pin: PathSet,
+    task: PathSet,
+}
+
+impl ProgramPolicy {
+    fn new(bounds: WriteBounds) -> io::Result<Self> {
+        let mut policy = Self {
+            broad: bounds.broad,
+            write: PathSet::default(),
+            pin: PathSet::default(),
+            task: PathSet::default(),
+        };
+        for path in bounds.trees {
+            policy.write.insert(&path, true)?;
+        }
+        for path in bounds.files {
+            policy.write.insert(&path, false)?;
+        }
+        if let Some(pin) = initialized_pin_directory() {
+            policy.pin.insert(pin, true)?;
+        }
+        for root in bounds.task_roots {
+            policy.task.insert(&root, true)?;
+        }
+        Ok(policy)
+    }
+
+    fn check(&self, spelling: &Path, canonical: &Path) -> Result<(), ProgramRefusal> {
+        let check_chain = |path| -> Result<_, ProgramRefusal> {
+            let mut chain = Chain {
+                policy: self,
+                link_hops: 0,
+            };
+            let mut resolved = PathBuf::new();
+            chain.walk(path, &mut resolved)?;
+            let resolved = resolved
+                .symlink_metadata()
+                .map_err(|_| ProgramRefusal::AgentWritable)?;
+            let expected = canonical
+                .symlink_metadata()
+                .map_err(|_| ProgramRefusal::AgentWritable)?;
+            if !resolved.is_file() || identity(&resolved) != identity(&expected) {
+                return Err(ProgramRefusal::AgentWritable);
+            }
+            // A writable inode can be reached through a second name inside a
+            // bound even if every ancestor of this name is protected.
+            if expected.nlink() > 1 && can_change(canonical, &expected) {
+                return Err(ProgramRefusal::AgentWritable);
+            }
+            Ok(())
+        };
+        check_chain(spelling)?;
+        if spelling != canonical {
+            check_chain(canonical)?;
+        }
+        Ok(())
+    }
+}
+
+struct Chain<'a> {
+    policy: &'a ProgramPolicy,
+    link_hops: usize,
+}
+
+impl Chain<'_> {
+    fn walk(&mut self, spelling: &Path, resolved: &mut PathBuf) -> Result<(), ProgramRefusal> {
+        if resolved.as_os_str().is_empty() && !spelling.is_absolute() {
+            return Err(ProgramRefusal::AgentWritable);
+        }
+        for component in spelling.components() {
+            match component {
+                Component::RootDir | Component::Normal(_) => resolved.push(component),
+                Component::ParentDir => {
+                    resolved.pop();
+                    continue;
+                }
+                Component::CurDir => continue,
+                Component::Prefix(_) => return Err(ProgramRefusal::AgentWritable),
+            }
+            let meta = resolved
+                .symlink_metadata()
+                .map_err(|_| ProgramRefusal::AgentWritable)?;
+            let covers = |set: &PathSet| {
+                set.covers(resolved, &meta)
+                    .map_err(|_| ProgramRefusal::AgentWritable)
+            };
+            if (resolved
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case(TASK_IMAGE_DIR))
+                && covers(&self.policy.task)?)
+                || covers(&self.policy.pin)?
+            {
+                return Err(ProgramRefusal::PinOrTaskImage);
+            }
+            if (self.policy.broad || covers(&self.policy.write)?) && can_change(resolved, &meta) {
+                return Err(ProgramRefusal::AgentWritable);
+            }
+            if meta.is_symlink() {
+                self.link_hops += 1;
+                if self.link_hops > 40 {
+                    return Err(ProgramRefusal::AgentWritable);
+                }
+                let target = fs::read_link(&resolved).map_err(|_| ProgramRefusal::AgentWritable)?;
+                resolved.pop();
+                self.walk(&target, resolved)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn can_change(path: &Path, metadata: &Metadata) -> bool {
+    CString::new(path.as_os_str().as_bytes())
+        .map_or(true, |path| authority::may_change(&path, metadata))
+}
+
+type Identity = (u64, u64);
+
+fn identity(metadata: &Metadata) -> Identity {
+    (metadata.dev(), metadata.ino())
+}
+
+#[derive(Default)]
+struct PathSet {
+    trees: HashSet<PathBuf>,
+    files: HashSet<PathBuf>,
+    tree_ids: HashSet<Identity>,
+    file_ids: HashSet<Identity>,
+}
+
+impl PathSet {
+    fn insert(&mut self, path: &Path, tree: bool) -> io::Result<()> {
+        if !path.is_absolute() || path.as_os_str().as_bytes().contains(&0) {
+            return Err(io::Error::other("write bound is not an absolute OS path"));
+        }
+        let paths = if tree {
+            &mut self.trees
+        } else {
+            &mut self.files
+        };
+        paths.insert(path.to_path_buf());
+        let target = aft_base::policy_path::canonicalize_lenient(path)
+            .ok_or_else(|| io::Error::other("write bound is unreadable"))?;
+        match target.symlink_metadata() {
+            Ok(meta) => {
+                let ids = if tree {
+                    &mut self.tree_ids
+                } else {
+                    &mut self.file_ids
+                };
+                ids.insert(identity(&meta));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        paths.insert(target);
+        Ok(())
+    }
+
+    fn covers(&self, path: &Path, metadata: &Metadata) -> io::Result<bool> {
+        if self.files.contains(path) || self.file_ids.contains(&identity(metadata)) {
+            return Ok(true);
+        }
+        // Compare native identities as well as spellings. In particular, a
+        // case-insensitive mount can give the same directory two spellings
+        // without realpath folding both the same way. On a case-sensitive
+        // mount this does not conflate distinct folders.
+        for (index, ancestor) in path.ancestors().enumerate() {
+            if self.trees.contains(ancestor) {
+                return Ok(true);
+            }
+            if !self.tree_ids.is_empty() {
+                let id = if index == 0 {
+                    identity(metadata)
+                } else {
+                    identity(&ancestor.symlink_metadata()?)
+                };
+                if self.tree_ids.contains(&id) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests;
