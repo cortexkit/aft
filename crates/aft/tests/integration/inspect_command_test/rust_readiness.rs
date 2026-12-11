@@ -128,6 +128,22 @@ pub(super) fn has_saved_compiler_check(diagnostics: &Value) -> bool {
         .any(|note| note.contains("from the last completed check"))
 }
 
+// Let process startup and initialize finish outside inspect's shorter startup
+// wait. The analyzer can still be indexing or running its first compiler check.
+pub(super) fn wait_for_rust_server_startup(ctx: &AppContext, file: &Path) {
+    let config = ctx.config();
+    let outcome = crate::test_helpers::settled_lsp(&mut ctx.lsp(), |manager| {
+        manager.ensure_server_for_file_detailed(file, &config)
+    });
+    assert!(
+        outcome
+            .successful
+            .iter()
+            .any(|key| key.kind == ServerKind::Rust),
+        "rust-analyzer did not start: {outcome:?}"
+    );
+}
+
 pub(super) fn wait_for_gated_warm_inspect(ctx: &AppContext, expected_errors: u64) -> Value {
     let deadline = Instant::now() + Duration::from_secs(120);
     let pause = Duration::from_millis(50);

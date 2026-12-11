@@ -6903,8 +6903,10 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
     // A restart can restore only the record whose atomic write has completed.
     wait_for_completed_rust_check(&storage, 0, || {})
         .unwrap_or_else(|error| panic!("{error}\nRust check timeline:\n{trace}"));
+    let file = root.join("src/lib.rs");
     drop(ctx);
     let ctx = new_context();
+    rust_readiness::wait_for_rust_server_startup(&ctx, &file);
     let started = std::time::Instant::now();
     let cold = scoped_diagnostics_inspect(&ctx, "saved-cold", "src");
     assert!(
@@ -6924,10 +6926,7 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
     write_file(&root, "src/lib.rs", "pub fn answer() -> u8 { unknown }\n");
     let ctx = new_context();
     let config = ctx.config();
-    let file = root.join("src/lib.rs");
-    crate::test_helpers::settled_lsp(&mut ctx.lsp(), |startup_manager| {
-        startup_manager.ensure_server_for_file(&file, &config)
-    });
+    rust_readiness::wait_for_rust_server_startup(&ctx, &file);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
     loop {
         ctx.lsp().drain_events();
@@ -6966,6 +6965,7 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
     }
     drop(ctx);
     let ctx = new_context();
+    rust_readiness::wait_for_rust_server_startup(&ctx, &file);
     let started = std::time::Instant::now();
     let restored_errors = scoped_diagnostics_inspect(&ctx, "saved-errors-cold", "src");
     let restored_elapsed = started.elapsed();
