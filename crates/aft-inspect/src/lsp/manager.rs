@@ -8739,7 +8739,7 @@ fn walk_applicable_area_uncached(
     crate::io_accounting::WORK
         .applicability_walks
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    delay_applicability_walk_for_test();
+    delay_applicability_walk_for_test(scope_roots.is_some_and(|roots| !roots.is_empty()));
 
     let walk_roots = match scope_roots.filter(|roots| !roots.is_empty()) {
         // Explicit scope roots can contain symlinked parent components. Resolve
@@ -8861,17 +8861,17 @@ fn is_windows_verbatim(path: &Path) -> bool {
     )
 }
 
-/// Test hook: hold the applicability walk so a test can prove that configure
-/// does not wait for it. Debug builds only. `AFT_TEST_APPLICABILITY_WALK_DELAY_MS`
-/// caps the hold in milliseconds. When `AFT_TEST_APPLICABILITY_WALK_SIGNAL`
-/// names a file, it is written as the hold starts; when
-/// `AFT_TEST_APPLICABILITY_WALK_RELEASE` names a file, the hook waits for it to
-/// appear or until the cap expires.
-fn delay_applicability_walk_for_test() {
+/// Debug-build test hook: `AFT_TEST_APPLICABILITY_WALK_DELAY_MS` holds the walk, `..._SIGNAL` names a
+/// file written as the hold starts, `..._RELEASE` a file that ends it, and `..._SCOPED_ONLY` limits it to
+/// scoped (inspect) walks, ignoring configure's whole-project walk. `_scoped` is unused in release builds.
+fn delay_applicability_walk_for_test(_scoped: bool) {
     #[cfg(debug_assertions)]
     if let Some(delay_ms) = std::env::var("AFT_TEST_APPLICABILITY_WALK_DELAY_MS")
         .ok()
         .and_then(|raw| raw.parse::<u64>().ok())
+        .filter(|_| {
+            _scoped || std::env::var_os("AFT_TEST_APPLICABILITY_WALK_SCOPED_ONLY").is_none()
+        })
     {
         if let Some(signal) = std::env::var_os("AFT_TEST_APPLICABILITY_WALK_SIGNAL") {
             let _ = std::fs::write(signal, b"walking");

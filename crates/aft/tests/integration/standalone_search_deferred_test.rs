@@ -622,7 +622,7 @@ fn assert_read_answers_during_inspect_lsp_work(
     );
 }
 
-/// An inspect walks the project to decide which language servers apply. The
+/// An inspect walks its scope to decide which language servers apply. The
 /// walk used to run under the language-server manager lock, and the
 /// standalone loop takes that lock between requests (LSP event drains,
 /// configure maintenance, the status bar), so a read sent during the walk
@@ -641,6 +641,10 @@ fn standalone_read_answers_while_inspect_walks_for_language_servers() {
             "AFT_TEST_APPLICABILITY_WALK_DELAY_MS",
             std::ffi::OsStr::new(&delay_ms),
         ),
+        (
+            "AFT_TEST_APPLICABILITY_WALK_SCOPED_ONLY",
+            std::ffi::OsStr::new("1"),
+        ),
         ("AFT_TEST_APPLICABILITY_WALK_SIGNAL", signal.as_os_str()),
     ]);
     let configure = aft.send(&configure_without_indexes(&project));
@@ -654,7 +658,7 @@ fn standalone_read_answers_while_inspect_walks_for_language_servers() {
         &signal,
         "the applicability walk",
         "src/main.rs",
-        json!({"sections": ["diagnostics"]}),
+        json!({"sections": ["diagnostics"], "scope": "src"}),
     );
     assert!(aft.shutdown().success());
 }
