@@ -3,7 +3,7 @@
   "targeted_mechanism": "none",
   "kind": "harness",
   "fixtures": [
-    "crates/aft-github/src/gh_shim/v22_tests.rs"
+    "harness-goldens"
   ],
   "note": "The GitHub shim reports unsupported output filters on governed GraphQL review-thread mutations. Search ranking and routing are unchanged."
 }
