@@ -191,11 +191,11 @@ const PLUGIN_VERSION: string = (() => {
   }
 })();
 
-const ANNOUNCEMENT_VERSION = "0.73.0";
+const ANNOUNCEMENT_VERSION = "0.73.1";
 const ANNOUNCEMENT_FEATURES: string[] = [
-  "SystemVerilog and Verilog files now work in outline and zoom, contributed by @henry-hsieh.",
-  "On Linux without bubblewrap, the sandbox still enforces your read deny list.",
-  "Paid embedding and rerank providers report their token use to CortexKit's Spending Tracker.",
+  "aft_zoom names where a missed symbol is defined.",
+  "More shell commands pass permission checks without asking.",
+  "bash_watch waits up to the session limit instead of refusing.",
 ];
 
 /**
