@@ -165,6 +165,10 @@ fn standalone_configure_replays_completed_task_before_queued_completion_drain() 
 /// and goes back to accepting the next connection; the test still fails if no
 /// well-formed request arrives within its own overall bound.
 fn read_http_request(stream: &mut TcpStream) -> Option<String> {
+    read_http_request_with_timeout(stream, Duration::from_secs(2))
+}
+
+fn read_http_request_with_timeout(stream: &mut TcpStream, timeout: Duration) -> Option<String> {
     // On macOS an accepted socket inherits O_NONBLOCK from a nonblocking
     // listener, so a read before the request arrives fails with WouldBlock
     // instead of waiting. Make the timeout below the only limit.
@@ -172,7 +176,7 @@ fn read_http_request(stream: &mut TcpStream) -> Option<String> {
         .set_nonblocking(false)
         .expect("make embedding stream blocking");
     stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
+        .set_read_timeout(Some(timeout))
         .expect("set embedding read timeout");
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -282,6 +286,76 @@ fn start_embedding_server() -> (
         release_tx,
         handle,
     )
+}
+
+/// The dropped-connection path in `read_http_request`: a client that goes
+/// away (clean close/reset, or silence until the read timeout) must be
+/// skipped so the next connection is still served, instead of panicking the
+/// fake server thread.
+#[test]
+fn fake_embedding_server_skips_abandoned_attempts() {
+    use std::io::Read as _;
+
+    const TIMEOUT: Duration = Duration::from_millis(200);
+    const MARKER: &str = "fake-embedding-liveness-probe";
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind probe server");
+    let address = listener.local_addr().expect("probe server address");
+    let (done_tx, done_rx) = mpsc::channel::<(usize, String)>();
+    let server = thread::spawn(move || {
+        let mut skipped = 0;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let (mut stream, _) = listener.accept().expect("accept probe request");
+            match read_http_request_with_timeout(&mut stream, TIMEOUT) {
+                None => skipped += 1,
+                Some(request) => {
+                    write_embedding_response(&mut stream);
+                    let _ = done_tx.send((skipped, request));
+                    return;
+                }
+            }
+        }
+        panic!("well-formed probe request did not reach the fake server");
+    });
+
+    // Attempt one goes away without sending anything (clean close on the
+    // client; a reset/abort from a timed-out client lands on the same
+    // `None` path in the helper).
+    drop(TcpStream::connect(address).expect("probe connect-and-close"));
+    // Attempt two stays silent past the read timeout, then goes away.
+    let silent = TcpStream::connect(address).expect("probe silent connect");
+    thread::sleep(TIMEOUT + Duration::from_millis(300));
+    drop(silent);
+
+    // Attempt three is well-formed and must still be answered.
+    let body = format!(r#"{{"input":"{MARKER}"}}"#);
+    let mut good = TcpStream::connect(address).expect("probe good connect");
+    good.set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("probe read timeout");
+    write!(
+        good,
+        "POST /embeddings HTTP/1.1\r\nHost: {address}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .expect("probe write request");
+    let mut reply = String::new();
+    good.read_to_string(&mut reply)
+        .expect("probe read response");
+    assert!(
+        reply.starts_with("HTTP/1.1 200 OK"),
+        "probe request not answered: {reply:?}"
+    );
+
+    let (skipped, request) = done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("probe server result");
+    assert_eq!(skipped, 2, "abandoned attempts were not both skipped");
+    assert!(
+        request.contains(MARKER),
+        "server saw the wrong request: {request:?}"
+    );
+    server.join().expect("probe server joins");
 }
 
 #[test]
