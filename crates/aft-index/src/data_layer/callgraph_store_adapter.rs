@@ -3669,6 +3669,9 @@ fn data_layer_record_keys(file: &str, current: blake3::Hash) -> Vec<String> {
         .is_some_and(|extension| extension == "h")
     {
         vec!["c".to_string(), "cpp".to_string(), "objc".to_string()]
+    } else if let Some(language) = crate::data_layer::grammar::downloaded_language(Path::new(file))
+    {
+        vec![language.to_string()]
     } else {
         language_for(file, &[]).into_iter().collect()
     };

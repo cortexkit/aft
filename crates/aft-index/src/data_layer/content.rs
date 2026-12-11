@@ -242,6 +242,17 @@ pub fn language_for(path: &str, source: &[u8]) -> Option<String> {
         }
     } else {
         if let Some(language) = super::grammar::downloaded_language(path) {
+            if language == "systemverilog" && crate::parser::downloaded::ambiguous_hdl_path(path) {
+                // Keep inability to load/parse as a candidate so extraction reports
+                // its typed gap; only a completed negative check rejects HDL.
+                let confirmed = parsed_text(source).and_then(|text| {
+                    crate::parser::downloaded::confirm_hdl_source(path, text)
+                        .map_err(join::extraction_error)
+                });
+                if matches!(confirmed, Ok(false)) {
+                    return None;
+                }
+            }
             return Some(language.into());
         }
         match crate::callgraph_extractor::source_language(path) {
@@ -332,8 +343,8 @@ pub fn extract(source: &[u8], language: &str) -> Result<ContentRecord, ManifestJ
 /// same file can be parsed incrementally by [`extract_incremental`].
 #[derive(Clone)]
 pub struct SyntaxTree {
-    tree: tree_sitter::Tree,
-    language: LangId,
+    pub(super) tree: tree_sitter::Tree,
+    pub(super) language: LangId,
 }
 
 fn parsed_text(source: &[u8]) -> Result<&str, ManifestJoinError> {
@@ -951,6 +962,9 @@ fn outline_kind_name(kind: &crate::symbols::SymbolKind) -> &'static str {
         SymbolKind::Heading => "heading",
         SymbolKind::FileSummary => "file_summary",
         SymbolKind::Macro => "macro",
+        SymbolKind::Module => "module",
+        SymbolKind::Package => "package",
+        SymbolKind::Task => "task",
     }
 }
 
@@ -969,6 +983,9 @@ fn outline_kind(name: &str) -> Option<crate::symbols::SymbolKind> {
         "heading" => SymbolKind::Heading,
         "file_summary" => SymbolKind::FileSummary,
         "macro" => SymbolKind::Macro,
+        "module" => SymbolKind::Module,
+        "package" => SymbolKind::Package,
+        "task" => SymbolKind::Task,
         _ => return None,
     })
 }

@@ -390,7 +390,13 @@ fn outline_single_file(
             .map(|f| f.to_string_lossy().to_string())
             .unwrap_or_else(|| file.to_string())
     };
-    let mut text = format_single_file_tree(&filename, &entries);
+    let mut text = if downloaded_language(&path) == Some("systemverilog") {
+        let mut output = format!("{filename}\n");
+        render_hdl_entries(&entries, "", 1, &mut output, true);
+        output
+    } else {
+        format_single_file_tree(&filename, &entries)
+    };
     let mut complete = true;
     if is_http_url(file) {
         let notice = crate::url_fetch::download_notice(&path);
@@ -1724,6 +1730,8 @@ fn handle_outline_files_mode(
         tree_roots.push(root);
     }
 
+    // Classify ambiguous files before computing directory rollups and rows.
+    let grammar_gaps = populate_downloaded_file_symbols(&mut file_entries, ctx, &mut skipped_files);
     for root in &tree_roots {
         aggregate_outline_directory(*root, &mut directory_nodes, &file_entries);
     }
@@ -1733,8 +1741,7 @@ fn handle_outline_files_mode(
         &file_entries,
         max_output_bytes.saturating_sub(empty_targets.iter().map(String::len).sum::<usize>()),
     );
-    let grammar_gaps =
-        populate_rendered_file_symbols(&rows, &mut file_entries, ctx, &mut skipped_files);
+    populate_rendered_file_symbols(&rows, &mut file_entries, ctx);
     let table = format_files_table(&rows, &directory_nodes, &file_entries, max_output_bytes);
     let mut text = table.into_string();
     for explanation in empty_targets {
@@ -2206,7 +2213,11 @@ fn plan_outline_file_rows_with_length(
 fn outline_file_entry(path: &Path, display_root: &Path) -> Option<OutlineFileEntry> {
     let rel_path =
         relative_path_from_root(path, display_root).unwrap_or_else(|| path_to_slash(path));
-    let detected_language = detect_language(path);
+    let detected_language = if crate::parser::downloaded::ambiguous_hdl_path(path) {
+        None
+    } else {
+        crate::parser::detect_language_any(path, cfg!(feature = "wasm-grammars"))
+    };
     let content = inspect_outline_file_content(path).unwrap_or(OutlineFileContentStats {
         binary: false,
         lines: None,
@@ -2227,8 +2238,7 @@ fn outline_file_entry(path: &Path, display_root: &Path) -> Option<OutlineFileEnt
     })
 }
 
-fn populate_rendered_file_symbols(
-    rows: &[OutlineTableRow],
+fn populate_downloaded_file_symbols(
     file_entries: &mut [OutlineFileEntry],
     ctx: &AppContext,
     skipped_files: &mut Vec<SkippedFile>,
@@ -2237,41 +2247,35 @@ fn populate_rendered_file_symbols(
     let mut dynamic_parser = FileParser::with_symbol_cache(ctx.symbol_cache())
         .with_source_capture()
         .with_dynamic_languages(cfg!(feature = "wasm-grammars"));
-    let rendered = rows
-        .iter()
-        .filter_map(|row| match row {
-            OutlineTableRow::File(file_id) => Some(*file_id),
-            OutlineTableRow::Rollup(_) => None,
-        })
-        .collect::<HashSet<_>>();
     // A directory rollup hides symbol rows, not the files' parse coverage.
-    for (file_id, entry) in file_entries.iter_mut().enumerate() {
-        let dynamic = downloaded_language(&entry.absolute_path).is_some();
-        if !rendered.contains(&file_id) && !dynamic {
+    for entry in file_entries {
+        let path = &entry.absolute_path;
+        if downloaded_language(path).is_none() || entry.symbols.is_some() {
             continue;
         }
-        if entry.symbols.is_some() {
+        let metadata = match crate::bounded_io::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                skipped_files.push(SkippedFile::new(&entry.path, "file_not_found"));
+                continue;
+            }
+        };
+        if let Err(error) = crate::parser::downloaded::check_source_size(path, metadata.len()) {
+            skipped_files.push(SkippedFile::new(&entry.path, outline_error_reason(&error)));
+            continue;
+        }
+        if metadata.len() > MAX_OUTLINE_FILE_BYTES {
+            skipped_files.push(SkippedFile::new(&entry.path, "too_large"));
             continue;
         }
         if entry.language == "binary" {
             entry.symbols = Some(0);
             continue;
         }
-        let path = entry.absolute_path.clone();
-        if dynamic {
-            let metadata = match crate::bounded_io::metadata(&path) {
-                Ok(metadata) => metadata,
-                Err(_) => {
-                    skipped_files.push(SkippedFile::new(&entry.path, "file_not_found"));
-                    continue;
-                }
-            };
-            if metadata.len() > MAX_OUTLINE_FILE_BYTES {
-                skipped_files.push(SkippedFile::new(&entry.path, "too_large"));
-                continue;
-            }
-            if let Some(count) = cached_symbol_count(ctx, &path, &metadata) {
-                match dynamic_parser.cached_has_error(&path) {
+        let ambiguous = crate::parser::downloaded::ambiguous_hdl_path(path);
+        if !ambiguous {
+            if let Some(count) = cached_symbol_count(ctx, path, &metadata) {
+                match dynamic_parser.cached_has_error(path) {
                     Some(true) => {
                         skipped_files.push(SkippedFile::new(&entry.path, "parse_error"));
                         continue;
@@ -2280,51 +2284,72 @@ fn populate_rendered_file_symbols(
                         entry.symbols = Some(count);
                         continue;
                     }
-                    // Symbol tables loaded from index-store records have no
-                    // syntax verdict. Validate their source before using the count.
+                    // Index-store symbols do not carry a syntax verdict.
                     None => (),
                 }
             }
-            let symbols = crate::data_layer::grammar::prepare_for_read(ctx, &path).and_then(|_| {
-                let parsed = dynamic_parser.parse_snapshot(&path)?;
-                if parsed.tree.root_node().has_error() {
-                    skipped_files.push(SkippedFile::new(&entry.path, "parse_error"));
-                    return Ok(None);
-                }
-                dynamic_parser
-                    .extract_symbols_from_snapshot(&path, &parsed)
-                    .map(|symbols| Some(symbols.len()))
-            });
-            dynamic_parser.evict_parse_tree(&path);
-            match symbols {
-                Ok(Some(count)) => entry.symbols = Some(count),
-                Ok(None) => (),
-                Err(error) if crate::data_layer::grammar::is_grammar_error(&error) => {
-                    let mut gap = error.to_error_json();
-                    gap["path"] = serde_json::json!(path);
-                    gaps.push(gap);
-                }
-                Err(error) => {
-                    skipped_files.push(SkippedFile::new(&entry.path, outline_error_reason(&error)))
-                }
+        }
+        let symbols = crate::data_layer::grammar::prepare_for_read(ctx, path).and_then(|_| {
+            let parsed = dynamic_parser.parse_snapshot(path)?;
+            if ambiguous {
+                entry.language = language_id(parsed.lang).to_string();
+                entry.data_doc = false;
             }
+            if parsed.tree.root_node().has_error() {
+                skipped_files.push(SkippedFile::new(&entry.path, "parse_error"));
+                return Ok(None);
+            }
+            dynamic_parser
+                .extract_symbols_from_snapshot(path, &parsed)
+                .map(|symbols| Some(symbols.len()))
+        });
+        dynamic_parser.evict_parse_tree(path);
+        match symbols {
+            Ok(Some(count)) => entry.symbols = Some(count),
+            Ok(None) => (),
+            Err(AftError::InvalidRequest { .. }) if ambiguous => entry.symbols = Some(0),
+            Err(error) if crate::data_layer::grammar::is_grammar_error(&error) => {
+                let mut gap = error.to_error_json();
+                gap["path"] = serde_json::json!(path);
+                gaps.push(gap);
+            }
+            Err(error) => {
+                skipped_files.push(SkippedFile::new(&entry.path, outline_error_reason(&error)))
+            }
+        }
+    }
+    gaps
+}
+
+fn populate_rendered_file_symbols(
+    rows: &[OutlineTableRow],
+    file_entries: &mut [OutlineFileEntry],
+    ctx: &AppContext,
+) {
+    for row in rows {
+        let OutlineTableRow::File(file_id) = *row else {
+            continue;
+        };
+        let entry = &mut file_entries[file_id];
+        let path = &entry.absolute_path;
+        if entry.symbols.is_some() || downloaded_language(path).is_some() {
             continue;
         }
-        if detect_language(&path).is_none() {
+        if entry.language == "binary" || detect_language(path).is_none() {
             entry.symbols = Some(0);
             continue;
         }
-        let Ok(metadata) = crate::bounded_io::metadata(&path) else {
+        let Ok(metadata) = crate::bounded_io::metadata(path) else {
             entry.symbols = Some(0);
             continue;
         };
-        let symbols = cached_symbol_count(ctx, &path, &metadata).unwrap_or_else(|| {
+        let symbols = cached_symbol_count(ctx, path, &metadata).unwrap_or_else(|| {
             if metadata.len() > MAX_OUTLINE_FILE_BYTES {
                 0
             } else {
                 crate::parser::list_symbols_shared(
                     ctx.provider(),
-                    &path,
+                    path,
                     cfg!(feature = "wasm-grammars"),
                 )
                 .map(|symbols| symbols.len())
@@ -2333,7 +2358,6 @@ fn populate_rendered_file_symbols(
         });
         entry.symbols = Some(symbols);
     }
-    gaps
 }
 
 fn relative_path_from_root(path: &Path, root: &Path) -> Option<String> {
@@ -2484,6 +2508,7 @@ fn language_id(lang: LangId) -> &'static str {
         LangId::Php => "php",
         LangId::Lua => "lua",
         LangId::Luau => "luau",
+        LangId::SystemVerilog => "systemverilog",
         LangId::Hlsl => "hlsl",
         LangId::Perl => "perl",
         LangId::Pascal => "pascal",
@@ -3023,6 +3048,16 @@ fn outline_many_files(
         };
         if metadata.is_file() {
             crate::run_tool_call::read_trace::note_file(metadata.len());
+        }
+        if let Some(error) = downloaded_language(&path)
+            .and_then(|_| crate::parser::downloaded::check_source_size(&path, metadata.len()).err())
+        {
+            writer.content_incomplete = true;
+            skipped_files.push((
+                index,
+                SkippedFile::new(rel_path, outline_error_reason(&error)),
+            ));
+            continue;
         }
         if metadata.len() > MAX_OUTLINE_FILE_BYTES {
             writer.content_incomplete |= downloaded_language(&path).is_some();
@@ -3749,10 +3784,16 @@ fn outline_skip_reason(path: &Path, parser: Option<&mut FileParser>) -> Option<&
 }
 
 fn outline_error_reason(error: &AftError) -> &'static str {
+    use crate::parser::downloaded::MAX_SOURCE_MIB;
+    use std::sync::LazyLock;
+
+    static SOURCE_TOO_LARGE: LazyLock<String> =
+        LazyLock::new(|| format!("file_too_large (over {MAX_SOURCE_MIB} MiB)"));
     match error.code() {
         "invalid_request" => "unsupported_language",
         "parse_error" => "parse_error",
         "file_not_found" => "file_not_found",
+        "file_too_large" => SOURCE_TOO_LARGE.as_str(),
         "project_too_large" => "too_large",
         _ => "error",
     }
@@ -3899,6 +3940,10 @@ fn render_top_level_entries(
     with_sig: bool,
     language: Option<LangId>,
 ) {
+    if language == Some(LangId::SystemVerilog) {
+        render_hdl_entries(entries, "", indent, output, with_sig);
+        return;
+    }
     let prefix = "  ".repeat(indent);
     for entry in entries {
         if with_sig {
@@ -3931,6 +3976,39 @@ fn render_top_level_entries(
             if remaining > 0 {
                 output.push_str(&format!("{}  ({} more)\n", prefix, remaining));
             }
+        }
+    }
+}
+
+fn render_hdl_entries(
+    entries: &[OutlineEntry],
+    scope: &str,
+    indent: usize,
+    output: &mut String,
+    with_sig: bool,
+) {
+    use std::fmt::Write as _;
+    let prefix = "  ".repeat(indent);
+    for entry in entries {
+        let name = format!("{scope}{}", entry.name);
+        let rendered = if with_sig {
+            format_entry_with_sig(entry)
+        } else {
+            format_entry_compact(entry)
+        };
+        if scope.is_empty() {
+            let _ = writeln!(output, "{prefix}{rendered}");
+        } else {
+            let _ = writeln!(output, "{prefix}{name} — {rendered}");
+        }
+        if !entry.members.is_empty() {
+            render_hdl_entries(
+                &entry.members,
+                &format!("{name}::"),
+                indent + 1,
+                output,
+                with_sig,
+            );
         }
     }
 }
@@ -5715,7 +5793,7 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
             .map(OutlineTableRow::File)
             .collect::<Vec<_>>();
         let before = crate::parser::work_counters::OWNED_SYMBOL_COPIES.with(|count| count.get());
-        let _ = populate_rendered_file_symbols(&rows, &mut entries, &ctx, &mut Vec::new());
+        populate_rendered_file_symbols(&rows, &mut entries, &ctx);
         assert!(entries.iter().all(|entry| entry.symbols == Some(2)));
         assert_eq!(
             crate::parser::work_counters::OWNED_SYMBOL_COPIES.with(|count| count.get()) - before,

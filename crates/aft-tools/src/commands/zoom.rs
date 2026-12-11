@@ -6,7 +6,7 @@ use serde::Serialize;
 use super::url_resolution::resolve_file_or_url;
 use crate::commands::read::{handle_github_zoom, is_github_read_target};
 use crate::commands::symbol_render::{
-    build_container_outline, might_have_container_members, qualified_symbol_name,
+    build_container_outline, might_have_container_members, qualified_symbol_name_with_separator,
     render_container_member_menu, should_return_member_menu, symbol_kind_string,
 };
 use crate::context::AppContext;
@@ -310,7 +310,15 @@ fn resolve_zoom_file(
 
     #[cfg(test)]
     ZOOM_FILE_READS.with(|count| count.set(count.get() + 1));
-    let source = crate::bounded_io::read_to_string(&path).map_err(|error| {
+    crate::parser::downloaded::check_file_size(&path).map_err(|error| {
+        crate::data_layer::grammar::error_response_for_path(&req.id, &error, &path)
+    })?;
+    let read = if crate::grammar::manifest_for_path(&path).is_some() {
+        crate::parser::read_source(&path)
+    } else {
+        crate::bounded_io::read_to_string(&path)
+    };
+    let source = read.map_err(|error| {
         Response::error(
             &req.id,
             "file_not_found",
@@ -1291,7 +1299,7 @@ fn preferred_declaration_suggestions<'a>(
     let mut candidates: Vec<_> = all_symbols
         .iter()
         .filter_map(|symbol| {
-            let qualified = qualified_symbol_name(symbol);
+            let qualified = qualified_symbol_name_with_separator(symbol, ".");
             let name =
                 outline_owner_alias(symbol, lang).map(|owner| format!("{owner}.{}", symbol.name));
             if lang == LangId::Swift {
@@ -1686,7 +1694,11 @@ fn zoom_one_symbol_inner(
             .map(|candidate| PathBuf::from(&candidate.file)),
     );
     if matches.len() > 1 {
-        let suggestions = ambiguous_symbol_selectors(&matches, lang, symbol_name);
+        let separator = match crate::data_layer::grammar::downloaded_language(path) {
+            Some("systemverilog") => "::",
+            _ => ".",
+        };
+        let suggestions = ambiguous_symbol_selectors(&matches, lang, symbol_name, separator);
         let content = render_ambiguous_symbol_menu(symbol_name, &matches, &suggestions);
         let candidates = matches
             .iter()
@@ -1786,7 +1798,12 @@ fn zoom_one_symbol_inner(
         let zoom_enabled = ctx.tool_enabled("aft_zoom");
         let menu = format!(
             "{}. {} Pick one of the listed member names and {} it for its body.",
-            render_container_member_menu(target, container_outline.as_ref().unwrap(), zoom_enabled,),
+            render_container_member_menu(
+                target,
+                container_outline.as_ref().unwrap(),
+                zoom_enabled,
+                resolved_lang
+            ),
             RETRY_UNCHANGED_ZOOM_MESSAGE,
             if zoom_enabled { "zoom" } else { "read" },
         );
@@ -2099,6 +2116,7 @@ fn ambiguous_symbol_selectors(
     matches: &[SymbolMatch],
     lang: Option<LangId>,
     query: &str,
+    separator: &str,
 ) -> Vec<String> {
     let qualified_names = matches
         .iter()
@@ -2108,7 +2126,7 @@ fn ambiguous_symbol_selectors(
                     return format!("{parent}.{}", candidate.symbol.name);
                 }
             }
-            qualified_symbol_name(&candidate.symbol)
+            qualified_symbol_name_with_separator(&candidate.symbol, separator)
         })
         .collect::<Vec<_>>();
     // Dropping a Swift argument filter or resolving an outline owner alias can
@@ -2249,7 +2267,7 @@ fn resolve_zoom_symbol(
         return Ok(matches);
     }
 
-    let downloaded = crate::data_layer::grammar::downloaded_language(path).is_some();
+    let downloaded = crate::data_layer::grammar::downloaded_language(path);
     let lookup_exact =
         |name: &str| resolve_code_zoom_name(provider, path, name, lang, downloaded, anchor_line);
     let lookup = |name: &str| {
@@ -2261,7 +2279,7 @@ fn resolve_zoom_symbol(
         // mixed separators (and downloaded grammars) with dotted owners.
         if matches.is_empty()
             && owner_name.contains("::")
-            && (downloaded || owner_name.contains('.'))
+            && (downloaded.is_some() || owner_name.contains('.'))
         {
             let dotted = format!(
                 "{}{}",
@@ -2370,14 +2388,18 @@ fn resolve_code_zoom_name(
     path: &Path,
     name: &str,
     lang: Option<LangId>,
-    downloaded: bool,
+    downloaded: Option<&str>,
     anchor_line: Option<u32>,
 ) -> Result<Vec<SymbolMatch>, crate::error::AftError> {
-    let mut matches = if downloaded {
+    let mut matches = if let Some(language) = downloaded {
         crate::parser::list_symbols_shared(provider, path, true)?
             .iter()
             .filter(|symbol| {
                 symbol.name == name
+                    || (language == "systemverilog"
+                        && symbol.scope_chain.iter().try_fold(name, |rest, scope| {
+                            rest.strip_prefix(scope.as_str())?.strip_prefix("::")
+                        }) == Some(symbol.name.as_str()))
                     || symbol.parent.as_ref().is_some_and(|parent| {
                         format!("{parent}.{}", symbol.name) == name
                             || format!("{parent}:{}", symbol.name) == name
@@ -5302,6 +5324,44 @@ def local():
             "expected ambiguous-name menu, got: {content}"
         );
         assert!(content.contains("pass the backticked name as `symbols`"));
+    }
+
+    #[test]
+    fn zoom_ambiguous_selectors_keep_systemverilog_scopes_and_rust_impl_owners() {
+        let candidate = |file: &str, scopes: &[&str], parent: &str, line| SymbolMatch {
+            file: file.into(),
+            symbol: Symbol {
+                name: "run".into(),
+                kind: SymbolKind::Method,
+                range: Range {
+                    start_line: line,
+                    start_col: 0,
+                    end_line: line,
+                    end_col: 0,
+                },
+                signature: None,
+                scope_chain: scopes.iter().map(|name| (*name).into()).collect(),
+                exported: false,
+                parent: Some(parent.into()),
+            },
+        };
+        let systemverilog = [
+            candidate("design.sv", &["p", "A"], "A", 1),
+            candidate("design.sv", &["p", "B"], "B", 3),
+        ];
+        assert_eq!(
+            ambiguous_symbol_selectors(&systemverilog, Some(LangId::SystemVerilog), "run", "::"),
+            ["p::A::run", "p::B::run"]
+        );
+
+        let rust = [
+            candidate("owners.rs", &["A<u8>"], "A", 2),
+            candidate("owners.rs", &["B<u8>"], "B", 4),
+        ];
+        assert_eq!(
+            ambiguous_symbol_selectors(&rust, Some(LangId::Rust), "run", "."),
+            ["A.run#L3", "B.run#L5"]
+        );
     }
 
     #[test]
