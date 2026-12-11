@@ -1040,6 +1040,97 @@ async fn runon_non_git_workdir_is_refused_by_name_before_dispatch() {
 }
 
 #[tokio::test]
+async fn runon_completion_masks_and_deduplicates_a_refusal_naming_a_credential() {
+    const SECRET: &str = "fixture-query-token";
+    const MASKED_QUERY: &str = "?token=<REDACTED_SECRET>";
+    const REFUSAL: &str = "cwd resolves outside the workspace key:";
+    let daemon = daemon(Script::Plain, "exec-remote/v1").await;
+    let project = tempfile::tempdir().unwrap();
+    let ctx = restarted_context(project.path());
+    ctx.update_config(|config| config.experimental_bash_background = true);
+    let outside = tempfile::tempdir_in("/var/tmp").unwrap();
+    let workdir = outside.path().join(format!("workdir?token={SECRET}"));
+    fs::create_dir(&workdir).unwrap();
+    let response = handle_with_policy(
+        &ctx,
+        Some(launch(daemon.connection().clone())),
+        serde_json::json!({
+            "command": "printf must-not-run",
+            "runon": "macos",
+            "workdir": workdir,
+            "background": true,
+            "compressed": false,
+        }),
+    );
+    assert!(response.success, "{response:?}");
+    let task_id = response.data["task_id"].as_str().unwrap();
+    let done = terminal(ctx.bash_background(), task_id).await;
+    assert_eq!(done.info.status, BgTaskStatus::Failed);
+    assert!(done.info.status_reason.as_deref().unwrap().contains(SECRET));
+    assert!(exec_runs(&daemon).is_empty());
+
+    let frame = |registry: &BgTaskRegistry| {
+        registry
+            .pending_completions_for_session("session")
+            .into_iter()
+            .find(|completion| completion.task_id == task_id)
+            .map(|completion| serde_json::to_value(completion.into_push_frame()).unwrap())
+    };
+    let assert_notice = |surface, frame: &serde_json::Value| {
+        let notice = crate::bash_background::notice_text::completion(frame);
+        assert_eq!(notice.matches(REFUSAL).count(), 1, "{surface}: {notice}");
+        assert!(notice.contains(MASKED_QUERY), "{surface}: {notice}");
+        assert!(!notice.contains(SECRET), "{surface}: {notice}");
+        assert!(!frame.to_string().contains(SECRET), "{surface}: {frame}");
+    };
+    let live = wait_for("the live registry must queue the refusal", || {
+        frame(ctx.bash_background())
+    })
+    .await;
+    assert_notice("live", &live);
+    assert!(live["status_reason"].is_null(), "{live}");
+
+    let storage = crate::bash_background::task_storage_dir(&ctx);
+    remote_worker_exited(task_id).await;
+    let task = ctx.bash_background().test_task(task_id).unwrap();
+    let mut metadata = read_task(&task.paths().json).unwrap();
+    let saved = metadata.completion_preview.as_mut().unwrap();
+    assert!(saved.output_preview.contains(MASKED_QUERY));
+    let restarted = registry();
+    restarted.replay_session(&storage, "session").unwrap();
+    let replayed = wait_for("the restarted registry must queue the saved refusal", || {
+        frame(&restarted)
+    })
+    .await;
+    assert_notice("replayed", &replayed);
+    assert!(replayed["status_reason"].is_null(), "{replayed}");
+
+    // A saved preview can lack the refusal. In that case the status reason
+    // still carries the diagnostic, but it must be masked before publication.
+    drop(restarted);
+    saved.output_preview = "Saved output without a refusal\n".into();
+    // The fallback record has no environment secrets. The fixture credential
+    // is in the path and can be recognized by the query-parameter masker.
+    metadata.completion_has_env_secrets = Some(false);
+    metadata.completion_has_non_ticket_env_secrets = Some(false);
+    metadata.completion_has_secret_placeholders = Some(false);
+    metadata.completion_ticket_digest = None;
+    write_task(&task.paths().json, &metadata).unwrap();
+    let restarted = registry();
+    restarted.replay_session(&storage, "session").unwrap();
+    let fallback = wait_for("the restarted registry must queue the fallback reason", || {
+        frame(&restarted)
+    })
+    .await;
+    assert_notice("fallback", &fallback);
+    assert!(
+        fallback["status_reason"].as_str().unwrap().contains(MASKED_QUERY),
+        "{fallback}"
+    );
+    assert_eq!(fallback["output_preview"], "Saved output without a refusal\n");
+}
+
+#[tokio::test]
 async fn runon_cd_refusal_has_distinct_code_and_no_execution() {
     let daemon = daemon(Script::Plain, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
