@@ -34,7 +34,7 @@ impl Model {
             "mise" => Self::Commands(&[&["ls"], &["version"]]),
             "kubectl" => Self::Commands(&[&["get"], &["version"]]),
             "nix" => Self::Commands(&[&["flake", "show"]]),
-            "docker" => Self::Docker,
+            "docker" | "podman" => Self::Docker,
             "tar" | "gtar" | "bsdtar" => Self::Tar,
             "make" | "gmake" => Self::Make,
             "cargo" => Self::Cargo,

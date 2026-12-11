@@ -178,3 +178,76 @@ fn a_launcher_that_changes_folder_reports_that_folder() {
     let inside = [("dot", "env -C . make"), ("dot-rm", "env -C . rm f")];
     assert_rows(&inside, scan, super::review_twenty_four_tests::reads_inside);
 }
+
+/// Tools that write their operands or an output option outside the project
+/// get a folder ask for what they write; a form whose writes can't be
+/// placed asks for the exact command or is unreadable.
+#[test]
+fn tools_that_write_their_operands_report_what_they_write() {
+    let (_temp, project) = project();
+    std::os::unix::fs::symlink("/usr", project.join("lnk")).unwrap();
+    let scan = |line: &str| super::scan::scan_with_project_root(line, &project, &project);
+    let rows = [
+        ("find-delete", "find /usr -delete"),
+        ("find-exec", "find /usr -name x -exec rm {} +"),
+        ("find-options", "find -L /usr -name x -delete"),
+        ("sed", "sed -i s/a/b/ /usr/x"),
+        ("sed-link", "sed -i.bak s/a/b/ lnk/x"),
+        ("sed-e", "sed -n -e s/a/b/ -i /usr/x"),
+        ("sed-long", "sed --in-place -e s/a/b/ /usr/x"),
+        ("perl", "perl -pi -e s/a/b/ /usr/x"),
+        ("perl-suffix", "perl -i.bak -pe s/a/b/ /usr/x"),
+        ("truncate", "truncate -s0 /usr/x"),
+        ("dd", "dd if=f of=/usr/x"),
+        ("sort", "sort -o /usr/x f"),
+        ("sort-long", "sort --output=/usr/x f"),
+        ("rmdir", "rmdir /usr/x"),
+        ("unlink", "unlink /usr/x"),
+        ("shred", "shred /usr/x"),
+        ("mkfifo", "mkfifo /usr/x"),
+        ("split", "split f /usr/x"),
+        ("split-link", "split -l 10 f lnk/x"),
+        ("patch-o", "patch -o /usr/x f p"),
+        ("patch-file", "patch /usr/x p"),
+        ("wget", "wget -O /usr/x http://e"),
+        ("wget-prefix", "wget -P /usr http://e"),
+        ("scp", "scp f /usr/x"),
+        ("scp-options", "scp -P 22 host:f /usr/x"),
+        ("cpio-pass", "cpio -pd /usr/x < list"),
+    ];
+    assert_rows(&rows, scan, writes_usr);
+    let unknown = [
+        ("unzip", "unzip -: a.zip"),
+        ("unzip-cluster", "unzip -o: a.zip"),
+        ("cpio", "cpio -id < a.cpio"),
+        ("cpio-long", "cpio --extract < a.cpio"),
+        ("dd", "dd if=f \"$out\""),
+    ];
+    assert_rows(&unknown, scan, unknown_cwd);
+    let unreadable = [("podman", "podman run -v /usr:/m alpine rm -rf /m/x")];
+    assert_rows(&unreadable, scan, super::redirect_args_tests::unreadable);
+    for line in ["bash /usr/x.sh", "sh lnk/x.sh", "source /usr/x.sh"] {
+        let asks = scan(line);
+        assert!(
+            targets(&asks).any(|target| target.path.starts_with("/usr")
+                && target.path.ends_with("x.sh")
+                && target.operation == AccessOperation::Read),
+            "{line}: {asks:?}"
+        );
+    }
+    let inside = [
+        ("sed-read", "sed -n p f"),
+        ("sed-inside", "sed -i s/a/b/ f"),
+        ("find", "find . -delete"),
+        ("find-read", "find /usr -name x -print"),
+        ("sort", "sort -o out f"),
+        ("perl", "perl -ne print f"),
+        ("split", "split f out"),
+        ("dd", "dd if=f of=g"),
+        ("scp-remote", "scp f host:/usr/x"),
+        ("cpio-relative", "cpio -id --no-absolute-filenames < a.cpio"),
+        ("cpio-list", "cpio -it < a.cpio"),
+        ("unzip", "unzip -o a.zip"),
+    ];
+    assert_rows(&inside, scan, super::review_twenty_four_tests::reads_inside);
+}

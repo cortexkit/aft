@@ -8,7 +8,7 @@ use super::{
     indirect_word::Word,
 };
 use crate::bash_parse::decode_literal_word;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 mod allowed_options;
 mod git_options;
@@ -46,15 +46,22 @@ impl CodeFile {
     /// Whether the file is an ordinary file, not a stream the shell serves.
     /// `project` is the scan's project folder, when the code runs there.
     pub(super) fn is_ordinary(&self, cwd: Option<&Path>, project: Option<&Path>) -> bool {
+        self.location(cwd, project).is_some()
+    }
+
+    /// The file's resolved path, read from `cwd` when relative and the code
+    /// runs in the launcher's folder. `None` for a stream the shell serves
+    /// (below `/dev` or `/proc`) or a relative path whose folder is unknown.
+    pub(super) fn location(&self, cwd: Option<&Path>, project: Option<&Path>) -> Option<PathBuf> {
         let path = Path::new(&self.path);
         let absolute = if path.is_absolute() {
             path.to_owned()
         } else if let Some(cwd) = cwd.filter(|_| self.same_directory) {
             cwd.join(path)
         } else {
-            return false;
+            return None;
         };
-        super::path_resolution::resolve_code_file(&absolute, project).is_some()
+        super::path_resolution::resolve_code_file(&absolute, project)
     }
 }
 

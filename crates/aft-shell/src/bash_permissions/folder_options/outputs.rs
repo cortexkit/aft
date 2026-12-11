@@ -468,6 +468,7 @@ mod tests {
                 FolderWord::Raw(raw) => raw,
                 FolderWord::Chain(words) => words.join(" | "),
                 FolderWord::Unknown => "?".to_owned(),
+                FolderWord::Parent(raw) => format!("{raw}/.."),
             })
             .collect()
     }

@@ -15,6 +15,7 @@ use operands::{copy_path, copy_tar_reader, file_operands, symbolic_link_path};
 
 const FILE_COMMANDS: &[&str] = &[
     "rm", "cp", "mv", "mkdir", "touch", "chmod", "chown", "cat", "cd", "source", ".", "install",
+    "rmdir", "unlink", "shred", "truncate", "mkfifo",
 ];
 /// Commands that make links, whose folder check reads where each link goes
 /// (see `created_links::link_paths`) rather than every word as a path.
@@ -799,6 +800,20 @@ fn scan_at_depth(
         unreadable |= non_ascii_head;
         if let Some(project_root) = local_project.filter(|_| !cwd_builtin) {
             let words: Vec<&str> = parts[1..].iter().map(|part| part.text.as_str()).collect();
+            // A program the command runs from a file (`bash x.sh`,
+            // `make -f f`) is read from it, as `source` reads its file.
+            for file in readable.code_files(node) {
+                if let Some(path) = file.location(code_cwd, local_project) {
+                    push_external_path(
+                        &mut asks,
+                        &mut seen,
+                        project_root,
+                        &path,
+                        AccessOperation::Read,
+                        None,
+                    );
+                }
+            }
             if head == "git" && !function_call {
                 for cwd in tracked.bases() {
                     unknown_cwd |= super::git_repository::targets(&words, cwd, |path| {

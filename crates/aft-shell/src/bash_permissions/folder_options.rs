@@ -19,6 +19,7 @@ use std::path::Path;
 use super::scan::PathArgTarget;
 use crate::bash_parse::decode_literal_word;
 
+mod file_writes;
 mod outputs;
 
 /// A folder named by an option, as the scan should check it.
@@ -32,6 +33,9 @@ pub(super) enum FolderWord {
     Chain(Vec<String>),
     /// A value the scan can't separate from its option word.
     Unknown,
+    /// The folder holding the file a shell word names, which need not exist:
+    /// `split` writes files whose names start with that word.
+    Parent(String),
 }
 
 /// Where `folder` leads when the shell is in `cwd`. Each word of a chain
@@ -43,6 +47,7 @@ pub(super) fn target(folder: &FolderWord, cwd: Option<&Path>) -> PathArgTarget {
         FolderWord::Raw(raw) => std::slice::from_ref(raw),
         FolderWord::Chain(words) => words.as_slice(),
         FolderWord::Unknown => return PathArgTarget::RelativeToUnknown,
+        FolderWord::Parent(raw) => return parent_target(raw, cwd),
     };
     let mut base = cwd.map(Path::to_path_buf);
     let mut target = PathArgTarget::None;
@@ -54,6 +59,26 @@ pub(super) fn target(folder: &FolderWord, cwd: Option<&Path>) -> PathArgTarget {
         };
     }
     target
+}
+
+/// Where the folder of the file the shell word `raw` names leads. The
+/// file's own name is dropped before the folder is followed, since a link
+/// by that name is not where the new files go.
+fn parent_target(raw: &str, cwd: Option<&Path>) -> PathArgTarget {
+    let text = match decode_literal_word(raw) {
+        Some(text) => text,
+        None => match super::scan::expanded_text(raw, cwd) {
+            // A pattern's matches may lie in any folder.
+            Ok(text) if text.contains(['*', '?', '[']) => return PathArgTarget::RelativeToUnknown,
+            Ok(text) => text,
+            Err(target) => return target,
+        },
+    };
+    let folder = match text.rfind('/') {
+        Some(slash) => &text[..=slash],
+        None => ".",
+    };
+    super::scan::literal_path_target(folder, cwd)
 }
 
 /// How a tool reads the options that name a folder it writes into.
@@ -175,6 +200,7 @@ pub(super) fn write_folders(head: &str, words: &[&str]) -> Vec<FolderWord> {
         return git(words);
     }
     let mut out = outputs::output_paths(head, words);
+    out.extend(file_writes::written_paths(head, words));
     let Some(spec) = spec(head) else {
         return out;
     };
@@ -351,12 +377,12 @@ fn join(base: Option<FolderWord>, value: FolderWord) -> FolderWord {
     let mut words = match base {
         FolderWord::Raw(raw) => vec![raw],
         FolderWord::Chain(words) => words,
-        FolderWord::Unknown => return FolderWord::Unknown,
+        FolderWord::Unknown | FolderWord::Parent(_) => return FolderWord::Unknown,
     };
     match value {
         FolderWord::Raw(raw) => words.push(raw),
         FolderWord::Chain(more) => words.extend(more),
-        FolderWord::Unknown => return FolderWord::Unknown,
+        FolderWord::Unknown | FolderWord::Parent(_) => return FolderWord::Unknown,
     }
     FolderWord::Chain(words)
 }
@@ -671,6 +697,7 @@ mod tests {
                 FolderWord::Raw(raw) => raw,
                 FolderWord::Chain(words) => words.join(" | "),
                 FolderWord::Unknown => "?".to_owned(),
+                FolderWord::Parent(raw) => format!("{raw}/.."),
             })
             .collect()
     }

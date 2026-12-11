@@ -1,0 +1,431 @@
+//! Files and folders a tool writes through its operands or an output
+//! option, beyond the ones `outputs` reads: files edited in place
+//! (`sed -i`, `perl -i`), the trees `find -delete` and `find -exec` act on,
+//! `dd of=`, `sort -o` and its temporary folder, `patch`'s file and outputs,
+//! `wget -O` and kin, `split`'s output prefix, `scp`'s local destination and
+//! `cpio -p`'s destination. An archive reader that may write any path
+//! (`unzip -:`, `cpio -i` without `--no-absolute-filenames`) can't be placed.
+//!
+//! `rmdir`, `unlink`, `shred`, `truncate` and `mkfifo` are file commands in
+//! `scan`, like `rm`.
+
+use super::{literal_start, read_word, write_options, FolderWord, Found, Spec};
+use crate::bash_parse::decode_literal_word;
+
+/// The files and folders `head words…` (its words as written) writes that
+/// this module reads.
+pub(super) fn written_paths(head: &str, words: &[&str]) -> Vec<FolderWord> {
+    match head {
+        "sed" | "gsed" => sed(words),
+        "perl" => perl(words),
+        "find" | "gfind" => find(words),
+        "dd" => dd(words),
+        "sort" | "gsort" => write_options(
+            &Spec {
+                short: "oT",
+                long: &["output", "temporary-directory"],
+                values: "ktS",
+                bundles: true,
+                abbreviate: true,
+                ..Spec::default()
+            },
+            words,
+        )
+        .into_iter()
+        // An output named by an expansion such as `"$out"` gets only the
+        // command ask, as a file command's operand does.
+        .filter(|value| match value {
+            FolderWord::Raw(raw) => !matches!(
+                super::super::scan::expanded_text(raw, Some(std::path::Path::new("/"))),
+                Err(super::super::scan::PathArgTarget::Dynamic)
+            ),
+            _ => true,
+        })
+        .collect(),
+        "patch" => patch(words),
+        "wget" => write_options(
+            &Spec {
+                short: "OPoa",
+                long: &[
+                    "output-document",
+                    "directory-prefix",
+                    "output-file",
+                    "append-output",
+                ],
+                values: "tTwUeiBlARDIXQ",
+                bundles: true,
+                abbreviate: true,
+                ..Spec::default()
+            },
+            words,
+        ),
+        "split" | "gsplit" => {
+            let spec = Spec {
+                values: "abClnt",
+                bundles: true,
+                ..Spec::default()
+            };
+            // `split [FILE [PREFIX]]` writes files named PREFIX followed by
+            // a suffix.
+            operands(&spec, words)
+                .get(1)
+                .map(|prefix| vec![FolderWord::Parent((*prefix).to_owned())])
+                .unwrap_or_default()
+        }
+        "scp" => scp(words),
+        "unzip" => unzip(words),
+        "cpio" => cpio(words),
+        _ => Vec::new(),
+    }
+}
+
+/// The operands of a tool whose options `spec` reads, GNU style: options
+/// anywhere before `--`. A word with an expansion counts as an operand.
+fn operands<'w>(spec: &Spec, words: &[&'w str]) -> Vec<&'w str> {
+    let mut out = Vec::new();
+    let mut index = 0;
+    while let Some(raw) = words.get(index) {
+        index += 1;
+        match read_word(spec, raw) {
+            Found::End => {
+                out.extend(words[index..].iter().copied());
+                break;
+            }
+            Found::SkipNext | Found::Next => index += 1,
+            Found::Attached(_) => {}
+            Found::Nothing => {
+                let option = decode_literal_word(raw)
+                    .is_some_and(|word| word.starts_with('-') && word != "-");
+                if !option {
+                    out.push(*raw);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn raw_words(words: &[&str]) -> Vec<FolderWord> {
+    words
+        .iter()
+        .map(|word| FolderWord::Raw((*word).to_owned()))
+        .collect()
+}
+
+/// The files `sed -i` edits: every operand after the script, which is the
+/// first operand unless `-e` or `-f` gives one. GNU sed reads `-i`'s
+/// suffix only when attached, BSD sed takes the next word; the files of
+/// both readings count.
+fn sed(words: &[&str]) -> Vec<FolderWord> {
+    let mut out = Vec::new();
+    for bsd in [false, true] {
+        let mut in_place = false;
+        let mut script = false;
+        let mut operands = Vec::new();
+        let mut index = 0;
+        let mut options = true;
+        while let Some(raw) = words.get(index) {
+            index += 1;
+            let decoded = decode_literal_word(raw);
+            let Some(word) = decoded.as_deref().filter(|_| options) else {
+                operands.push(*raw);
+                continue;
+            };
+            if word == "-" || !word.starts_with('-') {
+                operands.push(*raw);
+                continue;
+            }
+            if word == "--" {
+                options = false;
+            } else if let Some(long) = word.strip_prefix("--") {
+                let (name, attached) = long
+                    .split_once('=')
+                    .map_or((long, None), |(name, value)| (name, Some(value)));
+                match name {
+                    "in-place" => in_place = true,
+                    "expression" | "file" | "line-length" => {
+                        script |= name != "line-length";
+                        if attached.is_none() {
+                            index += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                for (at, letter) in word[1..].char_indices() {
+                    let rest = !word[1 + at + letter.len_utf8()..].is_empty();
+                    match letter {
+                        'i' | 'I' => {
+                            in_place = true;
+                            if bsd && !rest {
+                                index += 1;
+                            }
+                            break;
+                        }
+                        'e' | 'f' | 'l' => {
+                            script |= letter != 'l';
+                            if !rest {
+                                index += 1;
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if in_place {
+            let files = if script {
+                &operands[..]
+            } else {
+                operands.get(1..).unwrap_or_default()
+            };
+            out.extend(raw_words(files));
+        }
+    }
+    out
+}
+
+/// The files `perl -i` edits: every operand after the program file, or
+/// every operand when `-e` or `-E` gives the program. An option word the
+/// scan can't spell out may be `-i`, so the files are unknown then; a word
+/// that is only an expansion is read as the first operand.
+fn perl(words: &[&str]) -> Vec<FolderWord> {
+    let mut in_place = false;
+    let mut program = false;
+    let mut index = 0;
+    while let Some(raw) = words.get(index) {
+        let Some(word) = decode_literal_word(raw) else {
+            if literal_start(raw).starts_with('-') {
+                return vec![FolderWord::Unknown];
+            }
+            break;
+        };
+        if word == "-" || !word.starts_with('-') {
+            break;
+        }
+        index += 1;
+        if word == "--" {
+            break;
+        }
+        // Each letter is a switch until one that takes the rest of the word
+        // (or, when nothing follows it, the next word) as its value.
+        for (at, letter) in word[1..].char_indices() {
+            let rest = !word[1 + at + letter.len_utf8()..].is_empty();
+            match letter {
+                'i' => {
+                    in_place = true;
+                    break;
+                }
+                'e' | 'E' | 'I' => {
+                    program |= letter != 'I';
+                    if !rest {
+                        index += 1;
+                    }
+                    break;
+                }
+                'M' | 'm' | 'x' | 'F' | 'd' | 'D' | 'C' | 'V' => break,
+                _ => {}
+            }
+        }
+    }
+    if !in_place {
+        return Vec::new();
+    }
+    let operands = &words[index.min(words.len())..];
+    let files = if program {
+        operands
+    } else {
+        operands.get(1..).unwrap_or_default()
+    };
+    raw_words(files)
+}
+
+/// The starting points of a `find` that deletes or runs a command on what
+/// it finds: the words before its expression.
+fn find(words: &[&str]) -> Vec<FolderWord> {
+    let acts = words.iter().any(|raw| {
+        decode_literal_word(raw).is_some_and(|word| {
+            matches!(
+                word.as_str(),
+                "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir"
+            )
+        })
+    });
+    if !acts {
+        return Vec::new();
+    }
+    let mut index = 0;
+    // Skip the options that come before the starting points.
+    while let Some(word) = words.get(index).and_then(|raw| decode_literal_word(raw)) {
+        match word.as_str() {
+            "-H" | "-L" | "-P" => index += 1,
+            "-D" => index += 2,
+            _ if word.starts_with("-O") => index += 1,
+            _ => break,
+        }
+    }
+    words
+        .get(index..)
+        .unwrap_or_default()
+        .iter()
+        .take_while(|raw| {
+            let word = decode_literal_word(raw);
+            let start = word.as_deref().unwrap_or_else(|| literal_start(raw));
+            !start.starts_with(['-', '(', '!', ')'])
+        })
+        .map(|raw| FolderWord::Raw((*raw).to_owned()))
+        .collect()
+}
+
+/// `dd of=FILE`. A word the scan can't spell out may name it.
+fn dd(words: &[&str]) -> Vec<FolderWord> {
+    let mut out = Vec::new();
+    for raw in words {
+        match decode_literal_word(raw) {
+            Some(word) => {
+                if let Some(file) = word.strip_prefix("of=") {
+                    out.push(FolderWord::Raw(super::super::indirect::quote(file)));
+                }
+            }
+            None => {
+                let start = literal_start(raw);
+                if start.starts_with("of=") && raw.starts_with("of=") {
+                    out.push(FolderWord::Raw(raw[3..].to_owned()));
+                } else if "of=".starts_with(start) {
+                    out.push(FolderWord::Unknown);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `patch`'s output, reject file, backup prefix and folder options, and
+/// the file it changes when the first operand names one.
+fn patch(words: &[&str]) -> Vec<FolderWord> {
+    let spec = Spec {
+        short: "odrB",
+        long: &["output", "directory", "reject-file", "prefix"],
+        values: "pFDiVYzgx",
+        bundles: true,
+        abbreviate: true,
+        ..Spec::default()
+    };
+    let mut out = write_options(&spec, words);
+    let values = Spec {
+        values: "odrBpFDiVYzgx",
+        bundles: true,
+        ..Spec::default()
+    };
+    out.extend(
+        operands(&values, words)
+            .first()
+            .map(|file| FolderWord::Raw((*file).to_owned())),
+    );
+    out
+}
+
+/// The local destination of `scp SOURCE… TARGET`: its last operand, unless
+/// that names a remote `host:path`.
+fn scp(words: &[&str]) -> Vec<FolderWord> {
+    let spec = Spec {
+        values: "cFiJloPSDX",
+        bundles: true,
+        ..Spec::default()
+    };
+    let operands = operands(&spec, words);
+    let Some((target, _)) = operands
+        .split_last()
+        .filter(|(_, sources)| !sources.is_empty())
+    else {
+        return Vec::new();
+    };
+    let text = decode_literal_word(target).unwrap_or_else(|| literal_start(target).to_owned());
+    let remote = text
+        .split_once(':')
+        .is_some_and(|(host, _)| !host.contains('/'));
+    if remote {
+        Vec::new()
+    } else {
+        vec![FolderWord::Raw((*target).to_owned())]
+    }
+}
+
+/// `unzip -:` keeps `../` in member names, so it may write anywhere. (An
+/// option word with an expansion is already unknown to the folder options.)
+fn unzip(words: &[&str]) -> Vec<FolderWord> {
+    let anywhere = words.iter().any(|raw| {
+        decode_literal_word(raw).is_some_and(|word| {
+            word.starts_with('-') && !word.starts_with("--") && word.contains(':')
+        })
+    });
+    if anywhere {
+        vec![FolderWord::Unknown]
+    } else {
+        Vec::new()
+    }
+}
+
+/// `cpio -i` keeps absolute member names unless told not to, so it may
+/// write anywhere; `-p` copies into its operand, and `-D` and `-O` name a
+/// folder and an archive it writes.
+fn cpio(words: &[&str]) -> Vec<FolderWord> {
+    let mut extract = false;
+    let mut list = false;
+    let mut pass = false;
+    let mut relative = false;
+    for raw in words {
+        let Some(word) = decode_literal_word(raw) else {
+            if literal_start(raw).starts_with('-') {
+                return vec![FolderWord::Unknown];
+            }
+            continue;
+        };
+        match word.as_str() {
+            "--extract" => extract = true,
+            "--list" => list = true,
+            "--pass-through" => pass = true,
+            "--no-absolute-filenames" => relative = true,
+            _ if word.starts_with("--") => {}
+            _ if word.starts_with('-') => {
+                for letter in word[1..].chars() {
+                    match letter {
+                        'i' => extract = true,
+                        't' => list = true,
+                        'p' => pass = true,
+                        // These take a value; the rest of the word is it.
+                        'H' | 'E' | 'F' | 'M' | 'R' | 'C' | 'D' | 'O' | 'I' => break,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if extract && !list && !relative {
+        return vec![FolderWord::Unknown];
+    }
+    let spec = Spec {
+        short: "DO",
+        long: &["directory"],
+        values: "HEFMRCI",
+        bundles: true,
+        abbreviate: true,
+        ..Spec::default()
+    };
+    let mut out = write_options(&spec, words);
+    if pass {
+        let values = Spec {
+            values: "DOHEFMRCI",
+            bundles: true,
+            ..Spec::default()
+        };
+        out.extend(
+            operands(&values, words)
+                .last()
+                .map(|dir| FolderWord::Raw((*dir).to_owned())),
+        );
+    }
+    out
+}
