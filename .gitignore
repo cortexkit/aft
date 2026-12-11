@@ -88,7 +88,6 @@ benchmarks/aft-search/.bench/
 # which fails if any other file under .cortexkit/ is tracked.
 /.cortexkit/*
 !/.cortexkit/release-notes/
-!/.cortexkit/skills/
 !/.cortexkit/rules/
 !/.cortexkit/WORKER.md
 # Project configuration that AFT and the other CortexKit tools read from the

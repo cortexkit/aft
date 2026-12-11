@@ -1669,7 +1669,7 @@ if ! git -C "$REPO" ls-files -z -- .cortexkit > "$cortexkit_listing"; then
 fi
 cortexkit_forbidden=0
 while IFS= read -r -d '' path; do
-  if [[ "$path" =~ ^\.cortexkit/(release-notes/|skills/|rules/|WORKER\.md$|[a-z0-9-]+\.jsonc$) ]]; then
+  if [[ "$path" =~ ^\.cortexkit/(release-notes/|rules/|WORKER\.md$|[a-z0-9-]+\.jsonc$) ]]; then
     continue
   fi
   cortexkit_forbidden=1
@@ -1677,7 +1677,7 @@ while IFS= read -r -d '' path; do
 done < "$cortexkit_listing"
 rm -f "$cortexkit_listing"
 if [ "$cortexkit_forbidden" -eq 1 ]; then
-  refuse "files outside the allowlist are tracked under .cortexkit/ (only release-notes/, skills/, rules/, WORKER.md and top-level [a-z0-9-]+.jsonc project settings are allowed; stop tracking the rest with git rm --cached <path>, which keeps the working copy)"
+  refuse "files outside the allowlist are tracked under .cortexkit/ (only release-notes/, rules/, WORKER.md and top-level [a-z0-9-]+.jsonc project settings are allowed; stop tracking the rest with git rm --cached <path>, which keeps the working copy)"
 fi
 
 # A local main behind origin/main means an unstacked train was built on a stale

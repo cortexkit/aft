@@ -3451,12 +3451,12 @@ class CortexkitTrackingGateTests(unittest.TestCase):
                 ".cortexkit/internal-docs/investigations/note.md",
                 ".cortexkit/scripts/tool.sh",
                 ".cortexkit/new-private-folder/file.txt",
+                ".cortexkit/skills/example/SKILL.md",
             ):
                 with self.subTest(private=path):
                     self.assertTrue(ignored(path))
             for path in (
                 ".cortexkit/release-notes/v1.0.0.md",
-                ".cortexkit/skills/example/SKILL.md",
                 ".cortexkit/rules/example.md",
                 ".cortexkit/WORKER.md",
                 ".cortexkit/aft.jsonc",
@@ -3531,7 +3531,6 @@ class CortexkitTrackingGateTests(unittest.TestCase):
         for path in (
             ".cortexkit/release-notes/v1.0.0.md",
             ".cortexkit/release-notes/日本語.md",
-            ".cortexkit/skills/example/SKILL.md",
             ".cortexkit/rules/example.md",
             ".cortexkit/WORKER.md",
             ".cortexkit/aft.jsonc",
