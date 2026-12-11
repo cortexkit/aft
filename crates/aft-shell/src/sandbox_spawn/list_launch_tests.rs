@@ -79,14 +79,8 @@ fn launch(
 fn sandbox_escape_list_launch_binds_pins_in_both_wrappers_and_ptys() {
     for (command, pty, limit, delete, expected_exit, expected_runs) in [
         ("fixture", false, None, false, 37, 1),
-        (
-            "fixture ok | fixture ok && fixture",
-            false,
-            None,
-            false,
-            37,
-            3,
-        ),
+        ("fixture ok | fixture ok", false, None, false, 0, 2),
+        ("fixture ok && fixture", false, None, false, 37, 2),
         ("fixture", true, None, false, 37, 1),
         (
             "fixture ok | fixture ok && fixture",

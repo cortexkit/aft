@@ -142,6 +142,41 @@ fn sandbox_escape_list_header_survives_compression_and_status_truncation() {
     }
 }
 
+#[test]
+fn sandbox_escape_list_header_survives_a_running_background_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    fs::create_dir(&project).unwrap();
+    let project = project.canonicalize().unwrap();
+    let ctx = context(&project, &dir.path().join("storage"));
+    grant(&ctx, &project, &[], &["seq", "sleep"]);
+    let gate = ctx.app().grant_revoke_gate().clone();
+    let _reader = gate.start_for_test();
+    gate.drain_for_test();
+    let mut req = request("seq 20000; sleep 60");
+    req.params["params"]["background"] = json!(true);
+    let launch = handle(&req, &ctx);
+    assert!(launch.success, "{:?}", launch.data);
+    let task = launch.data["task_id"].as_str().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = ctx
+            .bash_background()
+            .status(task, req.session(), None, None, 4096)
+            .unwrap();
+        if status.output_preview.contains("20000") {
+            assert_eq!(status.info.status, crate::bash_background::BgTaskStatus::Running);
+            assert!(status.output_truncated);
+            assert_header(&status.output_preview);
+            break;
+        }
+        assert!(status.exit_code.is_none(), "{:?}", status);
+        assert!(Instant::now() < deadline, "task did not fill its preview");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    stop_spawned_test_task(&ctx, &launch);
+}
+
 fn linked_worktree(main: &Path, worktree: &Path) {
     let registration = main.join(".git/worktrees").join(worktree.file_name().unwrap());
     fs::create_dir_all(&registration).unwrap();
