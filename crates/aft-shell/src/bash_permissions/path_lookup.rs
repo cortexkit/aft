@@ -14,8 +14,6 @@ use std::path::Path;
 
 use tree_sitter::Node;
 
-use super::indirect::ShellSyntax;
-
 /// The `PATH` a command looks its program up in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Lookup {
@@ -323,11 +321,12 @@ fn folders(raw: &str) -> Lookup {
     }
 }
 
-/// Builtins that run without looking at `PATH`. Do not assume the additional
-/// Bash builtins are present in an arbitrary POSIX shell.
-pub(super) fn builtin(name: &str, syntax: ShellSyntax) -> bool {
-    if syntax == ShellSyntax::Bash
-        && matches!(
+/// Bash builtin names, including ones whose spelling a launcher may use
+/// to run an external executable. Local `exec` cannot safely reparse one
+/// of these names as a shell command.
+pub(super) fn bash_builtin_name(name: &str) -> bool {
+    skips_path_lookup(name)
+        || matches!(
             name,
             "bind"
                 | "builtin"
@@ -352,9 +351,12 @@ pub(super) fn builtin(name: &str, syntax: ShellSyntax) -> bool {
                 | "suspend"
                 | "typeset"
         )
-    {
-        return true;
-    }
+}
+
+/// The scanner's existing exemptions from executable PATH-placement checks.
+/// Do not add Bash-only names here: a launcher can run a file with that name
+/// even if a direct Bash command would use a builtin.
+pub(super) fn skips_path_lookup(name: &str) -> bool {
     matches!(
         name,
         "." | ":"

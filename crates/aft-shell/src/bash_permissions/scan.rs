@@ -536,7 +536,7 @@ fn scan_at_depth(
     // run any file.
     let known_program = |node: Node<'_>, decoded: &str| {
         !decoded.contains(['/', '\\'])
-            && (super::path_lookup::builtin(decoded, syntax)
+            && (super::path_lookup::skips_path_lookup(decoded)
                 || !path_changes.lookup(node).changed())
     };
     // Which commands may run before which: a command that removes, renames
@@ -1010,7 +1010,7 @@ fn scan_at_depth(
         if let Some(project_root) = local_project.filter(|_| {
             !function_call
                 && !decoded.contains(['/', '\\'])
-                && !super::path_lookup::builtin(decoded, syntax)
+                && !super::path_lookup::skips_path_lookup(decoded)
         }) {
             match path_changes.lookup(node) {
                 super::path_lookup::Lookup::Unchanged => {}

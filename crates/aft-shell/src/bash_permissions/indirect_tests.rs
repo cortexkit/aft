@@ -297,24 +297,29 @@ fn exec_review_keeps_the_modeled_shell_forms_readable() {
 }
 
 #[test]
-fn exec_review_bash_only_builtins_skip_path_lookup_only_in_bash() {
+fn external_history_target_reaches_the_path_deny() {
     let project = tempfile::tempdir().unwrap();
     let cwd = project.path();
     std::fs::create_dir(cwd.join("bin")).unwrap();
-    for (shell, path_lookup) in [("bash", false), ("sh", true)] {
-        let command = format!("{shell} -c 'PATH=./bin; history'");
-        let asks = scan_with_project_root(&command, cwd, cwd);
+    let deny = "./bin/history *";
+    let glob = glob::Pattern::new(deny).unwrap();
+    for command in [
+        "env PATH=./bin history",
+        r#"env PATH=./bin:"$PATH" history 1"#,
+    ] {
+        let asks = scan_with_project_root(command, cwd, cwd);
         assert!(
-            asks.iter().all(|ask| !ask.unreadable),
-            "{command}: {asks:?}"
-        );
-        assert_eq!(
-            asks.iter()
-                .any(|ask| ask.patterns.iter().any(|p| p == "./bin/history")),
-            path_lookup,
+            asks.iter().any(|ask| ask.kind == PermissionKind::Bash
+                && !ask.unreadable
+                && ask.patterns.iter().any(|pattern| {
+                    // The host treats a trailing space and wildcard as optional.
+                    glob.matches(pattern) || deny.strip_suffix(" *") == Some(pattern.as_str())
+                })),
             "{command}: {asks:?}"
         );
     }
+    // Unlike the quoted form, this expansion can split into multiple argv words.
+    assert_unreadable(&["env PATH=./bin:$PATH history"]);
 }
 
 #[test]

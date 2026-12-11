@@ -258,7 +258,7 @@ impl Checker<'_> {
                     // and would not check the local executable's path.
                     if self.check_local_paths
                         && fixed(args[0], self.source)
-                            .is_some_and(|target| path_lookup::builtin(&target, ShellSyntax::Bash))
+                            .is_some_and(|target| path_lookup::bash_builtin_name(&target))
                     {
                         return None;
                     }
