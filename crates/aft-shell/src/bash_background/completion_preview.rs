@@ -98,6 +98,63 @@ pub(super) fn completion_note(metadata: &PersistedTask) -> Option<String> {
     note
 }
 
+impl BgCompletion {
+    pub(super) fn with_single_pre_dispatch_refusal(
+        mut self,
+        registry: &BgTaskRegistry,
+        metadata: &PersistedTask,
+    ) -> Self {
+        if self.status != BgTaskStatus::Failed
+            || !metadata.remote.as_ref().is_some_and(|remote| {
+                remote.explicit_runon && remote.job_id.is_none() && remote.terminal.is_none()
+            })
+        {
+            return self;
+        }
+        let Some(reason) = self
+            .status_reason
+            .as_deref()
+            .filter(|reason| !reason.is_empty())
+        else {
+            return self;
+        };
+
+        // A pre-dispatch failure can be in both the execution note and the
+        // status reason. Keep the first complete copy in the preview: some
+        // completion consumers display the preview without the status reason.
+        let mut masked_reason = reason.to_owned();
+        registry.mask_completion_text(&metadata.task_id, &mut masked_reason);
+        let text = &self.output_preview;
+        let mut copies =
+            text.match_indices(masked_reason.as_str())
+                .filter_map(|(start, matched)| {
+                    let end = start + matched.len();
+                    let newline = text.as_bytes().get(end) == Some(&b'\n');
+                    ((start == 0 || text.as_bytes()[start - 1] == b'\n')
+                        && (end == text.len() || newline))
+                        .then_some((start, end + usize::from(newline)))
+                });
+        if self.output_incomplete || copies.next().is_none() {
+            // After restart the live secret values may not be available. The
+            // comparison is safe, but publishing the reason must fail closed.
+            self.status_reason = Some(registry.mask_notice_text(metadata, reason));
+            return self;
+        }
+        let mut preview = String::new();
+        let mut offset = 0;
+        for (start, end) in copies {
+            preview.push_str(&text[offset..start]);
+            offset = end;
+        }
+        if offset != 0 {
+            preview.push_str(&text[offset..]);
+            self.output_preview = preview;
+        }
+        self.status_reason = None;
+        self
+    }
+}
+
 /// Print what a remote run's report says about the workspace after the
 /// command's output, where a reader looks once the output ends.
 pub(super) fn append_remote_report(output: &mut String, metadata: &PersistedTask) {
