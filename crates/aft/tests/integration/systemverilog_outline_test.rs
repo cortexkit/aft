@@ -579,6 +579,7 @@ fn systemverilog_detection_reuses_the_index_tree_and_names_actual_timeouts() {
     assert_eq!(after["symbols_complete"], true, "{after:#}");
     assert_systemverilog_metrics_timeout_is_partial();
     assert_systemverilog_dense_tree_is_reused();
+    assert_systemverilog_rebuild_reuses_stored_record();
     for (path, source, expected) in [
         (
             "actual.v",
@@ -784,5 +785,37 @@ fn assert_systemverilog_dense_tree_is_reused() {
             "index extraction must reuse the classification tree"
         );
         assert!(cached_hdl_tree(source).is_none());
+    });
+}
+
+fn assert_systemverilog_rebuild_reuses_stored_record() {
+    use aft::data_layer::checkout::{Checkout, DataLayer};
+    use aft::parser::downloaded::{
+        cached_hdl_tree, count_hdl_parses_for_test, with_hdl_tree_retention_limit_for_test,
+    };
+    use aft_store::ids::{Digest128, FamilyId};
+    use std::sync::Arc;
+
+    let source = "module rebuild;\nwire signal_a, signal_b, signal_c, signal_d;\nendmodule\n";
+    let root = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("rebuild.v"), source).unwrap();
+    let checkout = Checkout::bind(
+        Arc::new(DataLayer::new(8 << 20, 2)),
+        storage.path(),
+        FamilyId::from_digest(Digest128::of(b"SystemVerilog rebuild")),
+        root.path(),
+    )
+    .unwrap();
+    with_hdl_tree_retention_limit_for_test(source, 1024, || {
+        let (first, parses) = count_hdl_parses_for_test(source, || checkout.build().unwrap());
+        assert!(!first.superseded);
+        assert_eq!(first.parsed_files, 1, "{first:?}");
+        assert_eq!(parses, 1, "the first build needs the classification tree");
+        assert!(cached_hdl_tree(source).is_none());
+        let (second, parses) = count_hdl_parses_for_test(source, || checkout.build().unwrap());
+        assert!(!second.superseded);
+        assert_eq!(second.stored_records, 1, "{second:?}");
+        assert_eq!(parses, 0, "the unchanged file should not be parsed again");
     });
 }

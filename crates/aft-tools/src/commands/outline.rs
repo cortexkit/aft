@@ -1732,13 +1732,13 @@ fn handle_outline_files_mode(
         tree_roots.push(root);
     }
 
-    // Keep reporting unavailable Luau even when its rows are rolled up.
+    // Keep reporting gaps for other downloaded grammars even in rolled-up rows.
     let mut grammar_gaps = populate_downloaded_file_symbols(
         0..file_entries.len(),
         &mut file_entries,
         ctx,
         &mut skipped_files,
-        "luau",
+        |language| language != "systemverilog",
         None,
     );
     for root in &tree_roots {
@@ -1766,7 +1766,7 @@ fn handle_outline_files_mode(
         &mut file_entries,
         ctx,
         &mut skipped_files,
-        "systemverilog",
+        |language| language == "systemverilog",
         Some(hdl_deadline),
     ));
     let table = format_files_table(&rows, &directory_nodes, &file_entries, max_output_bytes);
@@ -2291,7 +2291,7 @@ fn populate_downloaded_file_symbols(
     file_entries: &mut [OutlineFileEntry],
     ctx: &AppContext,
     skipped_files: &mut Vec<SkippedFile>,
-    language: &str,
+    include_language: impl Fn(&str) -> bool,
     deadline: Option<Instant>,
 ) -> Vec<serde_json::Value> {
     let mut gaps = Vec::new();
@@ -2300,7 +2300,9 @@ fn populate_downloaded_file_symbols(
         .with_dynamic_languages(cfg!(feature = "wasm-grammars"));
     for file_id in file_ids {
         let entry = &mut file_entries[file_id];
-        if downloaded_language(&entry.absolute_path) != Some(language) || entry.symbols.is_some() {
+        if !downloaded_language(&entry.absolute_path).is_some_and(&include_language)
+            || entry.symbols.is_some()
+        {
             continue;
         }
         let mut analyze = || analyze_downloaded_file(entry, ctx, &mut dynamic_parser);

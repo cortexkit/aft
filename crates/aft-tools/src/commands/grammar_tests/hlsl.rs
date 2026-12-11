@@ -46,6 +46,31 @@ fn in_child(name: &str, check: fn(&Path)) {
 
 #[cfg(feature = "wasm-grammars")]
 #[test]
+fn hlsl_files_outline_reports_unavailable_grammar() {
+    in_child("hlsl_files_outline_reports_unavailable_grammar", |temp| {
+        let project = temp.join("project");
+        let shader = write(&project, "test.hlsl", SHADER);
+        let header = write(&project, "shared.hlsli", SHADER);
+        let ctx = context(&project, &temp.join("storage"));
+        let outline = ask(&ctx, "outline", json!({"file": project, "files": true}));
+        assert!(outline.success, "{:?}", outline.data);
+        assert_eq!(outline.data["complete"], false, "{:?}", outline.data);
+        for path in [shader, header] {
+            assert!(
+                outline.data["gaps"].as_array().is_some_and(|gaps| {
+                    gaps.iter().any(|gap| {
+                        gap["path"] == json!(path) && gap["code"] == "grammar_unavailable"
+                    })
+                }),
+                "{:?}",
+                outline.data
+            );
+        }
+    });
+}
+
+#[cfg(feature = "wasm-grammars")]
+#[test]
 #[ignore = "requires the verified HLSL artifact via AFT_TEST_HLSL_WASM"]
 fn hlsl_outline_and_zoom_with_a_staged_grammar() {
     in_child("hlsl_outline_and_zoom_with_a_staged_grammar", |temp| {
@@ -93,6 +118,26 @@ fn hlsl_outline_and_zoom_with_a_staged_grammar() {
             text.contains("Palette") && text.contains("swatches"),
             "{text}"
         );
+
+        let files = ask(&ctx, "outline", json!({"file": project, "files": true}));
+        assert!(files.success, "{:?}", files.data);
+        assert_eq!(files.data["complete"], true, "{:?}", files.data);
+        for (name, path) in [("test.hlsl", &shader), ("shared.hlsli", &header)] {
+            let rows = files.data["files"].as_array().unwrap();
+            let row = rows.iter().find(|row| row["path"] == name).unwrap();
+            assert!(
+                row["symbols"].as_u64().is_some_and(|count| count > 0),
+                "{row}"
+            );
+            assert!(
+                files.data["content_files"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(path)),
+                "{:?}",
+                files.data
+            );
+        }
 
         let zoom = ask(
             &ctx,

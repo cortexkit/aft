@@ -112,6 +112,12 @@ pub fn cached_hdl_tree(source: &str) -> Option<Tree> {
     HDL_CACHE.cached_tree(blake3::hash(source.as_bytes()))
 }
 
+/// A previous verdict, even if the cache cannot retain its tree. `None`
+/// means the bytes still need to be checked.
+pub fn cached_hdl_confirmation(source: &str) -> Option<bool> {
+    HDL_CACHE.cached_confirmation(blake3::hash(source.as_bytes()))
+}
+
 fn detect_hdl(
     path: &Path,
     source: &str,

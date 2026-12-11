@@ -228,9 +228,16 @@ pub(super) struct ClassifiedLanguage {
 }
 
 pub(super) fn language_for_extraction(path: &str, source: &[u8]) -> Option<ClassifiedLanguage> {
+    use crate::parser::downloaded::{cached_hdl_confirmation, classify_hdl_source};
+
     let mut hdl_parse = None;
     let name = language_for_with_hdl(path, source, |path, text| {
-        match crate::parser::downloaded::classify_hdl_source(path, text) {
+        // A confirmed language is enough to look up an existing content
+        // record. Only extraction needs a tree on a record miss.
+        if let Some(confirmed) = cached_hdl_confirmation(text) {
+            return confirmed;
+        }
+        match classify_hdl_source(path, text) {
             Ok(None) => false,
             Ok(Some(tree)) => {
                 hdl_parse = Some(Ok(tree));

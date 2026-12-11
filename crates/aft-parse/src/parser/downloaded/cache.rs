@@ -167,6 +167,10 @@ impl Cache {
         self.lock().entries.get(&hash)?.tree.clone()
     }
 
+    pub(super) fn cached_confirmation(&self, hash: Hash) -> Option<bool> {
+        self.lock().entries.get(&hash).map(|entry| entry.confirmed)
+    }
+
     pub(super) fn get_or_parse(
         &self,
         hash: Hash,

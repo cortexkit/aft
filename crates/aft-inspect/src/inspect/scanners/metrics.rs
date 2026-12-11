@@ -214,20 +214,22 @@ fn scan_file(
                 .map(|metadata| freshness_from_metadata(metadata, Some(&bytes)));
             let lang = detect_language_any(path, cfg!(feature = "wasm-grammars"));
             if lang == Some(LangId::SystemVerilog) && downloaded::ambiguous_hdl_path(path) {
-                if let Ok(source) = String::from_utf8(bytes) {
-                    let verdict = within_deadline(deadline, || {
-                        downloaded::classify_hdl_source(path, &source).ok()
-                    });
-                    match verdict {
-                        Some(Some(tree)) => {
-                            metric.language = "systemverilog";
-                            on_hdl(source, metadata.as_ref(), tree);
-                        }
-                        Some(None) => (),
-                        None => {
-                            metric.skipped_reason = Some(ANALYSIS_INCOMPLETE.to_string());
-                            return (None, metric);
-                        }
+                let Ok(source) = String::from_utf8(bytes) else {
+                    metric.skipped_reason = Some(ANALYSIS_INCOMPLETE.to_string());
+                    return (None, metric);
+                };
+                let verdict = within_deadline(deadline, || {
+                    downloaded::classify_hdl_source(path, &source).ok()
+                });
+                match verdict {
+                    Some(Some(tree)) => {
+                        metric.language = "systemverilog";
+                        on_hdl(source, metadata.as_ref(), tree);
+                    }
+                    Some(None) => (),
+                    None => {
+                        metric.skipped_reason = Some(ANALYSIS_INCOMPLETE.to_string());
+                        return (None, metric);
                     }
                 }
             } else {
@@ -694,6 +696,40 @@ mod tests {
         assert_eq!(success.scanned_files, vec![present]);
         assert_eq!(success.aggregate["files"], 1);
         assert!(success.aggregate.get("skipped_files").is_none());
+    }
+
+    #[cfg(feature = "wasm-grammars")]
+    #[test]
+    fn metrics_skips_ambiguous_hdl_files_with_invalid_utf8() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let paths = [root.join("invalid.v"), root.join("invalid.vh")];
+        for path in &paths {
+            fs::write(path, b"module invalid; //\xff\nendmodule\n").unwrap();
+        }
+        let job = metrics_job(root, paths.to_vec());
+        let result = run_metrics_scan_with_memo(&job, &Tier1FileMemo::default(), None)
+            .outcome
+            .unwrap();
+        assert_eq!(
+            result.aggregate["symbols_complete"], false,
+            "{:?}",
+            result.aggregate
+        );
+        assert!(
+            result.scanned_files.is_empty(),
+            "{:?}",
+            result.scanned_files
+        );
+        assert_eq!(result.aggregate["files"], 0);
+        assert_eq!(result.aggregate["symbols_counted_files"], 0);
+        assert_eq!(
+            result.aggregate["skipped_files"],
+            serde_json::json!([
+                {"file": "invalid.v", "reason": "analysis did not finish"},
+                {"file": "invalid.vh", "reason": "analysis did not finish"},
+            ])
+        );
     }
 
     #[test]
