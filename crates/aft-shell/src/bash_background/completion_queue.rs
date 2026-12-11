@@ -352,7 +352,7 @@ impl BgTaskRegistry {
             live_descendants_unavailable: live_descendants_unavailable(metadata),
             live_descendants_summary: live_descendants_summary(metadata),
         }
-        .with_single_pre_dispatch_refusal(metadata);
+        .with_single_pre_dispatch_refusal(self, metadata);
 
         // Account once per registered task, including foreground tasks whose
         // delivery flag is preset to suppress notices. Queue delivery/acks and
