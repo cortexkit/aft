@@ -7325,6 +7325,22 @@ mod deferred_terminal_tests {
             (root, ctx, req)
         }
 
+        fn outside_rust_checkout(req: &mut RawRequest) -> (tempfile::TempDir, PathBuf) {
+            let checkout = tempfile::tempdir().unwrap();
+            std::fs::write(
+                checkout.path().join("Cargo.toml"),
+                "[package]\nname = \"sibling\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+            let src = checkout.path().join("src");
+            std::fs::create_dir(&src).unwrap();
+            let file = src.join("lib.rs");
+            std::fs::write(&file, "pub fn sibling() {}\n").unwrap();
+            let file = crate::path_identity::canonicalize_normalized(&file);
+            req.params["scope"] = serde_json::json!(file);
+            (checkout, file)
+        }
+
         fn cutoff(ctx: Arc<AppContext>, req: &RawRequest, wait_at_diagnostics: bool) -> Value {
             let _serial = deferred_inspect_test_lock();
             let gate_id = if wait_at_diagnostics {
@@ -7387,6 +7403,48 @@ mod deferred_terminal_tests {
                 .map(|gap| gap["file"].as_str().unwrap())
                 .collect::<Vec<_>>();
             assert_eq!(paths, uncovered, "{data:#}");
+        }
+
+        #[test]
+        fn outside_rust_checkout_reports_outside_not_missing_manifest() {
+            let (_root, ctx, mut req) = fixture(true);
+            let (_checkout, _file) = outside_rust_checkout(&mut req);
+            let response = handle_inspect_warm_for_test(&req, &ctx);
+            assert!(response.success, "{response:?}");
+            let data = response.data;
+            let text = data["text"].as_str().unwrap();
+            assert!(
+                data["summary"]["diagnostics"]["gaps"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|gap| gap["cause"]["reason_code"] == "outside_project_folders"),
+                "{text}\n{}",
+                data["summary"]["diagnostics"]["gaps"]
+            );
+        }
+
+        #[test]
+        fn outside_rust_checkout_at_cutoff_does_not_suggest_retry() {
+            let (_root, ctx, mut req) = fixture(true);
+            let (_checkout, _file) = outside_rust_checkout(&mut req);
+            let data = cutoff(ctx, &req, true);
+            let text = data["text"].as_str().unwrap();
+            assert!(!text.contains("Retry"), "{text}");
+        }
+
+        #[test]
+        fn outside_rust_checkout_at_cutoff_prints_absolute_path() {
+            let (_root, ctx, mut req) = fixture(true);
+            let (_checkout, file) = outside_rust_checkout(&mut req);
+            let data = cutoff(ctx, &req, true);
+            let gap = data["summary"]["diagnostics"]["gaps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|gap| gap["kind"] == "uncovered_file")
+                .unwrap();
+            assert_eq!(gap["file"], file.to_string_lossy().replace('\\', "/"));
         }
 
         #[test]
