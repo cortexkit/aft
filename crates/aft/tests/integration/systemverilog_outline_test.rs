@@ -442,7 +442,19 @@ fn systemverilog_files_mode_parses_only_rendered_rows_and_names_budget_gaps() {
     }
     let arguments = json!({"target":root.path(), "files":true});
     let mut aft = offline_aft(root.path(), storage.path());
-    let reply = request(&mut aft, "outline", arguments.clone(), true);
+    let warm_grammar = |aft: &mut AftProcess| {
+        // A single-file outline can load the grammar before the folder's
+        // shared row budget starts. Cold-load speed is not under test here.
+        let warm = request(
+            aft,
+            "outline",
+            json!({"target":root.path().join("visible.v")}),
+            true,
+        );
+        assert_eq!(warm["success"], true, "{warm:#}");
+    };
+    warm_grammar(&mut aft);
+    let reply = request(&mut aft, "outline", arguments.clone(), false);
     assert_eq!(reply["complete"], true, "{reply:#}");
     assert_eq!(reply["rollup_count"], 1, "{reply:#}");
     let text = reply["text"].as_str().unwrap();
@@ -459,6 +471,28 @@ fn systemverilog_files_mode_parses_only_rendered_rows_and_names_budget_gaps() {
         assert!(row(file)["symbols"].is_null(), "{reply:#}");
     }
     assert_eq!(row("data/hidden.v")["language"], "unknown");
+    drop(aft);
+
+    let mut aft = offline_aft_with_env(
+        root.path(),
+        storage.path(),
+        &[(
+            "AFT_TEST_OUTLINE_HDL_ROW_TIMEOUT",
+            std::ffi::OsStr::new("header.svh"),
+        )],
+    );
+    warm_grammar(&mut aft);
+    let partial = request(&mut aft, "outline", arguments.clone(), false);
+    assert_eq!(partial["success"], true, "{partial:#}");
+    assert_eq!(partial["complete"], false, "{partial:#}");
+    assert_eq!(
+        partial["skipped_files"],
+        json!([{"file":"header.svh", "reason":"analysis did not finish"}]),
+        "{partial:#}"
+    );
+    assert!(outline_file_row(&partial, "header.svh")["symbols"].is_null());
+    assert_eq!(outline_file_row(&partial, "plain.rs")["symbols"], 1);
+    assert_eq!(outline_file_row(&partial, "visible.v")["symbols"], 1);
     drop(aft);
 
     let mut aft = offline_aft_with_env(
@@ -710,50 +744,38 @@ fn assert_systemverilog_metrics_timeout_is_partial() {
 
 fn assert_systemverilog_dense_tree_is_reused() {
     use aft::parser::downloaded::{
-        cached_hdl_tree, classify_hdl_source, count_hdl_parses_for_test,
+        cached_hdl_tree, count_hdl_parses_for_test, with_hdl_tree_retention_limit_for_test,
     };
 
-    let path = Path::new("dense.v");
-    let header = "module dense;\n";
-    let footer = "endmodule\n";
-    let wire = "wire signal_a;\n";
-    let nodes = |source: &str| {
-        classify_hdl_source(path, source)
-            .unwrap()
-            .unwrap()
-            .root_node()
-            .descendant_count()
-    };
-    let empty = nodes(&format!("{header}{footer}"));
-    let nodes_per_wire = nodes(&format!("{header}{wire}{footer}")) - empty;
-    // The tree estimate exceeds the 16 MiB retention budget while the source
-    // and traversal fit the parser and symbol extraction limits.
-    let source = format!("{header}{}{footer}", wire.repeat(145_000 / nodes_per_wire));
-    let metrics_root = tempfile::tempdir().unwrap();
-    let metrics = systemverilog_metrics_scan(metrics_root.path(), &[("dense.v", &source)]);
-    let (metrics, parses) = count_hdl_parses_for_test(&source, metrics);
-    assert_eq!(
-        metrics["by_language"]["systemverilog"]["symbol_count"], 1,
-        "{metrics:#}"
-    );
-    assert_eq!(
-        parses, 1,
-        "metrics must count symbols from the classification tree"
-    );
-    assert!(
-        cached_hdl_tree(&source).is_none(),
-        "fixture tree must exceed the retention budget"
-    );
+    let source = "module dense;\nwire signal_a, signal_b, signal_c, signal_d;\nendmodule\n";
+    // Exceed the cache's retention limit without making the fixture slow to parse.
+    with_hdl_tree_retention_limit_for_test(source, 1024, || {
+        let metrics_root = tempfile::tempdir().unwrap();
+        let metrics = systemverilog_metrics_scan(metrics_root.path(), &[("dense.v", source)]);
+        let (metrics, parses) = count_hdl_parses_for_test(source, metrics);
+        assert_eq!(
+            metrics["by_language"]["systemverilog"]["symbol_count"], 1,
+            "{metrics:#}"
+        );
+        assert_eq!(
+            parses, 1,
+            "metrics must count symbols from the classification tree"
+        );
+        assert!(
+            cached_hdl_tree(source).is_none(),
+            "fixture tree must exceed the retention limit"
+        );
 
-    let index_root = tempfile::tempdir().unwrap();
-    fs::write(index_root.path().join(path), &source).unwrap();
-    let (indexed, parses) = count_hdl_parses_for_test(&source, || {
-        aft::data_layer::trace_measure::build_for_test(index_root.path(), 2).unwrap()
+        let index_root = tempfile::tempdir().unwrap();
+        fs::write(index_root.path().join("dense.v"), source).unwrap();
+        let (indexed, parses) = count_hdl_parses_for_test(source, || {
+            aft::data_layer::trace_measure::build_for_test(index_root.path(), 2).unwrap()
+        });
+        assert!(indexed.resolved.contains_key("dense.v"));
+        assert_eq!(
+            parses, 1,
+            "index extraction must reuse the classification tree"
+        );
+        assert!(cached_hdl_tree(source).is_none());
     });
-    assert!(indexed.resolved.contains_key("dense.v"));
-    assert_eq!(
-        parses, 1,
-        "index extraction must reuse the classification tree"
-    );
-    assert!(cached_hdl_tree(&source).is_none());
 }

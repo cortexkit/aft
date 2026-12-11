@@ -218,7 +218,10 @@ impl State {
         if self.entries.contains_key(&hash) {
             return;
         }
-        let bytes = if estimate <= TREE_BUDGET { estimate } else { 0 };
+        let retain_tree = estimate <= TREE_BUDGET;
+        #[cfg(feature = "test-hooks")]
+        let retain_tree = retain_tree && super::parse_probe::can_retain_tree(hash, estimate);
+        let bytes = if retain_tree { estimate } else { 0 };
         while self.entries.len() >= MAX_CACHE_ENTRIES || self.bytes + bytes > TREE_BUDGET {
             let oldest = self.order.pop_front().expect("cache order matches entries");
             let entry = self.entries.remove(&oldest).expect("queued entry exists");

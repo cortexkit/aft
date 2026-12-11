@@ -190,11 +190,40 @@ mod parse_probe {
     use blake3::Hash;
 
     static COUNTS: LazyLock<Mutex<HashMap<Hash, usize>>> = LazyLock::new(Default::default);
+    static TREE_LIMITS: LazyLock<Mutex<HashMap<Hash, usize>>> = LazyLock::new(Default::default);
 
     pub(super) fn record(hash: Hash) {
         if let Some(count) = COUNTS.lock().unwrap().get_mut(&hash) {
             *count += 1;
         }
+    }
+
+    pub(super) fn can_retain_tree(hash: Hash, estimate: usize) -> bool {
+        TREE_LIMITS
+            .lock()
+            .unwrap()
+            .get(&hash)
+            .is_none_or(|limit| estimate <= *limit)
+    }
+
+    /// Limit admission of new trees for one fixture's bytes, including on
+    /// worker threads that parse the fixture during the closure.
+    #[doc(hidden)]
+    pub fn with_hdl_tree_retention_limit_for_test<T>(
+        source: &str,
+        bytes: usize,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        struct Restore(Hash);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                TREE_LIMITS.lock().unwrap().remove(&self.0);
+            }
+        }
+        let hash = blake3::hash(source.as_bytes());
+        assert!(TREE_LIMITS.lock().unwrap().insert(hash, bytes).is_none());
+        let _restore = Restore(hash);
+        run()
     }
 
     #[doc(hidden)]
@@ -216,4 +245,4 @@ mod parse_probe {
 }
 
 #[cfg(feature = "test-hooks")]
-pub use parse_probe::count_hdl_parses_for_test;
+pub use parse_probe::{count_hdl_parses_for_test, with_hdl_tree_retention_limit_for_test};
