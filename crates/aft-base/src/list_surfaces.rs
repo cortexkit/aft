@@ -1610,6 +1610,18 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "did-you-mean candidate suggestion trimming for invalid symbol error messages",
     },
     ExclusionEntry {
+        file: "commands/zoom/definition_hint.rs",
+        enclosing_item: "hint_before",
+        location_or_primitive: "MAX_ZOOM_SYMBOL_SUGGESTIONS definition preview",
+        reason: "previews possible targets in a symbol-not-found error, which already gives the count of all readable definitions",
+    },
+    ExclusionEntry {
+        file: "commands/zoom/definition_hint.rs",
+        enclosing_item: "hint_before",
+        location_or_primitive: "MAX_DEFINITION_FILES",
+        reason: "admission limit on a speculative name lookup; a broad lookup produces no suggestion, not a truncated result list",
+    },
+    ExclusionEntry {
         file: "commands/grep.rs",
         enclosing_item: "truncate_line_text",
         location_or_primitive: "commands::grep::truncate_line_text",

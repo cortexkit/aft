@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "GH shim integration fixture seeds an unbound rung before checking bound write routing. Production behavior and search ranking are unchanged."
+}

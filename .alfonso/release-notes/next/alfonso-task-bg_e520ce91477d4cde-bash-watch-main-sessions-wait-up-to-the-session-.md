@@ -1,0 +1,1 @@
+- `bash_watch` in a main session now waits up to the session's wait limit when asked for longer, instead of refusing the call.

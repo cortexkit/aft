@@ -2765,39 +2765,31 @@ fn gh_shim_cached_unbound_repository_does_not_poison_bound_governed_write() {
     let rung_path = state_home.join("cortexkit/aft/gh-shim/rung-cache.json");
 
     for explicit_target in [false, true] {
-        // A mechanical read reaches determination on an unbound repository;
-        // an unbound write would refuse before it could seed the shared cache.
-        let read = shim_command(
-            &["issue", "list"],
-            &unbound,
-            &config_home,
-            &state_home,
-            &home,
-            &upstream_bin,
-            &recorder,
-        )
-        .output()
-        .expect("spawn unbound read");
-        assert_eq!(
-            read.status.code(),
-            Some(73),
-            "mechanical read passes through"
-        );
-        assert!(
-            recorder.exists(),
-            "mechanical read delegates to upstream gh"
-        );
-        fs::remove_file(&recorder).expect("clear read invocation");
-        let cached: Value = serde_json::from_slice(&fs::read(&rung_path).unwrap()).unwrap();
-        assert_eq!(cached["rung"], "R2");
-        assert_eq!(cached["inputs"]["agent_binding_unavailable"], "failed");
-        assert_eq!(cached["recorded_by_repo_key"], "cortexkit/motor");
-        assert!(unix_seconds().saturating_sub(cached["as_of_unix_secs"].as_u64().unwrap()) < 15);
-
         let mut args = vec!["issue", "comment", "1", "--body", "bound bot comment"];
         if explicit_target {
             args.extend(["--repo", "cortexkit/aft"]);
         }
+        // An unbound read can pass through without recording its governance
+        // state if the 2 s discovery deadline expires on a loaded runner. The
+        // cached_unbound_repository_does_not_poison_bound_governed_write unit
+        // test in aft-github covers persisting R2 for a missing binding. Seed
+        // that record here so each bound write starts with a fresh cache entry
+        // from the other repository.
+        fs::write(
+            &rung_path,
+            serde_json::to_vec(&json!({
+                "rung": "R2",
+                "as_of_unix_secs": unix_seconds(),
+                "inputs": {
+                    "connection_file": "ready",
+                    "agent_binding_unavailable": "failed"
+                },
+                "manifest_version": 1,
+                "recorded_by_repo_key": "cortexkit/motor"
+            }))
+            .expect("serialize unbound R2 rung cache"),
+        )
+        .expect("seed unbound R2 rung cache");
         let output = shim_command(
             &args,
             if explicit_target { &unbound } else { &bound },

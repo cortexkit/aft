@@ -8548,7 +8548,7 @@ impl AppContext {
     /// Apply the normal session read policy without entering an approval route.
     /// Keep the caller's policy context intact, including plugin read exemptions,
     /// but refuse a path that would require an outside-access ask.
-    pub(crate) fn validate_read_path_without_approval(
+    pub fn validate_read_path_without_approval(
         &self,
         req_id: &str,
         session_id: &str,

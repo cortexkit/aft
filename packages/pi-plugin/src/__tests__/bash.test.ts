@@ -2212,24 +2212,31 @@ describe("bash tool adapter", () => {
     ).rejects.toThrow("Permission ask reached Pi adapter");
   });
 
-  test("default sync cap rejects 120001 with the config knob in the error", async () => {
+  test("default sync cap clamps 600000 to the session wait limit instead of refusing", async () => {
     const tools = new Map<string, MockToolDef>();
     const api = makeMockApi(tools);
     const { bridge } = makeTrackableMockBridge({ status: "completed", exit_code: 0 });
     registerBashTool(api, makeMockContext(bridge));
 
+    const result = (await tools
+      .get("bash_watch")!
+      .execute("call", { task_id: "bash-cap-default", timeout_ms: 600_000 }, undefined, undefined, {
+        cwd: projectRoot,
+      })) as { content: Array<{ text: string }>; details: { effectiveWaitMs: number } };
+    expect(toolText(result)).toContain("task exited");
+    expect(result.details.effectiveWaitMs).toBe(120_000);
     await expect(
       tools
         .get("bash_watch")!
         .execute(
           "call",
-          { task_id: "bash-cap-default", timeout_ms: 120_001 },
+          { task_id: "bash-cap-default", timeout_ms: 2_000_000 },
           undefined,
           undefined,
           { cwd: projectRoot },
         ),
     ).rejects.toThrow(
-      "`timeout_ms` must be a whole number from 1 to 120000 milliseconds. Omit it if you do not need a specific duration.",
+      "`timeout_ms` must be a whole number from 1 to 1800000 milliseconds. Omit it if you do not need a specific duration.",
     );
   });
 
@@ -2257,7 +2264,7 @@ describe("bash tool adapter", () => {
     });
   });
 
-  test("project-resolved sync cap is used at runtime", async () => {
+  test("project-resolved sync cap clamps to the cap at runtime", async () => {
     const tools = new Map<string, MockToolDef>();
     const api = makeMockApi(tools);
     const { bridge, calls } = makeTrackableMockBridge({ status: "completed", exit_code: 0 });
@@ -2266,16 +2273,14 @@ describe("bash tool adapter", () => {
       makeMockContext(bridge, { bash: { watch_sync_max_ms: 1_000 } } as PluginContext["config"]),
     );
 
-    await expect(
-      tools
-        .get("bash_watch")!
-        .execute("call", { task_id: "bash-cap-project", timeout_ms: 1_001 }, undefined, undefined, {
-          cwd: projectRoot,
-        }),
-    ).rejects.toThrow(
-      "`timeout_ms` must be a whole number from 1 to 1000 milliseconds. Omit it if you do not need a specific duration.",
-    );
-    expect(calls).toHaveLength(0);
+    const result = (await tools
+      .get("bash_watch")!
+      .execute("call", { task_id: "bash-cap-project", timeout_ms: 600_000 }, undefined, undefined, {
+        cwd: projectRoot,
+      })) as { content: Array<{ text: string }>; details: { effectiveWaitMs: number } };
+    expect(toolText(result)).toContain("task exited");
+    expect(result.details.effectiveWaitMs).toBe(1_000);
+    expect(calls).toHaveLength(1);
   });
 
   test("bash-family control RPCs keep the bridge on transport timeout", async () => {
