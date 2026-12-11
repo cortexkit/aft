@@ -92,24 +92,21 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
 /// Give rows written without an id or a time (by a build older than schema
 /// 27 running after a rollback) both, so no listed row lacks them.
 fn backfill(conn: &Connection, now_ms: i64) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE access_grants SET grant_id='aftg_' || lower(hex(randomblob(12))) WHERE grant_id IS NULL",
-        [],
-    )?;
+    let missing = conn
+        .prepare("SELECT rowid FROM access_grants WHERE grant_id IS NULL")?
+        .query_map([], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for rowid in missing {
+        conn.execute(
+            "UPDATE access_grants SET grant_id=?1 WHERE rowid=?2",
+            params![super::grant_ids::local(conn)?, rowid],
+        )?;
+    }
     conn.execute(
         "UPDATE access_grants SET granted_at_ms=?1 WHERE granted_at_ms IS NULL",
         params![now_ms],
     )?;
     Ok(())
-}
-
-/// A new opaque grant id: `aftg_` and 24 hex digits from the system's random
-/// source.
-pub(crate) fn new_grant_id() -> String {
-    let mut bytes = [0u8; 12];
-    getrandom::fill(&mut bytes).expect("operating system random source for grant ids");
-    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    format!("aftg_{hex}")
 }
 
 pub fn now_ms() -> i64 {
@@ -317,11 +314,21 @@ fn resolve(conn: &Connection, raw: RawRow) -> rusqlite::Result<GrantRow> {
 
 /// Every live saved grant, ordered by holder scope and path.
 pub fn live_rows(conn: &Connection) -> rusqlite::Result<Vec<GrantRow>> {
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    backfill(&tx, now_ms())?;
+    let writable = super::grant_ids::writable(conn)?;
+    let behavior = if writable {
+        rusqlite::TransactionBehavior::Immediate
+    } else {
+        rusqlite::TransactionBehavior::Deferred
+    };
+    let tx = rusqlite::Transaction::new_unchecked(conn, behavior)?;
+    if writable {
+        backfill(&tx, now_ms())?;
+    }
+    // On a read-only open, legacy rows lacking an id or time cannot be repaired.
     let raw = tx
         .prepare(&format!(
-            "SELECT {ROW} {LIVE} ORDER BY g.owner,g.scope_ref,g.path,g.kind"
+            "SELECT {ROW} {LIVE} AND g.grant_id IS NOT NULL AND g.granted_at_ms IS NOT NULL
+             ORDER BY g.owner,g.scope_ref,g.path,g.kind"
         ))?
         .query_map([], raw_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;

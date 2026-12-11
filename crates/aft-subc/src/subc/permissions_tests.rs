@@ -68,6 +68,133 @@ fn revoke(db: &Mutex<crate::db::TrackedConnection>, id: &str, stopped: usize) ->
     .unwrap()
 }
 
+#[test]
+fn permissions_program_rows_have_card_provenance_and_revoke_without_stopping() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(dir.path());
+    let root = dir.path().join("project");
+    let tree = dir.path().join("worktree");
+    let tool = dir.path().join("tool");
+    let (id, granted_at_ms) = {
+        let conn = db.lock().unwrap();
+        let holder = crate::db::access_grant_rows::holder_for_scope(&conn, &worker())
+            .unwrap()
+            .unwrap();
+        let id = program_grants::insert(
+            &conn,
+            &program_grants::NewGrant {
+                project_root: &root,
+                worktrees: std::slice::from_ref(&tree),
+                programs: std::slice::from_ref(&tool),
+                card_ref: "el_escape",
+                scope: &worker(),
+                holder: &holder,
+            },
+        )
+        .unwrap();
+        let at = program_grants::list(&conn, None).unwrap()[0].granted_at_ms;
+        store::end_scope_grants(&conn, &worker()).unwrap();
+        (id, at)
+    };
+    let hex = id.strip_prefix("aftg_").unwrap();
+    assert_eq!(hex.len(), 24);
+    assert!(hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let expected = json!({
+        "id": id,
+        "holder": {"kind": "worker", "agent_id": "agent-alf", "scope_ref": "scope:wkr-7f3a"},
+        "agent_id": "agent-alf",
+        "module": "aft",
+        "subject_label": "project",
+        "scope": "programs",
+        "scope_label": format!("run these programs outside the sandbox in {root:?}: {tool:?}; also in these worktrees: {tree:?}"),
+        "granted_at_ms": granted_at_ms,
+        "card_ref": "el_escape",
+        "source": "person"
+    });
+    assert_eq!(list_all(&db), [expected.clone()]);
+    let filtered = |agent_id| {
+        answer(
+            Some(&db),
+            &request(LIST_OPERATION, json!({"agent_id": agent_id})),
+            |_| unreachable!(),
+        )
+        .unwrap()
+    };
+    assert_eq!(filtered("agent-alf"), json!({"grants": [expected]}));
+    assert_eq!(filtered("agent-other"), json!({"grants": []}));
+
+    let desktop = ManagementIdentity {
+        principal: Some(Principal::Direct),
+        operator_app: Some(subc_protocol::peer::OperatorApp::new("alfonso-desktop", 42)),
+        ..Default::default()
+    };
+    let revoke = admit(
+        &desktop,
+        &json!({"method": REVOKE_OPERATION, "params": {"id": id}}),
+    )
+    .unwrap();
+    let revoke_once = || {
+        answer(Some(&db), &revoke, |_| {
+            panic!("a program revoke must not stop work")
+        })
+        .unwrap()
+    };
+    assert_eq!(revoke_once(), json!({"outcome": "revoked"}));
+    assert_eq!(revoke_once(), json!({"outcome": "not_found"}));
+    assert!(list_all(&db).is_empty());
+}
+
+#[test]
+fn permissions_program_table_is_optional_for_readonly_listing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aft.db");
+    let db = database(dir.path());
+    let conn = db.into_inner().unwrap();
+    for (name, kind) in [("folder", GrantKind::Subtree), ("file", GrantKind::File)] {
+        store::insert(
+            &conn,
+            &head(),
+            &grant(&dir.path().join(name), kind, AccessOperation::Read),
+        )
+        .unwrap();
+    }
+    conn.execute_batch("DROP TABLE program_grants").unwrap();
+    let expected = list(&conn, None, &[]).unwrap();
+    assert_eq!(expected["grants"].as_array().unwrap().len(), 2);
+    drop(conn);
+
+    let read = crate::db::open_readonly(&path).unwrap();
+    assert_eq!(list(&read, None, &[]).unwrap(), expected);
+    drop(read);
+
+    let conn = crate::db::open(&path).unwrap();
+    let id = program_grants::insert(
+        &conn,
+        &program_grants::NewGrant {
+            project_root: dir.path(),
+            worktrees: &[],
+            programs: &[dir.path().join("tool")],
+            card_ref: "el_head",
+            scope: &head(),
+            holder: &GrantHolder::Agent {
+                agent_id: Some("agent-alf".into()),
+            },
+        },
+    )
+    .unwrap();
+    drop(conn);
+    let read = crate::db::open_readonly(&path).unwrap();
+    let found = list(&read, None, &[]).unwrap();
+    let found = found["grants"].as_array().unwrap();
+    assert_eq!(&found[..2], expected["grants"].as_array().unwrap());
+    assert_eq!(found[2]["id"], id);
+    assert_eq!(
+        found[2]["holder"],
+        json!({"kind": "agent", "agent_id": "agent-alf"})
+    );
+    assert!(found[2].get("ends_with_holder").is_none());
+}
+
 /// The fields a `permissions/v1` row may carry, and those it must.
 const ROW_FIELDS: [&str; 15] = [
     "id",

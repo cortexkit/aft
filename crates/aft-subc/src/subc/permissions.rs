@@ -1,5 +1,5 @@
-//! `permissions/v1`: the person's saved answers to AFT's folder-access cards,
-//! listed for the desktop and phone permissions pages and revoked from them.
+//! `permissions/v1`: AFT's saved access and program grants, listed and revoked
+//! from the desktop and phone permissions pages.
 //!
 //! Cingulate fans `permissions.list {agent_id?}` out to every provider and
 //! forwards `permissions.revoke {id}` from the page. Alfonso Desktop can also
@@ -8,7 +8,7 @@
 //! Requests arrive on a management route as `{"method", "params"}` and are
 //! answered `{"result"}`.
 //!
-//! One row is one saved folder (or file) grant of one holder: the head agent
+//! A saved folder (or file) grant has one holder: the head agent
 //! whose scope saved it, or a worker scope, which is listed under the head
 //! that owns it. Grants last until revoked or until the holder's scope ends,
 //! so no row carries `expires_at_ms`. A worker's rows carry
@@ -16,7 +16,9 @@
 //! worker instead of "until revoked"; a head's scope outlives its revivals,
 //! so its rows leave the member out. `scope` takes one of AFT's four tokens:
 //! `read` and `read_write` for a folder, `file_read` and `file_read_write`
-//! for a single file. `scope_label` is the sentence the page shows as given.
+//! for a single file. A `programs` row records one sandbox escape approval and
+//! lasts until revoked, even when its holder ends. `scope_label` is the
+//! sentence the page shows as given.
 use super::{
     remote_calls, send_provider_error, send_reliable_writer_frame, App, DispatchPathMetrics,
     ManagementIdentity, ResponseTaskGuard, SubcError, WriterSender,
@@ -24,7 +26,7 @@ use super::{
 use crate::access_policy::{AccessOperation, GrantKind};
 use crate::db::access_grant_rows::{GrantHolder, GrantRow};
 use crate::db::access_grants::ScopeKey;
-use crate::db::remote_grant_rows;
+use crate::db::{program_grants, remote_grant_rows};
 use crate::executor::Executor;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -245,13 +247,12 @@ fn scope_label(row: &GrantRow, subject: &str) -> String {
     }
 }
 
-/// One `permissions/v1` row. A holder whose agent AFT could not determine
+/// A holder whose agent AFT could not determine
 /// (a worker whose head never registered an agent id here) carries no agent
 /// fields rather than a guessed one.
-pub(super) fn row_json(row: &GrantRow, homes: &[PathBuf]) -> Value {
-    let subject = display_path(&row.path, homes);
+fn holder_json(grant_holder: &GrantHolder) -> Map<String, Value> {
     let mut holder = Map::new();
-    match &row.holder {
+    match grant_holder {
         GrantHolder::Agent { agent_id } => {
             holder.insert("kind".into(), json!("agent"));
             if let Some(agent_id) = agent_id {
@@ -269,10 +270,15 @@ pub(super) fn row_json(row: &GrantRow, homes: &[PathBuf]) -> Value {
             holder.insert("scope_ref".into(), json!(scope_ref));
         }
     }
+    holder
+}
+
+pub(super) fn row_json(row: &GrantRow, homes: &[PathBuf]) -> Value {
+    let subject = display_path(&row.path, homes);
     let ends_with_holder = matches!(row.holder, GrantHolder::Worker { .. });
     let mut value = json!({
         "id": row.grant_id,
-        "holder": holder,
+        "holder": holder_json(&row.holder),
         "module": MODULE_ID,
         "subject_label": subject,
         "scope": scope_token(row),
@@ -297,6 +303,50 @@ pub(super) fn row_json(row: &GrantRow, homes: &[PathBuf]) -> Value {
     }
     if let Some(card_ref) = &row.card_ref {
         object.insert("card_ref".into(), json!(card_ref));
+    }
+    value
+}
+
+const PROGRAM_SCOPE: &str = "programs";
+const PROGRAM_SCOPE_LABEL: &str = "run these programs outside the sandbox";
+const PROGRAM_WORKTREES_LABEL: &str = "also in these worktrees";
+
+fn program_row_json(row: program_grants::Row) -> Value {
+    let subject = row
+        .project_root
+        .file_name()
+        .unwrap_or(row.project_root.as_os_str());
+    let paths = |paths: &[PathBuf]| {
+        paths
+            .iter()
+            .map(|path| format!("{path:?}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut scope_label = format!(
+        "{PROGRAM_SCOPE_LABEL} in {:?}: {}",
+        row.project_root,
+        paths(&row.programs),
+    );
+    if !row.worktrees.is_empty() {
+        scope_label.push_str(&format!(
+            "; {PROGRAM_WORKTREES_LABEL}: {}",
+            paths(&row.worktrees)
+        ));
+    }
+    let mut value = json!({
+        "id": row.id,
+        "holder": holder_json(&row.holder),
+        "module": MODULE_ID,
+        "subject_label": subject.to_string_lossy(),
+        "scope": PROGRAM_SCOPE,
+        "scope_label": scope_label,
+        "granted_at_ms": row.granted_at_ms,
+        "source": "person",
+        "card_ref": row.card_ref,
+    });
+    if let Some(agent_id) = row.holder.agent_id() {
+        value["agent_id"] = json!(agent_id);
     }
     value
 }
@@ -327,6 +377,12 @@ pub(super) fn list(
             "card_ref": row.card_ref,
         }));
     }
+    grants.extend(
+        program_grants::list(conn, agent_id)
+            .map_err(unavailable)?
+            .into_iter()
+            .map(program_row_json),
+    );
     Ok(json!({ "grants": grants }))
 }
 
@@ -424,17 +480,16 @@ pub(super) fn answer(
         return list(&conn, request.agent_id(), &home_folders());
     }
     let id = request.grant_id();
-    let remote = {
-        let conn = lock()?;
-        remote_grant_rows::revoke(&conn, id).map_err(unavailable)?
-    };
-    if remote {
+    let conn = lock()?;
+    if program_grants::revoke(&conn, id).map_err(unavailable)? {
+        return Ok(revoked(0));
+    }
+    if remote_grant_rows::revoke(&conn, id).map_err(unavailable)? {
+        drop(conn);
         return Ok(revoked(stop(RevokedGrant::Remote(id))));
     }
-    let row = {
-        let conn = lock()?;
-        crate::db::access_grant_rows::revoke_live(&conn, id).map_err(unavailable)?
-    };
+    let row = crate::db::access_grant_rows::revoke_live(&conn, id).map_err(unavailable)?;
+    drop(conn);
     Ok(match row {
         None => not_found(),
         Some(row) => revoked(stop(RevokedGrant::Local(&row))),
