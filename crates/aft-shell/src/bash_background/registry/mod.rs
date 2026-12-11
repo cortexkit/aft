@@ -1234,6 +1234,7 @@ pub(crate) struct RegistryInner {
     pub(crate) progress_sender: SharedProgressSender,
     watchdog_started: AtomicBool,
     pub(crate) shutdown: AtomicBool,
+    detached: AtomicBool,
     pub(crate) long_running_reminder_enabled: AtomicBool,
     pub(crate) long_running_reminder_interval_ms: AtomicU64,
     /// The worker wait limit (`bash.worker_wait_max_ms`) last seen, in ms.
@@ -2080,6 +2081,7 @@ impl BgTaskRegistry {
                 progress_sender,
                 watchdog_started: AtomicBool::new(false),
                 shutdown: AtomicBool::new(false),
+                detached: AtomicBool::new(false),
                 long_running_reminder_enabled: AtomicBool::new(true),
                 long_running_reminder_interval_ms: AtomicU64::new(600_000),
                 worker_wait_window_ms: AtomicU64::new(
@@ -2163,6 +2165,7 @@ impl BgTaskRegistry {
     }
 
     pub fn detach(&self) {
+        self.inner.detached.store(true, Ordering::SeqCst);
         self.inner.shutdown.store(true, Ordering::SeqCst);
         #[cfg(unix)]
         {

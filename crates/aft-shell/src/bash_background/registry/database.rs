@@ -141,6 +141,16 @@ impl BgTaskRegistry {
         Ok(())
     }
 
+    // Call with task.state held. Detach marks the registry detached, then takes
+    // each registered task's state lock, so it waits for writes that already
+    // passed this check and refuses writes from later-acquired state locks.
+    fn check_attached_for_metadata_write(&self) -> std::io::Result<()> {
+        if self.inner.detached.load(Ordering::Acquire) {
+            return Err(std::io::Error::other("background task registry detached"));
+        }
+        Ok(())
+    }
+
     /// [`Self::persist_task`] for a caller holding `task.state`: writes the
     /// JSON now and leaves the aft.db write to `db`, which runs it once the
     /// lock is released. Every metadata write for a task that is already in
@@ -151,6 +161,7 @@ impl BgTaskRegistry {
         metadata: &PersistedTask,
         db: &mut DeferredDbWrites<'_>,
     ) -> std::io::Result<()> {
+        self.check_attached_for_metadata_write()?;
         // Some callers retain the in-memory change even if persistence fails.
         // Callers that roll it back also restore the published metadata.
         task.drain_reply
@@ -175,6 +186,7 @@ impl BgTaskRegistry {
     where
         F: FnOnce(&mut PersistedTask),
     {
+        self.check_attached_for_metadata_write()?;
         let layout = resolve_task_layout(&task.paths.session_dir, &task.paths.task_id)?;
         let mut json_writes = task.db_write_order.lock_json_writes();
         let metadata = update_task_at(&layout, update)?;
