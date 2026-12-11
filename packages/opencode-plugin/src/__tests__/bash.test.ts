@@ -303,12 +303,10 @@ describe("OpenCode bash adapter", () => {
     expect(safeParse(bash.args.workdir, PROJECT_CWD).success).toBe(true);
     expect(safeParse(bash.args.description, "List files").success).toBe(true);
     expect(safeParse(bash.args.wait, true).success).toBe(true);
+    expect(bash.args.sandbox).toBeUndefined();
     if (process.platform === "win32") {
-      expect(bash.args.sandbox).toBeUndefined();
       expect(bash.args.escape_sandbox).toBeUndefined();
     } else {
-      expect(safeParse(bash.args.sandbox, "host").success).toBe(true);
-      expect(safeParse(bash.args.sandbox, "native").success).toBe(false);
       expect(safeParse(bash.args.escape_sandbox, "Use the saved login once").success).toBe(true);
       expect(safeParse(bash.args.escape_sandbox, 42).success).toBe(false);
     }
@@ -733,55 +731,22 @@ describe("OpenCode bash adapter", () => {
     expect(calls[1].params.permissions_granted).toEqual([command]);
   });
 
-  test("host escalation ask shows exact payload and retries with opaque grant", async () => {
+  test("a stale sandbox argument is not sent to the bridge", async () => {
     const ask = mockAsk();
-    let sendCount = 0;
-    const command = "printf 'exact  value'\nprintf done";
-    const cwd = "/tmp/exact cwd";
-    const { calls, tool: bash } = createHarness(() => {
-      sendCount++;
-      if (sendCount === 1) {
-        return {
-          success: false,
-          code: "permission_required",
-          asks: [
-            {
-              kind: "escalation",
-              command,
-              cwd,
-              grant_id: "esc_server_minted",
-            },
-          ],
-        };
-      }
-      return { success: true, output: "approved", exit_code: 0, truncated: false };
-    });
-
-    bashText(
-      await bash.execute({ command, workdir: cwd, sandbox: "host" }, createMockSdkContext({ ask })),
+    const { calls, tool: bash } = createHarness(() => ({
+      success: true,
+      output: "ran normally",
+      exit_code: 0,
+      truncated: false,
+    }));
+    await bash.execute(
+      { command: "printf marker", sandbox: "host" },
+      createMockSdkContext({ ask }),
     );
-
-    expect(ask).toHaveBeenCalledTimes(1);
-    const request = ask.mock.calls[0][0];
-    expect(request.permission).toBe("bash");
-    expect(request.patterns).toEqual([
-      `This command will run UNSANDBOXED on the host.\n\nExact command:\n${command}\n\nWorking directory:\n${cwd}`,
-    ]);
-    expect(request.metadata).toMatchObject({
-      command,
-      cwd,
-      grant_id: "esc_server_minted",
-      unsandboxed: true,
-    });
-    expect(calls).toHaveLength(2);
-    expect(calls[1].params).toMatchObject({
-      command,
-      workdir: cwd,
-      sandbox: "host",
-      permissions_granted: ["esc_server_minted"],
-    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].params).not.toHaveProperty("sandbox");
+    expect(ask).not.toHaveBeenCalled();
   });
-
   test("gate-off preserves a transport-dead error unchanged", async () => {
     const original = new BridgeTransportUnavailableError("byte-identical transport error");
     const ask = mockAsk();
@@ -3346,15 +3311,16 @@ function useFakeWatchClock(): { now: () => number; restore: () => void } {
 // how long it takes.
 // =============================================================================
 
-function createSubagentClient(parentID: string = "ses_parent_xyz"): any {
+function createSubagentClient(parentID: string | null = "ses_parent_xyz"): any {
   return {
     lsp: { status: async () => ({ data: [] }) },
     find: { symbols: async () => ({ data: [] }) },
     session: {
       // Real SDK shape: { path: { id }, query?: { directory } }.
-      get: async (input: { path: { id: string } }) => ({
-        data: { id: input.path.id, parentID },
-      }),
+      get: async (input: { path: { id: string } }) => {
+        if (parentID === null) throw new Error("fixture session lookup failed");
+        return { data: { id: input.path.id, parentID } };
+      },
     },
   };
 }
@@ -3365,7 +3331,7 @@ function createSubagentHarness(
     params: Record<string, unknown>,
     options?: BridgeRequestOptions & { onProgress?: ProgressHandler },
   ) => Promise<BridgeResponse> | BridgeResponse,
-  parentID?: string,
+  parentID?: string | null,
   config: PluginContext["config"] = {} as PluginContext["config"],
 ) {
   const calls: SendCall[] = [];
@@ -3391,6 +3357,32 @@ function createSubagentHarness(
 }
 
 describe("OpenCode bash adapter — subagent gating", () => {
+  for (const [label, parentID] of [
+    ["a plugin-hosted subagent", "ses_parent_xyz"],
+    ["an unknown session role", null],
+  ] as const) {
+    test(`${label} cannot file a sandbox escape card`, async () => {
+      _resetSubagentCacheForTest();
+      const { calls, tool: bash } = createSubagentHarness(
+        () => ({ success: true, output: "should not run", exit_code: 0 }),
+        parentID,
+        {
+          sandbox: { profile: { head: "strict" } },
+          subc: { connection_file: "/run/subc-connection.json" },
+        } as PluginContext["config"],
+      );
+      await expect(
+        bash.execute(
+          { command: "pwd", escape_sandbox: "Check the fixture." },
+          createMockSdkContext({ sessionID: "escape-subagent" }),
+        ),
+      ).rejects.toThrow(
+        "Sandbox escape needs the person's approval, but this session can't show an approval card. The command did not run.",
+      );
+      expect(calls).toHaveLength(0);
+    });
+  }
+
   test("subagent + background: true is honoured by default", async () => {
     _resetSubagentCacheForTest();
     const { calls, tool: bash } = createSubagentHarness(() => ({

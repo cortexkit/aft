@@ -20,7 +20,8 @@ const INITIAL: ToolVersion = ToolVersion::new(1, 0, 0);
 const VERSIONS: &[(&str, ToolVersion)] = &[
     ("ast_replace", INITIAL),
     ("ast_search", INITIAL),
-    ("bash", ToolVersion::new(1, 6, 0)),
+    // Bash briefly served major 2 and rolled it back. Do not revive its pins.
+    ("bash", ToolVersion::new(3, 0, 0)),
     ("bash_kill", INITIAL),
     ("bash_status", INITIAL),
     ("bash_watch", ToolVersion::new(1, 1, 0)),
@@ -35,7 +36,7 @@ const VERSIONS: &[(&str, ToolVersion)] = &[
     ("move", INITIAL),
     ("outline", ToolVersion::new(1, 1, 0)),
     ("patch", ToolVersion::new(1, 1, 0)),
-    ("powershell", ToolVersion::new(1, 1, 0)),
+    ("powershell", ToolVersion::new(2, 0, 0)),
     ("read", INITIAL),
     ("safety", INITIAL),
     ("search", ToolVersion::new(1, 2, 0)),
@@ -108,6 +109,10 @@ pub(in crate::subc) fn current_pin_tools() -> impl Iterator<Item = &'static Cata
                 Some(&tool.catalog),
                 tool.with_ref.as_ref(),
                 tool.with_runon.as_ref(),
+                tool.without_escape.as_ref().map(|(local, _)| local),
+                tool.without_escape
+                    .as_ref()
+                    .and_then(|(_, remote)| remote.as_ref()),
             ]
             .into_iter()
             .flatten()
@@ -213,6 +218,11 @@ pub(super) fn admit_pin(
         Some(&served.catalog),
         served.with_runon.as_ref(),
         served.with_ref.as_ref(),
+        served.without_escape.as_ref().map(|(local, _)| local),
+        served
+            .without_escape
+            .as_ref()
+            .and_then(|(_, remote)| remote.as_ref()),
     ];
     let major = match &pin {
         VersionedSchemaPin::Tp2(pin) => pin.major,
@@ -274,6 +284,15 @@ fn legacy_refusal(
     let head_watch = head_watch.filter(|entry| entry.schema_digest == pin.schema_digest);
     if pin.schema_digest == validator_tool.schema_digest
         || pin.schema_digest == served.catalog.schema_digest
+        || served
+            .without_escape
+            .as_ref()
+            .is_some_and(|(local, remote)| {
+                pin.schema_digest == local.schema_digest
+                    || remote
+                        .as_ref()
+                        .is_some_and(|remote| pin.schema_digest == remote.schema_digest)
+            })
         || legacy_file_path_digests(&pin.tool).contains(&pin.schema_digest)
         || head_watch.is_some()
     {

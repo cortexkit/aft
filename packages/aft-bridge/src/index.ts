@@ -100,7 +100,6 @@ export {
   type BashPermissionAsk,
   BashPermissionLoopError,
   bashPermissionRetryGrants,
-  escalationAskText,
   groupBashPermissionAsks,
   hostWildcardMatches,
   withBashPermissionLoop,
@@ -422,7 +421,11 @@ export {
 } from "./revision-reads.js";
 export { RevivableTransportPool } from "./revivable-transport.js";
 // --- logger contract ---
-export { ESCAPE_SANDBOX_DESCRIPTION, ESCAPE_SANDBOX_UNAVAILABLE } from "./sandbox-escape.js";
+export {
+  ESCAPE_SANDBOX_DESCRIPTION,
+  ESCAPE_SANDBOX_NO_CARD,
+  ESCAPE_SANDBOX_UNAVAILABLE,
+} from "./sandbox-escape.js";
 // --- semantic-index status vocabulary (shared by both plugin hosts) ---
 export type { SemanticBackendDetail, SemanticIndexStatusKind } from "./semantic-status.js";
 export {

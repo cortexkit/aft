@@ -11,7 +11,7 @@ pub const DECLINED_CODE: &str = "sandbox_escape_declined";
 pub const EXPIRED_CODE: &str = "sandbox_escape_expired";
 pub const WITHDRAWN_CODE: &str = "sandbox_escape_withdrawn";
 
-pub const HEAD_ONLY: &str = "Sandbox escape is available only to a head agent.";
+pub const NO_CARD: &str = "Sandbox escape needs the person's approval, but this session can't show an approval card. The command did not run.";
 pub const LOCAL_ONLY: &str = "Sandbox escape is local only; remove `runon`.";
 pub const COMMAND_INVALID: &str =
     "Sandbox escape needs a nonblank command of at most 2,000 characters.";
@@ -28,6 +28,29 @@ pub const APPROVAL_REQUIRED: &str = "Sandbox escape needs approval on an approvi
 pub const EXPIRES_IN_MS: u64 = 600_000;
 
 #[cfg(unix)]
+#[derive(Clone, Debug)]
+pub(super) struct EscapeCardApproval {
+    worker_minted: bool,
+    approved_escape_card: bool,
+}
+
+#[cfg(unix)]
+impl EscapeCardApproval {
+    pub(super) fn at_mint() -> Self {
+        Self {
+            worker_minted: super::worker_jail_active(),
+            approved_escape_card: false,
+        }
+    }
+
+    pub(super) fn approval_missing(&self) -> bool {
+        // A worker's grant keeps its approval requirement even if the spender
+        // is not jailed. A jailed spender also cannot use an ordinary grant.
+        (self.worker_minted || super::worker_jail_active()) && !self.approved_escape_card
+    }
+}
+
+#[cfg(unix)]
 pub fn retain_host_escalation_for_escape(
     ctx: &dyn super::SandboxHost,
     grant_id: &str,
@@ -41,6 +64,16 @@ pub fn retain_host_escalation_for_escape(
         .ok_or_else(|| "sandbox escape grant is unavailable".to_string())?;
     grant.expires_at = Instant::now() + Duration::from_millis(EXPIRES_IN_MS + 10_000);
     Ok(())
+}
+
+/// Allow the worker to spend its one-shot grant after the person answers
+/// "Run once" on the sandbox escape card.
+#[cfg(unix)]
+pub fn approve_worker_grant(ctx: &dyn super::SandboxHost, grant_id: &str) {
+    let mut store = ctx.escalation_grants().inner_lock();
+    if let Some(grant) = store.grants.get_mut(grant_id) {
+        grant.escape_card.approved_escape_card = true;
+    }
 }
 
 /// The exact invocation and one-shot host grant waiting for a person's answer.

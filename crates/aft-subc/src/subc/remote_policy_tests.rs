@@ -1482,7 +1482,6 @@ mod catalog_runon_log_tests {
                 &case.ctx.config(),
                 "linux",
                 false,
-                false,
                 false
             )
             .unwrap_err(),
@@ -1858,7 +1857,7 @@ fn exec_remote_catalog_params_survive_long_idle_rebind() {
         .expect("a live scope's catalog params must not expire while its worker is idle");
     let config = restarted.config();
     let routed = crate::bash_background::with_remote_policy(Some(launch), || {
-        crate::bash_background::remote_for_runon(&config, "linux,4c", false, false, false)
+        crate::bash_background::remote_for_runon(&config, "linux,4c", false, false)
     })
     .expect("the rebound worker must still have a remote runner");
     assert_eq!(routed.requested_vcpus, Some(4));
@@ -1910,7 +1909,7 @@ fn exec_remote_catalog_params_survive_root_reclaim_and_rebind() {
         .expect("root reclamation must not erase a live scope's catalog params");
     let config = restarted.config();
     let routed = crate::bash_background::with_remote_policy(Some(launch), || {
-        crate::bash_background::remote_for_runon(&config, "linux,4c", false, false, false)
+        crate::bash_background::remote_for_runon(&config, "linux,4c", false, false)
     })
     .expect("the rebound worker must still have a remote runner without another catalog fetch");
     assert_eq!(routed.requested_vcpus, Some(4));
@@ -2031,7 +2030,7 @@ fn stamped_host_heads_keep_role_tools_and_user_remote_runner() {
         assert_eq!(launch.session, "host-head");
         let config = ctx.config();
         let routed = crate::bash_background::with_remote_policy(Some(launch), || {
-            crate::bash_background::remote_for_runon(&config, "linux,4c", false, false, false)
+            crate::bash_background::remote_for_runon(&config, "linux,4c", false, false)
         })
         .expect("a stamped head must not report that this session has no remote runner");
         assert_eq!(routed.requested_vcpus, Some(4));

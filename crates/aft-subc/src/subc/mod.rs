@@ -10292,30 +10292,6 @@ async fn handle_tool_call_with_capabilities(
         return send_reliable_writer_frame(tx, metrics, response_frame, "tool response").await;
     }
 
-    if matches!(bind_trust, BindTrust::Untrusted) && bash::requests_host(&bare_name, &arguments) {
-        let response = Response::error(
-            request_id.clone(),
-            "sandbox_escalation_denied",
-            "sandbox host escalation is unavailable to untrusted principals",
-        );
-        let text = crate::subc_format::format_response_with_context(
-            &bare_name,
-            &response,
-            &format_context,
-        );
-        let result = ToolCallResult { text, response };
-        let response_frame = build_tool_response_frame_with_limit(
-            frame.header.ver,
-            route_id,
-            frame.header.corr,
-            frame.header.flags,
-            &result,
-            identity.reply_policy(),
-            tool_response_body_limit,
-        )?;
-        return send_reliable_writer_frame(tx, metrics, response_frame, "tool response").await;
-    }
-
     if matches!(bind_trust, BindTrust::Untrusted)
         && is_bash_family_tool(&bare_name)
         && !carrier_read_only::observes_tasks(&identity, &bare_name)

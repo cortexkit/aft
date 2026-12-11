@@ -809,7 +809,9 @@ fn requested_permission(call: &HeldCall, response: &Response) -> Option<Permissi
     if let Some(grant) = requested_ask(response) {
         return Some(Permission::File(grant));
     }
-    if call.identity.run_owner.is_none()
+    let worker_escape = access_grants::alfonso_worker(&call.identity)
+        && sandbox_escape::argument(&call.arguments).is_some();
+    if (call.identity.run_owner.is_none() && !worker_escape)
         || !matches!(call.tool.as_str(), "bash" | "powershell")
         || response.data["code"] != crate::protocol::ERROR_PERMISSION_REQUIRED
     {
@@ -821,13 +823,9 @@ fn requested_permission(call: &HeldCall, response: &Response) -> Option<Permissi
     let asks = response.data.get("asks")?.as_array()?;
     let mut permissions = Vec::new();
     for ask in asks {
-        if let Some(id) = ask.get("grant_id").and_then(Value::as_str) {
-            permissions.push(id.to_owned());
-        } else {
-            let ask: crate::bash_permissions::PermissionAsk =
-                serde_json::from_value(ask.clone()).ok()?;
-            permissions.extend(super::bash::permission_grants_for_retry(&[ask]));
-        }
+        let ask: crate::bash_permissions::PermissionAsk =
+            serde_json::from_value(ask.clone()).ok()?;
+        permissions.extend(super::bash::permission_grants_for_retry(&[ask]));
     }
     if permissions.is_empty() {
         return None;
@@ -1664,6 +1662,8 @@ where
                     }
                     return Some((unavailable_answer(call, &approved, &error), None));
                 }
+                #[cfg(unix)]
+                sandbox_escape::approve_worker_grant(call, &approved);
                 let once = once
                     .into_iter()
                     .filter_map(|permission| match permission {
@@ -2039,7 +2039,10 @@ fn prepare_shell(
     if sandbox_escape::is_escape(permission) {
         return sandbox_escape::prepare(conn, identity, tool, arguments, permission, own_holder);
     }
-    let stamp = identity.scope.as_ref().expect("a program has a run stamp");
+    let stamp = identity
+        .scope
+        .as_ref()
+        .expect("shell consent requires a scope stamp");
     let key = AskKey {
         scope: access_grants::scope_key(identity),
         args_hash: args_hash(identity, tool, arguments),

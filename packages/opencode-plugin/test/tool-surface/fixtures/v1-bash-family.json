@@ -24,17 +24,12 @@
           "type": "string"
         },
         "escape_sandbox": {
-          "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
+          "description": "Ask to run this exact command outside the sandbox. It runs without asking when every program it starts is on this project's allowed list; otherwise the person approves it on their devices. Give a one-line reason (160 characters maximum). Not with runon.",
           "type": "string"
         },
         "wait": {
           "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
           "type": "boolean"
-        },
-        "sandbox": {
-          "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-          "type": "string",
-          "const": "host"
         },
         "background": {
           "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",

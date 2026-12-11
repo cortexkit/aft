@@ -347,70 +347,6 @@ mod program_approvals {
         );
     }
 
-    fn escalation_dispatch(mut request: RawRequest, ctx: &AppContext) -> Response {
-        if request.params["permissions_granted"]
-            .as_array()
-            .is_some_and(|ids| ids.contains(&json!("esc_test")))
-        {
-            // Only the host escalation boundary is simulated. The approved
-            // retry uses the real shell handler and captures actual output.
-            request.params.as_object_mut().unwrap().remove("sandbox");
-            crate::commands::bash::handle(&request, ctx)
-        } else {
-            Response::error_with_data(
-                &request.id,
-                crate::protocol::ERROR_PERMISSION_REQUIRED,
-                "bash command requires host escalation approval",
-                json!({"asks":[{
-                    "kind":"escalation", "command":"printf codemode-approved", "grant_id":"esc_test"
-                }]}),
-            )
-        }
-    }
-
-    #[tokio::test]
-    async fn program_bash_escalation_is_held_until_allowed_and_direct_head_keeps_prompt() {
-        let _lock = CONSENT_TEST_LOCK.lock().await;
-        let f = fixture(FakeCingulate::up());
-        f.ctx
-            .update_config(|config| config.sandbox.profile.head = crate::config::SandboxMode::Off);
-        let controlled = Controlled::install(f.fake.clone());
-        let run = program(&f, false, "run:shell");
-        let arguments = json!({"command":"printf codemode-approved", "sandbox":"host"});
-        let mut replies = f
-            .send_tool(&run, "bash", arguments.clone(), 9040, escalation_dispatch)
-            .await;
-        held(&mut replies).await;
-        let request = controlled.request(0).await;
-        assert_eq!(request["operation"], "exec");
-        assert_eq!(request["command"], "printf codemode-approved");
-        assert!(request.get("head_policy").is_none());
-        controlled.answer(&request, "allow_scope");
-        let result = late(&f, &run, 9040).await;
-        assert!(
-            result["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("codemode-approved"),
-            "{result}"
-        );
-        assert_ne!(result["isError"], true);
-        let mut replies = f
-            .send_tool(&f.head, "bash", arguments, 9041, escalation_dispatch)
-            .await;
-        let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let body: Value = serde_json::from_slice(&reply.body).unwrap();
-        assert_eq!(
-            body["structuredContent"]["code"],
-            crate::protocol::ERROR_PERMISSION_REQUIRED,
-            "{body}"
-        );
-        assert_eq!(f.fake.calls("consent.request").len(), 1);
-    }
-
     #[tokio::test]
     async fn program_consent_failures_are_held_then_refused_without_running() {
         let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -530,6 +466,7 @@ impl Drop for DirectoryScopeProbeBudgetOverride {
 struct FakeState {
     up: bool,
     calls: Vec<(String, Value)>,
+    filing_scopes: Vec<ScopeSelector>,
     /// Elicitation id per consent call key: the same key returns the same ask.
     asks: HashMap<String, String>,
     /// Settled replies per elicitation id.
@@ -558,11 +495,11 @@ impl FakeState {
     }
 
     fn sandbox_record(&self, id: &str, state: &str, choice: Option<&str>) -> Value {
-        let request = &self.sandbox_requests[id]["sandbox_escape"];
         let mut record = json!({
             "kind": "sandbox_escape",
             "state": state,
-            "sandbox_escape": request,
+            "sandbox_escape": self.sandbox_requests[id]["sandbox_escape"],
+            "answered_device": choice.map(|_| "fixture-device"),
         });
         if let Some(choice) = choice {
             record["answered_choice_id"] = json!(choice);
@@ -862,6 +799,13 @@ impl ConsentTransport for SharedFake {
             // Go through the real envelope encoder and decoder on both sides.
             let sent: Value = serde_json::from_slice(&encode(call.method, &call.params)?).unwrap();
             let params = sent["params"].clone();
+            if call.method == "consent.request" {
+                fake.state
+                    .lock()
+                    .unwrap()
+                    .filing_scopes
+                    .push(call.scope.clone());
+            }
             if call.method == "consent.request"
                 && std::env::var_os("AFT_TEST_TRACE_CONSENT_REQUESTS").is_some()
             {

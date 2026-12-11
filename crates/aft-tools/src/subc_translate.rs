@@ -1447,12 +1447,6 @@ fn translate_bash(args: Value, project_root: &Path) -> Result<Translated, Transl
     if let Some(env) = map_in.get("env") {
         out.insert("env".to_string(), env.clone());
     }
-    if let Some(sandbox) = map_in.get("sandbox") {
-        if sandbox.as_str() != Some("host") {
-            return Err(invalid_request("bash: 'sandbox' must be 'host'"));
-        }
-        out.insert("sandbox".to_string(), sandbox.clone());
-    }
     if let Some(reason) = map_in.get("escape_sandbox") {
         if !reason.is_string() {
             return Err(invalid_request(
@@ -4716,11 +4710,24 @@ mod tests {
     }
 
     #[test]
+    fn legacy_shell_translation_ignores_removed_sandbox_argument() {
+        for shell in ["bash", "powershell"] {
+            let translated = subc_translate_owned(
+                shell,
+                serde_json::json!({"command": "echo marker", "sandbox": "host"}),
+                Path::new("/project"),
+            )
+            .unwrap();
+            assert!(!translated.args.contains_key("sandbox"));
+        }
+    }
+
+    #[test]
     fn blank_bash_runon_is_a_local_command() {
         for blank in ["", "  "] {
             let translated = subc_translate_owned(
                 "bash",
-                serde_json::json!({"command": "git status", "runon": blank, "sandbox": "host"}),
+                serde_json::json!({"command": "git status", "runon": blank}),
                 Path::new("/project"),
             )
             .expect("blank runon must translate");

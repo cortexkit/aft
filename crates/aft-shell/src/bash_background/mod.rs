@@ -831,7 +831,7 @@ pub struct RemoteLaunch {
 /// The call names the remote runner itself; nothing about the command line
 /// is inspected. Every reason it cannot run remotely is a refusal naming that
 /// reason, never a silent local run. `runon` is the caller's demand, `pty`,
-/// `powershell` and `host_sandbox` describe the rest of the call, and the
+/// `powershell` describes the shell for the call, and the
 /// session's remote policy is the one installed by [`with_remote_policy`].
 #[doc(hidden)]
 pub fn remote_for_runon(
@@ -839,7 +839,6 @@ pub fn remote_for_runon(
     runon: &str,
     pty: bool,
     powershell: bool,
-    host_sandbox: bool,
 ) -> Result<RemoteLaunch, String> {
     if !config.remote_exec.enabled && !config.remote_exec.project_off {
         return Err("Remote execution is disabled. Run locally if appropriate, or ask the person to enable remote builds.".into());
@@ -856,9 +855,6 @@ pub fn remote_for_runon(
         return Err(
             "runon cannot run PowerShell: the remote runner runs the line with bash".into(),
         );
-    }
-    if host_sandbox {
-        return Err("runon cannot be combined with sandbox: \"host\"; the command runs on the remote server, not on this host".into());
     }
     // An unknown demand is named before anything else is decided about it.
     let requested = runon.trim();

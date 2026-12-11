@@ -692,16 +692,36 @@ async fn remote_edit_and_scope_end_enforce_attributed_authority() {
                 "invalid_request",
                 "'pty' isn't available for shells on another computer.",
             ),
-            (
-                782,
-                json!({"command":"exit 9", "sandbox":"host"}),
-                "remote_tool_not_available",
-                "'sandbox' isn't available for shells on another computer.",
-            ),
         ] {
             let error = refusal(peer.call(4, corr, tool("bash", args, corr)).await, code);
             assert_eq!(error.message, message);
         }
+        // A sandboxed sender may hold the Bash pin that includes escape. Its
+        // call must clear schema validation and be refused by federation.
+        let escape_pin = tool_provider::versions::current_pin_tools()
+            .find(|tool| {
+                tool.name == "bash"
+                    && tool.input_schema["properties"]
+                        .get("escape_sandbox")
+                        .is_some()
+                    && tool.input_schema["properties"].get("runon").is_none()
+            })
+            .expect("a sandboxed Bash catalog schema")
+            .schema_pin()
+            .encode()
+            .unwrap();
+        let escape = request(
+            "bash",
+            "head",
+            json!({"command":"exit 9", "escape_sandbox":"read a fixture"}),
+            "forbidden-escape",
+            escape_pin,
+        );
+        let error = refusal(peer.call(4, 782, escape).await, "remote_tool_not_available");
+        assert_eq!(
+            error.message,
+            "'escape_sandbox' isn't available for shells on another computer."
+        );
         let runon = request(
             "bash",
             "head",

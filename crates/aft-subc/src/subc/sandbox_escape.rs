@@ -113,22 +113,38 @@ fn args(arguments: &Value) -> &Value {
     arguments.get("params").unwrap_or(arguments)
 }
 
-/// A codemode agent uses its owning route to file, and that route must carry a
-/// head scope stamp. Workers and other route kinds cannot file.
-fn consent_identity(identity: &RouteIdentity) -> Option<&RouteIdentity> {
-    if let Some(owner) = identity.run_owner.as_ref() {
-        return matches!(owner.kind, super::codemode::RunKind::Agent { .. })
-            .then_some(&owner.owner_route)
-            .filter(|owner| head_stamp(owner).is_some());
-    }
-    head_stamp(identity).map(|_| identity)
+/// A codemode call files under its owning session. A worker files with its own
+/// stamp; the head attribution must not be used to select the head's scope.
+fn consent_stamp(identity: &RouteIdentity) -> Option<&ScopeStamp> {
+    let owner = identity
+        .run_owner
+        .as_ref()
+        .map_or(identity, |run| &run.owner_route);
+    owner.scope.as_ref().filter(|stamp| match stamp.kind {
+        ScopeKind::Head => true,
+        ScopeKind::Worker => {
+            access_grants::alfonso_worker(identity)
+                && stamp
+                    .attributes
+                    .on_behalf_of_agent
+                    .as_ref()
+                    .is_some_and(|agent| !agent.is_empty())
+        }
+        _ => false,
+    })
 }
 
-fn head_stamp(identity: &RouteIdentity) -> Option<&ScopeStamp> {
-    identity
-        .scope
-        .as_ref()
-        .filter(|stamp| stamp.kind == ScopeKind::Head)
+fn level(ctx: &AppContext, identity: &RouteIdentity, worker: bool) -> SandboxMode {
+    crate::sandbox_spawn::with_worker_jail(worker, || {
+        crate::sandbox_spawn::effective_sandbox_mode(ctx, &identity.spawn_principal)
+    })
+}
+
+pub(in crate::subc) fn offered(ctx: &AppContext, identity: &RouteIdentity) -> bool {
+    cfg!(any(target_os = "macos", target_os = "linux"))
+        && !crate::sandbox_spawn::principal_requires_strict(&identity.spawn_principal)
+        && consent_stamp(identity).is_some()
+        && level(ctx, identity, access_grants::alfonso_worker(identity)) != SandboxMode::Off
 }
 
 fn remote_requested(arguments: &Value) -> bool {
@@ -147,8 +163,15 @@ pub fn preflight_response(
 ) -> Option<Response> {
     let reason = argument(arguments)?;
     let refuse = |message| Some(Response::error(request_id, REFUSED_CODE, message));
-    if consent_identity(identity).is_none() {
-        return refuse(aft_engine::sandbox_spawn::sandbox_escape::HEAD_ONLY);
+    if crate::sandbox_spawn::principal_requires_strict(&identity.spawn_principal) {
+        return Some(Response::error(
+            request_id,
+            "sandbox_escalation_denied",
+            "sandbox host escalation is unavailable to untrusted principals",
+        ));
+    }
+    if consent_stamp(identity).is_none() {
+        return refuse(aft_engine::sandbox_spawn::sandbox_escape::NO_CARD);
     }
     if remote_requested(arguments) {
         return refuse(aft_engine::sandbox_spawn::sandbox_escape::LOCAL_ONLY);
@@ -169,8 +192,7 @@ pub fn preflight_response(
         return Some(Response::error(request_id, refusal.code, refusal.message));
     }
     let active = executor.actor_context(&identity.root).is_some_and(|ctx| {
-        crate::sandbox_spawn::effective_sandbox_mode(&ctx, &identity.spawn_principal)
-            != SandboxMode::Off
+        level(&ctx, identity, access_grants::alfonso_worker(identity)) != SandboxMode::Off
     });
     (!active).then(|| unavailable(request_id))
 }
@@ -200,6 +222,23 @@ pub fn requested_permission(response: &Response) -> Option<Permission> {
 
 pub fn is_escape(permission: &Permission) -> bool {
     matches!(permission, Permission::SandboxEscape { .. })
+}
+
+#[cfg(unix)]
+pub(super) fn approve_worker_grant(call: &HeldCall, permission: &Permission) {
+    if !access_grants::alfonso_worker(&call.identity) {
+        return;
+    }
+    if let Permission::SandboxEscape { permissions, .. } = permission {
+        if let Some(ctx) = call.executor.actor_context(&call.identity.root) {
+            for grant in permissions {
+                aft_engine::sandbox_spawn::sandbox_escape::approve_worker_grant(
+                    ctx.as_ref(),
+                    grant,
+                );
+            }
+        }
+    }
 }
 
 /// The transport that files `sandbox_escape` Run once cards with Cingulate.
@@ -279,11 +318,11 @@ pub fn decode_record(record: &Value) -> Result<Settlement, ConsentError> {
     match record.state.as_str() {
         "pending" => Ok(Settlement::Pending),
         "answered" => match record.answered_choice_id.as_deref() {
-            Some(RUN_ONCE) => Ok(Settlement::Allow {
+            Some(RUN_ONCE) if answered_by_person(&record) => Ok(Settlement::Allow {
                 scope: false,
                 by_user: true,
             }),
-            Some(DECLINE) => Ok(Settlement::Refused(
+            Some(RUN_ONCE | DECLINE) => Ok(Settlement::Refused(
                 aft_engine::sandbox_spawn::sandbox_escape::DECLINED_CODE.into(),
             )),
             _ => Err(super::malformed("the sandbox escape answer is unknown")),
@@ -298,6 +337,19 @@ pub fn decode_record(record: &Value) -> Result<Settlement, ConsentError> {
     }
 }
 
+fn answered_by_person(record: &RequesterRecord) -> bool {
+    match record.metadata.get("answered_by") {
+        Some(answerer) => answerer.as_str() == Some("user"),
+        // The requester record for a device answer can omit `answered_by`.
+        // A device ID only proves provenance when no explicit answerer contradicts it.
+        None => record
+            .metadata
+            .get("answered_device")
+            .and_then(Value::as_str)
+            .is_some_and(|device| !device.trim().is_empty()),
+    }
+}
+
 /// Prepare a sandbox card in the same access_asks row machinery as a shell
 /// permission. The row's added variant remains readable as Shell by old builds.
 pub(super) fn prepare(
@@ -308,10 +360,10 @@ pub(super) fn prepare(
     permission: &Permission,
     own_holder: Option<&str>,
 ) -> rusqlite::Result<Prep> {
-    let consent = consent_identity(identity).expect("sandbox escape preflight requires a head");
-    let stamp = head_stamp(consent).expect("a head identity has a head stamp");
-    // Send the escape approval card under the head's scope, but store the
-    // request under the caller's ask key so it keeps the approved scanner grants.
+    let stamp =
+        consent_stamp(identity).expect("sandbox escape preflight requires an approval scope");
+    // Keep the request under the caller's ask key so a codemode retry keeps
+    // its approved scanner grants even though its session owns the card.
     let key = AskKey {
         scope: access_grants::scope_key(identity),
         args_hash: args_hash(identity, tool, arguments),
@@ -372,7 +424,11 @@ pub(super) fn prepare(
                 .scope
                 .as_ref()
                 .map_or_else(|| "unknown".into(), |scope| scope.scope_ref.clone()),
-            agent_id: stamp.attributes.agent_id.clone(),
+            agent_id: stamp
+                .attributes
+                .agent_id
+                .clone()
+                .or_else(|| stamp.attributes.on_behalf_of_agent.clone()),
             command: command.clone(),
             cwd: cwd.to_string_lossy().into_owned(),
             shell: shell.to_string_lossy().into_owned(),
@@ -683,7 +739,7 @@ pub async fn complete(call: &HeldCall, result: Option<&(Response, Option<String>
         log::warn!("sandbox escape execution report has no consent transport");
         return;
     };
-    let Some(stamp) = consent_identity(&call.identity).and_then(head_stamp) else {
+    let Some(stamp) = consent_stamp(&call.identity) else {
         return;
     };
     let mut params = json!({"elicitation_id": elicitation_id, "execution": execution});

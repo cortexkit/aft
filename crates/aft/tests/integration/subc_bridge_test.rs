@@ -2820,9 +2820,9 @@ fn subc_bridge_untrusted_bash_elicitation_goodbye_sweeps_pending() {
 }
 
 #[test]
-fn subc_bridge_untrusted_host_escalation_is_denied_without_elicitation() {
+fn subc_bridge_untrusted_bash_sandbox_escape_is_denied_without_elicitation() {
     run_subc_bridge_test(
-        "subc_bridge_untrusted_host_escalation_is_denied_without_elicitation",
+        "subc_bridge_untrusted_bash_sandbox_escape_is_denied_without_elicitation",
         Duration::from_secs(45),
         drive_bash_host_escalation_denied_daemon,
         |_, _, _| {},
@@ -11083,7 +11083,7 @@ async fn drive_bash_host_escalation_denied_daemon(input: FakeDaemonInput) {
         json!({
             "command": touch_command(&touched),
             "compressed": false,
-            "sandbox": "host",
+            "escape_sandbox": "Write the fixture marker once.",
         }),
     )
     .await;
