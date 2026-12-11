@@ -3,11 +3,13 @@
 use serde::Serialize;
 use std::cell::RefCell;
 use std::marker::PhantomData;
+use std::net::Ipv4Addr;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
+use url::Host;
 
 pub const METHOD: &str = "spend.event.ingest";
 pub const MODULE_ID: &str = "astrocyte";
@@ -154,6 +156,28 @@ pub fn outcome_unknown(error: &reqwest::Error) -> bool {
     !error.is_connect() && !error.is_builder()
 }
 
+fn is_local_host(host: Host<&str>) -> bool {
+    fn is_local_v4(ip: Ipv4Addr) -> bool {
+        ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
+    }
+
+    match host {
+        Host::Domain(domain) => {
+            // A fully qualified spelling such as host.local. is still local.
+            let domain = domain.trim_end_matches('.');
+            domain == "localhost" || domain.ends_with(".localhost") || domain.ends_with(".local")
+        }
+        Host::Ipv4(ip) => is_local_v4(ip),
+        Host::Ipv6(ip) => {
+            ip.is_loopback()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local()
+                || ip.is_unspecified()
+                || ip.to_ipv4_mapped().is_some_and(is_local_v4)
+        }
+    }
+}
+
 impl Provider {
     pub fn from_endpoint(
         endpoint: &url::Url,
@@ -161,6 +185,9 @@ impl Provider {
         account_ref: Option<&str>,
         work_class: WorkClass,
     ) -> Option<Self> {
+        if is_local_host(endpoint.host()?) {
+            return None;
+        }
         let name = match endpoint.host_str()? {
             "api.openai.com" => "openai",
             "api.voyageai.com" => "voyage",
@@ -212,5 +239,63 @@ impl Provider {
                 quantity_exponent: None,
             }],
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spend_usage_excludes_local_endpoint_hosts() {
+        for host in [
+            "localhost",
+            "localhost.",
+            "worker.localhost",
+            "lm-studio.local",
+            "LLAMA.local.",
+            "127.0.0.1",
+            "127.2.3.4",
+            "[::1]", // Loopback
+            "10.5.0.1",
+            "172.16.0.1",
+            "192.168.3.5",
+            "[fc00::1]",
+            "[fd01::1]", // Private
+            "169.254.2.1",
+            "[fe80::1]",
+            "[febf::1]", // Link-local
+            "0.0.0.0",
+            "[::]", // Unspecified
+            "[::ffff:127.0.0.1]",
+            "[::ffff:192.168.3.5]",
+            "[::ffff:169.254.2.1]",
+            "[::ffff:0.0.0.0]",
+        ] {
+            let endpoint = url::Url::parse(&format!("http://{host}:1234/v1")).unwrap();
+            for class in [WorkClass::Embedding, WorkClass::Rerank] {
+                assert!(
+                    Provider::from_endpoint(&endpoint, "model", None, class).is_none(),
+                    "{host}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn spend_usage_keeps_public_endpoint_hosts() {
+        for (host, provider) in [
+            ("api.openai.com", "openai"),
+            ("localhost.example.com", "localhost.example.com"),
+            ("api.local.example.com", "api.local.example.com"),
+            ("172.32.0.1", "172.32.0.1"),
+            ("[2001:4860::1]", "[2001:4860::1]"),
+            ("[::ffff:8.8.8.8]", "[::ffff:808:808]"),
+        ] {
+            let endpoint = url::Url::parse(&format!("https://{host}/v1")).unwrap();
+            let metadata =
+                Provider::from_endpoint(&endpoint, "model", None, WorkClass::Embedding).unwrap();
+            assert_eq!(metadata.name, provider, "{host}");
+        }
     }
 }

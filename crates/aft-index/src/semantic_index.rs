@@ -15299,6 +15299,14 @@ public class Greeter {
         assert_eq!(model.adaptive_build_batch_size, config.max_batch_size);
     }
 
+    fn use_paid_embedding_fixture(model: &mut SemanticEmbeddingModel, fixture_url: String) {
+        // Keep the configured provider's metadata, but send HTTP only to the fixture.
+        let SemanticEmbeddingEngine::OpenAiCompatible { base_url, .. } = &mut model.engine else {
+            panic!("expected an OpenAI-compatible test model");
+        };
+        *base_url = fixture_url;
+    }
+
     #[test]
     fn spend_usage_embedding_finishes_with_an_unanswered_tracker_call() {
         use aft_base::spend_usage::{self, testing::with_recorder, Owner};
@@ -15322,7 +15330,7 @@ public class Greeter {
                 });
                 let config = SemanticBackendConfig {
                     backend: SemanticBackend::OpenAiCompatible,
-                    base_url: Some(base_url),
+                    base_url: Some("https://api.openai.com".into()),
                     model: "paid-test-model".into(),
                     query_timeout_ms: 5_000,
                     ..SemanticBackendConfig::default()
@@ -15332,6 +15340,7 @@ public class Greeter {
                     project_id: Some("fixture-project".into()),
                 });
                 let mut model = SemanticEmbeddingModel::from_config_for_query(&config).unwrap();
+                use_paid_embedding_fixture(&mut model, base_url);
                 let vector = model
                     .embed_query_cached("test", QueryBudget::from_config(&config))
                     .unwrap();
@@ -15345,6 +15354,7 @@ public class Greeter {
         let vector = finished_rx.recv_timeout(Duration::from_secs(10)).unwrap();
         let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(vector, vec![0.5]);
+        assert_eq!(request["params"]["provider"], "openai");
         assert_eq!(request["params"]["measurements"][0]["quantity_units"], 19);
         assert_eq!(
             request["params"]["owner"],
@@ -15368,12 +15378,13 @@ public class Greeter {
             start_mock_http_server(|_, _, _| r#"{"data":[{"embedding":[0.5]}]}"#.into());
         let config = SemanticBackendConfig {
             backend: SemanticBackend::OpenAiCompatible,
-            base_url: Some(base_url),
+            base_url: Some("https://api.openai.com".into()),
             route_project_root: Some(root.path().to_owned()),
             ..SemanticBackendConfig::default()
         };
         with_recorder(|recorder| {
             let mut model = SemanticEmbeddingModel::from_config(&config).unwrap();
+            use_paid_embedding_fixture(&mut model, base_url);
             assert_eq!(model.embed(vec!["test".into()]).unwrap(), vec![vec![0.5]]);
             let request: serde_json::Value =
                 serde_json::from_slice(&recorder.pop_body().unwrap()).unwrap();
@@ -15395,6 +15406,7 @@ public class Greeter {
         aft_base::spend_usage::testing::with_recorder(|recorder| {
             local_build_embeddings_stay_on_the_build_caller_and_run_once();
             ollama_backend_embeds_with_mock_server();
+            openai_compatible_backend_embeds_with_mock_server();
             assert!(recorder.pop_body().is_none());
         });
     }
