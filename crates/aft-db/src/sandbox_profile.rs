@@ -3,6 +3,8 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
+pub mod read_split;
+
 pub const SANDBOX_PROFILE_VERSION: u32 = 7;
 
 /// Private stores with narrowly scoped exceptions. These exceptions apply only
