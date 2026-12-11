@@ -1,6 +1,9 @@
 use std::sync::OnceLock;
 
 use super::*;
+use crate::inspect::diagnostics_category::{
+    outside_project_file_gap, CURRENT_CONTENT_UNVERIFIED_REASON,
+};
 
 const WAIT_BUDGET_REASON: &str = "analysis did not finish within its wait budget";
 
@@ -118,7 +121,7 @@ fn deadline_payload(
     let sections = parse_sections(req.params.get("sections")).expect("validated sections");
     let scoped = inventory.is_some();
     let mut payloads = BTreeMap::new();
-    let mut category_reports_timeout = false;
+    let mut has_enabled_request = false;
     for category in InspectCategory::active().iter().copied() {
         let requested = !scoped
             || if category == InspectCategory::Diagnostics {
@@ -126,16 +129,33 @@ fn deadline_payload(
             } else {
                 sections.detail_categories.is_empty() || sections.includes(category)
             };
-        category_reports_timeout |= requested && snapshot.config.inspect.category_enabled(category);
+        has_enabled_request |= requested && snapshot.config.inspect.category_enabled(category);
         let gap = serde_json::json!({"kind": "analysis_incomplete", "reason": WAIT_BUDGET_REASON});
         let payload = if !requested {
             serde_json::json!({"status": "not_requested"})
         } else if category == InspectCategory::Diagnostics {
-            let mut gaps = files.iter().map(|file| serde_json::json!({
-                "kind": "uncovered_file", "file": scope_root_display(&snapshot.project_root, file),
-                "reason": crate::inspect::diagnostics_category::CURRENT_CONTENT_UNVERIFIED_REASON,
-            })).collect::<Vec<_>>();
-            gaps.push(gap);
+            let mut outside_files = 0;
+            let mut gaps = files.iter().map(|file| {
+                if let Some(gap) = outside_project_file_gap(snapshot, file) {
+                    outside_files += 1;
+                    return gap;
+                }
+                serde_json::json!({
+                    "kind": "uncovered_file", "file": scope_root_display(&snapshot.project_root, file),
+                    "reason": CURRENT_CONTENT_UNVERIFIED_REASON,
+                })
+            }).collect::<Vec<_>>();
+            // Only suppress the timeout gap when every selected file is known
+            // to be outside the project. Incomplete inventories may still
+            // have in-project diagnostics waiting for an answer.
+            let only_outside = outside_files > 0
+                && outside_files == files.len()
+                && inventory.is_some_and(|(_, count, completeness)| {
+                    completeness.is_complete() && count == outside_files as u64
+                });
+            if !only_outside {
+                gaps.push(gap);
+            }
             serde_json::json!({"complete": false, "items": [], "gaps": gaps})
         } else {
             serde_json::json!({"unavailable": true, "complete": false, "gaps": [gap]})
@@ -152,7 +172,7 @@ fn deadline_payload(
         inventory,
         saved_scanner_state,
     );
-    if !category_reports_timeout {
+    if !has_enabled_request {
         payload
             .as_object_mut()
             .unwrap()

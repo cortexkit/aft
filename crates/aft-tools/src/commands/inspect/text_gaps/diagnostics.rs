@@ -1,4 +1,11 @@
 use super::*;
+use crate::inspect::diagnostics_category::OUTSIDE_PROJECT_FOLDERS;
+
+const OUTSIDE_RUST_ONE: &str = "Rust: 1 file wasn't checked for errors; it is outside this project's folders. Run cargo check in that checkout.";
+const OUTSIDE_RUST_MANY: &str = "Rust: {count} files weren't checked for errors; they are outside this project's folders. Run cargo check in that checkout.";
+const OUTSIDE_ONE: &str =
+    "Diagnostics: 1 file wasn't checked for errors; it is outside this project's folders.";
+const OUTSIDE_MANY: &str = "Diagnostics: {count} files weren't checked for errors; they are outside this project's folders.";
 
 pub(in super::super) fn language(id: &str) -> String {
     match id {
@@ -58,6 +65,7 @@ enum Cause<'a> {
     ScopeCap,
     Off,
     NoWorkspace(&'a str),
+    OutsideProject,
     DidNotFinish,
 }
 
@@ -68,6 +76,7 @@ fn classify<'a>(kind: &str, code: &str, reason: &'a str) -> Cause<'a> {
             return Cause::Worker
         }
         ("applicability_pending", _) => return Cause::FindingLanguages,
+        ("uncovered_file", OUTSIDE_PROJECT_FOLDERS) => return Cause::OutsideProject,
         _ => {}
     }
     if code == "rust_analyzer_capacity_exhausted" || has("rust_analyzer_capacity_exhausted:") {
@@ -272,6 +281,16 @@ pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {
                     Cause::Scope => not_counted(),
                     Cause::ScopeCap => Gap::new(Rank::Diagnostics, format!("Diagnostics: {} not examined; narrow the scope.", file_count(files))),
                     Cause::DidNotFinish => Gap::new(Rank::Diagnostics, "Diagnostics: didn't finish this time. Retry.".into()),
+                    Cause::OutsideProject => {
+                        let rust_only = only_language.as_deref() == Some("Rust");
+                        let line = match (rust_only, files) {
+                            (true, 1) => OUTSIDE_RUST_ONE.into(),
+                            (true, _) => OUTSIDE_RUST_MANY.replace("{count}", &files.to_string()),
+                            (false, 1) => OUTSIDE_ONE.into(),
+                            (false, _) => OUTSIDE_MANY.replace("{count}", &files.to_string()),
+                        };
+                        Gap::diagnostics(line)
+                    }
                     _ => unreachable!(),
                 };
                 gap.files = files;
