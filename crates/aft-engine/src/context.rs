@@ -2599,9 +2599,6 @@ pub struct AppContext {
     progress_sender: SharedProgressSender,
     status_emitter: StatusEmitter,
     meaning_openers: Arc<AtomicUsize>,
-    /// Present only for daemon-bound actors. Standalone NDJSON contexts never
-    /// acquire a status-holder transport and therefore keep the solo bar path.
-    fleet_status_client: RwLock<Option<crate::fleet_status::FleetStatusClient>>,
     /// Temporary state used to avoid repeatedly emitting the legacy status-bar
     /// response fields. It is no longer needed once those fields are removed.
     status_bar_last_emitted: StatusBarEmission,
@@ -3066,7 +3063,6 @@ impl AppContext {
             progress_sender: Arc::clone(&progress_sender),
             status_emitter,
             meaning_openers: Default::default(),
-            fleet_status_client: RwLock::new(None),
             status_bar_last_emitted: StatusBarEmission::default(),
             status_bar_cached: RwLock::new(StatusBarCache::default()),
             repeat_breaker: crate::repeat_state::RepeatBreaker::default(),
@@ -3915,23 +3911,6 @@ impl AppContext {
 
     pub fn status_emitter(&self) -> &StatusEmitter {
         &self.status_emitter
-    }
-
-    pub fn install_fleet_status_client(
-        &self,
-        client: Option<crate::fleet_status::FleetStatusClient>,
-    ) {
-        *self
-            .fleet_status_client
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = client;
-    }
-
-    pub fn fleet_status_client(&self) -> Option<crate::fleet_status::FleetStatusClient> {
-        self.fleet_status_client
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
     }
 
     /// Get a clone of the current progress sender for use from background

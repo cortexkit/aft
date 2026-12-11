@@ -333,7 +333,6 @@ async fn spend_usage_project_stamp_lives_for_the_extra_folder_hold() {
         reliable_tx,
         lossy_overflow: Arc::default(),
         lossy_seq: Arc::default(),
-        fleet_status_client: FleetStatusClient::channel(1).0,
     };
     let storage = extra_dir.path().join("storage");
     let runtime = || Runtime {
@@ -437,7 +436,6 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
         reliable_tx,
         lossy_overflow: Arc::default(),
         lossy_seq: Arc::default(),
-        fleet_status_client: FleetStatusClient::channel(1).0,
     };
     let runtime = || Runtime {
         app: &app,
@@ -949,7 +947,6 @@ async fn denied_chat_gets_no_index_answer_from_a_held_folder_publication() {
         reliable_tx,
         lossy_overflow: Arc::default(),
         lossy_seq: Arc::default(),
-        fleet_status_client: FleetStatusClient::channel(1).0,
     };
     let runtime = || Runtime {
         app: &app,

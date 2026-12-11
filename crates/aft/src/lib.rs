@@ -21,7 +21,6 @@ pub use aft_base::effective_path;
 pub use aft_base::environment;
 pub use aft_base::error;
 pub use aft_base::feature_config;
-pub use aft_base::fleet_status;
 pub use aft_base::gh_shim_paths;
 pub use aft_base::git_head;
 pub use aft_base::grammar_state;

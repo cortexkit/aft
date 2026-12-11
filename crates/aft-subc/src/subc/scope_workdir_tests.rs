@@ -119,7 +119,6 @@ pub(super) fn bind_observed_with_scope_setup(
                 reliable_tx,
                 lossy_overflow: Arc::new(push::LossyOverflow::default()),
                 lossy_seq: Arc::new(AtomicU64::new(0)),
-                fleet_status_client: FleetStatusClient::channel(1).0,
             };
             let principal = Some(
                 setup
