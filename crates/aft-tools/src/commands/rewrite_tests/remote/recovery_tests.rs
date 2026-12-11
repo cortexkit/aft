@@ -914,7 +914,7 @@ async fn runon_transport_failure_still_reports_remote_unavailable() {
 async fn runon_non_git_workdir_is_refused_by_name_before_dispatch() {
     let daemon = daemon(Script::Plain, "exec-remote/v1").await;
     let project = tempfile::tempdir().unwrap();
-    let ctx = restarted_context(project.path());
+    let ctx = Arc::new(restarted_context(project.path()));
     // The runner may place TMPDIR inside a checkout. Use the system's other
     // Unix temporary root so this workdir cannot inherit that repository.
     let workdir = tempfile::Builder::new()
@@ -927,22 +927,17 @@ async fn runon_non_git_workdir_is_refused_by_name_before_dispatch() {
             .is_none()
     );
     let marker = workdir.path().join("must-not-run-locally");
-    let response = handle_with_policy(
-        &ctx,
-        Some(launch(daemon.connection().clone())),
-        serde_json::json!({
-            "command": format!("printf local-proof > '{}'", marker.display()),
-            "runon": "linux",
-            "workdir": workdir.path(),
-            "compressed": false,
-        }),
-    );
+    let params = serde_json::json!({
+        "command": format!("printf local-proof > '{}'", marker.display()),
+        "runon": "macos",
+        "workdir": workdir.path(),
+        "background": true,
+        "compressed": false,
+    });
+    let response = handle_with_policy(&ctx, Some(launch(daemon.connection().clone())), params.clone());
     assert!(response.success, "{response:?}");
-    let done = terminal(
-        ctx.bash_background(),
-        response.data["task_id"].as_str().unwrap(),
-    )
-    .await;
+    let task_id = response.data["task_id"].as_str().unwrap();
+    let done = terminal(ctx.bash_background(), task_id).await;
     assert_eq!(done.info.status, BgTaskStatus::Failed, "{done:?}");
     for expected in [
         "runon refused before remote dispatch; command did not run",
@@ -956,6 +951,51 @@ async fn runon_non_git_workdir_is_refused_by_name_before_dispatch() {
         workdir.path().canonicalize().unwrap().display()
     );
     assert!(done.output_preview.contains(&named), "{done:?}");
+
+    let refusal = done.info.status_reason.as_deref().unwrap();
+    let assert_one_refusal = |surface, text: &str| {
+        assert_eq!(text.matches(refusal).count(), 1, "{surface}: {text}");
+    };
+    let completion = wait_for("the background task must queue its refusal", || {
+        ctx.bash_background()
+            .drain_completions_for_session(Some("session"))
+            .into_iter()
+            .find(|completion| completion.task_id == task_id)
+    })
+    .await;
+    let frame = serde_json::to_value(completion.into_push_frame()).unwrap();
+    let notice = crate::bash_background::notice_text::completion(&frame);
+
+    let request = |command: &str| crate::protocol::RawRequest {
+        id: command.into(),
+        command: command.into(),
+        session_id: Some("session".into()),
+        lsp_hints: None,
+        params: serde_json::json!({"task_id": task_id, "worker_session": true}),
+    };
+    use crate::response_finalize::DispatchOutcome;
+    let status = crate::commands::bash_status::handle(&request("bash_status"), &ctx);
+    let watch = match crate::commands::bash_watch::handle_deferred(&request("bash_watch"), ctx.clone()) {
+        DispatchOutcome::Immediate(response) => response,
+        DispatchOutcome::Deferred(mut watch) => {
+            wait_for("watch must return the terminal refusal", || (watch.poll)(&ctx)).await
+        }
+    };
+    let mut foreground_params = params;
+    foreground_params["background"] = false.into();
+    foreground_params["wait"] = true.into();
+    foreground_params["foreground_orchestrate"] = true.into();
+    let (foreground, _) = orchestrated_reply(&ctx, &daemon, foreground_params).await;
+
+    for (command, reply) in [("bash_status", &status), ("bash_watch", &watch), ("bash", &foreground)] {
+        let text = crate::subc_format::format_response(command, reply, false);
+        assert_one_refusal(command, &text);
+        assert_eq!(reply.data["exit_code"], serde_json::json!(done.exit_code), "{reply:?}");
+    }
+    assert_eq!(status.data["task_id"], task_id);
+    assert_eq!(watch.data["task_id"], task_id);
+    assert!(notice.contains(task_id), "{notice}");
+    assert_one_refusal("completion notice", &notice);
     assert!(!marker.exists(), "a refused runon must never spawn locally");
     assert!(
         exec_runs(&daemon).is_empty(),
