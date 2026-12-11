@@ -36,6 +36,17 @@ impl Checkout {
         self.view_from_live(&live)
     }
 
+    /// An already-published call graph for callers that can do without it.
+    /// Never wait for a live-state writer or start index work.
+    pub fn try_ready_callgraph_view(&self) -> Option<CheckoutView> {
+        let live = self.live.try_read().ok()?;
+        if live.building || live.failure.is_some() {
+            return None;
+        }
+        self.view_from_live(&live)
+            .filter(|view| view.status().callgraph == PlaneStatus::Ready)
+    }
+
     fn view_from_live(&self, live: &Live) -> Option<CheckoutView> {
         let published = Arc::clone(live.published.as_ref()?);
         let graph: Arc<dyn SliceSource + Send + Sync> = match &live.graph {

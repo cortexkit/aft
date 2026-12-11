@@ -20,6 +20,7 @@ use crate::symbols::{Range, Symbol, SymbolKind, SymbolMatch};
 use crate::url_fetch::is_http_url;
 
 mod declaration_name;
+mod definition_hint;
 mod swift;
 
 /// A reference to a called/calling function.
@@ -735,15 +736,7 @@ fn finalize_zoom_read_paths(
     mut response: Response,
     revision: Option<&RevisionSession>,
 ) -> Response {
-    let excluded: HashSet<PathBuf> = req
-        .params
-        .get("_exclude_read_paths")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(serde_json::Value::as_str)
-        .map(PathBuf::from)
-        .collect();
+    let excluded = excluded_read_paths(req).collect();
     let manifest_paths = super::read_manifest::ReadManifestPaths::for_context(ctx);
     match finalize_zoom_read_data(
         req,
@@ -756,6 +749,16 @@ fn finalize_zoom_read_paths(
         Ok(_) => response,
         Err(refusal) => refusal,
     }
+}
+
+fn excluded_read_paths(req: &RawRequest) -> impl Iterator<Item = PathBuf> + '_ {
+    req.params
+        .get("_exclude_read_paths")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(PathBuf::from)
 }
 
 fn finalize_zoom_read_data(
@@ -1340,6 +1343,7 @@ fn symbol_not_found_message(
     all_symbols: &[Symbol],
     is_heading: bool,
     preferred: Vec<(&Symbol, String)>,
+    definition_hint: impl FnOnce() -> Option<String>,
 ) -> String {
     let item_label = if is_heading { "heading" } else { "symbol" };
     let suggestions = nearest_outline_symbols(
@@ -1362,6 +1366,10 @@ fn symbol_not_found_message(
                 suggestions.join(", ")
             ),
         );
+    }
+
+    if let Some(hint) = definition_hint() {
+        return hint;
     }
 
     let symbol_count = all_symbols
@@ -1747,7 +1755,16 @@ fn zoom_one_symbol_inner(
                     swift_root,
                     source,
                 );
-                symbol_not_found_message(symbol_name, &all_symbols, is_heading, preferred)
+                symbol_not_found_message(symbol_name, &all_symbols, is_heading, preferred, || {
+                    // This index describes the working checkout, not a URL or Git revision.
+                    if is_heading
+                        || is_http_url(file)
+                        || crate::revision_read::requested_ref(req).is_some()
+                    {
+                        return None;
+                    }
+                    definition_hint::for_miss(req, ctx, path, symbol_name, content_files)
+                })
             }
             Err(error) if crate::data_layer::grammar::is_grammar_error(&error) => {
                 return crate::data_layer::grammar::error_response_for_path(&req.id, &error, path)
