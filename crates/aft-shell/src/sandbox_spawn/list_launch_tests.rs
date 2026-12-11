@@ -228,9 +228,9 @@ fn sandbox_escape_list_prefix_pins_in_posix_startup_and_fails_closed() {
         .pin_prefix;
         std::fs::rename(&selected, root.join("saved")).unwrap();
         script(&selected, "printf '%s' decoy > ran");
-        // Pin a missing file and keep its basename available via PATH. Build
-        // the launcher payload directly: program authorization must reject
-        // the POSIX startup variables rather than minting a list grant.
+        // Build the payload directly to test that the launcher fails closed even
+        // though authorization rejects POSIX startup variables instead of minting
+        // a list grant.
         let missing = root.join("missing").join("fixture");
         let pins = pins.replace(selected.to_str().unwrap(), missing.to_str().unwrap());
         environment.insert(name.into(), "1".into());

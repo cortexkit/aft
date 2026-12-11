@@ -45,7 +45,7 @@ fn grant(ctx: &AppContext, root: &Path, trees: &[PathBuf], programs: &[&str]) ->
 fn request(command: &str) -> RawRequest {
     let mut req = spawn_test_request("host-lane-test", command, false);
     req.params["params"]["escape_sandbox"] = json!("Run the approved fixture.");
-    req.params["params"]["env"] = json!({"PATH":"/usr/bin:/bin", "LC_ALL":"C"});
+    req.params["params"]["env"] = json!({"LC_ALL":"C"});
     req
 }
 
