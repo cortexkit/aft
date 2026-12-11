@@ -229,6 +229,95 @@ fn exec_builtin_names_are_unreadable_without_a_path_change() {
 }
 
 #[test]
+fn exec_review_rejects_assignments_before_a_program_operand() {
+    assert_unreadable(&[
+        "PATH=./bin:$PATH exec ls",
+        "PATH=. exec ls",
+        "PATH= exec ls",
+        "MODE=fixture exec ls",
+        "(PATH=./bin:$PATH exec ls)",
+        "echo | PATH=./bin:$PATH exec ls",
+        "ssh h 'PATH=./bin:$PATH exec ls'",
+    ]);
+}
+
+#[test]
+fn exec_review_external_launchers_do_not_run_the_exec_builtin() {
+    assert_unreadable(&[
+        "env exec ls",
+        "nohup exec ls",
+        "xargs exec ls",
+        r"find . -exec exec ls {} \;",
+        "sudo exec ls",
+        "timeout 5 exec ls",
+        "env PATH=./bin exec ls",
+        "PATH=./bin:$PATH; env 'exec' ls",
+    ]);
+}
+
+#[test]
+fn exec_review_guards_additional_bash_builtin_names() {
+    assert_unreadable(&[
+        "exec source ./script.sh",
+        "exec dirs",
+        "exec caller",
+        "exec help",
+        "exec history",
+        "exec disown",
+        "exec suspend",
+        "exec logout",
+    ]);
+}
+
+#[test]
+fn exec_review_keeps_the_modeled_shell_forms_readable() {
+    let project = tempfile::tempdir().unwrap();
+    let cwd = project.path();
+    std::fs::create_dir(cwd.join("bin")).unwrap();
+    for command in [
+        "env echo hi",
+        "PATH=./bin; echo hi",
+        "PATH=./bin; command echo hi",
+        "PATH=./bin; time echo hi",
+        "PATH=./bin:$PATH; exec ls",
+        "command exec ls",
+        "PATH=. exec > workspace.log",
+    ] {
+        let asks = scan_with_project_root(command, cwd, cwd);
+        assert!(
+            asks.iter().all(|ask| !ask.unreadable),
+            "{command}: {asks:?}"
+        );
+    }
+    let asks = scan_with_project_root("PATH=./bin:$PATH; exec ls", cwd, cwd);
+    assert!(
+        asks.iter().any(|ask| ask.patterns == ["./bin/ls"]),
+        "{asks:?}"
+    );
+}
+
+#[test]
+fn exec_review_bash_only_builtins_skip_path_lookup_only_in_bash() {
+    let project = tempfile::tempdir().unwrap();
+    let cwd = project.path();
+    std::fs::create_dir(cwd.join("bin")).unwrap();
+    for (shell, path_lookup) in [("bash", false), ("sh", true)] {
+        let command = format!("{shell} -c 'PATH=./bin; history'");
+        let asks = scan_with_project_root(&command, cwd, cwd);
+        assert!(
+            asks.iter().all(|ask| !ask.unreadable),
+            "{command}: {asks:?}"
+        );
+        assert_eq!(
+            asks.iter()
+                .any(|ask| ask.patterns.iter().any(|p| p == "./bin/history")),
+            path_lookup,
+            "{command}: {asks:?}"
+        );
+    }
+}
+
+#[test]
 fn exec_launchers_without_a_proven_executable_stay_unreadable() {
     assert_unreadable(&[
         "exec -a display-name rm -rf x",

@@ -170,10 +170,12 @@ impl Checker<'_> {
         // program models below see them in their actual positions.
         let mut args = redirect_args::arguments(node, self.source)?;
         let mut redirected = false;
+        let mut assigned = false;
         for child in children(node) {
             match child.kind() {
                 "command_name" if child == head_node => self.word(child, local)?,
                 "variable_assignment" if !args.contains(&child) => {
+                    assigned = true;
                     // The read builtin runs no external command, so it may
                     // use a temporary IFS.
                     let is_read_builtin = head == "read" && !self.functions.contains("read");
@@ -245,12 +247,18 @@ impl Checker<'_> {
                     // argv launch. A shadowing function is not the builtin.
                     return None;
                 } else {
+                    // Exec can use a prefix PATH assignment for its program
+                    // lookup. The delegated scan does not receive that PATH
+                    // from the special builtin's prefix.
+                    if assigned {
+                        return None;
+                    }
                     // Exec searches PATH even for names like echo. The
                     // delegated scan treats those names as shell builtins
                     // and would not check the local executable's path.
                     if self.check_local_paths
                         && fixed(args[0], self.source)
-                            .is_some_and(|target| path_lookup::builtin(&target))
+                            .is_some_and(|target| path_lookup::builtin(&target, ShellSyntax::Bash))
                     {
                         return None;
                     }

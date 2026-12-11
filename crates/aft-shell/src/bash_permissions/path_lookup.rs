@@ -14,6 +14,8 @@ use std::path::Path;
 
 use tree_sitter::Node;
 
+use super::indirect::ShellSyntax;
+
 /// The `PATH` a command looks its program up in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Lookup {
@@ -321,9 +323,38 @@ fn folders(raw: &str) -> Lookup {
     }
 }
 
-/// Builtins of bash and of the POSIX shells: bash runs them without
-/// looking at `PATH`.
-pub(super) fn builtin(name: &str) -> bool {
+/// Builtins that run without looking at `PATH`. Do not assume the additional
+/// Bash builtins are present in an arbitrary POSIX shell.
+pub(super) fn builtin(name: &str, syntax: ShellSyntax) -> bool {
+    if syntax == ShellSyntax::Bash
+        && matches!(
+            name,
+            "bind"
+                | "builtin"
+                | "caller"
+                | "compgen"
+                | "complete"
+                | "compopt"
+                | "declare"
+                | "dirs"
+                | "disown"
+                | "enable"
+                | "help"
+                | "history"
+                | "let"
+                | "logout"
+                | "mapfile"
+                | "popd"
+                | "pushd"
+                | "readarray"
+                | "shopt"
+                | "source"
+                | "suspend"
+                | "typeset"
+        )
+    {
+        return true;
+    }
     matches!(
         name,
         "." | ":"

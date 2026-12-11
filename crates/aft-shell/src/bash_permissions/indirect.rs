@@ -120,6 +120,16 @@ impl Delegation {
     }
 
     fn argv(&mut self, args: Words<'_>, same_directory: bool) -> Known<()> {
+        // The launcher runs a file named exec, not the shell's exec builtin.
+        // Parsing its argv as shell code would check the builtin's operand
+        // and miss the file the launcher actually runs.
+        if args.first().and_then(Word::as_deref) == Some("exec") {
+            return Err(());
+        }
+        self.shell_argv(args, same_directory)
+    }
+
+    fn shell_argv(&mut self, args: Words<'_>, same_directory: bool) -> Known<()> {
         if !args.is_empty() {
             // The executable must be known. Its arguments can keep their
             // shell spelling as input to the scanner, which applies the
@@ -277,7 +287,7 @@ fn inspect_launcher(
             } else if target.is_empty() || target.starts_with('-') {
                 Err(())
             } else {
-                result.argv(args, true)
+                result.shell_argv(args, true)
             };
         }
         "jobs" => return allowed_options::Options::new("lnprs", "", &[], &[]).check(args),
@@ -733,7 +743,7 @@ fn direct(
         "time" if time_keyword && args.first().is_some_and(|arg| arg.raw == "!") => {
             // A bare `!` after the shell keyword negates the following
             // pipeline; it is not an executable name.
-            return result.argv(&args[1..], true);
+            return result.shell_argv(&args[1..], true);
         }
         "timeout" => {
             fixed_before_options(scalar(args, 0)?, &flags)?;
@@ -785,7 +795,11 @@ fn direct(
         }
         _ => {}
     }
-    result.argv(args, same_directory)
+    if time_keyword {
+        result.shell_argv(args, same_directory)
+    } else {
+        result.argv(args, same_directory)
+    }
 }
 
 fn assignment(word: &str) -> bool {
