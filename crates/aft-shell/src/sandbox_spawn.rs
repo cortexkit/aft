@@ -1224,7 +1224,10 @@ fn payload_digest(
     let mut hasher = blake3::Hasher::new();
     hash_field(&mut hasher, ESCALATION_DIGEST_TAG);
     hash_field(&mut hasher, task_id.as_bytes());
-    hash_field(&mut hasher, pin_prefix);
+    if !pin_prefix.is_empty() {
+        hash_field(&mut hasher, b"bash-pins");
+        hash_field(&mut hasher, pin_prefix);
+    }
     for (role, name, bytes) in [
         (
             b"command".as_slice(),

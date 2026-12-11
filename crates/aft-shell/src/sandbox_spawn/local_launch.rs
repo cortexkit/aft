@@ -211,6 +211,7 @@ pub(crate) fn restore_local_launch(
             dirs: task.dirs.clone(),
         },
         &snapshot.command,
+        b"",
         &snapshot.root,
         &snapshot.cwd,
         &snapshot.principal,

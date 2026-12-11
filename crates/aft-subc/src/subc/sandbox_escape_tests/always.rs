@@ -146,6 +146,71 @@ fn add_worktree(root: &Path) -> PathBuf {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn sandbox_escape_always_requires_advertisement_analysis_and_a_usable_store() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    let identity = head(&f);
+    let gate = f.ctx.app().grant_revoke_gate();
+    let db = f.ctx.db().unwrap();
+    let make_card = |advertised| {
+        let (first, args, _) = analyzed_plan(&f, &identity);
+        let permission = escape::requested_permission(&first).unwrap();
+        let conn = db.lock().unwrap();
+        let Prep::Ask(prep) = escape::prepare(
+            &conn,
+            &identity,
+            "bash",
+            &args,
+            &permission,
+            None,
+            Some((&f.ctx, advertised)),
+        )
+        .unwrap() else {
+            panic!("the two-choice card must still file")
+        };
+        crate::db::access_asks::discard(&conn, &prep.key).unwrap();
+        prep.request["sandbox_escape"]
+            .get("always_programs")
+            .is_some()
+    };
+    assert!(!make_card(true), "the revoke reader is absent");
+    let _running = gate.start_for_test();
+    assert!(!make_card(true), "the reader has not drained yet");
+    gate.drain_for_test();
+    assert!(
+        !make_card(false),
+        "Cingulate did not advertise the capability"
+    );
+    {
+        let (first, args) = request_plan("unanalysed", "echo harmless", &identity.project_root);
+        let grant = escape::requested_permission(&first).unwrap();
+        let conn = db.lock().unwrap();
+        let Prep::Ask(prep) = escape::prepare(
+            &conn,
+            &identity,
+            "bash",
+            &args,
+            &grant,
+            None,
+            Some((&f.ctx, true)),
+        )
+        .unwrap() else {
+            panic!("the two-choice card must still file")
+        };
+        assert!(prep.request["sandbox_escape"]
+            .get("always_programs")
+            .is_none());
+    }
+    assert!(make_card(true), "a provable command can be offered now");
+    db.lock()
+        .unwrap()
+        .execute_batch("DROP TABLE program_grants")
+        .unwrap();
+    assert!(!make_card(true), "the store cannot save program rows");
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn sandbox_escape_always_resend_uses_live_member_and_never_rebuilds_after_loss() {
     use aft_engine::sandbox_spawn::sandbox_escape as host;
     let _lock = CONSENT_TEST_LOCK.lock().await;
