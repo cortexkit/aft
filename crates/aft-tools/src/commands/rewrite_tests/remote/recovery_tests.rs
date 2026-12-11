@@ -915,6 +915,7 @@ async fn runon_non_git_workdir_is_refused_by_name_before_dispatch() {
     let daemon = daemon(Script::Plain, "exec-remote/v1").await;
     let project = tempfile::tempdir().unwrap();
     let ctx = Arc::new(restarted_context(project.path()));
+    ctx.update_config(|config| config.experimental_bash_background = true);
     // The runner may place TMPDIR inside a checkout. Use the system's other
     // Unix temporary root so this workdir cannot inherit that repository.
     let workdir = tempfile::Builder::new()
@@ -934,7 +935,11 @@ async fn runon_non_git_workdir_is_refused_by_name_before_dispatch() {
         "background": true,
         "compressed": false,
     });
-    let response = handle_with_policy(&ctx, Some(launch(daemon.connection().clone())), params.clone());
+    let response = handle_with_policy(
+        &ctx,
+        Some(launch(daemon.connection().clone())),
+        params.clone(),
+    );
     assert!(response.success, "{response:?}");
     let task_id = response.data["task_id"].as_str().unwrap();
     let done = terminal(ctx.bash_background(), task_id).await;
@@ -956,15 +961,16 @@ async fn runon_non_git_workdir_is_refused_by_name_before_dispatch() {
     let assert_one_refusal = |surface, text: &str| {
         assert_eq!(text.matches(refusal).count(), 1, "{surface}: {text}");
     };
-    let completion = wait_for("the background task must queue its refusal", || {
-        ctx.bash_background()
-            .drain_completions_for_session(Some("session"))
+    let pending_completion = |registry: &BgTaskRegistry| {
+        registry
+            .pending_completions_for_session("session")
             .into_iter()
             .find(|completion| completion.task_id == task_id)
+    };
+    let completion = wait_for("the background task must queue its refusal", || {
+        pending_completion(ctx.bash_background())
     })
     .await;
-    let frame = serde_json::to_value(completion.into_push_frame()).unwrap();
-    let notice = crate::bash_background::notice_text::completion(&frame);
 
     let request = |command: &str| crate::protocol::RawRequest {
         id: command.into(),
@@ -975,10 +981,14 @@ async fn runon_non_git_workdir_is_refused_by_name_before_dispatch() {
     };
     use crate::response_finalize::DispatchOutcome;
     let status = crate::commands::bash_status::handle(&request("bash_status"), &ctx);
-    let watch = match crate::commands::bash_watch::handle_deferred(&request("bash_watch"), ctx.clone()) {
+    let watch = match crate::commands::bash_watch::handle_deferred(&request("bash_watch"), ctx.clone())
+    {
         DispatchOutcome::Immediate(response) => response,
         DispatchOutcome::Deferred(mut watch) => {
-            wait_for("watch must return the terminal refusal", || (watch.poll)(&ctx)).await
+            wait_for("watch must return the terminal refusal", || {
+                (watch.poll)(&ctx)
+            })
+            .await
         }
     };
     let mut foreground_params = params;
@@ -987,15 +997,40 @@ async fn runon_non_git_workdir_is_refused_by_name_before_dispatch() {
     foreground_params["foreground_orchestrate"] = true.into();
     let (foreground, _) = orchestrated_reply(&ctx, &daemon, foreground_params).await;
 
-    for (command, reply) in [("bash_status", &status), ("bash_watch", &watch), ("bash", &foreground)] {
+    for (command, reply) in [
+        ("bash_status", &status),
+        ("bash_watch", &watch),
+        ("bash", &foreground),
+    ] {
         let text = crate::subc_format::format_response(command, reply, false);
         assert_one_refusal(command, &text);
         assert_eq!(reply.data["exit_code"], serde_json::json!(done.exit_code), "{reply:?}");
     }
     assert_eq!(status.data["task_id"], task_id);
     assert_eq!(watch.data["task_id"], task_id);
-    assert!(notice.contains(task_id), "{notice}");
-    assert_one_refusal("completion notice", &notice);
+
+    let assert_completion = |completion: crate::bash_background::registry::BgCompletion| {
+        let frame = serde_json::to_value(completion.into_push_frame()).unwrap();
+        let notice = crate::bash_background::notice_text::completion(&frame);
+        assert!(notice.contains(task_id), "{notice}");
+        assert_one_refusal("completion notice", &notice);
+        // The plugin reminders also format the reason and preview separately.
+        assert_one_refusal("completion preview", frame["output_preview"].as_str().unwrap());
+        assert!(frame["status_reason"].is_null(), "{frame}");
+        assert_eq!(frame["exit_code"], serde_json::json!(done.exit_code));
+        assert!(notice.contains("runon refused before remote dispatch; command did not run"), "{notice}");
+    };
+    assert_completion(completion);
+
+    let storage = crate::bash_background::task_storage_dir(&ctx);
+    remote_worker_exited(task_id).await;
+    let restarted = registry();
+    restarted.replay_session(&storage, "session").unwrap();
+    let replayed = wait_for("the restarted registry must queue the refusal", || {
+        pending_completion(&restarted)
+    })
+    .await;
+    assert_completion(replayed);
     assert!(!marker.exists(), "a refused runon must never spawn locally");
     assert!(
         exec_runs(&daemon).is_empty(),
