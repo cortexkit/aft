@@ -481,10 +481,11 @@ impl DatabaseWaits {
             >(body.clone()) else {
                 return Err(decoded);
             };
-            tool_provider::route_head_call_name(&mut call, identity.scope.is_some());
+            let route_scope = identity.scope.as_ref().map(|stamp| stamp.kind);
+            tool_provider::route_head_call_name(&mut call, route_scope);
             if tool_provider::admit_for_session(
                 &call,
-                identity.scope.is_some(),
+                route_scope,
                 &identity.disabled_tools,
                 crate::bash_background::powershell_available(),
                 &identity.session,
@@ -523,7 +524,7 @@ impl DatabaseWaits {
             && matches!(
                 tool_provider::resolve_caller_role(
                     body.get("preset").and_then(Value::as_str),
-                    identity.scope.is_some(),
+                    identity.scope.as_ref().map(|stamp| stamp.kind),
                     false,
                 ),
                 Ok(tool_provider::CallerRole::Head)

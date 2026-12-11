@@ -23,7 +23,7 @@ fn read_tool() -> &'static CatalogTool {
 }
 
 fn admit(call: &ToolCallRequest) -> Result<CallerRole, ErrorBody> {
-    super::super::admit(call, false, &[], true, "session", true)
+    super::super::admit(call, None, &[], true, "session", true)
 }
 
 #[test]
@@ -252,7 +252,7 @@ fn an_aliased_major_refusal_names_the_wire_tool_and_pins() {
         .unwrap();
     let mut call = ToolCallRequest::new("aft_outline", json!({"target":"src/main.rs"}));
     call.schema_pin = Some(sent.clone());
-    let original = super::super::route_head_call_name(&mut call, false);
+    let original = super::super::route_head_call_name(&mut call, None);
     assert_eq!(original.as_deref(), Some(sent.as_str()));
     let error = routed::wire_refusal(admit(&call).unwrap_err(), original.as_deref());
     let expected_current = ToolMajorPin::new("aft_outline", &tool.schema_digest, 1)
