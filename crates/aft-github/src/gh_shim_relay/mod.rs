@@ -2177,7 +2177,7 @@ impl SubcRelayTransport {
             call_timeout: RELAY_CALL_TIMEOUT,
             ..subc_client_rs::ConsumerOptions::default()
         };
-        let consumer = crate::fleet_status::connect_subc_consumer(
+        let consumer = aft_base::registration::connect_consumer(
             "gh_shim_relay",
             &self.connection_file,
             options,
