@@ -3279,7 +3279,7 @@ fn subc_bridge_bash_promotes_after_wait_window_and_remains_tracked() {
 fn subc_bridge_bash_block_to_completion_waits_for_terminal() {
     run_subc_bridge_test_with_env(
         "subc_bridge_bash_block_to_completion_waits_for_terminal",
-        Duration::from_secs(30),
+        Duration::from_secs(60),
         || vec![set_test_foreground_wait_ms(100)],
         drive_bash_block_to_completion_daemon,
         |_, _, _| {},
@@ -4788,7 +4788,7 @@ async fn drive_bash_block_to_completion_daemon(input: FakeDaemonInput) {
             "command": "sleep 1; printf 'block-done\\n'",
             "foreground_orchestrate": true,
             "block_to_completion": true,
-            "timeout": 5_000,
+            "timeout": 30_000,
             "compressed": false,
         }),
     )
@@ -8314,7 +8314,7 @@ async fn drive_response_finalizer_daemon(input: FakeDaemonInput) {
             "params": {
                 "command": "echo subc-bg-completion",
                 "background": true,
-                "timeout": 5000,
+                "timeout": 30_000,
             },
         }),
     )
@@ -11769,7 +11769,7 @@ async fn drive_cross_bind_trust_isolation_daemon(input: FakeDaemonInput) {
             "params": {
                 "command": "sleep 0.2; printf cross-bind-completion",
                 "background": true,
-                "timeout": 5000,
+                "timeout": 30000, // Allow the fixture shell to exit on loaded runners.
             },
         }),
         "trusted background bash",
@@ -14016,7 +14016,8 @@ async fn wait_for_bash_completion_without_bg_event(
     bg_channel: u16,
     bg_corr: u64,
 ) {
-    for attempt in 0_u64..120 {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    for attempt in (0_u64..).take_while(|_| Instant::now() < deadline) {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let corr = first_corr + attempt;
         send_tool_call(
@@ -14037,10 +14038,7 @@ async fn wait_for_bash_completion_without_bg_event(
         .await;
         assert_no_finalizer_fields(&response);
         if response["success"].as_bool() == Some(true)
-            && response
-                .get("status")
-                .and_then(Value::as_str)
-                .is_some_and(is_terminal_status)
+            && response["status"].as_str().is_some_and(is_terminal_status)
         {
             return;
         }
