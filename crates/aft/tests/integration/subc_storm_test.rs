@@ -2070,29 +2070,23 @@ async fn watcher_progress(
     expect_tool_response(rx, *corr, TOOL_BOUND).await
 }
 
-async fn watcher_pending(
-    tx: &mpsc::UnboundedSender<Frame>,
-    rx: &mut mpsc::UnboundedReceiver<Frame>,
-    corr: &mut u64,
-) -> usize {
-    watcher_progress(tx, rx, corr)
-        .await
-        .get("pending")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as usize
-}
-
 async fn wait_for_watcher_empty(
     tx: &mpsc::UnboundedSender<Frame>,
     rx: &mut mpsc::UnboundedReceiver<Frame>,
     corr: &mut u64,
 ) {
     let deadline = Instant::now() + CONCURRENCY_SCENARIO_BOUND;
+    let mut initial_progress = None;
     loop {
-        if watcher_pending(tx, rx, corr).await == 0 {
+        let progress = watcher_progress(tx, rx, corr).await;
+        if progress.get("pending").and_then(Value::as_u64).unwrap_or(0) == 0 {
             return;
         }
-        assert!(Instant::now() < deadline, "watcher backlog did not drain");
+        let initial = initial_progress.get_or_insert_with(|| progress.clone());
+        assert!(
+            Instant::now() < deadline,
+            "watcher backlog did not drain: first poll {initial}, last poll {progress}"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
