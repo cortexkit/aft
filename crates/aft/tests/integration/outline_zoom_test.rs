@@ -2505,6 +2505,60 @@ function compute_total() {}
 }
 
 #[test]
+fn zoom_symbol_miss_names_indexed_definition_until_host_excludes_it() {
+    let dir = TempDir::new().unwrap();
+    let storage = TempDir::new().unwrap();
+    let root = aft::path_identity::normalize_path(&dir.path().canonicalize().unwrap());
+    let target = write_file(&root, "src/local.ts", "// No symbols here.\n");
+    let definition = write_file(
+        &root,
+        "src/definition.ts",
+        "export class Navigator {\n  locateBeacon() {}\n}\n",
+    );
+    let mut aft = AftProcess::spawn();
+    let configured = send(
+        &mut aft,
+        json!({
+            "id": "configure", "command": "configure", "harness": "opencode",
+            "project_root": root, "storage_dir": storage.path(),
+            "config": super::helpers::user_config(json!({
+                "indexes": {"trigram": true, "semantic": false, "callgraph": true},
+            })),
+        }),
+    );
+    assert_eq!(configured["success"], true, "{configured}");
+    super::helpers::wait_for_published_call_graph(&mut aft, &definition, "locateBeacon");
+
+    let mut request = json!({
+        "id": "indexed-zoom-miss", "command": "tool_call", "name": "zoom",
+        "arguments": {"batch": [{"target": "src/local.ts", "symbols": ["locateBeacon"]}]},
+    });
+    let response = send(&mut aft, request.clone());
+    let message = "symbol 'locateBeacon' not found in this file. It is defined in src/definition.ts:2 (method). Change `target` to that file.";
+    assert_eq!(
+        response["targets"][0]["response"]["code"], "symbol_not_found",
+        "{response}"
+    );
+    assert_eq!(response["targets"][0]["response"]["message"], message);
+    assert!(response["text"].as_str().unwrap().contains(message));
+    assert_eq!(response["content_files"], json!([definition, target]));
+
+    request["arguments"]["_exclude_read_paths"] = json!([definition]);
+    let response = send(&mut aft, request);
+    assert_eq!(
+        response["targets"][0]["response"]["code"], "symbol_not_found",
+        "{response}"
+    );
+    assert_eq!(response["targets"][0]["response"]["message"], "symbol 'locateBeacon' not found. Retrying this exact zoom call will fail again. Read a symbol-less local file or choose a different `target` and `symbols` in the batch.");
+    assert!(
+        !response.to_string().contains("definition.ts"),
+        "{response}"
+    );
+    assert_eq!(response["content_files"], json!([target]));
+    assert!(aft.shutdown().success());
+}
+
+#[test]
 fn zoom_symbol_not_found_without_close_matches() {
     let dir = TempDir::new().unwrap();
     let file = write_file(
