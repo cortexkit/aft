@@ -1,5 +1,5 @@
-//! Shared admission for downloaded grammars: bound input before loading/parsing,
-//! and confirm ambiguous HDL extensions from the same tree consumers use.
+//! Bound input before loading or parsing with downloaded grammars, and confirm
+//! ambiguous SystemVerilog extensions from the same tree consumers use.
 
 use std::path::Path;
 use tree_sitter::Tree;
@@ -164,8 +164,8 @@ pub fn confirms_hdl(tree: &Tree) -> bool {
     found
 }
 
-/// Caller owns grammar download policy. Errors mean "could not check", never
-/// "not HDL"; background extraction retains those as named grammar gaps.
+/// Caller owns grammar download policy. An error leaves the language unconfirmed
+/// rather than ruling out SystemVerilog; extraction reports a named grammar gap.
 pub fn confirm_hdl_source(path: &Path, source: &str) -> Result<bool, AftError> {
     if !ambiguous_hdl_path(path) {
         return Ok(true);
@@ -173,9 +173,10 @@ pub fn confirm_hdl_source(path: &Path, source: &str) -> Result<bool, AftError> {
     detect_hdl(path, source, TreeNeeded::Never).map(|(confirmed, _)| confirmed)
 }
 
-/// Classify ambiguous HDL and return the tree for immediate extraction, even
-/// when it cannot be retained in the process-wide cache. `None` is a completed
-/// non-HDL verdict; failures to check are errors.
+/// Classify ambiguous hardware description language (HDL) files and return the
+/// tree for immediate extraction, even when it cannot be retained in the
+/// process-wide cache. `None` is a completed non-HDL verdict; failures to check
+/// are errors.
 pub fn classify_hdl_source(path: &Path, source: &str) -> Result<Option<Tree>, AftError> {
     let (confirmed, tree) = detect_hdl(path, source, TreeNeeded::IfConfirmed)?;
     Ok(if confirmed { tree } else { None })

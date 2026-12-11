@@ -415,9 +415,10 @@ impl PreparedScan {
         // bytes choose. Only changed paths get a language anew: a file read
         // again only because its stat moved (a touch, a copied checkout) has
         // the content it had.
-        // C headers and ambiguous HDL files may need a parse to choose a language.
-        // ChangeContent can outlive this scan, so it leaves HDL trees in the bounded
-        // parser cache rather than keeping a tree for every changed file.
+        // C headers and ambiguous hardware description language (HDL) files may
+        // need a parse to choose a language. `ChangeContent` holds a changed
+        // file's source until the call graph needs it, so the scan leaves HDL
+        // trees in the bounded parser cache instead of keeping one per change.
         if let Some(updated) = updated {
             // A scoped scan already kept all untouched records. Restoring
             // languages by point lookup avoids flattening its path overlay.

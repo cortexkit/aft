@@ -148,7 +148,8 @@ impl RowMetrics {
             OutlineTableRow::File(file) => {
                 let file = &files[file];
                 // Reserve space for the displayed language if an ambiguous
-                // HDL candidate is confirmed after row selection.
+                // hardware description language (HDL) candidate is confirmed
+                // after row selection.
                 let language_width = if file.language == "unknown"
                     && super::downloaded_language(&file.absolute_path) == Some("systemverilog")
                 {

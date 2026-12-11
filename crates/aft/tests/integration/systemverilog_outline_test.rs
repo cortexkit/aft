@@ -102,7 +102,8 @@ fn systemverilog_reading_reports_unavailable_grammar() {
             "{reply:#}"
         );
     }
-    // Ambiguous extensions still disclose inability to check, not "not HDL".
+    // For ambiguous extensions, report inability to check rather than ruling
+    // out SystemVerilog.
     let ambiguous = root.path().join("example.v");
     fs::write(&ambiguous, "module example; endmodule\n").unwrap();
     let reply = request(&mut aft, "outline", json!({"target":ambiguous}), false);
@@ -425,8 +426,9 @@ fn systemverilog_files_mode_parses_only_rendered_rows_and_names_budget_gaps() {
     }
     let hidden = root.path().join("data");
     fs::create_dir(&hidden).unwrap();
-    // A data-heavy folder is rolled up. Its large HDL files still count as
-    // files and lines, but have no rendered rows that would need a parse.
+    // A data-heavy folder is rolled up. Its large hardware description language
+    // (HDL) files still count as files and lines, but have no rendered rows that
+    // would need a parse.
     for index in 0..18 {
         fs::write(hidden.join(format!("data-{index}.txt")), "notes\n").unwrap();
     }

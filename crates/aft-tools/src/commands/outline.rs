@@ -2250,8 +2250,9 @@ fn outline_file_entry(path: &Path, display_root: &Path) -> Option<OutlineFileEnt
         outline_file_language(path, detected_language)
     };
 
-    // Treat HDL candidates as potential code for rollup planning, without
-    // claiming a language until a rendered file's source has been checked.
+    // Treat hardware description language (HDL) candidates as potential code
+    // for rollup planning, without claiming a language until a rendered file's
+    // source has been checked.
     let hdl_candidate = ambiguous && !content.binary && downloaded_language(path).is_some();
     Some(OutlineFileEntry {
         path: rel_path,
