@@ -1750,6 +1750,9 @@ fn handle_outline_files_mode(
         &file_entries,
         max_output_bytes.saturating_sub(empty_targets.iter().map(String::len).sum::<usize>()),
     );
+    // Count ordinary symbols first so optional SystemVerilog work cannot
+    // exhaust the read budget before these rows are ready.
+    populate_rendered_file_symbols(&rows, &mut file_entries, ctx);
     let file_rows = rows.iter().filter_map(|row| match row {
         OutlineTableRow::File(id) => Some(*id),
         OutlineTableRow::Rollup(_) => None,
@@ -1766,7 +1769,6 @@ fn handle_outline_files_mode(
         "systemverilog",
         Some(hdl_deadline),
     ));
-    populate_rendered_file_symbols(&rows, &mut file_entries, ctx, &mut skipped_files);
     let table = format_files_table(&rows, &directory_nodes, &file_entries, max_output_bytes);
     let mut text = table.into_string();
     for explanation in empty_targets {
@@ -1828,7 +1830,8 @@ fn handle_outline_files_mode(
         .filter_map(|row| match row {
             OutlineTableRow::File(file_id) => {
                 let entry = &file_entries[*file_id];
-                entry.symbols.is_some().then(|| entry.absolute_path.clone())
+                (downloaded_language(&entry.absolute_path).is_none() || entry.symbols.is_some())
+                    .then(|| entry.absolute_path.clone())
             }
             OutlineTableRow::Rollup(_) => None,
         })
@@ -2393,7 +2396,6 @@ fn populate_rendered_file_symbols(
     rows: &[OutlineTableRow],
     file_entries: &mut [OutlineFileEntry],
     ctx: &AppContext,
-    skipped_files: &mut Vec<SkippedFile>,
 ) {
     for row in rows {
         let OutlineTableRow::File(file_id) = *row else {
@@ -2408,37 +2410,24 @@ fn populate_rendered_file_symbols(
             entry.symbols = Some(0);
             continue;
         }
-        if aft_base::work_deadline::expired()
-            || crate::bounded_io::current().is_some_and(|budget| Instant::now() >= budget.deadline)
-        {
-            skipped_files.push(SkippedFile::new(&entry.path, ANALYSIS_INCOMPLETE));
+        let Ok(metadata) = crate::bounded_io::metadata(path) else {
+            entry.symbols = Some(0);
             continue;
-        }
-        let outcome = crate::bounded_io::with_optional_read(|| {
-            let metadata = crate::bounded_io::metadata(path).map_err(|_| "file_not_found")?;
-            if let Some(count) = cached_symbol_count(ctx, path, &metadata) {
-                return Ok(count);
-            }
+        };
+        let symbols = cached_symbol_count(ctx, path, &metadata).unwrap_or_else(|| {
             if metadata.len() > MAX_OUTLINE_FILE_BYTES {
-                return Ok(0);
+                0
+            } else {
+                crate::parser::list_symbols_shared(
+                    ctx.provider(),
+                    path,
+                    cfg!(feature = "wasm-grammars"),
+                )
+                .map(|symbols| symbols.len())
+                .unwrap_or(0)
             }
-            match crate::parser::list_symbols_shared(
-                ctx.provider(),
-                path,
-                cfg!(feature = "wasm-grammars"),
-            ) {
-                Ok(symbols) => Ok(symbols.len()),
-                Err(error) if matches!(error.code(), "file_not_found" | "io_error") => {
-                    Err(outline_error_reason(&error))
-                }
-                Err(_) => Ok(0),
-            }
-        })
-        .unwrap_or(Err(ANALYSIS_INCOMPLETE));
-        match outcome {
-            Ok(count) => entry.symbols = Some(count),
-            Err(reason) => skipped_files.push(SkippedFile::new(&entry.path, reason)),
-        }
+        });
+        entry.symbols = Some(symbols);
     }
 }
 
@@ -5877,9 +5866,7 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
             .map(OutlineTableRow::File)
             .collect::<Vec<_>>();
         let before = crate::parser::work_counters::OWNED_SYMBOL_COPIES.with(|count| count.get());
-        let mut skipped = Vec::new();
-        populate_rendered_file_symbols(&rows, &mut entries, &ctx, &mut skipped);
-        assert!(skipped.is_empty());
+        populate_rendered_file_symbols(&rows, &mut entries, &ctx);
         assert!(entries.iter().all(|entry| entry.symbols == Some(2)));
         assert_eq!(
             crate::parser::work_counters::OWNED_SYMBOL_COPIES.with(|count| count.get()) - before,

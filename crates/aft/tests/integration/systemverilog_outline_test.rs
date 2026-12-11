@@ -424,6 +424,11 @@ fn systemverilog_files_mode_parses_only_rendered_rows_and_names_budget_gaps() {
     ] {
         fs::write(root.path().join(name), source).unwrap();
     }
+    fs::write(
+        root.path().join("invalid.rs"),
+        b"fn invalid() {\n //\xff\n}\n",
+    )
+    .unwrap();
     let hidden = root.path().join("data");
     fs::create_dir(&hidden).unwrap();
     // A data-heavy folder is rolled up. Its large hardware description language
@@ -466,6 +471,7 @@ fn systemverilog_files_mode_parses_only_rendered_rows_and_names_budget_gaps() {
     assert_eq!(row("visible.v")["language"], "systemverilog");
     assert_eq!(row("visible.v")["symbols"], 1);
     assert_eq!(row("header.svh")["symbols"], 1);
+    assert_eq!(row("invalid.rs")["symbols"], 0);
     for file in ["data/hidden.v", "data/hidden.sv"] {
         assert_eq!(row(file)["lines"], 2);
         assert!(row(file)["symbols"].is_null(), "{reply:#}");
@@ -491,6 +497,7 @@ fn systemverilog_files_mode_parses_only_rendered_rows_and_names_budget_gaps() {
         "{partial:#}"
     );
     assert!(outline_file_row(&partial, "header.svh")["symbols"].is_null());
+    assert_eq!(outline_file_row(&partial, "invalid.rs")["symbols"], 0);
     assert_eq!(outline_file_row(&partial, "plain.rs")["symbols"], 1);
     assert_eq!(outline_file_row(&partial, "visible.v")["symbols"], 1);
     drop(aft);
