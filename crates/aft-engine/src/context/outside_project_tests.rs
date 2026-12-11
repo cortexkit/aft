@@ -441,7 +441,7 @@ fn outside_project_still_checks_known_writes_on_an_unreadable_shell_line() {
 
 #[cfg(unix)]
 #[test]
-fn outside_project_drops_only_copy_budget_asks_for_local_allow() {
+fn outside_project_keeps_copy_budget_asks_under_every_setting() {
     let f = Fixture::new();
     let _temp = access_policy::temp::override_roots_for_test(Vec::new());
     let _route = access_policy::ask_route_guard(Some(consent()));
@@ -452,8 +452,11 @@ fn outside_project_drops_only_copy_budget_asks_for_local_allow() {
         std::fs::write(tree.join(index.to_string()), "").unwrap();
     }
     let scan = |line| aft_shell::bash_permissions::scan::scan_with_project_root(line, &root, &root);
+    // Links past the copy budget were never compared with the floors, which
+    // refuse even under `allow`, so the unreadable ask stays for a local
+    // shell under `allow` too.
     for (setting, local_shell, keep) in [
-        (OutsideProject::Allow, true, false),
+        (OutsideProject::Allow, true, true),
         (OutsideProject::Allow, false, true),
         (OutsideProject::Ask, true, true),
         (OutsideProject::Refuse, true, true),

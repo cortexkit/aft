@@ -31,7 +31,7 @@ impl super::AppContext {
         let has_targets = asks
             .iter()
             .any(|ask| ask.kind == ExternalDirectory && !ask.targets.is_empty());
-        if !has_targets && !asks.iter().any(|ask| ask.copy_budget_only) {
+        if !has_targets {
             return Ok(());
         }
         let config = self.config();
@@ -78,10 +78,12 @@ impl super::AppContext {
             }
             asks.retain(|ask| ask.kind != ExternalDirectory || ask.targets.is_empty());
         } else {
+            // Only outside targets the policy allows are dropped. Every
+            // other ask stays, including the unreadable copy-budget ask: the
+            // links past the budget were never compared with the floors
+            // (credentials, `sandbox.read_deny`, AFT's data folder), which
+            // refuse even under `allow`, and the built-in floors always exist.
             asks.retain_mut(|ask| {
-                if ask.copy_budget_only {
-                    return false;
-                }
                 if ask.kind != ExternalDirectory || ask.targets.is_empty() {
                     return true;
                 }
