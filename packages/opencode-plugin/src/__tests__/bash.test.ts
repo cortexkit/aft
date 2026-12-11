@@ -3294,15 +3294,16 @@ function useFakeWatchClock(): { now: () => number; restore: () => void } {
 // how long it takes.
 // =============================================================================
 
-function createSubagentClient(parentID: string = "ses_parent_xyz"): any {
+function createSubagentClient(parentID: string | null = "ses_parent_xyz"): any {
   return {
     lsp: { status: async () => ({ data: [] }) },
     find: { symbols: async () => ({ data: [] }) },
     session: {
       // Real SDK shape: { path: { id }, query?: { directory } }.
-      get: async (input: { path: { id: string } }) => ({
-        data: { id: input.path.id, parentID },
-      }),
+      get: async (input: { path: { id: string } }) => {
+        if (parentID === null) throw new Error("fixture session lookup failed");
+        return { data: { id: input.path.id, parentID } };
+      },
     },
   };
 }
@@ -3313,7 +3314,7 @@ function createSubagentHarness(
     params: Record<string, unknown>,
     options?: BridgeRequestOptions & { onProgress?: ProgressHandler },
   ) => Promise<BridgeResponse> | BridgeResponse,
-  parentID?: string,
+  parentID?: string | null,
   config: PluginContext["config"] = {} as PluginContext["config"],
 ) {
   const calls: SendCall[] = [];
@@ -3339,26 +3340,31 @@ function createSubagentHarness(
 }
 
 describe("OpenCode bash adapter — subagent gating", () => {
-  test("a plugin-hosted subagent cannot file a sandbox escape card", async () => {
-    _resetSubagentCacheForTest();
-    const { calls, tool: bash } = createSubagentHarness(
-      () => ({ success: true, output: "should not run", exit_code: 0 }),
-      "ses_parent_xyz",
-      {
-        sandbox: { profile: { head: "strict" } },
-        subc: { connection_file: "/run/subc-connection.json" },
-      } as PluginContext["config"],
-    );
-    await expect(
-      bash.execute(
-        { command: "pwd", escape_sandbox: "Check the fixture." },
-        createMockSdkContext({ sessionID: "escape-subagent" }),
-      ),
-    ).rejects.toThrow(
-      "Sandbox escape needs the person's approval, but this session can't show an approval card. The command did not run.",
-    );
-    expect(calls).toHaveLength(0);
-  });
+  for (const [label, parentID] of [
+    ["a plugin-hosted subagent", "ses_parent_xyz"],
+    ["an unknown session role", null],
+  ] as const) {
+    test(`${label} cannot file a sandbox escape card`, async () => {
+      _resetSubagentCacheForTest();
+      const { calls, tool: bash } = createSubagentHarness(
+        () => ({ success: true, output: "should not run", exit_code: 0 }),
+        parentID,
+        {
+          sandbox: { profile: { head: "strict" } },
+          subc: { connection_file: "/run/subc-connection.json" },
+        } as PluginContext["config"],
+      );
+      await expect(
+        bash.execute(
+          { command: "pwd", escape_sandbox: "Check the fixture." },
+          createMockSdkContext({ sessionID: "escape-subagent" }),
+        ),
+      ).rejects.toThrow(
+        "Sandbox escape needs the person's approval, but this session can't show an approval card. The command did not run.",
+      );
+      expect(calls).toHaveLength(0);
+    });
+  }
 
   test("subagent + background: true is honoured by default", async () => {
     _resetSubagentCacheForTest();

@@ -86,7 +86,7 @@ import {
   warmSessionDirectory,
 } from "./shared/session-directory.js";
 import { coerceAftStatus, formatStatusMarkdown, NOT_STARTED_STATUS_TEXT } from "./shared/status.js";
-import { resolveIsSubagent } from "./shared/subagent-detect.js";
+import { resolveSubagentStatus } from "./shared/subagent-detect.js";
 import { registerShutdownCleanup, schedulePassiveTimer } from "./shutdown-hooks.js";
 import { instrumentToolMap } from "./tool-perf.js";
 import { buildAftToolDefinitions, openCodeHashlineEffective } from "./tool-registration.js";
@@ -973,10 +973,11 @@ async function initializePluginForDirectory(input: Parameters<Plugin>[0]) {
       output.args = prepareOpenCodeArguments(toolInput.tool, output.args, {
         hashlineEffective: ctx.hashlineEffective,
         sandboxEscapeAvailable: localTool ? sandboxEscapeAvailable(ctx.config) : undefined,
-        sandboxEscapeWorker:
+        sandboxEscapeNoCard:
           localTool &&
           requestsSandboxEscape(toolInput.tool, output.args) &&
-          (await resolveIsSubagent(input.client, toolInput.sessionID, input.directory)),
+          (await resolveSubagentStatus(input.client, toolInput.sessionID, input.directory)) !==
+            false,
       });
     },
     "command.execute.before": async (

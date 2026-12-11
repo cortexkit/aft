@@ -318,11 +318,11 @@ pub fn decode_record(record: &Value) -> Result<Settlement, ConsentError> {
     match record.state.as_str() {
         "pending" => Ok(Settlement::Pending),
         "answered" => match record.answered_choice_id.as_deref() {
-            Some(RUN_ONCE) => Ok(Settlement::Allow {
+            Some(RUN_ONCE) if answered_by_person(&record) => Ok(Settlement::Allow {
                 scope: false,
                 by_user: true,
             }),
-            Some(DECLINE) => Ok(Settlement::Refused(
+            Some(RUN_ONCE | DECLINE) => Ok(Settlement::Refused(
                 aft_engine::sandbox_spawn::sandbox_escape::DECLINED_CODE.into(),
             )),
             _ => Err(super::malformed("the sandbox escape answer is unknown")),
@@ -334,6 +334,19 @@ pub fn decode_record(record: &Value) -> Result<Settlement, ConsentError> {
             aft_engine::sandbox_spawn::sandbox_escape::WITHDRAWN_CODE.into(),
         )),
         _ => Err(super::malformed("the sandbox escape state is unknown")),
+    }
+}
+
+fn answered_by_person(record: &RequesterRecord) -> bool {
+    match record.metadata.get("answered_by") {
+        Some(answerer) => answerer.as_str() == Some("user"),
+        // The requester record for a device answer can omit `answered_by`.
+        // A device ID only proves provenance when no explicit answerer contradicts it.
+        None => record
+            .metadata
+            .get("answered_device")
+            .and_then(Value::as_str)
+            .is_some_and(|device| !device.trim().is_empty()),
     }
 }
 

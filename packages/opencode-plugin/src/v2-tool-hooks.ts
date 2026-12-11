@@ -160,9 +160,9 @@ export function registerV2ToolHooks(
             event.input = prepareOpenCodeArguments(name, event.input, {
               hashlineEffective: runtime.hashlineEffective,
               sandboxEscapeAvailable: runtime.config && sandboxEscapeAvailable(runtime.config),
-              sandboxEscapeWorker:
+              sandboxEscapeNoCard:
                 requestsSandboxEscape(name, event.input) &&
-                (await resolveSubagentStatus(context, event.sessionID)) === true,
+                (await resolveSubagentStatus(context, event.sessionID)) !== false,
             });
           },
           // Reject before the host can strip unknown fields from the raw input.

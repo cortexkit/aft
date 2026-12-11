@@ -283,8 +283,17 @@ fn secret_bash_sandbox_escape_refuses_before_scope_or_execution() {
     let mut req = request("echo '{{ck-secret:test}}' > must-not-run");
     req.params["params"]["escape_sandbox"] = json!("Check the fixture.");
     let reply = with_vault(vault.clone(), || crate::commands::bash::handle(&req, &ctx));
-    assert_eq!(code(&reply), Some("secrets_sandbox_required"));
-    assert_eq!(reply.data["message"], "This command needs the strict sandbox because it uses a vault key, but a host-escalation request would bypass the strict sandbox. No command was started.");
+    let (expected_code, expected_message) = if cfg!(any(target_os = "macos", target_os = "linux")) {
+        (
+            "secrets_sandbox_required",
+            "This command needs the strict sandbox because it uses a vault key, but a host-escalation request would bypass the strict sandbox. No command was started.",
+        )
+    } else {
+        use aft_engine::sandbox_spawn::sandbox_escape::{UNAVAILABLE, UNAVAILABLE_CODE};
+        (UNAVAILABLE_CODE, UNAVAILABLE)
+    };
+    assert_eq!(code(&reply), Some(expected_code));
+    assert_eq!(reply.data["message"], expected_message);
     assert_eq!(vault.resolves.load(Ordering::SeqCst), 0);
     assert!(!root.path().join("must-not-run").exists());
     assert!(!storage.path().join("tasks").exists());

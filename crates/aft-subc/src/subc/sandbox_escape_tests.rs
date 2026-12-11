@@ -35,6 +35,86 @@ fn escape_worker(f: &Fixture) -> RouteIdentity {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn sandbox_escape_admission_returns_preflight_refusal_without_minting_a_grant() {
+    use aft_engine::test_bridge::bash_remote::EscalationGrantStoreTestExt as _;
+    use aft_engine::test_bridge::display_data::AppContextTestExt as _;
+
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    assert!(access_grants::alfonso_worker(&f.worker));
+    assert!(f
+        .worker
+        .scope
+        .as_ref()
+        .unwrap()
+        .attributes
+        .on_behalf_of_agent
+        .is_none());
+    f.ctx
+        .update_config(|config| config.sandbox.profile.worker = SandboxMode::Strict);
+    let (mut complete, _touch) = submit_scoped_bash(
+        &f,
+        &f.worker,
+        "worker-escape-without-card",
+        json!({"command":"true","escape_sandbox":"Check the fixture."}),
+    );
+    let done = tokio::time::timeout(Duration::from_secs(5), complete.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let response = done.response_for_test();
+    assert_eq!(response.data["code"], "sandbox_escape_refused");
+    assert_eq!(
+        response.data["message"],
+        aft_engine::sandbox_spawn::sandbox_escape::NO_CARD
+    );
+    assert!(response.data.get("sandbox_escape").is_none());
+    assert_eq!(f.ctx.escalation_grants().lock().len_for_test(), 0);
+    assert!(f.fake.calls("consent.request").is_empty());
+}
+
+#[test]
+fn sandbox_escape_decode_declines_run_once_without_person_provenance() {
+    let cases: Value =
+        serde_json::from_str(include_str!("fixtures/sandbox-escape-v1/cases.json")).unwrap();
+    let mut record = cases["report-execution"]["reply"]["result"].clone();
+    assert_eq!(
+        escape::decode_record(&record).unwrap(),
+        Settlement::Allow {
+            scope: false,
+            by_user: true
+        }
+    );
+    for answerer in [json!("head"), json!("automation"), Value::Null] {
+        record["answered_by"] = answerer;
+        assert_eq!(
+            escape::decode_record(&record).unwrap(),
+            Settlement::Refused("sandbox_escape_declined".into())
+        );
+    }
+    record.as_object_mut().unwrap().remove("answered_by");
+    record.as_object_mut().unwrap().remove("answered_device");
+    assert_eq!(
+        escape::decode_record(&record).unwrap(),
+        Settlement::Refused("sandbox_escape_declined".into())
+    );
+    record["answered_device"] = json!(" ");
+    assert_eq!(
+        escape::decode_record(&record).unwrap(),
+        Settlement::Refused("sandbox_escape_declined".into())
+    );
+    record["answered_by"] = json!("user");
+    assert_eq!(
+        escape::decode_record(&record).unwrap(),
+        Settlement::Allow {
+            scope: false,
+            by_user: true
+        }
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn sandbox_escape_worker_files_with_its_own_scope_and_runs_once_outside_the_sandbox() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     worker_escape(false).await;
@@ -237,6 +317,7 @@ fn answer(request: &Value, state: &str, choice: Option<&str>) -> Value {
     });
     if let Some(choice) = choice {
         answer["answered_choice_id"] = json!(choice);
+        answer["answered_device"] = json!("fixture-device");
     }
     answer
 }

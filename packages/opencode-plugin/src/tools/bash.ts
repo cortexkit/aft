@@ -433,7 +433,9 @@ export function createBashTool(
     },
     execute: async (args, context) => {
       if (args.escape_sandbox !== undefined) {
-        if (await resolveIsSubagent(ctx.client, context.sessionID, context.directory)) {
+        if (
+          (await resolveSubagentStatus(ctx.client, context.sessionID, context.directory)) !== false
+        ) {
           throw new Error(ESCAPE_SANDBOX_NO_CARD);
         }
         if (!escapeOffered || !sandboxEscapeAvailable(ctx.config)) {

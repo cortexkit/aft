@@ -219,7 +219,7 @@ struct EscalationGrant {
     digest: blake3::Hash,
     expires_at: Instant,
     consumed: bool,
-    approved_escape_card: bool,
+    escape_card: sandbox_escape::EscapeCardApproval,
     /// The grant was used up by a refused consume attempt, so its payload
     /// bundle was never handed to a task.
     refused: bool,
@@ -1034,7 +1034,7 @@ fn mint_host_escalation_grant_at(
         digest: prepared.0.digest,
         expires_at: now + ESCALATION_GRANT_TTL,
         consumed: false,
-        approved_escape_card: false,
+        escape_card: sandbox_escape::EscapeCardApproval::at_mint(),
         refused: false,
         payload_reclaimed: false,
         session_dir: prepared.0.paths.session_dir.clone(),
@@ -1068,7 +1068,7 @@ fn check_escalation_grant(
     let Some(grant) = store.grants.get_mut(&attempt.grant_id) else {
         return Err(EscalationRefusal::DigestMismatch);
     };
-    if worker_jail_active() && !grant.approved_escape_card {
+    if grant.escape_card.approval_missing() {
         return Err(EscalationRefusal::WrongPrincipal);
     }
     if grant.consumed {

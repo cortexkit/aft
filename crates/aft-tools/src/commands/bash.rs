@@ -432,7 +432,7 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
         .unwrap_or_else(|| default_workdir(ctx));
     crate::bash_background::enter_runon_phase("permission_preflight");
     let host_requested = params.escape_sandbox.is_some();
-    if host_requested && !crate::sandbox_spawn::principal_is_first_party(&principal) {
+    if host_requested && crate::sandbox_spawn::principal_requires_strict(&principal) {
         return Response::error(
             &req.id,
             "sandbox_escalation_denied",
@@ -3554,6 +3554,37 @@ mod tests {
         use aft_engine::test_bridge::display_data::AppContextTestExt as _;
         assert_eq!(ctx.escalation_grants().lock().len_for_test(), 2);
         crate::sandbox_spawn::clear_sandbox_spawn_test_seam(project.path());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn sandbox_escape_handler_refuses_a_first_party_mcp_harness_before_minting() {
+        use aft_engine::test_bridge::bash_remote::EscalationGrantStoreTestExt as _;
+        use aft_engine::test_bridge::display_data::AppContextTestExt as _;
+
+        let project = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let ctx = spawn_test_context(project.path(), storage.path());
+        ctx.update_config(|config| {
+            config.sandbox.profile.head = crate::config::SandboxMode::Strict
+        });
+        let mut request = spawn_test_request("mcp-escape", "true", false);
+        request.params["params"]["escape_sandbox"] = json!("Check the fixture.");
+        let principal = crate::sandbox_spawn::AuthenticatedPrincipal::RouteBind {
+            trust: crate::sandbox_spawn::PrincipalTrust::FirstParty,
+            route_channel: 4,
+            route_epoch: 2,
+            project_root: project.path().to_path_buf(),
+            harness: "mcp:test".into(),
+            session_id: "mcp-session".into(),
+            principal_id: Some("reserved:fixture".into()),
+        };
+        let response = crate::sandbox_spawn::with_authenticated_principal(principal, || {
+            handle(&request, &ctx)
+        });
+        assert_eq!(response.data["code"], "sandbox_escalation_denied");
+        assert!(response.data.get("sandbox_escape").is_none());
+        assert_eq!(ctx.escalation_grants().lock().len_for_test(), 0);
     }
 
     #[test]

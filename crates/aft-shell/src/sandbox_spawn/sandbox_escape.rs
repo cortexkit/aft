@@ -28,6 +28,29 @@ pub const APPROVAL_REQUIRED: &str = "Sandbox escape needs approval on an approvi
 pub const EXPIRES_IN_MS: u64 = 600_000;
 
 #[cfg(unix)]
+#[derive(Clone, Debug)]
+pub(super) struct EscapeCardApproval {
+    worker_minted: bool,
+    approved_escape_card: bool,
+}
+
+#[cfg(unix)]
+impl EscapeCardApproval {
+    pub(super) fn at_mint() -> Self {
+        Self {
+            worker_minted: super::worker_jail_active(),
+            approved_escape_card: false,
+        }
+    }
+
+    pub(super) fn approval_missing(&self) -> bool {
+        // A worker's grant keeps its approval requirement even if the spender
+        // is not jailed. A jailed spender also cannot use an ordinary grant.
+        (self.worker_minted || super::worker_jail_active()) && !self.approved_escape_card
+    }
+}
+
+#[cfg(unix)]
 pub fn retain_host_escalation_for_escape(
     ctx: &dyn super::SandboxHost,
     grant_id: &str,
@@ -49,7 +72,7 @@ pub fn retain_host_escalation_for_escape(
 pub fn approve_worker_grant(ctx: &dyn super::SandboxHost, grant_id: &str) {
     let mut store = ctx.escalation_grants().inner_lock();
     if let Some(grant) = store.grants.get_mut(grant_id) {
-        grant.approved_escape_card = true;
+        grant.escape_card.approved_escape_card = true;
     }
 }
 

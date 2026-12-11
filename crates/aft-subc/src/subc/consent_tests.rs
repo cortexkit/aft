@@ -495,11 +495,11 @@ impl FakeState {
     }
 
     fn sandbox_record(&self, id: &str, state: &str, choice: Option<&str>) -> Value {
-        let request = &self.sandbox_requests[id]["sandbox_escape"];
         let mut record = json!({
             "kind": "sandbox_escape",
             "state": state,
-            "sandbox_escape": request,
+            "sandbox_escape": self.sandbox_requests[id]["sandbox_escape"],
+            "answered_device": choice.map(|_| "fixture-device"),
         });
         if let Some(choice) = choice {
             record["answered_choice_id"] = json!(choice);

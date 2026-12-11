@@ -61,7 +61,7 @@ function bareToolName(toolName: string): string {
 export interface OpenCodeArgumentPreparation {
   hashlineEffective?: boolean;
   sandboxEscapeAvailable?: boolean;
-  sandboxEscapeWorker?: boolean;
+  sandboxEscapeNoCard?: boolean;
 }
 
 export function requestsSandboxEscape(toolName: string, args: unknown): boolean {
@@ -79,7 +79,7 @@ export function prepareOpenCodeArguments(
 ): Record<string, unknown> {
   const bare = bareToolName(toolName);
   if (requestsSandboxEscape(toolName, rawArguments)) {
-    if (preparation.sandboxEscapeWorker) throw new Error(ESCAPE_SANDBOX_NO_CARD);
+    if (preparation.sandboxEscapeNoCard) throw new Error(ESCAPE_SANDBOX_NO_CARD);
     if (preparation.sandboxEscapeAvailable === false) throw new Error(ESCAPE_SANDBOX_UNAVAILABLE);
   }
   if (bare === "edit" && preparation.hashlineEffective === true) {

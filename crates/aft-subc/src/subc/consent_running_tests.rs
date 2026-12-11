@@ -213,6 +213,7 @@ async fn codemode_scanner_escape(
             "state": state,
             "sandbox_escape": card["sandbox_escape"],
             "answered_choice_id": choice,
+            "answered_device": choice.map(|_| "fixture-device"),
         }),
     );
     controlled.changed.notify_waiters();

@@ -49,7 +49,7 @@ pub(crate) fn create(ctx: &dyn SandboxHost, ttl: Duration) -> (String, PathBuf) 
             digest: blake3::hash(b"unused payload"),
             expires_at: Instant::now() + ttl,
             consumed: false,
-            approved_escape_card: false,
+            escape_card: super::sandbox_escape::EscapeCardApproval::at_mint(),
             refused: false,
             payload_reclaimed: false,
             session_dir: path.join("nonexistent-session"),
