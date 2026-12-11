@@ -168,6 +168,7 @@ pub mod secret_proxy;
 pub mod semantic_status;
 pub mod shared_timer;
 pub mod shell_format;
+pub mod spend_usage;
 pub mod stage_timer;
 pub mod storage_path;
 pub mod subc_config;

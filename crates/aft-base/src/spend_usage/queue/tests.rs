@@ -1,0 +1,109 @@
+use super::*;
+use crate::spend_usage::{Owner, Provider, WorkClass};
+use serde_json::json;
+
+fn spend_usage_event() -> Event {
+    let endpoint = url::Url::parse("https://api.openai.com/v1/embeddings").unwrap();
+    let owner = Owner {
+        agent_id: Some("head-a".into()),
+        project_id: Some("project-b".into()),
+    };
+    let mut event = Provider::from_endpoint(
+        &endpoint,
+        "configured-model",
+        Some("key-entry"),
+        WorkClass::Embedding,
+    )
+    .unwrap()
+    .begin(owner)
+    .unwrap();
+    event.producer_ref = "aft:recorded-ref".into();
+    event.occurred_at_ms = 1767268928000;
+    event
+}
+
+#[test]
+fn spend_usage_wire_body_matches_golden_and_omits_unknown_quantity() {
+    let mut event = spend_usage_event();
+    event.measurements[0].quantity_units = Some(12);
+    event.measurements[0].quantity_exponent = Some(0);
+    assert_eq!(request_body(&event), br#"{"method":"spend.event.ingest","params":{"account_ref":"key-entry","charge_basis":"metered_api","measurements":[{"kind":"billed","quantity_exponent":0,"quantity_units":12,"role":"input","source":"provider","unit":"token"}],"model":"configured-model","occurred_at_ms":1767268928000,"owner":{"agent_id":"head-a","project_id":"project-b"},"producer":"aft","producer_ref":"aft:recorded-ref","provider":"openai","work_class":"embedding"}}"#);
+
+    event.measurements[0].quantity_units = None;
+    event.measurements[0].quantity_exponent = None;
+    event.owner = Owner::default();
+    event.account_ref = None;
+    let request: Value = serde_json::from_slice(&request_body(&event)).unwrap();
+    assert_eq!(
+        request["params"]["measurements"][0],
+        json!({
+            "kind": "billed", "role": "input", "source": "provider", "unit": "token",
+        })
+    );
+    assert!(request["params"].get("owner").is_none());
+    assert!(request["params"].get("account_ref").is_none());
+}
+
+#[test]
+fn spend_usage_queue_evicts_oldest_and_counts_failed_inflight_drop() {
+    let queue = Queue::new(2);
+    for id in ["first", "second", "third"] {
+        let mut event = spend_usage_event();
+        event.producer_ref = id.into();
+        queue.push(event);
+    }
+    assert_eq!(queue.dropped.load(Relaxed), 1);
+    let second = queue.pop().unwrap();
+    assert_eq!(second.producer_ref, "second");
+    let mut fourth = spend_usage_event();
+    fourth.producer_ref = "fourth".into();
+    queue.push(fourth);
+    queue.requeue(second);
+    assert_eq!(queue.dropped.load(Relaxed), 2);
+    assert_eq!(queue.pop().unwrap().producer_ref, "third");
+    assert_eq!(queue.pop().unwrap().producer_ref, "fourth");
+    assert!(queue.pop().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_usage_retry_preserves_bytes_and_waits_for_backoff() {
+    struct Stub(
+        tokio::sync::mpsc::UnboundedSender<(tokio::time::Instant, Vec<u8>)>,
+        bool,
+    );
+    impl Route for Stub {
+        async fn push(&mut self, body: Vec<u8>) -> Delivery {
+            self.0.send((tokio::time::Instant::now(), body)).unwrap();
+            if std::mem::replace(&mut self.1, true) {
+                Delivery::Sent
+            } else {
+                Delivery::Retry
+            }
+        }
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let queue = Arc::new(Queue::new(2));
+    queue.push(spend_usage_event());
+    let task = tokio::spawn(drive(queue.clone(), Stub(tx, false), INITIAL_BACKOFF));
+    let (first_at, first) = rx.recv().await.unwrap();
+    let (second_at, second) = rx.recv().await.unwrap();
+    assert_eq!(first, second);
+    assert_eq!(second_at - first_at, INITIAL_BACKOFF);
+    assert_eq!(queue.sent.load(Relaxed), 1);
+    assert_eq!(queue.failed.load(Relaxed), 1);
+    task.abort();
+}
+
+#[test]
+fn spend_usage_reply_recognizes_recorded_duplicate_and_quarantine() {
+    assert_eq!(classify_reply(br#"{"result":{"disposition":"recorded","event_id":"example-event","quarantine_evidence_written":0,"transitions_written":0,"waiting_for_target":false}}"#), Delivery::Sent);
+    assert_eq!(
+        classify_reply(br#"{"result":{"disposition":"exact_redelivery"}}"#),
+        Delivery::Sent
+    );
+    assert_eq!(
+        classify_reply(br#"{"result":{"disposition":"quarantined_redelivery"}}"#),
+        Delivery::Quarantined
+    );
+    assert_eq!(classify_reply(br#"{"result":{}}"#), Delivery::Retry);
+}
