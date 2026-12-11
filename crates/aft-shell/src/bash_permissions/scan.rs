@@ -1141,9 +1141,30 @@ fn scan_at_depth(
 
         for script in readable.delegated(node) {
             let local_project = local_project.filter(|_| !script.remote);
-            let cwd = code_cwd
-                .filter(|_| script.same_directory)
-                .map(Path::to_owned);
+            // A launcher that moves to a folder (`env -C`, `sudo -D`) runs
+            // the code there, so the nested scan starts in it and checks it
+            // like any starting folder. One the scan can't place asks for
+            // the exact command, even when the code names no path.
+            let cwd = match &script.folder {
+                None => code_cwd
+                    .filter(|_| script.same_directory)
+                    .map(Path::to_owned),
+                Some(folder) => {
+                    let place = match folder {
+                        super::indirect::Folder::Literal(text) => {
+                            match literal_path_target(text, code_cwd) {
+                                PathArgTarget::Path(path) => Some(path),
+                                _ => None,
+                            }
+                        }
+                        super::indirect::Folder::Unknown => None,
+                    };
+                    if place.is_none() && local_project.is_some() {
+                        unknown_cwd = true;
+                    }
+                    place
+                }
+            };
             let nested_syntax = script.syntax.unwrap_or(syntax);
             // A launcher that runs a program file finds it through `PATH`
             // whatever builtins Bun Shell has, so its target gets the Bash

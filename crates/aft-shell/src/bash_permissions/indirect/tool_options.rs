@@ -23,9 +23,9 @@ pub(super) enum Model {
 impl Model {
     pub(super) fn for_name(name: &str) -> Option<Self> {
         Some(match name {
-            "doas" | "su" | "runuser" | "pkexec" | "unshare" | "nsenter" | "ionice" | "chrt"
-            | "taskset" | "prlimit" | "setpriv" | "systemd-run" | "caffeinate" | "arch"
-            | "sandbox-exec" | "strace" | "ltrace" | "valgrind" | "gdb" | "xvfb-run"
+            "doas" | "su" | "runuser" | "pkexec" | "unshare" | "nsenter" | "bwrap" | "ionice"
+            | "chrt" | "taskset" | "prlimit" | "setpriv" | "systemd-run" | "caffeinate"
+            | "arch" | "sandbox-exec" | "strace" | "ltrace" | "valgrind" | "gdb" | "xvfb-run"
             | "dbus-run-session" | "fakeroot" | "eatmydata" | "unbuffer" | "ssh-agent"
             | "script" | "expect" | "tmux" | "screen" | "at" | "entr" | "hyperfine"
             | "nix-shell" => Self::Opaque,

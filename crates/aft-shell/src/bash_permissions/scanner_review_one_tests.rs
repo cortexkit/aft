@@ -139,3 +139,42 @@ fn a_path_through_the_process_folder_asks_for_the_exact_command() {
     ];
     assert_rows(&rows, scan, unknown_cwd);
 }
+
+/// A launcher that moves to a folder runs its command there: the folder is
+/// checked like a starting folder, and one the scan can't place asks for the
+/// exact command even when the command names no path.
+#[test]
+fn a_launcher_that_changes_folder_reports_that_folder() {
+    let (_temp, project) = project();
+    let scan = |line: &str| super::scan::scan_with_project_root(line, &project, &project);
+    let rows = [
+        ("env", "env -C /usr git clean -fdx"),
+        ("env-long", "env --chdir=/usr git clean -fdx"),
+        ("env-make", "env -C /usr make"),
+        ("env-rm", "env -C /usr rm -rf lib"),
+        ("env-last", "env -C . -C /usr make"),
+        ("nice", "nice env -C /usr make"),
+        ("exec", "exec env -C /usr make"),
+        ("sudo", "sudo -D /usr make"),
+        ("sudo-long", "sudo --chdir=/usr make"),
+        ("sudo-root", "sudo -R /usr make"),
+        ("chroot", "chroot /usr make"),
+        ("chroot-reader", "chroot /usr cat /x"),
+        ("nice-chroot", "nice chroot /usr make"),
+    ];
+    assert_rows(&rows, scan, writes_usr);
+    let unknown = [
+        ("env", "env -C \"$X\" make"),
+        ("env-long", "env --chdir=\"$X\" make"),
+        ("sudo", "sudo -D \"$X\" make"),
+        ("nice", "nice env -C \"$X\" make"),
+    ];
+    assert_rows(&unknown, scan, unknown_cwd);
+    let unreadable = [("bwrap", "bwrap --bind / / --chdir /usr make")];
+    assert_rows(&unreadable, scan, super::redirect_args_tests::unreadable);
+    // A reader keeps the folder a read; a folder in the project asks nothing.
+    let reader = scan("env -C /usr cat f");
+    assert!(reads_usr_only(&reader), "{reader:?}");
+    let inside = [("dot", "env -C . make"), ("dot-rm", "env -C . rm f")];
+    assert_rows(&inside, scan, super::review_twenty_four_tests::reads_inside);
+}
