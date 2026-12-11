@@ -359,10 +359,6 @@ pub(super) fn insert_route_channel_with_actor(
     mut identity: RouteIdentity,
     ctx: Option<&AppContext>,
 ) {
-    if opens_meaning_root(&identity) {
-        crate::semantic_admission::note_opened(&identity.session, identity.root.as_path());
-        identity.1 = ctx.map(AppContext::track_meaning_opener);
-    }
     identity.2 = identity.scope.as_ref().and_then(|stamp| {
         stamp
             .project_id
@@ -370,6 +366,10 @@ pub(super) fn insert_route_channel_with_actor(
             .filter(|id| !id.is_empty())
             .map(|id| aft_base::spend_usage::track_project(identity.root.as_path(), id))
     });
+    if opens_meaning_root(&identity) {
+        crate::semantic_admission::note_opened(&identity.session, identity.root.as_path());
+        identity.1 = ctx.map(AppContext::track_meaning_opener);
+    }
     crate::late_result_bus::status::route_bound(
         Arc::as_ptr(&identity.0) as usize,
         &identity.session,

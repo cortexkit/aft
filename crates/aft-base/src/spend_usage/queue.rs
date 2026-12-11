@@ -2,13 +2,14 @@ use super::{Event, METHOD, MODULE_ID};
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Duration;
 use subc_client_rs::{CallError, CallOptions, ConsumerOptions, RouteHandle, SubcConsumer};
+use subc_protocol::error_codes;
 use subc_protocol::manifest::ProviderRole;
 use subc_protocol::{BindIdentity, RouteTarget};
 use tokio::sync::Notify;
@@ -137,16 +138,12 @@ pub(super) trait Route {
 }
 
 pub(super) async fn drive(queue: Arc<Queue>, route: impl Route, initial_backoff: Duration) {
-    tokio::select! {
-        () = queue.rollups() => {},
-        () = deliver(&queue, route, initial_backoff) => {},
-    }
-    // If admission is refused, stop pushing but retain bounded queue accounting.
-    queue.rollups().await;
+    tokio::join!(queue.rollups(), deliver(&queue, route, initial_backoff));
 }
 
 async fn deliver(queue: &Queue, mut route: impl Route, initial_backoff: Duration) {
     let mut backoff = initial_backoff;
+    let mut warned = HashSet::new();
     loop {
         let mut had_events = false;
         for _ in 0..BATCH_SIZE {
@@ -175,9 +172,10 @@ async fn deliver(queue: &Queue, mut route: impl Route, initial_backoff: Duration
                 }
                 Delivery::Refused(code) => {
                     queue.failed.fetch_add(1, Relaxed);
-                    queue.requeue(event);
-                    log::warn!("spend usage delivery stopped: Astrocyte refused AFT (code={code})");
-                    return;
+                    backoff = initial_backoff;
+                    if warned.insert(code.clone()) {
+                        log::warn!("spend usage report rejected by Astrocyte (code={code})");
+                    }
                 }
             }
         }
@@ -247,7 +245,7 @@ impl DaemonRoute {
                 },
             )
             .await
-            .map_err(classify_call_error)?;
+            .map_err(classify_route_open)?;
         Ok((consumer, route))
     }
 }
@@ -284,10 +282,20 @@ impl Route for DaemonRoute {
     }
 }
 
-fn classify_call_error(error: CallError) -> Delivery {
-    if let Some(refusal) = error.route_open_refusal() {
-        return classify_code(&refusal.code);
+fn classify_route_open(error: CallError) -> Delivery {
+    let body = error.route_open_refusal().or_else(|| match &error {
+        CallError::Module(body) => Some(body),
+        _ => None,
+    });
+    match body {
+        Some(body) if !error_codes::is_retryable_route_open(&body.code) => {
+            classify_code(&body.code)
+        }
+        _ => Delivery::Retry,
     }
+}
+
+fn classify_call_error(error: CallError) -> Delivery {
     match crate::protocol::preserve_module_call_error(error) {
         CallError::Module(body) => classify_code(&body.code),
         _ => Delivery::Retry,
@@ -296,7 +304,7 @@ fn classify_call_error(error: CallError) -> Delivery {
 
 fn classify_reply(reply: &[u8]) -> Delivery {
     let Ok(reply) = serde_json::from_slice::<Value>(reply) else {
-        return Delivery::Retry;
+        return Delivery::Refused("invalid_reply".into());
     };
     let result = reply.get("result").unwrap_or(&reply);
     if let Some(code) = result.pointer("/error/code").and_then(Value::as_str) {
@@ -305,16 +313,31 @@ fn classify_reply(reply: &[u8]) -> Delivery {
     match result.get("disposition").and_then(Value::as_str) {
         Some("recorded" | "exact_redelivery") => Delivery::Sent,
         Some("quarantined_redelivery") => Delivery::Quarantined,
-        _ => Delivery::Retry,
+        _ => Delivery::Refused("invalid_reply".into()),
     }
 }
 
 fn classify_code(code: &str) -> Delivery {
     match code {
-        "unauthorized" | "forbidden" | "caller_denied" | "caller_not_allowed" => {
+        error_codes::UNKNOWN_CHANNEL
+        | error_codes::STALE_ROUTE_EPOCH
+        | error_codes::ROUTE_BUSY
+        | error_codes::UNKNOWN_MODULE
+        | error_codes::MODULE_REMOVED
+        | error_codes::MODULE_RELOADING
+        | error_codes::MODULE_WARMING
+        | error_codes::TARGET_UNAVAILABLE
+        | error_codes::MODULE_TIMEOUT => Delivery::Retry,
+        // Peer messages are free-form; log only code-shaped identifiers.
+        code if !code.is_empty()
+            && code.len() <= 64
+            && code.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-')
+            }) =>
+        {
             Delivery::Refused(code.to_owned())
         }
-        _ => Delivery::Retry,
+        _ => Delivery::Refused("unknown_refusal".into()),
     }
 }
 
