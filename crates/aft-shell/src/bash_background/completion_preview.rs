@@ -98,6 +98,52 @@ pub(super) fn completion_note(metadata: &PersistedTask) -> Option<String> {
     note
 }
 
+impl BgCompletion {
+    pub(super) fn with_single_pre_dispatch_refusal(mut self, metadata: &PersistedTask) -> Self {
+        if self.status != BgTaskStatus::Failed
+            || self.output_incomplete
+            || !metadata.remote.as_ref().is_some_and(|remote| {
+                remote.explicit_runon && remote.job_id.is_none() && remote.terminal.is_none()
+            })
+        {
+            return self;
+        }
+        let Some(reason) = self
+            .status_reason
+            .as_deref()
+            .filter(|reason| !reason.is_empty())
+        else {
+            return self;
+        };
+
+        // A pre-dispatch failure can be in both the execution note and the
+        // status reason. Keep the first complete copy in the preview: some
+        // completion consumers display the preview without the status reason.
+        let text = &self.output_preview;
+        let mut copies = text.match_indices(reason).filter_map(|(start, _)| {
+            let end = start + reason.len();
+            let newline = text.as_bytes().get(end) == Some(&b'\n');
+            ((start == 0 || text.as_bytes()[start - 1] == b'\n') && (end == text.len() || newline))
+                .then_some((start, end + usize::from(newline)))
+        });
+        if copies.next().is_none() {
+            return self;
+        }
+        let mut preview = String::new();
+        let mut offset = 0;
+        for (start, end) in copies {
+            preview.push_str(&text[offset..start]);
+            offset = end;
+        }
+        if offset != 0 {
+            preview.push_str(&text[offset..]);
+            self.output_preview = preview;
+        }
+        self.status_reason = None;
+        self
+    }
+}
+
 /// Print what a remote run's report says about the workspace after the
 /// command's output, where a reader looks once the output ends.
 pub(super) fn append_remote_report(output: &mut String, metadata: &PersistedTask) {
