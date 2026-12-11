@@ -908,6 +908,14 @@ On macOS, `credentials`, `standard` and `strict` protect the credential files li
 
 **macOS setuid limitation:** Seatbelt refuses to execute setuid tools, including `/bin/ps` and `top`, even with an allow-default profile. `pgrep` and `pkill` work in sandboxed shells. Select `off` when a command genuinely needs `ps`; AFT does not add an unsandboxed-exec exception or copy platform binaries to evade this restriction.
 
+### Sandbox escape
+
+On macOS and Linux, a trusted local session with a command sandbox can use `bash`'s `escape_sandbox` argument to request that an exact command run outside the sandbox. AFT still checks the shell's ordinary permission asks first. If there is no matching saved approval, the person can approve the command once or decline it on a CortexKit approval card.
+
+When the card offers **Always allow these programs for this project**, that choice saves the resolved executable paths for the project and any registered worktrees selected on the card. A later escape in one of those sessions runs without a card only when AFT can verify every program in the command and all are still covered. Newly added or detached worktrees are not covered. The list is shared by the project's heads and workers; there is no setting for adding programs. Untrusted sessions, remote runs (`runon`), and sessions without a sandbox do not use the list.
+
+A command authorized by the list starts its output with `sandbox escape: ran outside the sandbox (programs allowed for this project)`. It keeps AFT's prepared environment, task limits, and output capture, but the approved programs and anything they start run without the OS sandbox. Saved program approvals appear in the Permissions page. Revoking one stops future matches that relied on it; it does not kill a running command or remove other approvals.
+
 ### Standard deny list (macOS)
 
 Read and write protection covers:

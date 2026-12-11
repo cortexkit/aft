@@ -36,7 +36,13 @@ pub(super) use grant::consume_host_escalation_grant_at;
 #[cfg(all(unix, test))]
 pub(super) use grant::mint_host_escalation_grant_at;
 #[cfg(unix)]
-pub use grant::{mint_host_escalation_grant, mint_host_escape_card};
+pub use grant::{mint_host_escalation_grant, mint_host_escape_card, EscapePayload};
+
+#[cfg(unix)]
+pub fn is_registered_worktree_of(root: &Path, worktree: &Path) -> bool {
+    super::host_lane_bounds::registered_worktrees(root)
+        .is_ok_and(|trees| trees.iter().any(|tree| tree == worktree))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

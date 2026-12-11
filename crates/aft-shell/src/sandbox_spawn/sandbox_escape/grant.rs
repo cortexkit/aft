@@ -1,5 +1,7 @@
 use super::super::*;
 use super::EscapeCardApproval;
+use crate::bash_background::persistence::{self, ResolvedTask};
+use crate::bash_permissions::host_lane_analyzer::Analysis;
 
 #[allow(clippy::too_many_arguments)]
 pub fn mint_host_escalation_grant(
@@ -73,65 +75,142 @@ pub(in crate::sandbox_spawn) fn mint_host_escalation_grant_at(
         &ChildEnvironment,
     ) -> Option<crate::bash_permissions::host_lane_analyzer::Analysis>,
 ) -> Result<String, String> {
-    let task = crate::bash_background::persistence::allocate_task_layout(storage_dir, session_id)
-        .map_err(|error| format!("failed to allocate escalation payload bundle: {error}"))?;
-    let environment = task_payload_environment(&task, environment);
+    let payload = EscapePayload::prepare(storage_dir, session_id, environment)?;
+    let analysis = analyze(payload.environment());
     let mut approval = EscapeCardApproval::at_mint();
-    let pin_prefix: Arc<str> = match analyze(&environment) {
-        Some(analysis) => {
-            approval.programs = Some(analysis.programs);
-            analysis.pin_prefix.into()
+    let pin_prefix = analysis.map_or_else(String::new, |analysis| {
+        approval.programs = Some(analysis.programs);
+        analysis.pin_prefix
+    });
+    payload.mint(
+        ctx, principal, command, root, cwd, shell_path, now, approval, pin_prefix,
+    )
+}
+
+/// Owns an unbound task layout and its final environment. If coverage fails,
+/// dropping the payload removes the layout without issuing a token.
+pub struct EscapePayload {
+    task: Option<ResolvedTask>,
+    environment: ChildEnvironment,
+}
+
+impl EscapePayload {
+    pub fn prepare(
+        storage_dir: &Path,
+        session_id: &str,
+        base: &ChildEnvironment,
+    ) -> Result<Self, String> {
+        let task = persistence::allocate_task_layout(storage_dir, session_id)
+            .map_err(|error| format!("failed to allocate escalation payload bundle: {error}"))?;
+        let environment = task_payload_environment(&task, base);
+        Ok(Self {
+            task: Some(task),
+            environment,
+        })
+    }
+
+    pub fn environment(&self) -> &ChildEnvironment {
+        &self.environment
+    }
+
+    /// The caller must hold the owning database lock from coverage through this
+    /// binding, so a revoke cannot commit between the check and mint.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mint_list_match(
+        self,
+        ctx: &dyn SandboxHost,
+        principal: &AuthenticatedPrincipal,
+        command: &[u8],
+        root: &Path,
+        cwd: &Path,
+        shell_path: &Path,
+        analysis: Analysis,
+    ) -> Result<String, String> {
+        let mut approval = EscapeCardApproval::at_mint();
+        approval.approved_escape_card = true;
+        let pin_prefix = crate::bash_background::escape_output::launch_prefix(analysis.pin_prefix);
+        self.mint(
+            ctx,
+            principal,
+            command,
+            root,
+            cwd,
+            shell_path,
+            Instant::now(),
+            approval,
+            pin_prefix,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mint(
+        mut self,
+        ctx: &dyn SandboxHost,
+        principal: &AuthenticatedPrincipal,
+        command: &[u8],
+        root: &Path,
+        cwd: &Path,
+        shell_path: &Path,
+        now: Instant,
+        approval: EscapeCardApproval,
+        pin_prefix: String,
+    ) -> Result<String, String> {
+        let task = self
+            .task
+            .as_ref()
+            .expect("an unbound escape owns its layout");
+        let prepared = materialize_payload(
+            ResolvedTask {
+                paths: task.paths.clone(),
+                dirs: task.dirs.clone(),
+            },
+            command,
+            pin_prefix.as_bytes(),
+            root,
+            cwd,
+            principal,
+            shell_path,
+            &self.environment,
+        )?;
+        let mut store = ctx.escalation_grants().inner_lock();
+        let grant_id = loop {
+            let mut random = [0_u8; 16];
+            getrandom::fill(&mut random)
+                .map_err(|error| format!("failed to mint sandbox escalation grant: {error}"))?;
+            let candidate = format!("esc_{}", hex_bytes(&random));
+            if !store.grants.contains_key(&candidate) {
+                break candidate;
+            }
+        };
+        let unclaimable = store.take_unclaimable_payloads(now);
+        let grant = EscalationGrant {
+            principal: principal.clone(),
+            root: root.to_path_buf(),
+            digest: prepared.0.digest,
+            expires_at: now + ESCALATION_GRANT_TTL,
+            consumed: false,
+            escape_card: approval,
+            refused: false,
+            payload_reclaimed: false,
+            session_dir: prepared.0.paths.session_dir.clone(),
+            task_id: prepared.0.paths.task_id.clone(),
+            provider_snapshot: None,
+            pin_prefix: pin_prefix.into(),
+        };
+        store.grants.insert(grant_id.clone(), grant);
+        self.task = None;
+        drop(store);
+        delete_unclaimable_payloads(unclaimable);
+        Ok(grant_id)
+    }
+}
+
+impl Drop for EscapePayload {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            let _ = persistence::delete_resolved_task(&task);
         }
-        None => "".into(),
-    };
-    let prepared = match materialize_payload(
-        crate::bash_background::persistence::ResolvedTask {
-            paths: task.paths.clone(),
-            dirs: task.dirs.clone(),
-        },
-        command,
-        pin_prefix.as_bytes(),
-        root,
-        cwd,
-        principal,
-        shell_path,
-        &environment,
-    ) {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            let _ = crate::bash_background::persistence::delete_resolved_task(&task);
-            return Err(error);
-        }
-    };
-    let mut store = ctx.escalation_grants().inner_lock();
-    let unclaimable = store.take_unclaimable_payloads(now);
-    let grant_id = loop {
-        let mut random = [0_u8; 16];
-        getrandom::fill(&mut random)
-            .map_err(|error| format!("failed to mint sandbox escalation grant: {error}"))?;
-        let candidate = format!("esc_{}", hex_bytes(&random));
-        if !store.grants.contains_key(&candidate) {
-            break candidate;
-        }
-    };
-    let grant = EscalationGrant {
-        principal: principal.clone(),
-        root: root.to_path_buf(),
-        digest: prepared.0.digest,
-        expires_at: now + ESCALATION_GRANT_TTL,
-        consumed: false,
-        escape_card: approval,
-        refused: false,
-        payload_reclaimed: false,
-        session_dir: prepared.0.paths.session_dir.clone(),
-        task_id: prepared.0.paths.task_id.clone(),
-        provider_snapshot: None,
-        pin_prefix,
-    };
-    store.grants.insert(grant_id.clone(), grant);
-    drop(store);
-    delete_unclaimable_payloads(unclaimable);
-    Ok(grant_id)
+    }
 }
 
 /// Validate one consume attempt and mark the grant used. A refusal that uses

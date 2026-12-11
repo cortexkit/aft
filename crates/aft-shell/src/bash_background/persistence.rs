@@ -3010,10 +3010,21 @@ pub fn replace_artifact_with_tail(
     if len <= retain_bytes {
         return Ok(0);
     }
-    let mut tail = source.read_range(len.saturating_sub(retain_bytes), retain_bytes)?;
+    // Keep the escape notice with the retained suffix in stdout or a PTY
+    // transcript. All other captures still retain just their tail.
+    let mut header = Vec::new();
+    if matches!(artifact, TaskArtifact::Stdout | TaskArtifact::Pty)
+        && retain_bytes >= super::escape_output::MAX_HEADER_BYTES
+    {
+        header = source.read_range(0, super::escape_output::MAX_HEADER_BYTES)?;
+        header.truncate(super::escape_output::header_len(&header));
+    }
+    let tail_bytes = retain_bytes - header.len() as u64;
+    let mut tail = source.read_range(len - tail_bytes, tail_bytes)?;
     align_tail_start(&mut tail);
+    header.extend(tail);
     let resolved = resolve_task_layout(&paths.session_dir, &paths.task_id)?;
-    let removed = len.saturating_sub(tail.len() as u64);
+    let removed = len.saturating_sub(header.len() as u64);
     // Readers paging through the capture need to know its front is gone.
     // Without the record they keep stale offsets, which is no reason to keep
     // the capture over its cap, so a failed record does not stop the cut.
@@ -3027,7 +3038,7 @@ pub fn replace_artifact_with_tail(
     randomized_atomic_replace(
         &resolved.dirs.io,
         &resolved.paths.artifact_name(artifact),
-        &tail,
+        &header,
     )?;
     Ok(removed)
 }

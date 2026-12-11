@@ -292,7 +292,7 @@ impl BgBuffer {
     pub(crate) fn read_tail_with_gaps(&self, max_bytes: usize) -> (String, bool, Vec<String>) {
         #[cfg(test)]
         bump_tail_read_count(self);
-        match self {
+        let (mut text, truncated, gaps) = match self {
             Self::Pipes { stdout, stderr } => read_two_file_tails(stdout, stderr, max_bytes),
             Self::Pty { combined } => match read_source_tail(combined, max_bytes) {
                 Ok((bytes, truncated)) => (
@@ -302,7 +302,25 @@ impl BgBuffer {
                 ),
                 Err(error) => (String::new(), false, vec![read_gap("pty", &error)]),
             },
+        };
+        if truncated && max_bytes > 0 && super::escape_output::header_len(text.as_bytes()) == 0 {
+            if let Ok(bytes) = self.read_stream_bytes(
+                StreamKind::Stdout,
+                0,
+                super::escape_output::MAX_HEADER_BYTES,
+            ) {
+                let len = super::escape_output::header_len(&bytes);
+                if len != 0 {
+                    let from = text.len().saturating_sub(max_bytes.saturating_sub(len));
+                    let from = crate::compress::generic::ceil_char_boundary(&text, from);
+                    text.replace_range(
+                        ..from,
+                        std::str::from_utf8(&bytes[..len]).expect("ASCII launch notice"),
+                    );
+                }
+            }
         }
+        (text, truncated, gaps)
     }
 
     pub fn read_combined_head_tail(

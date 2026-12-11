@@ -148,6 +148,9 @@ pub(super) fn spawn_pty_for_command(
     #[cfg(unix)]
     {
         let launch_gated = memory_monitor.is_some() || defer_bootstrap || scope.is_some();
+        // A host grant bound the canonical shell as well as its prefixed script.
+        // The gate and the direct PTY path must execute that same spelling.
+        let shell_path = spawn_plan.host_shell_path().unwrap_or(shell_path);
         let _ = shell_kind;
         let mut args = if let Some(prepared) = spawn_plan.prepared_task() {
             vec![

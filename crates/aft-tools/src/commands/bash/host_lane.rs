@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::path::Path;
 
@@ -7,25 +7,199 @@ use aft_engine::bash_permissions::host_lane_analyzer::{
 };
 use aft_engine::config_live::TierSource;
 
-use super::AppContext;
+use super::{AppContext, BashParams, Response};
 use crate::bash_background::BashShell;
 use crate::config_resolve::{ConfigMode, ConfigTier};
+use crate::sandbox_spawn::sandbox_escape::{self, EscapePayload};
+use crate::sandbox_spawn::{self, AuthenticatedPrincipal, ProviderApprovalSnapshot};
+use aft_engine::db::program_grants;
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn analyze_card(
+pub(super) fn prepare_environment(
     ctx: &AppContext,
-    root: &Path,
-    storage: &Path,
-    task_storage: &Path,
-    shell: BashShell,
-    shell_path: &Path,
     cwd: &Path,
-    command: &str,
+    storage: &Path,
+    input: &HashMap<String, String>,
+    worker: bool,
+) -> Result<ProviderApprovalSnapshot, String> {
+    let mut overrides = input.clone();
+    let (failure, preflight_layout) =
+        crate::shell_env_provider::host_preflight(ctx, cwd, &mut overrides);
+    if worker {
+        crate::agent_child_env::inject_worker_host_shims(storage, &mut overrides)?;
+    }
+    crate::agent_child_env::inject(ctx.config().as_ref(), storage, &mut overrides, None)?;
+    Ok(ProviderApprovalSnapshot {
+        input: input.clone(),
+        environment: sandbox_spawn::approved_payload_environment(&overrides, &std::env::temp_dir()),
+        failure,
+        preflight_layout,
+    })
+}
+
+pub(super) struct Escape<'a> {
+    pub ctx: &'a AppContext,
+    pub principal: &'a AuthenticatedPrincipal,
+    pub root: &'a Path,
+    pub storage: &'a Path,
+    pub task_storage: &'a Path,
+    pub shell: BashShell,
+    pub shell_spelling: &'a Path,
+    pub shell_path: &'a Path,
+    pub cwd: &'a Path,
+    pub command: &'a str,
+    pub session: &'a str,
+}
+
+impl Escape<'_> {
+    pub(super) fn mint_match(
+        &self,
+        snapshot: &ProviderApprovalSnapshot,
+    ) -> Result<Option<String>, String> {
+        let gate = self.ctx.grant_revoke_gate();
+        if !cfg!(any(target_os = "macos", target_os = "linux"))
+            || !gate.running()
+            || !self.can_analyze()
+        {
+            return Ok(None);
+        }
+        let Some(db) = self.ctx.db() else {
+            return Ok(None);
+        };
+        let payload =
+            EscapePayload::prepare(self.task_storage, self.session, &snapshot.environment)?;
+        let mut waited = false;
+        loop {
+            let Ok(conn) = db.lock() else {
+                return Ok(None);
+            };
+            if !program_grants::writable_store(&conn).unwrap_or(false) {
+                return Ok(None);
+            }
+            let Some(analysis) = self.analyze(&conn, payload.environment()) else {
+                return Ok(None);
+            };
+            let programs = analysis.programs.iter().cloned().collect::<Vec<_>>();
+            if !program_grants::covers(&conn, self.root, &programs, |root| {
+                sandbox_escape::is_registered_worktree_of(root, self.root)
+            })
+            .unwrap_or(false)
+            {
+                return Ok(None);
+            }
+            if gate.programs_ready() {
+                // Revoke and the binding use the same owning connection. This
+                // one launch remains authorized if a revoke commits afterwards.
+                return payload
+                    .mint_list_match(
+                        self.ctx,
+                        self.principal,
+                        self.command.as_bytes(),
+                        self.root,
+                        self.cwd,
+                        self.shell_path,
+                        analysis,
+                    )
+                    .map(Some);
+            }
+            drop(conn);
+            if waited || !gate.wait_for_drain(None) {
+                return Ok(None);
+            }
+            waited = true;
+            // The drain can revoke either the covering programs or filesystem
+            // grants used by analysis. Recheck both before binding this layout.
+        }
+    }
+
+    pub(super) fn file_card(
+        &self,
+        request_id: &str,
+        params: &BashParams,
+        snapshot: ProviderApprovalSnapshot,
+    ) -> Response {
+        let grant_id = match self.mint_card(&snapshot) {
+            Ok(id) => id,
+            Err(error) => return Response::error(request_id, "sandbox_escalation_denied", error),
+        };
+        if sandbox_escape::retain_host_escalation_for_escape(self.ctx, &grant_id).is_err() {
+            return Response::error(
+                request_id,
+                sandbox_escape::UNAVAILABLE_CODE,
+                sandbox_escape::UNAVAILABLE,
+            );
+        }
+        sandbox_spawn::save_provider_approval(self.ctx, &grant_id, snapshot);
+        let plan = sandbox_escape::EscapePlan {
+            grant_id,
+            command: params.command.clone(),
+            cwd: self.cwd.to_path_buf(),
+            shell: self.shell_path.to_path_buf(),
+            escapes_level: sandbox_spawn::effective_sandbox_mode(self.ctx, self.principal),
+            background: params.background || params.pty,
+            reason: params
+                .escape_sandbox
+                .clone()
+                .expect("only a fresh escape files a card"),
+        };
+        Response::error_with_data(
+            request_id,
+            sandbox_escape::REQUIRED_CODE,
+            sandbox_escape::APPROVAL_REQUIRED,
+            serde_json::json!({"sandbox_escape": plan}),
+        )
+    }
+
+    fn mint_card(&self, snapshot: &ProviderApprovalSnapshot) -> Result<String, String> {
+        sandbox_escape::mint_host_escape_card(
+            self.ctx,
+            self.principal,
+            self.command.as_bytes(),
+            self.root,
+            self.cwd,
+            self.shell_path,
+            &snapshot.environment,
+            self.task_storage,
+            self.session,
+            |environment| {
+                let db = self.ctx.db()?;
+                let conn = db.lock().ok()?;
+                self.analyze(&conn, environment)
+            },
+        )
+    }
+
+    fn can_analyze(&self) -> bool {
+        self.shell == BashShell::Bash
+            && self
+                .ctx
+                .config()
+                .project_root
+                .as_ref()
+                .is_some_and(|root| root.canonicalize().is_ok_and(|root| root == self.root))
+            && self
+                .shell_spelling
+                .canonicalize()
+                .is_ok_and(|shell| shell == self.shell_path)
+    }
+
+    fn analyze(
+        &self,
+        conn: &rusqlite::Connection,
+        environment: &BTreeMap<OsString, OsString>,
+    ) -> Option<Analysis> {
+        if !self.can_analyze() {
+            return None;
+        }
+        analyze_project(self, conn, environment)
+    }
+}
+
+fn analyze_project(
+    escape: &Escape<'_>,
+    conn: &rusqlite::Connection,
     env: &BTreeMap<OsString, OsString>,
 ) -> Option<Analysis> {
-    if shell != BashShell::Bash || ctx.config().project_root.is_none() {
-        return None;
-    }
+    let ctx = escape.ctx;
     let sources = ctx.config_live().sources()?;
     let sources = [&sources.user, &sources.project];
     let tiers = sources
@@ -50,25 +224,23 @@ pub(super) fn analyze_card(
         };
         current.extend(tier(source, text));
     }
-    let db = ctx.db()?;
-    let conn = db.lock().ok()?;
-    let task_roots = [task_storage.join("bash-tasks")];
+    let task_roots = [escape.task_storage.join("bash-tasks")];
     let daemon_connection = ctx.app().subc_connection_file();
     let config_mode = ConfigMode::from_daemon_connection(daemon_connection.as_deref());
     let analyze = |tiers| {
         analyze_for_project(
-            command,
-            shell,
-            shell_path,
-            cwd,
+            escape.command,
+            escape.shell,
+            escape.shell_spelling,
+            escape.cwd,
             env,
             ProjectInputs {
-                project_root: root,
+                project_root: escape.root,
                 tiers,
                 config_mode,
-                storage_root: storage,
+                storage_root: escape.storage,
                 task_roots: &task_roots,
-                db: &conn,
+                db: conn,
             },
         )
         .ok()
@@ -84,7 +256,7 @@ pub(super) fn analyze_card(
     {
         return None;
     }
-    Some(result)
+    escape.can_analyze().then_some(result)
 }
 
 fn tier(source: &TierSource, doc: Option<String>) -> Option<ConfigTier> {

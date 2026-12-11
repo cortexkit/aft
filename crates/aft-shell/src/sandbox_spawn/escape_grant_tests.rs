@@ -1,6 +1,9 @@
 use super::policy_fixture::SandboxFixture;
 use super::*;
 
+#[path = "list_launch_tests.rs"]
+mod list_launch_tests;
+
 #[test]
 fn sandbox_escape_grant_outlives_the_ordinary_host_prompt_window() {
     let fixture = tempfile::tempdir().unwrap();

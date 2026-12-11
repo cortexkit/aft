@@ -246,6 +246,49 @@ fn cap_preserving_pieces(
     rescue_failures: bool,
     completion_preview: bool,
 ) -> (PiecedText, bool) {
+    let header = super::escape_output::header_len(input.as_bytes());
+    if header != 0 && header < threshold {
+        // Set the per-launch line aside before the verdict and tail selectors
+        // spend the remaining budget. Preserve its source byte range, too.
+        let mut rest = PiecedText::default();
+        rest.copy(input, header..input.len());
+        let (body, truncated) = cap_body_pieces(
+            &rest.text,
+            threshold - header,
+            keep_head.saturating_sub(header),
+            keep_tail,
+            marker,
+            final_lines,
+            rescue_failures,
+            completion_preview,
+        );
+        let mut result = PiecedText::whole(&input[..header]);
+        result.append(body.through(&rest));
+        return (result, truncated);
+    }
+    cap_body_pieces(
+        input,
+        threshold,
+        keep_head,
+        keep_tail,
+        marker,
+        final_lines,
+        rescue_failures,
+        completion_preview,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cap_body_pieces(
+    input: &str,
+    threshold: usize,
+    keep_head: usize,
+    keep_tail: usize,
+    marker: Option<&str>,
+    final_lines: &[String],
+    rescue_failures: bool,
+    completion_preview: bool,
+) -> (PiecedText, bool) {
     cap_test_verdict(
         input,
         threshold,
