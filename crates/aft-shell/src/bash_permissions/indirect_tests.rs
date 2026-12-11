@@ -387,6 +387,8 @@ fn bun_argv_launcher_targets_reach_the_path_deny() {
         r#"bun exec '/usr/bin/env "PATH=./bin" ls -1'"#,
         "bun exec 'env PATH=./bin ls'",
         "PATH=./bin:$PATH; bun exec 'nohup ls'",
+        // `command` below a file-running launcher is not Bun Shell code.
+        "PATH=./bin:$PATH; bun exec 'env command ls'",
     ] {
         let asks = scan_with_project_root(command, cwd, cwd);
         assert!(

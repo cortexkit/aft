@@ -1066,11 +1066,13 @@ fn scan_at_depth(
             // A launcher that runs a program file finds it through `PATH`
             // whatever builtins Bun Shell has, so its target gets the Bash
             // and POSIX exemptions. Readability still follows the shell
-            // that parses the copy.
-            let nested_path_syntax = if script.runs_file && nested_syntax == ShellSyntax::Bun {
-                ShellSyntax::Posix
-            } else {
-                nested_syntax
+            // that parses the copy. A delegate that names no shell of its own
+            // keeps this scan's PATH rules, so code below a file-running
+            // launcher never gets Bun's exemptions back.
+            let nested_path_syntax = match script.syntax {
+                _ if script.runs_file && nested_syntax == ShellSyntax::Bun => ShellSyntax::Posix,
+                None => path_syntax,
+                Some(own) => own,
             };
             let nested = super::path_lookup::inheriting(path_changes.launch(node), || {
                 scan_at_depth(
