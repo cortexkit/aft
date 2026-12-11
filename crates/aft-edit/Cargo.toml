@@ -1,6 +1,6 @@
 [package]
 name = "aft-edit"
-version = "0.72.1"
+version = "0.73.0"
 edition = "2021"
 description = "File editing, formatting, and recovery for Agent Foundational Toolkit"
 license = "MIT"
@@ -14,10 +14,10 @@ test-support = ["aft-base/test-support", "aft-db/test-support", "aft-parse/test-
 test-hooks = []
 
 [dependencies]
-aft-base = { path = "../aft-base", version = "0.72.1" }
-aft-db = { path = "../aft-db", version = "0.72.1" }
-aft-parse = { path = "../aft-parse", version = "0.72.1" }
-aft-store = { path = "../aft-store", version = "0.72.1" }
+aft-base = { path = "../aft-base", version = "0.73.0" }
+aft-db = { path = "../aft-db", version = "0.73.0" }
+aft-parse = { path = "../aft-parse", version = "0.73.0" }
+aft-store = { path = "../aft-store", version = "0.73.0" }
 base64 = "0.22"
 blake3 = "1"
 content_inspector = "0.2.4"
@@ -54,9 +54,9 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
-aft-base = { path = "../aft-base", version = "0.72.1", features = ["test-support"] }
-aft-db = { path = "../aft-db", version = "0.72.1", features = ["test-support"] }
-aft-parse = { path = "../aft-parse", version = "0.72.1", features = ["test-support"] }
+aft-base = { path = "../aft-base", version = "0.73.0", features = ["test-support"] }
+aft-db = { path = "../aft-db", version = "0.73.0", features = ["test-support"] }
+aft-parse = { path = "../aft-parse", version = "0.73.0", features = ["test-support"] }
 cortexkit-role-agent-data = { version = "=0.4.2", features = ["test-vectors"] }
 filetime = "0.2"
 tempfile = "3"

@@ -140,18 +140,17 @@ pub fn finalize_response_with_bg_completions(
     allow_bg_completions: bool,
 ) {
     notices::deliver(response, None);
-    let (publish, counts) = finalize_prefix(
+    finalize_prefix(
         response,
         ctx,
         session_id,
         attach_command,
         allow_bg_completions,
     );
-    if response.data.get("text").is_some_and(Value::is_string) {
-        if let Some(line) = status_bar_line(ctx, publish, attach_command, session_id, counts) {
-            if let Some(Value::String(text)) = response.data.get_mut("text") {
-                append_trailing_line(text, &line);
-            }
+    let has_text = response.data.get("text").is_some_and(Value::is_string);
+    if let Some(line) = finalize_status(response, ctx, session_id, attach_command, has_text) {
+        if let Some(Value::String(text)) = response.data.get_mut("text") {
+            append_trailing_line(text, &line);
         }
     }
     cap_response_text(response, ctx, session_id, attach_command);
@@ -237,7 +236,7 @@ fn finalize_tool_response_text(
     agent_visible: bool,
     cap_text: bool,
 ) {
-    let (publish, counts) = finalize_prefix(
+    finalize_prefix(
         response,
         ctx,
         session_id,
@@ -247,7 +246,7 @@ fn finalize_tool_response_text(
     if agent_visible {
         append_cancelled_call_notices(response, text, ctx, session_id);
     }
-    if let Some(line) = status_bar_line(ctx, publish, attach_command, session_id, counts) {
+    if let Some(line) = finalize_status(response, ctx, session_id, attach_command, true) {
         append_trailing_line(text, &line);
     }
     if cap_text {
@@ -675,16 +674,6 @@ pub fn attach_bg_completions(
     }
 }
 
-fn aft_status_segment(counts: &crate::context::StatusBarCounts) -> String {
-    // Self-labeled per the fleet status-line format ruling (2026-08-17): the
-    // holder composes segments label-free and joins module boundaries with a
-    // bullet, so each publisher's text must carry its own leading label.
-    format!(
-        "AFT E{} W{} | T{}",
-        counts.errors, counts.warnings, counts.todos
-    )
-}
-
 /// Renders the agent-facing bar from the omission-preserving values. A category with no
 /// trustworthy value yet shows `?` (as the OpenCode footer does) rather than a clean `0`.
 /// The bar has no dead-code, unused-export or duplicate counts: those analyses run only
@@ -705,33 +694,13 @@ fn agent_status_bar(values: &crate::context::StatusBarCountValues) -> String {
     )
 }
 
-/// Outcome of offering this response's status to the fleet holder.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FleetStatusPublish {
-    /// The response opted out of status (cross-root indexed search), so no bar either.
-    Suppressed,
-    /// `reader_renders` is true only when a host plugin is actually reading this project's
-    /// fleet line for this session's harness, so the composed line replaces AFT's own bar.
-    Offered { reader_renders: bool },
-}
-
-/// Whether the holder's composed line reaches this session's agent. The only renderer of
-/// that line is Prefrontal's status stamper, an OpenCode plugin; a Pi, runner, or MCP
-/// session never sees it even when an OpenCode session reads the same project scope.
-fn fleet_reader_renders_bar(
-    harness: Option<&crate::harness::Harness>,
-    reader_present: bool,
-) -> bool {
-    matches!(harness, Some(crate::harness::Harness::Opencode)) && reader_present
-}
-
-/// Publish the fleet status segment and report whether a fleet reader replaces AFT's bar.
-fn publish_fleet_status(
+fn finalize_status(
     response: &mut Response,
     ctx: &AppContext,
     session_id: &str,
-    counts: &mut Option<crate::context::StatusBarCountValues>,
-) -> FleetStatusPublish {
+    attach_command: &str,
+    has_text: bool,
+) -> Option<String> {
     // Cross-root indexed searches suppress status. Remove the private marker so it cannot
     // appear in a response envelope.
     if response
@@ -740,75 +709,56 @@ fn publish_fleet_status(
         .and_then(|data| data.remove("_aft_suppress_status_bar"))
         .is_some()
     {
-        return FleetStatusPublish::Suppressed;
+        return None;
     }
 
-    let Some(client) = ctx.fleet_status_client() else {
-        return FleetStatusPublish::Offered {
-            reader_renders: false,
-        };
-    };
-    let config = ctx.config();
-    let Some(project_root) = config.project_root.as_deref() else {
-        return FleetStatusPublish::Offered {
-            reader_renders: false,
-        };
-    };
-    let harness = ctx.harness_opt();
-    let harness_label = harness
-        .as_ref()
-        .map(crate::harness::Harness::wire_label)
-        .unwrap_or_else(|| "unknown".to_string());
-    // The holder composes complete segments only: a partial set is published as quiet text.
-    let Some(values) = ctx.try_status_bar_count_values() else {
-        return FleetStatusPublish::Suppressed;
-    };
-    let aft_text = values
-        .legacy_projection()
-        .as_ref()
-        .map(aft_status_segment)
-        .unwrap_or_default();
-    client.publish(project_root, &harness_label, session_id, &aft_text);
-    *counts = Some(values);
-    FleetStatusPublish::Offered {
-        reader_renders: fleet_reader_renders_bar(
-            harness.as_ref(),
-            client.reader_present(project_root),
-        ),
+    let append_bar = has_text && !is_excluded_finalization_command(attach_command);
+    let update_runner = aft_base::runner_status_state::has_bound_session(session_id);
+    if !append_bar && !update_runner {
+        return None;
     }
+    // Sample once for both the tool result and the runner's bus status. If the
+    // counts are busy, leave the last status and the change gate untouched.
+    let values = ctx.try_status_bar_count_values()?;
+    if update_runner {
+        update_runner_status(session_id, &values);
+    }
+    if append_bar {
+        status_bar_line(ctx, session_id, &values)
+    } else {
+        None
+    }
+}
+
+fn update_runner_status(session_id: &str, values: &crate::context::StatusBarCountValues) {
+    // Runner status uses an empty segment when the counts are incomplete.
+    let text = values
+        .legacy_projection()
+        .map(|counts| {
+            format!(
+                "AFT E{} W{} | T{}",
+                counts.errors, counts.warnings, counts.todos
+            )
+        })
+        .unwrap_or_default();
+    aft_base::runner_status_state::publish(session_id, &text);
 }
 
 /// The status-bar line to append to agent-visible text, if any. Emitted only when the values
 /// changed since the last bar the agent was shown, so an unchanged bar costs no tokens and
-/// keeps prompt caches stable. While a fleet reader renders the bar the change gate is left
-/// untouched, so the bar reappears as soon as that reader goes away.
+/// keeps prompt caches stable.
 fn status_bar_line(
     ctx: &AppContext,
-    publish: FleetStatusPublish,
-    attach_command: &str,
     session_id: &str,
-    counts: Option<crate::context::StatusBarCountValues>,
+    values: &crate::context::StatusBarCountValues,
 ) -> Option<String> {
-    if is_excluded_finalization_command(attach_command) {
-        return None;
-    }
-    match publish {
-        FleetStatusPublish::Suppressed
-        | FleetStatusPublish::Offered {
-            reader_renders: true,
-        } => return None,
-        FleetStatusPublish::Offered {
-            reader_renders: false,
-        } => {}
-    }
-    let values = counts.or_else(|| ctx.try_status_bar_count_values())?;
     let nothing_known = [values.errors, values.warnings, values.todos]
         .iter()
         .all(Option::is_none);
-    if nothing_known || !ctx.should_emit_status_bar_for_session(session_id, &values) {
+    if nothing_known || !ctx.should_emit_status_bar_for_session(session_id, values) {
         return None;
     }
-    Some(agent_status_bar(&values))
+    Some(agent_status_bar(values))
 }
 
 fn finalize_prefix(
@@ -817,9 +767,6 @@ fn finalize_prefix(
     session_id: &str,
     attach_command: &str,
     allow_bg_completions: bool,
-) -> (
-    FleetStatusPublish,
-    Option<crate::context::StatusBarCountValues>,
 ) {
     acknowledge_terminal_bash_reply(response, ctx, session_id, attach_command);
     // Dispatch attaches these before tool text is rendered. Direct protocol
@@ -827,9 +774,6 @@ fn finalize_prefix(
     if allow_bg_completions {
         attach_bg_completions(response, ctx, session_id, attach_command);
     }
-    let mut counts = None;
-    let publish = publish_fleet_status(response, ctx, session_id, &mut counts);
-    (publish, counts)
 }
 
 /// The exclusive serialized size limit for a tool result.
@@ -850,12 +794,11 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        aft_status_segment, agent_status_bar, finalize_response_with_bg_completions,
-        finalize_tool_response, fleet_reader_renders_bar, PendingResponse, PendingResponses,
+        agent_status_bar, finalize_response_with_bg_completions, finalize_tool_response,
+        update_runner_status, PendingResponse, PendingResponses,
     };
     use crate::config::Config;
-    use crate::context::{AppContext, StatusBarCountValues, StatusBarCounts};
-    use crate::fleet_status::FleetStatusClient;
+    use crate::context::{AppContext, StatusBarCountValues};
     use crate::harness::Harness;
     use crate::parser::TreeSitterProvider;
     use crate::protocol::Response;
@@ -1004,16 +947,6 @@ mod tests {
     }
 
     #[test]
-    fn only_an_opencode_session_can_have_its_bar_rendered_by_a_fleet_reader() {
-        assert!(fleet_reader_renders_bar(Some(&Harness::Opencode), true));
-        assert!(!fleet_reader_renders_bar(Some(&Harness::Opencode), false));
-        for harness in [Harness::Pi, Harness::Runner] {
-            assert!(!fleet_reader_renders_bar(Some(&harness), true));
-        }
-        assert!(!fleet_reader_renders_bar(None, true));
-    }
-
-    #[test]
     fn agent_bar_marks_missing_categories_instead_of_zeroing_them() {
         let values = StatusBarCountValues {
             errors: None,
@@ -1108,21 +1041,24 @@ mod tests {
     }
 
     #[test]
-    fn fleet_and_agent_bar_share_one_count_sample() {
+    fn runner_status_and_agent_bar_share_one_count_sample() {
+        use aft_base::runner_status_state::{route_bound, route_unbound, segment_for_test};
+        const SESSION: &str = "response-finalize:runner-counts";
+        route_bound(1, SESSION);
         let ctx = standalone_ctx();
         ctx.update_status_bar_todos(Some(4));
-        let (client, mut wire_rx) = FleetStatusClient::dial_channel(1);
-        ctx.install_fleet_status_client(Some(client));
         aft_engine::test_bridge::display_data::context::STATUS_COUNT_PROBES
             .with(|count| count.set(0));
         let mut response = Response::success("counts", serde_json::json!({}));
         let mut text = "contents".to_string();
-        finalize_tool_response(&mut response, &mut text, &ctx, "counts", "read", false);
-        assert!(text.contains("[AFT"));
-        wire_rx
-            .try_recv()
-            .expect("fleet publication")
-            .complete_unavailable();
+        finalize_tool_response(&mut response, &mut text, &ctx, SESSION, "read", false);
+        let segment = segment_for_test(SESSION).expect("runner status segment");
+        route_unbound(1, SESSION);
+        assert_eq!(text, "contents\n\n[AFT E? W? | T4]");
+        assert_eq!(
+            segment.text, "",
+            "runner KV uses an empty segment for partial counts"
+        );
         assert_eq!(
             aft_engine::test_bridge::display_data::context::STATUS_COUNT_PROBES
                 .with(|count| count.get()),
@@ -1143,47 +1079,22 @@ mod tests {
     }
 
     #[test]
-    fn pre_discovery_publish_does_not_trip_the_holder_ownership_gate() {
-        let ctx = crate::test_context(
-            Box::new(TreeSitterProvider::new()),
-            Config {
-                project_root: Some(PathBuf::from("/tmp/project")),
-                ..Config::default()
+    fn runner_status_segment_bytes_are_self_labeled() {
+        use aft_base::runner_status_state::{route_bound, route_unbound, segment_for_test};
+        const SESSION: &str = "response-finalize:runner-segment";
+        route_bound(1, SESSION);
+        update_runner_status(
+            SESSION,
+            &StatusBarCountValues {
+                errors: Some(2),
+                warnings: Some(5),
+                todos: Some(8),
+                ..Default::default()
             },
         );
-        ctx.set_harness(Harness::Opencode);
-        ctx.update_status_bar_todos(Some(14));
-        let (client, mut wire_rx) = FleetStatusClient::dial_channel(1);
-        ctx.install_fleet_status_client(Some(client));
-        let mut response = Response::success("status", serde_json::json!({}));
-
-        finalize_response_with_bg_completions(&mut response, &ctx, "session-1", "echo", false);
-
-        assert!(response.data.get("status_bar").is_none());
-        let publish = wire_rx.try_recv().expect("single discovery publish");
-        assert_eq!(
-            publish.body()["text"],
-            "",
-            "missing diagnostics stay absent instead of being published as E0 W0"
-        );
-        assert!(
-            wire_rx.try_recv().is_err(),
-            "response published more than once"
-        );
-        publish.complete_unavailable();
-    }
-
-    #[test]
-    fn published_segment_bytes_are_self_labeled() {
-        let counts = StatusBarCounts {
-            errors: 2,
-            warnings: 5,
-            todos: 8,
-        };
-        assert_eq!(
-            format!("[{}]", aft_status_segment(&counts)),
-            "[AFT E2 W5 | T8]"
-        );
+        let segment = segment_for_test(SESSION).expect("runner status segment");
+        route_unbound(1, SESSION);
+        assert_eq!(segment.text, "AFT E2 W5 | T8");
     }
 
     #[test]
