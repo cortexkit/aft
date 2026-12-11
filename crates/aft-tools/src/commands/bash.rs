@@ -86,7 +86,7 @@ fn handle_with_preflight(
     req: &RawRequest,
     ctx: &AppContext,
     #[cfg(unix)] host_preflight: impl FnOnce(
-        &dyn crate::sandbox_spawn::SandboxHost,
+        &AppContext,
         &Path,
         &mut HashMap<String, String>,
     ) -> host_lane::ProviderPreflight,

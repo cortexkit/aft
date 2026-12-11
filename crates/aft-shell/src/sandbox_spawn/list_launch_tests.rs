@@ -24,23 +24,52 @@ fn launch(
     let launched = if pty {
         // The verified shell, not this caller-supplied spelling, must run.
         registry.spawn_pty_with_shell(
-            plan, command, BashShell::Bash, "/bin/sh".into(), session.into(), root.into(),
-            Default::default(), HardKill::Default, limit, root.into(), 4, false, true,
-            Some(root.into()), 24, 80,
+            plan,
+            command,
+            BashShell::Bash,
+            "/bin/sh".into(),
+            session.into(),
+            root.into(),
+            Default::default(),
+            HardKill::Default,
+            limit,
+            root.into(),
+            4,
+            false,
+            true,
+            Some(root.into()),
+            24,
+            80,
         )
     } else {
         let shell = plan.host_shell_path().unwrap().to_path_buf();
         registry.spawn_with_shell_in_slot(
-            plan, command, BashShell::Bash, shell, session.into(), root.into(),
-            Default::default(), HardKill::Default, limit, root.into(), TaskSlot::Foreground,
-            false, true, Some(root.into()),
+            plan,
+            command,
+            BashShell::Bash,
+            shell,
+            session.into(),
+            root.into(),
+            Default::default(),
+            HardKill::Default,
+            limit,
+            root.into(),
+            TaskSlot::Foreground,
+            false,
+            true,
+            Some(root.into()),
         )
-    }.unwrap();
+    }
+    .unwrap();
     assert_eq!(launched, task_id);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let snapshot = registry.status(&launched, session, None, None, 4096).unwrap();
-        if snapshot.exit_code.is_some() { return snapshot; }
+        let snapshot = registry
+            .status(&launched, session, None, None, 4096)
+            .unwrap();
+        if snapshot.exit_code.is_some() {
+            return snapshot;
+        }
         assert!(Instant::now() < deadline, "{command} did not exit");
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -177,7 +206,12 @@ fn sandbox_escape_list_launch_binds_pins_in_both_wrappers_and_ptys() {
 #[test]
 fn sandbox_escape_list_prefix_pins_in_posix_startup_and_fails_closed() {
     use crate::bash_background::persistence;
-    for (name, pty) in [("POSIXLY_CORRECT", false), ("POSIXLY_CORRECT", true), ("POSIX_PEDANTIC", false), ("POSIX_PEDANTIC", true)] {
+    for (name, pty) in [
+        ("POSIXLY_CORRECT", false),
+        ("POSIXLY_CORRECT", true),
+        ("POSIX_PEDANTIC", false),
+        ("POSIX_PEDANTIC", true),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let ctx = SandboxFixture::strict(root.clone());
@@ -188,7 +222,16 @@ fn sandbox_escape_list_prefix_pins_in_posix_startup_and_fails_closed() {
         let selected = root.join("fixture");
         script(&selected, "touch selected");
         let command = "fixture";
-        let pins = analyze(command, BashShell::Bash, &shell, &root, &environment, |_, _| Ok(())).unwrap().pin_prefix;
+        let pins = analyze(
+            command,
+            BashShell::Bash,
+            &shell,
+            &root,
+            &environment,
+            |_, _| Ok(()),
+        )
+        .unwrap()
+        .pin_prefix;
         std::fs::rename(&selected, root.join("saved")).unwrap();
         script(&selected, "printf '%s' decoy > ran");
         // Pin a missing file and keep its basename available via PATH. Build
@@ -199,8 +242,22 @@ fn sandbox_escape_list_prefix_pins_in_posix_startup_and_fails_closed() {
         environment.insert(name.into(), "1".into());
         for (prefix, expected) in [(pins, 127), ("builtin false || exit 126\n".into(), 126)] {
             let task = persistence::allocate_task_layout(&root, session).unwrap();
-            let payload = materialize_payload(task, command.as_bytes(), prefix.as_bytes(), &root, &root, &AuthenticatedPrincipal::FirstParty, &shell, &environment).unwrap();
-            let plan = SpawnPlan::Host { shell_path: shell.clone(), environment: environment.clone() }.with_prepared_task(payload);
+            let payload = materialize_payload(
+                task,
+                command.as_bytes(),
+                prefix.as_bytes(),
+                &root,
+                &root,
+                &AuthenticatedPrincipal::FirstParty,
+                &shell,
+                &environment,
+            )
+            .unwrap();
+            let plan = SpawnPlan::Host {
+                shell_path: shell.clone(),
+                environment: environment.clone(),
+            }
+            .with_prepared_task(payload);
             let snapshot = launch(&ctx, plan, command, &root, session, pty, Some(256));
             assert_eq!(snapshot.exit_code, Some(expected), "{name}, pty={pty}");
             assert!(!root.join("ran").exists(), "Bash searched PATH again");
@@ -224,8 +281,12 @@ fn sandbox_escape_list_probe_drop_leaves_provider_layout_to_card_grant() {
     environment.insert("PROVIDER_TEMP".into(), layout_path.as_os_str().into());
     let payload = sandbox_escape::EscapePayload::prepare(&root, session, &environment).unwrap();
     let task_dir = persistence::session_tasks_dir(&root, session);
-    let probe_dir = std::fs::read_dir(&task_dir).unwrap().filter_map(Result::ok)
-        .find(|entry| entry.file_type().unwrap().is_dir()).unwrap().path();
+    let probe_dir = std::fs::read_dir(&task_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|entry| entry.file_type().unwrap().is_dir())
+        .unwrap()
+        .path();
     assert!(probe_dir.exists());
     drop(payload);
     assert!(!probe_dir.exists());
@@ -233,21 +294,48 @@ fn sandbox_escape_list_probe_drop_leaves_provider_layout_to_card_grant() {
 
     let command = b"/bin/pwd";
     let grant_id = sandbox_escape::mint_host_escape_card(
-        &ctx, &principal, command, &root, &root, &shell, &environment, &root, session, |_| None,
-    ).unwrap();
-    save_provider_approval(&ctx, &grant_id, ProviderApprovalSnapshot {
-        input: Default::default(), environment: environment.clone(), failure: None, preflight_layout: Some(layout),
-    });
+        &ctx,
+        &principal,
+        command,
+        &root,
+        &root,
+        &shell,
+        &environment,
+        &root,
+        session,
+        |_| None,
+    )
+    .unwrap();
+    save_provider_approval(
+        &ctx,
+        &grant_id,
+        ProviderApprovalSnapshot {
+            input: Default::default(),
+            environment: environment.clone(),
+            failure: None,
+            preflight_layout: Some(layout),
+        },
+    );
     assert_eq!(weak.strong_count(), 1);
     assert!(layout_path.exists());
-    let task_id = ctx.escalation_grants().inner_lock().grants[&grant_id].task_id.clone();
+    let task_id = ctx.escalation_grants().inner_lock().grants[&grant_id]
+        .task_id
+        .clone();
     let task = persistence::resolve_uninitialized_task_layout(&task_dir, &task_id).unwrap();
     sandbox_escape::refuse_host_escape(&ctx, &grant_id);
     assert_eq!(weak.strong_count(), 0);
     assert!(!layout_path.exists());
     assert!(!task.paths.dir.exists());
     let attempt = HostEscalationAttempt {
-        grant_id, command: command.to_vec(), root: root.clone(), cwd: root, shell_path: shell, environment,
+        grant_id,
+        command: command.to_vec(),
+        root: root.clone(),
+        cwd: root,
+        shell_path: shell,
+        environment,
     };
-    assert!(matches!(consume_host_escalation_grant_at(&ctx, &principal, &attempt, Instant::now()), Err(EscalationRefusal::Consumed)));
+    assert!(matches!(
+        consume_host_escalation_grant_at(&ctx, &principal, &attempt, Instant::now()),
+        Err(EscalationRefusal::Consumed)
+    ));
 }

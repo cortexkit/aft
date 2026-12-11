@@ -25,7 +25,7 @@ pub(super) fn prepare_environment(
     storage: &Path,
     input: &HashMap<String, String>,
     worker: bool,
-    host_preflight: impl FnOnce(&dyn sandbox_spawn::SandboxHost, &Path, &mut HashMap<String, String>) -> ProviderPreflight,
+    host_preflight: impl FnOnce(&AppContext, &Path, &mut HashMap<String, String>) -> ProviderPreflight,
 ) -> Result<ProviderApprovalSnapshot, String> {
     let mut overrides = input.clone();
     let (failure, preflight_layout) = host_preflight(ctx, cwd, &mut overrides);
@@ -107,7 +107,10 @@ impl Escape<'_> {
                     .map(Some);
             }
             drop(conn);
-            if waited || !gate.wait_for_drain(aft_base::bounded_io::current().map(|budget| budget.deadline)) {
+            if waited
+                || !gate
+                    .wait_for_drain(aft_base::bounded_io::current().map(|budget| budget.deadline))
+            {
                 return Ok(None);
             }
             waited = true;
