@@ -75,14 +75,12 @@ fn an_outside_working_folder_is_written_unless_every_command_only_reads() {
         );
     }
 
-    for (command, operation) in [
-        ("git clean -fq", Write),
-        ("printf x | tee w", Write),
-        ("ls && true", Read),
-    ] {
+    for (command, operation) in [("git clean -fq", Write), ("ls && true", Read)] {
         let found = targets(command, project.path(), &usr);
         assert_eq!(found, [(usr.clone(), operation)], "{command}");
     }
+    let found = targets("printf x | tee w", project.path(), &usr);
+    assert_eq!(found, [(usr.clone(), Write), (usr.join("w"), Write)]);
 }
 
 #[test]
@@ -110,7 +108,19 @@ fn git_needs_write_access_to_an_outside_repository_even_for_reads() {
         ("git --git-dir '/usr' diff", usr.clone()),
         ("git > /dev/null --git-dir='/usr' show", usr.clone()),
         ("git --work-tree /usr status", usr.clone()),
-        ("git --work-tree=/usr status", usr),
+        ("git --work-tree=/usr status", usr.clone()),
+        ("git -C /usr log --oneline", usr.clone()),
+        ("git -C /usr branch --list 'x*'", usr.clone()),
+        ("git -C /usr branch -a", usr.clone()),
+        ("git -C /usr tag -l 'v*'", usr.clone()),
+        ("git -C /usr tag", usr.clone()),
+        ("git -C /usr remote -v", usr.clone()),
+        ("git -C /usr remote show -n origin", usr.clone()),
+        ("git -C /usr remote get-url origin", usr.clone()),
+        ("git -C /usr stash list", usr.clone()),
+        ("git -C /usr worktree list", usr.clone()),
+        ("git -C /usr config --list", usr.clone()),
+        ("git -C /usr config --get user.name", usr),
     ] {
         let found = targets(line, project.path(), project.path());
         assert!(found.contains(&(path, Write)), "{line}: {found:?}");
@@ -125,6 +135,48 @@ fn git_needs_write_access_to_an_outside_repository_even_for_reads() {
             "{line}"
         );
     }
+}
+
+#[test]
+fn tool_folder_options_and_outputs_keep_concrete_write_targets() {
+    let project = tempfile::tempdir().unwrap();
+    let usr = outside();
+    let mut failures = Vec::new();
+    for (command, suffix) in [
+        ("tar -xf a.tar -C /usr", ""),
+        ("tar -cf a.tar -C /usr f", ""),
+        ("tar -tf a.tar --directory=/usr", ""),
+        ("tar -cf /usr/aft-out.tar f", "aft-out.tar"),
+        ("git clone -q . /usr/aft-out", "aft-out"),
+        ("git init /usr/aft-out", "aft-out"),
+        ("git worktree add /usr/aft-out", "aft-out"),
+        ("git diff --output=/usr/aft-out", "aft-out"),
+        ("make -C /usr", ""),
+        ("ninja -C /usr", ""),
+        ("unzip a.zip -d /usr", ""),
+        ("cmake -S . -B /usr/aft-out", "aft-out"),
+        ("cmake -E copy f /usr/aft-out", "aft-out"),
+        ("pnpm -C /usr install", ""),
+        ("yarn --cwd /usr install", ""),
+        ("bun build f.ts --outdir /usr/aft-out", "aft-out"),
+        ("cargo build --target-dir /usr/aft-out", "aft-out"),
+        ("go build -o /usr/aft-out .", "aft-out"),
+        ("pip install -t /usr/aft-out x", "aft-out"),
+        ("python3 -m venv /usr/aft-out", "aft-out"),
+        ("rsync f /usr/aft-out", "aft-out"),
+        ("zip /usr/aft-out.zip f", "aft-out.zip"),
+        ("7z a /usr/aft-out.7z f", "aft-out.7z"),
+        ("curl -o /usr/aft-out https://example.com/f", "aft-out"),
+        ("printf x | tee /usr/aft-out", "aft-out"),
+        ("cc f.c -o /usr/aft-out", "aft-out"),
+    ] {
+        let found = targets(command, project.path(), project.path());
+        let path = usr.join(suffix);
+        if !found.contains(&(path.clone(), Write)) || found.contains(&(path, Read)) {
+            failures.push(format!("{command}: {found:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]

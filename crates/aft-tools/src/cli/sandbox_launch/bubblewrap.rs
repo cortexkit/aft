@@ -109,17 +109,28 @@ fn fallback_profile(
     mut profile: SandboxProfile,
     reason: Fallback,
 ) -> Result<(SandboxProfile, Vec<PathBuf>), SandboxLaunchError> {
+    let broad_writes = matches!(
+        profile.mode,
+        SandboxMode::Credentials | SandboxMode::Standard
+    );
     let mut mounts = profile.linux_mounts.take();
     if let Some(mounts) = &mut mounts {
         profile.write_deny.append(&mut mounts.fallback_write_deny);
+        if broad_writes {
+            // Standard carries configured read denies in the mount policy.
+            // Keep socket masks separate: Landlock cannot block a connection.
+            profile.read_deny.extend(
+                mounts
+                    .credential_masks
+                    .iter()
+                    .filter(|path| !landlock_backend::is_unix_socket(path))
+                    .cloned(),
+            );
+        }
     }
-    if matches!(
-        profile.mode,
-        SandboxMode::Credentials | SandboxMode::Standard
-    ) && profile.worker_gh_fence.is_some()
-    {
-        // Relaxed Landlock cannot hide the file the gh shim uses to tell worker
-        // shells from head shells.
+    if broad_writes && profile.worker_gh_fence.is_some() {
+        // The direct Landlock read split does not install the marker the gh
+        // shim uses to tell worker shells from head shells.
         profile.worker_gh_fence = Some(WorkerGhFence::Unenforced);
     }
     let profile = profile
@@ -180,6 +191,15 @@ fn hook_listing_roots(profile: &SandboxProfile, mounts: Option<&LinuxMountPolicy
 fn for_blocked_mount_layer(profile: &SandboxProfile, policy: &LinuxMountPolicy, reason: Fallback) {
     let mut unenforced = vec![reason.code().to_string()];
     for path in policy.credential_masks.iter().chain(&policy.read_masks) {
+        if matches!(
+            profile.mode,
+            SandboxMode::Credentials | SandboxMode::Standard
+        ) && profile.read_deny.contains(path)
+            && !landlock_backend::is_unix_socket(path)
+        {
+            // The direct Landlock report covers these read denies instead.
+            continue;
+        }
         unenforced.push(format!("mask:{}", path.display()));
     }
     let exact_write_denies = fallback_exact_write_denies(profile);
@@ -218,6 +238,13 @@ struct InnerProfile {
     unenforced: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     listing_dirs: Vec<PathBuf>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct InnerLaunch {
+    #[serde(flatten)]
+    inner: InnerProfile,
+    signals: handoff::PayloadSignals,
 }
 
 impl InnerProfile {
@@ -310,10 +337,7 @@ fn exec_bwrap(args: &LaunchArgs, mut profile: SandboxProfile) -> Result<(), Sand
         Snapshot::take(&profile, &executable).map_err(SandboxLaunchError::unavailable)?;
     let inner = prepare_inner(profile, &snapshot);
     let handoff = handoff::Handoff::new().map_err(unavailable)?;
-    let mut profile_fd = memfd(c"aft-bwrap-profile").map_err(unavailable)?;
-    serde_json::to_writer(&mut profile_fd, &inner)
-        .map_err(|error| SandboxLaunchError::unavailable(error.to_string()))?;
-    profile_fd.rewind().map_err(unavailable)?;
+    let profile_fd = write_inner_launch(inner, handoff.payload_signals())?;
 
     let mut command = bwrap_command(Path::new(BWRAP));
     let (_mount_args, _empty_files) = append_mounts(&mut command, snapshot).map_err(unavailable)?;
@@ -330,8 +354,19 @@ fn exec_bwrap(args: &LaunchArgs, mut profile: SandboxProfile) -> Result<(), Sand
         .arg(handoff::INNER_FD.to_string())
         .arg("--")
         .args(&args.command);
-    let status = handoff.supervise(&mut command)?;
-    handoff::exit_with_status(status)
+    handoff.supervise(&mut command)
+}
+
+fn write_inner_launch(
+    inner: InnerProfile,
+    signals: handoff::PayloadSignals,
+) -> Result<File, SandboxLaunchError> {
+    let unavailable = |error: io::Error| SandboxLaunchError::unavailable(error.to_string());
+    let mut fd = memfd(c"aft-bwrap-profile").map_err(unavailable)?;
+    serde_json::to_writer(&mut fd, &InnerLaunch { inner, signals })
+        .map_err(|error| SandboxLaunchError::unavailable(error.to_string()))?;
+    fd.rewind().map_err(unavailable)?;
+    Ok(fd)
 }
 
 fn append_mounts(command: &mut Command, snapshot: Snapshot) -> io::Result<(File, Vec<File>)> {
@@ -420,12 +455,14 @@ pub(super) fn apply_inner(args: &LaunchArgs) -> Result<(), SandboxLaunchError> {
         .ok_or_else(|| {
             SandboxLaunchError::unavailable("--bwrap-inner needs its setup descriptor")
         })?;
-    let inner: InnerProfile =
+    let InnerLaunch { inner, signals } =
         read_profile(fd).map_err(|error| SandboxLaunchError::unavailable(error.to_string()))?;
     let profile = &inner.profile;
-    let applied = landlock_backend::apply(profile, &inner.listing_dirs, &[]).map_err(|error| {
-        SandboxLaunchError::unavailable(format!("failed to apply Landlock ruleset: {error}"))
-    })?;
+    let applied = landlock_backend::apply_inside_bubblewrap(profile, &inner.listing_dirs).map_err(
+        |error| {
+            SandboxLaunchError::unavailable(format!("failed to apply Landlock ruleset: {error}"))
+        },
+    )?;
     verify_worker_gh_fence(profile)?;
     if profile.mode == SandboxMode::Strict {
         emit_linux_warning(profile, applied);
@@ -436,10 +473,17 @@ pub(super) fn apply_inner(args: &LaunchArgs) -> Result<(), SandboxLaunchError> {
         );
     }
     eprintln!("{}", inner.mount_report());
+    seal_failure_fd(failure_fd).map_err(SandboxLaunchError::unavailable)?;
+    // A terminal interrupt after acknowledgement is a payload exit, not a
+    // sandbox setup failure. Keep the ignores until setup has been reported.
     super::write_marker_fd(failure_fd, handoff::COMPLETE).map_err(|error| {
         SandboxLaunchError::unavailable(format!("cannot acknowledge bubblewrap setup: {error}"))
     })?;
-    seal_failure_fd(failure_fd).map_err(SandboxLaunchError::unavailable)
+    signals.restore().map_err(|error| {
+        SandboxLaunchError::unavailable(format!(
+            "cannot restore payload signal dispositions: {error}"
+        ))
+    })
 }
 
 pub(super) fn mark_inner_failure(fd: i32) -> io::Result<()> {

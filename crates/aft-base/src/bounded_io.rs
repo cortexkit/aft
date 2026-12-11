@@ -137,6 +137,8 @@ pub struct Budget {
     id: u64,
     disclosure_only: bool,
     pub deadline: Instant,
+    // Default I/O budgets can give back grammar preparation time; caller deadlines cannot.
+    excludes_grammar_preparation: bool,
     failure: Arc<Mutex<Option<Failure>>>,
     failed: Arc<AtomicBool>,
     walk_partial: Arc<AtomicBool>,
@@ -180,6 +182,7 @@ impl Budget {
     pub fn capped(&self, deadline: Instant) -> Self {
         let mut budget = self.clone();
         budget.deadline = budget.deadline.min(deadline);
+        budget.excludes_grammar_preparation = false;
         budget
     }
     pub(crate) fn deadline_before_reply(&self, margin: Duration) -> Instant {
@@ -194,6 +197,7 @@ impl Budget {
             id: NEXT_BUDGET.fetch_add(1, Ordering::Relaxed),
             disclosure_only: false,
             deadline: Instant::now() + duration,
+            excludes_grammar_preparation: false,
             failure: Arc::new(Mutex::new(None)),
             failed: Arc::new(AtomicBool::new(false)),
             walk_partial: Arc::new(AtomicBool::new(false)),
@@ -908,8 +912,62 @@ pub(crate) fn exclude_secret_approval_wait(elapsed: Duration) {
     });
 }
 pub fn enter_if_absent(duration: Duration) -> Scope {
-    let budget = current().unwrap_or_else(|| Budget::after(duration));
+    let budget = current().unwrap_or_else(|| {
+        let mut budget = Budget::after(duration);
+        budget.excludes_grammar_preparation = true;
+        budget
+    });
     Scope(CURRENT.with(|current| current.replace(Some(budget))))
+}
+
+/// A source read should spend its default filesystem budget on the source, not
+/// on loading its parser. Explicit I/O and work deadlines still apply.
+pub fn with_grammar_preparation<T>(path: &Path, prepare: impl FnOnce() -> T) -> io::Result<T> {
+    let started = Instant::now();
+    check_grammar_preparation_deadline(path, started, started)?;
+    let result = prepare();
+    let finished = Instant::now();
+    #[cfg(any(test, feature = "test-support"))]
+    let simulated = SIMULATED_GRAMMAR_PREPARATION.with(|time| time.replace(Duration::ZERO));
+    #[cfg(not(any(test, feature = "test-support")))]
+    let simulated = Duration::ZERO;
+    let elapsed = finished.duration_since(started) + simulated;
+    CURRENT.with(|current| {
+        if let Some(budget) = current.borrow_mut().as_mut() {
+            if budget.excludes_grammar_preparation {
+                budget.deadline += elapsed;
+            }
+        }
+    });
+    check_grammar_preparation_deadline(path, finished, finished + simulated)?;
+    Ok(result)
+}
+
+fn check_grammar_preparation_deadline(
+    path: &Path,
+    now: Instant,
+    work_now: Instant,
+) -> io::Result<()> {
+    if crate::work_deadline::current().is_some_and(|deadline| work_now >= deadline) {
+        return Err(content_open_timed_out(path));
+    }
+    check_request_deadline(path, now)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static SIMULATED_GRAMMAR_PREPARATION: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
+
+/// Simulate time passing inside a grammar load without making the test sleep.
+#[cfg(any(test, feature = "test-support"))]
+pub fn advance_grammar_preparation_for_test(elapsed: Duration) {
+    SIMULATED_GRAMMAR_PREPARATION.with(|time| time.set(time.get() + elapsed));
+    CURRENT.with(|current| {
+        if let Some(budget) = current.borrow_mut().as_mut() {
+            budget.deadline -= elapsed;
+        }
+    });
 }
 /// Scope for the path checks of a mutation the user asked for (delete, edit,
 /// write, ...). A helper that has not started yet has touched nothing, and a
@@ -1764,6 +1822,10 @@ fn run_with_timeout<T: Send + 'static>(
     probe: Option<Arc<Probe>>,
     work: impl FnOnce(PathBuf) -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
+    #[cfg(all(test, unix))]
+    let limiter = regression_tests::NEXT_CALL_LIMITER
+        .take()
+        .unwrap_or(limiter);
     let _reading = reading_path(path);
     if let Some(error) = prior_failure() {
         return Err(error);

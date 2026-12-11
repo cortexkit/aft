@@ -638,6 +638,32 @@ fn capture_applicability_walk_miss<T>(root: &Path, run: impl FnOnce() -> T) -> (
 }
 
 #[test]
+fn applicability_walk_reuses_snapshot_when_checkout_storage_is_prepared() {
+    let fixture = WatcherWalkFixture::new();
+    let before = fixture.walk();
+
+    let mut prepared = fixture.config.clone();
+    prepared.storage_dir = Some(fixture.root.join("prepared-storage"));
+    for epoch in 1..=5 {
+        prepared.cache_epoch = epoch;
+        let after = fixture
+            .cache
+            .walk(
+                &fixture.root,
+                &prepared,
+                Instant::now() + Duration::from_secs(10),
+                || Ok(scan(&fixture.root, &prepared)),
+            )
+            .unwrap();
+        assert_eq!(canonical(&after), canonical(&before));
+    }
+    let metrics = fixture.cache.metrics(&fixture.root);
+    assert_eq!(metrics.full_walks, 1);
+    assert_eq!(metrics.misses, 1);
+    assert_eq!(metrics.hits, 5);
+}
+
+#[test]
 fn applicability_walk_debug_names_checkout_config_and_watcher_causes() {
     let fixture = WatcherWalkFixture::new();
     let root = &fixture.root;
@@ -654,7 +680,8 @@ fn applicability_walk_debug_names_checkout_config_and_watcher_causes() {
     );
 
     let mut changed = fixture.config.clone();
-    changed.storage_dir = Some(root.join("different-storage"));
+    changed.disabled_lsp.insert("pyright".into());
+    changed.experimental_lsp_ty = true;
     let (_, cause, _) = capture_applicability_walk_miss(root, || {
         fixture
             .cache
@@ -666,9 +693,10 @@ fn applicability_walk_debug_names_checkout_config_and_watcher_causes() {
             )
             .unwrap()
     });
-    let printed_key = cause.strip_prefix("config_key_changed key=").unwrap();
-    assert_eq!(printed_key.len(), 16);
-    assert!(printed_key.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_eq!(
+        cause,
+        "config_key_changed fields=disabled_lsp,experimental_lsp_ty"
+    );
 
     fixture.batch(&[root.join("go.mod")], data_modify());
     let (_, cause, _) = capture_applicability_walk_miss(root, || fixture.walk());
@@ -676,6 +704,30 @@ fn applicability_walk_debug_names_checkout_config_and_watcher_causes() {
         cause,
         "watcher_event watcher_reason=marker_ignore_config_or_ts_install"
     );
+}
+
+#[test]
+fn applicability_walk_debug_distinguishes_eviction_from_config_change() {
+    let fixture = WatcherWalkFixture::new();
+    fixture.walk();
+
+    // Fill the cache with other keys while the first root is idle. Callers with
+    // exhausted deadlines reserve a key but never reach their filesystem walk.
+    let other_root = fixture.root.join("other-checkout");
+    for n in 0..MAX_CACHED_SNAPSHOTS {
+        let mut other = config(&other_root);
+        other.disabled_lsp.insert(format!("server-{n}"));
+        let result = fixture.cache.walk(&other_root, &other, Instant::now(), || {
+            panic!("a caller without a deadline budget must not scan")
+        });
+        assert!(matches!(
+            result,
+            Err(ApplicabilityResolutionError::RequestDeadline { .. })
+        ));
+    }
+
+    let (_, cause, _) = capture_applicability_walk_miss(&fixture.root, || fixture.walk());
+    assert_eq!(cause, "evicted");
 }
 
 #[test]
@@ -722,7 +774,7 @@ fn applicability_walk_debug_names_dependency_pruning_and_retry_causes() {
             )
             .unwrap_err()
     });
-    assert_eq!(cause, "unknown");
+    assert_eq!(cause, "snapshot_not_reusable");
     assert_eq!(entries, "5");
 
     let (_, cause, _) = capture_applicability_walk_miss(&root, || {

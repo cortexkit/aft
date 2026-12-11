@@ -150,8 +150,8 @@ use crate::semantic_index::{
 use crate::symbols::{Range, Symbol, SymbolKind};
 use checkout_gaps::CheckoutSemanticGaps;
 use extensions::try_read_with_budget;
-pub use first_text_wait::first_text_index_wait_needed;
 use first_text_wait::wait_for_first_text_index;
+pub use first_text_wait::{first_text_index_wait_needed, handle_first_index_search_deferred};
 #[cfg(test)]
 use path_lookup::with_watcher_live_for_test;
 use path_lookup::{disclose_excluded_test_match, path_lookup_paths};
@@ -381,83 +381,6 @@ impl extensions::ReadinessSource for RuntimeReadinessSource<'_> {
     fn bounded_first_search_wait(&self) -> extensions::ReadinessWait {
         wait_for_first_text_index(self.ctx)
     }
-}
-
-/// The cold-search continuation uses the existing pending-response transport,
-/// leaving the executor free to publish the index it is waiting for.
-/// Prepare a search that may wait for the initial index within the reply deadline.
-pub fn handle_first_index_search_deferred(
-    req: &RawRequest,
-    ctx: Arc<AppContext>,
-    force_restrict: bool,
-    reply_deadline: Instant,
-    wait_fields: Option<Arc<std::sync::Mutex<Option<String>>>>,
-) -> crate::response_finalize::DispatchOutcome {
-    use crate::response_finalize::{DispatchOutcome, PendingResponse};
-    let request = req.clone();
-    let cancellation = crate::executor::current_job_cancellation()
-        .unwrap_or_else(crate::executor::JobCancellation::new);
-    let worker_cancellation = cancellation.clone();
-    let timeout_cancellation = cancellation.clone();
-    let (tx, rx) = crate::response_finalize::pending_response_channel();
-    let admitted_config = ctx.config();
-    let grant_scope = crate::access_policy::current_scope();
-    let ask_route = crate::access_policy::current_ask_route();
-    let io_budget = Some(
-        crate::bounded_io::current()
-            .unwrap_or_else(|| {
-                crate::bounded_io::Budget::after(
-                    reply_deadline.saturating_duration_since(Instant::now()),
-                )
-            })
-            .capped(reply_deadline),
-    );
-    std::thread::spawn(move || {
-        let _io = crate::bounded_io::enter(io_budget);
-        let _ask_route = crate::access_policy::ask_route_guard(Some(ask_route));
-        let _grant_scope = crate::access_policy::scope_guard(grant_scope);
-        let _config_pin = ctx.pin_config_to(admitted_config);
-        let _cancellation = crate::executor::install_job_cancellation(worker_cancellation);
-        let _force_restrict = force_restrict.then(|| ctx.force_restrict_guard(&request.id));
-        let search_waits = waits::begin();
-        let response = if search_cancellation_requested() {
-            cancelled_search_response(&request)
-        } else {
-            handle_semantic_search(&request, &ctx)
-        };
-        if let (Some(fields), Some(waits)) = (wait_fields, search_waits.finish()) {
-            *fields
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(waits.render());
-        }
-        let _ = tx.send(crate::bounded_io::finish_response(response));
-    });
-    let terminal_id = req.id.clone();
-    let shutdown_id = req.id.clone();
-    DispatchOutcome::Deferred(
-        PendingResponse::from_receiver(
-            req.id.clone(),
-            req.session().to_string(),
-            req.command.clone(),
-            rx,
-            move |_, completion| match completion {
-                Ok(response) => Some(response),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    Some(cancelled_search_response_from_id(&terminal_id))
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) if Instant::now() >= reply_deadline => {
-                    timeout_cancellation.request_cancel();
-                    Some(cancelled_search_response_from_id(&terminal_id))
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            },
-        )
-        .with_cancellation(cancellation)
-        .with_shutdown(Box::new(move |_| {
-            cancelled_search_response_from_id(&shutdown_id)
-        }))
-        .with_poll_interval(Duration::from_millis(25)),
-    )
 }
 
 #[derive(Debug, Clone)]
@@ -8175,12 +8098,8 @@ fn rerank_semantic_candidates(results: &mut Vec<SemanticResult>, shape: &QuerySh
     }
 }
 
-#[derive(Clone, Copy)]
-enum SemanticKindPriorStrength {
-    NaturalLanguage,
-    Mixed,
-    Inert,
-}
+mod kind_priors;
+use kind_priors::{semantic_kind_multiplier, SemanticKindPriorStrength};
 
 fn semantic_kind_prior_strength(
     shape: &QueryShape,
@@ -8201,37 +8120,6 @@ fn semantic_rerank_tokens(query: &str, shape: &QueryShape) -> (Vec<String>, bool
         QueryKind::Mixed => (query_shape::extract_tokens(query, shape), true),
         QueryKind::NaturalLanguage => (query_shape::extract_explicit_code_tokens(query), true),
         QueryKind::Path | QueryKind::ErrorCode | QueryKind::Regex => (Vec::new(), false),
-    }
-}
-
-fn semantic_kind_multiplier(kind: &SymbolKind, strength: SemanticKindPriorStrength) -> f32 {
-    match strength {
-        SemanticKindPriorStrength::NaturalLanguage => match kind {
-            SymbolKind::Function
-            | SymbolKind::Kernel
-            | SymbolKind::Class
-            | SymbolKind::Method
-            | SymbolKind::Struct
-            | SymbolKind::Interface
-            | SymbolKind::Enum
-            | SymbolKind::TypeAlias => 1.08,
-            SymbolKind::Variable => 0.92,
-            SymbolKind::FileSummary => 0.80,
-            SymbolKind::Heading | SymbolKind::Macro => 1.0,
-        },
-        SemanticKindPriorStrength::Mixed => match kind {
-            SymbolKind::Function
-            | SymbolKind::Kernel
-            | SymbolKind::Class
-            | SymbolKind::Method
-            | SymbolKind::Struct
-            | SymbolKind::Interface
-            | SymbolKind::Enum
-            | SymbolKind::TypeAlias => 1.03,
-            SymbolKind::FileSummary => 0.90,
-            SymbolKind::Variable | SymbolKind::Heading | SymbolKind::Macro => 1.0,
-        },
-        SemanticKindPriorStrength::Inert => 1.0,
     }
 }
 

@@ -226,6 +226,33 @@ fn project_control_rollback_killed_and_timed_out_tasks_restore_before_reply() {
 }
 
 #[test]
+fn project_control_rollback_terminal_finisher_restores_with_publication_parked() {
+    let f = Fixture::new();
+    let control = f.project.join(".mcp.json");
+    fs::write(&control, "original").unwrap();
+    let id = f.start(
+        "printf changed > .mcp.json; while [ ! -f finish ]; do sleep 0.02; done",
+        SandboxMode::Strict,
+        true,
+        Duration::from_secs(60),
+    );
+    let task = f.registry.task_for_test(&id).unwrap();
+    let (observed, release) =
+        crate::bash_background::registry::test_support::ordering::pause_ordering_publication(&task);
+    fs::write(f.project.join("finish"), "").unwrap();
+    observed.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_eq!(fs::read_to_string(&control).unwrap(), "changed");
+
+    // The usual publisher has recorded the exit but has not started rollback.
+    // Exercise the alternate finisher without letting a status snapshot settle
+    // the rollback first, as the normal kill reply path would.
+    crate::bash_background::registry::test_support::finish_terminal_transition(&f.registry, &task)
+        .unwrap();
+    assert_eq!(fs::read_to_string(&control).unwrap(), "original");
+    release.send(()).unwrap();
+}
+
+#[test]
 fn project_control_rollback_refuses_incomplete_census_and_later_edit() {
     let f = Fixture::new();
     fs::write(f.project.join(".mcp.json"), "baseline").unwrap();

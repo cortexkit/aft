@@ -84,6 +84,48 @@ pub(super) fn log_management_refusal(
     );
 }
 
+fn metadata_catalog(
+    mut arguments: Value,
+    admission: &ManagementAdmission,
+    overrides: &tool_provider::text_overrides::Registry,
+) -> Result<Value, ErrorBody> {
+    let routing = if matches!(admission, ManagementAdmission::ProjectFree { .. }) {
+        let preset = arguments
+            .get("preset")
+            .and_then(Value::as_str)
+            .unwrap_or("head")
+            .to_owned();
+        Some(remote_policy::take_catalog_routing_params(
+            &mut arguments,
+            &preset,
+            None,
+        )?)
+    } else {
+        None
+    };
+    let (request, preset) = tool_provider::validate_catalog_request(arguments)?;
+    let selected = overrides.resolve(&request)?;
+    if let Some(params) = routing.filter(|_| preset == tool_provider::CatalogPreset::Worker) {
+        // The project-free preview checks the shape; the project route authorizes sibling paths.
+        remote_policy::decode_catalog_worker_routing(&params)?;
+        if let Some(paths) = params.get("allow_paths") {
+            access_grants::validate(paths, None, None)?;
+        }
+    }
+    tool_provider::catalog_for_route_with_override(
+        request,
+        preset,
+        &[],
+        false,
+        (false, false),
+        crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
+        false,
+        tool_provider::HeadSettings::from_config(&crate::config::Config::default()),
+        selected.as_ref(),
+    )
+    .map(|rendered| rendered.answer)
+}
+
 /// Metadata needs no project. Only rootless provider routes also retain the
 /// custodian feed; Occipital's explicit management route has no custody access.
 pub(super) async fn handle_metadata_route_request(
@@ -132,23 +174,7 @@ pub(super) async fn handle_metadata_route_request(
     let result = match operation.as_deref() {
         Some("role.describe") => Ok(tool_provider::describe_with_overrides(overrides)),
         Some("tool.views") => tool_views::answer(arguments),
-        Some("tool.catalog") => {
-            tool_provider::validate_catalog_request(arguments).and_then(|(request, preset)| {
-                let selected = overrides.resolve(&request)?;
-                tool_provider::catalog_for_route_with_override(
-                    request,
-                    preset,
-                    &[],
-                    false,
-                    (false, false),
-                    crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
-                    false,
-                    tool_provider::HeadSettings::from_config(&crate::config::Config::default()),
-                    selected.as_ref(),
-                )
-                .map(|rendered| rendered.answer)
-            })
-        }
+        Some("tool.catalog") => metadata_catalog(arguments, &identity.admission, overrides),
         _ => match &identity.admission {
             ManagementAdmission::ProjectFree {
                 workdir,
@@ -185,5 +211,222 @@ pub(super) async fn handle_metadata_route_request(
             .map_err(SubcError::FrameBuild)?;
             send_reliable_writer_frame(tx, metrics, response, "provider metadata").await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_support::{inspect_context, route_identity, test_ctx, test_root};
+    use super::*;
+
+    fn project_free_admission() -> ManagementAdmission {
+        ManagementAdmission::ProjectFree {
+            workdir: None,
+            legacy_root: None,
+            model_only: false,
+            held_updates: false,
+        }
+    }
+
+    async fn project_free_catalog(
+        arguments: Value,
+        app: &Arc<App>,
+        storage: &Path,
+    ) -> Result<Value, Value> {
+        let frame = Frame::build(
+            FrameType::Request,
+            control_flags(),
+            41,
+            1,
+            1,
+            serde_json::to_vec(&json!({"name":"tool.catalog","arguments":arguments})).unwrap(),
+        )
+        .unwrap();
+        let identity = ManagementIdentity {
+            admission: project_free_admission(),
+            ..Default::default()
+        };
+        let (tx, mut rx) = mpsc::channel(1);
+        handle_metadata_route_request(
+            &tx,
+            &frame,
+            &Arc::new(DispatchPathMetrics::new()),
+            &identity,
+            app,
+            storage,
+        )
+        .await
+        .unwrap();
+        drop(tx);
+        let response = rx.recv().await.expect("metadata route must reply");
+        let body = serde_json::from_slice(&response.body).unwrap();
+        match response.header.ty {
+            FrameType::Response => Ok(body),
+            FrameType::Error => Err(body),
+            other => panic!("unexpected reply type {other:?}"),
+        }
+    }
+
+    #[test]
+    fn project_free_catalog_refuses_allow_paths_without_resolving_them() {
+        use crate::policy_path::path_probe::{self, Kind};
+
+        let storage = tempfile::tempdir().unwrap();
+        let path = storage.path().join("missing-grant-target");
+        let body = json!({
+            "preset": "worker",
+            "params": {"allow_paths": [{"path": path, "mode": "read"}]}
+        });
+        let error = path_probe::capture(
+            |kind, path| {
+                assert_ne!(kind, Kind::Resolve, "unexpected resolution of {path:?}");
+            },
+            || metadata_catalog(body, &project_free_admission(), &Default::default()),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "plan_param_refused");
+        assert_eq!(error.message, "allow_paths[0]: head_policy_unknown");
+        assert_eq!(
+            error.detail,
+            Some(
+                json!({"param":"allow_paths", "index":0, "path":path, "reason":"head_policy_unknown"})
+            ),
+        );
+    }
+
+    #[tokio::test]
+    async fn head_plan_preflight_matches_the_model_only_catalog() {
+        let storage = tempfile::tempdir().unwrap();
+        let app = test_ctx().app();
+        let model = json!({"provider":"example","model":"example-model"});
+        for explicit_head in [true, false] {
+            let mut plain = json!({"params":{"model":model}});
+            let mut preflight = json!({"params":{
+                "behavior":"interactive", "model":model, "scope":"all", "tool_descs":"full",
+            }});
+            if explicit_head {
+                plain["preset"] = json!("head");
+                preflight["preset"] = json!("head");
+            }
+            let baseline = project_free_catalog(plain, &app, storage.path())
+                .await
+                .unwrap();
+            let answer = project_free_catalog(preflight.clone(), &app, storage.path())
+                .await
+                .unwrap();
+            assert!(answer == baseline, "routing hints changed the catalog");
+            preflight["params"]["host"] = json!("prefrontal");
+            preflight["params"]["mode"] = json!("ask");
+            let answer = project_free_catalog(preflight, &app, storage.path())
+                .await
+                .unwrap();
+            assert!(answer == baseline, "host or mode changed the catalog");
+        }
+        assert!(!storage.path().join("aft.db").exists());
+    }
+
+    #[tokio::test]
+    async fn unscoped_and_project_free_catalog_refuse_the_same_invalid_params() {
+        let (_dir, root) = test_root("catalog-parity");
+        let ctx = inspect_context(root.as_path());
+        let bind = route_identity(&root, "catalog-parity");
+        let storage = tempfile::tempdir().unwrap();
+        for (preset, field, value, reason) in [
+            (
+                "head",
+                "behavior",
+                json!("automatic"),
+                "unsupported behavior value \"automatic\"",
+            ),
+            (
+                "head",
+                "tool_descs",
+                json!(false),
+                "unsupported tool_descs value false",
+            ),
+            (
+                "reader",
+                "scope",
+                json!("all"),
+                "unsupported scope value \"all\"",
+            ),
+            ("head", "host", json!(""), "unsupported host value \"\""),
+            (
+                "head",
+                "mode",
+                json!("always"),
+                "unsupported mode value \"always\"",
+            ),
+            (
+                "head",
+                "not_a_key",
+                json!(true),
+                "unsupported catalog parameter",
+            ),
+        ] {
+            let body = json!({"preset":preset,"params":{field:value}});
+            let route_error = remote_policy::catalog(body.clone(), &bind, &ctx).unwrap_err();
+            let metadata_error = project_free_catalog(body, &ctx.app(), storage.path())
+                .await
+                .unwrap_err();
+            let expected = cortexkit_role_tool_provider::errors::invalid_request(
+                &format!("params.{field}"),
+                reason,
+            );
+            assert_eq!(metadata_error, serde_json::to_value(expected).unwrap());
+            assert_eq!(metadata_error, serde_json::to_value(route_error).unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_plan_policy_params_match_unscoped_routes_by_preset() {
+        let (_dir, root) = test_root("catalog-policy-parity");
+        let sibling = root.as_path().join("sibling");
+        std::fs::create_dir_all(sibling.join(".git")).unwrap();
+        let ctx = inspect_context(root.as_path());
+        let bind = route_identity(&root, "catalog-policy-parity");
+        let storage = tempfile::tempdir().unwrap();
+        let app = ctx.app();
+        for preset in ["head", "reader", "worker"] {
+            let baseline = project_free_catalog(json!({"preset":preset}), &app, storage.path())
+                .await
+                .unwrap();
+            for (field, value, worker_accepts) in [
+                ("remote_exec", json!({"enabled":true}), true),
+                ("remote_exec", json!({"enabled":"yes"}), false),
+                ("siblings", json!([sibling]), true),
+                ("siblings", json!(["relative"]), false),
+                ("allow_paths", json!([]), true),
+                (
+                    "allow_paths",
+                    json!([{ "path":sibling, "mode":"read" }]),
+                    false,
+                ),
+                ("allow_paths", json!(true), false),
+                ("confine", json!("root"), false),
+                ("confine", json!(true), false),
+            ] {
+                let body = json!({"preset":preset,"params":{field:value}});
+                let route = remote_policy::catalog(body.clone(), &bind, &ctx)
+                    .map_err(|error| serde_json::to_value(error).unwrap());
+                let metadata = project_free_catalog(body.clone(), &app, storage.path()).await;
+                assert_eq!(metadata.as_ref().err(), route.as_ref().err(), "{body}");
+                assert_eq!(
+                    metadata.is_ok(),
+                    preset == "worker" && worker_accepts,
+                    "{body}"
+                );
+                if let Ok(answer) = metadata {
+                    assert_eq!(answer, baseline, "{body}");
+                }
+            }
+        }
+
+        let missing = root.as_path().join("missing");
+        let body = json!({"preset":"worker","params":{"siblings":[missing]}});
+        assert!(remote_policy::catalog(body.clone(), &bind, &ctx).is_err());
+        assert!(project_free_catalog(body, &app, storage.path())
+            .await
+            .is_ok());
     }
 }

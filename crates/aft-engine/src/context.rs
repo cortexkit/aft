@@ -188,10 +188,7 @@ use crate::bash_background::{BgCompletion, BgTaskHealthCounts, BgTaskRegistry};
 use crate::checkpoint::CheckpointStore;
 use crate::config::Config;
 use crate::harness::Harness;
-use crate::inspect::{
-    InspectCategory, InspectManager, InspectSnapshot, Tier2ExternalGates, Tier2RefreshScheduler,
-    Tier2TriggerReason,
-};
+use crate::inspect::{InspectCategory, InspectManager, Tier2RefreshScheduler, Tier2TriggerReason};
 use crate::language::LanguageProvider;
 use crate::lsp::manager::{LspManager, StaleDiagnosticsMark};
 use crate::lsp::registry::is_config_file_path_with_custom;
@@ -211,6 +208,7 @@ pub mod external_checkouts;
 #[path = "context_index_host.rs"]
 mod index_host;
 mod status_debounce;
+mod todo_refresh;
 use status_debounce::status_debounce_sender;
 
 pub type Executor = crate::executor::Executor<AppContext>;
@@ -2601,9 +2599,6 @@ pub struct AppContext {
     progress_sender: SharedProgressSender,
     status_emitter: StatusEmitter,
     meaning_openers: Arc<AtomicUsize>,
-    /// Present only for daemon-bound actors. Standalone NDJSON contexts never
-    /// acquire a status-holder transport and therefore keep the solo bar path.
-    fleet_status_client: RwLock<Option<crate::fleet_status::FleetStatusClient>>,
     /// Temporary state used to avoid repeatedly emitting the legacy status-bar
     /// response fields. It is no longer needed once those fields are removed.
     status_bar_last_emitted: StatusBarEmission,
@@ -3059,7 +3054,6 @@ impl AppContext {
             progress_sender: Arc::clone(&progress_sender),
             status_emitter,
             meaning_openers: Default::default(),
-            fleet_status_client: RwLock::new(None),
             status_bar_last_emitted: StatusBarEmission::default(),
             status_bar_cached: RwLock::new(StatusBarCache::default()),
             repeat_breaker: crate::repeat_state::RepeatBreaker::default(),
@@ -3854,23 +3848,6 @@ impl AppContext {
 
     pub fn status_emitter(&self) -> &StatusEmitter {
         &self.status_emitter
-    }
-
-    pub fn install_fleet_status_client(
-        &self,
-        client: Option<crate::fleet_status::FleetStatusClient>,
-    ) {
-        *self
-            .fleet_status_client
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = client;
-    }
-
-    pub fn fleet_status_client(&self) -> Option<crate::fleet_status::FleetStatusClient> {
-        self.fleet_status_client
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
     }
 
     /// Get a clone of the current progress sender for use from background
@@ -6635,51 +6612,6 @@ impl AppContext {
         self.tick_tier2_refresh_scheduler_at(Instant::now(), changed_path_count)
     }
 
-    #[doc(hidden)]
-    pub fn tick_tier2_refresh_scheduler_at(
-        &self,
-        now: Instant,
-        changed_path_count: usize,
-    ) -> Option<Tier2TriggerReason> {
-        let manager = self.inspect_manager();
-        let can_write = self.inspect_writer()
-            && self.heavy_root_work_allowed()
-            && manager.automatic_tier2_refresh_allowed();
-        let in_flight = manager.tier2_any_in_flight();
-        let gates = Tier2ExternalGates {
-            semantic_cold_seed_active: self.semantic_cold_seed_active(),
-        };
-        let mut scheduler = self.tier2_refresh_scheduler.lock();
-        let decision =
-            scheduler.tick_with_gates(now, changed_path_count, can_write, in_flight, gates);
-        // A deadline the scheduler works out and then does not honour is
-        // invisible otherwise. Name the predicate that held it, once per
-        // overdue stretch.
-        let overdue_block = if decision.is_none() {
-            scheduler.take_overdue_dispatch_block(now, can_write, in_flight, gates)
-        } else {
-            None
-        };
-        drop(scheduler);
-
-        if let Some(block) = overdue_block {
-            crate::slog_info!(
-                "todos refresh deadline passed without dispatch: blocked_by={}, pending_paths={}",
-                block.as_str(),
-                self.pending_tier2_paths
-                    .try_lock()
-                    .map(|paths| paths.len().to_string())
-                    .unwrap_or_else(|| "busy".to_string())
-            );
-        }
-
-        if let Some(reason) = decision {
-            self.start_tier2_refresh(reason, manager);
-        }
-
-        decision
-    }
-
     /// True when the refresh this root's scheduler has already promised is
     /// due and no external gate is holding it back.
     ///
@@ -6696,6 +6628,7 @@ impl AppContext {
             || self.try_heavy_root_work_allowed() != Some(true)
             || !self.inspect_manager.automatic_tier2_refresh_enabled()
             || self.semantic_cold_seed_active()
+            || !todo_refresh::enabled(&self.config())
         {
             return false;
         }
@@ -6734,60 +6667,6 @@ impl AppContext {
     #[doc(hidden)]
     pub fn tier2_pull_demand_pending(&self) -> bool {
         self.tier2_refresh_scheduler.lock().pull_demand_pending()
-    }
-
-    /// Refresh the status bar's TODO count, which only an explicit
-    /// `aft_inspect` would otherwise compute. This is the only analysis the
-    /// scheduler runs: dead code, unused exports, duplicates, cycles and
-    /// complexity cost seconds and hundreds of MB on a large repository, so
-    /// they run only when an agent asks for them. The completion is drained
-    /// with the other inspect completions, which refreshes the bar.
-    fn start_tier2_refresh(&self, reason: Tier2TriggerReason, manager: Arc<InspectManager>) {
-        let generation = self.configure_generation();
-        let Some(snapshot) = self.tier2_refresh_snapshot().filter(|snapshot| {
-            let inspect = &snapshot.config.inspect;
-            inspect.enabled
-                && inspect.category_enabled(InspectCategory::Todos)
-                && self.inspect_writer()
-                && self.heavy_root_work_allowed()
-                && manager.automatic_tier2_refresh_allowed()
-                // An unbound root does no work, not even listing its files.
-                && self.run_if_subc_bound_generation(generation, || ()).is_some()
-        }) else {
-            return;
-        };
-        // The scope list may walk the repository, so it is built before
-        // admission, which holds the lifecycle lock that unbinding waits on.
-        let inventory = crate::inspect::inventory::for_background_job(&snapshot.project_root);
-        let _ = self.run_if_subc_bound_generation(generation, || {
-            let _inventory = inventory.install();
-            let scope = crate::inspect::JobScope::for_project(snapshot.project_root.clone());
-            match manager.submit_background(snapshot, InspectCategory::Todos, scope) {
-                Ok(_) => crate::slog_info!("todos refresh scheduled: reason={}", reason.as_str()),
-                Err(error) => crate::slog_info!("todos refresh not scheduled: {}", error),
-            }
-        });
-    }
-
-    fn tier2_refresh_snapshot(&self) -> Option<InspectSnapshot> {
-        self.harness_opt()?;
-        let config = self.config();
-        let project_root = config
-            .project_root
-            .clone()
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-        // Normalized, not bare-canonical: scoped diagnostics compare
-        // LSP-reported paths (normalized form) against this root with
-        // starts_with, and a verbatim root on Windows matches nothing.
-        let project_root = crate::path_identity::canonicalize_normalized(&project_root);
-        Some(InspectSnapshot::new_with_capabilities(
-            project_root,
-            self.inspect_dir(),
-            config,
-            self.symbol_cache(),
-            self.inspect_writer(),
-            self.callgraph_writer(),
-        ))
     }
 
     /// Access the shared symbol cache.
@@ -8612,7 +8491,7 @@ impl AppContext {
     /// Apply the normal session read policy without entering an approval route.
     /// Keep the caller's policy context intact, including plugin read exemptions,
     /// but refuse a path that would require an outside-access ask.
-    pub(crate) fn validate_read_path_without_approval(
+    pub fn validate_read_path_without_approval(
         &self,
         req_id: &str,
         session_id: &str,
@@ -10189,7 +10068,9 @@ mod subc_lifecycle_admission_tests {
                 .status,
             "ready"
         );
-        let tier2_snapshot = ctx.tier2_refresh_snapshot().expect("tier2 snapshot");
+        let tier2_snapshot = ctx
+            .tier2_refresh_snapshot(ctx.config())
+            .expect("tier2 snapshot");
         assert!(!tier2_snapshot.callgraph_writer);
     }
 
@@ -11056,7 +10937,15 @@ mod callgraph_store_for_ops_tests {
     #[test]
     fn semantic_cold_seed_gate_is_per_context_for_tier2_scheduler() {
         let ctx_a = AppContext::new(Box::new(TreeSitterProvider::new()), Config::default());
-        let ctx_b = AppContext::new(Box::new(TreeSitterProvider::new()), Config::default());
+        let project = TempDir::new().unwrap();
+        let ctx_b = AppContext::new(
+            Box::new(TreeSitterProvider::new()),
+            Config {
+                project_root: Some(project.path().to_path_buf()),
+                ..Config::default()
+            },
+        );
+        ctx_b.set_harness(Harness::Opencode);
         let base = Instant::now();
         ctx_a.reset_tier2_refresh_scheduler_at(base);
         ctx_b.reset_tier2_refresh_scheduler_at(base);

@@ -9,6 +9,11 @@ export interface HostPermissionRule {
   effect: HostRuleEffect;
 }
 
+export interface HostPermissionRuleSets {
+  agent: HostPermissionRule[];
+  session: HostPermissionRule[];
+}
+
 /** An unrecognized row is not evidence that the policy is allow-only. */
 export function readHostPermissionRules(
   rows: unknown,
@@ -34,12 +39,38 @@ export function readHostPermissionRules(
   return rules;
 }
 
-export function hasBashRestrictions(rules: HostPermissionRule[]): boolean {
-  return rules.some(
-    ({ action, effect }) =>
-      effect !== "allow" &&
-      (hostWildcardMatches("bash", action) || hostWildcardMatches("shell", action)),
-  );
+export function hasBashRestrictions(rows: unknown, version: 1 | 2): boolean | undefined {
+  const rules = readHostPermissionRules(rows, version);
+  return rules && rulesRestrictBash(rules, version);
+}
+
+/** Whether either ruleset restricts bash. An allow only shadows rules in its own set. */
+export function hostRuleSetsRestrictBash(rules: HostPermissionRuleSets, version: 1 | 2): boolean {
+  return rulesRestrictBash(rules.agent, version) || rulesRestrictBash(rules.session, version);
+}
+
+function rulesRestrictBash(rules: HostPermissionRule[], version: 1 | 2): boolean {
+  const [nativeName, legacyName] = version === 1 ? ["bash", "shell"] : ["shell", "bash"];
+  const allowed = new Set<string>();
+  for (let i = rules.length - 1; i >= 0; i--) {
+    const { action, resource, effect } = rules[i];
+    const matchesNative = hostWildcardMatches(nativeName, action);
+    const matchesLegacy = hostWildcardMatches(legacyName, action);
+    if (effect === "allow") {
+      // Matching both probes requires a free `*`: the empty string rules out
+      // required characters, and "x" rules out just the host's optional ` *` suffix.
+      if (hostWildcardMatches("", resource) && hostWildcardMatches("x", resource)) {
+        if (matchesNative) allowed.add(nativeName);
+        if (matchesLegacy) allowed.add(legacyName);
+      }
+    } else {
+      // A wildcard deny belongs to the native action. An explicit legacy
+      // restriction still counts, but only an allow for that name clears it.
+      const name = matchesNative ? nativeName : matchesLegacy ? legacyName : undefined;
+      if (name !== undefined && !allowed.has(name)) return true;
+    }
+  }
+  return false;
 }
 
 /** Last match wins. Return null if no rule matched, undefined if rules were unavailable. */
@@ -62,6 +93,14 @@ export async function v1HostPermissionRules(
   client: PluginContext["client"],
   context: { sessionID?: string; agent?: string; directory?: string },
 ): Promise<HostPermissionRule[] | undefined> {
+  const rules = await v1HostPermissionRuleSets(client, context);
+  return rules && [...rules.agent, ...rules.session];
+}
+
+async function v1HostPermissionRuleSets(
+  client: PluginContext["client"],
+  context: { sessionID?: string; agent?: string; directory?: string },
+): Promise<HostPermissionRuleSets | undefined> {
   if (!context.sessionID || !client?.session?.get || !client.app?.agents) return undefined;
   const signal = AbortSignal.timeout(1_000);
   try {
@@ -87,7 +126,7 @@ export async function v1HostPermissionRules(
       session.permission === undefined ? [] : session.permission,
       1,
     );
-    return fromAgent && fromSession ? [...fromAgent, ...fromSession] : undefined;
+    return fromAgent && fromSession ? { agent: fromAgent, session: fromSession } : undefined;
   } catch {
     return undefined;
   }
@@ -97,6 +136,6 @@ export async function v1BashRestrictions(
   client: PluginContext["client"],
   context: { sessionID?: string; agent?: string; directory?: string },
 ): Promise<boolean | undefined> {
-  const rules = await v1HostPermissionRules(client, context);
-  return rules && hasBashRestrictions(rules);
+  const rules = await v1HostPermissionRuleSets(client, context);
+  return rules && hostRuleSetsRestrictBash(rules, 1);
 }

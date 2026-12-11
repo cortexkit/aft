@@ -1962,6 +1962,8 @@ pub(super) struct LedgerEdge {
     attachers: attach::Attachers,
     #[cfg(test)]
     handoff_gate: Option<std::sync::Arc<AdmissionHandoffGate>>,
+    #[cfg(test)]
+    attach_wait_without_poll: std::sync::OnceLock<tokio::sync::Notify>,
 }
 
 #[cfg(test)]
@@ -2625,6 +2627,8 @@ impl LedgerEdge {
                 attachers: Default::default(),
                 #[cfg(test)]
                 handoff_gate: TEST_ADMISSION_HANDOFF.try_with(Clone::clone).ok(),
+                #[cfg(test)]
+                attach_wait_without_poll: Default::default(),
             }),
             receiver,
         )
@@ -3187,9 +3191,17 @@ impl LedgerEdge {
                                     .await;
                                     break;
                                 }
+                                let recheck = async {
+                                    #[cfg(test)]
+                                    if let Some(waiting) = edge.attach_wait_without_poll.get() {
+                                        waiting.notify_one();
+                                        return std::future::pending().await;
+                                    }
+                                    tokio::time::sleep(attach::ATTACH_RECHECK).await;
+                                };
                                 tokio::select! {
                                     _ = settled => {},
-                                    _ = tokio::time::sleep(attach::ATTACH_RECHECK) => {},
+                                    _ = recheck => {},
                                     _ = cancel.cancelled() => {},
                                 }
                                 continue;

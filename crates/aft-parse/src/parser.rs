@@ -712,7 +712,7 @@ fn query_for(lang: LangId) -> Option<&'static str> {
         LangId::Groovy => Some(GROOVY_QUERY),
         LangId::ObjC => Some(OBJC_QUERY),
         LangId::Toml => None,
-        LangId::Luau | LangId::Hlsl => None,
+        LangId::Luau | LangId::SystemVerilog | LangId::Hlsl => None,
         LangId::Nix => None,
     }
 }
@@ -815,7 +815,8 @@ fn cached_query_for(lang: LangId) -> Result<Option<&'static Query>, AftError> {
         | LangId::Toml
         | LangId::Luau
         | LangId::Hlsl
-        | LangId::Nix => None,
+        | LangId::Nix
+        | LangId::SystemVerilog => None,
     };
 
     query
@@ -828,27 +829,8 @@ fn cached_query_for(lang: LangId) -> Result<Option<&'static Query>, AftError> {
 }
 }
 
-pub fn read_source(path: &Path) -> std::io::Result<String> {
-    #[cfg(any(test, feature = "test-support"))]
-    work_counters::SOURCE_READS.with(|count| count.set(count.get() + 1));
-    if !crate::bounded_io::skip_disclosure_active() {
-        return crate::bounded_io::read_to_string(path);
-    }
-    let mut reader = crate::bounded_io::reader(path, None)?;
-    crate::large_read_counts::allow_whole(
-        crate::large_read_counts::Site::ParseSource,
-        path,
-        reader.size_at_open(),
-    )?;
-    let bytes = reader.append(Vec::new(), reader.size_at_open() as usize)?;
-    let source = String::from_utf8(bytes)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    crate::large_read_counts::record_whole(
-        crate::large_read_counts::Site::ParseSource,
-        source.len(),
-    );
-    Ok(source)
-}
+mod source_read;
+pub use source_read::read_source;
 
 test_support_visibility! {
 /// Keep the completed read's allocation; an Arc<str> conversion copies its bytes.
@@ -866,6 +848,7 @@ pub fn parse_source_with_cached_parser(
     parse_resolved_source(path, source, lang).map(|(tree, _)| tree)
 }
 
+pub mod downloaded;
 mod header_cache;
 #[cfg(any(test, feature = "test-support"))]
 pub use header_cache::HEADER_PARSE_ON_MISS;
@@ -2311,6 +2294,9 @@ fn extract_symbols_from_tree_unbounded<'tree>(
             .map(|declaration| luau_symbol(source, declaration))
             .collect());
     }
+    if lang == LangId::SystemVerilog {
+        return crate::systemverilog::extract_symbols(source, root);
+    }
     if lang == LangId::Hlsl {
         return hlsl::symbols(source, root);
     }
@@ -2356,7 +2342,8 @@ fn extract_symbols_from_tree_unbounded<'tree>(
         | LangId::Yaml
         | LangId::Toml
         | LangId::Hlsl
-        | LangId::Nix => unreachable!("handled before query lookup"),
+        | LangId::Nix
+        | LangId::SystemVerilog => unreachable!("handled before query lookup"),
     }
 }
 
@@ -2495,7 +2482,8 @@ fn node_range_with_decorators_inner<'tree>(
             | LangId::Json
             | LangId::Yaml
             | LangId::Toml
-            | LangId::Nix => false,
+            | LangId::Nix
+            | LangId::SystemVerilog => false,
         };
 
         if should_include {
@@ -6674,7 +6662,27 @@ fn push_captured_symbol(
     scope_chain: Vec<String>,
     exported: bool,
 ) {
-    symbols.push(Symbol {
+    symbols.push(captured_symbol(
+        source,
+        lang,
+        name_node,
+        def_node,
+        kind,
+        scope_chain,
+        exported,
+    ));
+}
+
+fn captured_symbol(
+    source: &str,
+    lang: LangId,
+    name_node: Node,
+    def_node: Node,
+    kind: SymbolKind,
+    scope_chain: Vec<String>,
+    exported: bool,
+) -> Symbol {
+    Symbol {
         name: node_text(source, &name_node).to_string(),
         kind,
         range: node_range_with_decorators(&def_node, source, lang),
@@ -6682,7 +6690,7 @@ fn push_captured_symbol(
         parent: scope_chain.last().cloned(),
         scope_chain,
         exported,
-    });
+    }
 }
 
 fn range_spanning_nodes(start_node: &Node, end_node: &Node) -> Range {
@@ -7537,20 +7545,8 @@ fn lua_scope_chain(node: &Node, source: &str) -> Vec<String> {
     chain
 }
 
-pub fn luau_symbol(source: &str, declaration: crate::luau::Declaration<'_>) -> Symbol {
-    let mut symbols = Vec::new();
-    push_captured_symbol(
-        &mut symbols,
-        source,
-        LangId::Luau,
-        declaration.name,
-        declaration.definition,
-        declaration.kind,
-        declaration.parent.into_iter().collect(),
-        declaration.exported,
-    );
-    symbols.remove(0)
-}
+mod luau_symbols;
+pub use luau_symbols::luau_symbol;
 
 fn extract_lua_symbols(source: &str, root: &Node, query: &Query) -> Result<Vec<Symbol>, AftError> {
     let lang = LangId::Lua;

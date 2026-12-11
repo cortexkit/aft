@@ -5173,7 +5173,6 @@ pub(super) async fn assert_deferred_wait_entrypoint_for_test(
 #[cfg(test)]
 mod grant_path_tests {
     use aft_engine::test_bridge::bash_remote::BgTaskRegistryTestExt as _;
-    #[cfg(not(windows))]
     use aft_engine::test_bridge::bash_remote::ReplyBudgetTestExt as _;
     #[cfg(not(windows))]
     use aft_engine::test_bridge::bash_remote::SpawnReceiptTestExt as _;
@@ -6515,18 +6514,22 @@ mod grant_path_tests {
             server_completion,
             false,
             metrics,
-            BashWaitCancel {
-                keepalive: None,
-                speech_seed: None,
-                run_scope: None,
-                scope: None,
-                late_results: false,
-                ledger_carrier: None,
-                connection: PersistentCancelSignal::new(),
-                route: PersistentCancelSignal::new(),
-                drain: drain::ModuleDrainWindow::default(),
-            },
+            deadline_test_cancel(),
         )
+    }
+
+    fn deadline_test_cancel() -> BashWaitCancel {
+        BashWaitCancel {
+            keepalive: None,
+            speech_seed: None,
+            run_scope: None,
+            scope: None,
+            late_results: false,
+            ledger_carrier: None,
+            connection: PersistentCancelSignal::new(),
+            route: PersistentCancelSignal::new(),
+            drain: drain::ModuleDrainWindow::default(),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10224,17 +10227,13 @@ mod grant_path_tests {
         let _ = ctx.bash_background().kill(task, "deadline-session");
     }
 
-    #[tokio::test]
-    async fn bash_deadline_refuses_contended_admission_lock() {
-        let (_dir, root) = super::super::test_support::test_root("bash-admission-lock");
-        let executor = Arc::new(Executor::new());
-        executor.register_actor(root.clone(), super::super::test_support::test_ctx());
+    fn hold_admission_lock(
+        executor: &Arc<Executor>,
+        watchdog: Duration,
+    ) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
         let holder_executor = executor.clone();
         let (held_tx, held_rx) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel();
-        // The watchdog only breaks a deadlock if request handling tries to
-        // take the lock. A correct reply arrives before the holder is released.
-        let watchdog = Duration::from_secs(30);
         let holder = std::thread::spawn(move || {
             holder_executor.hold_state_lock_for_test(|| {
                 held_tx.send(()).unwrap();
@@ -10244,11 +10243,28 @@ mod grant_path_tests {
             })
         });
         held_rx.recv_timeout(watchdog).expect("hold admission lock");
-        let mut rx = deadline_test_call(
+        (release, holder)
+    }
+
+    #[tokio::test]
+    async fn bash_deadline_refuses_contended_admission_lock() {
+        let (_dir, root) = super::super::test_support::test_root("bash-admission-lock");
+        let executor = Arc::new(Executor::new());
+        executor.register_actor(root.clone(), super::super::test_support::test_ctx());
+        let watchdog = Duration::from_secs(30);
+        let (release, holder) = hold_admission_lock(&executor, watchdog);
+        let received_at = Instant::now();
+        let budget = crate::blocking_wait::ReplyBudget::new(
+            received_at,
+            Some(received_at + Duration::from_secs(1)),
+        );
+        let mut rx = deadline_test_call_owned(
             &executor,
             &root,
             running_bash_stub,
             json!({"command":"sleep 3"}),
+            budget,
+            false,
         );
         let done = tokio::time::timeout(watchdog, rx.recv())
             .await
@@ -10261,31 +10277,35 @@ mod grant_path_tests {
 
     #[tokio::test(start_paused = true)]
     async fn bash_admits_when_scheduler_lock_contention_clears() {
-        use aft_engine::test_bridge::bash_remote::ReplyBudgetTestExt as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static ELAPSED_MS: AtomicU64 = AtomicU64::new(0);
 
         let (_dir, root) = super::super::test_support::test_root("bash-admission-retry");
         let executor = Arc::new(Executor::new());
         executor.register_actor(root.clone(), super::super::test_support::test_ctx());
-        let holder_executor = executor.clone();
-        let (held_tx, held_rx) = std::sync::mpsc::channel();
-        let (release, released) = std::sync::mpsc::channel();
         let watchdog = Duration::from_secs(30);
-        let holder = std::thread::spawn(move || {
-            holder_executor.hold_state_lock_for_test(|| {
-                held_tx.send(()).unwrap();
-                released
-                    .recv_timeout(watchdog)
-                    .expect("release admission lock");
-            });
+        let (release, holder) = hold_admission_lock(&executor, watchdog);
+        let received_at = Instant::now();
+        let budget = crate::blocking_wait::ReplyBudget::new(
+            received_at,
+            Some(received_at + Duration::from_secs(10)),
+        )
+        .with_manual_clock(&ELAPSED_MS);
+        admission::SCHEDULER_RETRY_HOOKS.with(|slot| {
+            assert!(slot
+                .replace(Some(admission::SchedulerRetryHooks {
+                    before_lookup: Box::new(move || {
+                        // Model a preempted lock holder: 250 ms elapses while it
+                        // holds the lock, but the client still has time for a reply.
+                        ELAPSED_MS.store(250, Ordering::SeqCst);
+                        release.send(()).expect("the lock holder must not time out");
+                        holder.join().unwrap();
+                    }),
+                    after_lookup: None,
+                }))
+                .is_none());
         });
-        held_rx.recv_timeout(watchdog).expect("hold admission lock");
-        // Keep the retry clock frozen while the runtime waits for the executor
-        // thread. Real time is only a watchdog for a stuck test.
-        let (finished, pending) = std::sync::mpsc::channel::<()>();
-        let mut watchdog_task = tokio::task::spawn_blocking(move || pending.recv_timeout(watchdog));
-        let budget =
-            crate::blocking_wait::ReplyBudget::new(tokio::time::Instant::now().into_std(), None)
-                .with_runtime_clock();
         let mut rx = deadline_test_call_owned(
             &executor,
             &root,
@@ -10294,19 +10314,86 @@ mod grant_path_tests {
             budget,
             false,
         );
-        // Keep the lock held through the synchronous probe, but release it before
-        // the current-thread runtime can poll the deferred admission.
-        release.send(()).expect("the lock holder must not time out");
-        holder.join().unwrap();
-        let done = tokio::select! {
-            _ = &mut watchdog_task => panic!("Bash admission did not finish"),
-            done = rx.recv() => done.expect("Bash admission must reply"),
-        };
-        drop(finished);
-        let _ = watchdog_task.await.unwrap();
+        let done = tokio::time::timeout(watchdog, rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
         let response = done.response_for_test();
+        assert_eq!(budget.elapsed(), Duration::from_millis(250));
         assert!(response.success, "{response:?}");
         assert_eq!(response.data["output"], "admitted");
+    }
+
+    #[tokio::test]
+    async fn bash_cancels_admission_while_scheduler_lock_is_held() {
+        static ELAPSED_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+        let (_dir, root) = super::super::test_support::test_root("bash-admission-cancel");
+        let executor = Arc::new(Executor::new());
+        executor.register_actor(root.clone(), super::super::test_support::test_ctx());
+        let watchdog = Duration::from_secs(30);
+        let (release, holder) = hold_admission_lock(&executor, watchdog);
+        let (lookup_started, started) = oneshot::channel();
+        let (lookup_finished, finished) = oneshot::channel();
+        admission::SCHEDULER_RETRY_HOOKS.with(|slot| {
+            assert!(slot
+                .replace(Some(admission::SchedulerRetryHooks {
+                    before_lookup: Box::new(move || lookup_started.send(()).unwrap()),
+                    after_lookup: Some(Box::new(move |found| lookup_finished.send(found).unwrap())),
+                }))
+                .is_none());
+        });
+
+        let received_at = Instant::now();
+        let budget = crate::blocking_wait::ReplyBudget::new(received_at, None)
+            .with_manual_clock(&ELAPSED_MS);
+        let metrics = Arc::new(DispatchPathMetrics::new());
+        let mut replies = deadline_test_call_controlled(
+            &executor,
+            &root,
+            |_, _| panic!("a cancelled admission must not dispatch"),
+            json!({"command":"printf not-admitted"}),
+            budget,
+            false,
+            false,
+            metrics.clone(),
+            deadline_test_cancel(),
+        );
+        tokio::time::timeout(watchdog, started)
+            .await
+            .unwrap()
+            .unwrap();
+        let route = RouteChannel {
+            channel: 1,
+            epoch: 1,
+        };
+        assert!(metrics.held_bash_calls.request_cancel(route, 1));
+
+        // The reply must settle the call without advancing the reply clock or
+        // letting the lookup acquire the lock. The watchdog only breaks a hang.
+        let done = tokio::time::timeout(watchdog, replies.recv())
+            .await
+            .expect("cancellation must not wait for the scheduler lock")
+            .unwrap();
+        assert!(done.settles_hold);
+        assert_eq!(done.response_for_test().data["code"], "request_cancelled");
+
+        release.send(()).expect("the lock holder must not time out");
+        holder.join().unwrap();
+        assert!(
+            tokio::time::timeout(watchdog, finished)
+                .await
+                .unwrap()
+                .unwrap(),
+            "the late lookup must still find the registered actor"
+        );
+        assert!(
+            tokio::time::timeout(watchdog, replies.recv())
+                .await
+                .unwrap()
+                .is_none(),
+            "the late lookup must not emit a second terminal completion"
+        );
     }
 
     async fn deadline_queue_case(saturation: bool) {

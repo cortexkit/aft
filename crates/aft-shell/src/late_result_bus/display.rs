@@ -12,21 +12,26 @@ use std::time::Duration;
 use super::{DisplayPublish, Hooks};
 
 #[doc(hidden)]
-pub fn declared_display(modules: &[subc_client_rs::CatalogEntry]) -> Option<String> {
-    let mut claimants: Vec<_> = modules
+pub fn display_claimants(modules: &[subc_client_rs::CatalogEntry]) -> impl Iterator<Item = &str> {
+    modules
         .iter()
         .filter(|module| {
-            module.capabilities.as_ref().is_some_and(|capabilities| {
-                capabilities.provides.iter().any(|capability| {
-                    capability == cortexkit_role_tool_display::TOOL_DISPLAY_CAPABILITY
+            module.is_running()
+                && module.capabilities.as_ref().is_some_and(|capabilities| {
+                    capabilities.provides.iter().any(|capability| {
+                        capability == cortexkit_role_tool_display::TOOL_DISPLAY_CAPABILITY
+                    })
                 })
-            })
         })
-        .map(|module| module.module_id.clone())
-        .collect();
+        .map(|module| module.module_id.as_str())
+}
+
+#[doc(hidden)]
+pub fn declared_display(modules: &[subc_client_rs::CatalogEntry]) -> Option<String> {
+    let mut claimants: Vec<_> = display_claimants(modules).collect();
     claimants.sort();
     claimants.dedup();
-    (claimants.len() == 1).then(|| claimants.remove(0))
+    (claimants.len() == 1).then(|| claimants[0].to_owned())
 }
 
 #[derive(Default)]
@@ -47,7 +52,9 @@ impl ReaderCache {
         if self.epoch == epoch {
             self.module = Some(declared_display(modules));
             self.notice_capable = modules.iter().any(|entry| {
-                self.module.as_ref().and_then(Option::as_deref) == Some(entry.module_id.as_str())
+                entry.is_running()
+                    && self.module.as_ref().and_then(Option::as_deref)
+                        == Some(entry.module_id.as_str())
                     && entry.capabilities.as_ref().is_some_and(|caps| {
                         caps.provides.iter().any(|capability| {
                             capability
@@ -250,6 +257,40 @@ fn completed(hooks: &Hooks, id: &str, result: Result<(), &'static str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_state_gates_display_reader_and_notice_capability() {
+        let entry = |state: Option<&str>, notice| {
+            use cortexkit_role_tool_display::{
+                NOTICE_RECORD_DISPLAY_CAPABILITY, TOOL_DISPLAY_CAPABILITY,
+            };
+            let mut claims = vec![TOOL_DISPLAY_CAPABILITY];
+            if notice {
+                claims.push(NOTICE_RECORD_DISPLAY_CAPABILITY);
+            }
+            let mut module = serde_json::json!({"module_id":"display","roles":[],"control_ops":[],"capabilities":{"provides":claims,"requires":[]}});
+            if let Some(state) = state {
+                module["state"] = serde_json::json!(state);
+            }
+            serde_json::from_value(module).unwrap()
+        };
+        let mut cache = ReaderCache::default();
+        let stopped = entry(Some("stopped"), true);
+        cache.update(0, std::slice::from_ref(&stopped));
+        assert_eq!(cache.module, Some(None));
+        assert!(!cache.notice_capable);
+        for state in [Some("running"), None] {
+            cache.update(0, &[entry(state, false), stopped.clone()]);
+            assert_eq!(cache.module, Some(Some("display".into())));
+            assert!(
+                !cache.notice_capable,
+                "a stopped entry cannot supply the notice capability"
+            );
+            cache.update(0, &[entry(state, true)]);
+            assert!(cache.notice_capable);
+        }
+    }
+
     #[test]
     fn display_reader_cache_invalidates_on_catalog_change_and_rejects_stale_refresh() {
         let module = |id: &str| {

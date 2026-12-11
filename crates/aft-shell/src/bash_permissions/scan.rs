@@ -342,6 +342,7 @@ fn scan_with_cdpath(
                     false,
                     false,
                     syntax,
+                    syntax,
                     names,
                     launch_names,
                     cdpath,
@@ -359,6 +360,10 @@ fn scan_with_cdpath(
     })
 }
 
+/// `path_syntax` is the shell whose builtin names run without a `PATH`
+/// lookup. It differs from `syntax` when a launcher such as `env` runs a
+/// program file from Bun Shell code: the launcher looks the name up in `PATH`
+/// even when Bun Shell has a builtin of that name.
 #[allow(clippy::too_many_arguments)]
 fn scan_at_depth(
     command: &str,
@@ -369,6 +374,7 @@ fn scan_at_depth(
     input_tail: bool,
     quoted_argv_time: bool,
     syntax: ShellSyntax,
+    path_syntax: ShellSyntax,
     names: ExecutableNames,
     launch_names: Option<&HashSet<String>>,
     cdpath: bool,
@@ -395,9 +401,15 @@ fn scan_at_depth(
     let Some((command_nodes, heredoc_args)) = super::heredoc_args::permission_commands(root) else {
         return vec![parse_failed_ask(true)];
     };
-    let Some(readable) =
-        super::readability::check(root, source, input_tail, syntax, names, launch_names)
-    else {
+    let Some(readable) = super::readability::check(
+        root,
+        source,
+        input_tail,
+        syntax,
+        names,
+        launch_names,
+        local_project.is_some(),
+    ) else {
         return vec![parse_failed_ask(true)];
     };
     let mut asks = Vec::new();
@@ -505,6 +517,23 @@ fn scan_at_depth(
     // Pure `cd` does not trigger this branch because tree-sitter still
     // produces a `command` node for it.
     if command_nodes.is_empty() && builtins.is_empty() && !command.trim().is_empty() {
+        // Bash still opens the line's redirects (`> w`, `(( 1 )) > w`), so
+        // their targets are checked like any command's. A target the scan
+        // can't place makes the line unreadable.
+        if let Some(project_root) = local_project {
+            for (statement, _) in super::redirect_args::compound_statements(root) {
+                collect_statement_redirects(source, statement, scan_cwd.as_deref(), |target| {
+                    push_redirect_target(
+                        &mut asks,
+                        &mut seen,
+                        project_root,
+                        read_exemption,
+                        &mut unreadable,
+                        target,
+                    )
+                });
+            }
+        }
         asks.push(parse_failed_ask(unreadable));
         return asks;
     }
@@ -539,7 +568,8 @@ fn scan_at_depth(
     // run any file.
     let known_program = |node: Node<'_>, decoded: &str| {
         !decoded.contains(['/', '\\'])
-            && (super::path_lookup::builtin(decoded) || !path_changes.lookup(node).changed())
+            && (super::path_lookup::skips_path_lookup(decoded, path_syntax)
+                || !path_changes.lookup(node).changed())
     };
     let may_change_names = |node: Node<'_>, program: &str| {
         let extra = heredoc_args.get(&node).map_or(&[][..], Vec::as_slice);
@@ -603,19 +633,16 @@ fn scan_at_depth(
         let Some(project_root) = local_project else {
             return;
         };
-        let mut cursor = statement.walk();
-        for redirect in statement.children_by_field_name("redirect", &mut cursor) {
-            collect_redirection_targets_from_node(source, redirect, scan_cwd, &mut |target| {
-                push_redirect_target(
-                    asks,
-                    seen,
-                    project_root,
-                    read_exemption,
-                    unknown_cwd,
-                    target,
-                )
-            });
-        }
+        collect_statement_redirects(source, statement, scan_cwd, |target| {
+            push_redirect_target(
+                asks,
+                seen,
+                project_root,
+                read_exemption,
+                unknown_cwd,
+                target,
+            )
+        });
     };
     // What the command before may have changed, noted once the scan has
     // read it (and before the next command is checked).
@@ -845,6 +872,35 @@ fn scan_at_depth(
                     }
                 }
             }
+            // These options and outputs are write targets. The typed file
+            // operands above cover different commands; the Git selectors
+            // checked by both readers already require write access.
+            if !function_call {
+                for folder in super::folder_options::write_folders(head, &words) {
+                    for cwd in tracked.bases() {
+                        let mut report = |path: &Path| {
+                            push_external_path(
+                                &mut asks,
+                                &mut seen,
+                                project_root,
+                                path,
+                                AccessOperation::Write,
+                                None,
+                            );
+                        };
+                        match super::folder_options::target(&folder, cwd) {
+                            PathArgTarget::Path(path) => report(&path),
+                            PathArgTarget::Paths(paths) => {
+                                paths.iter().for_each(|path| report(path));
+                            }
+                            PathArgTarget::RelativeToUnknown | PathArgTarget::Dynamic => {
+                                unknown_cwd = true;
+                            }
+                            PathArgTarget::None => {}
+                        }
+                    }
+                }
+            }
 
             if !function_call && super::copied_links::is_copy(head) {
                 let tar_reader = copy_tar_reader(head, node, source, &readable, names);
@@ -898,7 +954,7 @@ fn scan_at_depth(
         }
         // Links this command makes change where later paths lead. Its own
         // operands are read before it makes any, so note them only now.
-        if !function_call && super::link_regions::LINK_COMMANDS.contains(&head) {
+        if !function_call && super::link_regions::makes_links(head) {
             let args: Vec<&str> = parts[1..].iter().map(|part| part.text.as_str()).collect();
             // A function the line defines may run its body, written
             // earlier, after this command, and so may a job started with
@@ -1036,7 +1092,7 @@ fn scan_at_depth(
         if let Some(project_root) = local_project.filter(|_| {
             !function_call
                 && !decoded.contains(['/', '\\'])
-                && !super::path_lookup::builtin(decoded)
+                && !super::path_lookup::skips_path_lookup(decoded, path_syntax)
         }) {
             match path_changes.lookup(node) {
                 super::path_lookup::Lookup::Unchanged => {}
@@ -1082,6 +1138,18 @@ fn scan_at_depth(
             let cwd = code_cwd
                 .filter(|_| script.same_directory)
                 .map(Path::to_owned);
+            let nested_syntax = script.syntax.unwrap_or(syntax);
+            // A launcher that runs a program file finds it through `PATH`
+            // whatever builtins Bun Shell has, so its target gets the Bash
+            // and POSIX exemptions. Readability still follows the shell
+            // that parses the copy. A delegate that names no shell of its own
+            // keeps this scan's PATH rules, so code below a file-running
+            // launcher never gets Bun's exemptions back.
+            let nested_path_syntax = match script.syntax {
+                _ if script.runs_file && nested_syntax == ShellSyntax::Bun => ShellSyntax::Posix,
+                None => path_syntax,
+                Some(own) => own,
+            };
             let nested = super::path_lookup::inheriting(path_changes.launch(node), || {
                 scan_at_depth(
                     &script.code,
@@ -1091,7 +1159,8 @@ fn scan_at_depth(
                     depth + 1,
                     script.input_tail,
                     script.quoted_argv_time,
-                    script.syntax.unwrap_or(syntax),
+                    nested_syntax,
+                    nested_path_syntax,
                     names,
                     // A launcher can change the environment or source startup files.
                     None,
@@ -2599,6 +2668,22 @@ fn is_last_named_child(parent: Node<'_>, child: Node<'_>) -> bool {
         .is_some_and(|last| last.id() == child.id())
 }
 
+fn collect_statement_redirects(
+    source: &str,
+    statement: Node<'_>,
+    cwd: Option<&Path>,
+    mut on_target: impl FnMut(RedirectTarget),
+) {
+    if statement.kind() == "file_redirect" {
+        collect_redirection_targets_from_node(source, statement, cwd, &mut on_target);
+    } else {
+        let mut cursor = statement.walk();
+        for redirect in statement.children_by_field_name("redirect", &mut cursor) {
+            collect_redirection_targets_from_node(source, redirect, cwd, &mut on_target);
+        }
+    }
+}
+
 fn collect_redirection_targets_from_node(
     source: &str,
     node: Node<'_>,
@@ -3174,13 +3259,24 @@ pub(super) fn change_directory_for_tests(words: &[&str], cwd: &mut Option<PathBu
 }
 
 fn path_arg_target(arg: &str, cwd: Option<&Path>) -> PathArgTarget {
+    path_arg_target_from(arg, cwd, cwd)
+}
+
+/// The target of the argument word `arg`, which bash expands in `cwd` and
+/// the command reads from the folder `base` when the result is relative
+/// (`tar -C a -C b` reads `b` from `a`).
+pub(super) fn path_arg_target_from(
+    arg: &str,
+    cwd: Option<&Path>,
+    base: Option<&Path>,
+) -> PathArgTarget {
     // A word without expansions or glob characters is exactly its decoded
     // text, whatever quoting spells it (`$'\x2e\x2e'`, `'$x'`).
     if let Some(text) = crate::bash_parse::decode_literal_word(arg) {
-        return literal_path_target(&text, cwd);
+        return literal_path_target(&text, base);
     }
     match expanded_text(arg, cwd) {
-        Ok(text) => path_text_target(&text, cwd, true),
+        Ok(text) => path_text_target(&text, base, true),
         Err(target) => target,
     }
 }

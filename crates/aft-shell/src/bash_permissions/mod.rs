@@ -23,6 +23,7 @@ mod copied_links;
 mod copy_options;
 mod created_links;
 mod executable_case;
+mod folder_options;
 mod function_scope;
 mod git_repository;
 mod glob_matches;
@@ -35,6 +36,7 @@ mod indirect;
 #[cfg(test)]
 mod indirect_tests;
 mod indirect_word;
+mod inline_code;
 #[cfg(test)]
 mod line_join_fuzz_tests;
 mod line_order;
@@ -74,6 +76,8 @@ mod review_sixteen_tests;
 #[cfg(test)]
 mod review_ten_tests;
 #[cfg(test)]
+mod review_thirty_tests;
+#[cfg(test)]
 mod review_twenty_eight_tests;
 #[cfg(test)]
 mod review_twenty_five_tests;
@@ -81,6 +85,8 @@ mod review_twenty_five_tests;
 mod review_twenty_four_precision_tests;
 #[cfg(test)]
 mod review_twenty_four_tests;
+#[cfg(test)]
+mod review_twenty_nine_tests;
 #[cfg(test)]
 mod review_twenty_one_tests;
 #[cfg(test)]

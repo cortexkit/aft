@@ -6,7 +6,7 @@ use serde::Serialize;
 use super::url_resolution::resolve_file_or_url;
 use crate::commands::read::{handle_github_zoom, is_github_read_target};
 use crate::commands::symbol_render::{
-    build_container_outline, might_have_container_members, qualified_symbol_name,
+    build_container_outline, might_have_container_members, qualified_symbol_name_with_separator,
     render_container_member_menu, should_return_member_menu, symbol_kind_string,
 };
 use crate::context::AppContext;
@@ -19,6 +19,8 @@ use crate::revision_read::RevisionSession;
 use crate::symbols::{Range, Symbol, SymbolKind, SymbolMatch};
 use crate::url_fetch::is_http_url;
 
+mod declaration_name;
+mod definition_hint;
 mod swift;
 
 /// A reference to a called/calling function.
@@ -309,7 +311,15 @@ fn resolve_zoom_file(
 
     #[cfg(test)]
     ZOOM_FILE_READS.with(|count| count.set(count.get() + 1));
-    let source = crate::bounded_io::read_to_string(&path).map_err(|error| {
+    crate::parser::downloaded::check_file_size(&path).map_err(|error| {
+        crate::data_layer::grammar::error_response_for_path(&req.id, &error, &path)
+    })?;
+    let read = if crate::grammar::manifest_for_path(&path).is_some() {
+        crate::parser::read_source(&path)
+    } else {
+        crate::bounded_io::read_to_string(&path)
+    };
+    let source = read.map_err(|error| {
         Response::error(
             &req.id,
             "file_not_found",
@@ -726,15 +736,7 @@ fn finalize_zoom_read_paths(
     mut response: Response,
     revision: Option<&RevisionSession>,
 ) -> Response {
-    let excluded: HashSet<PathBuf> = req
-        .params
-        .get("_exclude_read_paths")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(serde_json::Value::as_str)
-        .map(PathBuf::from)
-        .collect();
+    let excluded = excluded_read_paths(req).collect();
     let manifest_paths = super::read_manifest::ReadManifestPaths::for_context(ctx);
     match finalize_zoom_read_data(
         req,
@@ -747,6 +749,16 @@ fn finalize_zoom_read_paths(
         Ok(_) => response,
         Err(refusal) => refusal,
     }
+}
+
+fn excluded_read_paths(req: &RawRequest) -> impl Iterator<Item = PathBuf> + '_ {
+    req.params
+        .get("_exclude_read_paths")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(PathBuf::from)
 }
 
 fn finalize_zoom_read_data(
@@ -1177,13 +1189,12 @@ fn outline_symbol_name(symbol: &Symbol, is_heading: bool) -> String {
 /// tokens without adding addressability - the long-standing suggestion
 /// contract strips it.
 fn format_outline_symbol_labeled(symbol: &Symbol, is_heading: bool) -> String {
+    format_outline_selector(symbol, &outline_symbol_name(symbol, is_heading))
+}
+
+fn format_outline_selector(symbol: &Symbol, name: &str) -> String {
     let start = symbol.range.start_line.saturating_add(1);
     let end = symbol.range.end_line.saturating_add(1).max(start);
-    let name = if is_heading {
-        normalize_heading_label(&symbol.name)
-    } else {
-        symbol.name.clone()
-    };
     format!("`{name}` (lines {start}-{end})")
 }
 
@@ -1192,6 +1203,7 @@ fn nearest_outline_symbols(
     all_symbols: &[Symbol],
     is_heading: bool,
     k: usize,
+    preferred: Vec<(&Symbol, String)>,
 ) -> Vec<String> {
     let normalized_query = if is_heading {
         normalize_heading_label(query)
@@ -1202,20 +1214,26 @@ fn nearest_outline_symbols(
         return Vec::new();
     }
 
-    let candidates: Vec<(&Symbol, String)> = all_symbols
-        .iter()
-        .filter(|symbol| !is_heading || symbol.kind == SymbolKind::Heading)
-        .map(|symbol| (symbol, outline_symbol_name(symbol, is_heading)))
-        .filter(|(_, name)| !name.is_empty())
-        .collect();
-    let available: Vec<String> = candidates.iter().map(|(_, name)| name.clone()).collect();
-    let names = suggest_close_symbols(&normalized_query, &available, k);
+    let (candidates, names) = if preferred.is_empty() {
+        let candidates: Vec<_> = all_symbols
+            .iter()
+            .filter(|symbol| !is_heading || symbol.kind == SymbolKind::Heading)
+            .map(|symbol| (symbol, outline_symbol_name(symbol, is_heading)))
+            .filter(|(_, name)| !name.is_empty())
+            .collect();
+        let available: Vec<_> = candidates.iter().map(|(_, name)| name.clone()).collect();
+        let names = suggest_close_symbols(&normalized_query, &available, k);
+        (candidates, names)
+    } else {
+        let names = preferred.iter().map(|(_, name)| name.clone()).collect();
+        (preferred, names)
+    };
     let mut suggestions = Vec::with_capacity(names.len());
 
     for name in names {
         for (symbol, candidate_name) in &candidates {
             if candidate_name == &name {
-                let rendered = format_outline_symbol_labeled(symbol, is_heading);
+                let rendered = format_outline_selector(symbol, candidate_name);
                 if !suggestions.contains(&rendered) {
                     suggestions.push(rendered);
                 }
@@ -1264,13 +1282,76 @@ fn closest_outline_symbol<'a>(
         })
 }
 
-fn symbol_not_found_message(symbol_name: &str, all_symbols: &[Symbol], is_heading: bool) -> String {
+fn preferred_declaration_suggestions<'a>(
+    query: &str,
+    all_symbols: &'a [Symbol],
+    lang: Option<LangId>,
+    swift_root: Option<tree_sitter::Node<'_>>,
+    source: &str,
+) -> Vec<(&'a Symbol, String)> {
+    let Some(lang @ (LangId::Rust | LangId::TypeScript | LangId::Tsx | LangId::Swift)) = lang
+    else {
+        return Vec::new();
+    };
+    let query = split_zoom_line_anchor(query).0;
+    let name = declaration_name::strip_prefix(query, Some(lang)).unwrap_or(query);
+    let Some(declaration) = declaration_name::parse(name).filter(|d| d.parameters.is_some()) else {
+        return Vec::new();
+    };
+    let base = declaration.member().replace("::", ".");
+    let mut candidates: Vec<_> = all_symbols
+        .iter()
+        .filter_map(|symbol| {
+            let qualified = qualified_symbol_name_with_separator(symbol, ".");
+            let name =
+                outline_owner_alias(symbol, lang).map(|owner| format!("{owner}.{}", symbol.name));
+            if lang == LangId::Swift {
+                if base != symbol.name
+                    && base != qualified
+                    && name.as_deref() != Some(base.as_str())
+                {
+                    return None;
+                }
+                let node = swift::declaration(swift_root?, source, symbol)?;
+                return Some((symbol, swift::format_selector(source, node, &qualified)?));
+            }
+            let matches_member = base == symbol.name
+                || base
+                    .strip_suffix(&symbol.name)
+                    .is_some_and(|owner| owner.ends_with('.'));
+            if matches_member && matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method) {
+                Some((symbol, name.unwrap_or(qualified)))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut counts = HashMap::new();
+    for (_, name) in &candidates {
+        *counts.entry(name.clone()).or_insert(0usize) += 1;
+    }
+    for (symbol, name) in &mut candidates {
+        if lang != LangId::Swift || counts[name.as_str()] > 1 {
+            *name = format!("{name}#L{}", symbol.range.start_line.saturating_add(1));
+        }
+    }
+    candidates
+}
+
+fn symbol_not_found_message(
+    symbol_name: &str,
+    all_symbols: &[Symbol],
+    is_heading: bool,
+    preferred: Vec<(&Symbol, String)>,
+    definition_hint: impl FnOnce() -> Option<String>,
+) -> String {
     let item_label = if is_heading { "heading" } else { "symbol" };
     let suggestions = nearest_outline_symbols(
         symbol_name,
         all_symbols,
         is_heading,
         MAX_ZOOM_SYMBOL_SUGGESTIONS,
+        preferred,
     );
     if !suggestions.is_empty() {
         let outline_label = if is_heading {
@@ -1285,6 +1366,10 @@ fn symbol_not_found_message(symbol_name: &str, all_symbols: &[Symbol], is_headin
                 suggestions.join(", ")
             ),
         );
+    }
+
+    if let Some(hint) = definition_hint() {
+        return hint;
     }
 
     let symbol_count = all_symbols
@@ -1332,8 +1417,8 @@ fn parse_stringified_symbol_array(raw: &str) -> Option<Vec<String>> {
 
 /// Normalize `symbol` / `symbols` into one or more lookup names.
 ///
-/// For code files, a string is split at top-level commas and whitespace. Separators
-/// inside a signature's parentheses, brackets, or generic arguments stay intact.
+/// For code files, a string is split at top-level commas and whitespace. A
+/// declaration's prefix and groups within its signature stay intact.
 /// A pasted menu entry keeps only its selector before lookup. Markdown/HTML headings
 /// keep the full string (headings may contain spaces).
 fn parse_zoom_symbol_names(
@@ -1383,14 +1468,14 @@ fn parse_zoom_symbol_names(
         return Ok(vec![trimmed.to_string()]);
     }
 
-    Ok(split_zoom_symbol_list(raw))
+    Ok(split_zoom_symbol_list(raw, lang))
 }
 
-fn split_zoom_symbol_list(raw: &str) -> Vec<String> {
+fn split_zoom_symbol_list(raw: &str, lang: Option<LangId>) -> Vec<String> {
     let Some(raw) = normalize_zoom_symbol_entry(raw) else {
         return Vec::new();
     };
-    split_zoom_symbol_string(&raw)
+    declaration_name::split_symbol_string(&raw, lang)
         .iter()
         .filter_map(|name| normalize_zoom_symbol_entry(name))
         .collect()
@@ -1408,44 +1493,6 @@ fn normalize_zoom_symbol_entry(raw: &str) -> Option<String> {
         .unwrap_or(entry)
         .trim();
     (!entry.is_empty()).then(|| entry.to_string())
-}
-
-fn split_zoom_symbol_string(raw: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    let mut start = None;
-    let (mut parentheses, mut brackets, mut angles) = (0usize, 0usize, 0usize);
-
-    for (index, ch) in raw.char_indices() {
-        let nested = parentheses > 0 || brackets > 0 || angles > 0;
-        if !nested && (ch == ',' || ch.is_whitespace()) {
-            if let Some(segment_start) = start.take() {
-                let name = raw[segment_start..index].trim();
-                if !name.is_empty() {
-                    names.push(name.to_string());
-                }
-            }
-            continue;
-        }
-
-        start.get_or_insert(index);
-        match ch {
-            '(' => parentheses += 1,
-            ')' => parentheses = parentheses.saturating_sub(1),
-            '[' => brackets += 1,
-            ']' => brackets = brackets.saturating_sub(1),
-            '<' => angles += 1,
-            '>' => angles = angles.saturating_sub(1),
-            _ => {}
-        }
-    }
-
-    if let Some(segment_start) = start {
-        let name = raw[segment_start..].trim();
-        if !name.is_empty() {
-            names.push(name.to_string());
-        }
-    }
-    names
 }
 
 fn zoom_batch_symbols(
@@ -1622,7 +1669,7 @@ fn zoom_one_symbol_inner(
         );
     }
 
-    if let Err(error) = crate::data_layer::grammar::prepare(ctx, path) {
+    if let Err(error) = crate::data_layer::grammar::prepare_for_read(ctx, path) {
         return crate::data_layer::grammar::error_response_for_path(&req.id, &error, path);
     }
     let matches = match resolve_zoom_symbol(
@@ -1655,7 +1702,11 @@ fn zoom_one_symbol_inner(
             .map(|candidate| PathBuf::from(&candidate.file)),
     );
     if matches.len() > 1 {
-        let suggestions = ambiguous_symbol_selectors(&matches, lang, symbol_name);
+        let separator = match crate::data_layer::grammar::downloaded_language(path) {
+            Some("systemverilog") => "::",
+            _ => ".",
+        };
+        let suggestions = ambiguous_symbol_selectors(&matches, lang, symbol_name, separator);
         let content = render_ambiguous_symbol_menu(symbol_name, &matches, &suggestions);
         let candidates = matches
             .iter()
@@ -1692,7 +1743,29 @@ fn zoom_one_symbol_inner(
             path,
             cfg!(feature = "wasm-grammars"),
         ) {
-            Ok(all_symbols) => symbol_not_found_message(symbol_name, &all_symbols, is_heading),
+            Ok(all_symbols) => {
+                let swift_root = analysis
+                    .swift_trees
+                    .get(file)
+                    .map(tree_sitter::Tree::root_node);
+                let preferred = preferred_declaration_suggestions(
+                    symbol_name,
+                    &all_symbols,
+                    lang,
+                    swift_root,
+                    source,
+                );
+                symbol_not_found_message(symbol_name, &all_symbols, is_heading, preferred, || {
+                    // This index describes the working checkout, not a URL or Git revision.
+                    if is_heading
+                        || is_http_url(file)
+                        || crate::revision_read::requested_ref(req).is_some()
+                    {
+                        return None;
+                    }
+                    definition_hint::for_miss(req, ctx, path, symbol_name, content_files)
+                })
+            }
             Err(error) if crate::data_layer::grammar::is_grammar_error(&error) => {
                 return crate::data_layer::grammar::error_response_for_path(&req.id, &error, path)
             }
@@ -1742,7 +1815,12 @@ fn zoom_one_symbol_inner(
         let zoom_enabled = ctx.tool_enabled("aft_zoom");
         let menu = format!(
             "{}. {} Pick one of the listed member names and {} it for its body.",
-            render_container_member_menu(target, container_outline.as_ref().unwrap(), zoom_enabled,),
+            render_container_member_menu(
+                target,
+                container_outline.as_ref().unwrap(),
+                zoom_enabled,
+                resolved_lang
+            ),
             RETRY_UNCHANGED_ZOOM_MESSAGE,
             if zoom_enabled { "zoom" } else { "read" },
         );
@@ -2055,6 +2133,7 @@ fn ambiguous_symbol_selectors(
     matches: &[SymbolMatch],
     lang: Option<LangId>,
     query: &str,
+    separator: &str,
 ) -> Vec<String> {
     let qualified_names = matches
         .iter()
@@ -2064,7 +2143,7 @@ fn ambiguous_symbol_selectors(
                     return format!("{parent}.{}", candidate.symbol.name);
                 }
             }
-            qualified_symbol_name(&candidate.symbol)
+            qualified_symbol_name_with_separator(&candidate.symbol, separator)
         })
         .collect::<Vec<_>>();
     // Dropping a Swift argument filter or resolving an outline owner alias can
@@ -2199,17 +2278,145 @@ fn resolve_zoom_symbol(
     analysis: &mut ZoomAnalysisMemo,
 ) -> Result<Vec<SymbolMatch>, crate::error::AftError> {
     let (name, anchor_line) = split_zoom_line_anchor(query);
-    let swift_selector = (lang == Some(LangId::Swift))
-        .then(|| swift::split_selector(name))
-        .flatten();
-    let name = swift_selector.as_ref().map_or(name, |(name, _)| name);
-    let mut matches = if is_heading_zoom_language(lang) {
-        resolve_heading_symbols(provider, path, name)?
-    } else if crate::data_layer::grammar::downloaded_language(path).is_some() {
+    if is_heading_zoom_language(lang) {
+        let mut matches = resolve_heading_symbols(provider, path, name)?;
+        retain_zoom_line(&mut matches, anchor_line);
+        return Ok(matches);
+    }
+
+    let downloaded = crate::data_layer::grammar::downloaded_language(path);
+    let lookup_exact =
+        |name: &str| resolve_code_zoom_name(provider, path, name, lang, downloaded, anchor_line);
+    let lookup = |name: &str| {
+        let mut matches = lookup_exact(name)?;
+        // Only the owner path takes part; generic and parameter text keep
+        // their separators.
+        let owner_name = name.find(['(', '<']).map_or(name, |end| &name[..end]);
+        // The built-in provider matches all-dot or all-`::` names. Retry
+        // mixed separators (and downloaded grammars) with dotted owners.
+        if matches.is_empty()
+            && owner_name.contains("::")
+            && (downloaded.is_some() || owner_name.contains('.'))
+        {
+            let dotted = format!(
+                "{}{}",
+                owner_name.replace("::", "."),
+                &name[owner_name.len()..]
+            );
+            matches = lookup_exact(&dotted)?;
+        }
+        Ok::<_, crate::error::AftError>(matches)
+    };
+
+    let mut matches = lookup(name)?;
+    if !matches.is_empty() {
+        return Ok(matches);
+    }
+    let name = if let Some(signature) = declaration_name::strip_prefix(name, lang) {
+        matches = lookup(signature)?;
+        if !matches.is_empty() {
+            return Ok(matches);
+        }
+        signature
+    } else {
+        name
+    };
+    // Every retry keeps the requested member: the last segment before the
+    // parameter list. A name that cannot be split that way gets no retry,
+    // because a cut in the wrong place could look up the member's owner.
+    let Some(declared) = declaration_name::parse(name) else {
+        return Ok(matches);
+    };
+    let without_generics = declared.without_generics();
+    if without_generics != name {
+        matches = lookup(&without_generics)?;
+        if !matches.is_empty() {
+            return Ok(matches);
+        }
+    }
+
+    let base = declared.member();
+    let swift_arguments = declared
+        .parameters
+        .filter(|_| lang == Some(LangId::Swift))
+        .map(|parameters| &parameters[1..]);
+    if let Some(text) = swift_arguments {
+        matches = lookup(base)?;
+        if matches.is_empty() {
+            return Ok(matches);
+        }
+        // Pasted text can distinguish overloads that have the same labels.
+        // Only discard that detail if no declaration matches the literal prefix.
+        if let Some(prefix) = swift::signature_prefix(text) {
+            let root = swift_zoom_tree(analysis, file, path, source)?.root_node();
+            let literal: Vec<_> = matches
+                .iter()
+                .filter(|candidate| {
+                    swift::declaration(root, source, &candidate.symbol)
+                        .is_some_and(|node| swift::matches_signature_prefix(source, node, prefix))
+                })
+                .cloned()
+                .collect();
+            if !literal.is_empty() {
+                return Ok(literal);
+            }
+        }
+        if let Some(arguments) = swift::parse_selector(base, text) {
+            if arguments.is_empty_prefix() {
+                return Ok(matches);
+            }
+            let root = swift_zoom_tree(analysis, file, path, source)?.root_node();
+            let declarations = matches.iter().filter_map(|candidate| {
+                swift::declaration(root, source, &candidate.symbol).map(|node| (candidate, node))
+            });
+            let selected: Vec<_> = declarations
+                .clone()
+                .filter(|(_, node)| arguments.matches(source, *node))
+                .map(|(candidate, _)| candidate.clone())
+                .collect();
+            if !selected.is_empty() {
+                return Ok(selected);
+            }
+            if arguments.allows_base_fallback() {
+                return Ok(matches);
+            }
+            // A wrong label can still identify one in-file declaration by its
+            // name. Don't choose between overloads or return a same-named property.
+            if anchor_line.is_none() {
+                let mut in_file =
+                    declarations.filter(|(candidate, _)| Path::new(&candidate.file) == path);
+                if let (Some((only, _)), None) = (in_file.next(), in_file.next()) {
+                    return Ok(vec![only.clone()]);
+                }
+            }
+            return Ok(selected);
+        }
+        return Ok(matches);
+    }
+
+    if base == name || base == without_generics {
+        return Ok(matches);
+    }
+    lookup(base)
+}
+
+fn resolve_code_zoom_name(
+    provider: &dyn LanguageProvider,
+    path: &Path,
+    name: &str,
+    lang: Option<LangId>,
+    downloaded: Option<&str>,
+    anchor_line: Option<u32>,
+) -> Result<Vec<SymbolMatch>, crate::error::AftError> {
+    let mut matches = if let Some(language) = downloaded {
         crate::parser::list_symbols_shared(provider, path, true)?
             .iter()
             .filter(|symbol| {
                 symbol.name == name
+                    || (language == "systemverilog"
+                        && symbol.scope_chain.iter().try_fold(name, |rest, scope| {
+                            rest.strip_prefix(scope.as_str())?.strip_prefix("::")
+                        }) == Some(symbol.name.as_str()))
                     || symbol.parent.as_ref().is_some_and(|parent| {
                         format!("{parent}.{}", symbol.name) == name
                             || format!("{parent}:{}", symbol.name) == name
@@ -2230,17 +2437,14 @@ fn resolve_zoom_symbol(
     if let Some(lang @ (LangId::Rust | LangId::Swift)) = lang {
         add_outline_owner_matches(provider, path, name, lang, &mut matches)?;
     }
-    if let Some((_, arguments)) = swift_selector.filter(|_| !matches.is_empty()) {
-        let root = swift_zoom_tree(analysis, file, path, source)?.root_node();
-        matches.retain(|candidate| {
-            swift::declaration(root, source, &candidate.symbol)
-                .is_some_and(|node| arguments.matches(source, node))
-        });
-    }
+    retain_zoom_line(&mut matches, anchor_line);
+    Ok(matches)
+}
+
+fn retain_zoom_line(matches: &mut Vec<SymbolMatch>, anchor_line: Option<u32>) {
     if let Some(line) = anchor_line {
         matches.retain(|candidate| candidate.symbol.range.start_line.saturating_add(1) == line);
     }
-    Ok(matches)
 }
 
 fn swift_zoom_tree<'a>(
@@ -3375,6 +3579,96 @@ mod tests {
                 response["code"], "symbol_not_found",
                 "{selector}: {response}"
             );
+        }
+    }
+
+    #[test]
+    fn zoom_swift_normalizes_pasted_declarations_in_order() {
+        let ctx = make_ctx();
+        let path = fixture_path("zoom_selectors.swift");
+        for (paste, expected) in [
+            ("_response<Serializer", "_response(queue:using:)"),
+            (
+                "validate<S: Sequence>(statusCode acceptableStatusCodes",
+                "validate(statusCode:)",
+            ),
+            ("task(_ request:using:)", "task(_:using:)"),
+            ("task<T>(for input", "task(for:using:)"),
+            ("task<T>(for:", "task(for:using:)"),
+            (
+                "task<T: Sequence<Map<A, B>>>(for value: [String: (Int, Int)], using callback: (String) -> T)",
+                "Session::task(for:using:)",
+            ),
+            ("Transport::Packet.send()", "Transport.Packet.send()"),
+        ] {
+            let expected = zoom_fixture(&ctx, &path, expected);
+            let response = zoom_fixture(&ctx, &path, paste);
+            assert_eq!(response["success"], true, "{paste}: {response}");
+            assert_eq!(response["range"], expected["range"], "{paste}: {response}");
+            assert_eq!(response["content"], expected["content"], "{paste}: {response}");
+        }
+
+        let no_label = zoom_fixture(&ctx, &path, "task(wrong:");
+        assert_eq!(no_label["code"], "symbol_not_found", "{no_label}");
+        let fallback = zoom_fixture(&ctx, &path, "task(wrong label: Int)");
+        assert_eq!(fallback["kind"], "ambiguous_symbol", "{fallback}");
+        assert_eq!(
+            fallback["candidates"].as_array().unwrap().len(),
+            2,
+            "{fallback}"
+        );
+    }
+
+    #[test]
+    fn zoom_swift_preserves_pasted_types_that_distinguish_overloads() {
+        let ctx = make_ctx();
+        let path = fixture_path("zoom_selectors.swift");
+        for (paste, declaration) in [
+            ("check(using value: Int", "func check(using value: Int)"),
+            (
+                "check(using value: String)",
+                "func check(using value: String)",
+            ),
+            (
+                "InitializerExample.init(using value: Int",
+                "init(using value: Int)",
+            ),
+        ] {
+            let response = zoom_fixture(&ctx, &path, paste);
+            assert_eq!(response["success"], true, "{paste}: {response}");
+            let content = response["content"].as_str().unwrap();
+            assert_eq!(content.trim(), format!("{declaration} {{}}"), "{paste}");
+        }
+    }
+
+    #[test]
+    fn zoom_swift_mismatched_selectors_suggest_pasteable_overloads() {
+        let ctx = make_ctx();
+        let path = fixture_path("zoom_selectors.swift");
+        for (miss, expected) in [
+            (
+                "DataRequest.validate(_:)",
+                vec![
+                    "DataRequest.validate(statusCode:)",
+                    "DataRequest.validate(contentType:)",
+                    "DataRequest.validate()",
+                ],
+            ),
+            (
+                "check(wrong:)",
+                vec!["check(using:)#L36", "check(using:)#L37"],
+            ),
+        ] {
+            let response = zoom_fixture(&ctx, &path, miss);
+            assert_eq!(response["code"], "symbol_not_found", "{response}");
+            let message = response["message"].as_str().unwrap();
+            let selectors: Vec<_> = message.split('`').skip(1).step_by(2).collect();
+            assert_eq!(selectors, expected, "{response}");
+            for selector in selectors {
+                let retry = zoom_fixture(&ctx, &path, selector);
+                assert_eq!(retry["success"], true, "{selector}: {retry}");
+                assert_ne!(retry["kind"], AMBIGUOUS_SYMBOL_KIND, "{selector}: {retry}");
+            }
         }
     }
 
@@ -5051,6 +5345,44 @@ def local():
             "expected ambiguous-name menu, got: {content}"
         );
         assert!(content.contains("pass the backticked name as `symbols`"));
+    }
+
+    #[test]
+    fn zoom_ambiguous_selectors_keep_systemverilog_scopes_and_rust_impl_owners() {
+        let candidate = |file: &str, scopes: &[&str], parent: &str, line| SymbolMatch {
+            file: file.into(),
+            symbol: Symbol {
+                name: "run".into(),
+                kind: SymbolKind::Method,
+                range: Range {
+                    start_line: line,
+                    start_col: 0,
+                    end_line: line,
+                    end_col: 0,
+                },
+                signature: None,
+                scope_chain: scopes.iter().map(|name| (*name).into()).collect(),
+                exported: false,
+                parent: Some(parent.into()),
+            },
+        };
+        let systemverilog = [
+            candidate("design.sv", &["p", "A"], "A", 1),
+            candidate("design.sv", &["p", "B"], "B", 3),
+        ];
+        assert_eq!(
+            ambiguous_symbol_selectors(&systemverilog, Some(LangId::SystemVerilog), "run", "::"),
+            ["p::A::run", "p::B::run"]
+        );
+
+        let rust = [
+            candidate("owners.rs", &["A<u8>"], "A", 2),
+            candidate("owners.rs", &["B<u8>"], "B", 4),
+        ];
+        assert_eq!(
+            ambiguous_symbol_selectors(&rust, Some(LangId::Rust), "run", "."),
+            ["A.run#L3", "B.run#L5"]
+        );
     }
 
     #[test]

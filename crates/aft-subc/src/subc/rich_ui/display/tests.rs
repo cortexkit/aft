@@ -682,6 +682,27 @@ fn exactly_one_capability_declaration_including_warming_is_required() {
     .is_none());
 }
 
+#[test]
+fn catalog_state_gates_display_writer_claimants() {
+    let entries: Vec<subc_client_rs::CatalogEntry> = serde_json::from_value(json!([
+        {"module_id":"stopped-display","state":"stopped","roles":[],"control_ops":[],
+         "capabilities":{"provides":["tool-display/v1"],"requires":[]}},
+        {"module_id":"running-display","state":"running","ready":false,"roles":[],"control_ops":[],
+         "capabilities":{"provides":["tool-display/v1"],"requires":[]}}
+    ]))
+    .unwrap();
+    assert!(declared_display(&entries[..1]).is_none());
+    assert!(
+        crate::late_result_bus::display::display_claimants(&entries[..1])
+            .next()
+            .is_none()
+    );
+    assert_eq!(
+        declared_display(&entries).as_deref(),
+        Some("running-display")
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn symlink_targets_outside_the_project_are_not_project_relative() {

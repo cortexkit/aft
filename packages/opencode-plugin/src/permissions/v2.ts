@@ -6,7 +6,8 @@ import { Cause, Effect } from "effect";
 import type { V2ExecutionContext, V2PermissionRequest } from "../tools/definitions/v2.js";
 import {
   type HostPermissionRule,
-  hasBashRestrictions,
+  type HostPermissionRuleSets,
+  hostRuleSetsRestrictBash,
   readHostPermissionRules,
 } from "./bash-policy.js";
 import {
@@ -44,6 +45,15 @@ export async function v2HostPermissionRules(
   context: Pick<V2ExecutionContext, "sessionID" | "agent">,
   signal: AbortSignal | undefined,
 ): Promise<HostPermissionRule[] | undefined> {
+  const rules = await v2HostPermissionRuleSets(host, context, signal);
+  return rules && [...rules.agent, ...rules.session];
+}
+
+async function v2HostPermissionRuleSets(
+  host: V2PermissionHostContext,
+  context: Pick<V2ExecutionContext, "sessionID" | "agent">,
+  signal: AbortSignal | undefined,
+): Promise<HostPermissionRuleSets | undefined> {
   if (!context.sessionID || !host.session?.get || !host.agent?.get) return undefined;
   const sessionID = context.sessionID as AssertInput["sessionID"];
   const sessions = host.session;
@@ -77,7 +87,7 @@ export async function v2HostPermissionRules(
           session.permissions === undefined ? [] : session.permissions,
           2,
         );
-        return fromAgent && fromSession ? [...fromAgent, ...fromSession] : undefined;
+        return fromAgent && fromSession ? { agent: fromAgent, session: fromSession } : undefined;
       }).pipe(Effect.timeout("1 second")),
       { signal },
     );
@@ -111,9 +121,9 @@ export async function requestPermission(
   const unreadable = isUnreadableCommandRequest(request);
   const rules =
     unreadable && !keepsUnreadablePrompt(request) && nativeOpaqueShellGuard(host.app?.version)
-      ? await v2HostPermissionRules(host, context, signal)
+      ? await v2HostPermissionRuleSets(host, context, signal)
       : undefined;
-  const useNativeGuard = rules !== undefined && !hasBashRestrictions(rules);
+  const useNativeGuard = rules !== undefined && !hostRuleSetsRestrictBash(rules, 2);
   // The host checks for a string, not its contents. Use a marker without
   // introducing any new permission-dialog wording.
   const metadata = useNativeGuard

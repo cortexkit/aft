@@ -179,7 +179,7 @@ async fn subc_settings_real_daemon_declares_then_filters_ready_catalog_and_appli
             if let Some(aft) = catalog
                 .modules
                 .iter()
-                .find(|entry| entry.module_id == "aft" && entry.ready)
+                .find(|entry| entry.is_running() && entry.module_id == "aft" && entry.ready)
             {
                 let tools: Vec<_> = aft
                     .roles
@@ -398,7 +398,7 @@ async fn subc_settings_real_dev_daemon_reviews_applies_and_serves_declaration_pe
             .ok()?
             .modules
             .iter()
-            .any(|row| row.module_id == "aft" && row.ready)
+            .any(|row| row.is_running() && row.module_id == "aft" && row.ready)
             .then_some(())
     })
     .await;
@@ -522,5 +522,5 @@ async fn subc_settings_real_dev_daemon_no_approved_config_keeps_aft_not_ready() 
     assert!(catalog
         .modules
         .iter()
-        .any(|row| row.module_id == "aft" && !row.ready));
+        .any(|row| row.is_running() && row.module_id == "aft" && !row.ready));
 }

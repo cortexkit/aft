@@ -191,11 +191,11 @@ const PLUGIN_VERSION: string = (() => {
   }
 })();
 
-const ANNOUNCEMENT_VERSION = "0.71.0";
+const ANNOUNCEMENT_VERSION = "0.73.0";
 const ANNOUNCEMENT_FEATURES: string[] = [
-  "Large repositories switch back to an earlier branch without rebuilding their call graph.",
-  "The rarely used `aft_import` tool is gone, so every chat's prompt is smaller. Agents edit imports with `edit`.",
-  "On macOS and Windows, shell deny rules match program names in any letter case.",
+  "SystemVerilog and Verilog files now work in outline and zoom, contributed by @henry-hsieh.",
+  "On Linux without bubblewrap, the sandbox still enforces your read deny list.",
+  "Paid embedding and rerank providers report their token use to CortexKit's Spending Tracker.",
 ];
 
 /**

@@ -543,7 +543,9 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
         }
         outcomes
     } else {
+        let owner = aft_base::spend_usage::current_owner();
         fan_out_children(&children, &checkouts, |child, checkout| {
+            let _owner = aft_base::spend_usage::enter_owner(owner.clone());
             run(child, checkout.as_ref(), None, vector.as_ref()).0
         })
     };

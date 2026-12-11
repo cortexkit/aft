@@ -259,7 +259,8 @@ async fn missing_file_id_keeps_only_existing_holders_and_retries_same_version() 
     };
     let routes = HashMap::from([(first, make_route("first")), (second, make_route("second"))]);
     let mut meta = RootMeta::new(Instant::now());
-    meta.project_holds.insert(first, primary);
+    meta.project_holds
+        .insert(first, RouteHold::new(&side, &routes[&first]));
     let live_roots = HashMap::from([(side.clone(), meta)]);
     let mut projects = Projects::default();
     projects.projects.insert(
@@ -289,6 +290,100 @@ fn worker_stamp_is_not_a_project_index_holder() {
     };
     assert_eq!(project_id(&make(ScopeKind::Head)), Some("project-one"));
     assert_eq!(project_id(&make(ScopeKind::Worker)), None);
+}
+
+#[tokio::test]
+async fn spend_usage_project_stamp_lives_for_the_extra_folder_hold() {
+    use aft_base::spend_usage::{background_owner, Owner};
+
+    let (_primary_dir, primary) = test_support::test_root("spend-project-primary");
+    let (extra_dir, extra) = test_support::test_root("spend-project-extra");
+    let first = route_key(7, 1);
+    let second = route_key(8, 1);
+    let stamped_route = |session: &str| {
+        let mut route = test_support::route_identity(&primary, session);
+        let mut stamp = ScopeStamp::new(
+            subc_protocol::Principal::Direct,
+            session,
+            1,
+            ScopeKind::Head,
+        );
+        stamp.project_id = Some("project-spend".into());
+        stamp.attributes.agent_id = Some("agent-spend".into());
+        Arc::get_mut(&mut route.0).unwrap().scope = Some(stamp);
+        route
+    };
+    let mut routes = HashMap::from([
+        (first, stamped_route("first")),
+        (second, stamped_route("second")),
+    ]);
+    let mut root_channels =
+        RootChannels::from(HashMap::from([(primary, HashSet::from([first, second]))]));
+    let pending = HashMap::new();
+    let mut live = HashMap::from([(extra.clone(), RootMeta::new(Instant::now()))]);
+    let mut projects = Projects::default();
+
+    let app = crate::test_app();
+    let executor = Arc::new(Executor::new());
+    let standing = Arc::new(standing::StandingActor::new(app.clone(), executor.clone()));
+    let (lossy_tx, _lossy) = mpsc::channel(8);
+    let (reliable_tx, _reliable) = push::ReliableIngress::channel(Arc::default());
+    let push = PushSenders {
+        lossy_tx,
+        reliable_tx,
+        lossy_overflow: Arc::default(),
+        lossy_seq: Arc::default(),
+    };
+    let storage = extra_dir.path().join("storage");
+    let runtime = || Runtime {
+        app: &app,
+        executor: &executor,
+        standing: &standing,
+        push: &push,
+        storage: &storage,
+        user_config: None,
+        settings: None,
+        dispatch: |_, _| panic!("the already configured extra folder needs no bind"),
+    };
+    let held = HashMap::from([(
+        extra.clone(),
+        Hold {
+            identity: dir_identity(extra.as_path()).unwrap(),
+            channels: HashSet::from([first, second]),
+        },
+    )]);
+    assert_eq!(background_owner(Some(extra.as_path())), Owner::default());
+    projects.reconcile(
+        runtime(),
+        held,
+        &routes,
+        &mut live,
+        &mut root_channels,
+        &pending,
+    );
+    let expected = Owner {
+        agent_id: None,
+        project_id: Some("project-spend".into()),
+    };
+    assert_eq!(background_owner(Some(extra.as_path())), expected);
+
+    routes.remove(&first);
+    remove_route_hold(first, &mut live, &mut root_channels, &pending, &executor);
+    assert_eq!(background_owner(Some(extra.as_path())), expected);
+
+    projects.reconcile(
+        runtime(),
+        Holds::new(),
+        &routes,
+        &mut live,
+        &mut root_channels,
+        &pending,
+    );
+    assert_eq!(background_owner(Some(extra.as_path())), Owner::default());
+    assert!(
+        routes.contains_key(&second),
+        "the route survives revocation of its extra folder"
+    );
 }
 
 #[tokio::test]
@@ -341,7 +436,6 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
         reliable_tx,
         lossy_overflow: Arc::default(),
         lossy_seq: Arc::default(),
-        fleet_status_client: FleetStatusClient::channel(1).0,
     };
     let runtime = || Runtime {
         app: &app,
@@ -853,7 +947,6 @@ async fn denied_chat_gets_no_index_answer_from_a_held_folder_publication() {
         reliable_tx,
         lossy_overflow: Arc::default(),
         lossy_seq: Arc::default(),
-        fleet_status_client: FleetStatusClient::channel(1).0,
     };
     let runtime = || Runtime {
         app: &app,
