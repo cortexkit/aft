@@ -1256,7 +1256,7 @@ impl BgTaskRegistry {
                     saved.bash_output_list_envelope,
                 )
             };
-        Some(BgCompletion {
+        let completion = BgCompletion {
             ingress_missed: Default::default(),
             changed_files: self.changed_files_report(&metadata.task_id),
             task_id: snapshot.info.task_id,
@@ -1278,7 +1278,8 @@ impl BgTaskRegistry {
             live_descendants_omitted: snapshot.live_descendants_omitted,
             live_descendants_unavailable: snapshot.live_descendants_unavailable,
             live_descendants_summary: snapshot.live_descendants_summary,
-        })
+        };
+        Some(completion.with_single_pre_dispatch_refusal(&metadata))
     }
 
     /// Whether a watchdog wake is queued and not yet consumed by a pass.
