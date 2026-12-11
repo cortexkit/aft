@@ -1,0 +1,10 @@
+{
+  "fixtures": [
+    "crates/aft-github/src/gh_shim/v22_tests.rs",
+    "harness-goldens"
+  ],
+  "kind": "harness",
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "note": "Train of #1803, #1806, #1808, #1809, #1810, #1811, #1813; strictest member class, from #1803, #1806, #1808, #1809, #1810, #1811, #1813."
+}
