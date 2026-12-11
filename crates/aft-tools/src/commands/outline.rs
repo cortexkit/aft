@@ -7,7 +7,7 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::Serialize;
 
@@ -31,6 +31,8 @@ const BINARY_SAMPLE_BYTES: usize = 4 * 1024;
 const OUTLINE_FILE_WALK_CAP: usize = 200;
 const OUTLINE_FILE_COLLECTION_CAP: usize = 10_000;
 const TYPE_MEMBER_PREVIEW_CAP: usize = 3;
+const HDL_FILE_SYMBOL_BUDGET: Duration = Duration::from_secs(5);
+const ANALYSIS_INCOMPLETE: &str = "analysis did not finish";
 
 fn detect_language(path: &Path) -> Option<LangId> {
     crate::parser::detect_language_any(path, cfg!(feature = "wasm-grammars"))
@@ -1730,8 +1732,15 @@ fn handle_outline_files_mode(
         tree_roots.push(root);
     }
 
-    // Classify ambiguous files before computing directory rollups and rows.
-    let grammar_gaps = populate_downloaded_file_symbols(&mut file_entries, ctx, &mut skipped_files);
+    // Keep reporting unavailable Luau even when its rows are rolled up.
+    let mut grammar_gaps = populate_downloaded_file_symbols(
+        0..file_entries.len(),
+        &mut file_entries,
+        ctx,
+        &mut skipped_files,
+        "luau",
+        None,
+    );
     for root in &tree_roots {
         aggregate_outline_directory(*root, &mut directory_nodes, &file_entries);
     }
@@ -1741,6 +1750,18 @@ fn handle_outline_files_mode(
         &file_entries,
         max_output_bytes.saturating_sub(empty_targets.iter().map(String::len).sum::<usize>()),
     );
+    let file_rows = rows.iter().filter_map(|row| match row {
+        OutlineTableRow::File(id) => Some(*id),
+        OutlineTableRow::Rollup(_) => None,
+    });
+    grammar_gaps.extend(populate_downloaded_file_symbols(
+        file_rows,
+        &mut file_entries,
+        ctx,
+        &mut skipped_files,
+        "systemverilog",
+        Some(Instant::now() + hdl_file_symbol_budget()),
+    ));
     populate_rendered_file_symbols(&rows, &mut file_entries, ctx);
     let table = format_files_table(&rows, &directory_nodes, &file_entries, max_output_bytes);
     let mut text = table.into_string();
@@ -2213,7 +2234,8 @@ fn plan_outline_file_rows_with_length(
 fn outline_file_entry(path: &Path, display_root: &Path) -> Option<OutlineFileEntry> {
     let rel_path =
         relative_path_from_root(path, display_root).unwrap_or_else(|| path_to_slash(path));
-    let detected_language = if crate::parser::downloaded::ambiguous_hdl_path(path) {
+    let ambiguous = crate::parser::downloaded::ambiguous_hdl_path(path);
+    let detected_language = if ambiguous {
         None
     } else {
         crate::parser::detect_language_any(path, cfg!(feature = "wasm-grammars"))
@@ -2228,29 +2250,52 @@ fn outline_file_entry(path: &Path, display_root: &Path) -> Option<OutlineFileEnt
         outline_file_language(path, detected_language)
     };
 
+    // Treat HDL candidates as potential code for rollup planning, without
+    // claiming a language until a rendered file's source has been checked.
+    let hdl_candidate = ambiguous && !content.binary && downloaded_language(path).is_some();
     Some(OutlineFileEntry {
         path: rel_path,
         language: language.to_string(),
         symbols: None,
         lines: content.lines,
         absolute_path: path.to_path_buf(),
-        data_doc: is_data_doc_outline_file(path, detected_language),
+        data_doc: !hdl_candidate && is_data_doc_outline_file(path, detected_language),
     })
 }
 
+fn hdl_file_symbol_budget() -> Duration {
+    #[cfg(feature = "test-hooks")]
+    if let Some(milliseconds) = std::env::var("AFT_TEST_OUTLINE_HDL_BUDGET_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+    {
+        return Duration::from_millis(milliseconds).min(HDL_FILE_SYMBOL_BUDGET);
+    }
+    HDL_FILE_SYMBOL_BUDGET
+}
+
 fn populate_downloaded_file_symbols(
+    file_ids: impl Iterator<Item = usize>,
     file_entries: &mut [OutlineFileEntry],
     ctx: &AppContext,
     skipped_files: &mut Vec<SkippedFile>,
+    language: &str,
+    deadline: Option<Instant>,
 ) -> Vec<serde_json::Value> {
     let mut gaps = Vec::new();
     let mut dynamic_parser = FileParser::with_symbol_cache(ctx.symbol_cache())
         .with_source_capture()
         .with_dynamic_languages(cfg!(feature = "wasm-grammars"));
-    // A directory rollup hides symbol rows, not the files' parse coverage.
-    for entry in file_entries {
+    for file_id in file_ids {
+        let entry = &mut file_entries[file_id];
         let path = &entry.absolute_path;
-        if downloaded_language(path).is_none() || entry.symbols.is_some() {
+        if downloaded_language(path) != Some(language) || entry.symbols.is_some() {
+            continue;
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            || deadline.is_some() && aft_base::work_deadline::expired()
+        {
+            skipped_files.push(SkippedFile::new(&entry.path, ANALYSIS_INCOMPLETE));
             continue;
         }
         let metadata = match crate::bounded_io::metadata(path) {
@@ -2289,21 +2334,33 @@ fn populate_downloaded_file_symbols(
                 }
             }
         }
-        let symbols = crate::data_layer::grammar::prepare_for_read(ctx, path).and_then(|_| {
-            let parsed = dynamic_parser.parse_snapshot(path)?;
-            if ambiguous {
-                entry.language = language_id(parsed.lang).to_string();
-                entry.data_doc = false;
-            }
-            if parsed.tree.root_node().has_error() {
-                skipped_files.push(SkippedFile::new(&entry.path, "parse_error"));
-                return Ok(None);
-            }
-            dynamic_parser
-                .extract_symbols_from_snapshot(path, &parsed)
-                .map(|symbols| Some(symbols.len()))
-        });
+        let mut extract = || {
+            crate::data_layer::grammar::prepare_for_read(ctx, path).and_then(|_| {
+                let parsed = dynamic_parser.parse_snapshot(path)?;
+                if ambiguous {
+                    entry.language = language_id(parsed.lang).to_string();
+                    entry.data_doc = false;
+                }
+                if parsed.tree.root_node().has_error() {
+                    skipped_files.push(SkippedFile::new(&entry.path, "parse_error"));
+                    return Ok(None);
+                }
+                dynamic_parser
+                    .extract_symbols_from_snapshot(path, &parsed)
+                    .map(|symbols| Some(symbols.len()))
+            })
+        };
+        // The parser observes the earlier of this shared deadline and its
+        // grammar limit, even when a single source uses the whole budget.
+        let symbols = match deadline {
+            Some(deadline) => aft_base::work_deadline::run(deadline, extract),
+            None => Ok(extract()),
+        };
         dynamic_parser.evict_parse_tree(path);
+        let Ok(symbols) = symbols else {
+            skipped_files.push(SkippedFile::new(&entry.path, ANALYSIS_INCOMPLETE));
+            continue;
+        };
         match symbols {
             Ok(Some(count)) => entry.symbols = Some(count),
             Ok(None) => (),
@@ -2598,7 +2655,9 @@ fn files_table_fields(
                 format!(
                     "{:<language_width$} {:>5} syms",
                     entry.language,
-                    entry.symbols.unwrap_or(0)
+                    entry
+                        .symbols
+                        .map_or_else(|| "-".to_string(), |count| count.to_string())
                 ),
                 entry
                     .lines

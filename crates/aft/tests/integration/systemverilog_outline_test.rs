@@ -7,11 +7,21 @@ use serde_json::{json, Value};
 use super::helpers::AftProcess;
 
 fn offline_aft(root: &Path, storage: &Path) -> AftProcess {
+    offline_aft_with_env(root, storage, &[])
+}
+
+fn offline_aft_with_env(
+    root: &Path,
+    storage: &Path,
+    extra_env: &[(&str, &std::ffi::OsStr)],
+) -> AftProcess {
     let transport = storage.join("missing-downloads");
-    let mut aft = AftProcess::spawn_with_env(&[
+    let mut env = vec![
         ("AFT_TEST_GRAMMAR_STORAGE", storage.as_os_str()),
         ("AFT_TEST_GRAMMAR_TRANSPORT_DIR", transport.as_os_str()),
-    ]);
+    ];
+    env.extend_from_slice(extra_env);
+    let mut aft = AftProcess::spawn_with_env(&env);
     let config = aft.send(&json!({
         "id":"configure", "command":"configure", "harness":"opencode",
         "project_root":root, "storage_dir":storage,
@@ -20,6 +30,14 @@ fn offline_aft(root: &Path, storage: &Path) -> AftProcess {
     }).to_string());
     assert_eq!(config["success"], true, "{config:#}");
     aft
+}
+
+fn install_systemverilog_fixture(storage: &Path) {
+    let artifact = std::env::var_os("AFT_TEST_SYSTEMVERILOG_WASM").expect("path to test artifact");
+    let entry = aft::grammar::manifest("systemverilog").unwrap();
+    let cache = storage.join("grammars");
+    fs::create_dir(&cache).unwrap();
+    fs::copy(artifact, cache.join(format!("{}.wasm", entry.sha256))).unwrap();
 }
 
 fn request(aft: &mut AftProcess, name: &str, arguments: Value, retry: bool) -> Value {
@@ -202,13 +220,9 @@ fn systemverilog_oversized_sources_are_refused_before_grammar_loading() {
 #[test]
 #[ignore = "requires AFT_TEST_SYSTEMVERILOG_WASM pointing to the built or published artifact"]
 fn systemverilog_cached_grammar_outlines_and_zooms_the_design_offline() {
-    let artifact = std::env::var_os("AFT_TEST_SYSTEMVERILOG_WASM").expect("path to test artifact");
-    let entry = aft::grammar::manifest("systemverilog").unwrap();
     let root = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();
-    let cache = storage.path().join("grammars");
-    fs::create_dir(&cache).unwrap();
-    fs::copy(artifact, cache.join(format!("{}.wasm", entry.sha256))).unwrap();
+    install_systemverilog_fixture(storage.path());
     let fixtures = super::test_helpers::manifest_dir().join("tests/fixtures/systemverilog");
     for file in fs::read_dir(fixtures).unwrap() {
         let file = file.unwrap();
@@ -398,34 +412,115 @@ fn systemverilog_cached_grammar_outlines_and_zooms_the_design_offline() {
 
 #[test]
 #[ignore = "requires AFT_TEST_SYSTEMVERILOG_WASM pointing to the published artifact"]
+fn systemverilog_files_mode_parses_only_rendered_rows_and_names_budget_gaps() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    install_systemverilog_fixture(storage.path());
+    for (name, source) in [
+        ("visible.v", "module visible; endmodule\n"),
+        ("header.svh", "module header; endmodule\n"),
+        ("plain.rs", "fn plain() {}\n"),
+    ] {
+        fs::write(root.path().join(name), source).unwrap();
+    }
+    let hidden = root.path().join("data");
+    fs::create_dir(&hidden).unwrap();
+    // A data-heavy folder is rolled up. Its large HDL files still count as
+    // files and lines, but have no rendered rows that would need a parse.
+    for index in 0..18 {
+        fs::write(hidden.join(format!("data-{index}.txt")), "notes\n").unwrap();
+    }
+    let padding = "x".repeat(512 * 1024);
+    for name in ["hidden.v", "hidden.sv"] {
+        fs::write(
+            hidden.join(name),
+            format!("/*{padding}*/\nmodule hidden; endmodule\n"),
+        )
+        .unwrap();
+    }
+    let arguments = json!({"target":root.path(), "files":true});
+    let mut aft = offline_aft(root.path(), storage.path());
+    let reply = request(&mut aft, "outline", arguments.clone(), true);
+    assert_eq!(reply["complete"], true, "{reply:#}");
+    assert_eq!(reply["rollup_count"], 1, "{reply:#}");
+    let text = reply["text"].as_str().unwrap();
+    assert!(
+        text.contains("data/") && !text.contains("hidden.v"),
+        "{text}"
+    );
+    let row = |file: &str| outline_file_row(&reply, file);
+    assert_eq!(row("visible.v")["language"], "systemverilog");
+    assert_eq!(row("visible.v")["symbols"], 1);
+    assert_eq!(row("header.svh")["symbols"], 1);
+    for file in ["data/hidden.v", "data/hidden.sv"] {
+        assert_eq!(row(file)["lines"], 2);
+        assert!(row(file)["symbols"].is_null(), "{reply:#}");
+    }
+    assert_eq!(row("data/hidden.v")["language"], "unknown");
+    drop(aft);
+
+    let mut aft = offline_aft_with_env(
+        root.path(),
+        storage.path(),
+        &[("AFT_TEST_OUTLINE_HDL_BUDGET_MS", std::ffi::OsStr::new("0"))],
+    );
+    let partial = request(&mut aft, "outline", arguments, false);
+    assert_eq!(partial["success"], true, "{partial:#}");
+    assert_eq!(partial["complete"], false, "{partial:#}");
+    let mut gaps = partial["skipped_files"].as_array().unwrap().clone();
+    gaps.sort_by_key(|gap| gap["file"].as_str().unwrap().to_string());
+    assert_eq!(
+        Value::Array(gaps),
+        json!([
+            {"file":"header.svh", "reason":"analysis did not finish"},
+            {"file":"visible.v", "reason":"analysis did not finish"},
+        ]),
+        "{partial:#}"
+    );
+    assert_eq!(outline_file_row(&partial, "plain.rs")["symbols"], 1);
+    assert!(outline_file_row(&partial, "visible.v")["symbols"].is_null());
+}
+
+fn outline_file_row<'a>(reply: &'a Value, file: &str) -> &'a Value {
+    reply["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["path"] == file)
+        .unwrap_or_else(|| panic!("missing {file}: {reply:#}"))
+}
+
+#[test]
+#[ignore = "requires AFT_TEST_SYSTEMVERILOG_WASM pointing to the published artifact"]
 fn systemverilog_detection_reuses_the_index_tree_and_names_actual_timeouts() {
     use aft::parser::{downloaded, LangId};
-    let artifact = std::env::var_os("AFT_TEST_SYSTEMVERILOG_WASM").unwrap();
     let storage = tempfile::tempdir().unwrap();
-    let entry = aft::grammar::manifest("systemverilog").unwrap();
     let registry = aft::grammar::registry("systemverilog").unwrap();
     registry.set_storage_root(storage.path().into());
     let metrics_root = tempfile::tempdir().unwrap();
-    let metrics = systemverilog_metrics_scan(metrics_root.path());
+    let metrics = systemverilog_metrics_scan(
+        metrics_root.path(),
+        &[
+            ("metrics_design.v", "module metrics_design; endmodule\n"),
+            ("metrics_header.vh", "module metrics_header; endmodule\n"),
+            ("proof.v", "Theorem identity : True.\n"),
+        ],
+    );
     assert!(registry.stored().is_err());
     let before = metrics();
+    assert_eq!(before["complete"], false, "{before:#}");
+    assert_eq!(before["files"], 0, "{before:#}");
+    assert_eq!(before["by_language"], json!({}), "{before:#}");
     assert_eq!(
-        before["by_language"]["unknown"]["file_count"], 3,
+        before["skipped_files"],
+        json!([
+            {"file":"metrics_design.v", "reason":"analysis did not finish"},
+            {"file":"metrics_header.vh", "reason":"analysis did not finish"},
+            {"file":"proof.v", "reason":"analysis did not finish"},
+        ]),
         "{before:#}"
     );
-    assert!(
-        before["by_language"]["systemverilog"].is_null(),
-        "{before:#}"
-    );
-    fs::create_dir(storage.path().join("grammars")).unwrap();
-    fs::copy(
-        artifact,
-        storage
-            .path()
-            .join("grammars")
-            .join(format!("{}.wasm", entry.sha256)),
-    )
-    .unwrap();
+    install_systemverilog_fixture(storage.path());
     registry.stored().unwrap();
     // Same process, same memo, and no edits to the scanned files.
     let after = metrics();
@@ -437,6 +532,10 @@ fn systemverilog_detection_reuses_the_index_tree_and_names_actual_timeouts() {
         after["by_language"]["unknown"]["file_count"], 1,
         "{after:#}"
     );
+    assert!(after["skipped_files"].is_null(), "{after:#}");
+    assert_eq!(after["symbols_complete"], true, "{after:#}");
+    assert_systemverilog_metrics_timeout_is_partial();
+    assert_systemverilog_dense_tree_is_reused();
     for (path, source, expected) in [
         (
             "actual.v",
@@ -545,23 +644,19 @@ fn systemverilog_detection_reuses_the_index_tree_and_names_actual_timeouts() {
     assert!(!recovered.root_node().has_error());
 }
 
-fn systemverilog_metrics_scan(root: &Path) -> impl Fn() -> Value {
+fn systemverilog_metrics_scan(root: &Path, sources: &[(&str, &str)]) -> impl Fn() -> Value {
     use aft::inspect::scanners::metrics::run_metrics_scan;
     use aft::inspect::{InspectCategory, InspectJob, JobKey, JobScope};
     use std::sync::{Arc, RwLock};
 
-    let scope_files = [
-        ("metrics_design.v", "module metrics_design; endmodule\n"),
-        ("metrics_header.vh", "module metrics_header; endmodule\n"),
-        ("proof.v", "Theorem identity : True.\n"),
-    ]
-    .into_iter()
-    .map(|(name, source)| {
-        let path = root.join(name);
-        fs::write(&path, source).unwrap();
-        path
-    })
-    .collect();
+    let scope_files = sources
+        .iter()
+        .map(|(name, source)| {
+            let path = root.join(name);
+            fs::write(&path, source).unwrap();
+            path
+        })
+        .collect();
     let scope = JobScope::for_project(root.to_path_buf());
     let category = InspectCategory::Metrics;
     let job = InspectJob {
@@ -578,4 +673,85 @@ fn systemverilog_metrics_scan(root: &Path) -> impl Fn() -> Value {
         callgraph_snapshot: None,
     };
     move || run_metrics_scan(&job).outcome.unwrap().aggregate
+}
+
+fn assert_systemverilog_metrics_timeout_is_partial() {
+    use aft::parser::downloaded::with_hdl_parse_deadline_for_test;
+
+    let root = tempfile::tempdir().unwrap();
+    let metrics = systemverilog_metrics_scan(
+        root.path(),
+        &[("timeout.vh", "module metrics_timeout; endmodule\n")],
+    );
+    // Install the thread-local parse limit on the scanner's only worker.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let partial = pool.install(|| with_hdl_parse_deadline_for_test(Duration::ZERO, &metrics));
+    assert_eq!(partial["complete"], false, "{partial:#}");
+    assert_eq!(partial["by_language"], json!({}), "{partial:#}");
+    assert_eq!(
+        partial["skipped_files"],
+        json!([
+            {"file":"timeout.vh", "reason":"analysis did not finish"}
+        ]),
+        "{partial:#}"
+    );
+    let retried = metrics();
+    assert_eq!(
+        retried["by_language"]["systemverilog"]["file_count"], 1,
+        "{retried:#}"
+    );
+    assert!(retried["skipped_files"].is_null(), "{retried:#}");
+}
+
+fn assert_systemverilog_dense_tree_is_reused() {
+    use aft::parser::downloaded::{
+        cached_hdl_tree, classify_hdl_source, count_hdl_parses_for_test,
+    };
+
+    let path = Path::new("dense.v");
+    let header = "module dense;\n";
+    let footer = "endmodule\n";
+    let wire = "wire signal_a;\n";
+    let nodes = |source: &str| {
+        classify_hdl_source(path, source)
+            .unwrap()
+            .unwrap()
+            .root_node()
+            .descendant_count()
+    };
+    let empty = nodes(&format!("{header}{footer}"));
+    let nodes_per_wire = nodes(&format!("{header}{wire}{footer}")) - empty;
+    // The tree estimate exceeds the 16 MiB retention budget while the source
+    // and traversal fit the parser and symbol extraction limits.
+    let source = format!("{header}{}{footer}", wire.repeat(145_000 / nodes_per_wire));
+    let metrics_root = tempfile::tempdir().unwrap();
+    let metrics = systemverilog_metrics_scan(metrics_root.path(), &[("dense.v", &source)]);
+    let (metrics, parses) = count_hdl_parses_for_test(&source, metrics);
+    assert_eq!(
+        metrics["by_language"]["systemverilog"]["symbol_count"], 1,
+        "{metrics:#}"
+    );
+    assert_eq!(
+        parses, 1,
+        "metrics must count symbols from the classification tree"
+    );
+    assert!(
+        cached_hdl_tree(&source).is_none(),
+        "fixture tree must exceed the retention budget"
+    );
+
+    let index_root = tempfile::tempdir().unwrap();
+    fs::write(index_root.path().join(path), &source).unwrap();
+    let (indexed, parses) = count_hdl_parses_for_test(&source, || {
+        aft::data_layer::trace_measure::build_for_test(index_root.path(), 2).unwrap()
+    });
+    assert!(indexed.resolved.contains_key("dense.v"));
+    assert_eq!(
+        parses, 1,
+        "index extraction must reuse the classification tree"
+    );
+    assert!(cached_hdl_tree(&source).is_none());
 }

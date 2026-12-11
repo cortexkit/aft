@@ -1,18 +1,17 @@
 //! Shared admission for downloaded grammars: bound input before loading/parsing,
 //! and confirm ambiguous HDL extensions from the same tree consumers use.
 
-use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-use std::sync::{LazyLock, Mutex};
 use tree_sitter::Tree;
 
 use super::{AftError, LangId};
 
+mod cache;
+use cache::{TreeNeeded, HDL_CACHE};
+
 /// SystemVerilog source ceiling, matching the background indexer's read limit.
 pub const MAX_SOURCE_MIB: usize = 4;
 pub const MAX_SOURCE_BYTES: usize = MAX_SOURCE_MIB * 1024 * 1024;
-const TREE_BUDGET: usize = 16 * 1024 * 1024;
-const MAX_CACHE_ENTRIES: usize = 1024;
 
 #[cfg(feature = "test-hooks")]
 thread_local! {
@@ -42,21 +41,6 @@ pub fn with_hdl_parse_deadline_for_test<T>(
     let _restore = Restore(TEST_DEADLINE.with(|slot| slot.replace(Some(deadline))));
     run()
 }
-
-#[derive(Default)]
-struct HdlCache {
-    entries: HashMap<blake3::Hash, HdlEntry>,
-    order: VecDeque<blake3::Hash>,
-    bytes: usize,
-}
-
-struct HdlEntry {
-    confirmed: bool,
-    tree: Option<Tree>,
-    bytes: usize,
-}
-
-static HDL_CACHE: LazyLock<Mutex<HdlCache>> = LazyLock::new(Default::default);
 
 pub(super) fn is_hdl_path(path: &Path) -> bool {
     crate::grammar::manifest_for_path(path).is_some_and(|entry| entry.language == "systemverilog")
@@ -125,70 +109,35 @@ pub(super) fn read_source(path: &Path) -> std::io::Result<String> {
 }
 
 pub fn cached_hdl_tree(source: &str) -> Option<Tree> {
-    cached(&blake3::hash(source.as_bytes())).and_then(|(_, tree)| tree)
+    HDL_CACHE.cached_tree(blake3::hash(source.as_bytes()))
 }
 
-fn cached(hash: &blake3::Hash) -> Option<(bool, Option<Tree>)> {
-    let cache = HDL_CACHE.lock().unwrap_or_else(|error| error.into_inner());
-    let entry = cache.entries.get(hash)?;
-    Some((entry.confirmed, entry.tree.clone()))
-}
-
-fn remember(hash: blake3::Hash, source_len: usize, tree: &Tree) -> bool {
-    let confirmed = confirms_hdl(tree);
-    let estimate =
-        source_len.saturating_add(tree.root_node().descendant_count().saturating_mul(128));
-    let bytes = if estimate <= TREE_BUDGET { estimate } else { 0 };
-    let mut cache = HDL_CACHE.lock().unwrap_or_else(|error| error.into_inner());
-    if cache.entries.contains_key(&hash) {
-        return confirmed;
-    }
-    while cache.entries.len() >= MAX_CACHE_ENTRIES || cache.bytes + bytes > TREE_BUDGET {
-        let oldest = cache
-            .order
-            .pop_front()
-            .expect("cache order matches entries");
-        let entry = cache.entries.remove(&oldest).expect("queued entry exists");
-        cache.bytes -= entry.bytes;
-    }
-    cache.bytes += bytes;
-    cache.order.push_back(hash);
-    cache.entries.insert(
-        hash,
-        HdlEntry {
-            confirmed,
-            tree: (bytes != 0).then(|| tree.clone()),
-            bytes,
-        },
-    );
-    confirmed
+fn detect_hdl(
+    path: &Path,
+    source: &str,
+    needed: TreeNeeded,
+) -> Result<(bool, Option<Tree>), AftError> {
+    check_source_size(path, source.len() as u64)?;
+    let hash = blake3::hash(source.as_bytes());
+    HDL_CACHE.get_or_parse(hash, source.len(), needed, || {
+        #[cfg(feature = "test-hooks")]
+        parse_probe::record(hash);
+        super::parse_source_with_parser(path, source, LangId::SystemVerilog)
+    })
 }
 
 pub fn parse_hdl(path: &Path, source: &str) -> Result<Tree, AftError> {
-    check_source_size(path, source.len() as u64)?;
-    let hash = blake3::hash(source.as_bytes());
-    let previous = cached(&hash);
-    let ambiguous = ambiguous_hdl_path(path);
-    let unsupported = || {
-        AftError::InvalidRequest {
-        message: format!(
-            "unsupported file type: {} is not confirmed as SystemVerilog (requires a design unit and no top-level parse error)",
-            path.display()
-        ),
-    }
+    let tree = if ambiguous_hdl_path(path) {
+        classify_hdl_source(path, source)?
+    } else {
+        detect_hdl(path, source, TreeNeeded::Always)?.1
     };
-    let (confirmed, tree) = match previous {
-        Some((false, _)) if ambiguous => return Err(unsupported()),
-        Some((confirmed, Some(tree))) => (confirmed, tree),
-        _ => {
-            let tree = super::parse_source_with_parser(path, source, LangId::SystemVerilog)?;
-            (remember(hash, source.len(), &tree), tree)
-        }
-    };
-    if ambiguous && !confirmed {
-        return Err(unsupported());
-    }
-    Ok(tree)
+    tree.ok_or_else(|| AftError::InvalidRequest {
+            message: format!(
+                "unsupported file type: {} is not confirmed as SystemVerilog (requires a design unit and no top-level parse error)",
+                path.display()
+            ),
+    })
 }
 
 /// Only actual syntax nodes count; comments and strings are never evidence.
@@ -221,11 +170,49 @@ pub fn confirm_hdl_source(path: &Path, source: &str) -> Result<bool, AftError> {
     if !ambiguous_hdl_path(path) {
         return Ok(true);
     }
-    check_source_size(path, source.len() as u64)?;
-    let hash = blake3::hash(source.as_bytes());
-    if let Some((confirmed, _)) = cached(&hash) {
-        return Ok(confirmed);
-    }
-    let tree = super::parse_source_with_parser(path, source, LangId::SystemVerilog)?;
-    Ok(remember(hash, source.len(), &tree))
+    detect_hdl(path, source, TreeNeeded::Never).map(|(confirmed, _)| confirmed)
 }
+
+/// Classify ambiguous HDL and return the tree for immediate extraction, even
+/// when it cannot be retained in the process-wide cache. `None` is a completed
+/// non-HDL verdict; failures to check are errors.
+pub fn classify_hdl_source(path: &Path, source: &str) -> Result<Option<Tree>, AftError> {
+    let (confirmed, tree) = detect_hdl(path, source, TreeNeeded::IfConfirmed)?;
+    Ok(if confirmed { tree } else { None })
+}
+
+#[cfg(feature = "test-hooks")]
+mod parse_probe {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+
+    use blake3::Hash;
+
+    static COUNTS: LazyLock<Mutex<HashMap<Hash, usize>>> = LazyLock::new(Default::default);
+
+    pub(super) fn record(hash: Hash) {
+        if let Some(count) = COUNTS.lock().unwrap().get_mut(&hash) {
+            *count += 1;
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn count_hdl_parses_for_test<T>(source: &str, run: impl FnOnce() -> T) -> (T, usize) {
+        struct Observe(Hash);
+        impl Drop for Observe {
+            fn drop(&mut self) {
+                COUNTS.lock().unwrap().remove(&self.0);
+            }
+        }
+        let hash = blake3::hash(source.as_bytes());
+        assert!(COUNTS.lock().unwrap().insert(hash, 0).is_none());
+        let observe = Observe(hash);
+        let value = run();
+        let count = COUNTS.lock().unwrap()[&hash];
+        drop(observe);
+        (value, count)
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+pub use parse_probe::count_hdl_parses_for_test;
