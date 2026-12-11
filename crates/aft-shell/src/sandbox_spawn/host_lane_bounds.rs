@@ -38,10 +38,10 @@ fn derive_with_home(
     let resolutions = resolve_sandbox_for_all_harnesses(project.tiers, project.config_mode)
         .map_err(io::Error::other)?;
     let mut bounds = WriteBounds::default();
-    bounds.task_roots.extend([
-        super::managed_task_temp_root().to_path_buf(),
-        project.storage_root.join("bash-tasks"),
-    ]);
+    bounds.task_roots = task_artifact_candidates(project.storage_root)?;
+    bounds
+        .task_roots
+        .push(super::managed_task_temp_root().to_path_buf());
     bounds.task_roots.extend_from_slice(project.task_roots);
     for (harness, sandbox) in resolutions {
         if let Some(harness) = harness {
@@ -68,6 +68,12 @@ fn derive_with_home(
     bounds
         .trees
         .extend(super::worker_reads::default_cache_roots(&home));
+    // Both bubblewrap and direct Landlock allow the settings directories in
+    // Strict mode. Include those grants without probing either backend.
+    bounds.trees.extend(super::settings_grants::candidate_paths(
+        &home,
+        env_path("XDG_CONFIG_HOME").as_deref(),
+    ));
 
     let roots = worktrees::checkout_roots(&project_root, &mut bounds)?;
     bounds.trees.extend(roots.iter().cloned());
@@ -84,6 +90,29 @@ fn derive_with_home(
         }
     }
     Ok(bounds)
+}
+
+fn task_artifact_candidates(storage: &Path) -> io::Result<Vec<PathBuf>> {
+    if !storage.is_absolute() {
+        return Err(io::Error::other("task storage is not absolute"));
+    }
+    let mut roots = vec![storage.join("bash-tasks")];
+    let entries = match fs::read_dir(storage) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(roots),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(crate::bash_background::persistence::is_harness_store_name)
+        {
+            roots.push(entry.path().join("bash-tasks"));
+        }
+    }
+    Ok(roots)
 }
 
 fn existing_dir(path: &Path) -> io::Result<PathBuf> {

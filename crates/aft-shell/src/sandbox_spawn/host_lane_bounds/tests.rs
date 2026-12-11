@@ -2,15 +2,8 @@ use super::*;
 use aft_base::config::Config;
 use aft_base::config_resolve::{ConfigMode, ConfigTier};
 use aft_db::access_policy::{AccessGrant, AccessOperation};
-use aft_db::db::{access_grants, run_migrations};
-use rusqlite::Connection;
+use aft_db::db::{access_grants, open, TrackedConnection};
 use serde_json::{json, Value};
-
-fn db() -> Connection {
-    let mut db = Connection::open_in_memory().unwrap();
-    run_migrations(&mut db).unwrap();
-    db
-}
 
 fn tier(sandbox: Value, harnesses: Value) -> ConfigTier {
     ConfigTier {
@@ -26,7 +19,7 @@ struct Fixture {
     home: PathBuf,
     project: PathBuf,
     storage: PathBuf,
-    db: Connection,
+    db: TrackedConnection,
 }
 
 impl Fixture {
@@ -39,13 +32,14 @@ impl Fixture {
         for dir in [&home, &project] {
             fs::create_dir(dir).unwrap();
         }
+        let db = open(&root.join("aft.db")).unwrap();
         Self {
             _temp: temp,
             root,
             home,
             project,
             storage,
-            db: db(),
+            db,
         }
     }
 
@@ -91,13 +85,31 @@ fn checks_other_harnesses_and_forced_strict_with_off_roles() {
     );
     let warning = [tier(
         json!({"profile":{"head":"strict","worker":"strict"}}),
-        json!({"runner": false}),
+        json!({"runner": {"edit_mode": "future"}}),
     )];
-    assert!(f
-        .bounds(&warning)
-        .unwrap_err()
-        .to_string()
-        .contains("non-object harness override"));
+    let resolution = aft_base::config_resolve::resolve_config_for_harness(
+        &warning,
+        Some(&aft_base::harness::Harness::Runner),
+    );
+    assert!(resolution.errors.is_empty(), "{:?}", resolution.errors);
+    assert!(resolution
+        .warnings
+        .iter()
+        .any(|warning| warning.code == "invalid_edit_mode"));
+    assert!(f.bounds(&warning).is_err());
+    let result = crate::bash_permissions::host_lane_analyzer::analyze_for_project(
+        "/bin/ls",
+        crate::bash_background::BashShell::Bash,
+        Path::new("/bin/bash"),
+        &f.project,
+        &std::collections::BTreeMap::new(),
+        f.inputs(&warning),
+    );
+    use crate::bash_permissions::host_lane_analyzer::{NotProvable, ProgramRefusal};
+    assert_eq!(
+        result,
+        Err(NotProvable::ProgramPolicy(ProgramRefusal::AgentWritable))
+    );
 }
 
 #[test]
@@ -239,6 +251,31 @@ fn reads_worktree_registrations_and_refuses_an_unreadable_roster() {
 }
 
 #[test]
+fn bounds_include_task_artifacts_and_linux_settings_without_a_backend_probe() {
+    let f = Fixture::new();
+    let artifact = f.storage.join("mcp--not-in-config/bash-tasks");
+    fs::create_dir_all(&artifact).unwrap();
+    let xdg = f.root.join("xdg");
+    let configs = [tier(
+        json!({"profile":{"worker":"strict","head":"strict"}}),
+        json!({}),
+    )];
+    let derive = |bwrap_path: &str| {
+        derive_with_home(f.inputs(&configs), &f.home, |name| match name {
+            "XDG_CONFIG_HOME" => Some(xdg.clone()),
+            "PATH" => Some(PathBuf::from(bwrap_path)),
+            _ => None,
+        })
+        .unwrap()
+    };
+    let bounds = derive("/usr/bin");
+    assert_eq!(bounds, derive("/no-bwrap"));
+    assert!(bounds.trees.contains(&artifact));
+    assert!(bounds.trees.contains(&xdg.join("cortexkit")));
+    assert!(!xdg.exists());
+}
+
+#[test]
 #[ignore = "requires a built aft launcher and working native sandbox"]
 fn host_lane_native_writability_uses_configured_levels() {
     use crate::bash_background::BashShell;
@@ -248,7 +285,7 @@ fn host_lane_native_writability_uses_configured_levels() {
     use crate::sandbox_spawn::policy_fixture::SandboxFixture;
     use crate::sandbox_spawn::AuthenticatedPrincipal;
     use std::collections::BTreeMap;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{symlink, PermissionsExt};
     use std::process::Command;
 
     let launcher = PathBuf::from(
@@ -260,22 +297,62 @@ fn host_lane_native_writability_uses_configured_levels() {
     let f = Fixture::new();
     let allowed = f.root.join("extra-write-root");
     let outside = f.root.join("outside");
+    let other = f.root.join("other-harness");
+    let jail = f.root.join("worker-target");
+    let granted = f.root.join("saved-grant");
+    let deny = f.project.join(".cortexkit");
     let allowed_tool = allowed.join("tool");
     let outside_tool = outside.join("tool");
     let task_io = f
         .storage
         .join("bash-tasks/session/bash-0123456789abcdef/io");
-    for folder in [&allowed, &outside, &task_io] {
+    for folder in [&allowed, &outside, &other, &jail, &granted, &deny, &task_io] {
         fs::create_dir_all(folder).unwrap();
     }
-    for path in [&allowed_tool, &outside_tool] {
-        fs::copy("/bin/ls", path).unwrap();
+    for folder in [&allowed, &outside, &other, &jail, &granted, &deny] {
+        let path = folder.join("tool");
+        fs::copy("/bin/ls", &path).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
     }
+    let alias = allowed.join("alias");
+    symlink(&outside_tool, &alias).unwrap();
+    let cargo = f.root.join(".cargo");
+    fs::create_dir(&cargo).unwrap();
+    fs::write(
+        cargo.join("config.toml"),
+        format!("[build]\ntarget-dir = '{}'\n", jail.display()),
+    )
+    .unwrap();
+    let scope = access_grants::ScopeKey {
+        owner: "other-owner".into(),
+        scope_ref: "other-scope".into(),
+        epoch: 1,
+    };
+    access_grants::register_scope(
+        &f.db,
+        &scope,
+        None,
+        &Config {
+            project_root: Some(granted.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    access_grants::register_agent(&f.db, &scope, "other-agent", true).unwrap();
+    access_grants::insert(
+        &f.db,
+        &scope,
+        &AccessGrant {
+            path: granted.clone(),
+            kind: GrantKind::Subtree,
+            operation: AccessOperation::Write,
+        },
+    )
+    .unwrap();
     for mode in ["strict", "standard", "credentials"] {
         let tiers = [tier(
             json!({"profile":{"head":mode,"worker":"strict"},"write_allow":[allowed]}),
-            json!({}),
+            json!({"pi":{"sandbox":{"write_allow":[other]}}}),
         )];
         let resolved = aft_base::config_resolve::resolve_config(&tiers);
         assert!(resolved.warnings.is_empty() && resolved.errors.is_empty());
@@ -333,6 +410,54 @@ fn host_lane_native_writability_uses_configured_levels() {
         );
         if level == SandboxMode::Strict {
             assert!(check(&quoted(&outside_tool)).is_ok());
+            let refusal = Err(NotProvable::ProgramPolicy(ProgramRefusal::AgentWritable));
+            for folder in [&other, &jail, &granted, &deny] {
+                assert_eq!(
+                    check(&quoted(&folder.join("tool"))),
+                    refusal,
+                    "{}",
+                    folder.display()
+                );
+            }
+            assert_eq!(
+                check(&format!("{}; {}", quoted(&outside_tool), quoted(&alias))),
+                refusal
+            );
+            let early = allowed.join("early-path");
+            fs::create_dir(&early).unwrap();
+            let path = BTreeMap::from([(
+                "PATH".into(),
+                std::env::join_paths([&early, &outside]).unwrap(),
+            )]);
+            assert!(analyze_for_project(
+                "tool",
+                BashShell::Bash,
+                Path::new("/bin/bash"),
+                &f.project,
+                &path,
+                f.inputs(&tiers)
+            )
+            .is_ok());
+            let second_link = allowed.join("second-link");
+            fs::hard_link(&outside_tool, &second_link).unwrap();
+            assert_eq!(check(&quoted(&outside_tool)), refusal);
+            fs::remove_file(second_link).unwrap();
+
+            let other_broad = [tier(
+                json!({"profile":{"head":"strict","worker":"strict"}}),
+                json!({"pi":{"sandbox":{"profile":{"head":"credentials"}}}}),
+            )];
+            assert_eq!(
+                analyze_for_project(
+                    &quoted(&outside_tool),
+                    BashShell::Bash,
+                    Path::new("/bin/bash"),
+                    &f.project,
+                    &BTreeMap::new(),
+                    f.inputs(&other_broad)
+                ),
+                refusal
+            );
         } else {
             assert_eq!(
                 check(&quoted(&outside_tool)),
