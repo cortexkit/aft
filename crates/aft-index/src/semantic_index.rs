@@ -15308,6 +15308,125 @@ public class Greeter {
     }
 
     #[test]
+    #[ignore = "writes Astrocyte replay fixtures to AFT_SPEND_SAMPLES_DIR"]
+    fn spend_usage_generate_replay_samples() {
+        use crate::search_state::rerank::remote::{remote_fixture, tests::paid_rerank_fixture};
+        use crate::search_state::rerank::{RerankBackend, RerankDoc};
+        use aft_base::spend_usage::{self, testing::with_recorder, Owner};
+
+        let output = PathBuf::from(
+            env::var_os("AFT_SPEND_SAMPLES_DIR").expect("set the replay sample output directory"),
+        );
+        fs::create_dir_all(&output).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let _project = spend_usage::track_project(root.path(), "project_sample");
+        let _owner = spend_usage::enter_owner(Owner {
+            agent_id: Some("agent_sample".into()),
+            project_id: Some("project_sample".into()),
+        });
+        let openai = SemanticBackendConfig {
+            backend: SemanticBackend::OpenAiCompatible,
+            base_url: Some("https://api.openai.com".into()),
+            model: "text-embedding-3-small".into(),
+            route_project_root: Some(root.path().to_owned()),
+            query_timeout_ms: 5_000,
+            ..SemanticBackendConfig::default()
+        };
+        let other = SemanticBackendConfig {
+            base_url: Some("https://embeddings.example.net".into()),
+            model: "sample-embedding".into(),
+            ..openai.clone()
+        };
+
+        with_recorder(|recorder| {
+            let write_sample = |name| {
+                let body = recorder.pop_body().expect(name);
+                fs::write(output.join(format!("{name}.request.json")), body).unwrap();
+            };
+            for (name, config, background, reply) in [
+                (
+                    "openai-embedding-query",
+                    &openai,
+                    false,
+                    r#"{"data":[{"embedding":[0.5]}],"usage":{"total_tokens":12}}"#,
+                ),
+                (
+                    "openai-embedding-background-fill",
+                    &openai,
+                    true,
+                    r#"{"data":[{"embedding":[0.5]}],"usage":{"total_tokens":36}}"#,
+                ),
+                (
+                    "embedding-no-usage",
+                    &openai,
+                    false,
+                    r#"{"data":[{"embedding":[0.5]}]}"#,
+                ),
+                (
+                    "other-endpoint-embedding",
+                    &other,
+                    false,
+                    r#"{"data":[{"embedding":[0.5]}],"usage":{"total_tokens":7}}"#,
+                ),
+            ] {
+                let (endpoint, provider) = start_mock_http_server(move |_, _, _| reply.into());
+                let mut model = SemanticEmbeddingModel::from_config(config).unwrap();
+                use_paid_embedding_fixture(&mut model, endpoint);
+                if background {
+                    model.embed(vec!["sample index row".into()]).unwrap();
+                } else {
+                    model
+                        .embed_query_cached("sample query", QueryBudget::from_config(config))
+                        .unwrap();
+                }
+                provider.join().unwrap();
+                write_sample(name);
+            }
+
+            let (endpoint, provider) = remote_fixture::serve(
+                r#"{"results":[{"index":0,"relevance_score":0.6}],"usage":{"total_tokens":24}}"#,
+                200,
+                Duration::ZERO,
+            );
+            paid_rerank_fixture(endpoint, "rerank-2.5", None, None)
+                .score(
+                    "sample query",
+                    &[RerankDoc {
+                        text: "sample result",
+                    }],
+                    Instant::now() + Duration::from_secs(5),
+                )
+                .unwrap();
+            provider.join().unwrap();
+            write_sample("voyage-rerank-query");
+
+            let provider = ProgrammableEmbeddingServer::start(Duration::ZERO);
+            provider.set_never_answer(true);
+            let config = SemanticBackendConfig {
+                query_timeout_ms: 1_000,
+                ..openai
+            };
+            let mut model = SemanticEmbeddingModel::from_config_for_query(&config).unwrap();
+            use_paid_embedding_fixture(&mut model, provider.base_url.clone());
+            let error = model
+                .embed_query_cached("sample query", QueryBudget::from_config(&config))
+                .expect_err("fixture does not answer");
+            assert_eq!(
+                query_embedding_timeout_budget(&error),
+                Some(1_000),
+                "{error}"
+            );
+            assert_eq!(
+                provider.request_sizes(),
+                vec![1],
+                "timeout must follow a sent request"
+            );
+            write_sample("embedding-outcome-unknown");
+            assert!(recorder.pop_body().is_none());
+        });
+    }
+
+    #[test]
     fn spend_usage_embedding_finishes_with_an_unanswered_tracker_call() {
         use aft_base::spend_usage::{self, testing::with_recorder, Owner};
 
