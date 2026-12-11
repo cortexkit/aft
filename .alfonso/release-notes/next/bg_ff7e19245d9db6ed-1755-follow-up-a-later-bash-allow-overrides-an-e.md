@@ -1,1 +1,0 @@
-- OpenCode agents that allow all shell commands after a default deny no longer get extra prompts for unreadable commands (#1755, thanks @null-axiom).
