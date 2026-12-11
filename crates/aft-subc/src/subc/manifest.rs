@@ -720,6 +720,9 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
             ConsumerRole::ServiceClient {
                 of: vec!["synapse".to_string()],
             },
+            ConsumerRole::ServiceClient {
+                of: vec![aft_base::spend_usage::MODULE_ID.to_string()],
+            },
         ])
         .build();
     // AFT loads no plugin or user-supplied code into its own process.
@@ -1409,7 +1412,8 @@ mod tests {
             "consumes".to_string(),
             json!([
                 {"role": "service_client", "of": ["prefrontal"]},
-                {"role": "service_client", "of": ["synapse"]}
+                {"role": "service_client", "of": ["synapse"]},
+                {"role": "service_client", "of": ["astrocyte"]}
             ]),
         );
         // The scheduled-task vocabulary was retired from the manifest.
