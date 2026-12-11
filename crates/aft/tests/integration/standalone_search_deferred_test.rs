@@ -156,7 +156,19 @@ fn standalone_configure_replays_completed_task_before_queued_completion_drain() 
     assert!(aft.shutdown().success());
 }
 
-fn read_http_request(stream: &mut TcpStream) -> String {
+/// Reads one HTTP request from a fake embedding connection. Returns `None`
+/// when that client attempt went away before sending a well-formed request:
+/// a reset/aborted connection (the client legitimately gives up on an
+/// attempt when it times out and retries, which surfaces as
+/// `ConnectionReset`/`ConnectionAborted` here, e.g. Os 10054 on Windows),
+/// or a read timeout that produced no bytes. The caller skips such attempts
+/// and goes back to accepting the next connection; the test still fails if no
+/// well-formed request arrives within its own overall bound.
+fn read_http_request(stream: &mut TcpStream) -> Option<String> {
+    read_http_request_with_timeout(stream, Duration::from_secs(2))
+}
+
+fn read_http_request_with_timeout(stream: &mut TcpStream, timeout: Duration) -> Option<String> {
     // On macOS an accepted socket inherits O_NONBLOCK from a nonblocking
     // listener, so a read before the request arrives fails with WouldBlock
     // instead of waiting. Make the timeout below the only limit.
@@ -164,33 +176,61 @@ fn read_http_request(stream: &mut TcpStream) -> String {
         .set_nonblocking(false)
         .expect("make embedding stream blocking");
     stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
+        .set_read_timeout(Some(timeout))
         .expect("set embedding read timeout");
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
-        let count = stream.read(&mut chunk).expect("read embedding request");
-        if count == 0 {
-            break;
-        }
-        bytes.extend_from_slice(&chunk[..count]);
-        let Some(header_end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") else {
-            continue;
-        };
-        let headers = String::from_utf8_lossy(&bytes[..header_end]);
-        let content_length = headers
-            .lines()
-            .find_map(|line| {
-                line.to_ascii_lowercase()
-                    .strip_prefix("content-length:")
-                    .and_then(|value| value.trim().parse::<usize>().ok())
-            })
-            .unwrap_or(0);
-        if bytes.len() >= header_end + 4 + content_length {
-            break;
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                // Clean EOF before a complete request: the client went away
+                // (a complete request would have returned via the length
+                // check below).
+                return None;
+            }
+            Ok(count) => {
+                bytes.extend_from_slice(&chunk[..count]);
+                let Some(header_end) = bytes.windows(4).position(|window| window == b"\r\n\r\n")
+                else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&bytes[..header_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if bytes.len() >= header_end + 4 + content_length {
+                    break;
+                }
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ConnectionReset
+                    || error.kind() == std::io::ErrorKind::ConnectionAborted =>
+            {
+                // The client gave up on this attempt before the server read
+                // it; timeouts and retries make this legitimate.
+                return None;
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                if bytes.is_empty() {
+                    // Nothing arrived within the read timeout.
+                    return None;
+                }
+                // A partial request that stalled; keep waiting for the rest.
+                continue;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => panic!("read embedding request: {error}"),
         }
     }
-    String::from_utf8(bytes).expect("embedding request is utf-8")
+    Some(String::from_utf8(bytes).expect("embedding request is utf-8"))
 }
 
 fn write_embedding_response(stream: &mut TcpStream) {
@@ -221,7 +261,11 @@ fn start_embedding_server() -> (
         let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline {
             let (mut stream, _) = listener.accept().expect("accept embedding request");
-            let request = read_http_request(&mut stream);
+            let Some(request) = read_http_request(&mut stream) else {
+                // That client attempt went away before sending a request;
+                // wait for the retry within the deadline below.
+                continue;
+            };
             if request.contains(SEARCH_QUERY) {
                 query_started_tx
                     .send(())
@@ -242,6 +286,76 @@ fn start_embedding_server() -> (
         release_tx,
         handle,
     )
+}
+
+/// The dropped-connection path in `read_http_request`: a client that goes
+/// away (clean close/reset, or silence until the read timeout) must be
+/// skipped so the next connection is still served, instead of panicking the
+/// fake server thread.
+#[test]
+fn fake_embedding_server_skips_abandoned_attempts() {
+    use std::io::Read as _;
+
+    const TIMEOUT: Duration = Duration::from_millis(200);
+    const MARKER: &str = "fake-embedding-liveness-probe";
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind probe server");
+    let address = listener.local_addr().expect("probe server address");
+    let (done_tx, done_rx) = mpsc::channel::<(usize, String)>();
+    let server = thread::spawn(move || {
+        let mut skipped = 0;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let (mut stream, _) = listener.accept().expect("accept probe request");
+            match read_http_request_with_timeout(&mut stream, TIMEOUT) {
+                None => skipped += 1,
+                Some(request) => {
+                    write_embedding_response(&mut stream);
+                    let _ = done_tx.send((skipped, request));
+                    return;
+                }
+            }
+        }
+        panic!("well-formed probe request did not reach the fake server");
+    });
+
+    // Attempt one goes away without sending anything (clean close on the
+    // client; a reset/abort from a timed-out client lands on the same
+    // `None` path in the helper).
+    drop(TcpStream::connect(address).expect("probe connect-and-close"));
+    // Attempt two stays silent past the read timeout, then goes away.
+    let silent = TcpStream::connect(address).expect("probe silent connect");
+    thread::sleep(TIMEOUT + Duration::from_millis(300));
+    drop(silent);
+
+    // Attempt three is well-formed and must still be answered.
+    let body = format!(r#"{{"input":"{MARKER}"}}"#);
+    let mut good = TcpStream::connect(address).expect("probe good connect");
+    good.set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("probe read timeout");
+    write!(
+        good,
+        "POST /embeddings HTTP/1.1\r\nHost: {address}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .expect("probe write request");
+    let mut reply = String::new();
+    good.read_to_string(&mut reply)
+        .expect("probe read response");
+    assert!(
+        reply.starts_with("HTTP/1.1 200 OK"),
+        "probe request not answered: {reply:?}"
+    );
+
+    let (skipped, request) = done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("probe server result");
+    assert_eq!(skipped, 2, "abandoned attempts were not both skipped");
+    assert!(
+        request.contains(MARKER),
+        "server saw the wrong request: {request:?}"
+    );
+    server.join().expect("probe server joins");
 }
 
 #[test]
@@ -694,7 +808,11 @@ fn standalone_control_replies_while_meaning_fill_holds_members() {
     let embedder = thread::spawn(move || loop {
         match listener.accept() {
             Ok((mut stream, _)) => {
-                read_http_request(&mut stream);
+                if read_http_request(&mut stream).is_none() {
+                    // That client attempt went away before sending a request;
+                    // go back to accepting the next connection.
+                    continue;
+                }
                 write_embedding_response(&mut stream);
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
