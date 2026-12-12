@@ -113,7 +113,9 @@ fn raw_words(words: &[&str]) -> Vec<FolderWord> {
 /// The files `sed -i` edits: every operand after the script, which is the
 /// first operand unless `-e` or `-f` gives one. GNU sed reads `-i`'s
 /// suffix only when attached, BSD sed takes the next word; the files of
-/// both readings count.
+/// both readings count. GNU's `-l N` takes a value and BSD's `-l` (line
+/// buffering) doesn't, and a value that looks like `-i` may be one in the
+/// other reading, so such a word counts as in-place too.
 fn sed(words: &[&str]) -> Vec<FolderWord> {
     let mut out = Vec::new();
     for bsd in [false, true] {
@@ -144,6 +146,7 @@ fn sed(words: &[&str]) -> Vec<FolderWord> {
                     "expression" | "file" | "line-length" => {
                         script |= name != "line-length";
                         if attached.is_none() {
+                            in_place |= name == "line-length" && looks_in_place(words.get(index));
                             index += 1;
                         }
                     }
@@ -160,9 +163,12 @@ fn sed(words: &[&str]) -> Vec<FolderWord> {
                             }
                             break;
                         }
+                        // BSD's `-l` takes no value.
+                        'l' if bsd => {}
                         'e' | 'f' | 'l' => {
                             script |= letter != 'l';
                             if !rest {
+                                in_place |= letter == 'l' && looks_in_place(words.get(index));
                                 index += 1;
                             }
                             break;
@@ -182,6 +188,15 @@ fn sed(words: &[&str]) -> Vec<FolderWord> {
         }
     }
     out
+}
+
+/// Whether the word `raw` is an option word whose letters include `i`.
+fn looks_in_place(raw: Option<&&str>) -> bool {
+    raw.and_then(|raw| decode_literal_word(raw))
+        .is_some_and(|word| {
+            word.strip_prefix('-')
+                .is_some_and(|letters| !letters.starts_with('-') && letters.contains(['i', 'I']))
+        })
 }
 
 /// The files `perl -i` edits: every operand after the program file, or

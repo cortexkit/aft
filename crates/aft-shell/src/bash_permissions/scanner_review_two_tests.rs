@@ -264,3 +264,15 @@ fn perl_with_an_expansion_in_switch_position_is_unknown() {
     ];
     assert_rows(&rows, &scan, unknown_cwd);
 }
+
+/// BSD sed's `-l` takes no value, so it can't hide the `-i` after it.
+#[test]
+fn bsd_sed_line_buffering_does_not_hide_in_place_editing() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let rows = [
+        ("separate", "sed -l -i '' -e s/a/b/ /usr/x"),
+        ("bundle", "sed -li '' s/a/b/ /usr/x"),
+    ];
+    assert_rows(&rows, &scan, writes_usr);
+}
