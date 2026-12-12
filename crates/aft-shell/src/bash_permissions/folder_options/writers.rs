@@ -364,7 +364,8 @@ fn sqlite(words: &[&str]) -> Vec<FolderWord> {
 /// `ar KEY [POSITION] [COUNT] ARCHIVE [MEMBER…]` writes ARCHIVE when KEY
 /// deletes, moves, appends, replaces or indexes members. The key's letters
 /// may follow a dash. GNU ar's `--output DIR` (`--output=DIR`, or any
-/// prefix of the name) is the folder it extracts into, whatever the key.
+/// prefix of the name) is the folder `x` extracts into; the scan counts it
+/// as written whatever the key.
 fn ar(words: &[&str]) -> Vec<FolderWord> {
     const LONG_VALUES: &[&str] = &["plugin", "target", "output", "record-libdeps"];
     let mut out = Vec::new();
@@ -422,8 +423,8 @@ fn ar(words: &[&str]) -> Vec<FolderWord> {
 
 /// `strip -o FILE` (GNU's `--output-file=FILE`, or a prefix of it) writes
 /// FILE; without it strip rewrites each operand. GNU strip refuses the
-/// ambiguous `--output` and writes nothing, so reading that as the output
-/// too leaves no write unreported.
+/// ambiguous `--output` and writes nothing; reading that as the output too
+/// over-asks for its value but misses no write.
 fn strip(words: &[&str]) -> Vec<FolderWord> {
     let spec = Spec {
         short: "o",
@@ -887,9 +888,11 @@ fn gpg(words: &[&str]) -> Vec<FolderWord> {
 
 /// `sips --out FILE` (or `-o FILE`) writes FILE. Without it, an option that
 /// changes the image (resampling, rotating, setting a property) edits each
-/// operand in place; only `-g`, `-1` and the help and listing options just
-/// read. Option values are short words, so every word that isn't an option
-/// counts rather than a guess at which ones are images.
+/// operand in place, and some options write a file their value names, so
+/// any option outside the reading ones listed below (`-g`, `-1`, help,
+/// format listing, debug output) counts every word that isn't an option
+/// as written. Option values are short words, so this counts them rather
+/// than guessing which words are images.
 fn sips(words: &[&str]) -> Vec<FolderWord> {
     const READS: &[&str] = &[
         "-g",

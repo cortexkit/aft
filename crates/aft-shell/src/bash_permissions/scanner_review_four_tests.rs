@@ -316,7 +316,8 @@ fn awk_own_output_and_directive_lookalikes_ask_nothing_more() {
 /// GNU strip's long output option `--output-file` (or a prefix that
 /// selects it) names the file it writes, so the input stays a read. GNU
 /// strip rejects `--output` as ambiguous with `--output-target` and writes
-/// nothing, so reading it as the output asks nothing it shouldn't.
+/// nothing; reading it as the output over-asks for its value but never
+/// counts the input as rewritten.
 /// objcopy has no output option: its second operand is the output, and
 /// `--output` abbreviates `--output-target` there.
 #[test]
