@@ -45,7 +45,11 @@ describe("Pi read vision capability", () => {
 
     await executeTool(tool, { path: "issue://42" }, withModel(["text", "image"]));
 
-    expect(callArgs(calls)).toEqual({ filePath: "issue://42", vision_capability: true });
+    expect(callArgs(calls)).toEqual({
+      filePath: "issue://42",
+      vision_capability: true,
+      raw_text: true,
+    });
     const parameters = tool.parameters as { properties?: Record<string, unknown> };
     expect(Object.keys(parameters.properties ?? {})).toEqual([
       "path",
@@ -77,7 +81,11 @@ describe("Pi read vision capability", () => {
 
     await executeTool(tool, { path: "issue://42" }, withModel(["text"]));
 
-    expect(callArgs(calls)).toEqual({ filePath: "issue://42", vision_capability: false });
+    expect(callArgs(calls)).toEqual({
+      filePath: "issue://42",
+      vision_capability: false,
+      raw_text: true,
+    });
   });
 
   test("omits the internal field when the current model capability is unavailable", async () => {
@@ -85,7 +93,7 @@ describe("Pi read vision capability", () => {
 
     await executeTool(tool, { path: "issue://42" }, withModel(undefined));
 
-    expect(callArgs(calls)).toEqual({ filePath: "issue://42" });
+    expect(callArgs(calls)).toEqual({ filePath: "issue://42", raw_text: true });
   });
 
   test("uses the model currently on the extension context for each call", async () => {

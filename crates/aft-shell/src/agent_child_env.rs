@@ -2578,6 +2578,7 @@ mod tests {
             "session_cleanup.rs",
             "session_stop.rs",
             "status.rs",
+            "structured_output.rs",
             "task_index.rs",
             "task_poll.rs",
             "task_records.rs",

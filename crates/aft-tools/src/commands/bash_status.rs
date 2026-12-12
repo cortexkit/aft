@@ -62,6 +62,10 @@ struct BashStatusParams {
     /// The stderr page has independent stderr_next_offset/stderr_has_more fields.
     #[serde(default)]
     stderr_offset: Option<u64>,
+    /// Also return a finished task's structured result (see
+    /// `bash_orchestrate::attach_structured_output`).
+    #[serde(default)]
+    structured_output: bool,
 }
 
 pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
@@ -93,6 +97,7 @@ pub fn handle_with_observation_only(
     let output_mode = params.output_mode.clone();
     let output_offset = params.output_offset;
     let stderr_offset = params.stderr_offset;
+    let structured_output = params.structured_output;
     let Some(task_id) = params.task_id else {
         return Response::error(&req.id, "invalid_request", "bash_status: missing task_id");
     };
@@ -371,7 +376,16 @@ pub fn handle_with_observation_only(
                         }
                     }
                 }
-                Response::success(&req.id, data)
+                let mut response = Response::success(&req.id, data);
+                if structured_output && !in_flight {
+                    super::bash_orchestrate::attach_structured_output(
+                        ctx,
+                        &mut response,
+                        &task_id,
+                        task_session,
+                    );
+                }
+                response
             };
             if inputs_captured == Some(false) && in_flight {
                 super::bash_orchestrate::with_capture_warning(&response)
