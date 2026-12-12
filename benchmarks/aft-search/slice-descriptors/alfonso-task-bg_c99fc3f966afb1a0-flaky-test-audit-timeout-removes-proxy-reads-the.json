@@ -3,5 +3,5 @@
   "targeted_mechanism": "none",
   "kind": "harness",
   "fixtures": ["harness-goldens"],
-  "note": "Test-only timing fix in aft-subc secrets_audit_tests: capture the secret proxy address at spawn before waiting for command progress. No search ranking or routing change; benchmark rows must remain byte-identical."
+  "note": "Test-only timing fix in aft-subc secrets_audit_tests: capture the secret proxy address at spawn before waiting for command progress, and induce the timeout-case kill via the hard-kill-limit test seam after the curl completes so a slow runner cannot time out mid-curl. No search ranking or routing change; benchmark rows must remain byte-identical."
 }

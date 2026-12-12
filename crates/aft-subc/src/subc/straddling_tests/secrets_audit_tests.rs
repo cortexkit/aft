@@ -560,26 +560,30 @@ fn completion_cleanup(timeout: bool) {
         f.curl(),
         crate::test_gate::gate("finish", "sleep 0.05")
     );
-    let extra = if timeout {
-        json!({"timeout":2500})
-    } else {
-        json!({})
-    };
-    let id = f.task(&f.launch(&command, false, extra));
+    // Launch with no timeout: the timeout case induces it below, after the
+    // curl has completed, so a slow runner cannot kill the command mid-curl
+    // before `first` appears.
+    let id = f.task(&f.launch(&command, false, json!({})));
     // The secret proxy is registered synchronously during spawn (see
     // `arm_secret_proxy` in `bash_background/registry/scope_control.rs`,
     // called from the piped launch path before the wrapper is released),
     // so its address is already present here. Capture it before waiting for
-    // command progress: on a slow runner the curl plus startup can reach the
-    // 2.5 s timeout, and a read after `wait_file("first")` races proxy
-    // removal and fails with `None.unwrap()`.
+    // command progress: a read after `wait_file("first")` races proxy
+    // removal once the task is terminal and fails with `None.unwrap()`.
     let address = f
         .ctx
         .bash_background()
         .secret_proxy_address_for_test(&id)
         .unwrap();
     f.wait_file("first");
-    if !timeout {
+    if timeout {
+        // Induce the watchdog timeout now that the curl has finished: the
+        // elapsed run time already exceeds this limit, so the next watchdog
+        // pass records a timeout kill while the command waits in its gate.
+        f.ctx
+            .bash_background()
+            .set_hard_kill_limit_ms_for_test(&id, "secret-bash", 1);
+    } else {
         std::fs::write(f.root.path().join("finish"), b"go").unwrap();
     }
     f.wait_terminal(&id);
