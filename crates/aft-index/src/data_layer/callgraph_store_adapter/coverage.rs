@@ -1,7 +1,7 @@
 //! Coverage of call edges, independent of symbol parsing.
 
 use super::super::{checkout::CheckoutView, grammar};
-use crate::callgraph_store::{facts::utf8_path_key, lang_from_label, lang_label, relative_path};
+use crate::callgraph_store::{facts::utf8_path_key, lang_from_label, relative_path};
 use crate::protocol::Response;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -54,11 +54,9 @@ pub fn refusal(id: &str, view: &CheckoutView, file: &Path) -> Option<Response> {
     {
         return None;
     }
-    // Files indexed only for TODO comments may still have a recognized language.
-    let label = lang_from_label(&record.language)
-        .or_else(|| aft_base::lang_id::language_by_extension(file))
-        .map(lang_label)?;
-    if !lacks_extraction(label) {
+    let label = record.language.as_str();
+    // Only replace an empty graph answer; leave missing or failed index entries to the caller.
+    if !lacks_extraction(label) || !view.callgraph_has_file(&relative) {
         return None;
     }
     let path = view.root().join(relative);
