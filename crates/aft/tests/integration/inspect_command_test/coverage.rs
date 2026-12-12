@@ -32,15 +32,14 @@ fn scoped_missing_project_check_is_partial_only_if_requested() {
     let (_temp, root) = fixture_project();
     write_file(&root, "README.md", "# Fixture\n");
     let ctx = configured_context(&root);
+    ctx.update_config(|config| {
+        // A non-code fixture has no language server, and this context has no
+        // call-graph store for TODOs. Neither should set the terminal status.
+        config.inspect.categories.diagnostics = false;
+        config.inspect.categories.todos = false;
+    });
     ctx.inspect_manager()
         .set_automatic_tier2_refresh_allowed(false);
-
-    let summary = inspect_tool_call(
-        &ctx,
-        json!({"id": "scope-summary", "command": "inspect", "scope": "README.md"}),
-    );
-    assert_eq!(summary["inspect_terminal"], "fresh", "{summary:#}");
-    assert_eq!(summary["complete"], true, "{summary:#}");
 
     let requested = inspect_tool_call(
         &ctx,
@@ -59,12 +58,21 @@ fn scoped_missing_project_check_is_partial_only_if_requested() {
         }),
         "{text}"
     );
+
+    let summary = inspect_tool_call(
+        &ctx,
+        json!({"id": "scope-summary", "command": "inspect", "scope": "README.md"}),
+    );
+    assert_eq!(summary["inspect_terminal"], "fresh", "{summary:#}");
+    assert_eq!(summary["complete"], true, "{summary:#}");
 }
 
 fn assert_graph_headlines(response: &Value, suffix: bool, nonzero: bool) {
     const NOTE: &str = " (JavaScript and TypeScript only)";
     assert_eq!(response["success"], true, "{response:#}");
     let text = response["text"].as_str().unwrap();
+    assert_eq!(text.lines().next(), Some("FRESH"), "{text}");
+    assert_eq!(response["complete"], true, "{response:#}");
     for (name, label) in [
         ("cycles", "Import cycles"),
         ("unused_exports", "Unused exports"),
@@ -98,8 +106,13 @@ fn graph_count_coverage_for_rust_typescript_and_mixed_corpora() {
             write_file(&root, "src/b.ts", "import './a';\n");
         }
         let ctx = configured_context(&root);
+        ctx.update_config(|config| {
+            config.inspect.categories.diagnostics = false;
+            config.inspect.categories.dead_code = false;
+            config.inspect.categories.todos = false;
+        });
         let sections = json!(["cycles", "unused_exports"]);
-        let project = inspect(
+        let project = inspect_warm_event_driven(
             &ctx,
             json!({"id": "graph-coverage", "command": "inspect", "sections": sections}),
         );
