@@ -29,7 +29,7 @@ fn runon_capture_keeps_its_warning_on_success_without_a_memory_cap_line() {
     let mut metadata = read_task(&paths.json).unwrap();
     metadata.mark_terminal(BgTaskStatus::Completed, Some(0), None);
     metadata.execution_note = None;
-    metadata.memory_policy = Some(memory_limit::MemoryPolicy {
+    metadata.memory_policy = Some(crate::bash_background::memory_limit::MemoryPolicy {
         mib: 64,
         kind: "test enforcement".into(),
         cgroup: None,
