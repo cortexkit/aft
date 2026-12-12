@@ -2910,21 +2910,36 @@ mod payload_count_tests {
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join("selected.rs");
         std::fs::write(&file, "pub fn f() {}\n").unwrap();
-        ctx.lsp()
-            .diagnostics_store_mut_for_test()
-            .publish_with_kind(ServerKind::Rust, file.clone(), Vec::new());
+        // The store is keyed by the normalized path used at LSP ingestion.
+        // The lookup can still use the verbatim spelling Windows returns.
+        let lookup = std::fs::canonicalize(&file).unwrap();
+        let file = crate::path_identity::normalize_path(&lookup);
+        let root = file.parent().unwrap().to_path_buf();
+        let producer = ServerKey {
+            kind: ServerKind::Rust,
+            root: root.clone(),
+        };
+        ctx.lsp().diagnostics_store_mut_for_test().publish(
+            producer.clone(),
+            file.clone(),
+            Vec::new(),
+        );
         ctx.lsp().certify_diagnostic_content_for_test(&file);
         let config = crate::config::Config::default();
         assert_eq!(
-            super::scoped_file_coverage(&ctx, &config, &file, None),
+            super::scoped_file_coverage(&ctx, &config, &lookup, None),
+            super::ScopedFileCoverage::Covered
+        );
+        assert_eq!(
+            super::scoped_file_coverage(&ctx, &config, &lookup, Some(&HashSet::from([producer]))),
             super::ScopedFileCoverage::Covered
         );
         let batch = HashSet::from([ServerKey {
             kind: ServerKind::Custom(Arc::from("custom-lint")),
-            root: temp.path().to_path_buf(),
+            root,
         }]);
         assert_eq!(
-            super::scoped_file_coverage(&ctx, &config, &file, Some(&batch)),
+            super::scoped_file_coverage(&ctx, &config, &lookup, Some(&batch)),
             super::ScopedFileCoverage::NoReport
         );
     }
