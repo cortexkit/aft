@@ -260,7 +260,13 @@ pub(super) async fn run_module_loop_with_task_scopes(
         crate::gh_shim_worker_broker::install(Arc::clone(&gh_relay));
     consent::install_subc_transport(connection_file_path, &shared_app);
     let _expiry = consent::expiry::start(shared_app.clone(), storage_dir.join("aft.db"));
-    let a0 = gh_shim_session::with_refresh_worker(a0, connection_file_path, control.clone());
+    let a0 = gh_shim_session::with_refresh_worker(
+        a0,
+        connection_file_path,
+        control.clone(),
+        &shared_app,
+        storage_dir,
+    );
     let (bus_worker, bus_health, _spend_reporter) = task_scope_runtime::start_publication_services(
         connection_file_path,
         &shared_app,
