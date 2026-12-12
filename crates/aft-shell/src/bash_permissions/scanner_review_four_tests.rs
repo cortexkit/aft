@@ -182,3 +182,25 @@ fn gawk_dump_profile_and_pretty_print_files_are_written() {
     ];
     assert_rows(&inside, &scan, reads_inside);
 }
+
+/// gawk calls the function a variable names with `@name(…)`, built-ins
+/// such as `system` included, so the program may run any command.
+#[test]
+fn gawk_indirect_calls_ask_for_the_exact_command() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let rows = [
+        (
+            "system",
+            "gawk 'BEGIN { f = \"system\"; @f(\"touch /usr/x\") }'",
+        ),
+        ("blank", "gawk 'BEGIN { @f (\"touch /usr/x\") }'"),
+        ("namespace", "gawk 'BEGIN { @ns::f(\"x\") }'"),
+    ];
+    assert_rows(&rows, &scan, unknown_cwd);
+    assert_rows(
+        &[("typed-regex", "gawk '$0 ~ @/a|b/ {print}' f")],
+        &scan,
+        reads_inside,
+    );
+}

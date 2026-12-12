@@ -301,6 +301,9 @@ fn text_effect(text: &str) -> Effect {
                 operand = true;
             }
             b'|' => return Effect::Unknown,
+            // gawk's indirect call `@name(…)` calls the function whose name
+            // the variable holds, built-ins such as `system` included.
+            b'@' if indirect_call(&text[at..]) => return Effect::Unknown,
             // Inside `print`, an unbracketed `>` or `>>` is a redirect.
             b'>' if next != Some(b'=') && print == Some(open.len()) => return Effect::Unknown,
             byte if byte.is_ascii_alphabetic() || byte == b'_' => {
@@ -368,6 +371,15 @@ fn continues(last: u8) -> bool {
             | b'~'
             | b'^'
     )
+}
+
+/// Whether `rest`, the text after an `@`, is a variable name (gawk allows
+/// a `namespace::` prefix) followed by a call's `(`.
+fn indirect_call(rest: &str) -> bool {
+    let name = rest
+        .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == ':'))
+        .unwrap_or(rest.len());
+    name > 0 && calls(&rest[name..])
 }
 
 /// Whether `rest`, the text after a name, opens a call: blanks and
