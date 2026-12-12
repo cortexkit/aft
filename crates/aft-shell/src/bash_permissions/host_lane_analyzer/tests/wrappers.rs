@@ -138,22 +138,27 @@ fn closed_wrapper_grammars_record_wrappers_and_their_absolute_programs() {
 
 #[test]
 fn typed_and_canonical_wrapper_names_are_both_authoritative() {
-    use NotProvable::{ConflictingWrappers, Dispatcher, WrapperGrammar};
+    use NotProvable::{ConflictingWrappers, Dispatcher, RenamedProgram, WrapperGrammar};
     let f = Fixture::new();
     f.add_tools(&["multicall", "prog", "env"]);
     symlink(f.path("bin/multicall"), f.path("bin/timeout")).unwrap();
-    f.programs("timeout 5 @/bin/prog", &["bin/multicall", "bin/prog"]);
-    f.refuses(&[("timeout opaque @/bin/prog", WrapperGrammar)]);
+    // The typed wrapper name is parsed, then refused because it is not the
+    // file's own name.
+    f.refuses(&[
+        ("timeout 5 @/bin/prog", RenamedProgram),
+        ("timeout opaque @/bin/prog", WrapperGrammar),
+    ]);
     symlink(f.path("bin/timeout"), f.path("bin/other")).unwrap();
-    f.programs("other opaque @/bin/prog", &["bin/multicall"]);
+    f.refuses(&[("other opaque @/bin/prog", RenamedProgram)]);
     f.exe("another/timeout");
     symlink(f.path("another/timeout"), f.path("bin/nice")).unwrap();
     symlink(f.path("another/timeout"), f.path("bin/canonical-wrapper")).unwrap();
-    f.refuses(&[("nice 5 @/bin/prog", ConflictingWrappers)]);
-    f.programs(
-        "canonical-wrapper 5 @/bin/prog",
-        &["another/timeout", "bin/prog"],
-    );
+    f.refuses(&[
+        ("nice 5 @/bin/prog", ConflictingWrappers),
+        // The canonical name's grammar applies before the rename refusal.
+        ("canonical-wrapper opaque @/bin/prog", WrapperGrammar),
+        ("canonical-wrapper 5 @/bin/prog", RenamedProgram),
+    ]);
     symlink(f.path("bin/env"), f.path("bin/nohup")).unwrap();
     f.refuses(&[("nohup -iS'x y'", Dispatcher)]);
 }
@@ -278,4 +283,28 @@ fn dispatcher_families_and_wrappers_that_start_children_stay_one_shot() {
     f.refuses(&[("plain -e x", Dispatcher)]);
     // A name ending in "sh" that is not a shell keeps its current treatment.
     f.programs("ssh host", &["bin/ssh"]);
+}
+
+#[test]
+fn a_program_typed_under_another_name_never_gets_always() {
+    use NotProvable::RenamedProgram;
+    let f = Fixture::new();
+    f.add_tools(&["timeout"]);
+    // `ls` and `cat` are two names of one multi-call binary, which picks its
+    // behaviour from the name it was started under.
+    f.exe("lib/multicall");
+    symlink(f.path("lib/multicall"), f.path("bin/ls")).unwrap();
+    symlink(f.path("lib/multicall"), f.path("bin/cat")).unwrap();
+    f.refuses(&[
+        ("ls -l", RenamedProgram),
+        ("cat x", RenamedProgram),
+        ("@/bin/ls -l", RenamedProgram),
+        ("timeout 5 @/bin/cat x", RenamedProgram),
+    ]);
+    // Under its own name, the grant covers exactly the name that was approved.
+    f.programs("@/lib/multicall x", &["lib/multicall"]);
+    // A link that keeps the file's name is not a rename.
+    f.exe("real/tool");
+    symlink(f.path("real/tool"), f.path("bin/tool")).unwrap();
+    f.programs("tool", &["real/tool"]);
 }

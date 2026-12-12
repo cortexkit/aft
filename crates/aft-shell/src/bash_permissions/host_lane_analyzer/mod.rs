@@ -76,6 +76,8 @@ pub enum NotProvable {
     FindSubstitution,
     /// A launch `PATH` entry is relative, so its meaning depends on the folder.
     RelativePathEntry,
+    /// The program was typed under a name other than its canonical file name.
+    RenamedProgram,
     ProgramPolicy(ProgramRefusal),
 }
 

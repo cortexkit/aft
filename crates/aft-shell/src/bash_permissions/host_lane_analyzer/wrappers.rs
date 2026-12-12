@@ -47,7 +47,15 @@ pub(super) fn children<'a>(
             return Err(Refusal::Dispatcher);
         }
     }
-    unwrap(invocation, &typed_name, &real_name)
+    let children = unwrap(invocation, &typed_name, &real_name)?;
+    // A grant names the canonical file only. A program started under another
+    // name can behave differently: a multi-call binary such as BusyBox picks
+    // its applet from that name. Requiring the file's own name means every
+    // match runs under the same name the person approved.
+    if typed != real {
+        return Err(Refusal::RenamedProgram);
+    }
+    Ok(children)
 }
 
 fn unwrap<'a>(

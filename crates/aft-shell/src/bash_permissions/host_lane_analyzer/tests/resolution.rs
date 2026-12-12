@@ -57,10 +57,12 @@ fn every_spelling_and_the_launch_shell_reach_the_policy() {
     use ProgramRefusal::{AgentWritable, PinOrTaskImage};
     let f = Fixture::new();
     f.add_tools(&["prog"]);
-    symlink(f.path("bin/prog"), f.path("bin/alias-prog")).unwrap();
+    // A second spelling that keeps the file's own name.
+    fs::create_dir(f.path("alias")).unwrap();
+    symlink(f.path("bin/prog"), f.path("alias/prog")).unwrap();
     let mut checked = Vec::new();
     let analysis = f
-        .check("prog; @/bin/alias-prog", |spelling, canonical| {
+        .check("prog; @/alias/prog", |spelling, canonical| {
             checked.push((spelling.to_owned(), canonical.to_owned()));
             Ok(())
         })
@@ -71,12 +73,12 @@ fn every_spelling_and_the_launch_shell_reach_the_policy() {
         [
             (f.path("bin/bash"), f.canonical("bin/bash")),
             (f.path("bin/prog"), f.canonical("bin/prog")),
-            (f.path("bin/alias-prog"), f.canonical("bin/prog")),
+            (f.path("alias/prog"), f.canonical("bin/prog")),
         ]
     );
     assert_eq!(
-        f.check("prog; @/bin/alias-prog", |spelling, _| {
-            if spelling.ends_with("alias-prog") {
+        f.check("prog; @/alias/prog", |spelling, _| {
+            if spelling.ends_with("alias/prog") {
                 Err(AgentWritable)
             } else {
                 Ok(())
@@ -112,7 +114,7 @@ fn every_spelling_and_the_launch_shell_reach_the_policy() {
 #[test]
 fn exact_bash_pin_prefix_quotes_each_canonical_name() {
     let f = Fixture::new();
-    let relative = "real space'/line\nbreak";
+    let relative = "real space'/line\nbreak/prog+one";
     f.exe(relative);
     symlink(f.path(relative), f.path("bin/prog+one")).unwrap();
     let prefix = f.analyze("prog+one; prog+one").unwrap().pin_prefix;
@@ -122,7 +124,7 @@ fn exact_bash_pin_prefix_quotes_each_canonical_name() {
         format!(
             concat!(
                 "builtin set +o posix && builtin shopt -u checkhash || exit 126\n",
-                "builtin hash -p '{}/real space'\\''/line\nbreak' 'prog+one' || exit 126\n",
+                "builtin hash -p '{}/real space'\\''/line\nbreak/prog+one' 'prog+one' || exit 126\n",
             ),
             root.display()
         )
