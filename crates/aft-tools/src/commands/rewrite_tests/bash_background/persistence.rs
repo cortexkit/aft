@@ -39,6 +39,7 @@ mod tests {
             "session_cleanup.rs",
             "session_stop.rs",
             "status.rs",
+            "structured_output.rs",
             "task_index.rs",
             "task_poll.rs",
             "task_records.rs",
@@ -80,6 +81,7 @@ mod tests {
 
         let rust_sources = [
             include_str!("../../../../../aft-shell/src/bash_background/buffer.rs"),
+            include_str!("../../../../../aft-shell/src/bash_background/buffer_structured.rs"),
             include_str!("../../../../../aft-shell/src/bash_background/process.rs"),
             include_str!("../../../../../aft-shell/src/bash_background/pty_process.rs"),
             include_str!("../../../../../aft-base/src/task_watches.rs"),
