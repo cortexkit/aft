@@ -158,8 +158,10 @@ mod tests {
         ctx
     }
 
-    fn wait_ready_callgraph(ctx: &AppContext) {
-        let deadline = Instant::now() + Duration::from_secs(30);
+    /// Wait until zoom can read the published call graph without waiting
+    /// for a writer, or fail at `deadline`. Callers that retry pass their
+    /// own deadline down so the stated total holds across attempts.
+    fn wait_ready_callgraph(ctx: &AppContext, deadline: Instant) {
         // The graph can be published while the build is still marked active.
         // Wait until zoom can read it without waiting for a writer.
         // The fixture files are written just before binding, so on a slow
@@ -179,7 +181,7 @@ mod tests {
 
     fn bind_ready_callgraph(ctx: &AppContext) {
         bind_for_test(ctx);
-        wait_ready_callgraph(ctx);
+        wait_ready_callgraph(ctx, Instant::now() + Duration::from_secs(30));
     }
 
     /// Read the hint, waiting out a refresh that holds the checkout lock.
@@ -195,7 +197,7 @@ mod tests {
     ) -> String {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            wait_ready_callgraph(ctx);
+            wait_ready_callgraph(ctx, deadline);
             if let Some(message) = for_miss(req, ctx, target, name, content_files) {
                 return message;
             }
@@ -287,31 +289,34 @@ mod tests {
         write(&root, "src/single.ts", "export function uniqueName() {}\n");
         bind_ready_callgraph(&ctx);
         let zoom = |name| {
-            // The hint only answers while the published call graph is
-            // readable without waiting for a writer. A zoom that races a
-            // refresh reads again while the graph is unreadable; once the
-            // graph stays readable across the read, the answer stands,
-            // with or without a hint. The deadline bounds the total wait.
-            let deadline = Instant::now() + Duration::from_secs(30);
-            loop {
-                wait_ready_callgraph(&ctx);
-                let req = serde_json::from_value(
-                    json!({"id":"miss","command":"zoom", "file":target,"symbol":name}),
-                )
-                .unwrap();
-                let data = super::super::handle_zoom(&req, &ctx).data;
-                if matches!(ctx.probe_data_checkout(), Some(DataCheckoutProbe::Bound(checkout))
-                    if checkout.checkout().try_ready_callgraph_view().is_some())
-                {
-                    return data;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "the call graph never stayed readable for zoom symbol '{name}'"
-                );
-            }
+            let req = serde_json::from_value(
+                json!({"id":"miss","command":"zoom", "file":target,"symbol":name}),
+            )
+            .unwrap();
+            super::super::handle_zoom(&req, &ctx).data
         };
-        assert_eq!(zoom("uniqueName")["message"], "symbol 'uniqueName' not found in this file. It is defined in src/single.ts:1 (function). Change `target` to that file.");
+        // A late watcher event can start a refresh after binding returns,
+        // and the hint steps aside while the checkout is locked. Retry the
+        // hinted zoom until the hint answers; the ordinary miss below
+        // expects no hint, so it reads once and answers the same with or
+        // without a refresh. The shared deadline bounds the total wait.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let unique = loop {
+            wait_ready_callgraph(&ctx, deadline);
+            let data = zoom("uniqueName");
+            if data["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("It is defined in")
+            {
+                break data;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the definition hint never answered for 'uniqueName'"
+            );
+        };
+        assert_eq!(unique["message"], "symbol 'uniqueName' not found in this file. It is defined in src/single.ts:1 (function). Change `target` to that file.");
         let miss = zoom("commonName");
         assert_eq!(miss["code"], "symbol_not_found");
         assert_eq!(miss["message"], "symbol 'commonName' not found. Retrying this exact zoom call will fail again. Read a symbol-less local file or choose a different `target` and `symbols` in the batch.");
@@ -347,7 +352,7 @@ mod tests {
         // bounds the total wait.
         let deadline = Instant::now() + Duration::from_secs(30);
         let hinted = loop {
-            wait_ready_callgraph(&ctx);
+            wait_ready_callgraph(&ctx, deadline);
             let message = zoom("lighthouse")["message"].clone();
             if message.as_str().unwrap_or("").contains("It is defined in") {
                 break message;
