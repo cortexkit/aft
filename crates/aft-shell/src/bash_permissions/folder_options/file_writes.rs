@@ -676,9 +676,14 @@ fn cpio(words: &[&str]) -> Vec<FolderWord> {
 /// Compressors normally write an output next to each input. When zstd names
 /// an output explicitly, count the input's folder separately only if zstd
 /// may remove the input. Writing to standard output (`-c`), testing (`-t`),
-/// and listing (`-l`) leave the inputs alone.
+/// and listing (`-l`) leave the inputs alone; those options are read in the
+/// same walk that finds the operands, so an option's value (`-S -c` sets
+/// the suffix `-c`) and a file named after `--` don't count. A list of
+/// files to compress (`xz --files`, `zstd --filelist`) decides which files
+/// are replaced, and the scan doesn't read it.
 fn compressor(head: &str, words: &[&str]) -> Vec<FolderWord> {
     let zstd = head.ends_with("zstd");
+    let xz = matches!(head, "xz" | "unxz" | "lzma" | "unlzma");
     let spec = Spec {
         short: if zstd { "o" } else { "" },
         long: if zstd {
@@ -688,13 +693,15 @@ fn compressor(head: &str, words: &[&str]) -> Vec<FolderWord> {
         },
         values: match head {
             "gzip" | "gunzip" => "S",
-            "xz" | "unxz" | "lzma" | "unlzma" => "SFCTM",
+            _ if xz => "SFCTM",
             _ if zstd => "D",
             _ => "",
         },
         long_values: match head {
             "gzip" | "gunzip" => &["suffix"],
-            "xz" | "unxz" | "lzma" | "unlzma" => &[
+            // `--files[=FILE]` and `--files0[=FILE]` take only an attached
+            // value.
+            _ if xz => &[
                 "suffix",
                 "format",
                 "check",
@@ -705,8 +712,6 @@ fn compressor(head: &str, words: &[&str]) -> Vec<FolderWord> {
                 "memlimit-decompress",
                 "block-size",
                 "block-list",
-                "files",
-                "files0",
             ],
             _ if zstd => &["patch-from", "filelist"],
             _ => &[],
@@ -715,27 +720,63 @@ fn compressor(head: &str, words: &[&str]) -> Vec<FolderWord> {
         abbreviate: true,
         ..Spec::default()
     };
-    let leaves_files = words.iter().any(|raw| {
-        decode_literal_word(raw).is_some_and(|word| match word.strip_prefix("--") {
-            Some(long) => matches!(long, "stdout" | "to-stdout" | "test" | "list"),
-            None => word.strip_prefix('-').is_some_and(|letters| {
+    let lists: &[&str] = if xz {
+        &["files", "files0"]
+    } else if zstd {
+        &["filelist"]
+    } else {
+        &[]
+    };
+    let mut leaves_files = false;
+    let mut listed = false;
+    let mut operands = Vec::new();
+    let mut index = 0;
+    while let Some(raw) = words.get(index) {
+        index += 1;
+        if let Some(word) = decode_literal_word(raw) {
+            if let Some(long) = word.strip_prefix("--").filter(|long| !long.is_empty()) {
+                let name = long.split('=').next().unwrap_or_default();
+                // Any abbreviation of a list option may name it.
+                listed |= !name.is_empty() && lists.iter().any(|list| list.starts_with(name));
+                leaves_files |= matches!(name, "stdout" | "to-stdout" | "test" | "list");
+            } else if let Some(letters) = word.strip_prefix('-') {
                 // Letters before one that takes a value.
-                letters
+                leaves_files |= letters
                     .chars()
-                    .take_while(|letter| !spec.values.contains(*letter) && *letter != 'o')
-                    .any(|letter| matches!(letter, 'c' | 't' | 'l'))
-            }),
-        })
-    });
+                    .take_while(|letter| {
+                        !spec.values.contains(*letter) && !spec.short.contains(*letter)
+                    })
+                    .any(|letter| matches!(letter, 'c' | 't' | 'l'));
+            }
+        }
+        match read_word(&spec, raw) {
+            Found::End => {
+                operands.extend(words[index..].iter().copied());
+                break;
+            }
+            Found::SkipNext | Found::Next => index += 1,
+            Found::Attached(_) => {}
+            Found::Nothing => {
+                let option = decode_literal_word(raw)
+                    .is_some_and(|word| word.starts_with('-') && word != "-");
+                if !option {
+                    operands.push(*raw);
+                }
+            }
+        }
+    }
     let mut out = write_options(&spec, words);
     let keeps_input_with_output = zstd && !out.is_empty() && !zstd_may_remove_inputs(&spec, words);
     if !leaves_files && !keeps_input_with_output {
         out.extend(
-            operands(&spec, words)
+            operands
                 .into_iter()
                 .filter(|raw| decode_literal_word(raw).as_deref() != Some("-"))
                 .map(|raw| FolderWord::Parent(raw.to_owned())),
         );
+    }
+    if listed {
+        out.push(FolderWord::Unknown);
     }
     out
 }

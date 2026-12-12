@@ -145,3 +145,37 @@ fn flock_reports_its_lock_file_as_written() {
     ];
     assert_rows(&inside, &scan, reads_inside);
 }
+
+/// A compressor leaves its files alone only for a real `-c`, `-t` or `-l`
+/// option: not an option's value (`-S -c` sets the suffix) and not a file
+/// named after `--`. A list of files to compress can't be read.
+#[test]
+fn compressor_options_are_read_in_the_walk_that_finds_operands() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let rows = [
+        ("suffix-c", "gzip -S -c /usr/x"),
+        ("suffix-t", "gzip -S -t /usr/x"),
+        ("long-suffix", "xz --suffix -c /usr/x"),
+        ("after-dashes", "gzip -- /usr/x -c"),
+        ("file-named-c", "gzip -- -c /usr/x"),
+    ];
+    assert_rows(&rows, &scan, writes_usr);
+    let unknown = [
+        ("files", "xz --files=l"),
+        ("files0", "xz --files0=l"),
+        ("files-stdin", "unxz --files"),
+        ("abbreviated", "xz --fil=l"),
+        ("filelist", "zstd --filelist=l"),
+        ("filelist-next", "zstd --filelist l"),
+        ("filelist-abbreviated", "zstd --filel l"),
+    ];
+    assert_rows(&unknown, &scan, unknown_cwd);
+    let inside = [
+        ("stdout", "gzip -c /usr/x"),
+        ("test", "gzip -tv /usr/x"),
+        ("list", "xz -l /usr/x"),
+        ("stdout-after-suffix", "gzip -S .z -c /usr/x"),
+    ];
+    assert_rows(&inside, &scan, reads_inside);
+}
