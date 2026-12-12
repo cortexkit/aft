@@ -126,7 +126,12 @@ pub(super) fn collect_bounded_corpus(
     let coverage = crate::grep_executor::WalkCoverage::default();
     let mut walked = Vec::new();
     check.walk_complete = true;
-    for entry in crate::search_index::checked_project_walk_builder(root, coverage.clone()).build() {
+    let walker = crate::search_index::checked_project_walk_builder(
+        root,
+        coverage.clone(),
+        super::folder_scope::filters(),
+    );
+    for entry in walker.build() {
         check.time_limit_reached = Instant::now() >= walk_deadline;
         if check.time_limit_reached || crate::executor::current_job_cancelled() {
             check.walk_complete = false;
