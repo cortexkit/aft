@@ -317,11 +317,11 @@ mod tests {
             &raw[raw.len() - 300..]
         );
         let model_note = content.lines().last().unwrap();
-        let template = |text: &str| {
+        fn template(text: &str) -> Vec<&str> {
             text.split(|c: char| c.is_ascii_digit())
                 .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-        };
+                .collect()
+        }
         assert_eq!(template(model_note), template(note.trim_end()));
     }
 
