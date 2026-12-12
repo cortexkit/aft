@@ -224,3 +224,30 @@ fn wget_commands_that_move_its_output_are_read() {
     ];
     assert_rows(&inside, &scan, reads_inside);
 }
+
+/// curl rewrites its HSTS and Alt-Svc caches, a config file may set its
+/// outputs, and `%output{FILE}` sends write-out text to FILE.
+#[test]
+fn curl_caches_config_files_and_write_out_files_are_read() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let rows = [
+        ("hsts", "curl --hsts /usr/x u"),
+        ("alt-svc", "curl --alt-svc /usr/x u"),
+    ];
+    assert_rows(&rows, &scan, writes_usr);
+    let unknown = [
+        ("config", "curl -K cfg u"),
+        ("config-long", "curl --config cfg u"),
+        ("config-stdin", "curl -K - u"),
+        ("write-out", "curl -w '%output{/usr/x}%{http_code}' u"),
+        ("write-out-long", "curl --write-out '%output{>>/usr/x}' u"),
+        ("write-out-file", "curl -w @fmt u"),
+    ];
+    assert_rows(&unknown, &scan, unknown_cwd);
+    let inside = [
+        ("write-out", "curl -w '%{http_code}' u"),
+        ("output", "curl -o out u"),
+    ];
+    assert_rows(&inside, &scan, reads_inside);
+}
