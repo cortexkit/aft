@@ -566,12 +566,19 @@ fn completion_cleanup(timeout: bool) {
         json!({})
     };
     let id = f.task(&f.launch(&command, false, extra));
-    f.wait_file("first");
+    // The secret proxy is registered synchronously during spawn (see
+    // `arm_secret_proxy` in `bash_background/registry/scope_control.rs`,
+    // called from the piped launch path before the wrapper is released),
+    // so its address is already present here. Capture it before waiting for
+    // command progress: on a slow runner the curl plus startup can reach the
+    // 2.5 s timeout, and a read after `wait_file("first")` races proxy
+    // removal and fails with `None.unwrap()`.
     let address = f
         .ctx
         .bash_background()
         .secret_proxy_address_for_test(&id)
         .unwrap();
+    f.wait_file("first");
     if !timeout {
         std::fs::write(f.root.path().join("finish"), b"go").unwrap();
     }
