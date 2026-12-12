@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "The three-deep stacked-train test polls the landings record, default ref, run count and rerun state with a bound instead of reading them once, so a slow remote-hook flush cannot flake the final assertion; failures now print each value. No search ranking or runtime changes."
+}

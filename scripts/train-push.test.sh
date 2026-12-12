@@ -1054,16 +1054,41 @@ test_stack_chain() {
   expect_no_out "round 2" "stacked child spends its original green without requeue"
   join_stack_train "$dir" "$p3" grandchild; expect_rc 0 "three-deep grandchild lands"
   expect_out "detected parent child at $s2" "auto-detection chooses the nearest pending train in a three-deep chain"
-  if [ "$(cat "$dir/ci-state/landings")" = "$(printf '%s\n' "$s1" "$s2" "$s3")" ] &&
-    [ "$(origin_ref "$dir" "refs/heads/$DEFAULT_BRANCH")" = "$s3" ] &&
-    [ "$(python3 - "$dir/ci-state/runs" <<'PY'
+  # The three landings settle through separate processes and the remote hooks:
+  # the joins above wait for those processes, but the origin state they leave
+  # behind (the landings record, the default ref, the run files) is read here.
+  # Poll those real conditions with a bound instead of reading once, so a slow
+  # hook flush or a still-settling ref cannot flake this final assertion.
+  chain_ok=0
+  for _ in $(seq 1 1500); do
+    if [ "$(cat "$dir/ci-state/landings" 2>/dev/null || true)" = "$(printf '%s\n' "$s1" "$s2" "$s3")" ] &&
+      [ "$(origin_ref "$dir" "refs/heads/$DEFAULT_BRANCH")" = "$s3" ] &&
+      [ "$(python3 - "$dir/ci-state/runs" <<'PY'
 import pathlib, sys
 print(len(list(pathlib.Path(sys.argv[1]).glob('*.json'))))
 PY
 )" = 3 ] &&
-    [ ! -s "$dir/ci-state/reruns" ]; then
+      [ ! -s "$dir/ci-state/reruns" ]; then
+      chain_ok=1
+      break
+    fi
+    sleep 0.02
+  done
+  if [ "$chain_ok" = 1 ]; then
     ok "three-deep chain lands in order at the exact tested shas with one CI run each"
   else
+    {
+      printf 'chain final state: landings=[%s] expected=[%s %s %s]\n' "$(tr '\n' ' ' < "$dir/ci-state/landings" 2>/dev/null || true)" "$s1" "$s2" "$s3"
+      printf 'chain final state: default=%s expected=%s\n' "$(origin_ref "$dir" "refs/heads/$DEFAULT_BRANCH")" "$s3"
+      printf 'chain final state: runs=%s expected=3\n' "$(python3 - "$dir/ci-state/runs" <<'PY' 2>/dev/null || true
+import pathlib, sys
+print(len(list(pathlib.Path(sys.argv[1]).glob('*.json'))))
+PY
+)"
+      printf 'chain final state: reruns_size=%s\n' "$(wc -c < "$dir/ci-state/reruns" 2>/dev/null || printf 'missing')"
+      printf 'chain final state: train refs on origin:\n'
+      git -C "$dir/origin.git" for-each-ref --format='%(refname) %(objectname:short)' 'refs/heads/train/' 2>/dev/null || true
+    } >&2
     fail "three-deep chain lands in order at the exact tested shas with one CI run each"
   fi
 }
