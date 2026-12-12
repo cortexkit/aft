@@ -19,6 +19,7 @@ struct Fixture {
     home: PathBuf,
     project: PathBuf,
     storage: PathBuf,
+    known_roots: Vec<PathBuf>,
     db: TrackedConnection,
 }
 
@@ -39,6 +40,7 @@ impl Fixture {
             home,
             project,
             storage,
+            known_roots: Vec::new(),
             db,
         }
     }
@@ -50,6 +52,7 @@ impl Fixture {
             config_mode: ConfigMode::Standalone,
             storage_root: &self.storage,
             task_roots: &[],
+            known_roots: &self.known_roots,
             db: &self.db,
         }
     }
@@ -560,4 +563,83 @@ fn host_lane_native_writability_uses_configured_levels() {
             );
         }
     }
+}
+
+#[test]
+fn refuses_programs_and_path_folders_under_any_project_aft_knows_of() {
+    use crate::bash_background::BashShell;
+    use crate::bash_permissions::host_lane_analyzer::{
+        analyze_for_project, NotProvable, ProgramRefusal,
+    };
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut f = Fixture::new();
+    let configs = [tier(
+        json!({"profile":{"head":"strict","worker":"strict"}}),
+        json!({}),
+    )];
+    let install = |folder: &Path| {
+        fs::create_dir_all(folder).unwrap();
+        fs::copy("/bin/ls", folder.join("tool")).unwrap();
+        fs::set_permissions(folder.join("tool"), fs::Permissions::from_mode(0o555)).unwrap();
+    };
+    // Another project bound in this process, and a worktree registered to it.
+    let bound = f.root.join("bound-project");
+    let linked = f.root.join("bound-worktree");
+    let registration = bound.join(".git/worktrees/linked");
+    fs::create_dir_all(&registration).unwrap();
+    fs::write(
+        registration.join("gitdir"),
+        linked.join(".git").as_os_str().as_encoded_bytes(),
+    )
+    .unwrap();
+    // Projects the database records: a saved program grant's root and a
+    // standing root. Neither is bound in this process.
+    let granted = f.root.join("granted-project");
+    let standing = f.root.join("standing-project");
+    for folder in [&bound, &linked, &granted, &standing] {
+        install(&folder.join("bin"));
+    }
+    let outside = f.root.join("outside");
+    install(&outside);
+    f.db.execute(
+        "INSERT INTO program_grants(id,project_root,worktrees,programs,granted_at_ms,card_ref,
+             scope_owner,scope_ref,scope_epoch,worker)
+         VALUES ('aftg_000000000000000000000000',?1,'[]','[]',1,'el','o','r','1',0)",
+        [granted.to_str().unwrap()],
+    )
+    .unwrap();
+    f.db.execute(
+        "INSERT INTO standing_roots(literal_path,resolved_target) VALUES ('~/standing',?1)",
+        [standing.to_str().unwrap()],
+    )
+    .unwrap();
+    let analyze = |f: &Fixture, command: &str, path: Option<&Path>| {
+        let environment = path
+            .map(|path| BTreeMap::from([("PATH".into(), path.as_os_str().to_owned())]))
+            .unwrap_or_default();
+        analyze_for_project(
+            command,
+            BashShell::Bash,
+            Path::new("/bin/bash"),
+            &f.project,
+            &environment,
+            f.inputs(&configs),
+        )
+    };
+    let quoted = |path: &Path| format!("'{}'", path.join("tool").display());
+    assert!(analyze(&f, &quoted(&outside), None).is_ok());
+    f.known_roots = vec![bound.clone()];
+    let refusal = Err(NotProvable::ProgramPolicy(ProgramRefusal::AgentWritable));
+    for folder in [&bound, &linked, &granted, &standing] {
+        let bin = folder.join("bin");
+        assert_eq!(analyze(&f, &quoted(&bin), None), refusal, "{bin:?}");
+        assert_eq!(
+            analyze(&f, &quoted(&outside), Some(&bin)),
+            refusal,
+            "PATH {bin:?}"
+        );
+    }
+    assert!(analyze(&f, &quoted(&outside), Some(&outside)).is_ok());
 }

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use aft_base::config::SandboxMode;
 use aft_base::config_resolve::resolve_sandbox_for_all_harnesses;
 use aft_db::access_policy::{expand_home, GrantKind};
-use aft_db::db::{access_grant_rows, remote_grant_rows};
+use aft_db::db::{access_grant_rows, program_grants, remote_grant_rows};
 
 use crate::bash_permissions::host_lane_analyzer::ProjectInputs;
 
@@ -79,6 +79,7 @@ fn derive_with_home(
     let roots = worktrees::checkout_roots(&project_root, &mut bounds)?;
     bounds.trees.extend(roots.iter().cloned());
     worker_jail_candidates(&home, &roots, env_path, &mut bounds)?;
+    other_project_roots(&project, &mut bounds)?;
     for (path, kind) in access_grant_rows::live_write_paths(project.db).map_err(io::Error::other)? {
         match kind {
             GrantKind::Subtree => bounds.trees.push(path),
@@ -91,6 +92,31 @@ fn derive_with_home(
         }
     }
     Ok(bounds)
+}
+
+/// A sandboxed agent in any project AFT knows of can write that project's
+/// roots and registered worktrees, so a program or PATH folder there cannot be
+/// trusted from this project either. Known projects are the ones bound in this
+/// process and every project folder the database records. Their configured
+/// write areas and sandbox levels are not read here.
+fn other_project_roots(project: &ProjectInputs<'_>, bounds: &mut WriteBounds) -> io::Result<()> {
+    let recorded = program_grants::known_project_roots(project.db).map_err(io::Error::other)?;
+    for root in project.known_roots.iter().chain(&recorded) {
+        // A relative spelling names no folder on its own.
+        if !root.is_absolute() {
+            continue;
+        }
+        match existing_dir(root) {
+            Ok(root) => {
+                let roots = worktrees::checkout_roots(&root, bounds)?;
+                bounds.trees.extend(roots);
+            }
+            // A missing or replaced root is still bounded by its spelling,
+            // in case it is created again.
+            Err(_) => bounds.trees.push(root.clone()),
+        }
+    }
+    Ok(())
 }
 
 fn task_artifact_candidates(storage: &Path) -> io::Result<Vec<PathBuf>> {

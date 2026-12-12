@@ -386,3 +386,55 @@ fn program_grant_revokes_delete_whatever_time_the_request_carries() {
         );
     }
 }
+
+#[test]
+fn program_grants_bounds_name_every_project_folder_the_database_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = db::open(&dir.path().join("aft.db")).unwrap();
+    assert!(known_project_roots(&conn).unwrap().is_empty());
+    let path = |name: &str| dir.path().join(name);
+    register(&conn, "head");
+    save(
+        &conn,
+        &path("granted"),
+        &[path("granted-tree")],
+        &[path("tool")],
+        "head",
+        "el_head",
+    );
+    conn.execute(
+        "INSERT INTO access_launch_params(project_root,harness,session,principal,owner,scope_ref,epoch,preset,params)
+         VALUES (?1,'h','s','p','o','r','1','worker','{}'), (?1,'h','t','p','o','r','1','worker','{}')",
+        [path("launched").to_str().unwrap()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO macos_permission_cards(folder,program,call_key,selector,project_root,session)
+         VALUES ('/f','/p','k','s',?1,'s')",
+        [path("carded").to_str().unwrap()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO standing_roots(literal_path,resolved_target,resolved_git_toplevel)
+         VALUES ('~/a',?1,?2), ('~/b',?3,NULL)",
+        [
+            path("standing").to_str().unwrap(),
+            path("standing-checkout").to_str().unwrap(),
+            path("standing-plain").to_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    let mut expected = [
+        "granted",
+        "granted-tree",
+        "launched",
+        "carded",
+        "standing",
+        "standing-checkout",
+        "standing-plain",
+    ]
+    .map(path)
+    .to_vec();
+    expected.sort();
+    assert_eq!(known_project_roots(&conn).unwrap(), expected);
+}

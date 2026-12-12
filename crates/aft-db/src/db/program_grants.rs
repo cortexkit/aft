@@ -215,6 +215,51 @@ pub fn covers(
     Ok(false)
 }
 
+/// Every project folder this database records: saved program grants (root
+/// and worktrees), session launch parameters, macOS permission cards, and
+/// standing roots. Another project's sandboxed agents can write there, so a
+/// program or PATH folder under one of them cannot be trusted for any
+/// project. Tables an older schema lacks contribute nothing.
+pub fn known_project_roots(conn: &Connection) -> rusqlite::Result<Vec<PathBuf>> {
+    let mut roots = Vec::new();
+    for row in list(conn, None)? {
+        roots.push(row.project_root);
+        roots.extend(row.worktrees);
+    }
+    for (table, query) in [
+        (
+            "access_launch_params",
+            "SELECT DISTINCT project_root FROM access_launch_params",
+        ),
+        (
+            "macos_permission_cards",
+            "SELECT DISTINCT project_root FROM macos_permission_cards",
+        ),
+        (
+            "standing_roots",
+            "SELECT resolved_target FROM standing_roots
+             UNION SELECT resolved_git_toplevel FROM standing_roots
+             WHERE resolved_git_toplevel IS NOT NULL",
+        ),
+    ] {
+        let present: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [table],
+            |r| r.get(0),
+        )?;
+        if present {
+            let paths = conn
+                .prepare(query)?
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            roots.extend(paths.into_iter().map(PathBuf::from));
+        }
+    }
+    roots.sort_unstable();
+    roots.dedup();
+    Ok(roots)
+}
+
 /// Revocation ends future coverage only; this store does not track running tasks.
 pub fn revoke(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
     Ok(matches!(

@@ -29,6 +29,9 @@ pub struct ProjectInputs<'a> {
     pub config_mode: aft_base::config_resolve::ConfigMode<'a>,
     pub storage_root: &'a Path,
     pub task_roots: &'a [PathBuf],
+    /// Roots of the other projects bound in this process. Their agents write
+    /// their own roots and worktrees, so those count as write bounds here too.
+    pub known_roots: &'a [PathBuf],
     pub db: &'a rusqlite::Connection,
 }
 

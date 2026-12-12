@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use aft_engine::bash_permissions::host_lane_analyzer::{
     analyze_for_project, Analysis, ProjectInputs,
@@ -72,6 +72,9 @@ impl Escape<'_> {
         };
         let payload =
             EscapePayload::prepare(self.task_storage, self.session, &snapshot.environment)?;
+        let Some(known_roots) = bound_roots(self.ctx) else {
+            return Ok(None);
+        };
         let mut waited = false;
         loop {
             let Ok(conn) = db.lock() else {
@@ -80,7 +83,7 @@ impl Escape<'_> {
             if !program_grants::writable_store(&conn).unwrap_or(false) {
                 return Ok(None);
             }
-            let Some(analysis) = self.analyze(&conn, payload.environment()) else {
+            let Some(analysis) = self.analyze(&conn, payload.environment(), &known_roots) else {
                 return Ok(None);
             };
             let programs = analysis.programs.iter().cloned().collect::<Vec<_>>();
@@ -169,9 +172,10 @@ impl Escape<'_> {
             self.task_storage,
             self.session,
             |environment| {
+                let known_roots = bound_roots(self.ctx)?;
                 let db = self.ctx.db()?;
                 let conn = db.lock().ok()?;
-                self.analyze(&conn, environment)
+                self.analyze(&conn, environment, &known_roots)
             },
         )
     }
@@ -194,18 +198,35 @@ impl Escape<'_> {
         &self,
         conn: &rusqlite::Connection,
         environment: &BTreeMap<OsString, OsString>,
+        known_roots: &[PathBuf],
     ) -> Option<Analysis> {
         if !self.can_analyze() {
             return None;
         }
-        analyze_project(self, conn, environment)
+        analyze_project(self, conn, environment, known_roots)
     }
+}
+
+/// Roots of every project bound in this process. Collected before the
+/// database lock is taken: the snapshot holds each project's context, and
+/// releasing the last reference to one runs its teardown. `None` when the
+/// registry stays busy, so the command gets a card instead.
+fn bound_roots(ctx: &AppContext) -> Option<Vec<PathBuf>> {
+    let contexts = (0..64).find_map(|_| {
+        let contexts = ctx.app().try_memory_contexts();
+        if contexts.is_none() {
+            std::thread::yield_now();
+        }
+        contexts
+    })?;
+    Some(contexts.into_iter().map(|(root, _)| root).collect())
 }
 
 fn analyze_project(
     escape: &Escape<'_>,
     conn: &rusqlite::Connection,
     env: &BTreeMap<OsString, OsString>,
+    known_roots: &[PathBuf],
 ) -> Option<Analysis> {
     let ctx = escape.ctx;
     let sources = ctx.config_live().sources()?;
@@ -248,6 +269,7 @@ fn analyze_project(
                 config_mode,
                 storage_root: escape.storage,
                 task_roots: &task_roots,
+                known_roots,
                 db: conn,
             },
         )
