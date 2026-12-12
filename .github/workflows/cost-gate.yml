@@ -60,6 +60,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - uses: ./.github/actions/windows-ci-pagefile
+        if: runner.os == 'Windows'
+
       - uses: dtolnay/rust-toolchain@stable
       - name: Check CMake for wasm-grammars
         shell: bash
