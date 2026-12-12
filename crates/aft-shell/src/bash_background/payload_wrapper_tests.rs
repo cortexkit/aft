@@ -466,9 +466,9 @@ fn payload_zsh_startup_options_do_not_break_capture_or_change_parsing() {
 /// The two places where the outer shell creates a staging file, as written in
 /// the wrapper. The tests below replace the fresh file right after creation.
 const CAPTURE_MKTEMP: &str =
-    r#"capture_path=$(mktemp "$pipeline_dir/.pipeline-capture.XXXXXXXXXX" 2>/dev/null)"#;
+    r#"capture_path=$("$mktemp_tool" "$pipeline_dir/.pipeline-capture.XXXXXXXXXX" 2>/dev/null)"#;
 const PUBLISH_MKTEMP: &str =
-    r#"publish_tmp=$(mktemp "$pipeline_dir/.pipeline-publish.XXXXXXXXXX")"#;
+    r#"publish_tmp=$("$mktemp_tool" "$pipeline_dir/.pipeline-publish.XXXXXXXXXX")"#;
 
 fn fifo_supported(dir: &Path) -> bool {
     let probe = dir.join("fifo-probe");

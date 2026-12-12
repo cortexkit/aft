@@ -113,12 +113,11 @@ impl ProgramPolicy {
         Ok(())
     }
 
-    /// An allowed program can start other programs by name: a `#!/usr/bin/env`
-    /// interpreter, git's pager and helpers, a build's compilers. They come
-    /// from this same PATH, outside the sandbox, so every entry must be a
-    /// folder the agent cannot change, by the same walk used for programs.
-    /// A relative entry names a folder under wherever the program happens to
-    /// be, so it is refused outright.
+    /// An allowed program can start other programs by name (a `#!/usr/bin/env`
+    /// interpreter, git's helpers, a build's compilers), found through this
+    /// PATH outside the sandbox. So every entry must be absolute, and its
+    /// folder chain must pass the write-bound check; see `Walk::Folder` for
+    /// how that walk differs from the one for programs.
     fn check_search_path(&self, path: &OsStr) -> Result<(), NotProvable> {
         for entry in std::env::split_paths(path) {
             if !entry.is_absolute() {

@@ -371,9 +371,7 @@ fn program_grant_revokes_delete_whatever_time_the_request_carries() {
     let conn = db::open(&dir.path().join("aft.db")).unwrap();
     let root = dir.path().join("project");
     let programs = [root.join("tool")];
-    // Each approval inserts its own row and no row is ever updated, so a
-    // revoke of this id can never refer to an older approval. A request time
-    // before the row's save time only means the two clocks disagree.
+    // See program_grants::revoke_through: request times are ignored there.
     for requested_at_ms in [Some(0), Some(i64::MAX), None] {
         let id = save(&conn, &root, &[], &programs, "head", "el_1");
         assert_eq!(

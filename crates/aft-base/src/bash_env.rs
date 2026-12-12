@@ -116,7 +116,8 @@ const BLOCKED_ENV_VARS: &[&str] = &[
     "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
     "CARGO_BUILD_RUSTDOC",
     "CARGO_REGISTRY_CREDENTIAL_PROVIDER",
-    // Settings that name a program, library, or startup script to run.
+    // Settings that carry a program, compiler flags, a library or a startup
+    // script to run.
     "GOFLAGS",
     "OPENSSL_CONF",
     "OPENSSL_MODULES",

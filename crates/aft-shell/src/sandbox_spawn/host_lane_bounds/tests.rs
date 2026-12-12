@@ -324,9 +324,7 @@ fn refuses_a_launch_path_folder_the_agent_can_change() {
         json!({"profile":{"head":"strict","worker":"strict"}}),
         json!({}),
     )];
-    // An installed tool outside every write bound. Whatever it starts through
-    // PATH (a `#!/usr/bin/env` interpreter, git's helpers, a build's
-    // compilers) is looked up in the same PATH, outside the sandbox.
+    // An installed tool outside every write bound.
     let outside = f.root.join("outside");
     fs::create_dir(&outside).unwrap();
     fs::copy("/bin/ls", outside.join("tool")).unwrap();
@@ -523,9 +521,7 @@ fn host_lane_native_writability_uses_configured_levels() {
                 "PATH".into(),
                 std::env::join_paths([&early, &outside]).unwrap(),
             )]);
-            // An earlier PATH folder the agent can write is refused even when
-            // the program itself is found later: it could plant whatever the
-            // program looks up by name.
+            // An earlier writable PATH entry, with the program found later.
             assert_eq!(
                 analyze_for_project(
                     "tool",

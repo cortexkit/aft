@@ -142,8 +142,8 @@ fn typed_and_canonical_wrapper_names_are_both_authoritative() {
     let f = Fixture::new();
     f.add_tools(&["multicall", "prog", "env"]);
     symlink(f.path("bin/multicall"), f.path("bin/timeout")).unwrap();
-    // The typed wrapper name is parsed, then refused because it is not the
-    // file's own name.
+    // A valid invocation of the typed wrapper is unwrapped, then refused
+    // because it is not the file's own name; invalid grammar is refused first.
     f.refuses(&[
         ("timeout 5 @/bin/prog", RenamedProgram),
         ("timeout opaque @/bin/prog", WrapperGrammar),

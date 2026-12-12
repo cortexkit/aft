@@ -291,8 +291,8 @@ impl<'a> Operands<'a> {
 
 fn assignment(text: &str) -> Result<(), Refusal> {
     let (name, _) = text.split_once('=').ok_or(Refusal::WrapperAssignment)?;
-    // The same names the per-call `env` map refuses, plus loader and locale
-    // names, which this analysis also refuses in the prepared environment.
+    // Names the per-call `env` map refuses (`is_blocked_request_env_key`),
+    // plus the loader and locale names refused below.
     if !assignment_name(name)
         || super::is_loader_key(name)
         || crate::bash_env::is_blocked_request_env_key(name)

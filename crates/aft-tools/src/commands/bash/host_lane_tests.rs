@@ -125,8 +125,7 @@ fn sandbox_escape_list_uses_live_coverage_and_never_replaces_a_spent_token() {
     let mut other_session = req.clone();
     other_session.session_id = Some("other-session".into());
     assert_header(&output(&ctx, &other_session, &handle(&other_session, &ctx)));
-    // Program grant rows are never updated, so a revoke always deletes its
-    // row; a request time before the save time only means the clocks differ.
+    // A request time before the save time still deletes; see revoke_through.
     assert_eq!(program_grants::revoke_through(&db.lock().unwrap(), &duplicate, Some(0)).unwrap(), Revoke::Revoked(()));
     assert_eq!(program_grants::revoke_through(&db.lock().unwrap(), &second, Some(i64::MAX)).unwrap(), Revoke::Revoked(()));
     card(&handle(&other_session, &ctx));
@@ -372,8 +371,7 @@ fn sandbox_escape_list_refuses_a_launch_path_the_agent_can_plant_in() {
     let gate = ctx.app().grant_revoke_gate().clone();
     let _reader = gate.start_for_test();
     gate.drain_for_test();
-    // An approved tool outside every write bound that finds its interpreter
-    // through PATH, like a Homebrew or `npm -g` command.
+    // An approved tool outside every write bound that uses an env interpreter.
     let tool = base.join("tools/hello-tool");
     fs::create_dir_all(tool.parent().unwrap()).unwrap();
     fs::write(&tool, "#!/usr/bin/env planted-interp\n").unwrap();
@@ -386,9 +384,7 @@ fn sandbox_escape_list_refuses_a_launch_path_the_agent_can_plant_in() {
         scope: &ScopeKey { owner: "other-agent".into(), scope_ref: "ended-scope".into(), epoch: 1 },
         holder: &GrantHolder::Agent { agent_id: Some("other-agent".into()) },
     }).unwrap();
-    // The agent plants the interpreter inside the sandbox, in a PATH folder
-    // that the environment provider supplies (a project virtualenv) or in the
-    // working folder named by a relative entry.
+    // Cover an absolute virtualenv PATH entry and a relative `.` entry.
     let marker = base.join("planted-ran");
     let venv = project.join(".venv/bin");
     fs::create_dir_all(&venv).unwrap();
