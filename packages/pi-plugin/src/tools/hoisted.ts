@@ -576,6 +576,11 @@ interface FileMutationDetails {
    * own header.
    */
   files?: MutationFileDetails[];
+  complete?: boolean;
+  partial?: boolean;
+  stop_reason?: string;
+  classifications?: Record<string, unknown>[];
+  partialSummary?: string;
 }
 
 /** One file of a hashline `edit` result (see `buildHashlineMutationResult`). */
@@ -1163,9 +1168,14 @@ export function buildHashlineMutationResult(
   response: Record<string, unknown>,
 ): AgentToolResult<FileMutationDetails> {
   const result = buildMutationResult(response);
-  const rows = asRecords(asRecord(response.metadata)?.files);
+  // Only unconfirmed display rows carry a mutation state. They remain in the
+  // classifications below, not in the file list used to render diffs and counts.
+  const rows = asRecords(asRecord(response.metadata)?.files).filter(
+    (row) => row.mutation_state === undefined || row.mutation_state === "applied",
+  );
   const files = rows.map(hashlineFileDetails);
-  if (files.length === 0) return result;
+  const output = asString(response.output);
+  const partialSummary = response.partial === true ? output?.split("\n", 1)[0] : undefined;
 
   const changed = files.filter((file) => file.diff !== undefined);
   // With several files each diff restarts its line numbers, so the combined
@@ -1194,6 +1204,11 @@ export function buildHashlineMutationResult(
       additions: files.reduce((sum, file) => sum + file.additions, 0),
       deletions: files.reduce((sum, file) => sum + file.deletions, 0),
       files,
+      complete: typeof response.complete === "boolean" ? response.complete : undefined,
+      partial: typeof response.partial === "boolean" ? response.partial : undefined,
+      stop_reason: asString(response.stop_reason),
+      classifications: asRecords(response.classifications),
+      partialSummary,
     },
   };
 }
@@ -1394,6 +1409,8 @@ export function renderMutationResult(
 
   const details = result.details;
   const diff = typeof details?.diff === "string" ? details.diff : undefined;
+  const counts = `+${details?.additions ?? 0}/-${details?.deletions ?? 0}`;
+  const partialSummary = details?.partialSummary && `${details.partialSummary} (${counts})`;
 
   // No diff (no-op edit or truncated diff): one-line summary. Truncation is
   // surfaced explicitly in muted text so the user isn't misled into thinking
@@ -1411,7 +1428,8 @@ export function renderMutationResult(
         : typeof details?.replacements === "number" && details.replacements > 1
           ? `, ${details.replacements} replacements`
           : "";
-    const summary = theme.fg("success", `+${additions}/-${deletions}${countDetail}`);
+    const summary =
+      partialSummary || theme.fg("success", `+${additions}/-${deletions}${countDetail}`);
     let suffix = "";
     if (details?.truncated) {
       suffix = ` ${theme.fg("muted", "(diff truncated)")}`;
@@ -1432,6 +1450,7 @@ export function renderMutationResult(
   const container = reuseContainer(context.lastComponent);
   container.clear();
   container.addChild(new Spacer(1));
+  if (partialSummary) container.addChild(new Text(partialSummary, 0, 0));
   const files = details?.files ?? [];
   if (files.length > 1) {
     // A multi-file hashline patch: each file's diff restarts its line
@@ -1455,7 +1474,7 @@ export function renderMutationResult(
   // Hashline calls carry no `path` argument; their result names the files.
   const summaryLabel = rawPath ? shortenPath(rawPath) : mutationFilesLabel(details?.files);
   const summaryPath = summaryLabel ? ` ${summaryLabel}` : "";
-  const summary = `edited${summaryPath} (+${details?.additions ?? 0}/-${details?.deletions ?? 0})`;
+  const summary = partialSummary || `edited${summaryPath} (${counts})`;
   return collapsibleResult({
     summary,
     full: container,
