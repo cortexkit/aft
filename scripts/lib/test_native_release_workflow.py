@@ -372,11 +372,11 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                 self.assertEqual(steps[-1], {"uses": "./.github/actions/native-ci-state", "if": "always()",
                                             "with": {"phase": "cleanup"}})
                 if job_id.startswith("build-"):
+                    # Fat LTO needs the larger commit limit; the shared action sets it up.
                     pagefile = next(i for i, step in enumerate(steps)
-                                    if step.get("name") == "Raise Windows commit limit for fat LTO")
+                                    if step.get("uses") == "./.github/actions/windows-ci-pagefile")
                     first_cargo = next(i for i, step in enumerate(steps)
                                        if re.search(r"\bcargo (?:build|rustc)\b", step.get("run", "")))
-                    self.assertEqual(steps[pagefile]["shell"], "pwsh")
                     self.assertNotIn("if", steps[pagefile])
                     self.assertLess(pagefile, first_cargo)
                     build = next(i for i, step in enumerate(steps) if step.get("name") == "Build")
