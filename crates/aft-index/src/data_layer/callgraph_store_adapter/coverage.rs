@@ -3,6 +3,7 @@
 use super::super::{checkout::CheckoutView, grammar};
 use crate::callgraph_store::{facts::utf8_path_key, lang_from_label, relative_path};
 use crate::protocol::Response;
+use aft_store::checkout::PathKind;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -49,7 +50,7 @@ pub fn refusal(id: &str, view: &CheckoutView, file: &Path) -> Option<Response> {
     let relative = checkout_key(view, file)?;
     let state = view.callgraph_state();
     let record = state.get(relative.as_bytes())?;
-    if record.kind != aft_store::checkout::PathKind::Text
+    if !matches!(record.kind, PathKind::Text | PathKind::Large)
         || state.skipped_parses().contains_key(relative.as_bytes())
     {
         return None;

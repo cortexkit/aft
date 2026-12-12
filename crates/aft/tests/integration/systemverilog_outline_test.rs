@@ -210,17 +210,15 @@ fn systemverilog_storage() -> tempfile::TempDir {
     storage
 }
 
+const SYSTEMVERILOG_CALLGRAPH_SOURCE: &str = "package example;\nfunction int increment(input int value);\nreturn value + 1;\nendfunction\nfunction int run();\nreturn increment(10);\nendfunction\nendpackage\n";
+
 #[test]
 #[ignore = "requires AFT_TEST_SYSTEMVERILOG_WASM pointing to the built or published artifact"]
 fn systemverilog_callgraph_reports_missing_extraction() {
     let root = tempfile::tempdir().unwrap();
     let storage = systemverilog_storage();
     let path = root.path().join("example.sv");
-    fs::write(
-        &path,
-        "package example;\nfunction int increment(input int value);\nreturn value + 1;\nendfunction\nfunction int run();\nreturn increment(10);\nendfunction\nendpackage\n",
-    )
-    .unwrap();
+    fs::write(&path, SYSTEMVERILOG_CALLGRAPH_SOURCE).unwrap();
     let mut aft = offline_aft(root.path(), storage.path());
     for op in [
         "callers",
@@ -244,6 +242,32 @@ fn systemverilog_callgraph_reports_missing_extraction() {
             "AFT doesn't extract calls from SystemVerilog files, so their callers are unknown, not zero."
         ), "{reply:#}");
     }
+}
+
+#[test]
+#[ignore = "requires AFT_TEST_SYSTEMVERILOG_WASM pointing to the built or published artifact"]
+fn systemverilog_callgraph_reports_missing_extraction_for_large_files() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = systemverilog_storage();
+    let path = root.path().join("large.sv");
+    // Exceed the 1 MiB index size class without hitting the grammar's 4 MiB limit.
+    let padding = format!("{}\n", "x".repeat(1023)).repeat(1152);
+    fs::write(
+        &path,
+        format!("{SYSTEMVERILOG_CALLGRAPH_SOURCE}/*\n{padding}*/\n"),
+    )
+    .unwrap();
+    let mut aft = offline_aft(root.path(), storage.path());
+    let reply = request(
+        &mut aft,
+        "callgraph",
+        json!({"op":"callers", "path":path, "symbol":"example::increment"}),
+        true,
+    );
+    assert_eq!(reply["success"], false, "{reply:#}");
+    assert_eq!(reply["complete"], false, "{reply:#}");
+    assert_eq!(reply["code"], "call_extraction_unsupported", "{reply:#}");
+    assert!(reply.get("total_callers").is_none(), "{reply:#}");
 }
 
 #[test]
