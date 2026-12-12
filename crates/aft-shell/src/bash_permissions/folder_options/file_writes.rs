@@ -43,22 +43,7 @@ pub(super) fn written_paths(head: &str, words: &[&str]) -> Vec<FolderWord> {
         })
         .collect(),
         "patch" => patch(words),
-        "wget" => write_options(
-            &Spec {
-                short: "OPoa",
-                long: &[
-                    "output-document",
-                    "directory-prefix",
-                    "output-file",
-                    "append-output",
-                ],
-                values: "tTwUeiBlARDIXQ",
-                bundles: true,
-                abbreviate: true,
-                ..Spec::default()
-            },
-            words,
-        ),
+        "wget" => wget(words),
         "split" | "gsplit" => {
             let spec = Spec {
                 values: "abClnt",
@@ -396,6 +381,77 @@ fn patch(words: &[&str]) -> Vec<FolderWord> {
             .first()
             .map(|file| FolderWord::Raw((*file).to_owned())),
     );
+    out
+}
+
+/// `wget`'s output options, and the outputs a wgetrc command run with
+/// `-e`/`--execute` sets (`output_document=F` is `-O F`). wgetrc names
+/// ignore case, `_` and `-`. A config file (`--config`) may set anything.
+fn wget(words: &[&str]) -> Vec<FolderWord> {
+    let mut out = write_options(
+        &Spec {
+            short: "OPoa",
+            long: &[
+                "output-document",
+                "directory-prefix",
+                "output-file",
+                "append-output",
+            ],
+            values: "tTwUeiBlARDIXQ",
+            bundles: true,
+            abbreviate: true,
+            ..Spec::default()
+        },
+        words,
+    );
+    let commands = write_options(
+        &Spec {
+            short: "e",
+            long: &["execute"],
+            values: "tTwUiBlARDIXQOPoa",
+            bundles: true,
+            abbreviate: true,
+            ..Spec::default()
+        },
+        words,
+    );
+    for command in commands {
+        let FolderWord::Raw(raw) = command else {
+            out.push(FolderWord::Unknown);
+            continue;
+        };
+        let Some(text) = decode_literal_word(&raw) else {
+            out.push(FolderWord::Unknown);
+            continue;
+        };
+        let Some((name, value)) = text.split_once('=') else {
+            continue;
+        };
+        let name: String = name
+            .chars()
+            .filter(|ch| !matches!(ch, '_' | '-') && !ch.is_whitespace())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if matches!(
+            name.as_str(),
+            "outputdocument" | "dirprefix" | "logfile" | "appendoutput"
+        ) {
+            out.push(FolderWord::Raw(super::super::indirect::quote(value.trim())));
+        }
+    }
+    let config = write_options(
+        &Spec {
+            long: &["config"],
+            values: "tTwUeiBlARDIXQOPoa",
+            bundles: true,
+            abbreviate: true,
+            ..Spec::default()
+        },
+        words,
+    );
+    if !config.is_empty() {
+        out.push(FolderWord::Unknown);
+    }
     out
 }
 

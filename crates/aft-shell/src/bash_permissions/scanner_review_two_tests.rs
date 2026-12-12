@@ -195,3 +195,32 @@ fn cpio_copy_out_writes_its_archive_file() {
     assert_rows(&rows, &scan, writes_usr);
     assert_rows(&[("list", "cpio -it -F /usr/x")], &scan, reads_inside);
 }
+
+/// `wget -e` runs a wgetrc command, which may set the same outputs as
+/// `-O`, `-P`, `-o` and `-a`; a config file may set anything.
+#[test]
+fn wget_commands_that_move_its_output_are_read() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let rows = [
+        ("document", "wget -e output_document=/usr/x http://e"),
+        ("prefix", "wget --execute dir_prefix=/usr http://e"),
+        ("spelling", "wget -e outputdocument=/usr/x http://e"),
+        ("dashes", "wget -e 'output-document = /usr/x' http://e"),
+        ("case", "wget -e OUTPUT_DOCUMENT=/usr/x http://e"),
+        ("attached", "wget --execute=logfile=/usr/log http://e"),
+        ("bundle", "wget -qe append_output=/usr/x http://e"),
+    ];
+    assert_rows(&rows, &scan, writes_usr);
+    let unknown = [
+        ("config", "wget --config=rc http://e"),
+        ("config-next", "wget --config rc http://e"),
+        ("dynamic", "wget -e \"$cmd\" http://e"),
+    ];
+    assert_rows(&unknown, &scan, unknown_cwd);
+    let inside = [
+        ("robots", "wget -e robots=off http://e"),
+        ("document", "wget -e output_document=out http://e"),
+    ];
+    assert_rows(&inside, &scan, reads_inside);
+}
