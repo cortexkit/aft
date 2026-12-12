@@ -152,17 +152,14 @@ impl LspManager {
         let canonical_path = canonical_path.to_path_buf();
         self.background_pull_pending
             .remove(&(key.clone(), canonical_path.clone()));
-        let document_version = self
+        let document_snapshot = self
             .documents
             .get(&key)
-            .and_then(|store| store.version(&canonical_path));
+            .and_then(|store| store.entry(&canonical_path))
+            .map(|entry| entry.synchronized_text());
         let mut pull = DocumentPull {
-            document_version,
-            document_snapshot: self
-                .documents
-                .get(&key)
-                .and_then(|store| store.entry(&canonical_path))
-                .map(|entry| entry.synchronized_text()),
+            document_version: document_snapshot.map(|snapshot| snapshot.version),
+            document_snapshot,
             watched_epoch: self.watched_epoch(&key),
             previous_report: self
                 .diagnostics
@@ -172,6 +169,12 @@ impl LspManager {
                     **stored == key
                         && entry.from_document_pull
                         && (entry.result_id.is_some() || entry.provider_results.is_some())
+                        // An unchanged result can reuse the old rows only for
+                        // the bytes they covered. Ask for a full report after
+                        // a text change rather than trusting a cached result ID.
+                        && entry.content_hash.is_some()
+                        && entry.content_hash
+                            == document_snapshot.and_then(|snapshot| snapshot.content_hash)
                 })
                 .map(|(_, entry)| entry.clone()),
             key,

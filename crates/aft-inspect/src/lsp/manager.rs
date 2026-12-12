@@ -4823,9 +4823,9 @@ impl LspManager {
                 // The server says the previous resultId is still valid for the
                 // current document. That is only usable if we already have a
                 // report for this exact server/file; an initial `unchanged`
-                // response cannot prove freshness. A stale watcher entry is
-                // acceptable here because the pull response itself proves the
-                // cached diagnostics still describe the now-synced file.
+                // response cannot prove freshness. For an open document, the
+                // request only offers a previous result for the same text;
+                // an unchanged response can revalidate those cached rows.
                 if let Some(previous) = previous_report {
                     let authoritative = self.clients.get(key).map_or(true, |client| {
                         !client.diagnostics_are_provisional() || client.uses_analysis_progress()
