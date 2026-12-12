@@ -91,6 +91,42 @@ fn callgraph_mixed_language_family_keeps_known_edges_and_names_the_gap() {
 }
 
 #[test]
+fn callgraph_reports_missing_extraction_for_large_native_files() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let path = root.join("large.m");
+    let source =
+        "int increment(int value) { return value + 1; }\nint run(void) { return increment(10); }\n";
+    // Cross the index's 1 MiB threshold without adding syntax for the parser to walk.
+    let padding = " ".repeat(1024 * 1024);
+    fs::write(&path, format!("{source}{padding}\n")).unwrap();
+
+    let mut aft = AftProcess::spawn();
+    configure_project(&mut aft, root);
+    let request = serde_json::json!({
+        "id": "large-callers", "command": "callers", "file": path, "symbol": "increment",
+    })
+    .to_string();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let response = loop {
+        let response = aft.send(&request);
+        if response["code"] != "callgraph_building" || std::time::Instant::now() >= deadline {
+            break response;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    assert_eq!(response["success"], false, "{response:#}");
+    assert_eq!(response["complete"], false, "{response:#}");
+    assert_eq!(
+        response["code"], "call_extraction_unsupported",
+        "{response:#}"
+    );
+    assert_eq!(response["language"], "objc", "{response:#}");
+    assert!(response.get("total_callers").is_none(), "{response:#}");
+    aft.shutdown();
+}
+
+#[test]
 fn callgraph_python_imports_resolve_without_same_name_fallback() {
     let temp = tempdir().unwrap();
     let root = temp.path();
