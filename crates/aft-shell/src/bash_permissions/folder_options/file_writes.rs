@@ -31,7 +31,7 @@ pub(super) fn written_paths(head: &str, words: &[&str]) -> Vec<FolderWord> {
             },
             words,
         ),
-        "patch" => patch(words),
+        "patch" => patch(words, cfg!(target_os = "macos")),
         "wget" => wget(words),
         "split" | "gsplit" => {
             let spec = Spec {
@@ -417,7 +417,8 @@ fn dd(words: &[&str]) -> Vec<FolderWord> {
 /// `patch`'s output, reject file, backup prefix and folder options, and
 /// the file it changes when the first operand names one. A long option's
 /// separate value is never that file (`patch --input p f` changes `f`).
-fn patch(words: &[&str]) -> Vec<FolderWord> {
+/// `apple` is whether `patch` is Apple's (on macOS).
+fn patch(words: &[&str], apple: bool) -> Vec<FolderWord> {
     const WRITTEN: &[&str] = &[
         "output",
         "directory",
@@ -474,11 +475,14 @@ fn patch(words: &[&str]) -> Vec<FolderWord> {
         abbreviate: true,
         ..Spec::default()
     };
-    out.extend(
-        operands(&values, words)
-            .first()
-            .map(|file| FolderWord::Raw((*file).to_owned())),
-    );
+    match operands(&values, words).first() {
+        Some(file) => out.push(FolderWord::Raw((*file).to_owned())),
+        // Without a file operand, patch writes the files the diff names.
+        // GNU patch refuses names with `..` or a leading `/`, but Apple's
+        // patch follows them, so on macOS those files can't be placed.
+        None if apple => out.push(FolderWord::Unknown),
+        None => {}
+    }
     out
 }
 
@@ -910,5 +914,25 @@ fn flock(words: &[&str]) -> Vec<FolderWord> {
         Vec::new()
     } else {
         vec![FolderWord::Raw(file.to_owned())]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{patch, FolderWord};
+
+    /// Apple's patch writes the names in the diff, even ones that climb
+    /// out with `..`, so without a file operand the files are unknown
+    /// there; GNU patch refuses such names.
+    #[test]
+    fn patch_without_a_file_is_unknown_only_for_apples_patch() {
+        for words in [&["-p1", "-i", "fix.diff"][..], &["-p0"][..], &[][..]] {
+            assert_eq!(patch(words, true), [FolderWord::Unknown], "{words:?}");
+            assert!(patch(words, false).is_empty(), "{words:?}");
+        }
+        assert_eq!(
+            patch(&["-p1", "f", "fix.diff"], true),
+            [FolderWord::Raw("f".to_owned())]
+        );
     }
 }

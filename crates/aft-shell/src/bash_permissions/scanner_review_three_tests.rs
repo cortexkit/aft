@@ -238,3 +238,22 @@ fn mktemp_with_a_prefix_still_reports_its_templates() {
     ];
     assert_rows(&inside, &scan, reads_inside);
 }
+
+/// Without a file operand, patch writes the files the diff names. Apple's
+/// patch follows `..` in those names, so on macOS the line asks for the
+/// exact command; GNU patch refuses them.
+#[test]
+fn patch_without_a_file_operand_asks_on_macos() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let rows = [
+        ("input", "patch -p1 -i fix.diff"),
+        ("stdin", "patch -p0 < q.diff"),
+    ];
+    if cfg!(target_os = "macos") {
+        assert_rows(&rows, &scan, unknown_cwd);
+    } else {
+        assert_rows(&rows, &scan, reads_inside);
+    }
+    assert_rows(&[("file", "patch f fix.diff")], &scan, reads_inside);
+}
