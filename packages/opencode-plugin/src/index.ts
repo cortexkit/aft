@@ -194,7 +194,7 @@ const PLUGIN_VERSION: string = resolvePluginVersion(import.meta.url);
  * dismisses an announcement, patch releases that don't bump ANNOUNCEMENT_VERSION
  * will not re-show it.
  */
-const ANNOUNCEMENT_VERSION = "0.73.1";
+const ANNOUNCEMENT_VERSION = "0.73.2";
 const ANNOUNCEMENT_FEATURES: string[] = [
   "aft_zoom names where a missed symbol is defined.",
   "More shell commands pass permission checks without asking.",
