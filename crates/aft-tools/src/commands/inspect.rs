@@ -324,7 +324,11 @@ mod reply;
 pub use entry::{
     handle_inspect, handle_inspect_deferred, handle_inspect_deferred_with_reply_deadline,
 };
-use lsp_start::start_applicable_servers_concurrently;
+use lsp_start::PreparedInspectLsp;
+
+fn include_inspect_tests(req: &RawRequest) -> bool {
+    req.params.get("includeTests").and_then(Value::as_bool) == Some(true)
+}
 
 /// Configure records which language servers apply to the project on a
 /// background walk, and until it finishes the status bar reports project
@@ -416,6 +420,7 @@ fn resolve_inspect_applicability(
     scoped_roots: Option<&[PathBuf]>,
     config: &Config,
     deadline: Instant,
+    include_tests: bool,
 ) -> Result<ApplicableServerSnapshot, ApplicabilityResolutionError> {
     if !config
         .inspect
@@ -423,11 +428,12 @@ fn resolve_inspect_applicability(
     {
         return Ok(ApplicableServerSnapshot::default());
     }
-    let walk = crate::lsp::manager::walk_applicable_area(
+    let walk = crate::lsp::manager::walk_inspect_area(
         project_root,
         scoped_roots,
         config,
-        Some(deadline),
+        deadline,
+        include_tests,
     )?;
     let mut lsp = loop {
         if inspect_cancellation_requested() || Instant::now() >= deadline {
@@ -440,8 +446,9 @@ fn resolve_inspect_applicability(
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    let snapshot = lsp.classify_applicable_servers(walk, config);
-    if scoped_roots.is_none() {
+    let mut snapshot = lsp.classify_applicable_servers(walk, config);
+    snapshot.prioritize_for_inspect();
+    if scoped_roots.is_none() && !include_tests {
         lsp.store_project_applicability(snapshot.clone());
     }
     Ok(snapshot)
@@ -497,6 +504,7 @@ fn handle_inspect_tool_call_with_deadline(
             scoped_roots,
             &snapshot.config,
             deadline.work_at(),
+            include_inspect_tests(req),
         )
     };
     let response = match applicability {
@@ -505,6 +513,7 @@ fn handle_inspect_tool_call_with_deadline(
             ctx,
             applicability,
             reports_diagnostics,
+            !req.worker_session(),
             phase_log,
             deadline,
             None,
@@ -550,6 +559,7 @@ fn handle_inspect_payload(
     observed_stats: Option<&InspectRootStatSnapshot>,
     timeout_payload: Option<&InspectTimeoutPayload>,
     rust_checks: Vec<InspectRustCheck>,
+    retained_diagnostics: Option<JobOutcome>,
 ) -> Response {
     let _inventory = observed_stats.map(|stats| stats.1.install());
     let top_k = match parse_top_k(&req.params) {
@@ -634,6 +644,7 @@ fn handle_inspect_payload(
     });
     let mut outcomes = BTreeMap::new();
     let mut rust_checks = Some(rust_checks);
+    let mut retained_diagnostics = retained_diagnostics;
     for category in InspectCategory::active().iter().copied() {
         if !snapshot.config.inspect.category_enabled(category) {
             outcomes.insert(category, JobOutcome::off());
@@ -791,20 +802,22 @@ fn handle_inspect_payload(
                     true,
                 );
             }
-            run_diagnostics_category(
-                ctx,
-                &snapshot,
-                &scope,
-                scope_was_provided,
-                scope_candidates.as_ref(),
-                applicability_is_empty,
-                producer_failures,
-                not_applicable,
-                expected_producers,
-                producer_wait_gaps,
-                request_deadline.map(InspectRequestDeadline::diagnostics_deadline),
-                rust_checks.take().unwrap_or_default(),
-            )
+            retained_diagnostics.take().unwrap_or_else(|| {
+                run_diagnostics_category(
+                    ctx,
+                    &snapshot,
+                    &scope,
+                    scope_was_provided,
+                    scope_candidates.as_ref(),
+                    applicability_is_empty,
+                    producer_failures,
+                    not_applicable,
+                    expected_producers,
+                    producer_wait_gaps,
+                    request_deadline.map(InspectRequestDeadline::diagnostics_deadline),
+                    rust_checks.take().unwrap_or_default(),
+                )
+            })
         } else if category.is_tier2() {
             if let Some((rx, deadline, callgraph_phase, tier2_phase)) =
                 tier2_receivers.remove(category)
@@ -1229,6 +1242,7 @@ pub(crate) fn handle_inspect_deferred_with_clock(
                     (!scope.roots.is_empty()).then_some(scope.roots.as_slice()),
                     &snapshot.config,
                     deadline.work_at(),
+                    include_inspect_tests(&request),
                 )
             };
             let applicability = match applicability {
@@ -1257,6 +1271,7 @@ pub(crate) fn handle_inspect_deferred_with_clock(
                     &ctx,
                     applicability,
                     reports_diagnostics,
+                    rust_analyzer_session == Some(RustAnalyzerSession::Head),
                     phase_log,
                     deadline,
                     Some(&worker_timeout_payload),
@@ -1488,6 +1503,7 @@ fn run_blocking_inspect_body(
     ctx: &AppContext,
     applicability: ApplicableServerSnapshot,
     reports_diagnostics: bool,
+    head_session: bool,
     phase_log: InspectPhaseLog,
     deadline: InspectRequestDeadline,
     timeout_payload: Option<&InspectTimeoutPayload>,
@@ -1565,154 +1581,28 @@ fn run_blocking_inspect_body(
         return build_inspect_terminal(&req.id, &phase_log, terminal);
     }
 
-    let mut start_outcomes = ApplicableServerStartOutcomes::default();
-    let mut producer_wait_gaps = Vec::new();
-    let startup_started = Instant::now();
-    let startup_deadline = deadline.phase_deadline(INSPECT_PHASE_WAIT_CAP);
-    let starts = applicability
-        .server_keys
-        .iter()
-        .map(|server| {
-            let phase = phase_log.start(InspectPhaseEntry::lsp(InspectPhaseId::LspStart, server));
-            (server, phase)
-        })
-        .collect::<Vec<_>>();
-    let outcomes = start_applicable_servers_concurrently(ctx, &applicability, startup_deadline);
-    if inspect_cancellation_requested() {
-        for (_, phase) in starts {
-            phase.fail("inspect request cancelled");
-        }
-        return build_inspect_terminal(&req.id, &phase_log, InspectTerminal::Interrupted);
-    }
-    for ((server, phase), outcome) in starts.into_iter().zip(outcomes) {
-        let deadline_exceeded = outcome.deadline_exceeded.is_some();
-        finish_start_phases(vec![(server.clone(), phase)], &outcome);
-        start_outcomes.successful.extend(outcome.successful);
-        start_outcomes.failures.extend(outcome.failures);
-        if deadline_exceeded
-            && !start_outcomes
-                .failures
-                .iter()
-                .any(|failure| failure.server_key == *server)
-        {
-            producer_wait_gaps.push((
-                server.clone(),
-                InspectProducerWaitGap::StartupTimedOut(startup_started),
-            ));
-            start_outcomes.failures.push(ApplicableServerFailure {
-                server_key: server.clone(),
-                result: crate::lsp::manager::ServerAttemptResult::SpawnFailed {
-                    binary: String::new(),
-                    reason: "startup wait budget exhausted; retry aft_inspect".into(),
-                },
-            });
-        }
-    }
-
-    if inspect_cancellation_requested() {
-        return build_inspect_terminal(&req.id, &phase_log, InspectTerminal::Interrupted);
-    }
-    // A rust-analyzer that was already running may hold a workspace load
-    // (possibly a failed one) made from manifests that have changed since,
-    // for example a stale Cargo.lock fixed with `cargo update` in a shell.
-    // Ask it to reload before waiting, so the wait below observes the new
-    // load instead of returning the old result.
-    let reload_scope_roots = parse_scope(req, ctx, &project_root)
-        .map(|scope| scope.roots)
-        .unwrap_or_default();
-    let scoped_request =
-        scope_was_provided(req.params.get("scope")) && !reload_scope_roots.is_empty();
-    let diagnostics_requested = !scoped_request || diagnostics_selected(req);
-    for server in &start_outcomes.successful {
-        ctx.lsp_reload_rust_workspace_if_manifests_changed(server, &reload_scope_roots);
-    }
-    if !deadline.has_work_budget() {
-        let failed_phase = start_outcomes
-            .successful
-            .first()
-            .map(|server| InspectPhaseEntry::lsp(InspectPhaseId::LspQuiescence, server));
-        return build_inspect_terminal(
-            &req.id,
-            &phase_log,
-            request_deadline_terminal(
-                failed_phase.or_else(|| next_phase(&applicability)),
-                deadline,
-            ),
-        );
-    }
-    let quiescence = start_outcomes
-        .successful
-        .iter()
-        .map(|server| {
-            phase_log.start(InspectPhaseEntry::lsp(
-                InspectPhaseId::LspQuiescence,
-                server,
-            ))
-        })
-        .collect::<Vec<_>>();
-    // Rust producers whose automatic checks are off are certified only by the
-    // cargo check inspect runs itself. Start it before category collection,
-    // so other scans and any root wait do not spend its analysis budget.
-    // The diagnostics phase collects the outcome under the shared deadline.
-    let rust_checks =
-        start_inspect_rust_checks(ctx, &start_outcomes.successful, deadline.work_at());
-    // Scoped files still need the producer's workspace-load verdict: a file
-    // report cannot reveal a failed metadata load, and provisional reports must
-    // survive an indexing timeout without becoming authoritative. Keep this
-    // wait inside the shared request cap; the later scoped sweep establishes
-    // current-content authority and waits for Rust's compiler check separately.
-    let wait_outcome = if diagnostics_requested {
-        wait_for_root_quiescence(ctx, &start_outcomes.successful, deadline, !scoped_request)
-    } else {
-        Ok((Vec::new(), false, Vec::new()))
+    let PreparedInspectLsp {
+        outcomes: start_outcomes,
+        gaps: producer_wait_gaps,
+        rust_checks,
     };
-    if inspect_cancellation_requested() {
-        for phase in quiescence {
-            phase.fail("inspect request cancelled");
-        }
-        return build_inspect_terminal(&req.id, &phase_log, InspectTerminal::Interrupted);
-    }
-    // The quiescence wait drains accepted producer snapshots as a side effect.
-    // The diagnostics themselves stay in the language-server store, which the
-    // response below reads when it builds the diagnostics payload.
-    let (_, indexing_gaps) = match wait_outcome {
-        Ok((snapshots, blocked, gaps)) => {
-            if blocked {
-                phase_log.note_blocking_wait();
-            }
-            (snapshots, gaps)
-        }
-        Err(message) => {
-            // Name the phase that was still in flight before the handles are
-            // failed, so the terminal keeps its quiescence attribution.
-            let failed_phase = phase_log.in_flight_entry();
-            for phase in quiescence {
-                phase.fail(&message);
-            }
-            let failure_reason = quiescence_failure_reason(&message);
-            return build_inspect_terminal(
-                &req.id,
-                &phase_log,
-                InspectTerminal::PhaseFailed {
-                    failed_phase,
-                    failure_reason,
-                    failure_detail: Some(message),
-                },
-            );
-        }
+    let (prepared, retained_diagnostics) = match lsp_start::collect_inspect_lsp(
+        req,
+        ctx,
+        &project_root,
+        &applicability,
+        head_session && reports_diagnostics,
+        &phase_log,
+        deadline,
+    ) {
+        Ok(prepared) => prepared,
+        Err(terminal) => return build_inspect_terminal(&req.id, &phase_log, terminal),
     };
-    for (server, phase) in start_outcomes.successful.iter().zip(quiescence) {
-        if let Some((_, reason)) = indexing_gaps.iter().find(|(key, _)| key == server) {
-            phase.fail(reason);
-        } else {
-            phase.complete();
-        }
-    }
-    producer_wait_gaps.extend(
-        indexing_gaps
-            .into_iter()
-            .map(|(key, reason)| (key, InspectProducerWaitGap::Quiescence(reason))),
-    );
+    PreparedInspectLsp {
+        outcomes: start_outcomes,
+        gaps: producer_wait_gaps,
+        rust_checks,
+    } = prepared;
     // A walk that finished while the servers were settling no longer leaves
     // diagnostics undetermined.
     let applicability_walk_pending =
@@ -1732,6 +1622,7 @@ fn run_blocking_inspect_body(
         Some(&initial_stats),
         timeout_payload,
         rust_checks,
+        retained_diagnostics,
     );
     if inspect_cancellation_requested() {
         return build_inspect_terminal(&req.id, &phase_log, InspectTerminal::Interrupted);
@@ -7146,6 +7037,7 @@ mod inspect_freshness_progress_tests {
                 Some(&initial),
                 None,
                 Vec::new(),
+                None,
             );
             assert!(response.success, "{}", response.data);
             let verified = verify_response_stats(&mut response, &root, &initial, &phases, deadline)
@@ -7363,6 +7255,7 @@ mod deferred_terminal_tests {
                 None,
                 None,
                 Vec::new(),
+                None,
             );
             assert!(response.success, "{response:?}");
             let data = response.data;
@@ -7765,6 +7658,7 @@ mod deferred_terminal_tests {
                 &req,
                 &ctx,
                 ApplicableServerSnapshot::default(),
+                false,
                 false,
                 InspectPhaseLog::for_request(name.to_string()),
                 InspectRequestDeadline::new(Duration::from_secs(900), Duration::from_secs(1)),
@@ -8644,6 +8538,7 @@ mod deferred_terminal_tests {
             None,
             None,
             Vec::new(),
+            None,
         );
 
         assert!(response.success);

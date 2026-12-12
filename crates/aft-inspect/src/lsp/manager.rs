@@ -100,7 +100,10 @@ mod document_change;
 use document_change::reused_content_matches;
 pub use document_change::PostEditNotification;
 mod capacity;
+pub use capacity::InspectCapacity;
+mod inspect_applicability;
 pub(super) use capacity::ServerCapacitySlot;
+pub use inspect_applicability::walk_inspect_area;
 #[path = "manager/document_close.rs"]
 mod document_close;
 #[path = "manager/document_pull_lifetime.rs"]
@@ -123,7 +126,7 @@ use typescript_sdk::typescript_runtime_options;
 mod watched_overflow;
 mod worker_analyzer;
 mod workspace_pulls;
-pub use worker_analyzer::start_applicable_server_unlocked;
+pub use worker_analyzer::{start_applicable_server_unlocked, start_inspect_server_ordered};
 #[doc(hidden)]
 pub use worker_analyzer::{
     DiagnosticsActivity, DiagnosticsActivityGuard, RustAnalyzerPolicy, RustAnalyzerSession,
@@ -230,6 +233,7 @@ pub struct ApplicableServerSnapshot {
     pub not_applicable: Vec<NotApplicableServer>,
     candidates: Vec<ApplicableServerCandidate>,
     producer_failures: Vec<ApplicableServerFailure>,
+    file_counts: HashMap<ServerKey, usize>,
 }
 
 /// A configured server that has a root marker but nothing to analyze.
@@ -274,6 +278,8 @@ struct ApplicableServerCandidate {
 pub struct ApplicabilityWalk {
     /// The first walked file for each server key, in walk order.
     candidates: Vec<ApplicableServerCandidate>,
+    /// Counts and an example source tracked separately from the discovery result.
+    inspect_files: inspect_applicability::InspectFiles,
     /// First root marker seen per server kind, with the directory holding it
     /// and the marker's file name.
     markers: HashMap<ServerKind, (ServerDef, PathBuf, String)>,
@@ -293,98 +299,7 @@ impl ApplicabilityWalk {
     }
 }
 
-/// Decides whether files created or removed since a whole-project walk leave
-/// that walk's result as a fresh walk would find it, so the cached result can
-/// be kept without walking the tree again.
-///
-/// A walk's result is the set of server keys its files select plus the first
-/// root marker per server kind. The caller has already ruled out every change
-/// to a path the walk read to resolve those keys: root markers, ignore files,
-/// TypeScript installs, and the directories the walk visited. With those
-/// fixed, each surviving file resolves to the same keys it did before, so:
-///
-/// - a created file changes the result only if it selects a key no walked
-///   file selects (the first file of a language or workspace);
-/// - a removed file changes it only if it was the file a candidate was
-///   recorded with, or a recorded marker. Any other removed file had a
-///   recorded file selecting each of its keys, and that file survives.
-///
-/// Which file is recorded per key follows directory listing order, so a
-/// fresh walk may record a different file of the same key; spawning accepts
-/// any file of the key.
-pub(super) struct ApplicabilityTopologyCheck<'a> {
-    walk: &'a ApplicabilityWalk,
-    root: &'a Path,
-    keys: HashSet<ServerKey>,
-    resolver: crate::lsp::registry::WalkServerResolver<'a>,
-}
-
-impl<'a> ApplicabilityTopologyCheck<'a> {
-    /// `root` and `config` must be the ones the walk ran with, in the
-    /// normalized spelling watcher paths use.
-    pub(super) fn new(walk: &'a ApplicabilityWalk, root: &'a Path, config: &'a Config) -> Self {
-        Self {
-            walk,
-            root,
-            keys: walk
-                .candidates
-                .iter()
-                .map(|candidate| candidate.key.clone())
-                .collect(),
-            resolver: crate::lsp::registry::WalkServerResolver::new(
-                config,
-                crate::lsp::roots::RootPathMode::WalkEntry,
-            ),
-        }
-    }
-
-    /// Whether a walk that also met the existing regular file `file` would
-    /// select no server key beyond the recorded ones and no new marker.
-    pub(super) fn absorbs_present_file(&mut self, file: &Path) -> bool {
-        let Ok(relative) = file.strip_prefix(self.root) else {
-            return true;
-        };
-        // The walk never yields an entry below, or named, a hidden or skipped
-        // component (`standard_filters` hides dot names; `filter_entry`
-        // applies `skip_in_server_walk`), so such a file adds nothing.
-        for (index, component) in relative.components().enumerate() {
-            let name = component.as_os_str().to_string_lossy();
-            if name.starts_with('.')
-                || crate::lsp::roots::skip_in_server_walk(name.as_ref(), index + 1)
-            {
-                return true;
-            }
-        }
-        if self.resolver.marker_servers(file).next().is_some() {
-            return false;
-        }
-        let keys = &self.keys;
-        let mut covered = true;
-        self.resolver
-            .for_each_file_server(file, |definition, root| {
-                covered &= keys.contains(&ServerKey {
-                    kind: definition.kind.clone(),
-                    root: root.to_path_buf(),
-                });
-            });
-        covered
-    }
-
-    /// Whether removing `path` (a file, or a directory nothing recorded as
-    /// visited) keeps every recorded candidate file and marker.
-    pub(super) fn survives_removed_path(&self, path: &Path) -> bool {
-        !self
-            .walk
-            .candidates
-            .iter()
-            .any(|candidate| candidate.source_file.starts_with(path))
-            && !self
-                .walk
-                .markers
-                .values()
-                .any(|(_, dir, name)| dir.join(name).starts_with(path))
-    }
-}
+pub(super) use inspect_applicability::ApplicabilityTopologyCheck;
 
 #[derive(Clone, Debug)]
 pub enum ApplicabilityResolutionError {
@@ -1846,6 +1761,7 @@ impl LspManager {
             not_applicable,
             candidates,
             producer_failures,
+            file_counts: walk.inspect_files.counts(),
         }
     }
 
@@ -5417,29 +5333,7 @@ impl LspManager {
     /// report. Needed for per-file diagnostic authority: a global "some server
     /// reported" bit cannot prove that a specific file was analyzed.
     pub fn has_authoritative_report_for_file(&self, file: &Path) -> bool {
-        let normalized = normalize_lookup_path(file);
-        self.diagnostics
-            .entries_for_file(&normalized)
-            .into_iter()
-            .any(|(key, entry)| {
-                !entry.stale
-                    && !entry.provisional
-                    && self.report_matches_current_content(key, &normalized, entry)
-                    && self.clients.get(key).is_none_or(|client| {
-                        !client.uses_analysis_progress()
-                            || ((if client.uses_document_pull(Some(&normalized)) {
-                                entry.from_document_pull
-                            } else {
-                                !self.server_is_warming(key)
-                            }) && self
-                                .documents
-                                .get(key)
-                                .and_then(|documents| documents.version(&normalized))
-                                .is_none_or(|version| {
-                                    entry.version.is_none_or(|reported| reported == version)
-                                }))
-                    })
-            })
+        self.has_authoritative_report_for_file_matching(file, |_| true)
     }
 
     /// True if this server instance holds any authoritative report: an entry
@@ -8612,6 +8506,16 @@ pub fn walk_applicable_area(
     config: &Config,
     deadline: Option<std::time::Instant>,
 ) -> Result<ApplicabilityWalk, ApplicabilityResolutionError> {
+    walk_applicable_area_with_tests(project_root, scope_roots, config, deadline, false)
+}
+
+fn walk_applicable_area_with_tests(
+    project_root: &Path,
+    scope_roots: Option<&[PathBuf]>,
+    config: &Config,
+    deadline: Option<Instant>,
+    include_tests: bool,
+) -> Result<ApplicabilityWalk, ApplicabilityResolutionError> {
     let root = crate::path_identity::canonicalize_normalized(project_root);
     let deadline = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(10));
     let mut config = config.clone();
@@ -8630,9 +8534,10 @@ pub fn walk_applicable_area(
             deadline,
             APPLICABILITY_WALK_ENTRY_LIMIT,
             crate::lsp::roots::RootPathMode::WalkEntry,
+            include_tests,
         )
     };
-    if scope_roots.is_none_or(|roots| roots.is_empty()) {
+    if !include_tests && scope_roots.is_none_or(|roots| roots.is_empty()) {
         super::applicability_cache::shared().walk(&root, &config, deadline, scan)
     } else {
         scan()
@@ -8714,6 +8619,7 @@ fn walk_applicable_area_uncached(
     deadline: Instant,
     entry_limit: usize,
     mode: crate::lsp::roots::RootPathMode,
+    include_tests: bool,
 ) -> Result<ApplicabilityWalk, ApplicabilityResolutionError> {
     // In WalkEntry mode every server key inherits the walk root's spelling,
     // because entries below it are not resolved again. `walk_applicable_area`
@@ -8752,6 +8658,7 @@ fn walk_applicable_area_uncached(
     };
 
     let mut seen = HashSet::<ServerKey>::new();
+    let mut inspect_files = inspect_applicability::InspectFiles::default();
     let mut candidates = Vec::new();
     let mut markers = HashMap::<ServerKind, (ServerDef, PathBuf, String)>::new();
     // Prevent a disappearing child mount from making ReadDir::drop abort on ENXIO.
@@ -8772,11 +8679,10 @@ fn walk_applicable_area_uncached(
             crate::project_walk::IgnoreFileAccess::Allowed
         },
     )
-    .filter_entry(|entry| {
-        !crate::lsp::roots::skip_in_server_walk(
-            entry.file_name().to_string_lossy().as_ref(),
-            entry.depth(),
-        )
+    .filter_entry(move |entry| {
+        let name = entry.file_name().to_string_lossy();
+        !crate::lsp::roots::skip_in_server_walk(&name, entry.depth())
+            || (include_tests && crate::file_kind::is_test_support_dir_name(&name))
     })
     .build();
 
@@ -8831,6 +8737,7 @@ fn walk_applicable_area_uncached(
                 kind: definition.kind.clone(),
                 root: root.to_path_buf(),
             };
+            inspect_files.add(file, &key);
             // Whether a key starts or fails depends only on the key and its
             // definition, so the first file seen for it decides, as it did
             // when the classification ran inside this loop.
@@ -8847,6 +8754,7 @@ fn walk_applicable_area_uncached(
 
     Ok(ApplicabilityWalk {
         candidates,
+        inspect_files,
         markers,
         entries,
     })

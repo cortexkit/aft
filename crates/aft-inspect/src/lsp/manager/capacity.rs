@@ -51,6 +51,13 @@ struct CapacityRefusal {
     retiring: Option<RetiringCapacity>,
 }
 
+/// A requesting inspect may reclaim a language server once it has collected
+/// its diagnostics, or if it doesn't need that server in the current pass.
+pub struct InspectCapacity<'a> {
+    pub files: &'a HashMap<ServerKey, usize>,
+    pub protected: &'a HashSet<ServerKey>,
+}
+
 impl ServerCapacity {
     fn should_warn(&mut self, key: &ServerKey, now: Instant) -> bool {
         let recent = |at| now.saturating_duration_since(at) < CAPACITY_WARN_INTERVAL;
@@ -90,7 +97,7 @@ impl LspManager {
         file_path: &Path,
         config: &Config,
     ) -> FileServerStart {
-        self.admit_file_server_start(def, key, file_path, config, false)
+        self.admit_file_server_start(def, key, file_path, config, false, None)
     }
 
     /// Reuse a running server, replay a failure, or reserve a startup under
@@ -102,6 +109,7 @@ impl LspManager {
         file_path: &Path,
         config: &Config,
         wait_for_retiring: bool,
+        inspect: Option<&InspectCapacity<'_>>,
     ) -> FileServerStart {
         self.finish_rust_analyzer_promotion();
         self.publish_completed_starts();
@@ -126,6 +134,7 @@ impl LspManager {
                 .lsp_user_max_servers
                 .unwrap_or(config.lsp_max_servers),
             wait_for_retiring,
+            inspect,
         ) {
             Ok(slot) => slot,
             Err(refusal) => {
@@ -172,26 +181,42 @@ impl LspManager {
         }
     }
 
-    /// The same eligibility as idle reaping, without an age threshold.
-    fn oldest_idle_client(&self) -> Option<(Instant, ServerKey)> {
+    fn idle_client_for_admission(
+        &self,
+        inspect: Option<&InspectCapacity<'_>>,
+        same_manager: bool,
+        active: usize,
+    ) -> Option<(usize, Instant, ServerKey)> {
+        // The inspect requesting a slot owns one activity guard in this manager.
+        // Another active inspect or diagnostic request can be between LSP
+        // requests and still need the client, even with no pending response.
+        if active > usize::from(same_manager && inspect.is_some()) {
+            return None;
+        }
         self.clients
             .iter()
             .filter(|(key, client)| {
-                !self.starting.contains_key(*key) && !client.has_pending_requests()
+                !self.starting.contains_key(*key)
+                    && !client.has_pending_requests()
+                    && inspect.is_none_or(|pass| !same_manager || !pass.protected.contains(*key))
             })
-            .map(|(key, client)| (client.last_used_at(), key.clone()))
-            .min_by(|(left_time, left), (right_time, right)| {
-                left_time
-                    .cmp(right_time)
-                    .then_with(|| server_key_sort(left, right))
+            .map(|(key, client)| {
+                let files = inspect
+                    .and_then(|pass| pass.files.get(key))
+                    .copied()
+                    .unwrap_or(0);
+                (files, client.last_used_at(), key.clone())
             })
+            .min_by(retirement_order)
     }
 
-    fn capacity_failure(_max_servers: usize) -> StartFailure {
+    fn capacity_failure(inspect_waits: bool) -> StartFailure {
         StartFailure {
-            error: LspError::ServerNotReady(
-                "All language-server slots are busy. Retry later or narrow the request.".into(),
-            ),
+            error: LspError::ServerNotReady(if inspect_waits {
+                "All language-server slots are busy.".into()
+            } else {
+                "All language-server slots are busy. Retry later or narrow the request.".into()
+            }),
             durability: FailureDurability::Capacity,
         }
     }
@@ -203,7 +228,7 @@ impl LspManager {
         max_servers: usize,
         process_limit: usize,
     ) -> Result<Arc<ServerCapacitySlot>, StartFailure> {
-        self.reserve_server_capacity(key, max_servers, process_limit, false)
+        self.reserve_server_capacity(key, max_servers, process_limit, false, None)
             .map_err(|refusal| refusal.failure)
     }
 
@@ -216,6 +241,7 @@ impl LspManager {
         max_servers: usize,
         process_limit: usize,
         wait_for_retiring: bool,
+        inspect: Option<&InspectCapacity<'_>>,
     ) -> Result<Arc<ServerCapacitySlot>, CapacityRefusal> {
         // A project's stricter budget applies only to that root, not its peers.
         self.retiring_capacity_slots
@@ -238,20 +264,35 @@ impl LspManager {
             let holders = capacity
                 .should_warn(key, self.retry_clock.now())
                 .then(|| self.capacity_holders(&capacity, local_full));
-            let retiring = if wait_for_retiring && local_live < max_servers {
-                self.retiring_capacity(&capacity, process_limit, local_full, shared_full)
-            } else {
-                None
-            };
+            let mut retiring = wait_for_retiring
+                .then(|| {
+                    self.retiring_capacity(
+                        &capacity,
+                        max_servers,
+                        process_limit,
+                        local_full,
+                        shared_full,
+                    )
+                })
+                .flatten();
             if retiring.is_none() {
-                self.retire_client_for_admission(&capacity, local_full);
+                self.retire_client_for_admission(&capacity, local_full, inspect);
+                if wait_for_retiring {
+                    retiring = self.retiring_capacity(
+                        &capacity,
+                        max_servers,
+                        process_limit,
+                        local_full,
+                        shared_full,
+                    );
+                }
             }
             drop(capacity);
             if let Some(holders) = holders {
                 warn_at_capacity(key, limit, local_full, holders);
             }
             return Err(CapacityRefusal {
-                failure: Self::capacity_failure(limit),
+                failure: Self::capacity_failure(wait_for_retiring),
                 retiring,
             });
         }
@@ -267,11 +308,15 @@ impl LspManager {
     fn retiring_capacity(
         &self,
         capacity: &ServerCapacity,
+        max_servers: usize,
         process_limit: usize,
         local_full: bool,
         shared_full: bool,
     ) -> Option<RetiringCapacity> {
         let mut releases = Vec::new();
+        if local_full && self.server_count() >= max_servers {
+            return None;
+        }
         if shared_full {
             let mut shared_live = 0;
             for slot in capacity.slots.iter().filter_map(Weak::upgrade) {
@@ -319,17 +364,24 @@ impl LspManager {
         }
     }
 
-    fn retire_client_for_admission(&mut self, capacity: &ServerCapacity, local_full: bool) {
-        // Both limits check for a shutdown already in flight, even across roots.
+    fn retire_client_for_admission(
+        &mut self,
+        capacity: &ServerCapacity,
+        local_full: bool,
+        inspect: Option<&InspectCapacity<'_>>,
+    ) {
+        // Don't start another shutdown while a language server is already shutting down.
         if capacity.slots.iter().any(|slot| {
             slot.upgrade()
                 .is_some_and(|slot| slot.retiring.load(Ordering::Acquire))
         }) {
             return;
         }
+        let activity = Arc::clone(&self.diagnostics_activity);
+        let active = activity.lock();
         let mut oldest = self
-            .oldest_idle_client()
-            .map(|(time, key)| (time, key, None));
+            .idle_client_for_admission(inspect, true, active.active)
+            .map(|candidate| (candidate, None));
         if !local_full {
             // Never wait for another root while holding this root's lock. Two
             // concurrent starts may refuse capacity, but cannot deadlock.
@@ -340,26 +392,32 @@ impl LspManager {
                 let Some(manager) = owner.try_lock() else {
                     continue;
                 };
-                if let Some((time, key)) = manager.oldest_idle_client() {
-                    let earlier = oldest.as_ref().is_none_or(|(best_time, best_key, _)| {
-                        time.cmp(best_time)
-                            .then_with(|| server_key_sort(&key, best_key))
-                            .is_lt()
-                    });
+                let active = manager.diagnostics_activity.lock().active;
+                if let Some(candidate) = manager.idle_client_for_admission(inspect, false, active) {
+                    let earlier = oldest
+                        .as_ref()
+                        .is_none_or(|(best, _)| retirement_order(&candidate, best).is_lt());
                     if earlier {
-                        oldest = Some((time, key, Some(Arc::clone(&owner))));
+                        oldest = Some((candidate, Some(Arc::clone(&owner))));
                     }
                 }
             }
         }
-        let Some((time, key, owner)) = oldest else {
+        let Some((candidate, owner)) = oldest else {
             return;
         };
+        let key = candidate.2.clone();
         let client = if let Some(owner) = owner {
             let Some(mut manager) = owner.try_lock() else {
                 return;
             };
-            if manager.oldest_idle_client().as_ref() != Some(&(time, key.clone())) {
+            let activity = Arc::clone(&manager.diagnostics_activity);
+            let active = activity.lock();
+            if manager
+                .idle_client_for_admission(inspect, false, active.active)
+                .as_ref()
+                != Some(&candidate)
+            {
                 return;
             }
             manager.detach_idle_client(&key)
@@ -388,9 +446,120 @@ impl LspManager {
     }
 }
 
+fn retirement_order(
+    left: &(usize, Instant, ServerKey),
+    right: &(usize, Instant, ServerKey),
+) -> std::cmp::Ordering {
+    left.0
+        .cmp(&right.0)
+        .then(left.1.cmp(&right.1))
+        .then_with(|| server_key_sort(&left.2, &right.2))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lsp::test_support::idle_fixture::{idle_hover_params, IdleLspFixture};
+
+    #[test]
+    fn inspect_admission_preserves_in_flight_requests() {
+        let fixture = IdleLspFixture::with_manager_without_hover(
+            crate::fake_lsp_test_helper::fake_server_binary,
+            |_| {
+                let mut manager = LspManager::new();
+                manager.set_extra_env("AFT_FAKE_LSP_HOLD_HOVER", "1");
+                Arc::new(parking_lot::Mutex::new(manager))
+            },
+        );
+        let mut manager = fixture.lsp();
+        let busy = manager
+            .server_key_for_file(&fixture.busy, &fixture.config)
+            .unwrap();
+        let idle = manager
+            .server_key_for_file(&fixture.idle, &fixture.config)
+            .unwrap();
+        let _hover = manager
+            .clients
+            .get_mut(&busy)
+            .unwrap()
+            .start_request::<lsp_types::request::HoverRequest>(idle_hover_params(&fixture.busy))
+            .unwrap();
+        assert!(manager.clients[&busy].has_pending_requests());
+        let files = HashMap::from([(busy.clone(), 1), (idle.clone(), 20)]);
+        let protected = HashSet::new();
+        let pass = InspectCapacity {
+            files: &files,
+            protected: &protected,
+        };
+        let next = ServerKey {
+            kind: ServerKind::Yaml,
+            root: idle.root.clone(),
+        };
+        let Err(refusal) = manager.reserve_server_capacity(&next, 2, 2, true, Some(&pass)) else {
+            panic!("retirement must count against the cap until the child exits");
+        };
+        assert!(refusal.retiring.is_some());
+        assert!(
+            manager.clients.contains_key(&busy),
+            "in-flight hover protects even the smallest producer"
+        );
+        assert!(!manager.clients.contains_key(&idle));
+    }
+
+    #[test]
+    fn head_inspect_cannot_reclaim_a_workers_active_diagnostics_slot() {
+        let shared = Arc::new(parking_lot::Mutex::new(ServerCapacity::default()));
+        let worker =
+            IdleLspFixture::with_manager(crate::fake_lsp_test_helper::fake_server_binary, |_| {
+                let manager = Arc::new(parking_lot::Mutex::new(LspManager::new()));
+                manager.lock().set_server_capacity(Arc::clone(&shared));
+                manager
+                    .lock()
+                    .enable_background_document_pulls(Arc::downgrade(&manager));
+                manager
+                    .lock()
+                    .note_rust_analyzer_session(RustAnalyzerSession::Worker);
+                manager
+            });
+        let activity = worker.lsp().diagnostics_activity();
+        let guard = DiagnosticsActivityGuard::begin(&activity);
+        let idle = worker
+            .lsp()
+            .server_key_for_file(&worker.idle, &worker.config)
+            .unwrap();
+        assert!(
+            !worker.lsp().clients[&idle].has_pending_requests(),
+            "the worker is between LSP requests"
+        );
+        let mut head = LspManager::new();
+        head.set_server_capacity(shared);
+        let files = HashMap::new();
+        let protected = HashSet::new();
+        let pass = InspectCapacity {
+            files: &files,
+            protected: &protected,
+        };
+        let next = ServerKey {
+            kind: ServerKind::Yaml,
+            root: "head-root".into(),
+        };
+        let Err(refusal) = head.reserve_server_capacity(&next, 2, 2, true, Some(&pass)) else {
+            panic!("the worker already uses both process slots");
+        };
+        assert!(
+            refusal.retiring.is_none(),
+            "a busy worker's clients are not retireable"
+        );
+        assert_eq!(worker.lsp().server_count(), 2);
+        drop(guard);
+        let Err(refusal) = head.reserve_server_capacity(&next, 2, 2, true, Some(&pass)) else {
+            panic!("the old child still counts until it exits");
+        };
+        assert!(
+            refusal.retiring.is_some(),
+            "an idle worker can now make room"
+        );
+    }
 
     #[test]
     fn server_capacity_waits_only_if_retirement_can_make_room() {
@@ -408,18 +577,20 @@ mod tests {
             .unwrap();
         let next = key("requesting-root");
 
-        let Err(refusal) = manager.reserve_server_capacity(&next, 2, 1, true) else {
+        let Err(refusal) = manager.reserve_server_capacity(&next, 2, 1, true, None) else {
             panic!("the live slot fills the process limit");
         };
         assert!(refusal.retiring.is_none());
 
         drop(live);
-        let Err(refusal) = manager.reserve_server_capacity(&next, 2, 1, true) else {
+        let Err(refusal) = manager.reserve_server_capacity(&next, 2, 1, true, None) else {
             panic!("the retiring slot is still held by its child");
         };
         let event = refusal.retiring.expect("retirement can now make room");
         drop(retiring);
         assert!(event.wait_for_release(Instant::now() + Duration::from_secs(1)));
-        assert!(manager.reserve_server_capacity(&next, 2, 1, true).is_ok());
+        assert!(manager
+            .reserve_server_capacity(&next, 2, 1, true, None)
+            .is_ok());
     }
 }

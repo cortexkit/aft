@@ -178,8 +178,8 @@ fn assert_capacity_gap(response: &Value, cap: &str) {
     assert_eq!(response["inspect_terminal"], "partial", "{response:#}");
     let text = response["text"].as_str().unwrap();
     assert!(
-        text.lines().any(|line| line
-            == "- Rust errors: 1 file; the Rust checker was busy. Retry in about a minute."),
+        text.lines()
+            .any(|line| line == "- Rust errors: 1 file; the Rust checker was busy."),
         "{text}"
     );
     assert!(

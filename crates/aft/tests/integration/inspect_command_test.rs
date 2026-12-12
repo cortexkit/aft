@@ -2363,6 +2363,8 @@ fn rust_worker_inspect_is_partial_and_never_invokes_cargo_on_path() {
     );
 }
 
+#[path = "inspect_command_test/slot_reuse.rs"]
+mod slot_reuse;
 #[path = "inspect_command_test/worker_capacity.rs"]
 mod worker_capacity;
 
@@ -4579,38 +4581,6 @@ fn configure_content_pull_typescript_lsp(ctx: &AppContext, native: ServerKind) {
         .set_extra_env("AFT_FAKE_LSP_PULL_FROM_CONTENT", "1");
     ctx.lsp()
         .set_extra_env("AFT_FAKE_LSP_SERVER_NAME", "typescript-go");
-}
-
-#[test]
-fn server_capacity_inspect_is_partial_with_producer_and_file_gaps_then_retries() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = crate::helpers::canonicalize_like_product(temp.path());
-    write_file(&root, "tsconfig.json", "{}");
-    write_file(&root, "broken.ts", "export const value = BROKEN;\n");
-    let native = install_content_pull_native_typescript(&root);
-    let ctx = configured_context(&root);
-    configure_content_pull_typescript_lsp(&ctx, native);
-    ctx.update_config(|config| config.lsp_max_servers = 0);
-    let refused = scoped_diagnostics_inspect(&ctx, "capacity-refused", "broken.ts");
-    assert_eq!(refused["complete"], false, "{refused:#}");
-    assert_eq!(refused["inspect_terminal"], "partial", "{refused:#}");
-    let gaps = refused["gaps"].as_array().unwrap();
-    for code in ["failed_producer", "uncovered_file"] {
-        assert!(
-            gaps.iter()
-                .any(|gap| gap["kind"] == code || gap["code"] == code),
-            "missing {code}: {refused:#}"
-        );
-    }
-    let busy = "All language-server slots are busy. Retry later or narrow the request.";
-    assert!(gaps.iter().any(|gap| gap.to_string().contains(busy)));
-    ctx.update_config(|config| config.lsp_max_servers = 1);
-    let retried = crate::helpers::inspect_retrying_cold_deadline(|| {
-        scoped_diagnostics_inspect(&ctx, "capacity-retry", "broken.ts")
-    });
-    assert_eq!(retried["complete"], true, "{retried:#}");
-    let errors = &retried["summary"]["diagnostics"]["errors"];
-    assert_eq!(errors, 1, "{retried:#}");
 }
 
 #[test]
