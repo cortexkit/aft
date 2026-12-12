@@ -104,6 +104,12 @@ fn earlier_path_folder_is_not_part_of_the_program_chain() {
     )
     .unwrap();
     assert!(result.programs.contains(&tool));
+    // The PATH as a whole is checked separately: the agent could plant
+    // anything the program later looks up by name in the earlier folder.
+    assert_eq!(
+        strict.check_search_path(&environment[OsStr::new("PATH")]),
+        Err(NotProvable::ProgramPolicy(ProgramRefusal::AgentWritable))
+    );
 }
 
 #[test]

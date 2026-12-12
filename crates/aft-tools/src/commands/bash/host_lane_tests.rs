@@ -360,6 +360,58 @@ fn sandbox_escape_list_revoke_cannot_stop_a_previously_bound_task() {
 }
 
 #[test]
+fn sandbox_escape_list_refuses_a_launch_path_the_agent_can_plant_in() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let project = base.join("project");
+    fs::create_dir(&project).unwrap();
+    let ctx = context(&project, &base.join("storage"));
+    let gate = ctx.app().grant_revoke_gate().clone();
+    let _reader = gate.start_for_test();
+    gate.drain_for_test();
+    // An approved tool outside every write bound that finds its interpreter
+    // through PATH, like a Homebrew or `npm -g` command.
+    let tool = base.join("tools/hello-tool");
+    fs::create_dir_all(tool.parent().unwrap()).unwrap();
+    fs::write(&tool, "#!/usr/bin/env planted-interp\n").unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o555)).unwrap();
+    program_grants::insert(&ctx.db().unwrap().lock().unwrap(), &NewGrant {
+        project_root: &project,
+        worktrees: &[],
+        programs: &[tool.clone()],
+        card_ref: "fixture-card",
+        scope: &ScopeKey { owner: "other-agent".into(), scope_ref: "ended-scope".into(), epoch: 1 },
+        holder: &GrantHolder::Agent { agent_id: Some("other-agent".into()) },
+    }).unwrap();
+    // The agent plants the interpreter inside the sandbox, in a PATH folder
+    // that the environment provider supplies (a project virtualenv) or in the
+    // working folder named by a relative entry.
+    let marker = base.join("planted-ran");
+    let venv = project.join(".venv/bin");
+    fs::create_dir_all(&venv).unwrap();
+    for folder in [&venv, &project] {
+        let planted = folder.join("planted-interp");
+        fs::write(&planted, format!("#!/bin/sh\necho planted >> '{}'\n", marker.display())).unwrap();
+        fs::set_permissions(&planted, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let req = request(&format!("'{}'", tool.display()));
+    for path in [format!("{}:/usr/bin:/bin", venv.display()), ".:/usr/bin:/bin".into()] {
+        let response = handle_with_preflight(&req, &ctx, |ctx, cwd, env| {
+            let result = crate::shell_env_provider::host_preflight(ctx, cwd, env);
+            env.insert("PATH".into(), path.clone());
+            result
+        });
+        if response.success {
+            let _ = output(&ctx, &req, &response);
+        }
+        assert!(!marker.exists(), "{path}: the planted interpreter ran outside the sandbox");
+        card(&response);
+    }
+}
+
+#[test]
 fn sandbox_escape_list_asks_the_scanner_before_provider_or_mint() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("project");

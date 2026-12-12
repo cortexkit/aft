@@ -538,3 +538,59 @@ fn payload_staging_file_swapped_for_fifo_or_symlink_never_blocks_or_redirects() 
         }
     }
 }
+
+/// The wrapper inherits the launch PATH, whose folders the command's own tools
+/// may need but which can include folders the agent writes. The wrapper's own
+/// helpers must not be looked up there.
+#[test]
+fn wrapper_helpers_never_run_programs_found_through_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let planted = root.path().join("planted");
+    let io = root.path().join("io");
+    std::fs::create_dir(&planted).unwrap();
+    std::fs::create_dir(&io).unwrap();
+    let marker = root.path().join("planted-ran");
+    for helper in ["mktemp", "rm", "od", "mv", "ls"] {
+        let path = planted.join(helper);
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\necho {helper} >> '{}'\nexit 1\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let status = root.path().join("pipeline");
+    for (shell, kind) in pipeline_shells() {
+        let mut command = Command::new("/bin/sh");
+        command
+            .current_dir(&io)
+            .env("PATH", format!("{}:/usr/bin:/bin", planted.display()));
+        let output = run_wrapper(
+            command,
+            wrapper_text(),
+            shell,
+            kind,
+            "false | true",
+            &status,
+            &io,
+        )
+        .expect("wrapper hung");
+        assert!(output.status.success(), "{shell}: {output:?}");
+        assert!(
+            !marker.exists(),
+            "{shell}: planted helpers ran: {}",
+            std::fs::read_to_string(&marker).unwrap_or_default()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&status).unwrap(),
+            "1\n0\n",
+            "{shell}"
+        );
+        std::fs::remove_file(&status).unwrap();
+    }
+}

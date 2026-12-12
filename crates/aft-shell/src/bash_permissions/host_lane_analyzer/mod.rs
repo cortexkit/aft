@@ -74,6 +74,8 @@ pub enum NotProvable {
     WrapperAssignment,
     FindGlob,
     FindSubstitution,
+    /// A launch `PATH` entry is relative, so its meaning depends on the folder.
+    RelativePathEntry,
     ProgramPolicy(ProgramRefusal),
 }
 

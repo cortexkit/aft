@@ -311,6 +311,65 @@ fn refuses_a_managed_shim_even_when_its_canonical_target_is_protected() {
 }
 
 #[test]
+fn refuses_a_launch_path_folder_the_agent_can_change() {
+    use crate::bash_background::BashShell;
+    use crate::bash_permissions::host_lane_analyzer::{
+        analyze_for_project, NotProvable, ProgramRefusal,
+    };
+    use std::ffi::OsString;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let f = Fixture::new();
+    let configs = [tier(
+        json!({"profile":{"head":"strict","worker":"strict"}}),
+        json!({}),
+    )];
+    // An installed tool outside every write bound. Whatever it starts through
+    // PATH (a `#!/usr/bin/env` interpreter, git's helpers, a build's
+    // compilers) is looked up in the same PATH, outside the sandbox.
+    let outside = f.root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::copy("/bin/ls", outside.join("tool")).unwrap();
+    fs::set_permissions(outside.join("tool"), fs::Permissions::from_mode(0o555)).unwrap();
+    let venv = f.project.join(".venv/bin");
+    fs::create_dir_all(&venv).unwrap();
+    let link = f.project.join("tools-link");
+    symlink(&outside, &link).unwrap();
+    let analyze = |path: OsString| {
+        analyze_for_project(
+            "tool",
+            BashShell::Bash,
+            Path::new("/bin/bash"),
+            &f.project,
+            &std::collections::BTreeMap::from([("PATH".into(), path)]),
+            f.inputs(&configs),
+        )
+    };
+    let join = |entries: &[&Path]| std::env::join_paths(entries).unwrap();
+    assert!(analyze(outside.clone().into_os_string()).is_ok());
+    // A folder that does not exist and that the agent cannot create is inert.
+    assert!(analyze(join(&[&f.root.join("missing"), &outside])).is_ok());
+    let writable = Err(NotProvable::ProgramPolicy(ProgramRefusal::AgentWritable));
+    for path in [
+        join(&[&venv, &outside]),
+        join(&[&outside, &venv]),
+        join(&[&f.project.join("not-yet-created"), &outside]),
+        // The link itself lies in the project, so the agent can repoint it.
+        join(&[&link, &outside]),
+    ] {
+        assert_eq!(analyze(path.clone()), writable, "{path:?}");
+    }
+    for relative in [".", "", "bin"] {
+        let path = format!("{}:{relative}", outside.display());
+        assert_eq!(
+            analyze(path.clone().into()),
+            Err(NotProvable::RelativePathEntry),
+            "{path:?}"
+        );
+    }
+}
+
+#[test]
 #[ignore = "requires a built aft launcher and working native sandbox"]
 fn host_lane_native_writability_uses_configured_levels() {
     use crate::bash_background::BashShell;
@@ -464,15 +523,20 @@ fn host_lane_native_writability_uses_configured_levels() {
                 "PATH".into(),
                 std::env::join_paths([&early, &outside]).unwrap(),
             )]);
-            assert!(analyze_for_project(
-                "tool",
-                BashShell::Bash,
-                Path::new("/bin/bash"),
-                &f.project,
-                &path,
-                f.inputs(&tiers)
-            )
-            .is_ok());
+            // An earlier PATH folder the agent can write is refused even when
+            // the program itself is found later: it could plant whatever the
+            // program looks up by name.
+            assert_eq!(
+                analyze_for_project(
+                    "tool",
+                    BashShell::Bash,
+                    Path::new("/bin/bash"),
+                    &f.project,
+                    &path,
+                    f.inputs(&tiers)
+                ),
+                refusal
+            );
             let second_link = allowed.join("second-link");
             fs::hard_link(&outside_tool, &second_link).unwrap();
             assert_eq!(check(&quoted(&outside_tool)), refusal);

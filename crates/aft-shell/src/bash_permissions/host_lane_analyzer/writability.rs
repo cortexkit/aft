@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
-use std::ffi::{CString, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, Metadata};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -45,6 +45,14 @@ pub fn analyze_for_project(
         environment,
         |spelling, canonical| policy.check(spelling, canonical),
     )
+    .and_then(|analysis| {
+        // Checked after analysis so a command refused for another reason
+        // keeps that reason.
+        match environment.get(OsStr::new("PATH")) {
+            Some(path) => policy.check_search_path(path).map(|()| analysis),
+            None => Ok(analysis),
+        }
+    })
 }
 
 struct ProgramPolicy {
@@ -79,10 +87,7 @@ impl ProgramPolicy {
 
     fn check(&self, spelling: &Path, canonical: &Path) -> Result<(), ProgramRefusal> {
         let check_chain = |path| -> Result<_, ProgramRefusal> {
-            let mut chain = Chain {
-                policy: self,
-                link_hops: 0,
-            };
+            let mut chain = Chain::new(self, Walk::Program);
             let mut resolved = PathBuf::new();
             chain.walk(path, &mut resolved)?;
             let resolved = resolved
@@ -107,14 +112,53 @@ impl ProgramPolicy {
         }
         Ok(())
     }
+
+    /// An allowed program can start other programs by name: a `#!/usr/bin/env`
+    /// interpreter, git's pager and helpers, a build's compilers. They come
+    /// from this same PATH, outside the sandbox, so every entry must be a
+    /// folder the agent cannot change, by the same walk used for programs.
+    /// A relative entry names a folder under wherever the program happens to
+    /// be, so it is refused outright.
+    fn check_search_path(&self, path: &OsStr) -> Result<(), NotProvable> {
+        for entry in std::env::split_paths(path) {
+            if !entry.is_absolute() {
+                return Err(NotProvable::RelativePathEntry);
+            }
+            Chain::new(self, Walk::Folder)
+                .walk(&entry, &mut PathBuf::new())
+                .map_err(NotProvable::ProgramPolicy)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Walk {
+    Program,
+    /// A PATH folder. AFT's own shim folders belong on PATH, so only the
+    /// write bounds apply; a program found there is still refused when the
+    /// command names it. A missing component ends the walk: every folder
+    /// above it passed, so the agent cannot create it.
+    Folder,
 }
 
 struct Chain<'a> {
     policy: &'a ProgramPolicy,
     link_hops: usize,
+    kind: Walk,
+    missing: bool,
 }
 
-impl Chain<'_> {
+impl<'a> Chain<'a> {
+    fn new(policy: &'a ProgramPolicy, kind: Walk) -> Self {
+        Self {
+            policy,
+            link_hops: 0,
+            kind,
+            missing: false,
+        }
+    }
+
     fn walk(&mut self, spelling: &Path, resolved: &mut PathBuf) -> Result<(), ProgramRefusal> {
         if resolved.as_os_str().is_empty() && !spelling.is_absolute() {
             return Err(ProgramRefusal::AgentWritable);
@@ -129,18 +173,26 @@ impl Chain<'_> {
                 Component::CurDir => continue,
                 Component::Prefix(_) => return Err(ProgramRefusal::AgentWritable),
             }
-            let meta = resolved
-                .symlink_metadata()
-                .map_err(|_| ProgramRefusal::AgentWritable)?;
+            let meta = match resolved.symlink_metadata() {
+                Ok(meta) => meta,
+                Err(error)
+                    if self.kind == Walk::Folder && error.kind() == io::ErrorKind::NotFound =>
+                {
+                    self.missing = true;
+                    return Ok(());
+                }
+                Err(_) => return Err(ProgramRefusal::AgentWritable),
+            };
             let covers = |set: &PathSet| {
                 set.covers(resolved, &meta)
                     .map_err(|_| ProgramRefusal::AgentWritable)
             };
-            if (resolved
-                .file_name()
-                .is_some_and(|name| name.eq_ignore_ascii_case(TASK_IMAGE_DIR))
-                && covers(&self.policy.task)?)
-                || covers(&self.policy.pin)?
+            if self.kind == Walk::Program
+                && ((resolved
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(TASK_IMAGE_DIR))
+                    && covers(&self.policy.task)?)
+                    || covers(&self.policy.pin)?)
             {
                 return Err(ProgramRefusal::PinOrTaskImage);
             }
@@ -155,6 +207,9 @@ impl Chain<'_> {
                 let target = fs::read_link(&resolved).map_err(|_| ProgramRefusal::AgentWritable)?;
                 resolved.pop();
                 self.walk(&target, resolved)?;
+                if self.missing {
+                    return Ok(());
+                }
             }
         }
         Ok(())
