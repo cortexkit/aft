@@ -1717,6 +1717,11 @@ fn translate_read(args: Value, project_root: &Path) -> Result<Translated, Transl
             Value::Bool(vision_capability),
         );
     }
+    // Host plugins ask for the selected lines as plain text (no line numbers
+    // or clipping) when a script, not the model, consumes the result.
+    if map_in.get("raw_text").and_then(model_boolean) == Some(true) {
+        out.insert("raw_text".to_string(), Value::Bool(true));
+    }
 
     Ok(Translated {
         command: "read".into(),
@@ -4857,6 +4862,7 @@ mod model_boolean_tests {
             ("bash", json!({"command": "true"}), "block_to_completion"),
             ("bash", json!({"command": "true"}), "permissions_requested"),
             ("read", json!({"path": "file.ts"}), "vision_capability"),
+            ("read", json!({"path": "file.ts"}), "raw_text"),
             ("search", json!({"query": "needle"}), "includeTests"),
             ("outline", json!({"target": "src"}), "files"),
             ("outline", json!({"target": "src"}), "includeTests"),

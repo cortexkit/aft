@@ -12,6 +12,7 @@ mod recovery;
 mod scope_control;
 mod session_cleanup;
 mod status;
+mod structured_output;
 mod task_index;
 mod task_poll;
 mod terminal_output;

@@ -30,6 +30,7 @@ use crate::response_finalize::{DispatchOutcome, PendingResponse};
 mod opened_checks;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use opened_checks::after_authorization_for_test;
+mod raw_text;
 mod unranged;
 
 const DEFAULT_LIMIT: u32 = 2000;
@@ -2170,8 +2171,11 @@ fn handle_read_local(
         IMAGE_PROCESSING_DELAY.with(|value| value.set(image_delay));
         let mut captured = None;
         let mut size = None;
-        let response =
+        let mut response =
             handle_read_path(&owned_req, &path, capture_source, &mut captured, &mut size);
+        if let PreparedPathRead::Response(response) = &mut response {
+            raw_text::attach(&owned_req, &path, response);
+        }
         #[cfg(test)]
         let observations = (
             crate::hashline::snapshot::SOURCE_READS.with(|reads| reads.get()),

@@ -189,6 +189,7 @@ pub struct TaskPaths {
     pub pipeline_status: PathBuf,
     pub pty: PathBuf,
     pub sandbox_unavailable: PathBuf,
+    pub combined: PathBuf,
     pub command: PathBuf,
     pub wrapper: PathBuf,
     pub environment: PathBuf,
@@ -213,6 +214,7 @@ impl TaskPaths {
             pipeline_status: io_dir.join(TaskArtifact::PipelineStatus.file_name()),
             pty: io_dir.join(TaskArtifact::Pty.file_name()),
             sandbox_unavailable: io_dir.join(TaskArtifact::SandboxUnavailable.file_name()),
+            combined: io_dir.join(TaskArtifact::Combined.file_name()),
             command: control_dir.join(COMMAND_FILE),
             wrapper: control_dir.join(WRAPPER_FILE),
             environment: control_dir.join(ENVIRONMENT_FILE),
@@ -238,6 +240,7 @@ impl TaskPaths {
             pipeline_status: prefix("pipeline-status"),
             pty: prefix("pty"),
             sandbox_unavailable: prefix("sandbox-unavailable"),
+            combined: prefix("combined"),
             command: prefix("sh"),
             wrapper: prefix("wrapper.sh"),
             environment: prefix("env"),
@@ -255,6 +258,7 @@ impl TaskPaths {
             TaskArtifact::PipelineStatus => &self.pipeline_status,
             TaskArtifact::Pty => &self.pty,
             TaskArtifact::SandboxUnavailable => &self.sandbox_unavailable,
+            TaskArtifact::Combined => &self.combined,
         }
     }
 
@@ -287,16 +291,20 @@ pub enum TaskArtifact {
     PipelineStatus,
     Pty,
     SandboxUnavailable,
+    /// Stdout followed by stderr in one file, written only when a structured
+    /// result needs one path for a long output that both streams contributed to.
+    Combined,
 }
 
 impl TaskArtifact {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Stdout,
         Self::Stderr,
         Self::Exit,
         Self::PipelineStatus,
         Self::Pty,
         Self::SandboxUnavailable,
+        Self::Combined,
     ];
 
     pub fn file_name(self) -> &'static str {
@@ -307,6 +315,7 @@ impl TaskArtifact {
             Self::PipelineStatus => "pipeline-status",
             Self::Pty => "pty",
             Self::SandboxUnavailable => "sandbox-unavailable",
+            Self::Combined => "combined",
         }
     }
 
@@ -318,6 +327,7 @@ impl TaskArtifact {
             Self::PipelineStatus => "pipeline-status",
             Self::Pty => "pty",
             Self::SandboxUnavailable => "sandbox-unavailable",
+            Self::Combined => "combined",
         }
     }
 }
@@ -3032,6 +3042,22 @@ pub fn replace_artifact_with_tail(
     Ok(removed)
 }
 
+/// Create (or recreate) the task's combined-output artifact for writing.
+/// Legacy flat-layout tasks get none, and `Ok(None)` says so.
+pub(crate) fn create_combined_artifact(paths: &TaskPaths) -> io::Result<Option<File>> {
+    validate_task_id(&paths.task_id)?;
+    if paths.layout != TaskLayout::Directory {
+        return Ok(None);
+    }
+    let resolved = resolve_task_layout(&paths.session_dir, &paths.task_id)?;
+    let name = resolved.paths.artifact_name(TaskArtifact::Combined);
+    match resolved.dirs.io.remove_file(&name) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    resolved.dirs.io.open_new_file(&name).map(Some)
+}
+
 #[derive(Debug)]
 pub struct TaskIoHandles {
     pub dirs: TaskDirs,
@@ -3148,6 +3174,7 @@ impl TaskIoHandles {
             TaskArtifact::PipelineStatus => self.pipeline_status.as_ref(),
             TaskArtifact::Pty => self.pty.as_ref(),
             TaskArtifact::SandboxUnavailable => Some(&self.sandbox_unavailable),
+            TaskArtifact::Combined => None,
         }
         .ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "task artifact is not pre-opened")
@@ -3174,6 +3201,7 @@ impl TaskIoHandles {
             TaskArtifact::PipelineStatus => self.pipeline_status.as_mut(),
             TaskArtifact::Pty => self.pty.as_mut(),
             TaskArtifact::SandboxUnavailable => Some(&mut self.sandbox_unavailable),
+            TaskArtifact::Combined => None,
         }
         .ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "task artifact is not pre-opened")
@@ -3194,6 +3222,7 @@ impl TaskIoHandles {
             TaskArtifact::PipelineStatus => self.pipeline_status.as_ref(),
             TaskArtifact::Pty => self.pty.as_ref(),
             TaskArtifact::SandboxUnavailable => Some(&self.sandbox_unavailable),
+            TaskArtifact::Combined => None,
         }
         .ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "task artifact is not pre-opened")
