@@ -229,7 +229,7 @@ fn allocate_past_cap(
             let task = registry.task_for_test(&id).unwrap();
             let state = task.lock_state().unwrap();
             let policy = state.metadata.memory_policy.as_ref().unwrap();
-            assert!(reason.contains(&policy.kind), "{reason}");
+            assert_eq!(reason, policy.exceeded_reason());
             println!("enforcement: {}; result: {reason}", policy.kind);
             #[cfg(target_os = "linux")]
             if attach_fault.is_some() {
@@ -258,6 +258,10 @@ fn allocate_past_cap(
                 {
                     assert_eq!(completion.status, BgTaskStatus::Failed);
                     assert_eq!(completion.status_reason.as_deref(), Some(reason.as_str()));
+                    assert_eq!(
+                        completion.output_preview.lines().next(),
+                        Some(reason.as_str())
+                    );
                     if !pty {
                         assert!(
                             task.lock_state().unwrap().descendant_sampling_started,
@@ -938,6 +942,30 @@ fn memory_limit_report_is_not_a_timeout() {
 }
 
 #[test]
+fn memory_limit_note_is_kept_for_non_success() {
+    let mut metadata = super::super::persistence::terminal_task_metadata_for_test(None);
+    metadata.memory_policy = Some(super::super::memory_limit::MemoryPolicy {
+        mib: 64,
+        kind: "test enforcement".into(),
+        cgroup: None,
+    });
+    for (status, exit_code) in [
+        (BgTaskStatus::Failed, Some(1)),
+        (BgTaskStatus::Killed, Some(137)),
+        (BgTaskStatus::TimedOut, Some(124)),
+        (BgTaskStatus::FateUnknown, None),
+    ] {
+        metadata.mark_terminal(status, exit_code, None);
+        assert_eq!(
+            rendered_execution_note(&metadata).as_deref(),
+            Some("Memory cap: 64 MiB (test enforcement)."),
+            "{:?}",
+            metadata.status
+        );
+    }
+}
+
+#[test]
 fn memory_limit_quick_piped_success_keeps_exit_zero() {
     let temp = tempfile::tempdir().unwrap();
     let registry = BgTaskRegistry::default();
@@ -995,6 +1023,12 @@ fn memory_limit_quick_piped_success_keeps_exit_zero() {
             );
             assert_eq!(snapshot.exit_code, Some(0), "{snapshot:?}");
             assert!(snapshot.info.status_reason.is_none(), "{snapshot:?}");
+            let task = registry.task_for_test(&id).unwrap();
+            assert!(task.lock_state().unwrap().metadata.memory_policy.is_some());
+            assert!(
+                !snapshot.output_preview.contains("Memory cap:"),
+                "{snapshot:?}"
+            );
             break;
         }
         assert!(
