@@ -22,7 +22,12 @@ const WAIT: Duration = Duration::from_secs(2);
 struct State {
     started: bool,
     running: bool,
+    /// The first drain of this process. Saved folder and file authority waits
+    /// only for this one.
     drained_at: Option<Instant>,
+    /// The drain of the current bus session. Saved programs are used only
+    /// while the reader that drained the revokes is still connected.
+    session_drained_at: Option<Instant>,
 }
 
 /// Shared by the reader and all policy snapshots in the same AFT module.
@@ -42,6 +47,7 @@ impl Gate {
             started: true,
             running: true,
             drained_at: None,
+            session_drained_at: None,
         };
         Some(Running(Arc::clone(self)))
     }
@@ -58,7 +64,7 @@ impl Gate {
 
     pub fn programs_ready(&self) -> bool {
         let state = self.state.lock();
-        state.running && state.drained_at.is_some()
+        state.running && state.session_drained_at.is_some()
     }
 
     /// Call only after an ungated check failed and a gated grant could cover it.
@@ -67,18 +73,34 @@ impl Gate {
         let limit = Instant::now() + WAIT;
         let limit = deadline.map_or(limit, |deadline| deadline.min(limit));
         let mut state = self.state.lock();
-        while state.running && state.drained_at.is_none() && Instant::now() < limit {
+        while state.running && state.session_drained_at.is_none() && Instant::now() < limit {
             self.changed.wait_until(&mut state, limit);
         }
-        state.running && state.drained_at.is_some_and(|drained| drained <= limit)
+        state.running
+            && state
+                .session_drained_at
+                .is_some_and(|drained| drained <= limit)
+    }
+
+    fn needs_drain(&self) -> bool {
+        self.state.lock().session_drained_at.is_none()
     }
 
     fn drained(&self) {
-        self.state
-            .lock()
-            .drained_at
-            .get_or_insert_with(Instant::now);
+        let mut state = self.state.lock();
+        let now = Instant::now();
+        state.drained_at.get_or_insert(now);
+        state.session_drained_at.get_or_insert(now);
+        drop(state);
         self.changed.notify_all();
+    }
+
+    /// Held for one bus session. However the session ends (disconnect, reader
+    /// error, a revoke that could not be applied), a revoke published
+    /// meanwhile may still wait on the durable, so saved programs stop until
+    /// the next session drains it again.
+    fn session(&self) -> Session<'_> {
+        Session(self)
     }
 
     #[cfg(feature = "test-support")]
@@ -89,6 +111,15 @@ impl Gate {
     #[cfg(feature = "test-support")]
     pub fn drain_for_test(&self) {
         self.drained();
+    }
+}
+
+struct Session<'a>(&'a Gate);
+
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().session_drained_at = None;
+        self.0.changed.notify_all();
     }
 }
 
@@ -263,6 +294,9 @@ async fn run(path: &std::path::Path, gate: &Gate, apply: Arc<Apply>) {
 async fn read(client: &BusClient, subjects: &Subjects, gate: &Gate, apply: &Arc<Apply>) {
     let mut delay = POLL;
     loop {
+        // Dropped when this attempt fails, and with this whole future when
+        // the connection drops.
+        let session = gate.session();
         let result: Result<(), &'static str> = async {
             let mut reader = io("attach", client.event_reader(&subjects.durable)).await?;
             let bus = RealBus { client, subjects };
@@ -291,6 +325,7 @@ async fn read(client: &BusClient, subjects: &Subjects, gate: &Gate, apply: &Arc<
             }
         }
         .await;
+        drop(session);
         if let Err(reason) = result {
             log::debug!("grant revoke reader retrying: {reason}");
         }
@@ -393,7 +428,7 @@ async fn next<P: Pull>(
 ) -> Result<P::Delivery, &'static str> {
     let pull = reader.pull();
     tokio::pin!(pull);
-    if gate.hold_person() {
+    if gate.needs_drain() {
         let probe = async {
             // Pull in parallel: an earlier process may have fetched all messages
             // already. The durable still owes us those unacknowledged deliveries.

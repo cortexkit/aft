@@ -166,3 +166,47 @@ async fn restart_keeps_programs_gated_until_ack_pending_revoke_is_applied_and_co
     assert!(gate.programs_ready());
     assert!(!gate.hold_person());
 }
+
+#[tokio::test]
+async fn losing_the_bus_after_a_drain_withholds_programs_until_a_fresh_drain() {
+    let gate = Arc::new(Gate::default());
+    let _running = gate.begin().unwrap();
+    let bus = Arc::new(FakeBus::default());
+    // Nothing is waiting on the durable: each probe reports a drained store.
+    bus.acked.store(true, Ordering::Release);
+    let mut reader = FakeReader {
+        bus: bus.clone(),
+        redeliver: Arc::new(Notify::new()),
+        delivered: true,
+    };
+    async fn drain(reader: &mut FakeReader, bus: &FakeBus, gate: &Gate) {
+        let pull = next(reader, bus, gate);
+        tokio::pin!(pull);
+        tokio::select! {
+            biased;
+            _ = &mut pull => panic!("no revoke is waiting"),
+            _ = bus.polled.notified() => {},
+        }
+    }
+
+    let first = gate.session();
+    drain(&mut reader, &bus, &gate).await;
+    assert!(gate.programs_ready());
+    // The connection drops, the reader fails, or a revoke cannot be applied.
+    // A revoke published meanwhile is still waiting on the durable.
+    drop(first);
+    assert!(!gate.programs_ready(), "saved programs need a live reader");
+    assert!(
+        !gate.wait_for_drain(Some(Instant::now())),
+        "a drain from an earlier session does not count"
+    );
+    assert!(
+        !gate.hold_person(),
+        "folder grants keep the first drain of the process"
+    );
+
+    let _second = gate.session();
+    assert!(!gate.programs_ready(), "reconnecting is not yet a drain");
+    drain(&mut reader, &bus, &gate).await;
+    assert!(gate.programs_ready());
+}
