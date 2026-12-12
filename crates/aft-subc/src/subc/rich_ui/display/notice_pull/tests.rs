@@ -434,8 +434,7 @@ async fn notice_records_persist_before_wake_and_display_read_survives_restart() 
             crate::db::display_records::now_ms()
         )
         .await
-        .unwrap_err()
-        .code,
-        cortexkit_role_tool_display::DISPLAY_READ_DENIED
+        .unwrap_err(),
+        cortexkit_role_tool_display::not_ready()
     );
 }
