@@ -799,19 +799,19 @@ pub struct PullWorkspaceResult {
     pub supports_workspace: bool,
 }
 
-/// A workspace request keeps the exact result IDs sent to the server because
+/// A workspace request keeps the sent result IDs and their content hashes because
 /// another push or pull can replace the live cache while the lock is released.
 pub(crate) struct PendingWorkspacePull {
     watched_epoch: (ServerInstanceId, u64),
     request: crate::lsp::client::PendingLspRequest,
-    previous_result_ids: HashMap<PathBuf, String>,
+    previous_result_ids: HashMap<PathBuf, (String, [u8; 32])>,
 }
 
 /// The reply retains its request's cache identities through the unlocked wait.
 pub(crate) struct WorkspacePullReply {
     watched_epoch: Option<(ServerInstanceId, u64)>,
     reply: Result<serde_json::Value, LspError>,
-    previous_result_ids: HashMap<PathBuf, String>,
+    previous_result_ids: HashMap<PathBuf, (String, [u8; 32])>,
 }
 
 impl PendingWorkspacePull {

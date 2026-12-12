@@ -812,6 +812,7 @@ fn workspace_reply(
             .diagnostics
             .result_ids_for_server(key)
             .into_iter()
+            .map(|(file, id, hash)| (file, (id, hash)))
             .collect(),
     }
 }
