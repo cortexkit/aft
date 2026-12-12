@@ -12476,9 +12476,18 @@ mod tests {
         std::fs::create_dir(&external).unwrap();
         std::fs::create_dir_all(&session).unwrap();
         let root = subfolder_scope_fixture(&external, true);
-        let indexed = external_context(&root, storage.path(), false);
+        let context = |root: &Path| {
+            let ctx = test_context(root);
+            ctx.update_config(|config| {
+                config.storage_dir = Some(storage.path().to_path_buf());
+                config.indexes.semantic = false;
+                config.restrict_to_project_root = false;
+            });
+            ctx
+        };
+        let indexed = context(&root);
         aft_engine::test_bridge::display_data::surfaces::serve_text_index_for_test(&indexed);
-        let ctx = external_context(&session, storage.path(), false);
+        let ctx = context(&session);
         let folder = crate::path_identity::normalize_path(&root.join("scope"));
 
         for mut params in [
