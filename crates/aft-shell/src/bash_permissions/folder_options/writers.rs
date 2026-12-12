@@ -219,7 +219,14 @@ fn ssh_keygen(words: &[&str]) -> Vec<FolderWord> {
     };
     match mode {
         Some(Some(mode)) if mode == "sign" => return parents(&operands),
-        Some(None) => return vec![FolderWord::Unknown],
+        Some(None) => {
+            // The mode may be `sign`, which writes next to each operand, so
+            // keep the operands found as write targets alongside the
+            // exact-command ask, reported the way `sign` reports them.
+            let mut out = vec![FolderWord::Unknown];
+            out.extend(parents(&operands));
+            return out;
+        }
         Some(Some(_)) => return Vec::new(),
         None => {}
     }
@@ -887,7 +894,26 @@ fn gpg(words: &[&str]) -> Vec<FolderWord> {
 }
 
 fn sips(words: &[&str]) -> Vec<FolderWord> {
-    sips_outputs(words).unwrap_or_else(|| vec![FolderWord::Unknown])
+    sips_outputs(words).unwrap_or_else(|| {
+        // An expanded value, an unknown option or a missing value leaves the
+        // edit targets unknown, but the literal words around it are still
+        // known words: keep every one that isn't an option word as a potential
+        // write target alongside the exact-command ask, so the outside check
+        // still has a target to refuse. Over-reporting an option value, or an
+        // operand `--out` redirects away from, as a write is acceptable here;
+        // a word with an expansion stays unknown only.
+        let mut out = vec![FolderWord::Unknown];
+        out.extend(
+            words
+                .iter()
+                .filter(|raw| {
+                    decode_literal_word(raw)
+                        .is_some_and(|word| word == "-" || !word.starts_with('-'))
+                })
+                .map(|raw| FolderWord::Raw((*raw).to_owned())),
+        );
+        out
+    })
 }
 
 /// `sips --out FILE` redirects edits from the operands to FILE. Extraction

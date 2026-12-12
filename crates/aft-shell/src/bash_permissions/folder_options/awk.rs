@@ -52,8 +52,9 @@ enum Effect {
     Unknown,
 }
 
-/// The files and folders `awk words…` (its words as written) writes, or
-/// [`FolderWord::Unknown`] when its program may write anywhere.
+/// The files and folders `awk words…` (its words as written) writes, with
+/// [`FolderWord::Unknown`] alongside them when the scan can't see everything:
+/// a program that may write anywhere, or an option word it can't read.
 pub(super) fn written_paths(words: &[&str]) -> Vec<FolderWord> {
     let mut effect = Effect::Reads;
     // The files gawk's dump, profile and pretty-print options name.
@@ -66,7 +67,12 @@ pub(super) fn written_paths(words: &[&str]) -> Vec<FolderWord> {
             let start = literal_start(raw);
             // A tilde prefix expands to a folder, never to an option.
             if (start.is_empty() && !raw.starts_with('~')) || start.starts_with('-') {
-                return vec![FolderWord::Unknown];
+                // This word may be an option the scan can't read; the output
+                // options before it still name files gawk writes, so keep them
+                // alongside the exact-command ask.
+                let mut out = vec![FolderWord::Unknown];
+                out.extend(outputs);
+                return out;
             }
             break;
         };

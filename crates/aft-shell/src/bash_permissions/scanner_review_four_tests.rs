@@ -341,6 +341,53 @@ fn sips_writes_images_or_explicit_outputs_but_not_option_inputs() {
     assert_rows(&unknown, &scan, unknown_cwd);
 }
 
+/// An option the scan can't read doesn't drop the writes it can see: `sips
+/// -Z "$size" /usr/image.png` still edits `/usr/image.png` in place. Each
+/// line asks for the exact command and to write the literal target (an
+/// operand's folder for `ssh-keygen -Y`, the `-p` file for gawk); the sips
+/// fallback may also report extra option values as writes.
+#[test]
+fn unknown_options_keep_the_literal_write_targets() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let rows = [
+        (
+            "sips-expanded-value",
+            "sips -Z \"$size\" /usr/image.png",
+            "/usr/image.png",
+        ),
+        (
+            "sips-unknown-option",
+            "sips --frobnicate /usr/image.png",
+            "/usr/image.png",
+        ),
+        (
+            "sips-missing-value",
+            "sips /usr/image.png --out",
+            "/usr/image.png",
+        ),
+        (
+            "ssh-keygen-unknown-mode",
+            "ssh-keygen -Y \"$mode\" -f key /usr/x.pub",
+            "/usr",
+        ),
+        (
+            "awk-output-before-unknown",
+            "gawk -p/usr/x \"$opts\" '{print}'",
+            "/usr/x",
+        ),
+    ];
+    for (name, line, expected) in rows {
+        assert_rows(&[(name, line)], &scan, |asks| {
+            unknown_cwd(asks)
+                && targets(asks)
+                    .filter(|target| target.operation == AccessOperation::Write)
+                    .map(|target| target.path.as_path())
+                    .eq([Path::new(expected)])
+        });
+    }
+}
+
 /// Lines that asked more than they needed to: awk printing to its own
 /// standard error or output, `@include` and `@load` text that isn't a
 /// directive at a statement's start, and ssh-keygen's export and import,
