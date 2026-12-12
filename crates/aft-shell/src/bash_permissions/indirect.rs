@@ -14,6 +14,8 @@ mod allowed_options;
 mod git_options;
 mod tool_options;
 
+pub(super) use tool_options::sed_written_files;
+
 pub(super) const MAX_DEPTH: usize = 12;
 
 #[derive(Default)]

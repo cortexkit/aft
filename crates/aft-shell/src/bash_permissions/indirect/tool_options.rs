@@ -7,6 +7,8 @@ mod docker;
 mod runners;
 mod sed;
 
+pub(in crate::bash_permissions) use sed::written_files as sed_written_files;
+
 pub(super) enum Model {
     Opaque,
     Commands(&'static [&'static [&'static str]]),

@@ -170,12 +170,15 @@ fn raw_words(words: &[&str]) -> Vec<FolderWord> {
 /// suffix only when attached, BSD sed takes the next word; the files of
 /// both readings count. GNU's `-l N` takes a value and BSD's `-l` (line
 /// buffering) doesn't, and a value that looks like `-i` may be one in the
-/// other reading, so such a word counts as in-place too.
+/// other reading, so such a word counts as in-place too. The files a
+/// script's `w` and `W` commands name are written too; a script the scan
+/// can't read makes the command unreadable elsewhere.
 fn sed(words: &[&str]) -> Vec<FolderWord> {
     let mut out = Vec::new();
     for bsd in [false, true] {
         let mut in_place = false;
         let mut script = false;
+        let mut scripts: Vec<Option<String>> = Vec::new();
         let mut operands = Vec::new();
         let mut index = 0;
         let mut options = true;
@@ -200,6 +203,12 @@ fn sed(words: &[&str]) -> Vec<FolderWord> {
                     "in-place" => in_place = true,
                     "expression" | "file" | "line-length" => {
                         script |= name != "line-length";
+                        if name == "expression" {
+                            scripts.push(match attached {
+                                Some(text) => Some(text.to_owned()),
+                                None => words.get(index).and_then(|raw| decode_literal_word(raw)),
+                            });
+                        }
                         if attached.is_none() {
                             in_place |= name == "line-length" && looks_in_place(words.get(index));
                             index += 1;
@@ -222,6 +231,13 @@ fn sed(words: &[&str]) -> Vec<FolderWord> {
                         'l' if bsd => {}
                         'e' | 'f' | 'l' => {
                             script |= letter != 'l';
+                            if letter == 'e' {
+                                scripts.push(if rest {
+                                    Some(word[1 + at + 1..].to_owned())
+                                } else {
+                                    words.get(index).and_then(|raw| decode_literal_word(raw))
+                                });
+                            }
                             if !rest {
                                 in_place |= letter == 'l' && looks_in_place(words.get(index));
                                 index += 1;
@@ -231,6 +247,14 @@ fn sed(words: &[&str]) -> Vec<FolderWord> {
                         _ => {}
                     }
                 }
+            }
+        }
+        if !script {
+            scripts.push(operands.first().and_then(|raw| decode_literal_word(raw)));
+        }
+        for text in scripts.into_iter().flatten() {
+            for file in super::super::indirect::sed_written_files(&text).unwrap_or_default() {
+                out.push(FolderWord::Raw(super::super::indirect::quote(&file)));
             }
         }
         if in_place {
