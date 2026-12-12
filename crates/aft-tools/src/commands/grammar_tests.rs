@@ -84,6 +84,7 @@ fn ask(ctx: &AppContext, command: &str, params: Value) -> Response {
         "trace_to" => crate::commands::trace_to::handle_trace_to(&req, ctx),
         "semantic_search" => crate::commands::semantic_search::handle_semantic_search(&req, ctx),
         "inspect" => crate::commands::inspect::handle_inspect(&req, ctx),
+        "write" => crate::commands::write::handle_write(&req, ctx),
         _ => panic!("unhandled test command"),
     }
 }
