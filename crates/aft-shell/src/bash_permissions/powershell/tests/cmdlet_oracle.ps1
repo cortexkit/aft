@@ -6,7 +6,11 @@ $names = [Console]::In.ReadToEnd() | ConvertFrom-Json
 $skip = @('Verbose', 'Debug', 'ErrorAction', 'WarningAction', 'InformationAction', 'ProgressAction',
   'ErrorVariable', 'WarningVariable', 'InformationVariable', 'OutVariable', 'OutBuffer',
   'PipelineVariable', 'WhatIf', 'Confirm', 'UseTransaction')
-# FileSystem provider parameters appear only in a FileSystem location.
+# Alternate data streams are a Windows FileSystem provider extension. The
+# reader tracks these parameters separately from the portable metadata checked
+# here. Out-String's static Stream switch still participates in the comparison.
+$fileSystemStream = @('Get-Content', 'Get-Item', 'Set-Content', 'Add-Content', 'Clear-Content', 'Remove-Item')
+# Use a FileSystem location for the other provider parameters.
 $dir = Join-Path ([IO.Path]::GetTempPath()) "aft-cmdlet-oracle-$PID"
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 Push-Location -LiteralPath $dir
@@ -25,6 +29,7 @@ $lines = foreach ($name in $names) {
   for ($i = 0; $i -lt $sets.Count; $i++) {
     foreach ($param in $sets[$i].Parameters) {
       if ($skip -contains $param.Name) { continue }
+      if ($param.Name -eq 'Stream' -and $fileSystemStream -contains $command.Name) { continue }
       if (-not $info.ContainsKey($param.Name)) {
         $order.Add($param.Name)
         $info[$param.Name] = @{ Param = $param; Slots = [Collections.Generic.List[string]]::new() }

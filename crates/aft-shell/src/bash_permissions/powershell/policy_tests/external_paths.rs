@@ -76,6 +76,15 @@ fn native_file_operands_ask_like_bash() {
 }
 
 #[test]
+fn missing_windows_drive_target_has_plain_spelling() {
+    assert_eq!(
+        crate::windows_path::non_verbatim_path_text(r"\\?\D:\a\fixture\outside\missing.txt")
+            .as_deref(),
+        Some(r"D:\a\fixture\outside\missing.txt")
+    );
+}
+
+#[test]
 fn reader_cmdlet_operands_ask_like_bash_cat() {
     let (_fixture, project) = fixture();
     assert_parity(
@@ -117,12 +126,42 @@ fn reader_cmdlet_operands_ask_like_bash_cat() {
 }
 
 #[test]
+fn existing_targets_and_new_write_paths_ask_like_bash() {
+    let (_fixture, project) = fixture();
+    fs::write(project.join("../outside/existing.txt"), b"fixture").unwrap();
+    assert_parity(
+        &project,
+        &[
+            (
+                "touch ../outside/existing.txt",
+                "touch ../outside/existing.txt",
+            ),
+            (
+                "Get-Content ../outside/existing.txt",
+                "cat ../outside/existing.txt",
+            ),
+            (
+                "Set-Content ../outside/new.txt fixture",
+                "touch ../outside/new.txt",
+            ),
+            (
+                "Write-Output fixture > ../outside/redirect.txt",
+                "echo fixture > ../outside/redirect.txt",
+            ),
+        ],
+    );
+}
+
+#[test]
 fn read_exemption_does_not_cover_writes_or_other_files() {
     let (_fixture, project) = fixture();
     let outside = project.parent().unwrap().join("outside");
     let owned = outside.join("owned.txt");
     let other = outside.join("other.txt");
     let literal = outside.join("[item].txt");
+    for path in [&owned, &other, &literal] {
+        fs::write(path, b"fixture").unwrap();
+    }
     let exempt = |path: &Path| path == owned;
     let cases = [
         ("Get-Content ../outside/owned.txt", None),
@@ -170,6 +209,8 @@ fn read_exemption_does_not_cover_writes_or_other_files() {
 fn resolve_path_uses_its_explicit_base_for_relative_operands() {
     let (_fixture, project) = fixture();
     let outside = project.parent().unwrap().join("outside");
+    let other = outside.join("other.txt");
+    fs::write(&other, b"fixture").unwrap();
     let asks = powershell_asks(
         "Resolve-Path -RelativeBasePath ../outside -LiteralPath other.txt",
         &project,
@@ -181,5 +222,5 @@ fn resolve_path_uses_its_explicit_base_for_relative_operands() {
         .flat_map(|ask| &ask.targets)
         .map(|grant| &grant.path)
         .collect();
-    assert_eq!(paths, [&outside.join("other.txt"), &outside], "{asks:?}");
+    assert_eq!(paths, [&other, &outside], "{asks:?}");
 }

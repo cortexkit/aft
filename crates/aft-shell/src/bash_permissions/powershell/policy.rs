@@ -105,10 +105,30 @@ pub(in crate::bash_permissions) fn permission_asks(
         let Some(targets) = paths::targets(command, model, path_cwd, redirect_cwd) else {
             return vec![parse_failed_ask(true)];
         };
-        for path in targets {
-            push_external_path(&mut asks, &mut seen, &root, &path, None);
-        }
-        for path in operands {
+        for (path, exemption) in targets
+            .into_iter()
+            .map(|path| (path, None))
+            .chain(operands.into_iter().map(|path| (path, exemption)))
+        {
+            // Match Bash's spelling at the permission boundary, without changing
+            // how PowerShell's relative operands were resolved. Existing targets
+            // keep their canonical spelling; missing DOS paths lose the prefix
+            // inherited from the working directory.
+            #[cfg(windows)]
+            let path = std::fs::canonicalize(&path).unwrap_or_else(|_| {
+                use std::path::{Component, Prefix};
+                if matches!(path.components().next(), Some(Component::Prefix(prefix))
+                    if matches!(prefix.kind(), Prefix::VerbatimDisk(_)))
+                {
+                    if let Some(plain) = path
+                        .to_str()
+                        .and_then(crate::windows_path::non_verbatim_path_text)
+                    {
+                        return PathBuf::from(plain);
+                    }
+                }
+                path
+            });
             push_external_path(&mut asks, &mut seen, &root, &path, exemption);
         }
         if !literal_block {
