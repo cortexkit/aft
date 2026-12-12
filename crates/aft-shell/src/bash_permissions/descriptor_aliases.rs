@@ -135,13 +135,23 @@ impl Found {
             } else if rest.starts_with("stderr") {
                 Some(2)
             } else if let Some(number) = rest.strip_prefix("fd/") {
-                let digits = &number[..number
+                let end = number
                     .find(|ch: char| !ch.is_ascii_digit())
-                    .unwrap_or(number.len())];
-                digits.parse::<u32>().ok().or_else(|| {
-                    self.any = true;
-                    None
-                })
+                    .unwrap_or(number.len());
+                // Anything but the word's end after the digits
+                // (`/dev/fd/3$n`, `/dev/fd/3*`) may add more digits.
+                let ends = number[end..].chars().next().is_none_or(|ch| {
+                    ch.is_whitespace()
+                        || matches!(ch, ';' | '&' | '|' | ')' | '<' | '>' | '"' | '\'' | '`')
+                });
+                number[..end]
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|_| ends)
+                    .or_else(|| {
+                        self.any = true;
+                        None
+                    })
             } else {
                 continue;
             };

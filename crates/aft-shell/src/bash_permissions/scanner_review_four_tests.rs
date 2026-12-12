@@ -330,3 +330,26 @@ fn strip_and_objcopy_long_output_options_leave_the_input_alone() {
     ];
     assert_rows(&rows, &scan, writes_usr);
 }
+
+/// A descriptor number followed by an expansion or a pattern
+/// (`/dev/fd/3$n`) may name any descriptor, so every input redirect counts
+/// as written; a number that ends the word names only its own.
+#[test]
+fn a_descriptor_number_followed_by_more_text_may_name_any_descriptor() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let rows = [
+        ("expansion", "cat 4< /usr/x > /dev/fd/3$n"),
+        ("quoted-number", "cat 4< /usr/x > \"/dev/fd/3\"$n"),
+        ("quoted-expansion", "cat 4< /usr/x > /dev/fd/3\"$n\""),
+        ("pattern", "cat 4< /usr/x > /dev/fd/3*"),
+        ("command", "cat 4< /usr/x > /dev/fd/3$(echo 4)"),
+    ];
+    assert_rows(&rows, &scan, writes_usr);
+    let reads = [
+        ("other-number", "cat 4< /usr/x > /dev/fd/3"),
+        ("quoted", "cat 4< /usr/x > \"/dev/fd/3\""),
+        ("separator", "cat 4< /usr/x > /dev/fd/3; true"),
+    ];
+    assert_rows(&reads, &scan, reads_usr_x_only);
+}
