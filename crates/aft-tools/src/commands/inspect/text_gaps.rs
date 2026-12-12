@@ -13,7 +13,8 @@ pub(super) fn before_gaps(text: &str, note: &str) -> String {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum Rank {
     Diagnostics,
     MissingResult,
@@ -23,6 +24,7 @@ enum Rank {
     Informational,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(in crate::commands) struct Gap {
     rank: Rank,
     files: usize,
@@ -289,7 +291,14 @@ pub(super) fn collect(summary: &Map<String, Value>, sections: &Sections) -> Vec<
             continue;
         }
         if name == "diagnostics" {
-            diagnostics::collect(value, &mut gaps);
+            if let Some(display) = value
+                .pointer("/gap_summary/display")
+                .and_then(|value| serde_json::from_value::<Vec<Gap>>(value.clone()).ok())
+            {
+                gaps.extend(display);
+            } else {
+                diagnostics::collect(value, &mut gaps);
+            }
             continue;
         }
         if is_building(value) || rows(value, "gaps").any(|gap| gap["kind"] == "view_pending") {
@@ -418,6 +427,12 @@ pub(super) fn collect(summary: &Map<String, Value>, sections: &Sections) -> Vec<
         ));
     }
     gaps.extend(oversized.into_iter().map(|(limit, over)| over.gap(limit)));
+    gaps
+}
+
+pub(super) fn diagnostic_gap_summary(payload: &Value) -> Vec<Gap> {
+    let mut gaps = Vec::new();
+    diagnostics::collect(payload, &mut gaps);
     gaps
 }
 
