@@ -175,6 +175,61 @@ fn powershell_dynamic_execution_is_unreadable_at_the_policy_boundary() {
     }
 }
 
+#[test]
+fn powershell_transfers_require_a_standalone_command() {
+    let root = tempfile::tempdir().unwrap();
+    for transfer in [
+        "mv original replacement",
+        "Rename-Item original replacement",
+        "Copy-Item -Recurse original replacement",
+    ] {
+        let single = asks(transfer, root.path(), WindowsShell::Pwsh);
+        assert!(
+            matches!(single.as_slice(), [ask] if !ask.unreadable && ask.patterns[0] == transfer),
+            "{transfer}: {single:?}"
+        );
+        for line in [
+            format!("{transfer}; Write-Output fixture"),
+            format!("{transfer} > transcript.txt"),
+        ] {
+            let actual = asks(&line, root.path(), WindowsShell::Pwsh);
+            assert!(
+                matches!(actual.as_slice(), [ask] if ask.unreadable && ask.patterns == ["*"]),
+                "{line}: {actual:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn powershell_child_command_blocks_require_the_same_edition() {
+    let root = tempfile::tempdir().unwrap();
+    for (name, same_edition, other_edition) in [
+        ("powershell", WindowsShell::Powershell, WindowsShell::Pwsh),
+        (
+            "PowerShell.exe",
+            WindowsShell::Powershell,
+            WindowsShell::Pwsh,
+        ),
+        ("pwsh", WindowsShell::Pwsh, WindowsShell::Powershell),
+        ("pwsh.exe", WindowsShell::Pwsh, WindowsShell::Powershell),
+    ] {
+        let line = format!("{name} -NoProfile -Command {{ Write-Output fixture }}");
+        let same = asks(&line, root.path(), same_edition);
+        assert!(same.iter().all(|ask| !ask.unreadable), "{line}: {same:?}");
+        assert!(
+            same.iter()
+                .any(|ask| ask.patterns.contains(&"Write-Output fixture".to_owned())),
+            "{line}: {same:?}"
+        );
+        let other = asks(&line, root.path(), other_edition);
+        assert!(
+            matches!(other.as_slice(), [ask] if ask.unreadable && ask.patterns == ["*"]),
+            "{line}: {other:?}"
+        );
+    }
+}
+
 fn assert_unreadable(sources: &[&str]) {
     let root = tempfile::tempdir().unwrap();
     let mut readable = Vec::new();

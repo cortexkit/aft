@@ -63,6 +63,18 @@ pub(in crate::bash_permissions) fn permission_asks(
     let mut asks = Vec::new();
     let mut seen = HashSet::new();
     for (command, (canonical, model)) in commands.iter().zip(names) {
+        // A transfer can put a link at or below its destination. The reader
+        // sees only the old filesystem and flattens nested commands, so it
+        // cannot trust other path lookups in the same line.
+        if paths::can_relocate_links(model)
+            && (commands.len() > 1
+                || command
+                    .redirects
+                    .iter()
+                    .any(|redirect| !redirect.raw.eq_ignore_ascii_case("$null")))
+        {
+            return vec![parse_failed_ask(true)];
+        }
         let literal_block = command.invocation && is_block(&command.raw_words[0]);
         if command.method
             || if literal_block {
@@ -181,7 +193,7 @@ fn file_operands<'a>(
         Head::Location => (command.words.len() == 1).then_some((Vec::new(), None)),
         Head::PowerShell => None,
         Head::Native => {
-            if runs_unreadable_code(command, canonical) || native::unreadable(command) {
+            if runs_unreadable_code(command, canonical, legacy) || native::unreadable(command) {
                 return None;
             }
             let program = program(canonical);
@@ -236,21 +248,21 @@ fn shell_name(name: &str) -> bool {
 }
 
 /// Native programs that run code the reader can't follow: nested shells
-/// (unless they get one literal script block) and program launchers.
-fn runs_unreadable_code(command: &Command, canonical: &str) -> bool {
+/// (unless they get one literal script block in the same edition) and
+/// program launchers.
+fn runs_unreadable_code(command: &Command, canonical: &str, legacy: bool) -> bool {
     let args = &command.raw_words[1..];
     match program(canonical).as_str() {
         "dotnet" | "conhost" => true,
         "pwsh" | "powershell" => {
             let basename = powershell_name(canonical).to_ascii_lowercase();
+            // Nested commands inherit the outer edition in this reader, but
+            // cmdlets such as Start-Job can use a different working directory
+            // in the child edition.
             !matches!(
-                basename.as_str(),
-                "pwsh"
-                    | "pwsh.exe"
-                    | "pwsh.com"
-                    | "powershell"
-                    | "powershell.exe"
-                    | "powershell.com"
+                (legacy, basename.as_str()),
+                (false, "pwsh" | "pwsh.exe" | "pwsh.com")
+                    | (true, "powershell" | "powershell.exe" | "powershell.com")
             ) || !literal_child_shell(&command.words[1..], args)
         }
         name => shell_name(canonical) || native::windows_launcher(name),

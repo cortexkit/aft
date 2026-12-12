@@ -36,6 +36,10 @@ pub(super) fn changes_directory(head: &str) -> bool {
         || location_function(head)
 }
 
+pub(super) fn can_relocate_links(head: &str) -> bool {
+    matches!(shape(head), Some(Shape::Transfer | Shape::Rename))
+}
+
 /// The built-in functions that change location and take no arguments:
 /// `cd..`, `cd\`, `cd~` and the drive functions such as `D:`.
 pub(super) fn location_function(head: &str) -> bool {
