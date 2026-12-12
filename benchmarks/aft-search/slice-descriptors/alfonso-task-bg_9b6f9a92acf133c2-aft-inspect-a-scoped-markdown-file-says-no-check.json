@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["crates/aft/tests/integration/inspect_command_test/unsupported_diagnostics.rs"],
+  "note": "aft_inspect reports scoped files with no diagnostics checker as unsupported instead of retryable; search routing, scoring, and ranking are unchanged."
+}
