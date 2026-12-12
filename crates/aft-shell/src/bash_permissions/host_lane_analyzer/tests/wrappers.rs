@@ -183,8 +183,8 @@ fn refuses_unknown_options_wrapper_globs_and_identity_substitution() {
             WrapperAssignment,
         ),
         ("env PATH=/p @/bin/prog", WrapperAssignment),
-        // Clearing or unsetting any name can drop the checked PATH, so the
-        // child would search a fallback PATH nobody checked.
+        // `-i` and `-u PATH` drop the checked PATH; other `-u` names and
+        // spellings are refused as well rather than judged one by one.
         ("env -i @/bin/prog", WrapperGrammar),
         ("env -u PATH @/bin/prog", WrapperGrammar),
         ("env -u A -- NAME=v @/bin/prog", WrapperGrammar),
@@ -299,7 +299,7 @@ fn suffixed_spellings_runners_and_script_entry_points_stay_one_shot() {
     let f = Fixture::new();
     f.add_tools(&["timeout", "prog", "ssh-keygen"]);
     for name in [
-        // Spellings of shells and interpreters already on the list.
+        // Spellings of shells, interpreters and wrappers already on the list.
         "bash-static",
         "zsh-static",
         "sh.distrib",
@@ -307,7 +307,7 @@ fn suffixed_spellings_runners_and_script_entry_points_stay_one_shot() {
         "ipython3",
         "fakeroot-sysv",
         "proxychains4",
-        // Interpreter entry points under their canonical file names.
+        // Script-suffixed entry points, such as npm's `npx-cli.js`.
         "npx-cli.js",
         "cli.mjs",
         "cli.cjs",

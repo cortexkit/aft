@@ -185,8 +185,8 @@ fn dispatcher_name(name: &str) -> bool {
         "busybox",
         "toybox",
         "coreutils",
-        // Dynamic loaders and emulators, which run any program file given
-        // to them.
+        // Dynamic loaders and user-mode emulators, which run any program file
+        // given to them. The `qemu-` prefix also refuses QEMU's other tools.
         "ld-linux",
         "ld.so",
         "ld-musl",
@@ -407,10 +407,11 @@ fn env(words: &mut Operands<'_>) -> Result<(), Refusal> {
     while words.option().is_some() {
         match words.take()? {
             "--" => break,
-            // `-i` and `-u` (here and in every other spelling) are refused:
-            // the child then runs without the PATH that was checked, and a
-            // bash child falls back to a built-in PATH that can end in `.`.
             opt if env_split_string(opt) => return Err(Refusal::Dispatcher),
+            // Every other option is refused, `-i` and `-u` in any spelling
+            // included. `-i` and `-u PATH` remove the checked PATH, and a
+            // bash child then searches a built-in PATH that can end in `.`.
+            // Other names are refused too rather than judged one by one.
             _ => return Err(Refusal::WrapperGrammar),
         }
     }
