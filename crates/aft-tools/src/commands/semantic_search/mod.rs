@@ -10552,7 +10552,10 @@ mod tests {
                     &semantic_request("first_index_needle", 5),
                     worker_ctx,
                     false,
-                    Instant::now() + Duration::from_secs(5),
+                    // A loaded Windows runner can take several seconds to publish
+                    // the text index and wake the search; this test checks that
+                    // publication isn't blocked, not how fast it is.
+                    Instant::now() + Duration::from_secs(60),
                     None,
                 ) else {
                     panic!("cold search defers");
