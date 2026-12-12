@@ -17,6 +17,7 @@ use lsp_types::{
 pub use super::edit_diagnostics::PostEditWaitOutcome;
 use super::event_ingress::{EventIngress, EventReceiver, EVENT_CAP};
 use super::initialize_cancellation::InitializeCancellation;
+pub(crate) use super::registry::language_id_for_extension;
 use super::typescript_temp::typescript_server_temp_dir;
 use crate::alert_state::AcceptedDiagnosticSnapshot;
 use crate::config::Config;
@@ -39,8 +40,7 @@ use crate::lsp::pull_params::{
     AftWorkspaceDiagnosticRequest,
 };
 use crate::lsp::registry::{
-    is_config_file_path_with_custom, language_id_for_extension, resolve_server_binary,
-    servers_for_file, ServerDef, ServerKind, TeardownMode,
+    is_config_file_path_with_custom, resolve_server_binary, servers_for_file, ServerDef, ServerKind,
 };
 use crate::lsp::roots::ServerKey;
 use crate::lsp::typescript_project::{
@@ -7374,7 +7374,7 @@ struct PreparedSpawn {
     instance: ServerInstanceId,
     rust_worker_policy: Arc<RustAnalyzerPolicy>,
     kind: ServerKind,
-    teardown: TeardownMode,
+    teardown: super::registry::TeardownMode,
     /// The installable binary name, used in failure reasons.
     binary_name: String,
     root: PathBuf,

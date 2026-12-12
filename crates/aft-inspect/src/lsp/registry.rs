@@ -3016,6 +3016,8 @@ mod tests {
 
     #[test]
     fn slang_server_registers_for_systemverilog() {
+        use crate::lsp::manager::language_id_for_extension;
+
         let config = Config::default();
         for path in ["design.sv", "header.svh", "design.SV"] {
             let servers = servers_for_file(Path::new(path), &config);
@@ -3032,6 +3034,8 @@ mod tests {
             .find(|server| server.kind == ServerKind::SlangServer)
             .unwrap();
         assert_eq!(def.extensions, ["sv", "svh", "v", "vh"]);
+        assert_eq!(language_id_for_extension("sv"), "systemverilog");
+        assert_eq!(language_id_for_extension("v"), "verilog");
         assert!(servers_for_file(Path::new("missing.v"), &config).is_empty());
     }
 

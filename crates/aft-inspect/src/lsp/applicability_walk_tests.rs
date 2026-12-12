@@ -97,7 +97,7 @@ fn measured<T>(f: impl FnOnce() -> T) -> (T, Vec<PathBuf>, Duration) {
 #[cfg(feature = "wasm-grammars")]
 #[test]
 #[ignore = "requires AFT_TEST_SYSTEMVERILOG_WASM pointing to the built or published artifact"]
-fn slang_server_discovers_confirmed_verilog_after_the_grammar_is_stored() {
+fn slang_server_discovers_confirmed_verilog_after_grammar_storage_changes() {
     let artifact = std::env::var_os("AFT_TEST_SYSTEMVERILOG_WASM").unwrap();
     let manifest = aft_parse::grammar::manifest("systemverilog").unwrap();
     let temp = tempfile::tempdir().unwrap();
@@ -113,30 +113,47 @@ fn slang_server_discovers_confirmed_verilog_after_the_grammar_is_stored() {
     for (name, source, _) in files {
         std::fs::write(root.join(name), source).unwrap();
     }
-    let config = Config {
-        storage_dir: Some(storage.clone()),
+    let empty = Config {
+        storage_dir: Some(storage),
+        cache_dir: Some(root.with_file_name("empty-cache")),
         ..config(&root)
     };
-    let cache = ApplicabilityCache::default();
-    let discover = || {
+    let populated = Config {
+        cache_dir: Some(root.with_file_name("populated-cache")),
+        ..empty.clone()
+    };
+    let switched_root_cache = ApplicabilityCache::default();
+    let unchanged_root_cache = ApplicabilityCache::default();
+    let discover = |cache: &ApplicabilityCache, config: &Config| {
         cache
             .walk(
                 &root,
-                &config,
+                config,
                 Instant::now() + Duration::from_secs(30),
-                || Ok(scan(&root, &config)),
+                || Ok(scan(&root, config)),
             )
             .unwrap()
     };
-    assert!(discover().candidates.is_empty());
-    assert!(discover().candidates.is_empty());
-    assert_eq!(cache.metrics(&root).full_walks, 1, "cache the initial miss");
+    for (cache, config) in [
+        (&switched_root_cache, &empty),
+        (&unchanged_root_cache, &populated),
+    ] {
+        assert!(discover(cache, config).candidates.is_empty());
+        assert!(discover(cache, config).candidates.is_empty());
+        assert_eq!(cache.metrics(&root).full_walks, 1, "cache the initial miss");
+    }
 
-    let grammars = storage.join("grammars");
+    let grammars = root.with_file_name("populated-cache").join("aft/grammars");
     std::fs::create_dir_all(&grammars).unwrap();
     std::fs::copy(artifact, grammars.join(format!("{}.wasm", manifest.sha256))).unwrap();
-    let walk = discover();
+    // Check the switched root first, before any walk loads the grammar into memory.
+    let walk = discover(&switched_root_cache, &populated);
     assert_eq!(walk.candidates.len(), 1, "{:?}", signature(&walk));
+    assert_eq!(switched_root_cache.metrics(&root).full_walks, 2);
+    assert_eq!(
+        canonical(&discover(&unchanged_root_cache, &populated)),
+        canonical(&walk)
+    );
     let candidate = &walk.candidates[0];
     assert_eq!(candidate.key.kind, ServerKind::SlangServer);
     assert_eq!(candidate.key.root, root);
@@ -148,7 +165,7 @@ fn slang_server_discovers_confirmed_verilog_after_the_grammar_is_stored() {
     );
     for (name, _, confirmed) in files {
         assert_eq!(
-            !servers_for_file(&root.join(name), &config).is_empty(),
+            !servers_for_file(&root.join(name), &populated).is_empty(),
             confirmed,
             "{name}"
         );
@@ -699,8 +716,9 @@ fn capture_applicability_walk_miss<T>(root: &Path, run: impl FnOnce() -> T) -> (
 }
 
 #[test]
-fn applicability_walk_reuses_snapshot_when_checkout_storage_is_prepared() {
-    let fixture = WatcherWalkFixture::new();
+fn applicability_walk_reuses_snapshot_when_effective_grammar_storage_is_unchanged() {
+    let mut fixture = WatcherWalkFixture::new();
+    fixture.config.cache_dir = Some(fixture.root.join("cache"));
     let before = fixture.walk();
 
     let mut prepared = fixture.config.clone();

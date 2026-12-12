@@ -18,15 +18,16 @@ use crate::config::Config;
 
 type Key = (PathBuf, Arc<DiscoveryKey>);
 
-/// The configuration read by `WalkServerResolver` and its root and TypeScript
-/// selectors. Classification still uses the caller's full configuration; for
-/// example, preparing storage must not make identical discovery run again.
+/// The configuration used to select servers and their workspace roots. Key the
+/// grammar's effective storage root, not each field used to resolve it.
 #[derive(PartialEq, Eq, Hash)]
 struct DiscoveryKey {
     project_root: Option<PathBuf>,
     lsp_servers: Vec<u8>,
     disabled_lsp: Vec<String>,
     experimental_lsp_ty: bool,
+    #[cfg(feature = "wasm-grammars")]
+    grammar_storage_root: PathBuf,
 }
 
 impl DiscoveryKey {
@@ -42,6 +43,8 @@ impl DiscoveryKey {
             lsp_servers: serde_json::to_vec(&servers).expect("servers serialize"),
             disabled_lsp,
             experimental_lsp_ty: config.experimental_lsp_ty,
+            #[cfg(feature = "wasm-grammars")]
+            grammar_storage_root: aft_base::cache_location::cache_root(config),
         }
     }
 
@@ -56,6 +59,10 @@ impl DiscoveryKey {
                 &serde_json::to_vec(&self.disabled_lsp).expect("server names serialize"),
             ),
             experimental_lsp_ty: self.experimental_lsp_ty,
+            #[cfg(feature = "wasm-grammars")]
+            grammar_storage_root: blake3::hash(
+                self.grammar_storage_root.as_os_str().as_encoded_bytes(),
+            ),
         }
     }
 }
@@ -68,6 +75,8 @@ struct KeyFingerprint {
     lsp_servers: blake3::Hash,
     disabled_lsp: blake3::Hash,
     experimental_lsp_ty: bool,
+    #[cfg(feature = "wasm-grammars")]
+    grammar_storage_root: blake3::Hash,
 }
 
 impl KeyFingerprint {
@@ -79,6 +88,11 @@ impl KeyFingerprint {
             (
                 "experimental_lsp_ty",
                 self.experimental_lsp_ty != previous.experimental_lsp_ty,
+            ),
+            #[cfg(feature = "wasm-grammars")]
+            (
+                "grammar_storage_root",
+                self.grammar_storage_root != previous.grammar_storage_root,
             ),
         ]
         .into_iter()
