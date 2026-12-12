@@ -9,6 +9,10 @@ use super::helpers::AftProcess;
 mod syntax;
 
 fn offline_aft(root: &Path, storage: &Path) -> AftProcess {
+    offline_aft_with_callgraph(root, storage, true)
+}
+
+fn offline_aft_with_callgraph(root: &Path, storage: &Path, callgraph: bool) -> AftProcess {
     let transport = storage.join("missing-downloads");
     let mut aft = AftProcess::spawn_with_env(&[
         ("AFT_TEST_GRAMMAR_STORAGE", storage.as_os_str()),
@@ -18,7 +22,7 @@ fn offline_aft(root: &Path, storage: &Path) -> AftProcess {
         "id":"configure", "command":"configure", "harness":"opencode",
         "project_root":root, "storage_dir":storage,
         "config":[{"tier":"user","source":storage.join("aft.jsonc"),
-            "doc":json!({"storage":{"cache_dir":null},"indexes":{"semantic":false}}).to_string()}],
+            "doc":json!({"storage":{"cache_dir":null},"indexes":{"semantic":false,"callgraph":callgraph}}).to_string()}],
     }).to_string());
     assert_eq!(config["success"], true, "{config:#}");
     aft

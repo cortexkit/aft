@@ -1,4 +1,4 @@
-use super::{fs, json, offline_aft, request, AftProcess, Path, Value};
+use super::{fs, json, offline_aft_with_callgraph, request, AftProcess, Path, Value};
 
 const VALID: &str = "module top;\n  assign a = 1;\nendmodule\n";
 const INVALID: &str = "module top;\n  assign a = ;\nendmodule\n";
@@ -45,7 +45,7 @@ fn cached_systemverilog_write_edit_and_patch_syntax() {
     let storage = tempfile::tempdir().unwrap();
     let artifact = std::env::var_os("AFT_TEST_SYSTEMVERILOG_WASM").unwrap();
     stage_grammar(storage.path(), "systemverilog", Path::new(&artifact));
-    let mut aft = offline_aft(root.path(), storage.path());
+    let mut aft = offline_aft_with_callgraph(root.path(), storage.path(), false);
 
     for (path, content, valid) in [("good.sv", VALID, true), ("bad.sv", INVALID, false)] {
         let reply = tool(&mut aft, "write", json!({"path":path,"content":content}));
@@ -122,7 +122,7 @@ fn cached_systemverilog_write_edit_and_patch_syntax() {
 fn missing_systemverilog_grammar_reports_unknown_syntax() {
     let root = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();
-    let mut aft = offline_aft(root.path(), storage.path());
+    let mut aft = offline_aft_with_callgraph(root.path(), storage.path(), false);
 
     for (name, args) in [
         ("write", json!({"path":"written.sv","content":VALID})),
@@ -146,6 +146,13 @@ fn missing_systemverilog_grammar_reports_unknown_syntax() {
         (
             "edit",
             json!({"path":"appended.sv","appendContent":"// still unchecked\n"}),
+        ),
+        (
+            "edit",
+            json!({"path":"appended.sv","edits":[
+                {"oldString":"assign a = ;","newString":"assign a = 1;"},
+                {"oldString":"still unchecked","newString":"kept unchecked"}
+            ]}),
         ),
     ] {
         let reply = tool(&mut aft, name, args);
@@ -181,7 +188,7 @@ fn cached_luau_write_checks_syntax() {
         .join("tests/fixtures/grammars")
         .join(format!("{}.wasm", entry.sha256));
     stage_grammar(storage.path(), "luau", &artifact);
-    let mut aft = offline_aft(root.path(), storage.path());
+    let mut aft = offline_aft_with_callgraph(root.path(), storage.path(), false);
     let reply = tool(
         &mut aft,
         "write",
