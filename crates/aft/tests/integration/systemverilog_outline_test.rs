@@ -29,7 +29,8 @@ fn request(aft: &mut AftProcess, name: &str, arguments: Value, retry: bool) -> V
             &json!({"id":id.to_string(), "command":"tool_call", "name":name, "arguments":arguments})
                 .to_string(),
         );
-        if !retry || grammar_gap(&reply).is_none() || Instant::now() >= deadline {
+        let waiting = grammar_gap(&reply).is_some() || reply["code"] == "callgraph_building";
+        if !retry || !waiting || Instant::now() >= deadline {
             return reply;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -199,16 +200,57 @@ fn systemverilog_oversized_sources_are_refused_before_grammar_loading() {
     }
 }
 
-#[test]
-#[ignore = "requires AFT_TEST_SYSTEMVERILOG_WASM pointing to the built or published artifact"]
-fn systemverilog_cached_grammar_outlines_and_zooms_the_design_offline() {
+fn systemverilog_storage() -> tempfile::TempDir {
     let artifact = std::env::var_os("AFT_TEST_SYSTEMVERILOG_WASM").expect("path to test artifact");
     let entry = aft::grammar::manifest("systemverilog").unwrap();
-    let root = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();
     let cache = storage.path().join("grammars");
     fs::create_dir(&cache).unwrap();
     fs::copy(artifact, cache.join(format!("{}.wasm", entry.sha256))).unwrap();
+    storage
+}
+
+#[test]
+#[ignore = "requires AFT_TEST_SYSTEMVERILOG_WASM pointing to the built or published artifact"]
+fn systemverilog_callgraph_reports_missing_extraction() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = systemverilog_storage();
+    let path = root.path().join("example.sv");
+    fs::write(
+        &path,
+        "package example;\nfunction int increment(input int value);\nreturn value + 1;\nendfunction\nfunction int run();\nreturn increment(10);\nendfunction\nendpackage\n",
+    )
+    .unwrap();
+    let mut aft = offline_aft(root.path(), storage.path());
+    for op in [
+        "callers",
+        "impact",
+        "trace_to",
+        "call_tree",
+        "trace_to_symbol",
+    ] {
+        let reply = request(
+            &mut aft,
+            "callgraph",
+            json!({"op":op, "path":path, "symbol":"example::increment", "toSymbol":"example::run"}),
+            true,
+        );
+        assert_eq!(reply["success"], false, "{reply:#}");
+        assert_eq!(reply["complete"], false, "{reply:#}");
+        assert_eq!(reply["code"], "call_extraction_unsupported", "{reply:#}");
+        assert_eq!(reply["language"], "systemverilog", "{reply:#}");
+        assert!(reply.get("total_callers").is_none(), "{reply:#}");
+        assert!(reply["text"].as_str().unwrap().contains(
+            "AFT doesn't extract calls from SystemVerilog files, so their callers are unknown, not zero."
+        ), "{reply:#}");
+    }
+}
+
+#[test]
+#[ignore = "requires AFT_TEST_SYSTEMVERILOG_WASM pointing to the built or published artifact"]
+fn systemverilog_cached_grammar_outlines_and_zooms_the_design_offline() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = systemverilog_storage();
     let fixtures = super::test_helpers::manifest_dir().join("tests/fixtures/systemverilog");
     for file in fs::read_dir(fixtures).unwrap() {
         let file = file.unwrap();
