@@ -28,7 +28,7 @@ const VERSIONS: &[(&str, ToolVersion)] = &[
     ("callgraph", INITIAL),
     ("conflicts", ToolVersion::new(1, 1, 0)),
     ("delete", INITIAL),
-    ("edit", INITIAL),
+    ("edit", ToolVersion::new(1, 1, 0)),
     ("glob", ToolVersion::new(1, 1, 0)),
     ("grep", ToolVersion::new(1, 1, 0)),
     ("inspect", ToolVersion::new(1, 1, 0)),

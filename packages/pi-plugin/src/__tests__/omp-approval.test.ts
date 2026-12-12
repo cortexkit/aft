@@ -14,9 +14,9 @@ import { Type } from "typebox";
 import type { AftConfig } from "../config.js";
 import { resetRecordedExtensionApi, setHarnessOverrideForTesting } from "../harness.js";
 import {
+  hashlinePatchPaths,
   OMP_TOOL_TIERS,
   type OmpToolTier,
-  hashlinePatchPaths,
   ompCallTier,
 } from "../omp-approval.js";
 import {
