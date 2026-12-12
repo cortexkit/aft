@@ -1,10 +1,13 @@
+import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { warn } from "./active-logger.js";
+import { DOWNLOAD_LOCK_NAME, tryAcquireDownloadLock } from "./download-lock.js";
 import { compareSemver, parseSemver } from "./semver.js";
 
-export const DOWNLOAD_LOCK_NAME = ".download.lock";
 const RETAINED_VERSIONS = 3;
+const LAST_USED_NAME = ".last-used";
+const RETAINED_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 
 function ignoreMissing(err: unknown): void {
   if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
@@ -16,23 +19,46 @@ function cacheTagContaining(cacheDir: string, binaryPath: string): string | unde
   return child && tag !== ".." && !isAbsolute(path) ? tag : undefined;
 }
 
-/** Keep the three newest releases and the binary selected for the next spawn. */
-export async function pruneBinaryCache(
+export function versionedCacheTag(cacheDir: string, binaryPath: string): string | undefined {
+  const tag = cacheTagContaining(cacheDir, binaryPath);
+  if (
+    tag?.startsWith("v") &&
+    parseSemver(tag.slice(1)) &&
+    relative(cacheDir, binaryPath) === join(tag, binaryName())
+  ) {
+    return tag;
+  }
+}
+
+function binaryName(): string {
+  return process.platform === "win32" ? "aft.exe" : "aft";
+}
+
+export async function touchBinaryCacheEntry(dir: string): Promise<void> {
+  const stampPath = join(dir, LAST_USED_NAME);
+  const now = new Date();
+  try {
+    // Update the stamp itself, never a possible symlink target elsewhere in the cache.
+    await fs.lutimes(stampPath, now, now);
+  } catch (err) {
+    try {
+      ignoreMissing(err);
+      await fs.writeFile(stampPath, "", { flag: "wx" });
+    } catch (writeErr) {
+      if ((writeErr as NodeJS.ErrnoException).code !== "EEXIST") {
+        warn(`Could not stamp AFT binary cache entry ${dir}: ${String(writeErr)}`);
+      }
+    }
+  }
+}
+
+/** Record the selected binary, then prune old releases outside the newest three. */
+export async function maintainBinaryCache(
   cacheDir: string,
   binaryPath: string,
   version?: string,
 ): Promise<void> {
   try {
-    const entries = await fs.readdir(cacheDir, { withFileTypes: true });
-    const versions = entries.filter(
-      (entry) =>
-        entry.isDirectory() && entry.name.startsWith("v") && parseSemver(entry.name.slice(1)),
-    );
-    if (versions.length <= RETAINED_VERSIONS) return;
-    versions.sort(
-      (a, b) => compareSemver(b.name.slice(1), a.name.slice(1)) || (a.name < b.name ? -1 : 1),
-    );
-
     // A PATH hit or explicit override can be a symlink into the versioned cache.
     // Preserve both the path the caller will spawn and its target.
     const [realCacheDir, realBinaryPath] = await Promise.all([
@@ -47,21 +73,51 @@ export async function pruneBinaryCache(
       cacheTagContaining(realCacheDir, realBinaryPath),
       version && (version.startsWith("v") ? version : `v${version}`),
     ]);
+    const usedTag = versionedCacheTag(realCacheDir, realBinaryPath);
+    if (usedTag) await touchBinaryCacheEntry(join(realCacheDir, usedTag));
+
+    const entries = await fs.readdir(cacheDir, { withFileTypes: true });
+    const versions = entries.filter(
+      (entry) =>
+        entry.isDirectory() && entry.name.startsWith("v") && parseSemver(entry.name.slice(1)),
+    );
+    if (versions.length <= RETAINED_VERSIONS) return;
+    versions.sort(
+      (a, b) => compareSemver(b.name.slice(1), a.name.slice(1)) || (a.name < b.name ? -1 : 1),
+    );
 
     for (const { name } of versions.slice(RETAINED_VERSIONS)) {
       if (protectedTags.has(name)) continue;
       const dir = join(cacheDir, name);
+      let releaseLock: (() => void) | null = null;
       try {
-        const downloadLock = await fs.lstat(join(dir, DOWNLOAD_LOCK_NAME)).catch(ignoreMissing);
-        if (downloadLock) continue;
+        const binary = join(dir, binaryName());
+        const old = async () => {
+          const lastUsed =
+            (await fs.lstat(join(dir, LAST_USED_NAME)).catch(ignoreMissing)) ??
+            (await fs.stat(binary).catch(ignoreMissing));
+          return lastUsed && Date.now() - lastUsed.mtimeMs > RETAINED_AGE_MS;
+        };
+        if (!(await old())) continue;
+        releaseLock = tryAcquireDownloadLock(join(dir, DOWNLOAD_LOCK_NAME));
+        // A writer may have refreshed the entry while we were acquiring the lock.
+        if (!releaseLock || !(await old())) continue;
         if (process.platform === "win32") {
           // A running Windows executable cannot be unlinked. Try it first so
           // a sharing violation leaves the rest of the cache entry intact.
-          await fs.unlink(join(dir, "aft.exe")).catch(ignoreMissing);
+          await fs.unlink(binary).catch(ignoreMissing);
         }
-        await fs.rm(dir, { recursive: true, force: true });
+        // Detach the directory while its lock is still in place. A recursive rm
+        // at the public path could unlink the lock before it removes the other files.
+        const retired = join(cacheDir, `.prune-${randomUUID()}`);
+        await fs.rename(dir, retired);
+        await fs.rm(retired, { recursive: true, force: true });
       } catch (err) {
-        warn(`Could not prune AFT binary cache entry ${dir}: ${String(err)}`);
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+          warn(`Could not prune AFT binary cache entry ${dir}: ${String(err)}`);
+        }
+      } finally {
+        releaseLock?.();
       }
     }
   } catch (err) {

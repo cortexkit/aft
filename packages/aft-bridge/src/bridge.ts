@@ -1,9 +1,12 @@
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
 import { error, getActiveLogger, getLogFilePath, log, warn } from "./active-logger.js";
+import { versionedCacheTag } from "./binary-cache.js";
 import { binaryContentHash, binaryStampKey, peekBinaryContentHash } from "./binary-identity.js";
+import { getAftBinaryCacheDir } from "./cache-paths.js";
 import { type ChildProcess, spawn } from "./child-process.js";
 import {
   isPassiveCommand,
@@ -13,6 +16,7 @@ import {
 import type { Logger, LogMeta } from "./logger.js";
 import { withPathPrepended } from "./path-env.js";
 import { type BgCompletion, isTerminalBashStatus, type StatusCompression } from "./protocol.js";
+import { findBinary } from "./resolver.js";
 import { compareSemver } from "./semver.js";
 import type {
   AftProjectTransport,
@@ -1209,7 +1213,16 @@ export class BinaryBridge implements AftProjectTransport {
           ? params.session_id
           : undefined;
 
-      this.ensureSpawned(requestSessionId);
+      const spawning = this.ensureSpawned(requestSessionId);
+      if (spawning) {
+        await waitForSharedWork(
+          spawning,
+          this.clock,
+          () => deadline.remaining(),
+          admissionTimeout,
+          options?.abortSignal,
+        );
+      }
       requireTimeToDispatch();
 
       // Auto-configure project root + plugin config on first command, then check version.
@@ -1706,7 +1719,7 @@ export class BinaryBridge implements AftProjectTransport {
     });
   }
 
-  private ensureSpawned(triggeringSessionId?: string): void {
+  private ensureSpawned(triggeringSessionId?: string): void | Promise<void> {
     if (this.isAlive() && this.process?.stdin?.writable) return;
     if (this.crashCooldown && this.waitClock.now() < this.crashCooldown.until) {
       throw this.crashCooldown.error;
@@ -1716,10 +1729,37 @@ export class BinaryBridge implements AftProjectTransport {
         new BridgeTransportUnavailableError(`${this.errorPrefix} Child stdin is not writable`),
       );
     }
-    this.spawnProcess(triggeringSessionId);
+    return this.spawnProcess(triggeringSessionId);
   }
 
-  private spawnProcess(triggeringSessionId?: string): void {
+  private binaryRecovery: Promise<void> | null = null;
+
+  private spawnProcess(triggeringSessionId?: string): void | Promise<void> {
+    if (this.binaryRecovery) return this.binaryRecovery;
+    if (!existsSync(this.binaryPath)) {
+      const tag = versionedCacheTag(getAftBinaryCacheDir(), this.binaryPath);
+      if (tag) {
+        // Another host can prune a path this bridge has held since an earlier spawn.
+        this.binaryRecovery = findBinary(tag.slice(1))
+          .then((path) => {
+            if (this._shuttingDown) {
+              throw new BridgeTransportUnavailableError(
+                `${this.errorPrefix} Bridge is shutting down`,
+              );
+            }
+            this.binaryPath = path;
+            this.spawnResolvedProcess(triggeringSessionId);
+          })
+          .finally(() => {
+            this.binaryRecovery = null;
+          });
+        return this.binaryRecovery;
+      }
+    }
+    this.spawnResolvedProcess(triggeringSessionId);
+  }
+
+  private spawnResolvedProcess(triggeringSessionId?: string): void {
     this.clearRestartTimer();
     this.crashCooldown = null;
     this._retiringDueToBinaryChange = false;
@@ -2520,11 +2560,11 @@ export class BinaryBridge implements AftProjectTransport {
       this._restartCount++;
       this.logVia(`Auto-restart #${this._restartCount} in ${delay}ms`);
 
-      this.restartTimer = setTimeout(() => {
+      this.restartTimer = setTimeout(async () => {
         this.restartTimer = null;
         if (!this._shuttingDown && !this.isAlive()) {
           try {
-            this.spawnProcess();
+            await this.spawnProcess();
           } catch (err) {
             this.errorVia(`Failed to restart: ${(err as Error).message}`);
           }

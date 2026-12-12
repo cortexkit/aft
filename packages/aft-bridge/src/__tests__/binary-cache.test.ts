@@ -10,16 +10,27 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { getActiveLogger } from "../active-logger.js";
 import { identitySidecarPath, writeBinaryIdentitySidecar } from "../binary-identity.js";
+import { DOWNLOAD_LOCK_NAME, tryAcquireDownloadLock } from "../download-lock.js";
 import { getBinaryName } from "../downloader.js";
-import { findBinary } from "../resolver.js";
+import { BridgePool } from "../pool.js";
+import {
+  __setEnsureBinaryForTests,
+  __setNpmPlatformPackageForTests,
+  findBinary,
+} from "../resolver.js";
+import { cachedExecutable } from "./test-utils/cached-executable.js";
 import { acquireEnv } from "./test-utils/env-guard.js";
+
+const OLD = new Date(Date.now() - 31 * 24 * 60 * 60 * 1000);
 
 describe("binary cache pruning", () => {
   let root: string;
@@ -33,6 +44,8 @@ describe("binary cache pruning", () => {
   });
 
   afterEach(() => {
+    __setEnsureBinaryForTests(null);
+    __setNpmPlatformPackageForTests(null);
     releaseEnv();
     rmSync(root, { recursive: true, force: true });
   });
@@ -42,6 +55,7 @@ describe("binary cache pruning", () => {
     mkdirSync(dir, { recursive: true });
     const path = join(dir, getBinaryName());
     writeFileSync(path, tag);
+    utimesSync(path, OLD, OLD);
     writeBinaryIdentitySidecar(path, tag, createHash("sha256").update(tag).digest("hex"));
     return path;
   }
@@ -91,8 +105,112 @@ describe("binary cache pruning", () => {
     expect(result.error).toBeUndefined();
     expect(result.status).toBe(0);
     expect(result.stdout.trim()).toBe(selected);
+    expect(statSync(join(dirname(selected), ".last-used")).mtimeMs).toBeGreaterThan(OLD.getTime());
     expect(readdirSync(cacheDir).sort()).toEqual(["v2.0.0", "v3.0.0", "v4.0.0"]);
   });
+
+  test("a recent resolve keeps an older version available to another host", async () => {
+    const held = cacheBinary("v1.0.0");
+    const stamp = join(dirname(held), ".last-used");
+    writeFileSync(stamp, "");
+    utimesSync(stamp, OLD, OLD);
+    await expect(findBinary("1.0.0")).resolves.toBe(held);
+    const stale = cacheBinary("v1.1.0");
+    const now = new Date();
+    utimesSync(stale, now, now);
+    const staleStamp = join(dirname(stale), ".last-used");
+    writeFileSync(staleStamp, "");
+    utimesSync(staleStamp, OLD, OLD);
+    for (const tag of ["v2.0.0", "v3.0.0", "v4.0.0"]) cacheBinary(tag);
+
+    await findBinary("4.0.0");
+    expect(readdirSync(cacheDir).sort()).toEqual(["v1.0.0", "v2.0.0", "v3.0.0", "v4.0.0"]);
+    expect(readFileSync(held, "utf8")).toBe("v1.0.0");
+    expect(statSync(held).mtimeMs).toBeLessThan(Date.now() - 30 * 24 * 60 * 60 * 1000);
+  });
+
+  test("pruning skips an npm writer and reclaims a stale download lock", async () => {
+    const beingReplaced = cacheBinary("v1.0.0");
+    rmSync(identitySidecarPath(beingReplaced));
+    const stale = cacheBinary("v1.1.0");
+    const abandonedLock = join(dirname(stale), DOWNLOAD_LOCK_NAME);
+    writeFileSync(abandonedLock, "abandoned owner");
+    utimesSync(abandonedLock, OLD, OLD);
+    for (const tag of ["v2.0.0", "v3.0.0", "v4.0.0"]) cacheBinary(tag);
+
+    const source = join(root, "npm-aft");
+    writeFileSync(source, "replacement");
+    __setNpmPlatformPackageForTests(() => ({ binaryPath: source, version: "1.0.0" }));
+    const copying = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const copyFile = fs.copyFile;
+    const copy = spyOn(fs, "copyFile").mockImplementation(async (src, dest, mode) => {
+      copying.resolve();
+      await resume.promise;
+      return copyFile(src, dest, mode);
+    });
+    let pruneHeldLock = false;
+    const renameDirectory = fs.rename;
+    const rename = spyOn(fs, "rename").mockImplementation(async (from, to) => {
+      if (from === dirname(stale)) {
+        const competing = tryAcquireDownloadLock(abandonedLock);
+        pruneHeldLock = competing === null;
+        competing?.();
+      }
+      return renameDirectory(from, to);
+    });
+    const writing = findBinary("1.0.0");
+    try {
+      await Promise.race([
+        copying.promise,
+        writing.then(() => {
+          throw new Error("npm resolution finished without copying the binary");
+        }),
+      ]);
+      const competing = tryAcquireDownloadLock(join(dirname(beingReplaced), DOWNLOAD_LOCK_NAME));
+      competing?.();
+      expect(competing).toBeNull();
+
+      await findBinary("4.0.0");
+      expect(pruneHeldLock).toBe(true);
+      expect(readFileSync(beingReplaced, "utf8")).toBe("v1.0.0");
+      expect(readdirSync(cacheDir).sort()).toEqual(["v1.0.0", "v2.0.0", "v3.0.0", "v4.0.0"]);
+    } finally {
+      resume.resolve();
+      copy.mockRestore();
+      rename.mockRestore();
+      await writing;
+    }
+    expect(readFileSync(beingReplaced, "utf8")).toBe("replacement");
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "a pool re-resolves its pruned binary before spawning",
+    async () => {
+      const old = cacheBinary("v1.2.3");
+      const saved = await findBinary("1.2.3");
+      const pool = new BridgePool(saved, { idleTimeoutMs: Infinity, maxRestarts: 0 });
+      try {
+        rmSync(dirname(old), { recursive: true });
+        const replacement = cachedExecutable(`#!/usr/bin/env node
+require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id } = JSON.parse(line);
+  process.stdout.write(JSON.stringify({ id, success: true, version: "1.2.3" }) + "\\n");
+});
+`);
+        __setNpmPlatformPackageForTests(() => ({ binaryPath: replacement, version: "1.2.3" }));
+        __setEnsureBinaryForTests(async (version) => {
+          throw new Error(`unexpected download for ${version}`);
+        });
+        const bridge = pool.getBridge(root);
+        const response = await bridge.send("version");
+        expect(response.version).toBe("1.2.3");
+        expect(readFileSync(old, "utf8")).toBe(readFileSync(replacement, "utf8"));
+      } finally {
+        await pool.shutdown();
+      }
+    },
+  );
 
   test("a Windows sharing violation leaves the busy entry intact and does not fail resolution", async () => {
     const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
