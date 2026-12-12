@@ -332,3 +332,65 @@ fn more_tool_outputs_are_reported() {
     ];
     assert_rows(&inside, &scan, reads_inside);
 }
+
+/// Common writers that weren't modelled report the files they write.
+#[test]
+fn common_writers_report_the_files_they_write() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let rows = [
+        ("shuf", "shuf -o /usr/x -e a b"),
+        ("ssh-keygen", "ssh-keygen -t ed25519 -N '' -f /usr/k"),
+        ("ssh-keygen-remove", "ssh-keygen -R h -f /usr/kh"),
+        ("gpg", "gpg -o /usr/x -d f"),
+        ("gpg-long", "gpg --output /usr/x --encrypt f"),
+        ("base64", "base64 -i f -o /usr/x"),
+        ("plutil-output", "plutil -convert xml1 -o /usr/x f"),
+        ("plutil-convert", "plutil -convert xml1 /usr/x"),
+        ("plutil-replace", "plutil -replace k -string v /usr/x"),
+        ("ditto", "ditto f /usr/x"),
+        ("sqlite3", "sqlite3 /usr/db 'select 1'"),
+        ("sqlite3-option", "sqlite3 -cmd '.mode csv' /usr/db"),
+        ("fallocate", "fallocate -l 1M /usr/x"),
+        ("mknod", "mknod /usr/x p"),
+        ("ar", "ar rcs /usr/lib.a f"),
+        ("ar-position", "ar rb f /usr/lib.a g"),
+        ("ld", "ld -o /usr/x f.o"),
+        ("strip-output", "strip -o /usr/x f"),
+        ("strip", "strip /usr/x"),
+        ("objcopy", "objcopy -O binary f /usr/x"),
+        ("objcopy-in-place", "objcopy --strip-debug /usr/x"),
+        ("objcopy-dump", "objcopy --dump-section .text=/usr/x f"),
+        ("rename", "rename s/a/b/ /usr/x"),
+        ("rename-util-linux", "rename x y /usr/x"),
+        ("chgrp", "chgrp staff /usr/x"),
+        ("setfacl", "setfacl -m u:me:r /usr/x"),
+        ("xattr", "xattr -w k v /usr/x"),
+        ("xattr-delete", "xattr -d k /usr/x"),
+        ("codesign", "codesign -s - /usr/x"),
+        ("codesign-force", "codesign -fs - /usr/x"),
+        ("textutil", "textutil -convert html f -output /usr/x"),
+        ("textutil-convert", "textutil -convert html /usr/x"),
+        ("sips", "sips -s format png f --out /usr/x"),
+        ("say", "say -o /usr/x hello"),
+        ("hdiutil", "hdiutil create -size 1m /usr/x.dmg"),
+        ("hdiutil-first", "hdiutil create /usr/x.dmg -srcfolder d"),
+        ("install_name_tool", "install_name_tool -id x /usr/x"),
+        ("screencapture", "screencapture -x /usr/x.png"),
+    ];
+    assert_rows(&rows, &scan, writes_usr);
+    let inside = [
+        ("ssh-keygen-fingerprint", "ssh-keygen -lf /usr/k"),
+        ("ssh-keygen-public", "ssh-keygen -y -f /usr/k"),
+        ("ssh-keygen-find", "ssh-keygen -F h -f /usr/kh"),
+        ("plutil-print", "plutil -p /usr/x"),
+        ("plutil-extract", "plutil -extract k raw /usr/x"),
+        ("sqlite3-read-only", "sqlite3 -readonly /usr/db 'select 1'"),
+        ("ar-list", "ar t /usr/lib.a"),
+        ("xattr-print", "xattr -p k /usr/x"),
+        ("codesign-verify", "codesign -v /usr/x"),
+        ("hdiutil-source", "hdiutil create -srcfolder /usr/d x.dmg"),
+        ("shuf", "shuf -n 1 /usr/x"),
+    ];
+    assert_rows(&inside, &scan, reads_inside);
+}

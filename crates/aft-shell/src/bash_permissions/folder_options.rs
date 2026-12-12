@@ -22,6 +22,7 @@ use crate::bash_parse::decode_literal_word;
 mod awk;
 mod file_writes;
 mod outputs;
+mod writers;
 
 /// A folder named by an option, as the scan should check it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -205,6 +206,7 @@ pub(super) fn write_folders(head: &str, words: &[&str]) -> Vec<FolderWord> {
     }
     let mut out = outputs::output_paths(head, words);
     out.extend(file_writes::written_paths(head, words));
+    out.extend(writers::written_paths(head, words));
     let Some(spec) = spec(head) else {
         return out;
     };

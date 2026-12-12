@@ -14,8 +14,8 @@ mod operands;
 use operands::{copy_path, copy_tar_reader, file_operands, symbolic_link_path};
 
 const FILE_COMMANDS: &[&str] = &[
-    "rm", "cp", "mv", "mkdir", "touch", "chmod", "chown", "cat", "cd", "source", ".", "install",
-    "rmdir", "unlink", "shred", "truncate", "mkfifo",
+    "rm", "cp", "mv", "mkdir", "touch", "chmod", "chown", "chgrp", "cat", "cd", "source", ".",
+    "install", "rmdir", "unlink", "shred", "truncate", "mkfifo",
 ];
 /// Commands that make links, whose folder check reads where each link goes
 /// (see `created_links::link_paths`) rather than every word as a path.
