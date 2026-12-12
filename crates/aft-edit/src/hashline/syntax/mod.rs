@@ -1548,6 +1548,40 @@ mod tests {
     }
 
     #[test]
+    fn parser_accepts_mv_destinations_with_spaces_in_matching_quotes() {
+        for argument in [r#""Meeting notes.md""#, "'Meeting notes.md'"] {
+            let patch = parse_hashline_patch(&format!("[notes.md#CAFE]\nMV {argument}"))
+                .expect("a quoted destination can contain spaces");
+            let Operation::Mv(operation) = &patch.sections[0].operations[0] else {
+                panic!("expected MV");
+            };
+            assert_eq!(operation.destination, "Meeting notes.md");
+        }
+    }
+
+    #[test]
+    fn parser_rejects_mv_destinations_without_exactly_one_path() {
+        for argument in [
+            "Meeting notes.md",
+            r#""a" "b""#,
+            r#""notes.md'"#,
+            "'notes.md",
+            "notes.md'",
+            r#""a'b.md""#,
+            "''",
+        ] {
+            let rejection = parse_hashline_patch(&format!("[notes.md#CAFE]\nMV {argument}"))
+                .expect_err("invalid MV destination");
+            assert_eq!(rejection.stage, RejectionStage::Parse, "{argument}");
+            assert_eq!(
+                rejection.message,
+                "MV at line 2 requires exactly one destination path",
+                "{argument}"
+            );
+        }
+    }
+
+    #[test]
     fn snapshot_lookup_maps_all_store_outcomes_to_resolution_stage() {
         let mut store = SnapshotStore::new();
         let unknown = resolve_snapshot(&mut store, "/not-known", "CAFE").expect_err("unknown");

@@ -749,7 +749,7 @@ PUT 1:
 +hello
 [src/b.rs#EF01]
 CUT 2
-MV dest/b.rs";
+MV 'dest/new name.rs'";
         let result = hashline_preflight(patch, Some(root().as_path())).expect("preflight");
         assert_eq!(result.files.len(), 2);
         assert_eq!(result.affected_rel_paths, vec!["src/a.rs", "src/b.rs"]);
@@ -757,14 +757,14 @@ MV dest/b.rs";
         assert!(result
             .mv_destinations
             .iter()
-            .any(|p| p.ends_with("dest/b.rs")));
+            .any(|p| p.ends_with("dest/new name.rs")));
         assert_eq!(result.files[0].operations[0].kind, "PUT");
         assert_eq!(result.files[1].operations[0].kind, "CUT");
         assert_eq!(result.files[1].operations[1].kind, "MV");
 
         let patterns = result.permission_patterns();
         assert!(patterns.iter().any(|p| p.contains("src/a.rs")));
-        assert!(patterns.iter().any(|p| p.contains("dest/b.rs")));
+        assert!(patterns.iter().any(|p| p.contains("dest/new name.rs")));
 
         let meta = permission_metadata(&result);
         assert_eq!(meta["surface"], json!("hashline"));
