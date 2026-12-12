@@ -113,15 +113,20 @@ fn slang_server_discovers_confirmed_verilog_after_grammar_storage_changes() {
     for (name, source, _) in files {
         std::fs::write(root.join(name), source).unwrap();
     }
-    let empty = Config {
+    let mut empty = Config {
         storage_dir: Some(storage),
         cache_dir: Some(root.with_file_name("empty-cache")),
         ..config(&root)
     };
-    let populated = Config {
+    let mut populated = Config {
         cache_dir: Some(root.with_file_name("populated-cache")),
         ..empty.clone()
     };
+    for config in [&mut empty, &mut populated] {
+        std::fs::create_dir(config.cache_dir.as_ref().unwrap()).unwrap();
+        let warning = aft_db::reader_floor::prepare_cache_root_for_test(config);
+        assert!(warning.is_none(), "{warning:?}");
+    }
     let switched_root_cache = ApplicabilityCache::default();
     let unchanged_root_cache = ApplicabilityCache::default();
     let discover = |cache: &ApplicabilityCache, config: &Config| {
@@ -143,7 +148,7 @@ fn slang_server_discovers_confirmed_verilog_after_grammar_storage_changes() {
         assert_eq!(cache.metrics(&root).full_walks, 1, "cache the initial miss");
     }
 
-    let grammars = root.with_file_name("populated-cache").join("aft/grammars");
+    let grammars = aft_base::cache_location::cache_root(&populated).join("grammars");
     std::fs::create_dir_all(&grammars).unwrap();
     std::fs::copy(artifact, grammars.join(format!("{}.wasm", manifest.sha256))).unwrap();
     // Check the switched root first, before any walk loads the grammar into memory.
