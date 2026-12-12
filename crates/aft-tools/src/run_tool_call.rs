@@ -905,14 +905,20 @@ impl RepeatObservation {
                 self.bash_watch_available,
                 crate::response_finalize::repeat_breaker::escalation_starts_at(intervention.count),
             );
-            let template = if intervention.outputs_identical {
-                crate::response_finalize::IDENTICAL
+            let (template, slots) = if intervention.outputs_identical {
+                (
+                    crate::response_finalize::IDENTICAL,
+                    serde_json::json!({"instruction": instruction}),
+                )
             } else {
-                crate::response_finalize::DRIFTING
+                (
+                    crate::response_finalize::DRIFTING,
+                    serde_json::json!({"count": intervention.count, "span": intervention.span.as_secs(), "instruction": instruction}),
+                )
             };
             response.notices.items.push(Notice::template(
                 template,
-                serde_json::json!({"count": intervention.count, "span": intervention.span.as_secs(), "instruction": instruction}),
+                slots,
                 standalone,
                 Target::Text,
             ));

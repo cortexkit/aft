@@ -5619,7 +5619,7 @@ mod tests {
         "cargo test -p aft-subc --lib --locked -- subc::tool_provider::tests::regenerate_tool_provider_catalog --exact --ignored";
     const REGENERATE_PLATFORM_CATALOG: &str =
         "cargo test -p aft-subc --lib --locked -- subc::tool_provider::tests::regenerate_tool_provider_catalog_platform --exact --ignored";
-    const NOTICE_TEMPLATE_VECTORS: &str = "../../test-vectors/aft-notice-templates-v1.3";
+    const NOTICE_TEMPLATE_VECTORS: &str = "../../test-vectors/aft-notice-templates-v1.4";
 
     fn notice_template_vectors() -> BTreeMap<String, String> {
         use crate::subc::runner_notices::notice_templates::{self as notices, Notice, Target};
@@ -5629,13 +5629,12 @@ mod tests {
         files.insert(
             "README.md".into(),
             concat!(
-                "# AFT notice templates v1.3\n\n",
+                "# AFT notice templates v1.4\n\n",
                 "These opt-in `tool.catalog` replies and example `session.send` requests follow\n",
-                "`aft-notice-templates-v1.2`. The head and worker catalogs advertise `patch`\n",
-                "instead of `apply_patch` and no longer advertise `status`. Catalogs explain\n",
-                "how `path` narrows `search` and `conflicts`, now at version 1.1.0, and mark\n",
-                "the tools available through federation with `remote: true`.\n",
-                "The `*.sends.json` files and earlier vector versions remain unchanged.\n\n",
+                "`aft-notice-templates-v1.3`. The `aft.repeat_call.identical` template takes\n",
+                "only an `instruction` slot, so the rendered notice does not change as the\n",
+                "count and span increase. The drifting template and earlier vector versions\n",
+                "remain unchanged.\n\n",
                 "Regenerate with `cargo test -p aft-subc --lib regenerate_notice_template_vectors -- --ignored`;\n",
                 "`notice_template_vectors_match_samples` compares every byte.\n",
             ).into(),
@@ -5656,6 +5655,11 @@ mod tests {
                 format!("{}\n", serde_json::to_string_pretty(&reply).unwrap()),
             );
             let mut sends = vec![];
+            let instruction = crate::response_finalize::repeat_instruction(
+                preset == "worker",
+                preset == "worker",
+                false,
+            );
             for template in notices::templates(preset) {
                 let slots = match template.id.as_str() {
                     notices::CODE_SEARCH => notices::code_search_slots(
@@ -5667,9 +5671,8 @@ mod tests {
                         "bash",
                     ),
                     notices::PREFER_TOOL => json!({"tool":"read", "shell":"bash"}),
-                    _ => {
-                        json!({"count":3, "span":42, "instruction": crate::response_finalize::repeat_instruction(preset == "worker", preset == "worker", false)})
-                    }
+                    notices::IDENTICAL => json!({"instruction":instruction}),
+                    _ => json!({"count":3, "span":42, "instruction":instruction}),
                 };
                 let id = match template.id.as_str() {
                     notices::CODE_SEARCH => notices::CODE_SEARCH,
