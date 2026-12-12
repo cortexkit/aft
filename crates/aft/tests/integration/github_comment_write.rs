@@ -658,6 +658,27 @@ fn hashline_comment_read_refuses_a_range_past_the_body() {
 }
 
 #[test]
+fn hashline_comment_read_past_an_empty_body_has_no_lines() {
+    let fixture = Fixture::new(json!({ "read": true }));
+    fixture.set_issue_comment(901, "");
+    let mut aft = fixture.spawn_mode(false, true);
+
+    let response = hashline_comment_call(
+        &mut aft,
+        "comment-past-empty-body",
+        "read",
+        json!({ "path": COMMENT_ADDRESS, "startLine": 2, "endLine": 2 }),
+        false,
+    );
+    assert_eq!(response["success"], true, "{response:#}");
+    assert_eq!(response["content"], "", "{response:#}");
+    assert_eq!(response["total_lines"], 0, "{response:#}");
+    assert_eq!(response["lines_read"], 0, "{response:#}");
+    assert!(response.get("hashline_tag").is_none(), "{response:#}");
+    assert!(aft.shutdown().success());
+}
+
+#[test]
 fn hashline_comment_no_change_commits_named_register_without_sending_a_patch() {
     let fixture = Fixture::new(json!({ "write": true, "read": true }));
     fixture.set_issue_comment(901, "a\n");
@@ -675,6 +696,24 @@ fn hashline_comment_no_change_commits_named_register_without_sending_a_patch() {
     let round_trip =
         json!({ "patch": format!("[{COMMENT_ADDRESS}#{tag}]\nCUT 1 @clip\nPUT 0 @clip") });
     let paste = json!({ "patch": format!("[{COMMENT_ADDRESS}#{tag}]\nPUT >1 @clip") });
+
+    let preview = hashline_comment_call(
+        &mut aft,
+        "comment-register-preview",
+        "edit",
+        round_trip.clone(),
+        true,
+    );
+    assert_eq!(preview["success"], true, "{preview:#}");
+    let preview_paste = hashline_comment_call(
+        &mut aft,
+        "comment-register-preview-paste",
+        "edit",
+        json!({ "patch": format!("[{COMMENT_ADDRESS}#{tag}]\nPUT 1 @clip") }),
+        true,
+    );
+    assert_eq!(preview_paste["success"], false, "{preview_paste:#}");
+    assert_eq!(preview_paste["stage"], "register", "{preview_paste:#}");
 
     let response =
         hashline_comment_call(&mut aft, "comment-register-save", "edit", round_trip, false);

@@ -120,6 +120,9 @@ pub(crate) fn handle_comment_edit(
         Ok(result) => result,
         Err(response) => return response,
     };
+    if !crate::edit::wants_preview(&req.params) && target.body == edited_body {
+        return crate::edit::no_change_response(&req.id);
+    }
     target.send(req, ctx, resource_spelling, edited_body, replacements)
 }
 
@@ -253,24 +256,23 @@ impl CommentEditTarget {
                 }),
             );
         }
-        if body == edited_body {
-            return crate::edit::no_change_response(&req.id);
-        }
-        let patch_body = serde_json::json!({ "body": edited_body }).to_string();
-        let args = vec![
-            "api".to_string(),
-            "--method".to_string(),
-            "PATCH".to_string(),
-            format!("repos/{repository}/issues/comments/{comment_id}"),
-            "--input".to_string(),
-            "-".to_string(),
-        ];
-        let output = match run_governed_gh(ctx, req, &working_directory, &args, &patch_body) {
-            Ok(output) => output,
-            Err(error) => return Response::error(&req.id, "github_write_failed", error),
-        };
-        if !output.status.success() {
-            return gh_failure_response(req, output, "GitHub comment edit failed");
+        if body != edited_body {
+            let patch_body = serde_json::json!({ "body": edited_body }).to_string();
+            let args = vec![
+                "api".to_string(),
+                "--method".to_string(),
+                "PATCH".to_string(),
+                format!("repos/{repository}/issues/comments/{comment_id}"),
+                "--input".to_string(),
+                "-".to_string(),
+            ];
+            let output = match run_governed_gh(ctx, req, &working_directory, &args, &patch_body) {
+                Ok(output) => output,
+                Err(error) => return Response::error(&req.id, "github_write_failed", error),
+            };
+            if !output.status.success() {
+                return gh_failure_response(req, output, "GitHub comment edit failed");
+            }
         }
 
         Response::success(
