@@ -16,7 +16,9 @@ fn scan_with(line: &str, project: &Path, cdpath: bool) -> Vec<super::PermissionA
         project,
         project,
         None,
-        Some(super::indirect::ShellSyntax::Bash),
+        Some(super::scan::LaunchSyntax::Posix(
+            super::indirect::ShellSyntax::Bash,
+        )),
         super::executable_case::ExecutableNames::EXACT,
         None,
         cdpath,

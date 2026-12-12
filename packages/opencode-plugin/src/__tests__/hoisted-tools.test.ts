@@ -1010,6 +1010,42 @@ describe("Hoisted tool execute handlers", () => {
     expect(result.output).toBe("1 of 1 files applied");
   });
 
+  test("hashline comment edit previews before asking permission for the remote address", async () => {
+    tmpDir = await makeTempDir();
+    const askCalls: Array<Record<string, unknown>> = [];
+    sdkCtx = { ...createMockSdkContext(tmpDir), ask: recordingAsk(askCalls) } as ToolContext;
+    const address = "issue://owner/repo/7/comments/1";
+    const patch = `[${address}#ABCD]\nPUT 1:\n+after`;
+    const body = "after\nsecond line";
+    const { calls, tools } = createMockHoistedHarness(
+      async (command, _params, options) => {
+        if (command === "hashline_preflight") {
+          return { success: true, affected_paths: [address], mv_destinations: [] };
+        }
+        expect(command).toBe("edit");
+        if (options?.preview) {
+          expect(askCalls).toEqual([]);
+          return previewResponse(body);
+        }
+        expect(askCalls).toHaveLength(1);
+        return { success: true, text: "Comment edited." };
+      },
+      { edit_mode: "hashline", github: { read: true, write: true } },
+    );
+    await tools.edit.execute({ patch }, sdkCtx);
+
+    expect(calls.map((call) => [call.command, call.options?.preview === true])).toEqual([
+      ["hashline_preflight", false],
+      ["edit", true],
+      ["edit", false],
+    ]);
+    expect(askCalls[0]).toMatchObject({
+      permission: "edit",
+      patterns: [address],
+      metadata: { filepath: address, diff: body, content: body },
+    });
+  });
+
   test("edit symbol approval ask uses the Rust preview diff", async () => {
     tmpDir = await makeTempDir();
     const askCalls: Array<Record<string, unknown>> = [];

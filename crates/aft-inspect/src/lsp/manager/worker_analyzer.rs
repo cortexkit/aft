@@ -61,7 +61,7 @@ impl RustAnalyzerPolicy {
 #[derive(Default)]
 #[doc(hidden)]
 pub struct DiagnosticsActivity {
-    active: usize,
+    pub(super) active: usize,
     last_finished: Option<Instant>,
 }
 
@@ -73,6 +73,13 @@ impl DiagnosticsActivityGuard {
     pub fn begin(activity: &Arc<parking_lot::Mutex<DiagnosticsActivity>>) -> Self {
         activity.lock().active += 1;
         Self(Arc::clone(activity))
+    }
+
+    pub(super) fn belongs_to(
+        &self,
+        activity: &Arc<parking_lot::Mutex<DiagnosticsActivity>>,
+    ) -> bool {
+        Arc::ptr_eq(&self.0, activity)
     }
 }
 
@@ -353,6 +360,8 @@ fn begin_inspect_start(
     server: &ServerKey,
     config: &Config,
     deadline: Instant,
+    inspect: Option<&InspectCapacity<'_>>,
+    admitted: &mut impl FnMut(),
 ) -> (ServerAttemptResult, Option<Arc<StartSignal>>) {
     let (mut prepared, signal, capacity) = {
         let mut lsp = manager.lock();
@@ -364,6 +373,7 @@ fn begin_inspect_start(
                 &candidate.source_file,
                 config,
                 true,
+                inspect.map(capacity::AdmissionRequest::Inspect),
             );
             let signal = lsp.starting.get(server).map(|r| Arc::clone(&r.signal));
             match start {
@@ -383,13 +393,18 @@ fn begin_inspect_start(
                 FileServerStart::Spawn(prepared)
                     if server.kind == ServerKind::Rust && lsp.rust_cargo_disabled_for_worker() =>
                 {
+                    admitted();
                     break (
                         prepared,
                         signal.expect("a prepared startup has a reservation"),
                         Arc::clone(&lsp.capacity),
                     );
                 }
-                start => return (lsp.launch_file_server_start(server, start), signal),
+                start => {
+                    let result = lsp.launch_file_server_start(server, start);
+                    admitted();
+                    return (result, signal);
+                }
             }
         }
     };
@@ -446,6 +461,21 @@ pub fn start_applicable_server_unlocked(
     config: &Config,
     deadline: Instant,
 ) -> ApplicableServerStartOutcomes {
+    start_inspect_server_ordered(manager, snapshot, server, config, deadline, None, || {})
+}
+
+/// Signal the next admission after this producer has reserved or reused its
+/// slot (or been refused), without making it wait for the initialize handshake.
+pub fn start_inspect_server_ordered(
+    manager: &Arc<parking_lot::Mutex<LspManager>>,
+    snapshot: &ApplicableServerSnapshot,
+    server: &ServerKey,
+    config: &Config,
+    deadline: Instant,
+    inspect: Option<&InspectCapacity<'_>>,
+    admitted: impl FnOnce(),
+) -> ApplicableServerStartOutcomes {
+    let mut admitted = Some(admitted);
     let mut outcomes = ApplicableServerStartOutcomes {
         failures: snapshot
             .producer_failures
@@ -464,7 +494,19 @@ pub fn start_applicable_server_unlocked(
             outcomes.deadline_exceeded = Some(server.clone());
             return outcomes;
         }
-        let (initial, signal) = begin_inspect_start(manager, candidate, server, config, deadline);
+        let (initial, signal) = begin_inspect_start(
+            manager,
+            candidate,
+            server,
+            config,
+            deadline,
+            inspect,
+            &mut || {
+                if let Some(admitted) = admitted.take() {
+                    admitted();
+                }
+            },
+        );
         let abandoned_before_join = signal.as_ref().is_some_and(|signal| {
             signal
                 .request_deadline_exceeded
@@ -691,7 +733,7 @@ mod tests {
         assert!(failure
             .result
             .failure_reason()
-            .contains("All language-server slots are busy. Retry later or narrow the request."));
+            .ends_with("All language-server slots are busy."));
         assert_eq!(manager.lock().server_count(), 0);
     }
 

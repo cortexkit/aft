@@ -13,7 +13,8 @@ pub(super) fn before_gaps(text: &str, note: &str) -> String {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum Rank {
     Diagnostics,
     MissingResult,
@@ -23,6 +24,7 @@ enum Rank {
     Informational,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(in crate::commands) struct Gap {
     rank: Rank,
     files: usize,
@@ -289,7 +291,14 @@ pub(super) fn collect(summary: &Map<String, Value>, sections: &Sections) -> Vec<
             continue;
         }
         if name == "diagnostics" {
-            diagnostics::collect(value, &mut gaps);
+            if let Some(display) = value
+                .pointer("/gap_summary/display")
+                .and_then(|value| serde_json::from_value::<Vec<Gap>>(value.clone()).ok())
+            {
+                gaps.extend(display);
+            } else {
+                diagnostics::collect(value, &mut gaps);
+            }
             continue;
         }
         if is_building(value) || rows(value, "gaps").any(|gap| gap["kind"] == "view_pending") {
@@ -421,6 +430,12 @@ pub(super) fn collect(summary: &Map<String, Value>, sections: &Sections) -> Vec<
     gaps
 }
 
+pub(super) fn diagnostic_gap_summary(payload: &Value) -> Vec<Gap> {
+    let mut gaps = Vec::new();
+    diagnostics::collect(payload, &mut gaps);
+    gaps
+}
+
 #[derive(Default)]
 struct Oversized<'a> {
     categories: BTreeSet<&'a str>,
@@ -461,10 +476,18 @@ impl Oversized<'_> {
 }
 
 fn unsupported_languages(value: &Value, category: &str, gaps: &mut Vec<Gap>) -> bool {
-    let mut languages = rows(value, "gaps")
+    let languages = rows(value, "gaps")
         .filter(|gap| gap["kind"] == "language_unsupported")
         .filter_map(|gap| Some((gap["language"].as_str()?, gap["files"].as_u64()? as usize)))
-        .collect::<Vec<_>>();
+        .collect();
+    push_unsupported_languages(languages, category, gaps)
+}
+
+fn push_unsupported_languages(
+    mut languages: Vec<(&str, usize)>,
+    category: &str,
+    gaps: &mut Vec<Gap>,
+) -> bool {
     if languages.is_empty() {
         return false;
     }

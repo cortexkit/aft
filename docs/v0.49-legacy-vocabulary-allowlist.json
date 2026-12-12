@@ -6091,11 +6091,11 @@
     },
     {
       "path": "packages/pi-plugin/src/tools/hoisted.ts",
-      "line": 910,
-      "column": 62,
+      "line": 951,
+      "column": 23,
       "token": "filePath",
-      "text": "const rawArgs: Record<string, unknown> = { path: filePathArg, edits };",
-      "location": "line 910, column 62",
+      "text": "{ path: filePathArg, edits },",
+      "location": "line 951, column 23",
       "ordinal": 1,
       "class": "compatibility-boundary",
       "reason": "The spelling is retained only for raw-input compatibility or an internal bridge payload."

@@ -20,6 +20,7 @@ pub fn handle_inspect_warm_for_test(req: &RawRequest, ctx: &AppContext) -> Respo
         None,
         None,
         Vec::new(),
+        None,
     )
 }
 

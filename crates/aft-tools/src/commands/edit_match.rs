@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use crate::access_policy::{AccessOperation, GrantKind};
 use crate::backup::CapturedRegularFile;
 use crate::context::AppContext;
-use crate::edit::{self, validate_edited_file_syntax};
+use crate::edit::{self, check_edited_file_syntax};
 use crate::format;
 
 use crate::protocol::{RawRequest, Response};
@@ -444,11 +444,15 @@ fn handle_append_with_open(
             .as_deref()
             .map(|content| edit::check_created_file_syntax(tool_policy, path.as_path(), content))
     };
-    let syntax_valid = match created_syntax {
-        Some(check) => check.valid,
-        None => final_content
-            .as_deref()
-            .and_then(|content| edit::validate_syntax_str(content, path.as_path())),
+    let (syntax_valid, syntax_skipped_reason) = match created_syntax {
+        Some(check) => (check.valid, check.skipped_reason),
+        None => {
+            let check = final_content
+                .as_deref()
+                .map(|content| edit::check_edited_source_syntax(path.as_path(), content))
+                .unwrap_or_default();
+            (check.valid, check.skipped_reason)
+        }
     };
     let syntax_error_line = created_syntax.and_then(|check| check.first_error_line);
 
@@ -469,8 +473,12 @@ fn handle_append_with_open(
     if let Some(line) = syntax_error_line {
         result[edit::CREATED_SYNTAX_ERROR_LINE_FIELD] = serde_json::json!(line);
     }
-    let syntax_skipped_reason = created_syntax.and_then(|check| check.skipped_reason);
-    edit::append_syntax_skipped_reason(&mut result, syntax_skipped_reason);
+    if !existed {
+        edit::append_syntax_skipped_reason(&mut result, syntax_skipped_reason);
+    } else if let Some(reason) = syntax_skipped_reason {
+        result.as_object_mut().unwrap().remove("syntax_valid");
+        result["syntax_skipped_reason"] = serde_json::json!(reason);
+    }
 
     if let Some(reason) = &format_skipped_reason {
         result["format_skipped_reason"] = serde_json::json!(reason);
@@ -1076,7 +1084,7 @@ fn handle_glob_edit_match_inner(
             format_skipped_count += 1;
             format_skip_reasons.insert(reason.clone());
         }
-        let syntax_valid = match validate_edited_file_syntax(&edit.path) {
+        let syntax = match check_edited_file_syntax(&edit.path) {
             Ok(valid) => valid,
             Err(e) => {
                 if let Some(name) = &checkpoint_name {
@@ -1095,7 +1103,7 @@ fn handle_glob_edit_match_inner(
             }
         };
 
-        if syntax_valid == Some(false) {
+        if syntax.valid == Some(false) {
             syntax_failures.push(file_str.clone());
         }
 
@@ -1110,9 +1118,14 @@ fn handle_glob_edit_match_inner(
             "file": file_str,
             "replacements": edit.count,
             "formatted": formatted,
-            "syntax_valid": syntax_valid,
+            "syntax_valid": syntax.valid,
         });
-        if crate::parser::detect_language(&edit.path) == Some(crate::parser::LangId::Markdown) {
+        if let Some(reason) = syntax.skipped_reason {
+            file_result.as_object_mut().unwrap().remove("syntax_valid");
+            file_result["syntax_skipped_reason"] = serde_json::json!(reason);
+        } else if crate::parser::detect_language(&edit.path)
+            == Some(crate::parser::LangId::Markdown)
+        {
             file_result.as_object_mut().unwrap().remove("syntax_valid");
         }
         if let Some(advisory) = markdown_advisory {
@@ -2241,6 +2254,9 @@ fn handle_single_file_edit_match(
     }
     if let Some(valid) = write_result.syntax_valid {
         result["syntax_valid"] = serde_json::json!(valid);
+    }
+    if let Some(reason) = write_result.syntax_skipped_reason {
+        result["syntax_skipped_reason"] = serde_json::json!(reason);
     }
     write_result.append_rollback_skipped_to(&mut result);
 

@@ -71,6 +71,12 @@ import {
   type RenderResultOptionsLike,
   renderNumberedDiff,
 } from "./render-helpers.js";
+import {
+  GREP_OUTPUT_SCHEMA,
+  grepStructuredContent,
+  READ_OUTPUT_SCHEMA,
+  withStructuredContent,
+} from "./structured-results.js";
 
 function isGithubResourcePath(value: string): boolean {
   return value.startsWith("issue://") || value.startsWith("pr://");
@@ -85,6 +91,29 @@ function githubWriteDisabledError(): Error {
   return new Error(
     "GitHub comment writes are off. Nothing was posted or written locally. Ask the person to enable GitHub comment writes and reconnect the session.",
   );
+}
+
+async function executeGithubCommentEdit(
+  ctx: PluginContext,
+  extCtx: ExtensionContext,
+  bridge: ReturnType<typeof bridgeFor>,
+  rawArgs: Record<string, unknown>,
+  sessionId: string | undefined,
+): Promise<AgentToolResult<FileMutationDetails>> {
+  if (!resolveGithubConfig(ctx.config).write) throw githubWriteDisabledError();
+  const preview = await callToolCallForSession(bridge, "edit", rawArgs, sessionId, extCtx, {
+    preview: true,
+  });
+  if (preview.success === false) throw toolErrorFromResponse("edit", preview);
+  const body = typeof preview.preview_diff === "string" ? preview.preview_diff : preview.text;
+  if (!extCtx.hasUI || typeof extCtx.ui?.confirm !== "function") {
+    throw new Error("Permission denied: editing a GitHub comment requires an interactive UI.");
+  }
+  const approved = await extCtx.ui.confirm("Edit GitHub comment?", body, { signal: extCtx.signal });
+  if (!approved) throw new Error("Permission denied: GitHub comment was not edited.");
+  const response = await callToolCallForSession(bridge, "edit", rawArgs, sessionId, extCtx);
+  if (response.success === false) throw toolErrorFromResponse("edit", response);
+  return buildMutationResult(response);
 }
 
 type ReadAttachment = {
@@ -660,6 +689,7 @@ export function registerHoistedTools(
         get parameters() {
           return withRevisionRefParam(ReadParams, ctx.config);
         },
+        outputSchema: READ_OUTPUT_SCHEMA,
         async execute(
           _toolCallId: string,
           params: Static<typeof ReadParams>,
@@ -698,7 +728,14 @@ export function registerHoistedTools(
           if (ref !== undefined) rawArgs.ref = ref;
           const visionCapability = visionCapabilityForPiModel(extCtx);
           if (visionCapability !== undefined) rawArgs.vision_capability = visionCapability;
-          const response = await callToolCall(bridge, "read", rawArgs, extCtx);
+          // The selected lines as plain text, for the structured result.
+          rawArgs.raw_text = true;
+          const { raw_text: rawText, ...response } = await callToolCall(
+            bridge,
+            "read",
+            rawArgs,
+            extCtx,
+          );
           if (response.success === false) {
             throw new Error(response.text || response.message || "read failed");
           }
@@ -712,23 +749,35 @@ export function registerHoistedTools(
                 ? agentText
                 : formatReadAttachmentText(first);
             if (first.kind === "image" || mime.startsWith("image/")) {
+              const image = (text: string) =>
+                typeof first.data === "string"
+                  ? { type: "image", data: first.data, mimeType: mime, note: text }
+                  : text;
               if (typeof first.data === "string" && modelSupportsImages(extCtx)) {
-                return contentResult(
-                  [
-                    { type: "text", text: note },
-                    { type: "image", data: first.data, mimeType: mime },
-                  ],
-                  response,
+                return withStructuredContent(
+                  contentResult(
+                    [
+                      { type: "text", text: note },
+                      { type: "image", data: first.data, mimeType: mime },
+                    ],
+                    response,
+                  ),
+                  image(note),
                 );
               }
-              return textResult(`${note}\n${NON_VISION_IMAGE_NOTE}`, response);
+              const text = `${note}\n${NON_VISION_IMAGE_NOTE}`;
+              return withStructuredContent(textResult(text, response), image(text));
             }
             if (first.kind === "pdf" || mime === "application/pdf") {
-              return textResult(`${note}\nPDFs aren't supported on the Pi harness yet.`, response);
+              const text = `${note}\nPDFs aren't supported on the Pi harness yet.`;
+              return withStructuredContent(textResult(text, response), text);
             }
-            return textResult(note, response);
+            return withStructuredContent(textResult(note, response), note);
           }
-          return textResult(agentText, response);
+          return withStructuredContent(
+            textResult(agentText, response),
+            typeof rawText === "string" ? rawText : agentText,
+          );
         },
         renderCall(args, theme, context) {
           return renderReadCall(args, theme, context);
@@ -843,10 +892,14 @@ export function registerHoistedTools(
           extCtx,
         );
         if (preflight.success === false) throw toolErrorFromResponse("edit", preflight);
-        for (const target of [
+        const targets = [
           ...stringList(preflight.affected_paths),
           ...stringList(preflight.mv_destinations),
-        ]) {
+        ];
+        if (targets.some(isGithubResourcePath)) {
+          return executeGithubCommentEdit(ctx, extCtx, bridge, rawArgs, sessionId);
+        }
+        for (const target of targets) {
           await assertExternalDirectoryPermission(
             extCtx,
             await resolvePathArg(extCtx.cwd, target),
@@ -917,27 +970,13 @@ export function registerHoistedTools(
                 "edit: GitHub resources support only edits[] find/replace entries with oldString and optional newString",
               );
             }
-            const bridge = bridgeFor(ctx, extCtx.cwd);
-            const rawArgs: Record<string, unknown> = { path: filePathArg, edits };
-            if (!resolveGithubConfig(ctx.config).write) {
-              throw githubWriteDisabledError();
-            }
-            const preview = await callToolCall(bridge, "edit", rawArgs, extCtx, { preview: true });
-            if (preview.success === false) throw toolErrorFromResponse("edit", preview);
-            const body =
-              typeof preview.preview_diff === "string" ? preview.preview_diff : preview.text;
-            if (!extCtx.hasUI || typeof extCtx.ui?.confirm !== "function") {
-              throw new Error(
-                "Permission denied: editing a GitHub comment requires an interactive UI.",
-              );
-            }
-            const approved = await extCtx.ui.confirm("Edit GitHub comment?", body, {
-              signal: extCtx.signal,
-            });
-            if (!approved) throw new Error("Permission denied: GitHub comment was not edited.");
-            const response = await callToolCall(bridge, "edit", rawArgs, extCtx);
-            if (response.success === false) throw toolErrorFromResponse("edit", response);
-            return buildMutationResult(response);
+            return executeGithubCommentEdit(
+              ctx,
+              extCtx,
+              bridgeFor(ctx, extCtx.cwd),
+              { path: filePathArg, edits },
+              resolveSessionId(extCtx),
+            );
           }
           if (params.edits !== undefined) validateBatchEdits(params.edits);
           // Resolve ~ and relative paths before the permission check. Pass the
@@ -979,6 +1018,7 @@ export function registerHoistedTools(
         promptSnippet: "Fast regex search across files (trigram-indexed inside the project root)",
         promptGuidelines: [`Prefer ${grepName} over bash-invoked find/rg for in-project searches.`],
         parameters: GrepParams,
+        outputSchema: GREP_OUTPUT_SCHEMA,
         async execute(_toolCallId: string, params: GrepRuntimeParams, _signal, _onUpdate, extCtx) {
           const bridge = bridgeFor(ctx, extCtx.cwd);
           const req: Record<string, unknown> = { pattern: params.pattern };
@@ -1006,7 +1046,10 @@ export function registerHoistedTools(
           if (response.success === false) {
             throw new Error(response.text || response.message || "grep failed");
           }
-          return textResult((response.text as string | undefined) ?? "", response);
+          return withStructuredContent(
+            textResult((response.text as string | undefined) ?? "", response),
+            grepStructuredContent(response),
+          );
         },
       }),
     );

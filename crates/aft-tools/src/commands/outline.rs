@@ -1679,7 +1679,7 @@ fn handle_outline_files_mode(
             .retain(|file| !is_read_excluded(&excluded, Path::new(file)));
         let mut admitted_files = Vec::new();
         for file in std::mem::take(&mut discovery.files) {
-            match ctx.validate_read_path(&req.id, req.session(), Path::new(&file)) {
+            match ctx.validate_discovered_outline_path(&req.id, req.session(), Path::new(&file)) {
                 Ok(_) => admitted_files.push(file),
                 Err(response) if response.data["code"] == "denied_floor" => {
                     skipped_files.push(SkippedFile::new(file, "denied_floor"));
@@ -4894,6 +4894,40 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
             .as_str()
             .unwrap()
             .contains("URLs aren't directories"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn outline_files_mode_omits_symlinks_to_files_outside_the_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        let folder = root.join("src");
+        let outside = temp.path().join("outside.rs");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("public.rs"), "pub fn public() {}\n").unwrap();
+        std::fs::write(&outside, "pub fn outside_secret() {}\n").unwrap();
+        std::os::unix::fs::symlink(outside, folder.join("link.rs")).unwrap();
+        let ctx = crate::test_context(
+            Box::new(TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root),
+                restrict_to_project_root: true,
+                ..Default::default()
+            },
+        );
+        let req: RawRequest = serde_json::from_value(serde_json::json!({
+            "id": "outline-outside-link",
+            "command": "outline",
+            "files": true,
+            "directory": "src"
+        }))
+        .unwrap();
+        let response = handle_outline(&req, &ctx);
+        assert!(response.success, "{response:?}");
+        let files = response.data["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1, "{response:?}");
+        assert_eq!(files[0]["path"], "public.rs");
+        assert!(!response.data.to_string().contains("outside_secret"));
     }
 
     fn navigation_fixture() -> (tempfile::TempDir, Vec<PathBuf>, AppContext) {

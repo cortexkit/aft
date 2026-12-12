@@ -299,7 +299,7 @@ pub fn is_code_bearing_shell_name(key: &str, case_sensitive: bool) -> bool {
     // Product policy explicitly permits PATH changes in shell text: rules
     // name the command as typed, not the copy found through PATH.
     if matches_name(key, "PATH")
-        || matches_any_env_name(key, INERT_SHELL_ENV_NAMES, &[], case_sensitive)
+        || is_inert_shell_env_name(key, case_sensitive)
         || ["NPM_CONFIG_LOGLEVEL", "NPM_CONFIG_FUND"]
             .iter()
             .any(|name| matches_name(key, name))
@@ -313,6 +313,11 @@ pub fn is_code_bearing_shell_name(key: &str, case_sensitive: bool) -> bool {
         || LOWERCASE_CONFIG_PREFIXES
             .iter()
             .any(|prefix| key.starts_with(prefix))
+}
+
+/// Match the explicit inert-name allowlist, without Bash's other exceptions.
+pub fn is_inert_shell_env_name(key: &str, case_sensitive: bool) -> bool {
+    matches_any_env_name(key, INERT_SHELL_ENV_NAMES, &[], case_sensitive)
 }
 
 fn matches_any_env_name(
