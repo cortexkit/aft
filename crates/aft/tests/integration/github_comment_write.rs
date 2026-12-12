@@ -634,6 +634,65 @@ fn hashline_comment_read_previews_and_edits_through_the_governed_shim() {
 }
 
 #[test]
+fn hashline_comment_read_refuses_a_range_past_the_body() {
+    let fixture = Fixture::new(json!({ "read": true }));
+    fixture.set_issue_comment(901, COMMENT_BODY);
+    let mut aft = fixture.spawn_mode(false, true);
+    read_comment_tag(&mut aft);
+
+    let response = hashline_comment_call(
+        &mut aft,
+        "comment-past-body",
+        "read",
+        json!({ "path": COMMENT_ADDRESS, "startLine": 4, "endLine": 4 }),
+        false,
+    );
+    assert_eq!(response["success"], false, "{response:#}");
+    assert_eq!(response["code"], "invalid_range", "{response:#}");
+    assert_eq!(
+        response["message"],
+        "invalid_range: startLine 4 is past the end of the file (3 lines); no lines selected. Use a start line between 1 and 3.",
+        "{response:#}"
+    );
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn hashline_comment_no_change_commits_named_register_without_sending_a_patch() {
+    let fixture = Fixture::new(json!({ "write": true, "read": true }));
+    fixture.set_issue_comment(901, "a\n");
+    let mut aft = fixture.spawn_mode(false, true);
+    let read = hashline_comment_call(
+        &mut aft,
+        "comment-register-read",
+        "read",
+        json!({ "path": COMMENT_ADDRESS }),
+        false,
+    );
+    let tag = read["hashline_tag"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing comment tag: {read:#}"));
+    let round_trip =
+        json!({ "patch": format!("[{COMMENT_ADDRESS}#{tag}]\nCUT 1 @clip\nPUT 0 @clip") });
+    let paste = json!({ "patch": format!("[{COMMENT_ADDRESS}#{tag}]\nPUT >1 @clip") });
+
+    let response =
+        hashline_comment_call(&mut aft, "comment-register-save", "edit", round_trip, false);
+    assert_eq!(response["success"], true, "{response:#}");
+    assert!(
+        !fixture.edit_argv.exists(),
+        "unchanged body reached gh PATCH"
+    );
+
+    let response = hashline_comment_call(&mut aft, "comment-register-paste", "edit", paste, false);
+    assert_eq!(response["success"], true, "{response:#}");
+    let sent: serde_json::Value =
+        serde_json::from_slice(&fs::read(&fixture.edit_stdin).unwrap()).unwrap();
+    assert_eq!(sent, json!({"body": "a\na\n"}));
+    assert!(aft.shutdown().success());
+}
+
+#[test]
 fn hashline_comment_stale_tag_or_changed_ordinal_identity_never_sends_a_patch() {
     let fixture = Fixture::new(json!({ "write": true, "read": true }));
     fixture.set_issue_comment(901, COMMENT_BODY);
