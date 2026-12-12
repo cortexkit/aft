@@ -104,7 +104,8 @@ pub(super) fn relay_holder(entries: &[subc_client_rs::CatalogEntry]) -> Option<S
     entries
         .iter()
         .find(|entry| {
-            entry.module_id == RELAY_MODULE_ID
+            entry.is_running()
+                && entry.module_id == RELAY_MODULE_ID
                 && entry.roles.iter().any(|role| {
                     matches!(
                         role,

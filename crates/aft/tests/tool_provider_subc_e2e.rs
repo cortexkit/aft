@@ -620,6 +620,33 @@ async fn wait_for_scope_owner(project: &Path) {
     diagnostics::phase("scope_owner_ready");
 }
 
+async fn wait_for_aft_ready(consumer: &SubcConsumer) {
+    const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
+    let mut last_state = "no catalog response";
+    let ready = tokio::time::timeout(STARTUP_TIMEOUT, async {
+        loop {
+            let catalog = consumer.catalog_list().await.unwrap_or_else(|error| {
+                panic!("cannot read daemon catalog (last AFT state: {last_state}): {error}");
+            });
+            last_state = match catalog
+                .modules
+                .iter()
+                .find(|module| module.is_running() && module.module_id == "aft")
+            {
+                Some(module) if module.ready => return,
+                Some(_) => "registered but not ready",
+                None => "not registered",
+            };
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert!(
+        ready.is_ok(),
+        "AFT was not ready for routes within {STARTUP_TIMEOUT:?} (last catalog state: {last_state})"
+    );
+}
+
 async fn open(
     consumer: &SubcConsumer,
     project: &Path,
@@ -646,6 +673,9 @@ async fn open_with_harness(
     role_versions: Option<&[(&str, &str)]>,
 ) -> Result<RouteHandle, CallError> {
     wait_for_scope_owner(project).await;
+    // On slow runners AFT can spend the route retry budget copying its debug
+    // executable at startup. Wait for the daemon to report AFT ready first.
+    wait_for_aft_ready(consumer).await;
     let scope = subc_protocol::scope::ScopeSelector::new(
         subc_protocol::Principal::Reserved {
             module_id: "aft-test-scope-owner".into(),
@@ -1424,6 +1454,9 @@ async fn basal_flow_head_read_capture_uses_real_route_open() {
     let head = SubcConsumer::connect(&daemon.connection_file, ConsumerOptions::default())
         .await
         .unwrap();
+    // A cold start can still be warming AFT, and route.open then refuses with
+    // module_warming instead of waiting.
+    wait_for_aft_ready(&head).await;
     let capture: Value = serde_json::from_slice(include_bytes!(
         "fixtures/basal-flow-head-read-v1/request.json"
     ))

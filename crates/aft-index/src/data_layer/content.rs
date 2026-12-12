@@ -64,8 +64,10 @@ use crate::parser::LangId;
 /// exported destructuring binding as a symbol. 26 adds Rust `macro_rules!`
 /// definitions to the outline table. For call resolution, it also records
 /// Rust module scope and types that macro invocations declare without
-/// substituting arguments into the type names.
-pub const EXTRACTOR_VERSION: &str = "ruled-callgraph-v14-resolver-precision+record-26";
+/// substituting arguments into the type names. 27 adds JavaScript and
+/// TypeScript class fields initialized with functions or function-wrapping
+/// calls to the outline table.
+pub const EXTRACTOR_VERSION: &str = "ruled-callgraph-v15-callback-ownership+record-27";
 
 /// The language of a resolver configuration file the call graph reads raw,
 /// or the start of it. A configuration record also holds the TODO markers
@@ -240,6 +242,17 @@ pub fn language_for(path: &str, source: &[u8]) -> Option<String> {
         }
     } else {
         if let Some(language) = super::grammar::downloaded_language(path) {
+            if language == "systemverilog" && crate::parser::downloaded::ambiguous_hdl_path(path) {
+                // Keep inability to load/parse as a candidate so extraction reports
+                // its typed gap; only a completed negative check rejects HDL.
+                let confirmed = parsed_text(source).and_then(|text| {
+                    crate::parser::downloaded::confirm_hdl_source(path, text)
+                        .map_err(join::extraction_error)
+                });
+                if matches!(confirmed, Ok(false)) {
+                    return None;
+                }
+            }
             return Some(language.into());
         }
         match crate::callgraph_extractor::source_language(path) {
@@ -330,8 +343,8 @@ pub fn extract(source: &[u8], language: &str) -> Result<ContentRecord, ManifestJ
 /// same file can be parsed incrementally by [`extract_incremental`].
 #[derive(Clone)]
 pub struct SyntaxTree {
-    tree: tree_sitter::Tree,
-    language: LangId,
+    pub(super) tree: tree_sitter::Tree,
+    pub(super) language: LangId,
 }
 
 fn parsed_text(source: &[u8]) -> Result<&str, ManifestJoinError> {
@@ -781,31 +794,38 @@ pub fn blob_from_record(record: &ContentRecord) -> Result<CallgraphBlob, Manifes
             refs: body
                 .references
                 .iter()
-                .map(|reference| {
-                    Ok(BlobRef {
-                        ordinal: reference.ordinal,
-                        kind: blob_ref_kind(reference.kind),
-                        caller_symbol: reference.caller_symbol.clone(),
-                        short_name: reference.short_name.clone(),
-                        full_ref: reference.full_ref.clone(),
-                        module_path: reference.module_path.clone(),
-                        line: reference.line,
-                        byte_start: offset(reference.byte_start)?,
-                        byte_end: offset(reference.byte_end)?,
-                        path_override: reference.path_override.clone(),
-                        local_name: reference.local_name.clone(),
-                        requested_name: reference.requested_name.clone(),
-                        namespace_alias: reference.namespace_alias.clone(),
-                        wildcard: reference.wildcard,
-                        import_kind: reference.import_kind.clone(),
-                    })
-                })
+                .cloned()
+                .map(blob_reference)
                 .collect::<Result<_, ManifestJoinError>>()?,
         }),
     })
 }
 
-fn symbol(symbol: &BlobSymbol) -> Symbol {
+pub(crate) fn blob_reference(reference: Reference) -> Result<BlobRef, ManifestJoinError> {
+    let offset = |value: u64| {
+        usize::try_from(value)
+            .map_err(|_| ManifestJoinError::InvalidBlob(format!("offset {value} exceeds usize")))
+    };
+    Ok(BlobRef {
+        ordinal: reference.ordinal,
+        kind: blob_ref_kind(reference.kind),
+        caller_symbol: reference.caller_symbol,
+        short_name: reference.short_name,
+        full_ref: reference.full_ref,
+        module_path: reference.module_path,
+        line: reference.line,
+        byte_start: offset(reference.byte_start)?,
+        byte_end: offset(reference.byte_end)?,
+        path_override: reference.path_override,
+        local_name: reference.local_name,
+        requested_name: reference.requested_name,
+        namespace_alias: reference.namespace_alias,
+        wildcard: reference.wildcard,
+        import_kind: reference.import_kind,
+    })
+}
+
+pub(crate) fn symbol(symbol: &BlobSymbol) -> Symbol {
     Symbol {
         is_test: symbol.is_test,
         ordinal: symbol.ordinal,
@@ -942,6 +962,9 @@ fn outline_kind_name(kind: &crate::symbols::SymbolKind) -> &'static str {
         SymbolKind::Heading => "heading",
         SymbolKind::FileSummary => "file_summary",
         SymbolKind::Macro => "macro",
+        SymbolKind::Module => "module",
+        SymbolKind::Package => "package",
+        SymbolKind::Task => "task",
     }
 }
 
@@ -960,6 +983,9 @@ fn outline_kind(name: &str) -> Option<crate::symbols::SymbolKind> {
         "heading" => SymbolKind::Heading,
         "file_summary" => SymbolKind::FileSummary,
         "macro" => SymbolKind::Macro,
+        "module" => SymbolKind::Module,
+        "package" => SymbolKind::Package,
+        "task" => SymbolKind::Task,
         _ => return None,
     })
 }

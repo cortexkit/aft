@@ -27,6 +27,7 @@ const PTY_SETUP_REAP_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 /// The error a PTY launch returns when its task scope could not be created
 /// before the command was released. The command never ran, so the caller
 /// starts it again without a scope.
+#[cfg(target_os = "linux")]
 pub(crate) const PTY_SCOPE_RETRY: &str =
     "task scope creation failed before the command was released";
 
@@ -119,7 +120,7 @@ fn reap_killed_child(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn spawn_pty_for_command(
+pub(super) fn spawn_pty_for_command(
     registry: &super::registry::BgTaskRegistry,
     spawn_plan: &SpawnPlan,
     task_id: &str,
@@ -135,14 +136,18 @@ pub(crate) fn spawn_pty_for_command(
     wake_tx: crossbeam_channel::Sender<()>,
     io_handles: &mut TaskIoHandles,
     spawned_pgid: &mut Option<i32>,
-    memory_monitor: &mut Option<super::memory_limit::Monitor>,
-    publish_memory_policy: &mut dyn FnMut(&super::memory_limit::MemoryPolicy) -> Result<(), String>,
+    #[cfg(unix)] memory_monitor: &mut Option<super::memory_limit::Monitor>,
+    #[cfg(unix)] publish_memory_policy: &mut dyn FnMut(
+        &super::memory_limit::MemoryPolicy,
+    ) -> Result<(), String>,
+    #[cfg(windows)] job: &mut Option<Arc<super::memory_limit::windows::Job>>,
+    #[cfg(windows)] publish_job: &mut dyn FnMut(bool, u32) -> Result<(), String>,
     defer_bootstrap: bool,
     scope: Option<(&super::task_scope::ScopeLaunch, Option<u64>)>,
 ) -> Result<PtyRuntime, String> {
-    let launch_gated = memory_monitor.is_some() || defer_bootstrap || scope.is_some();
     #[cfg(unix)]
     {
+        let launch_gated = memory_monitor.is_some() || defer_bootstrap || scope.is_some();
         let _ = shell_kind;
         let mut args = if let Some(prepared) = spawn_plan.prepared_task() {
             vec![
@@ -246,17 +251,10 @@ pub(crate) fn spawn_pty_for_command(
 
         let candidates = crate::windows_shell::bash_tool_candidates(shell_kind);
         let attempt = crate::windows_shell::spawn_pty_candidates(&candidates, |shell| {
-            let wrapper_body = if launch_gated {
-                shell.memory_gated_wrapper_bytes(user_command, &paths.exit)
-            } else {
-                shell.wrapper_script_bytes(user_command, &paths.exit)
-            };
+            use super::memory_limit::windows::without_job;
+            use super::windows_waiter;
+            use crate::windows_shell::{PtyAttemptError, WindowsShell};
             let wrapper_path = windows_wrapper_path(paths, shell);
-            if let Err(error) = crate::private_storage::write(&wrapper_path, wrapper_body) {
-                return Err(crate::windows_shell::PtyAttemptError::Wrapper(format!(
-                    "write wrapper {wrapper_path:?}: {error}"
-                )));
-            }
 
             let mut wrapper_env;
             let env = match shell.wrapper_environment(user_command) {
@@ -277,64 +275,91 @@ pub(crate) fn spawn_pty_for_command(
                 .into_iter()
                 .map(OsString::from)
                 .collect();
-            let mut waiter_environment = None;
-            let mut memory_file_gate = shell.uses_memory_file_gate();
-            let (program, args) = if matches!(
-                shell,
-                crate::windows_shell::WindowsShell::Pwsh
-                    | crate::windows_shell::WindowsShell::Powershell
-            ) {
-                super::windows_waiter::wrap(
-                    std::ffi::OsStr::new(shell.binary().as_ref()),
+            let powershell = matches!(shell, WindowsShell::Pwsh | WindowsShell::Powershell);
+            let posix = matches!(shell, WindowsShell::Posix(_));
+            let program = shell.binary();
+            let overlong_environment = if powershell || (posix && job.is_some()) {
+                windows_waiter::exceeds_environment_limit(
+                    spawn_plan,
+                    std::ffi::OsStr::new(program.as_ref()),
+                    &args,
+                    paths,
+                    workdir,
+                    env,
+                )
+                .map_err(PtyAttemptError::Spawn)?
+            } else {
+                false
+            };
+            let waiter = if overlong_environment {
+                without_job(
+                    job,
+                    task_id,
+                    "cmd.exe's starter cannot keep an oversized child environment variable",
+                    windows_waiter::STARTER_PATH_REFUSAL,
+                )
+                .map_err(PtyAttemptError::Refused)?;
+                None
+            } else if posix {
+                windows_waiter::posix_for_job(
+                    std::ffi::OsStr::new(program.as_ref()),
+                    &wrapper_path,
+                    paths,
+                    workdir,
+                    env,
+                    true,
+                    job,
+                )
+                .map_err(PtyAttemptError::Refused)?
+            } else if powershell {
+                windows_waiter::wrap(
+                    std::ffi::OsStr::new(program.as_ref()),
                     &args,
                     paths,
                     workdir,
                     env,
                     true,
-                    launch_gated,
+                    job.is_some() || defer_bootstrap,
                 )
-                .map_err(|error| crate::windows_shell::PtyAttemptError::Wrapper(error.to_string()))?
-                .map(|waiter| {
-                    waiter_environment = Some(waiter.environment);
-                    (waiter.program, waiter.args)
-                })
-                .unwrap_or_else(|| (OsString::from(shell.binary().as_ref()), args))
+                .map_err(|error| PtyAttemptError::Wrapper(error.to_string()))?
             } else {
-                (OsString::from(shell.binary().as_ref()), args)
+                None
+            };
+            if powershell && waiter.is_none() {
+                without_job(
+                    job,
+                    task_id,
+                    windows_waiter::POWERSHELL_STARTER_UNAVAILABLE,
+                    windows_waiter::POWERSHELL_STARTER_REFUSAL,
+                )
+                .map_err(PtyAttemptError::Refused)?;
+            }
+            let launch_gated = job.is_some() || defer_bootstrap;
+            let memory_file_gate = powershell && waiter.is_none();
+            let memory_cmd_waiter = waiter.is_some() || matches!(shell, WindowsShell::Cmd);
+            let wrapper = if memory_file_gate {
+                shell.write_direct_wrapper(user_command, &paths.exit, &wrapper_path, launch_gated)
+            } else if launch_gated && waiter.is_none() {
+                crate::private_storage::write(
+                    &wrapper_path,
+                    shell.memory_gated_wrapper_bytes(user_command, &paths.exit),
+                )
+            } else {
+                shell.write_wrapper(user_command, &paths.exit, &wrapper_path)
+            };
+            wrapper.map_err(|error| {
+                PtyAttemptError::Wrapper(format!("write wrapper {wrapper_path:?}: {error}"))
+            })?;
+            let (program, args, waiter_environment) = match waiter {
+                Some(waiter) => (waiter.program, waiter.args, Some(waiter.environment)),
+                None => (OsString::from(shell.binary().as_ref()), args, None),
             };
             let mut waiter_env;
-            let memory_cmd_waiter = waiter_environment.is_some();
             let env = if let Some((key, value)) = waiter_environment {
-                // The job is attached to the cmd root before its stdin gate is
-                // released. PowerShell must not wait on a second file gate.
-                memory_file_gate = false;
-                if launch_gated {
-                    shell
-                        .write_wrapper(user_command, &paths.exit, &wrapper_path)
-                        .map_err(|error| {
-                            crate::windows_shell::PtyAttemptError::Wrapper(error.to_string())
-                        })?;
-                }
                 waiter_env = env.clone();
                 waiter_env.insert(key, value);
                 &waiter_env
             } else {
-                if matches!(
-                    shell,
-                    crate::windows_shell::WindowsShell::Pwsh
-                        | crate::windows_shell::WindowsShell::Powershell
-                ) {
-                    shell
-                        .write_direct_wrapper(
-                            user_command,
-                            &paths.exit,
-                            &wrapper_path,
-                            launch_gated,
-                        )
-                        .map_err(|error| {
-                            crate::windows_shell::PtyAttemptError::Wrapper(error.to_string())
-                        })?;
-                }
                 env
             };
 
@@ -353,13 +378,13 @@ pub(crate) fn spawn_pty_for_command(
                 wake_tx.clone(),
                 io_handles,
                 spawned_pgid,
-                memory_monitor,
-                publish_memory_policy,
+                job,
+                publish_job,
                 defer_bootstrap,
+                launch_gated,
                 memory_file_gate,
                 memory_cmd_waiter,
             )
-            .map_err(crate::windows_shell::PtyAttemptError::Spawn)
         });
         match attempt {
             Ok((runtime, _)) => Ok(runtime),
@@ -390,6 +415,13 @@ fn windows_wrapper_path(
     paths.dir.join(format!("{stem}.{extension}"))
 }
 
+#[cfg(windows)]
+use crate::windows_shell::PtyAttemptError as PtySpawnError;
+#[cfg(unix)]
+type PtySpawnError = String;
+#[cfg(windows)]
+const CMD_PTY_READY_TOKEN: &str = "aft-memory-ready";
+
 #[allow(clippy::too_many_arguments)]
 fn try_spawn_pty(
     #[cfg_attr(windows, allow(unused_variables))] registry: &super::registry::BgTaskRegistry,
@@ -406,14 +438,19 @@ fn try_spawn_pty(
     wake_tx: crossbeam_channel::Sender<()>,
     io_handles: &mut TaskIoHandles,
     spawned_pgid: &mut Option<i32>,
-    memory_monitor: &mut Option<super::memory_limit::Monitor>,
-    publish_memory_policy: &mut dyn FnMut(&super::memory_limit::MemoryPolicy) -> Result<(), String>,
+    #[cfg(unix)] memory_monitor: &mut Option<super::memory_limit::Monitor>,
+    #[cfg(unix)] publish_memory_policy: &mut dyn FnMut(
+        &super::memory_limit::MemoryPolicy,
+    ) -> Result<(), String>,
+    #[cfg(windows)] job: &mut Option<Arc<super::memory_limit::windows::Job>>,
+    #[cfg(windows)] publish_job: &mut dyn FnMut(bool, u32) -> Result<(), String>,
     defer_bootstrap: bool,
     #[cfg(unix)] scope: Option<(&super::task_scope::ScopeLaunch, Option<u64>)>,
     #[cfg(unix)] launch_token: Option<&str>,
+    #[cfg(windows)] launch_gated: bool,
     #[cfg(windows)] memory_file_gate: bool,
     #[cfg(windows)] memory_cmd_waiter: bool,
-) -> Result<PtyRuntime, String> {
+) -> Result<PtyRuntime, PtySpawnError> {
     let (command, profile_handle) = crate::sandbox_spawn::pty_command_for_plan(
         spawn_plan,
         program,
@@ -558,9 +595,17 @@ fn try_spawn_pty(
     )?;
     // Preserve group identity for scratch cleanup even if setup returns no runtime.
     *spawned_pgid = child_pid.map(|pid| pid as i32);
+    #[cfg(unix)]
     if let Some(monitor) = memory_monitor.as_mut() {
         monitor.attach(child_pid.ok_or("memory cap launch PID missing")?)?;
         publish_memory_policy(&monitor.policy)?;
+    }
+    #[cfg(windows)]
+    if launch_gated {
+        let pid = child_pid.ok_or_else(|| "gated Windows PTY has no PID".to_string())?;
+        super::memory_limit::windows::Job::attach_pending(job, task_id, pid)
+            .map_err(PtySpawnError::Refused)?;
+        publish_job(job.is_some(), pid)?;
     }
     let killer = child.child.as_ref().unwrap().clone_killer();
     #[cfg(test)]
@@ -590,20 +635,15 @@ fn try_spawn_pty(
     let input = Arc::new(super::pty_input::PtyInput::blocking(writer));
     let writer = Arc::clone(input.writer());
     let mut bootstrap_release: Option<Box<dyn FnOnce() -> Result<(), String> + Send>> = None;
-    if memory_monitor.is_some() || defer_bootstrap || {
-        #[cfg(unix)]
-        {
-            scope.is_some()
-                || spawn_plan
-                    .prepared_task()
-                    .and_then(|task| task.secret_runtime())
-                    .is_some()
-        }
-        #[cfg(not(unix))]
-        {
-            false
-        }
-    } {
+    #[cfg(unix)]
+    let launch_gated = memory_monitor.is_some()
+        || defer_bootstrap
+        || scope.is_some()
+        || spawn_plan
+            .prepared_task()
+            .and_then(|task| task.secret_runtime())
+            .is_some();
+    if launch_gated {
         #[cfg(unix)]
         let ready: Vec<u8> = super::pty_launch_gate::release_line(
             launch_token.ok_or("gated PTY launch has no release token")?,
@@ -613,7 +653,7 @@ fn try_spawn_pty(
             Vec::new()
         } else if memory_cmd_waiter {
             // cmd's console SET /P gate needs an Enter key, not a literal LF.
-            b"aft-memory-ready\r".to_vec()
+            format!("{CMD_PTY_READY_TOKEN}\r").into_bytes()
         } else {
             b"aft-memory-ready\n".to_vec()
         };
@@ -641,7 +681,7 @@ fn try_spawn_pty(
             // Stop the child before dropping the writer: its closing newline
             // could otherwise complete the release line.
             child.kill_and_reap(|| drop((writer, input, reader)));
-            return Err(error);
+            return Err(error.into());
         }
     }
 
@@ -664,8 +704,9 @@ fn try_spawn_pty(
     // The terminal echoes the gate's release token; the reader drops it.
     #[cfg(unix)]
     let release_echo_token = launch_token.map(str::to_owned);
-    #[cfg(not(unix))]
-    let release_echo_token = None;
+    #[cfg(windows)]
+    let release_echo_token =
+        (launch_gated && memory_cmd_waiter).then(|| CMD_PTY_READY_TOKEN.into());
     spawn_reader(
         reader,
         spill,
@@ -880,15 +921,16 @@ pub(crate) fn spawn_reader(
     reader_eof: Arc<AtomicBool>,
     coordinator: Arc<CompletionCoordinator>,
     input: Option<Arc<super::pty_input::PtyInput>>,
-    // The token a gated Unix launch writes to release its start gate. The
-    // terminal echoes it near the start of the output, where it is removed.
+    // The token written to release the gate on the terminal. The capture
+    // omits its echo and, for the Windows cmd gate, its console startup.
     release_echo_token: Option<String>,
 ) -> io::Result<()> {
     #[cfg(unix)]
     let mut release_echo =
         release_echo_token.map(|token| super::pty_launch_gate::ReleaseEchoFilter::new(&token));
-    #[cfg(not(unix))]
-    let _ = release_echo_token;
+    #[cfg(windows)]
+    let mut release_echo =
+        release_echo_token.map(|token| super::windows_pty_startup::StartupFilter::new(&token));
     super::worker_thread::spawn(super::worker_thread::Worker::PtyReader, move || {
         let result = (|| -> io::Result<()> {
             let mut buf = [0_u8; 8192];
@@ -903,7 +945,6 @@ pub(crate) fn spawn_reader(
                     Ok(0) => {
                         // Bytes held back as a possible release echo are
                         // output after all.
-                        #[cfg(unix)]
                         if let Some(held) = release_echo.as_mut().map(|echo| echo.finish()) {
                             if capture_error.is_none() && !held.is_empty() {
                                 if let Err(error) =
@@ -916,13 +957,10 @@ pub(crate) fn spawn_reader(
                         break;
                     }
                     Ok(n) => {
-                        #[cfg(unix)]
                         let captured = match release_echo.as_mut() {
                             Some(echo) => echo.filter(&buf[..n]),
                             None => std::borrow::Cow::Borrowed(&buf[..n]),
                         };
-                        #[cfg(not(unix))]
-                        let captured = &buf[..n];
                         #[cfg(test)]
                         if capture_error.is_none()
                             && pty_fault_injected_for_test(

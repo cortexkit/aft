@@ -159,12 +159,8 @@ function notifyRestrictBlocked(ctx: PluginContext, context: ToolContext, target:
 }
 
 /** Agent-facing denial returned when restrict_to_project_root blocks a path. */
-function restrictDenialMessage(target: string): string {
-  return (
-    `Blocked: '${target}' is outside the project root and restrict_to_project_root is enabled ` +
-    "(AFT full isolation). Not overridable per-call; set restrict_to_project_root: false in " +
-    "aft.jsonc to allow external paths."
-  );
+function restrictDenialMessage(): string {
+  return "The path is outside the allowed project. Use a project path, or ask the person to allow access outside the project. This call cannot override the restriction.";
 }
 
 /**
@@ -497,7 +493,7 @@ export async function assertExternalDirectoryPermission(
       return undefined;
     }
     notifyRestrictBlocked(ctx, context, absoluteTarget);
-    return restrictDenialMessage(absoluteTarget);
+    return restrictDenialMessage();
   }
 
   return undefined;
@@ -714,7 +710,7 @@ export async function assertAftSearchExternalPermission(
     notifyRestrictBlocked(ctx, context, externalRoot);
     return {
       kind: "feedback",
-      message: restrictDenialMessage(externalRoot),
+      message: restrictDenialMessage(),
       permission: "aft_search_external",
       root: externalRoot,
     };

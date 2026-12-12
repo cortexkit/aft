@@ -188,11 +188,11 @@ Plain Pi only: ask before an AFT tool reaches a path outside the project. On (de
 
 ## sandbox
 
-When AFT verifies that a shell command came from an Alfonso worker, the default sandbox profile is `relaxed`. Other sessions default to `off`. Untrusted routes always use `strict`.
+Verified Alfonso worker shells default to `standard`. Other sessions default to `off`. Untrusted routes always use `strict`.
 
 ## sandbox.profile
 
-User-selected sandbox profiles by role. Projects may only select a stricter profile (off < relaxed < strict).
+User-selected sandbox profiles by role. Projects may only select a stricter profile (`off` < `credentials` < `standard` < `strict`). The old `relaxed` value is treated as `standard`.
 
 ## sandbox.write_allow
 
@@ -362,9 +362,13 @@ Model identifier passed to the backend. Omit it to use Synapse's default embeddi
 
 Base URL of the backend API endpoint. Required for openai_compatible. Default for ollama: http://localhost:11434.
 
+## semantic.api_key
+
+Name the CortexKit vault credential for the embedding provider using a `{vault:<credential id>}` reference. User config only; requires the CortexKit stack. Do not paste the key itself.
+
 ## semantic.api_key_env
 
-Environment variable name containing the API key (e.g. 'OPENAI_API_KEY'). Project-scoped configs cannot set this field — only user-scoped configs can.
+Environment variable name containing the API key (e.g. 'OPENAI_API_KEY'). Standalone mode only. Project-scoped configs cannot set this field — only user-scoped configs can.
 
 ## semantic.timeout_ms
 
@@ -406,9 +410,13 @@ Reranker model. For onnx: bge-reranker-base (default), bge-reranker-v2-m3, jina-
 
 Base URL of the remote rerank endpoint; AFT appends /rerank. Prefix with tei+ for a TEI server. User config only.
 
+## search.rerank.api_key
+
+Name the CortexKit vault credential for the remote reranking server using a `{vault:<credential id>}` reference. User config only; requires the CortexKit stack. Do not paste the key itself.
+
 ## search.rerank.api_key_env
 
-Environment variable holding the remote rerank endpoint's API key. User config only.
+Environment variable holding the remote rerank endpoint's API key. Standalone mode only. User config only.
 
 ## search.rerank.top_n
 

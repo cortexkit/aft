@@ -147,9 +147,6 @@ fn stamp(owner: &str, epoch: u64) -> subc_protocol::scope::ScopeStamp {
     )
 }
 fn sleep_command(seconds: u64) -> String {
-    #[cfg(windows)]
-    return format!("Start-Sleep -Seconds {seconds}");
-    #[cfg(not(windows))]
     format!("sleep {seconds}")
 }
 
@@ -561,7 +558,7 @@ impl Daemon {
         assert_eq!(
             body(&reply),
             json!({
-                "content":[{"type":"text","text":"sandbox profile strict is not enforced on Windows; select sandbox.profile off or run on macOS/Linux"}],
+                "content":[{"type":"text","text":"This sandbox cannot run on Windows. Use a Linux or macOS runner, or ask the person to authorize another environment."}],
                 "isError":true
             })
         );
@@ -706,9 +703,6 @@ fn gated_shell(root: &Path, key: Option<&str>) -> Value {
         .display()
         .to_string()
         .replace('\\', "/");
-    #[cfg(windows)]
-    let command = crate::test_helpers::test_gate::powershell_gate(&release, 50);
-    #[cfg(not(windows))]
     let command = crate::test_helpers::test_gate::gate(
         &format!("'{}'", release.replace('\'', "'\\''")),
         "sleep 0.05",
@@ -969,12 +963,8 @@ async fn first_party_worker_bash_runs_with_default_relaxed_and_reports_unenforce
         assert!(output.contains("relaxed-worker-ran"), "{output}");
         assert!(
             output.contains(
-                "profile=relaxed unenforced=[all filesystem read/write denies,operator gh fence: unenforced]"
+                "Windows cannot enforce the requested shell protections here, so this command ran with the user's full rights. Use an environment that can enforce them, or ask the person how to proceed."
             ),
-            "{output}"
-        );
-        assert!(
-            output.contains("command runs with full user rights"),
             "{output}"
         );
     }
@@ -1361,15 +1351,13 @@ async fn restart_recovers_stamped_task_and_polls_only_after_interval() {
         daemon.assert_windows_strict_refusal(1, call).await;
         return;
     }
-    #[cfg(windows)]
-    let signal = format!(
-        "Set-Content -LiteralPath '{}' -Value ready",
-        marker.display().to_string().replace('\'', "''")
-    );
-    #[cfg(not(windows))]
     let signal = format!(
         "printf ready > '{}'",
-        marker.display().to_string().replace('\'', "'\\''")
+        marker
+            .display()
+            .to_string()
+            .replace('\\', "/")
+            .replace('\'', "'\\''")
     );
     call["arguments"]["command"] = json!(format!(
         "{signal}; {}",

@@ -455,45 +455,7 @@ async fn exec_remote_bash_background_slots_are_shared_with_local_tasks() {
     assert_eq!(done.info.status, BgTaskStatus::Killed);
 }
 
-#[tokio::test]
-async fn exec_remote_bash_refusal_runs_local_with_disclosure() {
-    for (script, reason) in [
-        (Script::Refused, "future_refusal"),
-        (Script::KnownRefused, "unreachable"),
-        (Script::WorkspaceSetupRefused, "workspace_setup_failed"),
-    ] {
-        let daemon = daemon(script, "exec-remote/v1").await;
-        let dir = tempfile::tempdir().unwrap();
-        let registry = registry();
-        let task = start(&registry, dir.path(), daemon.connection.clone());
-        let done = terminal(&registry, &task).await;
-        assert_eq!(done.exit_code, Some(0));
-        assert!(
-            done.output_preview.contains("local-proof"),
-            "{}",
-            done.output_preview
-        );
-        assert_eq!(
-            done.output_preview.lines().next(),
-            Some(
-                format!(
-                    "ran locally on {}: remote refused: {reason}",
-                    local_os_name()
-                )
-                .as_str()
-            ),
-            "{}",
-            done.output_preview
-        );
-        let log = daemon.log.lock().unwrap();
-        let request = log.iter().find(|(_, b)| b["method"] == "exec.run").unwrap();
-        assert_eq!(
-            request.1["params"]["env"]["BUILD_REMOTE_ENV_TEST"],
-            "environment-proof"
-        );
-        assert_eq!(request.1["params"]["cwd"], dir.path().display().to_string());
-    }
-}
+include!("remote_refusal_tests.rs");
 
 #[tokio::test]
 async fn memory_limit_replayed_fallback_keeps_saved_cap() {
@@ -6229,10 +6191,7 @@ fn round_snapshot(
         ("claims".into(), addr(saved_remote_task_claims())),
         ("task.state".into(), addr(&task.state)),
         ("task.notice_registry".into(), addr(&task.notice_registry)),
-        (
-            "task.routed".into(),
-            addr(&task.terminal_notification_routed),
-        ),
+        ("task.routed".into(), addr(&task.terminal_notification)),
         ("task.terminal_render".into(), addr(&task.terminal_render)),
         ("task.terminal_at".into(), addr(&task.terminal_at)),
         (
@@ -6284,7 +6243,7 @@ fn round_snapshot(
         ("claims", held(saved_remote_task_claims())),
         ("task.state", held(&task.state)),
         ("task.notice_registry", held(&task.notice_registry)),
-        ("task.routed", held(&task.terminal_notification_routed)),
+        ("task.routed", held(&task.terminal_notification)),
         ("task.terminal_render", held(&task.terminal_render)),
     ]
     .into_iter()

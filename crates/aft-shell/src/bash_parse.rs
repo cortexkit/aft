@@ -266,6 +266,58 @@ pub(crate) fn decode_literal_prefix(input: &str) -> String {
     tokenize_literal_word(input, true, true, true).map_or_else(String::new, |(word, _)| word)
 }
 
+/// `word` with each ANSI-C quoted part (`$'…'`) replaced by a single-quoted
+/// spelling of the text bash makes of it, so quote removal can read the word
+/// as a literal. `$'…'` is quoting, not an expansion: `$'\x2e\x2e'` is the
+/// literal `..`. Inside double quotes `$'` is plain text and is kept. `None`
+/// when a part uses an escape whose result isn't modelled (`\c`, `\u`, a
+/// NUL) or is never closed.
+pub(crate) fn requote_ansi_c(word: &str) -> Option<String> {
+    let mut out = String::with_capacity(word.len());
+    let mut quote = Quote::None;
+    let mut chars = word.char_indices().peekable();
+    while let Some((_, ch)) = chars.next() {
+        match quote {
+            Quote::Single => {
+                out.push(ch);
+                if ch == '\'' {
+                    quote = Quote::None;
+                }
+            }
+            Quote::Double => {
+                out.push(ch);
+                match ch {
+                    '"' => quote = Quote::None,
+                    '\\' => out.extend(chars.next().map(|(_, next)| next)),
+                    _ => {}
+                }
+            }
+            Quote::None => match ch {
+                '$' if chars.next_if(|&(_, next)| next == '\'').is_some() => {
+                    let (decoded, _) = ansi_c_quote(&mut chars)?;
+                    out.push('\'');
+                    out.push_str(&decoded.replace('\'', "'\\''"));
+                    out.push('\'');
+                }
+                '\\' => {
+                    out.push(ch);
+                    out.extend(chars.next().map(|(_, next)| next));
+                }
+                '\'' => {
+                    out.push(ch);
+                    quote = Quote::Single;
+                }
+                '"' => {
+                    out.push(ch);
+                    quote = Quote::Double;
+                }
+                _ => out.push(ch),
+            },
+        }
+    }
+    Some(out)
+}
+
 fn tokenize_literal_word(
     input: &str,
     top_level: bool,

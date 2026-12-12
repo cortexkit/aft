@@ -4,8 +4,13 @@ import { afterEach, beforeAll, describe, expect, mock, test } from "bun:test";
 import { statSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join } from "node:path";
-import { type BinaryBridge, type BridgeOptions, BridgePool } from "@cortexkit/aft-bridge";
+import { delimiter, dirname, isAbsolute, join } from "node:path";
+import {
+  type BinaryBridge,
+  type BridgeOptions,
+  BridgePool,
+  WORKER_SESSION_FIELD,
+} from "@cortexkit/aft-bridge";
 import type { ToolContext } from "@opencode-ai/plugin";
 import { Effect } from "effect";
 import { withEnv } from "../../../../aft-bridge/src/__tests__/test-utils/env-guard.js";
@@ -34,7 +39,7 @@ const maybeDescribe = describe.skipIf(!initialBinary.binaryPath);
 
 // Every test here starts a real AFT binary and a real shell. On a loaded
 // Windows runner the first test pays cold start: the binary load, its
-// antivirus scan and PowerShell's first launch together can exceed bun's 5 s
+// antivirus scan and the shell's first launch together can exceed bun's 5 s
 // default. This is a positive wait for work to finish, so it can be generous.
 const E2E_TEST_TIMEOUT_MS = 30_000;
 
@@ -44,15 +49,12 @@ const E2E_TEST_TIMEOUT_MS = 30_000;
 // behavior under test; saved bash artifacts retain their original bytes.
 const IS_WINDOWS = process.platform === "win32";
 const eol = (text: string): string => text.replace(/\r\n/g, "\n");
-const WAIT_DETACH_COMMAND = IS_WINDOWS
-  ? "Start-Sleep -Milliseconds 1500; Write-Output detached"
-  : "sleep 1.5 && echo detached";
+const WAIT_DETACH_COMMAND = "sleep 1.5 && echo detached";
 
 // Tests that assert Unix-shell output SEMANTICS — exact raw byte equality,
 // POSIX `pwd` path shape, or `cat`/`grep` rewrite output over forward-slash
-// paths — are not this job's contract on Windows. AFT's hoisted bash uses
-// backslash Windows paths and PowerShell, and the rewrite scenarios are already
-// documented as Unix-only (see crates/aft/tests/integration/bash_rewrite_test.rs).
+// paths — are not this job's contract on Windows. The Windows rewrite scenarios
+// are separate from the POSIX fixtures in crates/aft/tests/integration/bash_rewrite_test.rs.
 // Linux + macOS cover these shell semantics; Windows native E2E covers real
 // Windows product integration. This Windows Bun job's contract is the bash
 // PERMISSION FLOW, which is platform-relevant and kept blocking below.
@@ -60,8 +62,7 @@ const skipOnWindows = IS_WINDOWS ? test.skip : test;
 
 function readableBashBridgeOptions(): BridgeOptions {
   if (!IS_WINDOWS) return {};
-  // Windows normally prefers PowerShell. These tests need the Bash grammar
-  // so that the permission request names the commands it would run.
+  // Pin Bash grammar so permission requests are independent of the test host's $SHELL.
   // Git's executable can be in cmd/ or ucrt64/bin/. Walk up from Git's exec
   // path so either layout leads to the installation's bin/bash.exe.
   const git = Bun.spawnSync(["git", "--exec-path"]);
@@ -90,7 +91,15 @@ interface BashResult {
 interface RuntimeOptions {
   ask?: ToolContext["ask"];
   directory?: string;
+  sessionID?: string;
   worktree?: string;
+}
+
+interface BashBridgeCall {
+  command: string;
+  params: Record<string, unknown>;
+  transportTimeoutMs: number | undefined;
+  reply?: Record<string, unknown>;
 }
 
 maybeDescribe("e2e bash command (OpenCode adapter + bridge + Rust)", () => {
@@ -146,7 +155,7 @@ maybeDescribe("e2e bash command (OpenCode adapter + bridge + Rust)", () => {
         ...configOverrides,
       }),
     );
-    const bridgeCalls: Array<{ command: string; params: Record<string, unknown> }> = [];
+    const bridgeCalls: BashBridgeCall[] = [];
     const patchedBridges = new WeakSet<BinaryBridge>();
     const originalGetBridge = pool.getBridge.bind(pool);
     (pool as { getBridge: (projectRoot: string) => BinaryBridge }).getBridge = (projectRoot) => {
@@ -154,8 +163,20 @@ maybeDescribe("e2e bash command (OpenCode adapter + bridge + Rust)", () => {
       if (!patchedBridges.has(bridge)) {
         const originalSend = bridge.send.bind(bridge);
         bridge.send = async (command, params = {}, options) => {
-          bridgeCalls.push({ command, params });
-          return await originalSend(command, params, options);
+          const call: BashBridgeCall = {
+            command,
+            params,
+            transportTimeoutMs: options?.transportTimeoutMs,
+          };
+          bridgeCalls.push(call);
+          try {
+            const reply = await originalSend(command, params, options);
+            call.reply = { success: reply.success, code: reply.code, asks: reply.asks };
+            return reply;
+          } catch (error) {
+            call.reply = { error: String(error) };
+            throw error;
+          }
         };
         patchedBridges.add(bridge);
       }
@@ -186,7 +207,7 @@ maybeDescribe("e2e bash command (OpenCode adapter + bridge + Rust)", () => {
   ): Promise<BashResult> {
     let lastMetadata: Record<string, unknown> = {};
     const context = {
-      sessionID: "e2e-session",
+      sessionID: options.sessionID ?? "e2e-session",
       messageID: "e2e-message",
       agent: "e2e-agent",
       directory: options.directory ?? h.tempDir,
@@ -1034,31 +1055,44 @@ maybeDescribe("e2e bash command (OpenCode adapter + bridge + Rust)", () => {
   );
 
   test.skipIf(!IS_WINDOWS)(
-    "PowerShell-backed bash is unreadable under a restrictive Bash policy",
+    "PowerShell-backed bash denies unreadable commands and prompts for readable ones",
     async () => {
+      const started = performance.now();
+      // The watch fixture caches its worker role by session ID, across bridge pools.
+      const sessionID = "e2e-powershell-permission-session";
       if (!Bun.which("pwsh.exe") && !Bun.which("powershell.exe")) {
         throw new Error("This permission fixture requires PowerShell on PATH");
       }
-      // Without a SHELL override, the Windows shell resolver prefers PowerShell to Git Bash.
-      const { h, bash, pool, ctx } = await pluginHarness({}, { childEnv: { SHELL: undefined } });
+      // Hide Git from the child resolver to exercise PowerShell on a host without Git Bash.
+      const pathWithoutGit = (process.env.PATH ?? "")
+        .split(delimiter)
+        .filter(
+          (dir) =>
+            dir &&
+            !["git.exe", "git"].some((git) => statSync(join(dir, git), { throwIfNoEntry: false })),
+        )
+        .join(delimiter);
+      const { h, bash, pool, ctx, bridgeCalls } = await pluginHarness(
+        {},
+        { childEnv: { PATH: pathWithoutGit, SHELL: undefined } },
+      );
+      const agents = mock(async () => ({
+        data: [
+          {
+            name: "e2e-agent",
+            permission: [{ permission: "bash", pattern: "git push*", action: "deny" }],
+          },
+        ],
+      }));
       ctx.client = {
-        session: {
-          get: async () => ({ data: { id: "e2e-session", directory: h.tempDir } }),
-        },
-        app: {
-          agents: async () => ({
-            data: [
-              {
-                name: "e2e-agent",
-                permission: [{ permission: "bash", pattern: "git push*", action: "deny" }],
-              },
-            ],
-          }),
-        },
+        session: { get: async () => ({ data: { id: sessionID, directory: h.tempDir } }) },
+        app: { agents },
       } as unknown as PluginContext["client"];
 
-      const command = "git --git-dir=missing-repository status";
-      const args = { command, description: "Check a missing git repository" };
+      const args = {
+        command: "Invoke-Expression 'Write-Output fixture'",
+        description: "Run PowerShell text as code",
+      };
       const response = await pool.getBridge(h.tempDir).send("bash", {
         ...args,
         permissions_requested: true,
@@ -1070,10 +1104,70 @@ maybeDescribe("e2e bash command (OpenCode adapter + bridge + Rust)", () => {
 
       // The OpenCode 1 adapter must not let an unreadable wildcard bypass the deny rule.
       const ask = mockAsk();
-      await expect(callPluginBash(bash, h, args, { ask })).rejects.toThrow(
-        "permission_denied: bash",
+      const adapterStart = bridgeCalls.length;
+      const diagnostics = setTimeout(
+        () => {
+          console.error(
+            "PowerShell permission adapter still pending:",
+            JSON.stringify({
+              sessionID,
+              scannerAsks: response.asks,
+              expectedRoute: "OpenCode 1 policy denial before ctx.ask; no daemon consent route",
+              agentPolicyReads: agents.mock.calls.length,
+              hostAsks: ask.mock.calls.map(([request]) => request),
+              bridgeCalls: bridgeCalls.slice(adapterStart).map((call) => ({
+                ...call,
+                role: call.params[WORKER_SESSION_FIELD] === true ? "worker" : "primary",
+                reply: call.reply ?? "pending",
+              })),
+            }),
+          );
+        },
+        Math.max(0, E2E_TEST_TIMEOUT_MS - (performance.now() - started) - 2_000),
       );
+      let denied: unknown;
+      try {
+        // Wait for the bridge I/O before asserting. Bun's pending promise matcher
+        // can re-enter the Windows event loop and miss the child's stdout reply.
+        await callPluginBash(bash, h, args, { ask, sessionID });
+      } catch (error) {
+        denied = error;
+      } finally {
+        clearTimeout(diagnostics);
+      }
+      expect(denied).toBeInstanceOf(Error);
+      expect((denied as Error).message).toContain("permission_denied: bash");
       expect(ask).not.toHaveBeenCalled();
+
+      const gitCommand = "git --git-dir=missing-repository status";
+      const gitArgs = { command: gitCommand, description: "Check a missing git repository" };
+      const gitResponse = await pool.getBridge(h.tempDir).send("bash", {
+        ...gitArgs,
+        permissions_requested: true,
+      });
+      expect(gitResponse).toMatchObject({ success: false, code: "permission_required" });
+      const gitAsk = {
+        patterns: [gitCommand],
+        always: ["git --git-dir=missing-repository *"],
+      };
+      expect(gitResponse.asks).toEqual([{ kind: "bash", ...gitAsk }]);
+
+      // The git push deny rule must not block a prompt for git status. Stop at
+      // the prompt because Git is intentionally absent from the daemon's PATH.
+      const stopAtPrompt = "Stop before launching Git";
+      const askForGit = mock(async (_request: unknown) => {
+        throw new Error(stopAtPrompt);
+      });
+      let stopped: unknown;
+      try {
+        await callPluginBash(bash, h, gitArgs, { ask: askForGit, sessionID });
+      } catch (error) {
+        stopped = error;
+      }
+      expect(stopped).toBeInstanceOf(Error);
+      expect((stopped as Error).message).toContain(stopAtPrompt);
+      expect(askForGit).toHaveBeenCalledTimes(1);
+      expect(askForGit.mock.calls[0][0]).toMatchObject({ permission: "bash", ...gitAsk });
     },
     E2E_TEST_TIMEOUT_MS,
   );

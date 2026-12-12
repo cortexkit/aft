@@ -76,8 +76,6 @@ test("V2 linked-worktree restart recovers missed matches and completions from th
           deliverLoadNotices: () => {},
           migrateConfigLocations: () => [],
           ensureOnnxRuntime: async () => null,
-          startLspAutoInstall: () => null,
-          pushLspPaths: async () => {},
           resolveStorageRoot: () => "/isolated/storage",
           buildConfigureParams: () => ({}),
           resolveVersion: () => "0.0.0-test",

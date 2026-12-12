@@ -1765,6 +1765,79 @@ pub(crate) mod outer {
     }
 
     #[test]
+    fn callable_class_fields_are_methods_in_ts_and_tsx() {
+        let source = r#"export class View {
+  public onResize = throttle(() => 1, 100);
+  private renderScene: (x: number) => number = memoize((x) => x + 1);
+  #handler = useCallback(function () { return 1; }, []);
+  static readonly arrow = () => 1;
+  readonly fn = function () { return 1; };
+  count = 0;
+  static value = initialize();
+  indirect = useCallback(callback, []);
+  uninitialized: number;
+}"#;
+        let tsx = source.replace("(x) => x + 1", "(x) => <span>{x}</span>");
+        for (lang, source) in [(LangId::TypeScript, source), (LangId::Tsx, tsx.as_str())] {
+            let symbols = symbols_from_source(source, lang);
+            assert_callable_class_fields(
+                &symbols,
+                source,
+                &["onResize", "renderScene", "#handler", "arrow", "fn"],
+            );
+        }
+    }
+
+    #[test]
+    fn callable_class_fields_are_methods_in_js_and_jsx() {
+        let source = r#"export class View {
+  onResize = throttle(() => 1, 100);
+  static renderScene = memoize((x) => x + 1);
+  #handler = useCallback(function () { return 1; }, []);
+  arrow = () => 1;
+  fn = function () { return 1; };
+  count = 0;
+  static value = initialize();
+  indirect = useCallback(callback, []);
+  uninitialized;
+}"#;
+        let names = ["onResize", "renderScene", "#handler", "arrow", "fn"];
+        let symbols = symbols_from_source(source, LangId::JavaScript);
+        assert_callable_class_fields(&symbols, source, &names);
+
+        let jsx = source.replace("(x) => x + 1", "(x) => <span>{x}</span>");
+        let symbols = symbols_from_source(&jsx, LangId::JavaScript);
+        assert_callable_class_fields(&symbols, &jsx, &names);
+    }
+
+    fn assert_callable_class_fields(symbols: &[Symbol], source: &str, names: &[&str]) {
+        for (index, &name) in names.iter().enumerate() {
+            let mut matching = symbols.iter().filter(|symbol| symbol.name == name);
+            let field = matching
+                .next()
+                .unwrap_or_else(|| panic!("missing {name}: {symbols:?}"));
+            assert!(matching.next().is_none(), "duplicate {name}: {symbols:?}");
+            assert_eq!(field.kind, SymbolKind::Method, "{name}");
+            assert_eq!(field.parent.as_deref(), Some("View"), "{name}");
+            assert_eq!(field.scope_chain, ["View"], "{name}");
+            assert!(!field.exported, "{name}");
+            assert_eq!(field.range.start_line as usize, index + 1, "{name}");
+            let declaration = source.lines().nth(index + 1).unwrap().trim();
+            assert_eq!(
+                field.signature.as_deref(),
+                Some(declaration.trim_end_matches(';')),
+                "{name}"
+            );
+        }
+        for excluded in ["count", "value", "indirect", "uninitialized"] {
+            assert!(
+                symbols.iter().all(|symbol| symbol.name != excluded),
+                "unexpected {excluded}: {symbols:?}"
+            );
+        }
+    }
+
+    #[test]
     fn ts_extracts_interface_callable_signatures_without_bodies() {
         let symbols = symbols_from_source(
             r#"export interface Shape {

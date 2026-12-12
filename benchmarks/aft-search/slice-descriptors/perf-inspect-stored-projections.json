@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Dead-code inspection reads narrower projections of the same stored call graph. Search routing, candidates, ranking and rendering are unchanged."
+}

@@ -682,6 +682,27 @@ fn exactly_one_capability_declaration_including_warming_is_required() {
     .is_none());
 }
 
+#[test]
+fn catalog_state_gates_display_writer_claimants() {
+    let entries: Vec<subc_client_rs::CatalogEntry> = serde_json::from_value(json!([
+        {"module_id":"stopped-display","state":"stopped","roles":[],"control_ops":[],
+         "capabilities":{"provides":["tool-display/v1"],"requires":[]}},
+        {"module_id":"running-display","state":"running","ready":false,"roles":[],"control_ops":[],
+         "capabilities":{"provides":["tool-display/v1"],"requires":[]}}
+    ]))
+    .unwrap();
+    assert!(declared_display(&entries[..1]).is_none());
+    assert!(
+        crate::late_result_bus::display::display_claimants(&entries[..1])
+            .next()
+            .is_none()
+    );
+    assert_eq!(
+        declared_display(&entries).as_deref(),
+        Some("running-display")
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn symlink_targets_outside_the_project_are_not_project_relative() {
@@ -1688,6 +1709,38 @@ fn a_raced_exit_cannot_replace_the_original_launch_snapshot() {
     assert_eq!(record.body["phase"], "background_started");
     assert_eq!(record.body["outputBytes"], 0);
     assert_eq!(completion.body["outputBytes"], 3);
+}
+
+#[test]
+fn a_handoff_after_exit_publishes_launch_before_completion() {
+    let f = fixture("bash", "display-handoff-after-exit");
+    let _active = enter(Some(&f.key));
+    let mut display = current_task().unwrap();
+    terminal(&f, &mut display, BgTaskStatus::Completed, Some(0));
+    let mut metadata = task();
+    metadata.status = BgTaskStatus::Completed;
+    metadata.exit_code = Some(0);
+    let foreground = terminal_bodies(&metadata, "ok\n", "");
+    let mut handoff = foreground.clone();
+    handoff.facts["taskId"] = json!(metadata.task_id);
+    bash_reply(&mut display, foreground.clone(), false);
+    bash_reply(&mut display, handoff, true);
+    let mut losing_poll = current_task().unwrap();
+    bash_reply(&mut losing_poll, foreground, false);
+    terminal(&f, &mut display, BgTaskStatus::Completed, Some(0));
+    assert!(publications().is_empty());
+
+    reply(&f.key, false, false, None);
+    let writes = publications();
+    assert_eq!(writes.len(), 3);
+    assert_eq!(writes[0].kind, DisplayKind::Record);
+    assert_eq!(writes[0].body["phase"], "background_started");
+    assert_eq!(writes[0].body["taskId"], metadata.task_id);
+    assert!(writes[0].body.get("exitCode").is_none());
+    assert_eq!(writes[2].kind, DisplayKind::Completion);
+    assert_eq!(writes[2].body["phase"], "background_finished");
+    assert_eq!(writes[2].body["taskId"], metadata.task_id);
+    assert_eq!(writes[2].body["exitCode"], 0);
 }
 
 #[test]

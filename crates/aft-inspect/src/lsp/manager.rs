@@ -4,6 +4,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+use aft_base::lsp_install_state::{InstallerSnapshot, InstallerStateHandle};
 use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender, TrySendError};
 use lsp_types::notification::{
     DidChangeWatchedFiles, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument,
@@ -45,7 +46,7 @@ use crate::lsp::roots::ServerKey;
 use crate::lsp::typescript_project::{
     find_project_typescript_package, native_server_misidentified_reason,
     native_server_unavailable_reason, resolve_native_binary, typescript_dependency_declared,
-    unservable_typescript_reason, ProjectTypeScript, NATIVE_SERVER_INFO_NAME,
+    ProjectTypeScript, NATIVE_SERVER_INFO_NAME,
 };
 use crate::lsp::LspError;
 use crate::slog_info;
@@ -99,6 +100,7 @@ mod document_change;
 use document_change::reused_content_matches;
 pub use document_change::PostEditNotification;
 mod capacity;
+pub(super) use capacity::ServerCapacitySlot;
 #[path = "manager/document_close.rs"]
 mod document_close;
 #[path = "manager/document_pull_lifetime.rs"]
@@ -116,12 +118,16 @@ mod rust_compiler_retry;
 mod shared_server_tests;
 mod shutdown;
 mod start_signal;
+mod typescript_sdk;
+use typescript_sdk::typescript_runtime_options;
 mod watched_overflow;
 mod worker_analyzer;
 mod workspace_pulls;
 pub use worker_analyzer::start_applicable_server_unlocked;
 #[doc(hidden)]
-pub use worker_analyzer::{DiagnosticsActivity, DiagnosticsActivityGuard};
+pub use worker_analyzer::{
+    DiagnosticsActivity, DiagnosticsActivityGuard, RustAnalyzerPolicy, RustAnalyzerSession,
+};
 
 use background_document_pulls::{run_background_document_pulls, ClosedDocumentPulls};
 use start_signal::StartSignal;
@@ -1042,7 +1048,7 @@ pub struct LspManager {
     background_pull_inflight: bool,
     background_pull_pauses: usize,
     background_pull_idle_waiters: Vec<Sender<()>>,
-    rust_cargo_disabled_for_worker: Arc<std::sync::atomic::AtomicBool>,
+    rust_worker_policy: Arc<RustAnalyzerPolicy>,
     quiesced: std::sync::atomic::AtomicBool,
     /// Active server instances, keyed by (ServerKind, workspace_root).
     clients: HashMap<ServerKey, LspClient>,
@@ -1079,27 +1085,21 @@ pub struct LspManager {
     next_post_edit_waiter_id: u64,
     /// Optional binary path overrides used by integration tests.
     binary_overrides: HashMap<ServerKind, PathBuf>,
-    /// Last plugin-pushed LSP search paths. `None` keeps direct `LspManager`
-    /// users compatible with the paths supplied on their `Config` argument.
-    pushed_search_paths: Option<Vec<PathBuf>>,
+    installer: InstallerStateHandle,
+    last_install_revision: u64,
+    last_folders_epoch: u64,
     /// Extra env vars merged into every spawned LSP child. Used in tests to
     /// drive the fake server's behavioral variants (`AFT_FAKE_LSP_PULL=1`,
     /// `AFT_FAKE_LSP_WORKSPACE=1`, etc.). Production code does not set this.
     extra_env: HashMap<String, String>,
-    /// Per-(kind,root) cache of start failures. Once a server fails to start
-    /// for a workspace root, later requests report the remembered failure
-    /// instead of starting it again. Without this, every file open or
-    /// didChange retries startup and logs a fresh ERROR — visible as
-    /// repeated `failed to spawn TypeScript Language Server: Could not find a
-    /// valid TypeScript installation` lines per edit.
+    /// Per-(kind, root) cache of start failures. Later requests report the
+    /// remembered failure instead of retrying and logging an error on every
+    /// file open or edit.
     ///
-    /// A permanent failure (binary not installed, a configuration error the
-    /// server names) is replayed until the search paths or the configuration
-    /// change; see [`Self::clear_failed_spawns`]. A transient one (a handshake
-    /// past its time budget, an unexplained crash) is replayed only until its
-    /// backoff window passes; the next request then starts the server again.
-    /// A server that is slow to start once, such as Eclipse JDTLS indexing a
-    /// large repository, would otherwise stay unavailable until AFT restarts.
+    /// Permanent failures wait for configure or a managed binary change.
+    /// Missing binaries also get another lookup on a change to install status.
+    /// Transient failures are replayed only until their backoff window passes,
+    /// so a slow handshake does not disable a server for the whole session.
     failed_spawns: HashMap<ServerKey, FailedSpawn>,
     /// The backoff that followed the latest transient start failure of each
     /// server and root. Kept across retries so repeated failures wait longer;
@@ -1305,11 +1305,7 @@ pub struct ServerCapacity {
     slots: Vec<Weak<ServerCapacitySlot>>,
     managers: Vec<std::sync::Weak<parking_lot::Mutex<LspManager>>>,
     worker_reap: Weak<()>,
-}
-
-#[derive(Debug, Default)]
-pub(super) struct ServerCapacitySlot {
-    retiring: AtomicBool,
+    last_warning: HashMap<ServerKey, Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1373,6 +1369,10 @@ pub fn format_retry_delay(delay: Duration) -> String {
 
 impl LspManager {
     pub fn new() -> Self {
+        Self::with_installer_state(InstallerStateHandle::default())
+    }
+
+    pub fn with_installer_state(installer: InstallerStateHandle) -> Self {
         let (event_tx, event_rx, ingress_rx) = EventIngress::new();
         let pending_change_slot =
             super::pending_changes::PendingLspChangeQueue::new(event_tx.clone());
@@ -1387,7 +1387,7 @@ impl LspManager {
             #[cfg(test)]
             spawned_hook: None,
             retired_events_dropped: 0,
-            rust_cargo_disabled_for_worker: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            rust_worker_policy: Arc::default(),
             quiesced: std::sync::atomic::AtomicBool::new(false),
             clients: HashMap::new(),
             #[cfg(test)]
@@ -1416,7 +1416,9 @@ impl LspManager {
             post_edit_waiters: HashMap::new(),
             next_post_edit_waiter_id: 0,
             binary_overrides: HashMap::new(),
-            pushed_search_paths: None,
+            installer,
+            last_install_revision: 0,
+            last_folders_epoch: 0,
             extra_env: HashMap::new(),
             failed_spawns: HashMap::new(),
             transient_backoff: HashMap::new(),
@@ -1547,46 +1549,6 @@ impl LspManager {
         });
     }
 
-    /// A root's analyzer is shared by sessions. Once a worker uses the root,
-    /// keep Cargo disabled until the manager is destroyed: a later head request
-    /// must not re-enable compilation underneath an attached worker.
-    pub fn disable_rust_cargo_for_worker(&mut self) {
-        if self
-            .rust_cargo_disabled_for_worker
-            .swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
-            return;
-        }
-        let keys: Vec<_> = self
-            .clients
-            .keys()
-            .filter(|key| key.kind == ServerKind::Rust)
-            .cloned()
-            .collect();
-        for key in keys {
-            // Drop kills the old process group, including any check it started
-            // before the worker arrived. The next request starts a safe instance.
-            self.clients.remove(&key);
-            self.forget_server_state(Some(&key));
-        }
-        self.inspect_rust_checks.clear();
-        self.failed_spawns
-            .retain(|key, _| key.kind != ServerKind::Rust);
-        self.transient_backoff
-            .retain(|key, _| key.kind != ServerKind::Rust);
-    }
-
-    #[doc(hidden)]
-    pub fn rust_worker_policy(&self) -> Arc<std::sync::atomic::AtomicBool> {
-        self.rust_cargo_disabled_for_worker.clone()
-    }
-
-    #[doc(hidden)]
-    pub fn rust_cargo_disabled_for_worker(&self) -> bool {
-        self.rust_cargo_disabled_for_worker
-            .load(std::sync::atomic::Ordering::Acquire)
-    }
-
     /// Remember a failed start of `key` and return the result to report for
     /// it now. A transient failure opens a backoff window during which later
     /// requests replay it instead of starting the server.
@@ -1644,9 +1606,24 @@ impl LspManager {
     /// when the server should be started: nothing failed, or a transient
     /// failure's backoff window has passed.
     fn failure_to_replay(&self, key: &ServerKey) -> Option<ServerAttemptResult> {
+        self.failure_to_replay_at(key, &self.installer.snapshot())
+    }
+
+    fn failure_to_replay_at(
+        &self,
+        key: &ServerKey,
+        installer: &InstallerSnapshot,
+    ) -> Option<ServerAttemptResult> {
         let failed = self.failed_spawns.get(key)?;
         let now = self.retry_clock.now();
-        if failed.retry_at.is_some_and(|retry_at| now >= retry_at) {
+        if installer.folders_epoch > self.last_folders_epoch
+            || (installer.revision > self.last_install_revision
+                && matches!(
+                    failed.result,
+                    ServerAttemptResult::BinaryNotInstalled { .. }
+                ))
+            || failed.retry_at.is_some_and(|retry_at| now >= retry_at)
+        {
             return None;
         }
         Some(failed.reported_result(now))
@@ -1717,16 +1694,19 @@ impl LspManager {
         self.binary_overrides.insert(kind, binary_path);
     }
 
-    /// Replace the plugin-managed binary search paths used by future lazy starts.
-    /// Existing servers stay live; failed starts are forgotten when the paths
-    /// change so a newly installed binary is retried without restarting AFT.
-    pub fn set_search_paths(&mut self, paths: Vec<PathBuf>) -> bool {
-        if self.pushed_search_paths.as_ref() == Some(&paths) {
-            return false;
+    fn refresh_installer_state(&mut self, snapshot: &InstallerSnapshot) {
+        if snapshot.folders_epoch > self.last_folders_epoch {
+            self.clear_failed_spawns();
+            self.last_folders_epoch = snapshot.folders_epoch;
+        } else if snapshot.revision > self.last_install_revision {
+            self.failed_spawns.retain(|_, failure| {
+                !matches!(
+                    failure.result,
+                    ServerAttemptResult::BinaryNotInstalled { .. }
+                )
+            });
         }
-        self.pushed_search_paths = Some(paths);
-        self.clear_failed_spawns();
-        true
+        self.last_install_revision = snapshot.revision;
     }
 
     /// Count currently replayable failed server/root starts without starting a server.
@@ -1777,10 +1757,11 @@ impl LspManager {
         walk: ApplicabilityWalk,
         config: &Config,
     ) -> ApplicableServerSnapshot {
+        let installer = self.installer.snapshot();
         let mut candidates = Vec::new();
         let mut producer_failures = Vec::new();
         for candidate in walk.candidates {
-            if let Some(result) = self.failure_to_replay(&candidate.key) {
+            if let Some(result) = self.failure_to_replay_at(&candidate.key, &installer) {
                 producer_failures.push(ApplicableServerFailure {
                     server_key: candidate.key,
                     result,
@@ -1788,7 +1769,12 @@ impl LspManager {
                 continue;
             }
             if self
-                .resolve_binary(&candidate.definition, &candidate.key.root, config)
+                .resolve_binary(
+                    &candidate.definition,
+                    &candidate.key.root,
+                    config,
+                    &installer.folders,
+                )
                 .is_err()
             {
                 producer_failures.push(ApplicableServerFailure {
@@ -1831,7 +1817,8 @@ impl LspManager {
             .into_values()
             .filter(|(definition, _, _)| !selected_kinds.contains(&definition.kind))
             .filter(|(definition, marker_dir, _)| {
-                self.resolve_binary(definition, marker_dir, config).is_ok()
+                self.resolve_binary(definition, marker_dir, config, &installer.folders)
+                    .is_ok()
             })
             .map(|(definition, _, marker)| NotApplicableServer {
                 server_id: definition.kind.id_str().to_string(),
@@ -2053,75 +2040,6 @@ impl LspManager {
         self.wake_post_edit_waiters();
     }
 
-    /// First step of [`ensure_server_for_file_detailed_unlocked`] for one
-    /// server, under the lock. Mirrors the checks of
-    /// [`Self::ensure_server_for_file_detailed`] (running client, remembered
-    /// failure, orphan reap) and reserves the server when it has to start.
-    fn begin_file_server_start(
-        &mut self,
-        def: &ServerDef,
-        key: &ServerKey,
-        file_path: &Path,
-        config: &Config,
-    ) -> FileServerStart {
-        self.publish_completed_starts();
-        if self.is_quiesced() {
-            return FileServerStart::Failed(ServerAttemptResult::ProjectClosed);
-        }
-        if self.starting.contains_key(key) {
-            return FileServerStart::Wait;
-        }
-        if self.clients.contains_key(key) {
-            return FileServerStart::Running;
-        }
-        if let Some(cached) = self.failure_to_replay(key) {
-            return FileServerStart::Failed(cached);
-        }
-        let slot = match self.make_server_capacity(
-            config.lsp_max_servers,
-            config
-                .lsp_user_max_servers
-                .unwrap_or(config.lsp_max_servers),
-        ) {
-            Ok(slot) => slot,
-            Err(failure) => {
-                return FileServerStart::Failed(self.record_file_start_failure(def, key, failure))
-            }
-        };
-        self.capacity_slots.insert(key.clone(), slot);
-        self.reap_unreferenced_children_for(key);
-        self.log_transient_retry(key);
-        match self.prepare_spawn(def, &key.root, file_path, config) {
-            Ok(mut prepared) => {
-                prepared.capacity_slot = Some(Arc::downgrade(&self.capacity_slots[key]));
-                self.starting.insert(
-                    key.clone(),
-                    StartReservation {
-                        definition: Some(def.clone()),
-                        source_file: Some(file_path.to_path_buf()),
-                        instance: prepared.instance,
-                        deferred_events: Vec::new(),
-                        clients_generation: self.clients_generation,
-                        signal: Arc::new(StartSignal::new(def.teardown)),
-                        notification_versions: HashMap::new(),
-                        pending_notifications: HashSet::new(),
-                        removed_during_replay: HashSet::new(),
-                        replay_pid: None,
-                    },
-                );
-                FileServerStart::Spawn(Box::new(prepared))
-            }
-            Err(error) => {
-                self.capacity_slots.remove(key);
-                FileServerStart::Failed(self.record_file_start_failure(
-                    def,
-                    key,
-                    prepare_failure(error),
-                ))
-            }
-        }
-    }
-
     /// Reserve under mutable manager access, but create the process only on a
     /// startup worker. This method cannot release a caller's MutexGuard over
     /// LspManager, so it must not run the spawn or handshake inline.
@@ -2145,7 +2063,7 @@ impl LspManager {
             FileServerStart::Running => ServerAttemptResult::Ok {
                 server_key: key.clone(),
             },
-            FileServerStart::Failed(result) => result,
+            FileServerStart::Failed(result) | FileServerStart::Retiring { result, .. } => result,
             FileServerStart::Wait => ServerAttemptResult::InProgress {
                 server_key: key.clone(),
             },
@@ -2520,9 +2438,13 @@ impl LspManager {
                 } else {
                     Some(
                         if self.starting.get(key).is_some_and(|r| {
-                            r.signal
+                            let abandoned = r
+                                .signal
                                 .request_deadline_exceeded
-                                .load(std::sync::atomic::Ordering::Acquire)
+                                .load(std::sync::atomic::Ordering::Acquire);
+                            // Do not replay an old failure after the installer advances the
+                            // folder epoch: a working binary or SDK may now be available.
+                            abandoned || r.folders_epoch < self.installer.snapshot().folders_epoch
                         }) {
                             classify_spawn_error(&def.binary, &failure.error)
                         } else {
@@ -2564,18 +2486,20 @@ impl LspManager {
             .collect()
     }
 
-    /// Return whether a navigation request would need to initialize an applicable
-    /// server. Missing binaries, inapplicable root markers, and cached start
-    /// failures not yet due for a retry stay on the synchronous path because
-    /// they cannot incur a handshake wait.
+    /// Defer navigation when it could need to initialize a server. Missing
+    /// binaries, inapplicable roots and cached failures need no handshake.
     pub fn navigation_requires_deferred_execution(
         &self,
         file_path: &Path,
         config: &Config,
     ) -> bool {
+        if self.rust_worker_policy.head_promotion_pending() {
+            return true;
+        }
         let Ok(canonical_path) = canonicalize_for_lsp(file_path) else {
             return false;
         };
+        let installer = self.installer.snapshot();
         servers_for_file(&canonical_path, config)
             .into_iter()
             .filter_map(|definition| {
@@ -2589,8 +2513,10 @@ impl LspManager {
                 if let Some(client) = self.clients.get(&key) {
                     return client.state() != ServerState::Ready;
                 }
-                self.failure_to_replay(&key).is_none()
-                    && self.resolve_binary(&definition, &key.root, config).is_ok()
+                self.failure_to_replay_at(&key, &installer).is_none()
+                    && self
+                        .resolve_binary(&definition, &key.root, config, &installer.folders)
+                        .is_ok()
             })
     }
 
@@ -6523,8 +6449,7 @@ impl LspManager {
             .reap_server_orphans(&key.root, &key.kind, &live_pids);
     }
 
-    /// Gather everything a spawn needs from manager state, so the spawn and
-    /// its `initialize` handshake can run without the manager lock.
+    #[cfg(test)]
     fn prepare_spawn(
         &self,
         def: &ServerDef,
@@ -6532,17 +6457,32 @@ impl LspManager {
         source_file: &Path,
         config: &Config,
     ) -> Result<PreparedSpawn, LspError> {
+        self.prepare_spawn_with_folders(
+            def,
+            root,
+            source_file,
+            config,
+            &self.installer.snapshot().folders,
+        )
+    }
+
+    /// Gather everything a spawn needs from manager state, so the spawn and
+    /// its `initialize` handshake can run without the manager lock.
+    fn prepare_spawn_with_folders(
+        &self,
+        def: &ServerDef,
+        root: &Path,
+        source_file: &Path,
+        config: &Config,
+        folders: &[PathBuf],
+    ) -> Result<PreparedSpawn, LspError> {
         // Configure can start a server while holding the root lifecycle mutex.
         // Read only this atomic here; locking that mutex again would deadlock.
         if self.is_quiesced() {
             return Err(LspError::ProjectClosed);
         }
-        let mut resolution_config = config.clone();
-        if let Some(paths) = &self.pushed_search_paths {
-            resolution_config.lsp_paths_extra.clone_from(paths);
-        }
         let mut initialization_options =
-            initialization_options_for_spawn(def, source_file, root, &resolution_config)?;
+            initialization_options_for_spawn(def, source_file, root, config)?;
         let has_binary_override = self.binary_overrides.contains_key(&def.kind)
             || (matches!(def.kind, ServerKind::TypeScript(_))
                 && self
@@ -6567,7 +6507,7 @@ impl LspManager {
             // that is a Node wrapper script. A missing platform package is a
             // named gap reported before anything is spawned.
             let binary = if has_binary_override {
-                self.resolve_binary(def, root, config)?
+                self.resolve_binary(def, root, config, folders)?
             } else {
                 resolve_native_binary(&project).map_err(|cause| {
                     LspError::ServerNotReady(native_server_unavailable_reason(&project, &cause))
@@ -6581,7 +6521,7 @@ impl LspManager {
             project_typescript = Some(project);
             binary
         } else {
-            self.resolve_binary(def, root, config)?
+            self.resolve_binary(def, root, config, folders)?
         };
         // Explicit binary overrides may wrap their own SDK discovery.
         if matches!(def.kind, ServerKind::TypeScript(_)) && !has_binary_override {
@@ -6596,7 +6536,8 @@ impl LspManager {
                     initialization_options,
                     source_file,
                     root,
-                    &resolution_config,
+                    config,
+                    folders,
                 )?
             };
             initialization_options = Some(options);
@@ -6722,6 +6663,7 @@ impl LspManager {
         def: &ServerDef,
         root: &Path,
         config: &Config,
+        folders: &[PathBuf],
     ) -> Result<PathBuf, LspError> {
         if let Some(path) = self.binary_overrides.get(&def.kind).or_else(|| {
             matches!(def.kind, ServerKind::TypeScript(_))
@@ -6749,19 +6691,11 @@ impl LspManager {
             )));
         }
 
-        let mut pushed_config;
-        let resolution_config = if let Some(paths) = self.pushed_search_paths.as_ref() {
-            pushed_config = config.clone();
-            pushed_config.lsp_paths_extra.clone_from(paths);
-            &pushed_config
-        } else {
-            config
-        };
-        resolve_server_binary(def, Some(root), resolution_config).ok_or_else(|| {
+        resolve_server_binary(def, Some(root), config, folders).ok_or_else(|| {
             let searched = if matches!(def.kind, ServerKind::Python | ServerKind::Ty) {
-                "the workspace virtualenv, node_modules/.bin, lsp_paths_extra, or PATH"
+                "the workspace virtualenv, node_modules/.bin, managed installs, or PATH"
             } else {
-                "node_modules/.bin, lsp_paths_extra, or PATH"
+                "node_modules/.bin, managed installs, or PATH"
             };
             LspError::NotFound(format!(
                 "language server binary '{}' not found in {searched}",
@@ -6794,100 +6728,6 @@ impl Default for LspManager {
     fn default() -> Self {
         Self::new()
     }
-}
-
-fn typescript_runtime_options(
-    configured: Option<serde_json::Value>,
-    source_file: &Path,
-    server_root: &Path,
-    config: &Config,
-) -> Result<(serde_json::Value, String), LspError> {
-    let mut options = configured.unwrap_or_else(|| serde_json::json!({}));
-    if options
-        .pointer("/tsserver/path")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|p| !p.is_empty())
-    {
-        return Ok((
-            options,
-            "TypeScript: explicit tsserver.path override (version managed by configuration)".into(),
-        ));
-    }
-    let boundary = config
-        .project_root
-        .as_deref()
-        .filter(|p| source_file.starts_with(p))
-        .unwrap_or(server_root);
-    let (lib, fallback) = match find_project_typescript_package(source_file, boundary) {
-        // The built-in server is swapped for the native language server before
-        // this point, but an install can change between selection and spawn.
-        // A TypeScript 7+ project must still not be served by the cached 5.x
-        // SDK: its diagnostics would silently follow another compiler's
-        // defaults and accept options TypeScript 7 removed. Leave SDK discovery
-        // to the selected server.
-        Some(project) if project.is_native_compiler() => {
-            return Ok((
-                options,
-                format!(
-                    "TypeScript {}: native compiler at {}, which has no tsserver; AFT cache fallback not used",
-                    project.version,
-                    project.package_dir.display()
-                ),
-            ));
-        }
-        // An unreadable version, or TypeScript 6 or earlier without
-        // tsserver.js: typescript-language-server would fail in initialize,
-        // and serving the project with the cached SDK would report another
-        // compiler's results. Name the installation instead of spawning.
-        Some(project) => {
-            let sdk = project
-                .major()
-                .and_then(|_| project.resolved_tsserver())
-                .ok_or_else(|| LspError::ServerNotReady(unservable_typescript_reason(&project)))?;
-            (sdk.package_dir.join("lib"), false)
-        }
-        None => {
-            let Some(lib) = config
-                .lsp_paths_extra
-                .iter()
-                .filter_map(|bin| bin.parent())
-                .map(|modules| modules.join("typescript").join("lib"))
-                .find(|lib| lib.join("tsserver.js").is_file())
-            else {
-                // typescript-language-server can still find a global or
-                // bundled SDK that AFT does not resolve, so let it try.
-                return Ok((
-                    options,
-                    "TypeScript: server-managed SDK resolution (version not reported by AFT)"
-                        .into(),
-                ));
-            };
-            (lib, true)
-        }
-    };
-    let version = crate::bounded_io::read(&lib.parent().unwrap().join("package.json"), None)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .and_then(|json| {
-            json.get("version")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| "unknown".into());
-    let path = lib.join("tsserver.js");
-    merge_json_override(
-        &mut options,
-        serde_json::json!({"tsserver": {"path": path}}),
-    );
-    let source = if fallback {
-        "AFT cache fallback; not the project's pinned TypeScript"
-    } else {
-        "project installation"
-    };
-    Ok((
-        options,
-        format!("TypeScript {version}: {source} ({})", path.display()),
-    ))
 }
 
 /// When rust-analyzer fails to load a workspace, its `experimental/serverStatus`
@@ -7581,7 +7421,7 @@ struct PreparedSpawn {
     #[cfg(test)]
     spawned_hook: Option<Arc<dyn Fn(u32) + Send + Sync>>,
     instance: ServerInstanceId,
-    rust_worker_policy: Arc<std::sync::atomic::AtomicBool>,
+    rust_worker_policy: Arc<RustAnalyzerPolicy>,
     kind: ServerKind,
     teardown: TeardownMode,
     /// The installable binary name, used in failure reasons.
@@ -7672,10 +7512,7 @@ impl PreparedSpawn {
             None => None,
         };
         let initialize_timeout = initialize_timeout.or_else(|| self.test_initialize_timeout());
-        let worker = self.kind == ServerKind::Rust
-            && self
-                .rust_worker_policy
-                .load(std::sync::atomic::Ordering::Acquire);
+        let worker = self.kind == ServerKind::Rust && self.rust_worker_policy.is_worker();
         if worker {
             disable_rust_cargo_options(&mut self.initialization_options);
         }
@@ -7715,12 +7552,12 @@ impl PreparedSpawn {
                     error: LspError::Io(error),
                 },
             )?;
-        let permit = match self.worker_permit.take() {
-            Some(permit) => Ok(Some(permit)),
-            None if worker => super::client::rust_analyzer_capacity()
+        let permit = match (worker, self.worker_permit.take()) {
+            (true, Some(permit)) => Ok(Some(permit)),
+            (true, None) => super::client::rust_analyzer_capacity()
                 .acquire(&self.worker_admission)
                 .map(Some),
-            None => Ok(None),
+            (false, _) => Ok(None),
         };
         let mut client = match permit.and_then(|permit| {
             LspClient::spawn_with_worker_permit(
@@ -7779,11 +7616,7 @@ impl PreparedSpawn {
         // A worker can arrive while spawn runs without the manager lock.
         // Apply its policy before initialize; finish also rejects an unsafe
         // instance if the policy changed after initialization was sent.
-        if self.kind == ServerKind::Rust
-            && self
-                .rust_worker_policy
-                .load(std::sync::atomic::Ordering::Acquire)
-        {
+        if self.kind == ServerKind::Rust && self.rust_worker_policy.is_worker() {
             if let Err(error) = client.enable_rust_worker_policy(&self.worker_admission) {
                 return Err(SpawnFailure::NotStarted {
                     exit_log_line: format!(
@@ -8031,6 +7864,7 @@ struct StartReservation {
     deferred_events: Vec<ReceivedLspEvent>,
     /// `LspManager::clients_generation` when the start began.
     clients_generation: u64,
+    folders_epoch: u64,
     signal: Arc<StartSignal>,
     /// Keep assigned versions until replay ends, including paths already sent,
     /// so an edit arriving during replay cannot reset the document version.
@@ -8234,6 +8068,10 @@ enum FileServerStart {
     Running,
     /// The server cannot start; report this.
     Failed(ServerAttemptResult),
+    Retiring {
+        result: ServerAttemptResult,
+        releases: capacity::RetiringCapacity,
+    },
     /// Another thread is starting this server; wait for it, then look again.
     Wait,
     /// This thread reserved the server and starts it without the lock.
@@ -8901,7 +8739,7 @@ fn walk_applicable_area_uncached(
     crate::io_accounting::WORK
         .applicability_walks
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    delay_applicability_walk_for_test();
+    delay_applicability_walk_for_test(scope_roots.is_some_and(|roots| !roots.is_empty()));
 
     let walk_roots = match scope_roots.filter(|roots| !roots.is_empty()) {
         // Explicit scope roots can contain symlinked parent components. Resolve
@@ -9023,17 +8861,17 @@ fn is_windows_verbatim(path: &Path) -> bool {
     )
 }
 
-/// Test hook: hold the applicability walk so a test can prove that configure
-/// does not wait for it. Debug builds only. `AFT_TEST_APPLICABILITY_WALK_DELAY_MS`
-/// caps the hold in milliseconds. When `AFT_TEST_APPLICABILITY_WALK_SIGNAL`
-/// names a file, it is written as the hold starts; when
-/// `AFT_TEST_APPLICABILITY_WALK_RELEASE` names a file, the hook waits for it to
-/// appear or until the cap expires.
-fn delay_applicability_walk_for_test() {
+/// Debug-build test hook: `AFT_TEST_APPLICABILITY_WALK_DELAY_MS` holds the walk, `..._SIGNAL` names a
+/// file written as the hold starts, `..._RELEASE` a file that ends it, and `..._SCOPED_ONLY` limits it to
+/// scoped (inspect) walks, ignoring configure's whole-project walk. `_scoped` is unused in release builds.
+fn delay_applicability_walk_for_test(_scoped: bool) {
     #[cfg(debug_assertions)]
     if let Some(delay_ms) = std::env::var("AFT_TEST_APPLICABILITY_WALK_DELAY_MS")
         .ok()
         .and_then(|raw| raw.parse::<u64>().ok())
+        .filter(|_| {
+            _scoped || std::env::var_os("AFT_TEST_APPLICABILITY_WALK_SCOPED_ONLY").is_none()
+        })
     {
         if let Some(signal) = std::env::var_os("AFT_TEST_APPLICABILITY_WALK_SIGNAL") {
             let _ = std::fs::write(signal, b"walking");
@@ -10067,8 +9905,15 @@ mod transient_retry_tests {
 mod diagnostic_capacity_tests {
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
-    use super::{LspManager, INSPECT_CLOSED_DOCUMENTS_CAP};
+    use aft_base::lsp_install_state::InstallerStateWriter;
+
+    use super::{
+        server_key_for_definition, FileServerStart, InstallerSnapshot, InstallerStateHandle,
+        LspManager, ServerAttemptResult, ServerDef, INSPECT_CLOSED_DOCUMENTS_CAP,
+    };
     use crate::config::Config;
     use crate::lsp::registry::ServerKind;
     use crate::lsp::roots::ServerKey;
@@ -10212,46 +10057,141 @@ mod diagnostic_capacity_tests {
         assert_eq!(manager.clear_failed_spawns(), 0);
     }
 
-    #[test]
-    fn pushed_search_paths_make_new_binary_visible_to_stale_config() {
-        let root = tempfile::tempdir().unwrap();
-        let bin_dir = tempfile::tempdir().unwrap();
-        let binary_name = "aft-test-pushed-lsp";
-        let binary = bin_dir.path().join(binary_name);
-        crate::executable_cache::write_executable(&binary, b"#!/bin/sh\nexit 0\n").unwrap();
-
+    fn managed_server_fixture(
+        project: &Path,
+        binary: &str,
+    ) -> (PathBuf, Config, ServerDef, ServerKey) {
+        let project = crate::path_identity::canonicalize_normalized(project);
+        let file = project.join("sample.managedpath");
+        let marker = "managed-root.json";
+        fs::write(project.join(marker), "{}\n").unwrap();
         let config = Config {
-            project_root: Some(root.path().to_path_buf()),
+            project_root: Some(project),
             lsp_servers: vec![crate::config::UserServerDef {
-                id: "pushed-search-path-test".to_string(),
-                extensions: vec!["pushedpath".to_string()],
-                binary: binary_name.to_string(),
+                id: "managed-install-test".to_string(),
+                extensions: vec!["managedpath".to_string()],
+                binary: binary.to_string(),
                 args: Vec::new(),
-                root_markers: Vec::new(),
+                root_markers: vec![marker.into()],
                 env: Default::default(),
                 initialization_options: None,
                 disabled: false,
             }],
             ..Config::default()
         };
-        let file = root.path().join("sample.pushedpath");
         fs::write(&file, "test\n").unwrap();
         let definition = crate::lsp::registry::servers_for_file(&file, &config)
             .into_iter()
-            .find(|definition| definition.kind.id_str() == "pushed-search-path-test")
+            .find(|definition| definition.kind.id_str() == "managed-install-test")
             .unwrap();
-        let mut manager = LspManager::new();
+        let key = server_key_for_definition(&definition, &file, &config).unwrap();
+        (file, config, definition, key)
+    }
 
-        assert!(manager
-            .resolve_binary(&definition, root.path(), &config)
-            .is_err());
-        assert!(manager.set_search_paths(vec![bin_dir.path().to_path_buf()]));
-        assert_eq!(
-            manager
-                .resolve_binary(&definition, root.path(), &config)
-                .unwrap(),
-            binary
-        );
+    #[test]
+    fn installer_revision_retries_missing_binary_without_reconfigure() {
+        let root = tempfile::tempdir().unwrap();
+        let bin_dir = tempfile::tempdir().unwrap();
+        let binary_name = "aft-test-managed-lsp";
+        let binary = bin_dir.path().join(binary_name);
+        let (file, config, definition, key) = managed_server_fixture(root.path(), binary_name);
+        for folder_changed in [false, true] {
+            let writer = InstallerStateWriter::new();
+            let mut fixed = InstallerSnapshot {
+                revision: 1,
+                folders_epoch: 1,
+                folders: vec![bin_dir.path().to_path_buf()],
+                ..InstallerSnapshot::default()
+            };
+            let installer = if folder_changed {
+                writer.handle()
+            } else {
+                InstallerStateHandle::fixed(fixed.clone())
+            };
+            let mut manager = LspManager::with_installer_state(installer);
+            assert!(matches!(
+                manager.begin_file_server_start(&definition, &key, &file, &config),
+                FileServerStart::Failed(ServerAttemptResult::BinaryNotInstalled { .. })
+            ));
+            manager.insert_failed_spawn_for_test();
+            assert!(!manager.navigation_requires_deferred_execution(&file, &config));
+
+            crate::executable_cache::write_executable(&binary, b"#!/bin/sh\nexit 0\n").unwrap();
+            if folder_changed {
+                let mut draft = writer.draft();
+                draft.snapshot.folders = fixed.folders;
+                assert!(writer.publish(draft));
+            } else {
+                assert!(!manager.navigation_requires_deferred_execution(&file, &config));
+                // Fixed handles are immutable; swap in the next snapshot without rebinding the root.
+                fixed.revision += 1;
+                manager.installer = InstallerStateHandle::fixed(fixed);
+            }
+            assert!(manager.navigation_requires_deferred_execution(&file, &config));
+            let FileServerStart::Spawn(prepared) =
+                manager.begin_file_server_start(&definition, &key, &file, &config)
+            else {
+                panic!("the manager should admit a start using the new revision");
+            };
+            assert_eq!(prepared.binary, binary);
+            assert_eq!(manager.failed_spawns.len(), usize::from(!folder_changed));
+            fs::remove_file(&binary).unwrap();
+        }
+    }
+
+    #[test]
+    fn installer_epoch_does_not_cache_failure_from_a_start_prepared_before_publication() {
+        let root = tempfile::tempdir().unwrap();
+        let old = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        let name = "aft-test-late-failure-lsp";
+        let (file, config, definition, key) = managed_server_fixture(root.path(), name);
+        let stale_binary = old.path().join(name);
+        let fresh_binary = new.path().join(name);
+        for binary in [&stale_binary, &fresh_binary] {
+            crate::executable_cache::write_executable(binary, b"#!/bin/sh\nexit 0\n").unwrap();
+        }
+        let writer = InstallerStateWriter::new();
+        let mut draft = writer.draft();
+        draft.snapshot.folders.push(old.path().to_path_buf());
+        assert!(writer.publish(draft));
+
+        let limit = Duration::from_secs(5);
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+        let mut manager = LspManager::with_installer_state(writer.handle());
+        manager.spawn_hook = Some(Arc::new(move || {
+            entered_tx.send(()).unwrap();
+            release_rx.recv_timeout(limit).unwrap();
+        }));
+        assert!(matches!(
+            manager.start_server(&definition, &key, &file, &config),
+            ServerAttemptResult::InProgress { .. }
+        ));
+        entered_rx.recv_timeout(limit).unwrap();
+        let signal = Arc::clone(&manager.starting[&key].signal);
+        assert_eq!(manager.starting[&key].folders_epoch, 1);
+        fs::remove_file(&stale_binary).unwrap();
+        let mut draft = writer.draft();
+        draft.snapshot.folders = vec![new.path().to_path_buf()];
+        assert!(writer.publish(draft));
+        manager.refresh_installer_state(&writer.handle().snapshot());
+        assert_eq!(manager.last_folders_epoch, 2);
+        release_tx.send(()).unwrap();
+        assert!(signal.wait_until(Instant::now() + limit));
+        manager.publish_completed_starts();
+        assert!(matches!(
+            signal.outcome.lock().as_ref(),
+            Some(ServerAttemptResult::SpawnFailed { .. })
+        ));
+        assert!(!manager.failed_spawns.contains_key(&key));
+
+        let FileServerStart::Spawn(prepared) =
+            manager.begin_file_server_start(&definition, &key, &file, &config)
+        else {
+            panic!("a late failure from the old epoch must not stop another attempt");
+        };
+        assert_eq!(prepared.binary, fresh_binary);
     }
 
     #[test]
@@ -10304,6 +10244,7 @@ mod unlocked_start_tests {
                 instance: super::ServerInstanceId::next(),
                 deferred_events: Vec::new(),
                 clients_generation: manager.clients_generation,
+                folders_epoch: 0,
                 signal: Arc::clone(&signal),
             },
         );
@@ -10688,7 +10629,7 @@ mod inspect_path_tests {
                 })
                 .unwrap_or_else(|| panic!("no Biome server for {package}"));
             let resolved = manager
-                .resolve_binary(&candidate.definition, &candidate.key.root, &config)
+                .resolve_binary(&candidate.definition, &candidate.key.root, &config, &[])
                 .expect("package-local Biome resolves");
             assert_eq!(
                 resolved,
@@ -10923,14 +10864,17 @@ exit 1
 
         let config = Config {
             project_root: Some(root.clone()),
-            lsp_paths_extra: vec![tools],
             disabled_lsp: ["biome", "oxlint"]
                 .iter()
                 .map(|id| id.to_string())
                 .collect(),
             ..Config::default()
         };
-        let mut manager = LspManager::new();
+        let mut manager =
+            LspManager::with_installer_state(InstallerStateHandle::fixed(InstallerSnapshot {
+                folders: vec![tools],
+                ..InstallerSnapshot::default()
+            }));
         let snapshot = manager
             .resolve_applicable_servers_for_root(&root, &config)
             .unwrap();
@@ -11001,12 +10945,18 @@ exit 1
         std::fs::write(&file, "const x: number = 'wrong';").unwrap();
         let cache = temp.path().join("cache");
         let lib = sdk(&cache, "5.9.3");
+        let bundled = temp.path().join("bundled");
+        sdk(&bundled, "5.8.3");
+        let folders = [
+            cache.join("node_modules/.bin"),
+            bundled.join("node_modules/.bin"),
+        ];
         let config = Config {
             project_root: Some(project.clone()),
-            lsp_paths_extra: vec![cache.join("node_modules").join(".bin")],
             ..Config::default()
         };
-        let (options, note) = typescript_runtime_options(None, &file, &project, &config).unwrap();
+        let (options, note) =
+            typescript_runtime_options(None, &file, &project, &config, &folders).unwrap();
         assert_eq!(
             options["tsserver"]["path"],
             lib.join("tsserver.js").to_str().unwrap()
@@ -11039,12 +10989,13 @@ exit 1
         let file = project.join("index.ts");
         let cache = temp.path().join("cache");
         sdk(&cache, "5.9.3");
+        let folders = [cache.join("node_modules/.bin")];
         let config = Config {
             project_root: Some(project.clone()),
-            lsp_paths_extra: vec![cache.join("node_modules").join(".bin")],
             ..Config::default()
         };
-        let (options, note) = typescript_runtime_options(None, &file, &project, &config).unwrap();
+        let (options, note) =
+            typescript_runtime_options(None, &file, &project, &config, &folders).unwrap();
         assert!(options.pointer("/tsserver/path").is_none(), "{options}");
         assert!(
             note.starts_with("TypeScript 7.0.2: native compiler at "),
@@ -11060,7 +11011,8 @@ exit 1
             r#"{"name":"typescript","version":"5.9.3"}"#,
         )
         .unwrap();
-        let error = typescript_runtime_options(None, &file, &project, &config).unwrap_err();
+        let error =
+            typescript_runtime_options(None, &file, &project, &config, &folders).unwrap_err();
         let LspError::ServerNotReady(reason) = error else {
             panic!("expected a named gap, got {error}");
         };
@@ -11071,7 +11023,8 @@ exit 1
 
         // An unreadable version is reported as a named gap, never guessed.
         std::fs::write(package_dir.join("package.json"), r#"{"name":"typescript"}"#).unwrap();
-        let error = typescript_runtime_options(None, &file, &project, &config).unwrap_err();
+        let error =
+            typescript_runtime_options(None, &file, &project, &config, &folders).unwrap_err();
         assert!(
             error.to_string().contains("reports version \"unknown\""),
             "{error}"
@@ -11085,21 +11038,28 @@ exit 1
         let local = sdk(&project, "5.8.3");
         let cache = temp.path().join("cache");
         sdk(&cache, "5.9.3");
+        let folders = [cache.join("node_modules/.bin")];
         let file = project.join("index.ts");
         let config = Config {
             project_root: Some(project.clone()),
-            lsp_paths_extra: vec![cache.join("node_modules").join(".bin")],
             ..Config::default()
         };
-        let (options, note) = typescript_runtime_options(None, &file, &project, &config).unwrap();
+        let (options, note) =
+            typescript_runtime_options(None, &file, &project, &config, &folders).unwrap();
         assert_eq!(
             options["tsserver"]["path"],
             local.join("tsserver.js").to_str().unwrap()
         );
         assert!(note.contains("5.8.3: project installation"));
         let configured = serde_json::json!({"tsserver":{"path":"/custom/tsserver.js"},"preferences":{"quotePreference":"single"}});
-        let (options, _) =
-            typescript_runtime_options(Some(configured.clone()), &file, &project, &config).unwrap();
+        let (options, _) = typescript_runtime_options(
+            Some(configured.clone()),
+            &file,
+            &project,
+            &config,
+            &folders,
+        )
+        .unwrap();
         assert_eq!(options, configured);
     }
 
@@ -11116,6 +11076,7 @@ exit 1
             &temp.path().join("index.ts"),
             temp.path(),
             &config,
+            &[],
         )
         .unwrap();
         assert_eq!(options, configured);
@@ -11148,6 +11109,7 @@ exit 1
             &root.join("index.ts"),
             &root,
             &config,
+            &[],
         )
         .unwrap();
         assert_eq!(
@@ -11161,8 +11123,8 @@ exit 1
         );
 
         std::fs::remove_file(sdk.join("lib").join("tsserver.js")).unwrap();
-        let error =
-            typescript_runtime_options(None, &root.join("index.ts"), &root, &config).unwrap_err();
+        let error = typescript_runtime_options(None, &root.join("index.ts"), &root, &config, &[])
+            .unwrap_err();
         assert!(
             error.to_string().contains("TypeScript 6.0.2 at "),
             "{error}"
@@ -11181,13 +11143,14 @@ exit 1
         std::fs::remove_file(lib.join("tsserver.js")).unwrap();
         let cache = temp.path().join("cache");
         sdk(&cache, "5.9.3");
+        let folders = [cache.join("node_modules/.bin")];
         let config = Config {
             project_root: Some(root.clone()),
-            lsp_paths_extra: vec![cache.join("node_modules").join(".bin")],
             ..Config::default()
         };
         let error =
-            typescript_runtime_options(None, &root.join("index.ts"), &root, &config).unwrap_err();
+            typescript_runtime_options(None, &root.join("index.ts"), &root, &config, &folders)
+                .unwrap_err();
         assert!(matches!(error, LspError::ServerNotReady(_)));
         assert!(
             error.to_string().contains("TypeScript 6.0.2 at "),
@@ -11316,7 +11279,7 @@ mod rust_initialization_options_tests {
                 initialization_options_for_spawn(&server, &source, root.path(), &result.config);
             if kind == ServerKind::Rust {
                 let refusal = options.unwrap_err().to_string();
-                assert_eq!(refusal, "server not ready: lsp.servers.rust.initialization_options must contain valid JSON text");
+                assert_eq!(refusal, "server not ready: The startup options for language server rust are invalid. Ask the person to correct them, then retry.");
                 assert!(!refusal.contains("private-canary"));
             } else {
                 assert_eq!(options.unwrap().unwrap()["gofumpt"], true);

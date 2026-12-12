@@ -4,8 +4,8 @@ use cortexkit_role_harness::{
     Harness, HarnessError, KillPoint, KillReport, PointDeclaration, RouteStamp, Trigger,
 };
 use cortexkit_role_tool_provider_conformance::{
-    CallSpec, Capability, Exchange, ObservedFrame, RouteFailure, ScopedPrincipals,
-    ToolProviderSubject, ToolRoute,
+    CallSpec, Capability, CatalogTextOverrideProbe, Exchange, ObservedFrame, RouteFailure,
+    ScopedPrincipals, ToolProviderSubject, ToolRoute,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -38,8 +38,12 @@ use tokio::{
 mod aft_binary;
 #[path = "tool_provider_conformance/legacy_catalog.rs"]
 mod legacy_catalog;
+#[path = "tool_provider_conformance/legacy_text.rs"]
+mod legacy_text;
 #[path = "tool_provider_conformance/stop_session.rs"]
 mod stop_session;
+#[path = "tool_provider_conformance/text_override.rs"]
+mod text_override;
 #[path = "tool_provider_conformance/versions.rs"]
 mod versions;
 #[cfg(feature = "test-hooks")]
@@ -54,8 +58,8 @@ fn legacy_fixtures() -> Value {
     serde_json::from_slice(&std::fs::read(legacy_fixtures_path()).unwrap()).unwrap()
 }
 
-/// PowerShell is optional and `status` is no longer an agent tool. Every
-/// remaining row must still match its archived reply byte for byte.
+/// PowerShell is optional and `status` is no longer an agent tool. Each
+/// remaining row is the archived starting point for the exact reply comparison.
 fn legacy_rows_for_catalog<'a>(
     fixtures: &'a Value,
     preset: &str,
@@ -192,7 +196,21 @@ fn catalog_powershell_fixture_is_discovered_and_marks_execution() {
     let executable = catalog_pwsh_path(root.path());
     let marker = catalog_pwsh_marker(root.path());
     assert!(!marker.exists());
-    let status = Command::new(executable).status().unwrap();
+    // Another test thread can fork while this fixture's write handle is
+    // still open; the child holds it until its own exec, and Linux refuses to
+    // run a file open for writing (ETXTBSY). Retry briefly instead of failing.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        match Command::new(&executable).status() {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            result => break result.unwrap(),
+        }
+    };
     assert_eq!(status.code(), Some(99));
     assert_eq!(std::fs::read(marker).unwrap(), b"invoked");
 }
@@ -278,8 +296,6 @@ fn legacy_probe_key(tool: &str, arguments: &Value) -> String {
     format!("{tool}:{}", serde_json::to_string(arguments).unwrap())
 }
 
-/// Report the differing JSON pointer and bounded expected and actual values;
-/// keep the complete-reply comparison unchanged.
 fn expected_legacy_reply(tool: &str, arguments: &Value, frozen: &Value, project: &Path) -> Value {
     // An unknown inspect section is an argument error, not a phase failure.
     if tool == "inspect" && arguments == &json!({"sections": "__invalid_probe_section__"}) {
@@ -290,9 +306,11 @@ fn expected_legacy_reply(tool: &str, arguments: &Value, frozen: &Value, project:
                 "code": "invalid_request", "message": message, "text": message}
         });
     }
-    expand_legacy_project_paths(frozen.clone(), project)
+    expand_legacy_project_paths(legacy_text::apply(tool, arguments, frozen.clone()), project)
 }
 
+/// Report the differing JSON pointer and bounded expected and actual values;
+/// keep the complete-reply comparison unchanged.
 fn legacy_mismatch_diagnostic(expected: &Value, actual: &Value) -> Option<String> {
     fn difference(
         expected: Option<&Value>,
@@ -447,6 +465,7 @@ struct Subject {
     served_tools: Mutex<Option<BTreeSet<String>>>,
     capture_live_status: bool,
     catalog_powershell: bool,
+    catalog_text_override: bool,
     #[cfg(feature = "test-hooks")]
     yield_probe: Mutex<Option<(PathBuf, bool)>>,
     #[cfg(feature = "test-hooks")]
@@ -470,6 +489,7 @@ impl Subject {
             served_tools: Mutex::new(None),
             capture_live_status: false,
             catalog_powershell: false,
+            catalog_text_override: false,
             #[cfg(feature = "test-hooks")]
             yield_probe: Mutex::new(None),
             #[cfg(feature = "test-hooks")]
@@ -1033,6 +1053,9 @@ impl Harness for Subject {
         if self.catalog_powershell {
             advertise_catalog_powershell(&mut command, root)?;
         }
+        if self.catalog_text_override {
+            text_override::configure(root)?;
+        }
         // The kit compares the complete quick-call terminal replies. Freeze
         // their request IDs just as for the exact tool-result probes.
         let mut response_id_probes = result_probes();
@@ -1480,7 +1503,7 @@ fn assert_approved_scoped_shell_result(frame: &Frame, marker: &Path) {
         assert_eq!(result["isError"], true, "{result}");
         assert_eq!(
             result["content"][0]["text"],
-            "sandbox profile strict is not enforced on Windows; select sandbox.profile off or run on macOS/Linux"
+            "This sandbox cannot run on Windows. Use a Linux or macOS runner, or ask the person to authorize another environment."
         );
         assert!(!marker.exists(), "a refused command must not run");
     } else {
@@ -3636,6 +3659,10 @@ impl ToolProviderSubject for Subject {
         self.versioned.then(versions::fixture)
     }
 
+    fn catalog_text_override_probe(&self) -> Option<CatalogTextOverrideProbe> {
+        self.catalog_text_override.then(text_override::probe)
+    }
+
     /// A preset that serves `bash` declares the held-call, late-result,
     /// cancellation and scope cases; `approval_execution` also needs the kill
     /// hook, which only a `test-timing-hooks` build has. The reader serves no
@@ -4503,8 +4530,9 @@ async fn every_catalog_preset_passes_the_conformance_suite() {
 /// refuses a preset-less tool call on a scoped route. The route adapter
 /// (`Route::adapt_preset`) therefore adds the subject's preset to every
 /// scoped tool call that is not a role operation.
-async fn conformance_inventory(subject: Subject) {
+async fn conformance_inventory(mut subject: Subject) {
     use cortexkit_role_tool_provider_conformance::{CaseOutcome, SuiteVerdict, CASES};
+    subject.catalog_text_override = true;
     let fixtures: Value =
         serde_json::from_str(include_str!("fixtures/tool_provider_conformance.json")).unwrap();
     let build = if cfg!(feature = "test-timing-hooks") {
@@ -4630,6 +4658,8 @@ async fn conformance_inventory(subject: Subject) {
         "catalog_tools_refused",
         "catalog_direct_narrowed",
         "catalog_direct_refused",
+        "catalog_text_override_applied",
+        "catalog_text_override_refused",
         "catalog_schemas_portable",
         "catalog_notice_templates",
     ] {
@@ -4920,7 +4950,10 @@ async fn s1_keyed_authorization_storage_failure_answers_once_and_never_spawns() 
             .await
             .unwrap();
         }
-        let reply = tokio::time::timeout(Duration::from_secs(1), wire.next())
+        // A positive wait: a loaded runner can take seconds to record the
+        // failed authorization. A prompt expiry instead would answer with a
+        // different text, which the assertions below reject.
+        let reply = tokio::time::timeout(Duration::from_secs(30), wire.next())
             .await
             .expect("durable authorization failure must answer before prompt expiry")
             .unwrap();

@@ -411,8 +411,16 @@ fn review_ten_windows_unsupported_shell_commands_are_unreadable() {
             "echo fixture",
         ] {
             let cwd = Path::new(CWD);
-            let asks =
-                scan_in_launch_shell(line, cwd, cwd, None, syntax, ExecutableNames::WINDOWS, None);
+            let asks = scan_in_launch_shell(
+                line,
+                cwd,
+                cwd,
+                None,
+                syntax,
+                ExecutableNames::WINDOWS,
+                None,
+                false,
+            );
             assert!(
                 asks.len() == 1 && asks[0].unreadable,
                 "{candidates:?} {line}: {:?}",
@@ -453,6 +461,7 @@ fn review_ten_windows_git_bash_commands_get_the_bash_scan() {
             syntax,
             ExecutableNames::WINDOWS,
             None,
+            false,
         );
         assert!(
             !asks.iter().any(|ask| ask.unreadable)

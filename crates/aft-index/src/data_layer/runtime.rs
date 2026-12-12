@@ -2203,6 +2203,12 @@ impl DataCheckout {
             && self.work.checkout.last_failure().is_none()
     }
 
+    /// A queued or running first build with a candidate sibling publication.
+    #[doc(hidden)]
+    pub fn may_publish_seeded_view(&self) -> bool {
+        self.first_text_building() && self.work.checkout.has_sibling_seed_candidate()
+    }
+
     /// Runs the checkout's background work on `executor` from now on: the
     /// root's executor installed after the checkout was bound.
     #[doc(hidden)]
@@ -2892,8 +2898,7 @@ impl DataCheckout {
 pub(crate) type StatusListener = Arc<dyn Fn() + Send + Sync>;
 
 impl DataCheckout {
-    /// Sets a test checkout's meaning configuration and requests a fill.
-    #[cfg(feature = "test-support")]
+    /// Applies a live meaning configuration and requests a fill if needed.
     #[doc(hidden)]
     pub fn configure_meaning(&self, config: Option<&crate::config::SemanticBackendConfig>) {
         self.work.meaning.configure(config);
@@ -3898,7 +3903,10 @@ pub(crate) mod tests {
     #[test]
     fn the_next_edit_gets_a_fresh_view_before_a_slow_publication() {
         let fixture = PublicationFixture::new(Duration::from_secs(60), QUIET);
-        *fixture.handle.work.publication_delay.lock() = Duration::from_secs(2);
+        // The publication takes 10 s and the fresh view gets 5 s: a view that
+        // waited behind the publication can't arrive in time, while the
+        // deferred path answers well inside the budget even on a slow runner.
+        *fixture.handle.work.publication_delay.lock() = Duration::from_secs(10);
         fixture.add("threshold", PUBLISH_AT);
         fixture.handle.request_refresh();
         // On the old inline path the publication starts and keeps the flag;
@@ -3909,7 +3917,7 @@ pub(crate) mod tests {
         fixture.add("next_edit", 1);
         assert!(
             matches!(
-                fixture.handle.fresh_view(Duration::from_secs(1)),
+                fixture.handle.fresh_view(Duration::from_secs(5)),
                 Fresh::Ready(_)
             ),
             "the next edit waited behind the previous edit's publication"

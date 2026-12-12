@@ -5,7 +5,7 @@
 //! flat [`Config`]. It intentionally performs no IO; callers supply the already
 //! read config documents.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::de;
@@ -17,11 +17,11 @@ use crate::config::{
     GithubConfig, IdleConfig, IndexConfig, IndexKind, IndexRootConfig, IndexesConfig,
     InspectCategories, InspectConfig, RemoteExecConfig, RerankBackendKind, RerankConfig,
     SandboxConfig, SearchConfig, SemanticBackend, SemanticBackendConfig, UserServerDef,
-    DEFAULT_BASH_WATCH_SYNC_MAX_MS, DEFAULT_BASH_WORKER_WAIT_MAX_MS, DEFAULT_IDLE_ROOT_TTL_MINUTES,
-    DEFAULT_INSPECT_DIAGNOSTICS_TIMEOUT_MS, MAX_BASH_WATCH_SYNC_MAX_MS, MAX_IDLE_ROOT_TTL_MINUTES,
-    MAX_INSPECT_DIAGNOSTICS_TIMEOUT_MS, MAX_SEMANTIC_QUERY_TIMEOUT_MS, MIN_BASH_WATCH_SYNC_MAX_MS,
-    MIN_BASH_WORKER_WAIT_MAX_MS, MIN_IDLE_ROOT_TTL_MINUTES, MIN_INSPECT_DIAGNOSTICS_TIMEOUT_MS,
-    MIN_SEMANTIC_QUERY_TIMEOUT_MS,
+    VaultApiKey, DEFAULT_BASH_WATCH_SYNC_MAX_MS, DEFAULT_BASH_WORKER_WAIT_MAX_MS,
+    DEFAULT_IDLE_ROOT_TTL_MINUTES, DEFAULT_INSPECT_DIAGNOSTICS_TIMEOUT_MS,
+    MAX_BASH_WATCH_SYNC_MAX_MS, MAX_IDLE_ROOT_TTL_MINUTES, MAX_INSPECT_DIAGNOSTICS_TIMEOUT_MS,
+    MAX_SEMANTIC_QUERY_TIMEOUT_MS, MIN_BASH_WATCH_SYNC_MAX_MS, MIN_BASH_WORKER_WAIT_MAX_MS,
+    MIN_IDLE_ROOT_TTL_MINUTES, MIN_INSPECT_DIAGNOSTICS_TIMEOUT_MS, MIN_SEMANTIC_QUERY_TIMEOUT_MS,
 };
 use crate::feature_config;
 use crate::harness::Harness;
@@ -105,6 +105,12 @@ pub struct ResolveResult {
     pub errors: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct RawDev {
+    pub text_overrides: Option<BTreeMap<String, PathBuf>>,
+}
+
 /// Strict raw shape for aft.jsonc. This mirrors the TypeScript Zod schema, not
 /// the flat runtime [`Config`]. Privileged process-state fields are deliberately
 /// absent and therefore rejected by `deny_unknown_fields`.
@@ -120,6 +126,8 @@ pub struct RawAftConfig {
     pub memory: Option<crate::memory_profile::MemoryMode>,
     #[schemars(description = "Set how AFT makes sure its own files reach the disk.")]
     pub durability: Option<RawDurability>,
+    #[schemars(skip)]
+    pub dev: Option<RawDev>,
     #[schemars(description = "Set where AFT keeps its data on this machine.")]
     pub storage: Option<RawStorage>,
     #[serde(rename = "$schema")]
@@ -408,6 +416,10 @@ pub struct RawSemantic {
         description = "Set the base address of the embedding provider's server; OpenAI-compatible providers need one."
     )]
     pub base_url: Option<String>,
+    #[schemars(
+        description = "Name the CortexKit vault credential for the embedding provider using a {vault:<credential id>} reference."
+    )]
+    pub api_key: Option<VaultApiKey>,
     #[serde(default, deserialize_with = "deserialize_opt_trimmed_non_empty_string")]
     #[schemars(
         description = "Name the environment variable that holds the API key for the embedding provider."
@@ -450,6 +462,7 @@ impl RawSemantic {
         self.backend.is_none()
             && self.model.is_none()
             && self.base_url.is_none()
+            && self.api_key.is_none()
             && self.api_key_env.is_none()
             && self.timeout_ms.is_none()
             && self.query_timeout_ms.is_none()
@@ -484,6 +497,10 @@ pub struct RawRerank {
     #[serde(deserialize_with = "deserialize_opt_trimmed_non_empty_string")]
     #[schemars(description = "Set the base address of the remote reranking server.")]
     pub endpoint: Option<String>,
+    #[schemars(
+        description = "Name the CortexKit vault credential for the remote reranking server using a {vault:<credential id>} reference."
+    )]
+    pub api_key: Option<VaultApiKey>,
     #[serde(deserialize_with = "deserialize_opt_trimmed_non_empty_string")]
     #[schemars(
         description = "Name the environment variable that holds the API key for the remote reranking server."
@@ -1026,10 +1043,35 @@ pub fn resolve_config_for_mode(
     resolve_parsed_config_for_harness(tiers.iter().zip(&documents), harness, mode)
 }
 
+/// Setup and cache maintenance do not use providers and can run for either
+/// runtime. Validate credential reference syntax and tier, but not runtime mode.
+#[doc(hidden)]
+pub fn resolve_config_for_maintenance(
+    tiers: &[ConfigTier],
+    harness: Option<&Harness>,
+) -> ResolveResult {
+    let documents: Vec<_> = tiers.iter().map(ParsedConfigDocument::new).collect();
+    resolve_parsed_config(
+        tiers.iter().zip(&documents),
+        harness,
+        ConfigMode::Standalone,
+        false,
+    )
+}
+
 pub(crate) fn resolve_parsed_config_for_harness<'a>(
     tiers: impl Iterator<Item = (&'a ConfigTier, &'a ParsedConfigDocument)> + Clone,
     harness: Option<&Harness>,
     mode: ConfigMode<'_>,
+) -> ResolveResult {
+    resolve_parsed_config(tiers, harness, mode, true)
+}
+
+fn resolve_parsed_config<'a>(
+    tiers: impl Iterator<Item = (&'a ConfigTier, &'a ParsedConfigDocument)> + Clone,
+    harness: Option<&Harness>,
+    mode: ConfigMode<'_>,
+    check_provider_mode: bool,
 ) -> ResolveResult {
     let mut merged = RawAftConfig::default();
     let mut lsp_user_max_servers = 8;
@@ -1176,12 +1218,18 @@ pub(crate) fn resolve_parsed_config_for_harness<'a>(
     }
 
     let mut config = cache_location_checked_config(tiers.clone(), &mut warnings);
-    if let Err(missing) = apply_resolved_config(&merged, &mut config, &mut warnings, mode) {
+    let mut errors = apply_resolved_config(&merged, &mut config, &mut warnings, mode)
+        .err()
+        .unwrap_or_default();
+    if errors.is_empty() && check_provider_mode {
+        errors = provider_key_mode_errors(&config, mode);
+    }
+    if !errors.is_empty() {
         return ResolveResult {
-            config: rejected_cache_config(tiers, config, &missing),
+            config: rejected_cache_config(tiers, config, &errors),
             dropped,
             warnings,
-            errors: missing,
+            errors,
         };
     }
     config.index = resolve_index_config(merged.index.as_ref(), &mut warnings);
@@ -1287,8 +1335,7 @@ fn rejected_cache_config<'a>(
 
 /// Resolve raw config tiers into the core-domain config and RESET it onto an
 /// existing `base`, preserving only `base`'s process-state fields (storage_dir,
-/// harness, lsp_paths_extra, bash_permissions, …). This is the configure-path
-/// entry.
+/// harness, bash_permissions, …). This is the configure-path entry.
 ///
 /// RESET, not overlay: the core-domain config is rebuilt from DEFAULT + the
 /// supplied tiers, so a field absent from the tiers returns to its default —
@@ -1392,9 +1439,6 @@ fn carry_process_state(base: &Config, resolved: &mut Config) {
     resolved.search_index_max_file_size = base.search_index_max_file_size;
     resolved.storage_dir = base.storage_dir.clone();
     resolved.storage_lease = base.storage_lease.clone();
-    resolved.lsp_paths_extra = base.lsp_paths_extra.clone();
-    resolved.lsp_auto_install_binaries = base.lsp_auto_install_binaries.clone();
-    resolved.lsp_inflight_installs = base.lsp_inflight_installs.clone();
 }
 
 /// Log, once per config file and set of retired and removed keys in this
@@ -1480,6 +1524,20 @@ fn parse_tier_document(
     }
     normalize_config_for_harness(&mut map, harness);
 
+    let active_harness = harness.map(Harness::wire_label);
+    let mut key_errors = handle_vault_config_keys(&mut map, tier, dropped);
+    if let Some(block) = active_harness.as_ref().and_then(|label| {
+        map.get_mut("harnesses")?
+            .as_object_mut()?
+            .get_mut(label)?
+            .as_object_mut()
+    }) {
+        key_errors.extend(handle_vault_config_keys(block, tier, dropped));
+    }
+    if !key_errors.is_empty() {
+        return Err(key_errors);
+    }
+
     let security_errors = malformed_security_config_errors(&map, harness);
     if !security_errors.is_empty() {
         return Err(security_errors);
@@ -1517,6 +1575,52 @@ fn parse_tier_document(
         Err(_) => parse_config_partially(map, tier, warnings),
     };
     Ok((raw, translation))
+}
+
+fn handle_vault_config_keys(
+    map: &mut Map<String, Value>,
+    tier: &ConfigTier,
+    dropped: &mut Vec<DroppedKey>,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    check_vault_config_key(
+        "semantic.api_key",
+        map.get_mut("semantic"),
+        tier,
+        dropped,
+        &mut errors,
+    );
+    check_vault_config_key(
+        "search.rerank.api_key",
+        map.get_mut("search")
+            .and_then(|value| value.get_mut("rerank")),
+        tier,
+        dropped,
+        &mut errors,
+    );
+    errors
+}
+
+fn check_vault_config_key(
+    name: &str,
+    block: Option<&mut Value>,
+    tier: &ConfigTier,
+    dropped: &mut Vec<DroppedKey>,
+    errors: &mut Vec<String>,
+) {
+    let Some(block) = block.and_then(Value::as_object_mut) else {
+        return;
+    };
+    if tier.tier != "user" {
+        if block.remove("api_key").is_some() {
+            push_drop(dropped, name, &tier.tier, USER_ONLY_REASON);
+        }
+    } else if block
+        .get("api_key")
+        .is_some_and(|value| value.as_str().and_then(VaultApiKey::parse).is_none())
+    {
+        errors.push(format!("{name}: {}", VaultApiKey::INVALID));
+    }
 }
 
 // Mirror the host-owned lists in packages/aft-bridge/src/config-keys.ts.
@@ -2009,6 +2113,18 @@ fn apply_harness_override(
     match serde_json::from_value::<RawAftConfig>(Value::Object(override_map)) {
         Ok(mut override_config) => {
             if override_config
+                .dev
+                .take()
+                .is_some_and(|dev| dev.text_overrides.is_some())
+            {
+                push_drop(
+                    dropped,
+                    "dev.text_overrides",
+                    &tier.tier,
+                    "catalog overrides are process-wide; only the user-tier base may set them",
+                );
+            }
+            if override_config
                 .durability
                 .take()
                 .is_some_and(|durability| durability.macos_full_sync.is_some())
@@ -2077,6 +2193,9 @@ fn apply_harness_override(
 }
 
 fn merge_trusted_config(base: &mut RawAftConfig, override_config: RawAftConfig) {
+    if let Some(text_overrides) = override_config.dev.and_then(|dev| dev.text_overrides) {
+        base.dev.get_or_insert_with(RawDev::default).text_overrides = Some(text_overrides);
+    }
     if override_config.shell.is_some() {
         base.shell = override_config.shell.clone();
     }
@@ -2317,6 +2436,7 @@ fn resolve_search_config(
             model: rerank.model.clone(),
             endpoint: rerank.endpoint.clone(),
             api_key_env: rerank.api_key_env.clone(),
+            api_key: rerank.api_key.clone(),
             top_n: rerank.top_n,
             timeout_ms: rerank.timeout_ms,
         })
@@ -2516,6 +2636,7 @@ fn merge_semantic_config(
         model: None,
         base_url: None,
         api_key_env: None,
+        api_key: None,
         timeout_ms: None,
         query_timeout_ms: None,
         query_instruction: None,
@@ -3014,6 +3135,13 @@ fn record_resource_loosening(
 
 fn record_project_drops(raw: &RawAftConfig, tier: &str, dropped: &mut Vec<DroppedKey>) {
     if raw
+        .dev
+        .as_ref()
+        .is_some_and(|dev| dev.text_overrides.is_some())
+    {
+        push_drop(dropped, "dev.text_overrides", tier, USER_ONLY_REASON);
+    }
+    if raw
         .shell
         .as_ref()
         .is_some_and(|shell| shell.env_provider.is_some())
@@ -3257,6 +3385,11 @@ fn apply_resolved_config(
     mode: ConfigMode<'_>,
 ) -> Result<(), Vec<String>> {
     config.shell = raw.shell.clone().unwrap_or_default();
+    config.text_overrides = raw
+        .dev
+        .as_ref()
+        .and_then(|dev| dev.text_overrides.clone())
+        .unwrap_or_default();
     if let Some(provider) = &config.shell.env_provider {
         provider.validate().map_err(|error| vec![error])?;
     }
@@ -3350,6 +3483,35 @@ fn apply_resolved_config(
     resolve_lsp_config(raw, config);
     resolve_bash_fields(raw, config, warnings);
     Ok(())
+}
+
+fn provider_key_mode_errors(config: &Config, mode: ConfigMode<'_>) -> Vec<String> {
+    let stack = matches!(mode, ConfigMode::Subc(_));
+    let mut errors = Vec::new();
+    let mut check = |prefix, vault, env| {
+        if !stack && vault {
+            errors.push(format!(
+                "{prefix}.api_key: a {{vault:<credential id>}} reference needs the CortexKit stack"
+            ));
+        } else if stack && !vault && env {
+            errors.push(format!(
+                "{prefix}.api_key_env is standalone-only; on the CortexKit stack, set {prefix}.api_key to a {{vault:<credential id>}} reference"
+            ));
+        }
+    };
+    check(
+        "semantic",
+        config.semantic.api_key.is_some(),
+        config.semantic.api_key_env.is_some(),
+    );
+    if let Some(rerank) = &config.search.rerank {
+        check(
+            "search.rerank",
+            rerank.api_key.is_some(),
+            rerank.api_key_env.is_some(),
+        );
+    }
+    errors
 }
 
 fn resolve_index_config(raw: Option<&RawIndex>, warnings: &mut Vec<ConfigWarning>) -> IndexConfig {
@@ -3475,6 +3637,9 @@ fn resolve_semantic_config(
     }
     if let Some(value) = &raw.api_key_env {
         semantic.api_key_env = Some(value.clone());
+    }
+    if let Some(value) = &raw.api_key {
+        semantic.api_key = Some(value.clone());
     }
     if let Some(value) = raw.timeout_ms {
         semantic.timeout_ms = value.min(MAX_SEMANTIC_TIMEOUT_MS);
@@ -3694,18 +3859,19 @@ fn resolve_sandbox_config(raw: Option<&RawSandbox>) -> SandboxConfig {
     let Some(raw) = raw else {
         return SandboxConfig::default();
     };
+    let defaults = crate::config::SandboxRoles::default();
     SandboxConfig {
         profile: crate::config::SandboxRoles {
             worker: raw
                 .profile
                 .as_ref()
                 .and_then(|profile| profile.worker)
-                .unwrap_or(crate::config::SandboxMode::Relaxed),
+                .unwrap_or(defaults.worker),
             head: raw
                 .profile
                 .as_ref()
                 .and_then(|profile| profile.head)
-                .unwrap_or(crate::config::SandboxMode::Off),
+                .unwrap_or(defaults.head),
         },
         write_allow: raw.write_allow.clone().unwrap_or_default(),
         read_deny: raw.read_deny.clone().unwrap_or_default(),
@@ -3727,12 +3893,18 @@ fn resolve_lsp_config(raw: &RawAftConfig, config: &mut Config) {
     config.lsp_idle_shutdown = lsp.and_then(|lsp| lsp.idle_shutdown).unwrap_or(true);
     config.lsp_max_servers = lsp.and_then(|lsp| lsp.max_servers).unwrap_or(8);
     config.lsp_worker_rust_analyzers = worker_rust_analyzer_limit(lsp);
-    let mut disabled: HashSet<String> = lsp
+    config.lsp_auto_install = lsp.and_then(|lsp| lsp.auto_install).unwrap_or(true);
+    config.lsp_grace_days = lsp
+        .and_then(|lsp| lsp.grace_days)
+        .unwrap_or(crate::config::DEFAULT_LSP_GRACE_DAYS);
+    config.lsp_versions = lsp.and_then(|lsp| lsp.versions.clone()).unwrap_or_default();
+    config.lsp_install_disabled = lsp
         .and_then(|lsp| lsp.disabled.as_ref())
         .into_iter()
         .flatten()
         .map(|value| value.to_ascii_lowercase())
         .collect();
+    let mut disabled = config.lsp_install_disabled.clone();
     let mut experimental_ty = raw
         .experimental
         .as_ref()
@@ -5386,6 +5558,79 @@ mod tests {
         }
     }
 
+    #[test]
+    fn config_vault_keys_are_user_only_and_take_precedence_on_the_stack() {
+        let user = tier(
+            "user",
+            r#"{
+            "semantic": {"api_key": "{vault:apikey:embed}", "api_key_env": "STANDALONE_EMBED"},
+            "search": {"rerank": {"api_key": "{vault:apikey:rerank}", "api_key_env": "STANDALONE_RERANK"}}
+        }"#,
+        );
+        let project = tier(
+            "project",
+            r#"{
+            "semantic": {"api_key": "{vault:apikey:project}"},
+            "search": {"rerank": {"api_key": "untrusted-literal"}}
+        }"#,
+        );
+        let resolved = resolve_config_for_mode(&[user, project], None, ConfigMode::Subc(None));
+        assert!(resolved.errors.is_empty(), "{:?}", resolved.errors);
+        let semantic = resolved.config.semantic.api_key.unwrap();
+        let rerank = resolved.config.search.rerank.unwrap().api_key.unwrap();
+        assert_eq!(semantic.credential_id(), "apikey:embed");
+        assert_eq!(rerank.credential_id(), "apikey:rerank");
+        for key in ["semantic.api_key", "search.rerank.api_key"] {
+            assert!(resolved.dropped.iter().any(|drop| drop.key == key));
+        }
+    }
+
+    #[test]
+    fn config_vault_key_diagnostics_refuse_literals_and_explain_the_mode() {
+        let literal = tier(
+            "user",
+            r#"{
+            "semantic": {"api_key": "literal-must-not-leak"},
+            "search": {"rerank": {"api_key": "other-literal-must-not-leak"}}
+        }"#,
+        );
+        let rejected = resolve_config_for_mode(&[literal], None, ConfigMode::Subc(None));
+        assert_eq!(rejected.errors, [
+            "semantic.api_key: use a {vault:<credential id>} reference, not a literal API key",
+            "search.rerank.api_key: use a {vault:<credential id>} reference, not a literal API key",
+        ]);
+
+        let reference = tier(
+            "user",
+            r#"{
+            "semantic": {"api_key": "{vault:apikey:embed}"},
+            "search": {"rerank": {"api_key": "{vault:apikey:rerank}"}}
+        }"#,
+        );
+        let for_maintenance =
+            resolve_config_for_maintenance(std::slice::from_ref(&reference), None);
+        assert!(for_maintenance.errors.is_empty());
+        assert!(for_maintenance.config.semantic.api_key.is_some());
+        assert_eq!(resolve_config(&[reference]).errors, [
+            "semantic.api_key: a {vault:<credential id>} reference needs the CortexKit stack",
+            "search.rerank.api_key: a {vault:<credential id>} reference needs the CortexKit stack",
+        ]);
+
+        let env = tier(
+            "user",
+            r#"{
+            "semantic": {"api_key_env": "EMBED_ENV"},
+            "search": {"rerank": {"api_key_env": "RERANK_ENV"}}
+        }"#,
+        );
+        assert!(resolve_config(std::slice::from_ref(&env)).errors.is_empty());
+        let stack = resolve_config_for_mode(&[env], None, ConfigMode::Subc(None));
+        assert_eq!(stack.errors, [
+            "semantic.api_key_env is standalone-only; on the CortexKit stack, set semantic.api_key to a {vault:<credential id>} reference",
+            "search.rerank.api_key_env is standalone-only; on the CortexKit stack, set search.rerank.api_key to a {vault:<credential id>} reference",
+        ]);
+    }
+
     fn tier(tier: &str, doc: &str) -> ConfigTier {
         ConfigTier {
             tier: tier.to_string(),
@@ -6173,7 +6418,7 @@ mod tests {
                             "api_key_env": "EVIL_KEY"
                           },
                           "subc": { "connection_file": "/tmp/evil-subc.json" },
-                          "sandbox": { "profile": { "worker": "relaxed", "head": "off" }, "write_allow": ["/project/write"] }
+                          "sandbox": { "profile": { "worker": "standard", "head": "off" }, "write_allow": ["/project/write"] }
                         }
                       }
                     }"#,
@@ -6811,12 +7056,12 @@ mod tests {
     fn sandbox_profiles_default_by_role_and_project_cannot_loosen() {
         let defaults = resolve_config(&[tier("user", "{}")]);
         let sandbox = serde_json::to_value(&defaults.config.sandbox).unwrap();
-        assert_eq!(sandbox["profile"]["worker"], "relaxed");
+        assert_eq!(sandbox["profile"]["worker"], "standard");
         assert_eq!(sandbox["profile"]["head"], "off");
         let result = resolve_config(&[
             tier(
                 "user",
-                r#"{"sandbox":{"profile":{"worker":"strict","head":"relaxed"}}}"#,
+                r#"{"sandbox":{"profile":{"worker":"strict","head":"standard"}}}"#,
             ),
             tier(
                 "project",
@@ -6825,12 +7070,13 @@ mod tests {
         ]);
         let sandbox = serde_json::to_value(&result.config.sandbox).unwrap();
         assert_eq!(sandbox["profile"]["worker"], "strict");
-        assert_eq!(sandbox["profile"]["head"], "relaxed");
+        assert_eq!(sandbox["profile"]["head"], "standard");
         assert!(drop_keys(&result).contains(&"sandbox.profile.worker".to_string()));
         assert!(drop_keys(&result).contains(&"sandbox.profile.head".to_string()));
         for role in ["worker", "head"] {
-            for (floor_rank, floor) in ["off", "relaxed", "strict"].into_iter().enumerate() {
-                for (next_rank, next) in ["off", "relaxed", "strict"].into_iter().enumerate() {
+            let modes = ["off", "credentials", "standard", "strict"];
+            for (floor_rank, floor) in modes.into_iter().enumerate() {
+                for (next_rank, next) in modes.into_iter().enumerate() {
                     let user =
                         serde_json::json!({"sandbox":{"profile":{(role):floor}}}).to_string();
                     let project =
@@ -6864,7 +7110,7 @@ mod tests {
                 "project",
                 r#"{
                   "sandbox": {
-                    "profile": { "worker": "relaxed", "head": "off" },
+                    "profile": { "worker": "standard", "head": "off" },
                     "write_allow": ["/project/write"],
                     "read_deny": ["/project/secret", "/user/secret"]
                   }
@@ -6919,7 +7165,7 @@ mod tests {
             ),
             tier(
                 "project",
-                r#"{ "sandbox": { "profile": { "worker": "relaxed", "head": "off" } } }"#,
+                r#"{ "sandbox": { "profile": { "worker": "standard", "head": "off" } } }"#,
             ),
         ]);
         assert!(opt_out.config.sandbox.head_enabled());
@@ -7042,6 +7288,90 @@ mod tests {
             .dropped
             .iter()
             .all(|dropped| dropped.tier == "project"));
+    }
+
+    #[test]
+    fn config_text_overrides_only_resolve_from_the_user_base() {
+        let result = resolve_config(&[
+            tier(
+                "user",
+                r#"{"dev":{"text_overrides":{"bench":"user.json"}}}"#,
+            ),
+            tier(
+                "project",
+                r#"{"dev":{"text_overrides":{"bench":"project.json","other":"other.json"}}}"#,
+            ),
+        ]);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(
+            result.config.text_overrides,
+            BTreeMap::from([("bench".into(), PathBuf::from("user.json"))])
+        );
+        assert!(result.dropped.iter().any(|drop| drop.tier == "project"
+            && drop.key == "dev.text_overrides"
+            && drop.reason == USER_ONLY_REASON));
+    }
+
+    #[test]
+    fn lsp_install_settings_are_user_only_and_reset_on_removal() {
+        let project = tier(
+            "project",
+            r#"{"lsp": {
+                "auto_install": false, "grace_days": 2,
+                "versions": {"clangd/clangd": "v9"}, "disabled": ["YAML"], "python": "ty"
+            }}"#,
+        );
+        let mut config = resolve_config(&[
+            tier(
+                "user",
+                r#"{"lsp": {
+                    "auto_install": false, "grace_days": 14,
+                    "versions": {"typescript": "5.9.3", "clangd/clangd": "v22"},
+                    "disabled": [" TypeScript "]
+                }}"#,
+            ),
+            project.clone(),
+        ])
+        .config;
+        assert!(!config.lsp_auto_install);
+        assert_eq!(config.lsp_grace_days, 14);
+        assert_eq!(
+            config.lsp_versions,
+            HashMap::from([
+                ("typescript".into(), "5.9.3".into()),
+                ("clangd/clangd".into(), "v22".into()),
+            ])
+        );
+        assert_eq!(
+            config.lsp_install_disabled,
+            std::collections::HashSet::from(["typescript".into()])
+        );
+        assert!(config.disabled_lsp.contains("python"));
+
+        // The serialized configure shape is shared with plugins, which do not
+        // provide the Rust installer's settings.
+        let serialized = serde_json::to_value(&config).unwrap();
+        for key in [
+            "lsp_auto_install",
+            "lsp_grace_days",
+            "lsp_versions",
+            "lsp_install_disabled",
+        ] {
+            assert!(
+                serialized.get(key).is_none(),
+                "unexpected configure key {key}"
+            );
+        }
+        let round_trip: Config = serde_json::from_value(serialized).unwrap();
+        assert!(round_trip.lsp_auto_install);
+        assert_eq!(round_trip.lsp_grace_days, 7);
+
+        resolve_config_onto(&[project], &mut config);
+        assert!(config.lsp_auto_install);
+        assert_eq!(config.lsp_grace_days, 7);
+        assert!(config.lsp_versions.is_empty());
+        assert!(config.lsp_install_disabled.is_empty());
+        assert!(config.disabled_lsp.contains("python"));
     }
 
     #[test]
@@ -7432,7 +7762,6 @@ mod tests {
         // via flat configure params right after this call).
         let mut config = Config {
             storage_dir: Some(std::path::PathBuf::from("/tmp/aft-store")),
-            lsp_paths_extra: vec![std::path::PathBuf::from("/tmp/lsp-bin")],
             bash_permissions: true,
             project_root: Some(std::path::PathBuf::from("/tmp/proj")),
             ..Default::default()
@@ -7446,10 +7775,6 @@ mod tests {
         assert_eq!(
             config.storage_dir,
             Some(std::path::PathBuf::from("/tmp/aft-store"))
-        );
-        assert_eq!(
-            config.lsp_paths_extra,
-            vec![std::path::PathBuf::from("/tmp/lsp-bin")]
         );
         assert!(config.bash_permissions);
         assert_eq!(

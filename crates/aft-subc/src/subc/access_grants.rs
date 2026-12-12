@@ -478,6 +478,41 @@ pub(super) fn alfonso_worker(identity: &RouteIdentity) -> bool {
     })
 }
 
+pub(super) fn rust_analyzer_session(
+    identity: &RouteIdentity,
+    role: super::tool_provider::CallerRole,
+    plugin_worker: bool,
+) -> Option<crate::lsp::manager::RustAnalyzerSession> {
+    use super::tool_provider::{CallerRole, RouteRole};
+    use crate::lsp::manager::RustAnalyzerSession;
+    use subc_protocol::scope::ScopeKind;
+
+    if super::carrier_read_only::restricted(identity) {
+        return None;
+    }
+    if alfonso_worker(identity) {
+        return Some(RustAnalyzerSession::Worker);
+    }
+    // The role requested by a tool call does not change the caller's identity.
+    // Use the program owner's bound scope instead of the program's own scope.
+    let owner = identity
+        .run_owner
+        .as_ref()
+        .map_or(identity, |owner| &owner.owner_route);
+    match owner.scope.as_ref() {
+        Some(stamp) if stamp.kind == ScopeKind::Head && stamp.owner_authorized => {
+            Some(RustAnalyzerSession::Head)
+        }
+        Some(stamp) if stamp.kind == ScopeKind::Worker => Some(RustAnalyzerSession::Worker),
+        None if plugin_worker => Some(RustAnalyzerSession::Worker),
+        _ if role.is_worker() => Some(RustAnalyzerSession::Worker),
+        None if owner.role == RouteRole::Legacy && role == CallerRole::Head => {
+            Some(RustAnalyzerSession::Head)
+        }
+        _ => None,
+    }
+}
+
 /// Routes attested as Prefrontal heads, workers or runs send access asks
 /// to Cingulate, the consent service, never to a plugin prompt. Other routes
 /// use their plugin UI or reverse elicitation, never the consent service.
@@ -828,11 +863,8 @@ pub(super) fn validate(
         if !Path::new(path).is_absolute() {
             return Err(param_refused(index, path_value, "not_absolute", head_key));
         }
-        let grant = AccessGrant {
-            path: policy_path(Path::new(path)),
-            kind: GrantKind::Subtree,
-            operation: mode,
-        };
+        // A catalog preview without a project has no head policy to authorize
+        // grants. Refuse before path resolution can block on filesystem I/O.
         let Some(head) = head else {
             return Err(param_refused(
                 index,
@@ -840,6 +872,11 @@ pub(super) fn validate(
                 "head_policy_unknown",
                 head_key,
             ));
+        };
+        let grant = AccessGrant {
+            path: policy_path(Path::new(path)),
+            kind: GrantKind::Subtree,
+            operation: mode,
         };
         if let Some(floor) = head.capability_floor(mode, GrantKind::Subtree, &grant.path) {
             let mut error = param_refused(index, path_value, "denied_floor", head_key);
@@ -1020,11 +1057,11 @@ pub(super) fn restore_launch_before(
     };
     #[cfg(test)]
     ctx.note_launch_restore_attempt();
-    let db = ctx
-        .db()
+    use super::persistence::timing;
+    let db = timing::slot(|| ctx.db())
         .ok_or_else(|| refusal("grants_unavailable", "scope persistence unavailable"))?;
     let lock = || {
-        db.lock()
+        timing::connection(|| db.lock())
             .map_err(|_| refusal("grants_unavailable", "grant database lock poisoned"))
     };
     let head_key = head_scope(identity);

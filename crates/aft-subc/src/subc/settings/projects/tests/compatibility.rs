@@ -92,6 +92,7 @@ impl Fixture {
         );
         let session = Arc::new(Session::new(
             schema,
+            crate::subc::test_support::test_ctx(),
             validate_user(&user_view.effective).unwrap(),
             user_view,
             project_views,
@@ -379,7 +380,7 @@ fn settings_refused_refetch_keeps_the_projects_raised_sandbox() {
         fixture.session.user().replace(
             validate_user(&json!({
                 "format_on_edit": false,
-                "sandbox": {"profile": {"head": "relaxed"}},
+                "sandbox": {"profile": {"head": "standard"}},
             }))
             .unwrap(),
         );
@@ -390,7 +391,7 @@ fn settings_refused_refetch_keeps_the_projects_raised_sandbox() {
                 .profile
                 .head
         };
-        assert_eq!(head_mode(fixture.session.user()), SandboxMode::Relaxed);
+        assert_eq!(head_mode(fixture.session.user()), SandboxMode::Standard);
 
         assert!(fixture.defer_bind().await);
         let corr = fixture.get().await;

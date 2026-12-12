@@ -66,7 +66,7 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "export const title = input.description ?? input.command\nexport const elapsed = input.elapsed_ms ?? input.duration_ms\nexport const seconds = Floor((elapsed ?? 0) / 1000)\nexport const minutes = Floor(seconds / 60)\nexport const hours = Floor(minutes / 60)\nexport const remainder = minutes - hours * 60\nexport const duration = elapsed == null ? \"\" : \" · \" + (hours > 0 ? Text(hours) + \" h\" + (remainder > 0 ? \" \" + Text(remainder) + \" min\" : \"\") : minutes > 0 ? Text(minutes) + \" min\" : Text(seconds) + \" s\")\nexport const stopped = input.status == \"killed\"\nexport const timedOut = input.status == \"timed_out\"\nexport const finished = input.kind == \"finished\" || input.watch_reason == \"task_exit\"\nexport const failed = finished && (stopped || timedOut || input.status != \"completed\" || (input.exit_code ?? 0) != 0)\nexport const exit = input.exit_code == null ? \"\" : \" · exit \" + Text(input.exit_code)\nexport const stoppedText = stopped ? \"Stopped\" : \"Timed out\"\nexport const result = (stopped || timedOut ? stoppedText : failed ? \"Failed\" + exit : \"Finished\") + duration\nexport const printed = \"Printed “\" + (input.watch_match ?? \"\") + \"”\"\nexport const summary = finished ? result : input.kind == \"still_running\" ? \"Still running\" + duration : printed\n\n<ToolHeader icon=\"terminal\" title={title} failed={failed && !stopped} />\n\n<ToolText text={summary} tone=\"muted\" maxLines={1} />\n"
@@ -77,13 +77,13 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "export const command = Trim(input.command)\nexport const hasCd = input.description == null && StartsWith(command, \"cd \")\nexport const andParts = hasCd ? Split(command, \"&&\") : []\nexport const semiParts = hasCd ? Split(command, \";\") : []\nexport const canSplit = hasCd && !IsError(andParts) && !IsError(semiParts)\nexport const andPrefix = canSplit ? First(andParts) ?? command : command\nexport const semiPrefix = canSplit ? First(semiParts) ?? command : command\nexport const useAnd = Len(andPrefix) < Len(semiPrefix)\nexport const prefix = useAnd ? andPrefix : semiPrefix\nexport const dir = canSplit ? Trim(Slice(Trim(prefix), 3)) : \"\"\nexport const oneWord = dir != \"\" && !Contains(dir, \" \") && !Contains(dir, \"\\t\") && !Contains(prefix, \"\\n\") && !Contains(prefix, \"\\r\")\nexport const literal = !Contains(dir, \"'\") && !Contains(dir, \"\\\"\") && !Contains(dir, \"$\") && !Contains(dir, \"\\\\\") && !Contains(dir, \"`\") && !Contains(dir, \"*\") && !Contains(dir, \"?\") && !Contains(dir, \"[\") && !Contains(dir, \"{\")\nexport const plainDir = oneWord && literal && !Contains(dir, \"|\") && !Contains(dir, \"&\") && !Contains(dir, \"<\") && !Contains(dir, \">\") && !Contains(dir, \"(\") && !Contains(dir, \")\") && !Contains(dir, \"#\")\nexport const rest = plainDir ? Trim(Slice(command, Len(prefix) + (useAnd ? 2 : 1))) : \"\"\nexport const hasRest = rest != \"\" && !StartsWith(rest, \"#\") && !StartsWith(rest, \";\") && !StartsWith(rest, \"&\") && !StartsWith(rest, \"|\")\n\nexport const title = input.description ?? input.command\nexport const elapsed = input.elapsed_ms ?? input.duration_ms\nexport const seconds = Floor((elapsed ?? 0) / 1000)\nexport const minutes = Floor(seconds / 60)\nexport const hours = Floor(minutes / 60)\nexport const remainder = minutes - hours * 60\nexport const duration = elapsed == null ? \"\" : \" · \" + (hours > 0 ? Text(hours) + \" h\" + (remainder > 0 ? \" \" + Text(remainder) + \" min\" : \"\") : minutes > 0 ? Text(minutes) + \" min\" : Text(seconds) + \" s\")\nexport const stopped = input.status == \"killed\"\nexport const timedOut = input.status == \"timed_out\"\nexport const finished = input.kind == \"finished\" || input.watch_reason == \"task_exit\"\nexport const failed = finished && (stopped || timedOut || input.status != \"completed\" || (input.exit_code ?? 0) != 0)\nexport const exit = input.exit_code == null ? \"\" : \" · exit \" + Text(input.exit_code)\nexport const stoppedText = stopped ? \"Stopped\" : \"Timed out\"\nexport const result = (stopped || timedOut ? stoppedText : failed ? \"Failed\" + exit : \"Finished\") + duration\nexport const printed = \"Printed “\" + (input.watch_match ?? \"\") + \"”\"\nexport const summary = finished ? result : input.kind == \"still_running\" ? \"Still running\" + duration : printed\n\n<CardHeader title={title} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n<ToolText text={finished && !failed && input.exit_code != null ? \"Exit \" + Text(input.exit_code) + duration : summary} tone={failed && !stopped ? \"danger\" : \"muted\"} />\n\n{input.output_preview == \"\" ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <ToolText text={\"Output · \" + Text(Count(Lines(input.output_preview))) + (Count(Lines(input.output_preview)) == 1 ? \" line\" : \" lines\")} />}\n\n{input.output_preview == \"\" ? null : <CodeBlock codeString={input.output_preview} />}\n\n{input.output_cut ? <ToolText text=\"Earlier output isn't shown.\" tone=\"muted\" /> : null}\n\n<OpenItem id={\"shell:\" + input.task_id} label={input.description ?? (hasRest ? rest : input.command)} />\n"
       }
     },
-    "template_revision": 4
+    "template_revision": 5
   },
   "nv1:aft:bash_still_running:1": {
     "notice": {
@@ -152,7 +152,7 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "export const title = input.description ?? input.command\nexport const elapsed = input.elapsed_ms ?? input.duration_ms\nexport const seconds = Floor((elapsed ?? 0) / 1000)\nexport const minutes = Floor(seconds / 60)\nexport const hours = Floor(minutes / 60)\nexport const remainder = minutes - hours * 60\nexport const duration = elapsed == null ? \"\" : \" · \" + (hours > 0 ? Text(hours) + \" h\" + (remainder > 0 ? \" \" + Text(remainder) + \" min\" : \"\") : minutes > 0 ? Text(minutes) + \" min\" : Text(seconds) + \" s\")\nexport const stopped = input.status == \"killed\"\nexport const timedOut = input.status == \"timed_out\"\nexport const finished = input.kind == \"finished\" || input.watch_reason == \"task_exit\"\nexport const failed = finished && (stopped || timedOut || input.status != \"completed\" || (input.exit_code ?? 0) != 0)\nexport const exit = input.exit_code == null ? \"\" : \" · exit \" + Text(input.exit_code)\nexport const stoppedText = stopped ? \"Stopped\" : \"Timed out\"\nexport const result = (stopped || timedOut ? stoppedText : failed ? \"Failed\" + exit : \"Finished\") + duration\nexport const printed = \"Printed “\" + (input.watch_match ?? \"\") + \"”\"\nexport const summary = finished ? result : input.kind == \"still_running\" ? \"Still running\" + duration : printed\n\n<ToolHeader icon=\"terminal\" title={title} failed={failed} />\n\n<ToolText text={summary} tone=\"muted\" maxLines={1} />\n"
@@ -163,13 +163,13 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "export const title = input.description ?? input.command\nexport const elapsed = input.elapsed_ms ?? input.duration_ms\nexport const seconds = Floor((elapsed ?? 0) / 1000)\nexport const minutes = Floor(seconds / 60)\nexport const hours = Floor(minutes / 60)\nexport const remainder = minutes - hours * 60\nexport const duration = elapsed == null ? \"\" : \" · \" + (hours > 0 ? Text(hours) + \" h\" + (remainder > 0 ? \" \" + Text(remainder) + \" min\" : \"\") : minutes > 0 ? Text(minutes) + \" min\" : Text(seconds) + \" s\")\nexport const stopped = input.status == \"killed\"\nexport const timedOut = input.status == \"timed_out\"\nexport const finished = input.kind == \"finished\" || input.watch_reason == \"task_exit\"\nexport const failed = finished && (stopped || timedOut || input.status != \"completed\" || (input.exit_code ?? 0) != 0)\nexport const exit = input.exit_code == null ? \"\" : \" · exit \" + Text(input.exit_code)\nexport const stoppedText = stopped ? \"Stopped\" : \"Timed out\"\nexport const result = (stopped || timedOut ? stoppedText : failed ? \"Failed\" + exit : \"Finished\") + duration\nexport const printed = \"Printed “\" + (input.watch_match ?? \"\") + \"”\"\nexport const summary = finished ? result : input.kind == \"still_running\" ? \"Still running\" + duration : printed\n\n<CardHeader title={title} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n<ToolText text={finished && !failed && input.exit_code != null ? \"Exit \" + Text(input.exit_code) + duration : summary} tone={failed ? \"danger\" : \"muted\"} />\n\n{input.output_preview == \"\" ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <ToolText text={\"Output · \" + Text(Count(Lines(input.output_preview))) + (Count(Lines(input.output_preview)) == 1 ? \" line\" : \" lines\")} />}\n\n{input.output_preview == \"\" ? null : <CodeBlock codeString={input.output_preview} />}\n\n{input.output_cut ? <ToolText text=\"Earlier output isn't shown.\" tone=\"muted\" /> : null}\n\n<OpenItem id={\"shell:\" + input.task_id} label={\"Shell \" + input.task_id} />\n"
       }
     },
-    "template_revision": 3
+    "template_revision": 4
   },
   "nv1:aft:bash_watch:1": {
     "notice": {
@@ -238,7 +238,7 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "export const title = input.description ?? input.command\nexport const elapsed = input.elapsed_ms ?? input.duration_ms\nexport const seconds = Floor((elapsed ?? 0) / 1000)\nexport const minutes = Floor(seconds / 60)\nexport const hours = Floor(minutes / 60)\nexport const remainder = minutes - hours * 60\nexport const duration = elapsed == null ? \"\" : \" · \" + (hours > 0 ? Text(hours) + \" h\" + (remainder > 0 ? \" \" + Text(remainder) + \" min\" : \"\") : minutes > 0 ? Text(minutes) + \" min\" : Text(seconds) + \" s\")\nexport const stopped = input.status == \"killed\"\nexport const timedOut = input.status == \"timed_out\"\nexport const finished = input.kind == \"finished\" || input.watch_reason == \"task_exit\"\nexport const failed = finished && (stopped || timedOut || input.status != \"completed\" || (input.exit_code ?? 0) != 0)\nexport const exit = input.exit_code == null ? \"\" : \" · exit \" + Text(input.exit_code)\nexport const stoppedText = stopped ? \"Stopped\" : \"Timed out\"\nexport const result = (stopped || timedOut ? stoppedText : failed ? \"Failed\" + exit : \"Finished\") + duration\nexport const printed = \"Printed “\" + (input.watch_match ?? \"\") + \"”\"\nexport const summary = finished ? result : input.kind == \"still_running\" ? \"Still running\" + duration : printed\n\n<ToolHeader icon=\"terminal\" title={title} failed={failed && !stopped} />\n\n<ToolText text={summary} tone=\"muted\" maxLines={1} />\n"
@@ -249,13 +249,13 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "export const title = input.description ?? input.command\nexport const elapsed = input.elapsed_ms ?? input.duration_ms\nexport const seconds = Floor((elapsed ?? 0) / 1000)\nexport const minutes = Floor(seconds / 60)\nexport const hours = Floor(minutes / 60)\nexport const remainder = minutes - hours * 60\nexport const duration = elapsed == null ? \"\" : \" · \" + (hours > 0 ? Text(hours) + \" h\" + (remainder > 0 ? \" \" + Text(remainder) + \" min\" : \"\") : minutes > 0 ? Text(minutes) + \" min\" : Text(seconds) + \" s\")\nexport const stopped = input.status == \"killed\"\nexport const timedOut = input.status == \"timed_out\"\nexport const finished = input.kind == \"finished\" || input.watch_reason == \"task_exit\"\nexport const failed = finished && (stopped || timedOut || input.status != \"completed\" || (input.exit_code ?? 0) != 0)\nexport const exit = input.exit_code == null ? \"\" : \" · exit \" + Text(input.exit_code)\nexport const stoppedText = stopped ? \"Stopped\" : \"Timed out\"\nexport const result = (stopped || timedOut ? stoppedText : failed ? \"Failed\" + exit : \"Finished\") + duration\nexport const printed = \"Printed “\" + (input.watch_match ?? \"\") + \"”\"\nexport const summary = finished ? result : input.kind == \"still_running\" ? \"Still running\" + duration : printed\n\n<CardHeader title={title} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n<ToolText text={finished && !failed && input.exit_code != null ? \"Exit \" + Text(input.exit_code) + duration : summary} tone={failed && !stopped ? \"danger\" : \"muted\"} />\n\n{input.output_preview == \"\" ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <ToolText text={\"Output · \" + Text(Count(Lines(input.output_preview))) + (Count(Lines(input.output_preview)) == 1 ? \" line\" : \" lines\")} />}\n\n{input.output_preview == \"\" ? null : <CodeBlock codeString={input.output_preview} />}\n\n{input.output_cut ? <ToolText text=\"Earlier output isn't shown.\" tone=\"muted\" /> : null}\n\n<OpenItem id={\"shell:\" + input.task_id} label={\"Shell \" + input.task_id} />\n"
       }
     },
-    "template_revision": 4
+    "template_revision": 5
   },
   "tp1:apply_patch:fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548:1": {
     "record_schema": {
@@ -280,7 +280,7 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "export const count = view.completion.fileCount ?? view.record.fileCount ?? 0\nexport const path = view.completion.path ?? view.record.path ?? \"\"\nexport const outcome = view.completion.outcome ?? view.record.outcome\nexport const added = view.completion.addedLines ?? view.record.addedLines\nexport const removed = view.completion.removedLines ?? view.record.removedLines\n\n<Slot width=\"fill\">\n<ToolHeader icon=\"edit\" title={count > 1 ? Text(count) + \" files\" : count == 1 && path != \"\" ? FileName(path) : \"Patch\"} subtitle={count == 1 && path != \"\" ? Folder(path) : null} truncate=\"middle\" failed={outcome == \"error\"}>\n<Slot width=\"short\">\n{outcome == \"error\" && count == 0 ? <ToolText text=\"Not applied\" size=\"small\" tone=\"danger\" />\n : outcome == \"partial\" ? <ToolText text=\"Partly applied\" size=\"small\" tone=\"warning\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" size=\"small\" tone=\"muted\" />\n : added != null && removed != null\n ? <Card appearance=\"clear\" direction=\"row\" gap=\"xs\"><ToolText text={\"+\" + Text(added)} font=\"mono\" size=\"small\" tone=\"success\" width=\"natural\" /><ToolText text={\"−\" + Text(removed)} font=\"mono\" size=\"small\" tone=\"danger\" width=\"natural\" /></Card>\n : view.call.phase == \"running\" && view.call.startedAtMs != null ? <Elapsed start={view.call.startedAtMs ?? 0} /> : null}\n</Slot>\n</ToolHeader>\n</Slot>\n"
@@ -291,13 +291,13 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "export const outcome = view.completion.outcome ?? view.record.outcome\nexport const count = view.completion.fileCount ?? view.record.fileCount ?? 0\nexport const added = view.completion.addedLines ?? view.record.addedLines\nexport const removed = view.completion.removedLines ?? view.record.removedLines\nexport const changes = count > 1 ? Text(count) + \" changes\" : \"1 change\"\nexport const failed = view.detail.patchFailureCount\nexport const total = count + (failed ?? 0)\nexport const files = view.detail.patchFileCount ?? total\n\n<CardHeader title=\"Patch\" subtitle={outcome == \"success\" ? \"Applied · \" + changes + (added != null && removed != null ? \" · +\" + Text(added) + \" −\" + Text(removed) : \"\")\n : outcome == \"partial\" && failed != null ? \"Partly applied · \" + Text(count) + \" of \" + Text(total) + \" changes\" : null} />\n\n{outcome == \"partial\" && failed == null ? <ToolText text=\"Partly applied\" tone=\"warning\" />\n : outcome == \"error\" && count == 0 ? <ToolText text=\"Not applied\" tone=\"danger\" /> : null}\n\n{outcome == \"error\" && view.detail.failureKind == \"patch_parse\" ? <ToolText text=\"The patch couldn’t be read.\" /> : null}\n\n{view.detail.truncated == true ? <ToolText text=\"Only part of the diff was kept.\" tone=\"warning\" /> : null}\n\n{Each(view.detail.files ?? [], \"file\", [\n  file.diff == null || file.diff == \"\" ? (files > 1 && file.path != null ? <ToolText size=\"large\" text={FileName(file.path ?? \"\")} /> : null)\n  : Contains(file.diff, \"\\n@@ \") ? <Diff path={files > 1 ? file.path : null} hunks={Each(Slice(Split(file.diff, \"\\n@@ \"), 1), \"hunk\",\n    First(Each([Split(hunk, \"\\n\")], \"lines\", {\n      oldStart: Abs(Number(First(Split(First(Split(First(lines), \" \")), \",\")))),\n      newStart: Number(First(Split(First(Slice(Split(First(lines), \" \"), 1)), \",\"))),\n      lines: Each(Slice(lines, 1, EndsWith(hunk, \"\\n\") ? -1 : Count(lines)), \"line\", {\n        kind: StartsWith(line, \"+\") ? \"add\" : StartsWith(line, \"-\") ? \"delete\" : StartsWith(line, \" \") ? \"context\" : \"plain\",\n        text: StartsWith(line, \"+\") || StartsWith(line, \"-\") || StartsWith(line, \" \") ? Slice(line, 1) : line\n      })\n    })))} />\n  : <Diff path={files > 1 ? file.path : null} hunks={[{lines: Each(Slice(Split(EndsWith(file.diff, \"\\n\") ? file.diff : file.diff + \"\\n\", \"\\n\"), 0, -1), \"line\", {kind: \"plain\", text: line})}]} />\n])}\n\n{Each(view.detail.patchFailures ?? [], \"failure\", [\n  <ToolText size=\"large\" text={FileName(failure.path ?? \"\")} />,\n  failure.kind == \"expected_lines\" ? <ToolText text=\"The lines to replace weren’t found.\" />\n    : failure.kind == \"context\" ? <ToolText text=\"The surrounding lines didn’t match.\" />\n    : <ToolText text=\"Failed\" tone=\"danger\" />,\n  failure.truncated == true ? <ToolText text=\"Only part of the diff was kept.\" tone=\"warning\" /> : null,\n  Count(failure.hunks ?? []) > 0 ? <Diff hunks={failure.hunks} /> : null\n])}\n"
       }
     },
-    "template_revision": 9,
+    "template_revision": 10,
     "tool": {
       "name": "apply_patch",
       "input_schema": {
@@ -339,7 +339,7 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "export const command = Trim(input.command)\nexport const hasCd = input.description == null && StartsWith(command, \"cd \")\nexport const andParts = hasCd ? Split(command, \"&&\") : []\nexport const semiParts = hasCd ? Split(command, \";\") : []\nexport const canSplit = hasCd && !IsError(andParts) && !IsError(semiParts)\nexport const andPrefix = canSplit ? First(andParts) ?? command : command\nexport const semiPrefix = canSplit ? First(semiParts) ?? command : command\nexport const useAnd = Len(andPrefix) < Len(semiPrefix)\nexport const prefix = useAnd ? andPrefix : semiPrefix\nexport const dir = canSplit ? Trim(Slice(Trim(prefix), 3)) : \"\"\nexport const oneWord = dir != \"\" && !Contains(dir, \" \") && !Contains(dir, \"\\t\") && !Contains(prefix, \"\\n\") && !Contains(prefix, \"\\r\")\nexport const literal = !Contains(dir, \"'\") && !Contains(dir, \"\\\"\") && !Contains(dir, \"$\") && !Contains(dir, \"\\\\\") && !Contains(dir, \"`\") && !Contains(dir, \"*\") && !Contains(dir, \"?\") && !Contains(dir, \"[\") && !Contains(dir, \"{\")\nexport const plainDir = oneWord && literal && !Contains(dir, \"|\") && !Contains(dir, \"&\") && !Contains(dir, \"<\") && !Contains(dir, \">\") && !Contains(dir, \"(\") && !Contains(dir, \")\") && !Contains(dir, \"#\")\nexport const rest = plainDir ? Trim(Slice(command, Len(prefix) + (useAnd ? 2 : 1))) : \"\"\nexport const hasRest = rest != \"\" && !StartsWith(rest, \"#\") && !StartsWith(rest, \";\") && !StartsWith(rest, \"&\") && !StartsWith(rest, \"|\")\n\nexport const endReason = view.completion.endReason ?? view.record.endReason\n\n<ToolHeader icon=\"terminal\" title={input.description ?? (hasRest ? rest : input.command)} truncate=\"middle\" failed={endReason != \"killed\" && (endReason == \"timed_out\" || ((view.completion.exitCode ?? view.record.exitCode) ?? 0) != 0 || view.call.isError == true)} />\n"
@@ -350,13 +350,13 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
-        "source": "<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : <ToolText text={view.output == null ? \"Output\" : \"Output · \" + Text(Count(Lines(view.output ?? \"\"))) + \" lines\"} />}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : view.output == null ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={view.output ?? \"\"} maxLines={40} />}\n"
+        "source": "<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n<ShellOutput task={view.completion.taskId ?? view.record.taskId}>\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : <ToolText text={view.output == null ? \"Output\" : \"Output · \" + Text(Count(Lines(view.output ?? \"\"))) + \" lines\"} />}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : view.output == null ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={view.output ?? \"\"} maxLines={40} />}\n</ShellOutput>\n"
       }
     },
-    "template_revision": 7,
+    "template_revision": 8,
     "tool": {
       "name": "bash",
       "input_schema": {
@@ -460,7 +460,7 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "export const command = Trim(input.command)\nexport const hasCd = input.description == null && StartsWith(command, \"cd \")\nexport const andParts = hasCd ? Split(command, \"&&\") : []\nexport const semiParts = hasCd ? Split(command, \";\") : []\nexport const canSplit = hasCd && !IsError(andParts) && !IsError(semiParts)\nexport const andPrefix = canSplit ? First(andParts) ?? command : command\nexport const semiPrefix = canSplit ? First(semiParts) ?? command : command\nexport const useAnd = Len(andPrefix) < Len(semiPrefix)\nexport const prefix = useAnd ? andPrefix : semiPrefix\nexport const dir = canSplit ? Trim(Slice(Trim(prefix), 3)) : \"\"\nexport const oneWord = dir != \"\" && !Contains(dir, \" \") && !Contains(dir, \"\\t\") && !Contains(prefix, \"\\n\") && !Contains(prefix, \"\\r\")\nexport const literal = !Contains(dir, \"'\") && !Contains(dir, \"\\\"\") && !Contains(dir, \"$\") && !Contains(dir, \"\\\\\") && !Contains(dir, \"`\") && !Contains(dir, \"*\") && !Contains(dir, \"?\") && !Contains(dir, \"[\") && !Contains(dir, \"{\")\nexport const plainDir = oneWord && literal && !Contains(dir, \"|\") && !Contains(dir, \"&\") && !Contains(dir, \"<\") && !Contains(dir, \">\") && !Contains(dir, \"(\") && !Contains(dir, \")\") && !Contains(dir, \"#\")\nexport const rest = plainDir ? Trim(Slice(command, Len(prefix) + (useAnd ? 2 : 1))) : \"\"\nexport const hasRest = rest != \"\" && !StartsWith(rest, \"#\") && !StartsWith(rest, \";\") && !StartsWith(rest, \"&\") && !StartsWith(rest, \"|\")\n\nexport const endReason = view.completion.endReason ?? view.record.endReason\n\n<ToolHeader icon=\"terminal\" title={input.description ?? (hasRest ? rest : input.command)} truncate=\"middle\" failed={endReason != \"killed\" && (endReason == \"timed_out\" || ((view.completion.exitCode ?? view.record.exitCode) ?? 0) != 0 || view.call.isError == true)} />\n"
@@ -471,13 +471,13 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
-        "source": "<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" maxLines={1} tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : <ToolText text={view.output == null ? \"Output\" : \"Output · \" + Text(Count(Lines(view.output ?? \"\"))) + \" lines\"} />}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : view.output == null ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={view.output ?? \"\"} maxLines={40} />}\n"
+        "source": "<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n<ShellOutput task={view.completion.taskId ?? view.record.taskId}>\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" maxLines={1} tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : <ToolText text={view.output == null ? \"Output\" : \"Output · \" + Text(Count(Lines(view.output ?? \"\"))) + \" lines\"} />}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : view.output == null ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={view.output ?? \"\"} maxLines={40} />}\n</ShellOutput>\n"
       }
     },
-    "template_revision": 6,
+    "template_revision": 7,
     "tool": {
       "name": "bash",
       "input_schema": {
@@ -555,7 +555,7 @@
       "semantics": 3
     }
   },
-  "tp1:bash:b1b9c46c6f578a6ac0c77a012009ac52df08218edf3bb96814a661a08f185629:3": {
+  "tp1:bash:7a7fc45cf76278648e4272981a54bcb78f7287fd56c1c797a5993f436021923a:3": {
     "record_schema": {
       "name": "aft/bash/1",
       "revision": 2,
@@ -581,7 +581,7 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "export const command = Trim(input.command)\nexport const hasCd = input.description == null && StartsWith(command, \"cd \")\nexport const andParts = hasCd ? Split(command, \"&&\") : []\nexport const semiParts = hasCd ? Split(command, \";\") : []\nexport const canSplit = hasCd && !IsError(andParts) && !IsError(semiParts)\nexport const andPrefix = canSplit ? First(andParts) ?? command : command\nexport const semiPrefix = canSplit ? First(semiParts) ?? command : command\nexport const useAnd = Len(andPrefix) < Len(semiPrefix)\nexport const prefix = useAnd ? andPrefix : semiPrefix\nexport const dir = canSplit ? Trim(Slice(Trim(prefix), 3)) : \"\"\nexport const oneWord = dir != \"\" && !Contains(dir, \" \") && !Contains(dir, \"\\t\") && !Contains(prefix, \"\\n\") && !Contains(prefix, \"\\r\")\nexport const literal = !Contains(dir, \"'\") && !Contains(dir, \"\\\"\") && !Contains(dir, \"$\") && !Contains(dir, \"\\\\\") && !Contains(dir, \"`\") && !Contains(dir, \"*\") && !Contains(dir, \"?\") && !Contains(dir, \"[\") && !Contains(dir, \"{\")\nexport const plainDir = oneWord && literal && !Contains(dir, \"|\") && !Contains(dir, \"&\") && !Contains(dir, \"<\") && !Contains(dir, \">\") && !Contains(dir, \"(\") && !Contains(dir, \")\") && !Contains(dir, \"#\")\nexport const rest = plainDir ? Trim(Slice(command, Len(prefix) + (useAnd ? 2 : 1))) : \"\"\nexport const hasRest = rest != \"\" && !StartsWith(rest, \"#\") && !StartsWith(rest, \";\") && !StartsWith(rest, \"&\") && !StartsWith(rest, \"|\")\n\nexport const endReason = view.completion.endReason ?? view.record.endReason\n\n<ToolHeader icon=\"terminal\" title={input.description ?? (hasRest ? rest : input.command)} truncate=\"middle\" failed={endReason != \"killed\" && (endReason == \"timed_out\" || ((view.completion.exitCode ?? view.record.exitCode) ?? 0) != 0 || view.call.isError == true)} />\n"
@@ -592,13 +592,13 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
-        "source": "<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" maxLines={1} tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : <ToolText text={view.output == null ? \"Output\" : \"Output · \" + Text(Count(Lines(view.output ?? \"\"))) + \" lines\"} />}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : view.output == null ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={view.output ?? \"\"} maxLines={40} />}\n"
+        "source": "<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n<ShellOutput task={view.completion.taskId ?? view.record.taskId}>\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" maxLines={1} tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : <ToolText text={view.output == null ? \"Output\" : \"Output · \" + Text(Count(Lines(view.output ?? \"\"))) + \" lines\"} />}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : view.output == null ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={view.output ?? \"\"} maxLines={40} />}\n</ShellOutput>\n"
       }
     },
-    "template_revision": 8,
+    "template_revision": 10,
     "tool": {
       "name": "bash",
       "input_schema": {
@@ -623,8 +623,12 @@
             "description": "Human-readable description shown in UI (5-10 words)",
             "type": "string"
           },
+          "escape_sandbox": {
+            "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
+            "type": "string"
+          },
           "wait": {
-            "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
+            "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
             "type": "boolean"
           },
           "sandbox": {
@@ -677,7 +681,7 @@
       "semantics": 3
     }
   },
-  "tp1:bash:c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0:3": {
+  "tp1:bash:9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27:3": {
     "record_schema": {
       "name": "aft/bash/1",
       "revision": 2,
@@ -703,7 +707,7 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "export const command = Trim(input.command)\nexport const hasCd = input.description == null && StartsWith(command, \"cd \")\nexport const andParts = hasCd ? Split(command, \"&&\") : []\nexport const semiParts = hasCd ? Split(command, \";\") : []\nexport const canSplit = hasCd && !IsError(andParts) && !IsError(semiParts)\nexport const andPrefix = canSplit ? First(andParts) ?? command : command\nexport const semiPrefix = canSplit ? First(semiParts) ?? command : command\nexport const useAnd = Len(andPrefix) < Len(semiPrefix)\nexport const prefix = useAnd ? andPrefix : semiPrefix\nexport const dir = canSplit ? Trim(Slice(Trim(prefix), 3)) : \"\"\nexport const oneWord = dir != \"\" && !Contains(dir, \" \") && !Contains(dir, \"\\t\") && !Contains(prefix, \"\\n\") && !Contains(prefix, \"\\r\")\nexport const literal = !Contains(dir, \"'\") && !Contains(dir, \"\\\"\") && !Contains(dir, \"$\") && !Contains(dir, \"\\\\\") && !Contains(dir, \"`\") && !Contains(dir, \"*\") && !Contains(dir, \"?\") && !Contains(dir, \"[\") && !Contains(dir, \"{\")\nexport const plainDir = oneWord && literal && !Contains(dir, \"|\") && !Contains(dir, \"&\") && !Contains(dir, \"<\") && !Contains(dir, \">\") && !Contains(dir, \"(\") && !Contains(dir, \")\") && !Contains(dir, \"#\")\nexport const rest = plainDir ? Trim(Slice(command, Len(prefix) + (useAnd ? 2 : 1))) : \"\"\nexport const hasRest = rest != \"\" && !StartsWith(rest, \"#\") && !StartsWith(rest, \";\") && !StartsWith(rest, \"&\") && !StartsWith(rest, \"|\")\n\nexport const endReason = view.completion.endReason ?? view.record.endReason\n\n<ToolHeader icon=\"terminal\" title={input.description ?? (hasRest ? rest : input.command)} truncate=\"middle\" failed={endReason != \"killed\" && (endReason == \"timed_out\" || ((view.completion.exitCode ?? view.record.exitCode) ?? 0) != 0 || view.call.isError == true)} />\n"
@@ -714,13 +718,13 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
-        "source": "<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" maxLines={1} tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : <ToolText text={view.output == null ? \"Output\" : \"Output · \" + Text(Count(Lines(view.output ?? \"\"))) + \" lines\"} />}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : view.output == null ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={view.output ?? \"\"} maxLines={40} />}\n"
+        "source": "<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n<ShellOutput task={view.completion.taskId ?? view.record.taskId}>\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" maxLines={1} tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : <ToolText text={view.output == null ? \"Output\" : \"Output · \" + Text(Count(Lines(view.output ?? \"\"))) + \" lines\"} />}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : view.output == null ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={view.output ?? \"\"} maxLines={40} />}\n</ShellOutput>\n"
       }
     },
-    "template_revision": 7,
+    "template_revision": 9,
     "tool": {
       "name": "bash",
       "input_schema": {
@@ -745,8 +749,12 @@
             "description": "Human-readable description shown in UI (5-10 words)",
             "type": "string"
           },
+          "escape_sandbox": {
+            "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
+            "type": "string"
+          },
           "wait": {
-            "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
+            "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
             "type": "boolean"
           },
           "sandbox": {
@@ -787,6 +795,238 @@
       "semantics": 3
     }
   },
+  "tp1:bash:b1b9c46c6f578a6ac0c77a012009ac52df08218edf3bb96814a661a08f185629:3": {
+    "record_schema": {
+      "name": "aft/bash/1",
+      "revision": 2,
+      "fields": {
+        "endReason": "code",
+        "execution": "code",
+        "exitCode": "integer",
+        "outputBytes": "integer",
+        "phase": "code",
+        "runDurationMs": "integer",
+        "target": "code",
+        "taskId": "id"
+      },
+      "completion_fields": {
+        "tail": "text_lines"
+      }
+    },
+    "reads": [],
+    "template": {
+      "row": {
+        "schema": "occipital.template/1",
+        "profile": "tool_row",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
+        },
+        "reads": [],
+        "source": "export const command = Trim(input.command)\nexport const hasCd = input.description == null && StartsWith(command, \"cd \")\nexport const andParts = hasCd ? Split(command, \"&&\") : []\nexport const semiParts = hasCd ? Split(command, \";\") : []\nexport const canSplit = hasCd && !IsError(andParts) && !IsError(semiParts)\nexport const andPrefix = canSplit ? First(andParts) ?? command : command\nexport const semiPrefix = canSplit ? First(semiParts) ?? command : command\nexport const useAnd = Len(andPrefix) < Len(semiPrefix)\nexport const prefix = useAnd ? andPrefix : semiPrefix\nexport const dir = canSplit ? Trim(Slice(Trim(prefix), 3)) : \"\"\nexport const oneWord = dir != \"\" && !Contains(dir, \" \") && !Contains(dir, \"\\t\") && !Contains(prefix, \"\\n\") && !Contains(prefix, \"\\r\")\nexport const literal = !Contains(dir, \"'\") && !Contains(dir, \"\\\"\") && !Contains(dir, \"$\") && !Contains(dir, \"\\\\\") && !Contains(dir, \"`\") && !Contains(dir, \"*\") && !Contains(dir, \"?\") && !Contains(dir, \"[\") && !Contains(dir, \"{\")\nexport const plainDir = oneWord && literal && !Contains(dir, \"|\") && !Contains(dir, \"&\") && !Contains(dir, \"<\") && !Contains(dir, \">\") && !Contains(dir, \"(\") && !Contains(dir, \")\") && !Contains(dir, \"#\")\nexport const rest = plainDir ? Trim(Slice(command, Len(prefix) + (useAnd ? 2 : 1))) : \"\"\nexport const hasRest = rest != \"\" && !StartsWith(rest, \"#\") && !StartsWith(rest, \";\") && !StartsWith(rest, \"&\") && !StartsWith(rest, \"|\")\n\nexport const endReason = view.completion.endReason ?? view.record.endReason\n\n<ToolHeader icon=\"terminal\" title={input.description ?? (hasRest ? rest : input.command)} truncate=\"middle\" failed={endReason != \"killed\" && (endReason == \"timed_out\" || ((view.completion.exitCode ?? view.record.exitCode) ?? 0) != 0 || view.call.isError == true)} />\n"
+      },
+      "page": {
+        "schema": "occipital.template/1",
+        "profile": "tool_page",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
+        },
+        "reads": [],
+        "source": "<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n<ShellOutput task={view.completion.taskId ?? view.record.taskId}>\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" maxLines={1} tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : <ToolText text={view.output == null ? \"Output\" : \"Output · \" + Text(Count(Lines(view.output ?? \"\"))) + \" lines\"} />}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : view.output == null ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={view.output ?? \"\"} maxLines={40} />}\n</ShellOutput>\n"
+      }
+    },
+    "template_revision": 9,
+    "tool": {
+      "name": "bash",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "background": {
+            "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+            "type": "boolean"
+          },
+          "command": {
+            "description": "Shell command to execute. Supports pipes, redirection, and normal shell syntax.",
+            "type": "string"
+          },
+          "compressed": {
+            "description": "When true or omitted, return compressed output with noisy terminal control sequences reduced. Set to false for raw output.",
+            "type": "boolean"
+          },
+          "description": {
+            "description": "Human-readable description shown in UI (5-10 words)",
+            "type": "string"
+          },
+          "pty": {
+            "description": "When true, spawn the command in a real PTY for interactive programs (python/node/bash REPLs, vim). Implies background: true automatically. Inspect with bash_status({ taskId, outputMode: \"screen\" }) and drive interactively with bash_write — its input accepts either a string OR an array like [ \"iHello\", { key: \"esc\" }, \":wq\", { key: \"enter\" } ] for atomic text+key sequences.",
+            "type": "boolean"
+          },
+          "ptyCols": {
+            "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+            "maximum": 140,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "ptyRows": {
+            "description": "PTY terminal height in rows — ignored when pty is false. Defaults to 24 when pty: true. Minimum 1, maximum 60.",
+            "maximum": 60,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "return_paths": {
+            "description": "With runon: up to 64 files to copy back from the build server after the command, as paths relative to workdir inside the project (up to 128 MiB in total). Each verified file replaces the local file at the same path; the result lists every path as returned or not returned, with the reason.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 64,
+            "type": "array"
+          },
+          "runon": {
+            "description": "Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add \",net\" for outbound internet (offline by default). `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). On Linux and Windows, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,16gb` or `windows,16gb` for a Rust build.",
+            "type": "string"
+          },
+          "sandbox": {
+            "const": "host",
+            "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
+            "type": "string"
+          },
+          "timeout": {
+            "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "wait": {
+            "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
+            "type": "boolean"
+          },
+          "workdir": {
+            "description": "Working directory for command execution. Relative paths resolve through the bridge; defaults to the current tool context/project root when omitted.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "command",
+          "description"
+        ],
+        "type": "object"
+      },
+      "semantics": 3
+    }
+  },
+  "tp1:bash:c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0:3": {
+    "record_schema": {
+      "name": "aft/bash/1",
+      "revision": 2,
+      "fields": {
+        "endReason": "code",
+        "execution": "code",
+        "exitCode": "integer",
+        "outputBytes": "integer",
+        "phase": "code",
+        "runDurationMs": "integer",
+        "target": "code",
+        "taskId": "id"
+      },
+      "completion_fields": {
+        "tail": "text_lines"
+      }
+    },
+    "reads": [],
+    "template": {
+      "row": {
+        "schema": "occipital.template/1",
+        "profile": "tool_row",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
+        },
+        "reads": [],
+        "source": "export const command = Trim(input.command)\nexport const hasCd = input.description == null && StartsWith(command, \"cd \")\nexport const andParts = hasCd ? Split(command, \"&&\") : []\nexport const semiParts = hasCd ? Split(command, \";\") : []\nexport const canSplit = hasCd && !IsError(andParts) && !IsError(semiParts)\nexport const andPrefix = canSplit ? First(andParts) ?? command : command\nexport const semiPrefix = canSplit ? First(semiParts) ?? command : command\nexport const useAnd = Len(andPrefix) < Len(semiPrefix)\nexport const prefix = useAnd ? andPrefix : semiPrefix\nexport const dir = canSplit ? Trim(Slice(Trim(prefix), 3)) : \"\"\nexport const oneWord = dir != \"\" && !Contains(dir, \" \") && !Contains(dir, \"\\t\") && !Contains(prefix, \"\\n\") && !Contains(prefix, \"\\r\")\nexport const literal = !Contains(dir, \"'\") && !Contains(dir, \"\\\"\") && !Contains(dir, \"$\") && !Contains(dir, \"\\\\\") && !Contains(dir, \"`\") && !Contains(dir, \"*\") && !Contains(dir, \"?\") && !Contains(dir, \"[\") && !Contains(dir, \"{\")\nexport const plainDir = oneWord && literal && !Contains(dir, \"|\") && !Contains(dir, \"&\") && !Contains(dir, \"<\") && !Contains(dir, \">\") && !Contains(dir, \"(\") && !Contains(dir, \")\") && !Contains(dir, \"#\")\nexport const rest = plainDir ? Trim(Slice(command, Len(prefix) + (useAnd ? 2 : 1))) : \"\"\nexport const hasRest = rest != \"\" && !StartsWith(rest, \"#\") && !StartsWith(rest, \";\") && !StartsWith(rest, \"&\") && !StartsWith(rest, \"|\")\n\nexport const endReason = view.completion.endReason ?? view.record.endReason\n\n<ToolHeader icon=\"terminal\" title={input.description ?? (hasRest ? rest : input.command)} truncate=\"middle\" failed={endReason != \"killed\" && (endReason == \"timed_out\" || ((view.completion.exitCode ?? view.record.exitCode) ?? 0) != 0 || view.call.isError == true)} />\n"
+      },
+      "page": {
+        "schema": "occipital.template/1",
+        "profile": "tool_page",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
+        },
+        "reads": [],
+        "source": "<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n<ShellOutput task={view.completion.taskId ?? view.record.taskId}>\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" maxLines={1} tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : <ToolText text={view.output == null ? \"Output\" : \"Output · \" + Text(Count(Lines(view.output ?? \"\"))) + \" lines\"} />}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : view.output == null ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={view.output ?? \"\"} maxLines={40} />}\n</ShellOutput>\n"
+      }
+    },
+    "template_revision": 8,
+    "tool": {
+      "name": "bash",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "background": {
+            "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+            "type": "boolean"
+          },
+          "command": {
+            "description": "Shell command to execute. Supports pipes, redirection, and normal shell syntax.",
+            "type": "string"
+          },
+          "compressed": {
+            "description": "When true or omitted, return compressed output with noisy terminal control sequences reduced. Set to false for raw output.",
+            "type": "boolean"
+          },
+          "description": {
+            "description": "Human-readable description shown in UI (5-10 words)",
+            "type": "string"
+          },
+          "pty": {
+            "description": "When true, spawn the command in a real PTY for interactive programs (python/node/bash REPLs, vim). Implies background: true automatically. Inspect with bash_status({ taskId, outputMode: \"screen\" }) and drive interactively with bash_write — its input accepts either a string OR an array like [ \"iHello\", { key: \"esc\" }, \":wq\", { key: \"enter\" } ] for atomic text+key sequences.",
+            "type": "boolean"
+          },
+          "ptyCols": {
+            "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+            "maximum": 140,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "ptyRows": {
+            "description": "PTY terminal height in rows — ignored when pty is false. Defaults to 24 when pty: true. Minimum 1, maximum 60.",
+            "maximum": 60,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "sandbox": {
+            "const": "host",
+            "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
+            "type": "string"
+          },
+          "timeout": {
+            "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "wait": {
+            "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
+            "type": "boolean"
+          },
+          "workdir": {
+            "description": "Working directory for command execution. Relative paths resolve through the bridge; defaults to the current tool context/project root when omitted.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "command",
+          "description"
+        ],
+        "type": "object"
+      },
+      "semantics": 3
+    }
+  },
   "tp1:bash:da852fe71bf96fc7597ea7236d99a23f311dbd1d32f6ef026259c7140a70fc0a:2": {
     "record_schema": {
       "name": "aft/bash/1",
@@ -810,7 +1050,7 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "export const command = Trim(input.command)\nexport const hasCd = input.description == null && StartsWith(command, \"cd \")\nexport const andParts = hasCd ? Split(command, \"&&\") : []\nexport const semiParts = hasCd ? Split(command, \";\") : []\nexport const canSplit = hasCd && !IsError(andParts) && !IsError(semiParts)\nexport const andPrefix = canSplit ? First(andParts) ?? command : command\nexport const semiPrefix = canSplit ? First(semiParts) ?? command : command\nexport const useAnd = Len(andPrefix) < Len(semiPrefix)\nexport const prefix = useAnd ? andPrefix : semiPrefix\nexport const dir = canSplit ? Trim(Slice(Trim(prefix), 3)) : \"\"\nexport const oneWord = dir != \"\" && !Contains(dir, \" \") && !Contains(dir, \"\\t\") && !Contains(prefix, \"\\n\") && !Contains(prefix, \"\\r\")\nexport const literal = !Contains(dir, \"'\") && !Contains(dir, \"\\\"\") && !Contains(dir, \"$\") && !Contains(dir, \"\\\\\") && !Contains(dir, \"`\") && !Contains(dir, \"*\") && !Contains(dir, \"?\") && !Contains(dir, \"[\") && !Contains(dir, \"{\")\nexport const plainDir = oneWord && literal && !Contains(dir, \"|\") && !Contains(dir, \"&\") && !Contains(dir, \"<\") && !Contains(dir, \">\") && !Contains(dir, \"(\") && !Contains(dir, \")\") && !Contains(dir, \"#\")\nexport const rest = plainDir ? Trim(Slice(command, Len(prefix) + (useAnd ? 2 : 1))) : \"\"\nexport const hasRest = rest != \"\" && !StartsWith(rest, \"#\") && !StartsWith(rest, \";\") && !StartsWith(rest, \"&\") && !StartsWith(rest, \"|\")\n\nexport const endReason = view.completion.endReason ?? view.record.endReason\n\n<ToolHeader icon=\"terminal\" title={input.description ?? (hasRest ? rest : input.command)} truncate=\"middle\" failed={endReason != \"killed\" && (endReason == \"timed_out\" || ((view.completion.exitCode ?? view.record.exitCode) ?? 0) != 0 || view.call.isError == true)} />\n"
@@ -821,13 +1061,13 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
-        "source": "<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : <ToolText text={view.output == null ? \"Output\" : \"Output · \" + Text(Count(Lines(view.output ?? \"\"))) + \" lines\"} />}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : view.output == null ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={view.output ?? \"\"} maxLines={40} />}\n"
+        "source": "<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n<ShellOutput task={view.completion.taskId ?? view.record.taskId}>\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : <ToolText text={view.output == null ? \"Output\" : \"Output · \" + Text(Count(Lines(view.output ?? \"\"))) + \" lines\"} />}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : view.output == null ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={view.output ?? \"\"} maxLines={40} />}\n</ShellOutput>\n"
       }
     },
-    "template_revision": 7,
+    "template_revision": 8,
     "tool": {
       "name": "bash",
       "input_schema": {
@@ -919,7 +1159,7 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "export const command = Trim(input.command)\nexport const hasCd = input.description == null && StartsWith(command, \"cd \")\nexport const andParts = hasCd ? Split(command, \"&&\") : []\nexport const semiParts = hasCd ? Split(command, \";\") : []\nexport const canSplit = hasCd && !IsError(andParts) && !IsError(semiParts)\nexport const andPrefix = canSplit ? First(andParts) ?? command : command\nexport const semiPrefix = canSplit ? First(semiParts) ?? command : command\nexport const useAnd = Len(andPrefix) < Len(semiPrefix)\nexport const prefix = useAnd ? andPrefix : semiPrefix\nexport const dir = canSplit ? Trim(Slice(Trim(prefix), 3)) : \"\"\nexport const oneWord = dir != \"\" && !Contains(dir, \" \") && !Contains(dir, \"\\t\") && !Contains(prefix, \"\\n\") && !Contains(prefix, \"\\r\")\nexport const literal = !Contains(dir, \"'\") && !Contains(dir, \"\\\"\") && !Contains(dir, \"$\") && !Contains(dir, \"\\\\\") && !Contains(dir, \"`\") && !Contains(dir, \"*\") && !Contains(dir, \"?\") && !Contains(dir, \"[\") && !Contains(dir, \"{\")\nexport const plainDir = oneWord && literal && !Contains(dir, \"|\") && !Contains(dir, \"&\") && !Contains(dir, \"<\") && !Contains(dir, \">\") && !Contains(dir, \"(\") && !Contains(dir, \")\") && !Contains(dir, \"#\")\nexport const rest = plainDir ? Trim(Slice(command, Len(prefix) + (useAnd ? 2 : 1))) : \"\"\nexport const hasRest = rest != \"\" && !StartsWith(rest, \"#\") && !StartsWith(rest, \";\") && !StartsWith(rest, \"&\") && !StartsWith(rest, \"|\")\n\nexport const endReason = view.completion.endReason ?? view.record.endReason\n\n<ToolHeader icon=\"terminal\" title={input.description ?? (hasRest ? rest : input.command)} truncate=\"middle\" failed={endReason != \"killed\" && (endReason == \"timed_out\" || ((view.completion.exitCode ?? view.record.exitCode) ?? 0) != 0 || view.call.isError == true)} />\n"
@@ -930,13 +1170,13 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
-        "source": "<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" maxLines={1} tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : <ToolText text={view.output == null ? \"Output\" : \"Output · \" + Text(Count(Lines(view.output ?? \"\"))) + \" lines\"} />}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : view.output == null ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={view.output ?? \"\"} maxLines={40} />}\n"
+        "source": "<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n<ShellOutput task={view.completion.taskId ?? view.record.taskId}>\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" maxLines={1} tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : <ToolText text={view.output == null ? \"Output\" : \"Output · \" + Text(Count(Lines(view.output ?? \"\"))) + \" lines\"} />}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : view.output == null ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={view.output ?? \"\"} maxLines={40} />}\n</ShellOutput>\n"
       }
     },
-    "template_revision": 6,
+    "template_revision": 7,
     "tool": {
       "name": "bash",
       "input_schema": {
@@ -1025,7 +1265,7 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "<ToolHeader icon=\"edit\" title={FileName(input.path)} subtitle={Folder(input.path)} truncate=\"middle\">\n<Slot width=\"short\">\n{view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" size=\"small\" tone=\"muted\" />\n : (view.completion.reason ?? view.record.reason) == \"no_match\" ? <ToolText text=\"No match\" size=\"small\" tone=\"danger\" />\n : (view.completion.reason ?? view.record.reason) == \"invalid_syntax\" || (view.completion.reason ?? view.record.reason) == \"syntax_error\" ? <ToolText text=\"Invalid syntax\" size=\"small\" tone=\"danger\" />\n : (view.completion.outcome ?? view.record.outcome) == \"partial\" ? <ToolText text=\"Partly applied\" size=\"small\" tone=\"warning\" />\n : (view.completion.outcome ?? view.record.outcome) == \"error\" ? <ToolText text=\"Failed\" size=\"small\" tone=\"danger\" />\n : (view.completion.addedLines ?? view.record.addedLines) != null && (view.completion.removedLines ?? view.record.removedLines) != null\n ? <Card appearance=\"clear\" direction=\"row\" gap=\"xs\"><ToolText text={\"+\" + Text(view.completion.addedLines ?? view.record.addedLines)} font=\"mono\" size=\"small\" tone=\"success\" width=\"natural\" /><ToolText text={\"−\" + Text(view.completion.removedLines ?? view.record.removedLines)} font=\"mono\" size=\"small\" tone=\"danger\" width=\"natural\" /></Card>\n : view.call.phase == \"running\" && view.call.startedAtMs != null ? <Elapsed start={view.call.startedAtMs ?? 0} /> : null}\n</Slot>\n</ToolHeader>\n"
@@ -1036,13 +1276,13 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "export const outcome = view.completion.outcome ?? view.record.outcome\nexport const reason = view.completion.reason ?? view.record.reason\nexport const added = view.completion.addedLines ?? view.record.addedLines\nexport const removed = view.completion.removedLines ?? view.record.removedLines\nexport const count = Count(input.edits ?? [])\nexport const changes = count > 1 ? Text(count) + \" changes\" : \"1 change\"\nexport const invalidSyntax = reason == \"invalid_syntax\" || reason == \"syntax_error\"\nexport const applied = outcome == \"success\" && reason != \"no_match\" && !invalidSyntax\n\n<CardHeader title=\"Edit\" subtitle={applied ? \"Applied · \" + changes + (added != null && removed != null ? \" · +\" + Text(added) + \" −\" + Text(removed) : \"\") : null} />\n\n{reason == \"no_match\" ? <ToolText text=\"Failed\" tone=\"danger\" />\n : invalidSyntax ? <ToolText text=\"Invalid syntax\" tone=\"danger\" />\n : outcome == \"partial\" ? <ToolText text=\"Partly applied\" tone=\"warning\" />\n : outcome == \"error\" ? <ToolText text=\"Failed\" tone=\"danger\" />\n : !applied && view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" /> : null}\n\n{reason == \"no_match\" ? <ToolText text=\"The lines to replace weren’t found.\" />\n : outcome == \"error\" && reason == \"file_not_found\" ? <ToolText text=\"The file doesn’t exist.\" /> : null}\n\n{view.detail.truncated == true ? <ToolText text=\"Only part of the diff was kept.\" tone=\"warning\" /> : null}\n\n{Count(view.detail.hunks ?? []) > 0 ? <Diff hunks={view.detail.hunks} /> : null}\n\n{view.call.phase == \"answered\" && view.call.isError != true && view.detail.truncated != true && Count(view.detail.hunks ?? []) == 0\n ? <ToolText text=\"The full diff is no longer kept. This shows the changes the agent asked for.\" tone=\"warning\" /> : null}\n\n{view.call.phase == \"answered\" && view.call.isError != true && view.detail.truncated != true && Count(view.detail.hunks ?? []) == 0\n ? Each(input.edits ?? [], \"edit\", <CodeBlock codeString={(edit.oldString ?? \"\") + \"\\n→\\n\" + (edit.newString ?? edit.content ?? \"\")} maxLines={40} />)\n : null}\n\n{view.call.phase == \"answered\" && view.call.isError != true && view.detail.truncated != true && Count(view.detail.hunks ?? []) == 0 && (input.appendContent != null || input.content != null)\n ? <CodeBlock codeString={\"→\\n\" + (input.appendContent ?? input.content ?? \"\")} maxLines={40} /> : null}\n"
       }
     },
-    "template_revision": 8,
+    "template_revision": 9,
     "tool": {
       "name": "edit",
       "input_schema": {
@@ -1140,7 +1380,7 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "export const count = view.completion.fileCount ?? view.record.fileCount ?? 0\nexport const path = view.completion.path ?? view.record.path ?? \"\"\nexport const outcome = view.completion.outcome ?? view.record.outcome\nexport const added = view.completion.addedLines ?? view.record.addedLines\nexport const removed = view.completion.removedLines ?? view.record.removedLines\n\n<Slot width=\"fill\">\n<ToolHeader icon=\"edit\" title={count > 1 ? Text(count) + \" files\" : count == 1 && path != \"\" ? FileName(path) : \"Patch\"} subtitle={count == 1 && path != \"\" ? Folder(path) : null} truncate=\"middle\" failed={outcome == \"error\"}>\n<Slot width=\"short\">\n{outcome == \"error\" && count == 0 ? <ToolText text=\"Not applied\" size=\"small\" tone=\"danger\" />\n : outcome == \"partial\" ? <ToolText text=\"Partly applied\" size=\"small\" tone=\"warning\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" size=\"small\" tone=\"muted\" />\n : added != null && removed != null\n ? <Card appearance=\"clear\" direction=\"row\" gap=\"xs\"><ToolText text={\"+\" + Text(added)} font=\"mono\" size=\"small\" tone=\"success\" width=\"natural\" /><ToolText text={\"−\" + Text(removed)} font=\"mono\" size=\"small\" tone=\"danger\" width=\"natural\" /></Card>\n : view.call.phase == \"running\" && view.call.startedAtMs != null ? <Elapsed start={view.call.startedAtMs ?? 0} /> : null}\n</Slot>\n</ToolHeader>\n</Slot>\n"
@@ -1151,13 +1391,13 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "export const outcome = view.completion.outcome ?? view.record.outcome\nexport const count = view.completion.fileCount ?? view.record.fileCount ?? 0\nexport const added = view.completion.addedLines ?? view.record.addedLines\nexport const removed = view.completion.removedLines ?? view.record.removedLines\nexport const changes = count > 1 ? Text(count) + \" changes\" : \"1 change\"\nexport const failed = view.detail.patchFailureCount\nexport const total = count + (failed ?? 0)\nexport const files = view.detail.patchFileCount ?? total\n\n<CardHeader title=\"Patch\" subtitle={outcome == \"success\" ? \"Applied · \" + changes + (added != null && removed != null ? \" · +\" + Text(added) + \" −\" + Text(removed) : \"\")\n : outcome == \"partial\" && failed != null ? \"Partly applied · \" + Text(count) + \" of \" + Text(total) + \" changes\" : null} />\n\n{outcome == \"partial\" && failed == null ? <ToolText text=\"Partly applied\" tone=\"warning\" />\n : outcome == \"error\" && count == 0 ? <ToolText text=\"Not applied\" tone=\"danger\" /> : null}\n\n{outcome == \"error\" && view.detail.failureKind == \"patch_parse\" ? <ToolText text=\"The patch couldn’t be read.\" /> : null}\n\n{view.detail.truncated == true ? <ToolText text=\"Only part of the diff was kept.\" tone=\"warning\" /> : null}\n\n{Each(view.detail.files ?? [], \"file\", [\n  file.diff == null || file.diff == \"\" ? (files > 1 && file.path != null ? <ToolText size=\"large\" text={FileName(file.path ?? \"\")} /> : null)\n  : Contains(file.diff, \"\\n@@ \") ? <Diff path={files > 1 ? file.path : null} hunks={Each(Slice(Split(file.diff, \"\\n@@ \"), 1), \"hunk\",\n    First(Each([Split(hunk, \"\\n\")], \"lines\", {\n      oldStart: Abs(Number(First(Split(First(Split(First(lines), \" \")), \",\")))),\n      newStart: Number(First(Split(First(Slice(Split(First(lines), \" \"), 1)), \",\"))),\n      lines: Each(Slice(lines, 1, EndsWith(hunk, \"\\n\") ? -1 : Count(lines)), \"line\", {\n        kind: StartsWith(line, \"+\") ? \"add\" : StartsWith(line, \"-\") ? \"delete\" : StartsWith(line, \" \") ? \"context\" : \"plain\",\n        text: StartsWith(line, \"+\") || StartsWith(line, \"-\") || StartsWith(line, \" \") ? Slice(line, 1) : line\n      })\n    })))} />\n  : <Diff path={files > 1 ? file.path : null} hunks={[{lines: Each(Slice(Split(EndsWith(file.diff, \"\\n\") ? file.diff : file.diff + \"\\n\", \"\\n\"), 0, -1), \"line\", {kind: \"plain\", text: line})}]} />\n])}\n\n{Each(view.detail.patchFailures ?? [], \"failure\", [\n  <ToolText size=\"large\" text={FileName(failure.path ?? \"\")} />,\n  failure.kind == \"expected_lines\" ? <ToolText text=\"The lines to replace weren’t found.\" />\n    : failure.kind == \"context\" ? <ToolText text=\"The surrounding lines didn’t match.\" />\n    : <ToolText text=\"Failed\" tone=\"danger\" />,\n  failure.truncated == true ? <ToolText text=\"Only part of the diff was kept.\" tone=\"warning\" /> : null,\n  Count(failure.hunks ?? []) > 0 ? <Diff hunks={failure.hunks} /> : null\n])}\n"
       }
     },
-    "template_revision": 9,
+    "template_revision": 10,
     "tool": {
       "name": "patch",
       "input_schema": {
@@ -1199,7 +1439,7 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "<ToolHeader icon=\"edit\" title={FileName(input.path)} subtitle={Folder(input.path)} truncate=\"middle\">\n<Slot width=\"short\">\n{view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" size=\"small\" tone=\"muted\" />\n : (view.completion.reason ?? view.record.reason) == \"no_match\" ? <ToolText text=\"No match\" size=\"small\" tone=\"danger\" />\n : (view.completion.reason ?? view.record.reason) == \"invalid_syntax\" || (view.completion.reason ?? view.record.reason) == \"syntax_error\" ? <ToolText text=\"Invalid syntax\" size=\"small\" tone=\"danger\" />\n : (view.completion.outcome ?? view.record.outcome) == \"partial\" ? <ToolText text=\"Partly applied\" size=\"small\" tone=\"warning\" />\n : (view.completion.outcome ?? view.record.outcome) == \"error\" ? <ToolText text=\"Failed\" size=\"small\" tone=\"danger\" />\n : (view.completion.addedLines ?? view.record.addedLines) != null && (view.completion.removedLines ?? view.record.removedLines) != null\n ? <Card appearance=\"clear\" direction=\"row\" gap=\"xs\"><ToolText text={\"+\" + Text(view.completion.addedLines ?? view.record.addedLines)} font=\"mono\" size=\"small\" tone=\"success\" width=\"natural\" /><ToolText text={\"−\" + Text(view.completion.removedLines ?? view.record.removedLines)} font=\"mono\" size=\"small\" tone=\"danger\" width=\"natural\" /></Card>\n : view.call.phase == \"running\" && view.call.startedAtMs != null ? <Elapsed start={view.call.startedAtMs ?? 0} /> : null}\n</Slot>\n</ToolHeader>\n"
@@ -1210,13 +1450,13 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "export const outcome = view.completion.outcome ?? view.record.outcome\nexport const reason = view.completion.reason ?? view.record.reason\nexport const added = view.completion.addedLines ?? view.record.addedLines\nexport const removed = view.completion.removedLines ?? view.record.removedLines\nexport const invalidSyntax = reason == \"invalid_syntax\" || reason == \"syntax_error\"\nexport const applied = outcome == \"success\" && !invalidSyntax\n\n<CardHeader title=\"Write\" subtitle={applied ? \"Applied · 1 change\" + (added != null && removed != null ? \" · +\" + Text(added) + \" −\" + Text(removed) : \"\") : null} />\n\n{invalidSyntax ? <ToolText text=\"Invalid syntax\" tone=\"danger\" />\n : outcome == \"partial\" ? <ToolText text=\"Partly applied\" tone=\"warning\" />\n : outcome == \"error\" ? <ToolText text=\"Failed\" tone=\"danger\" />\n : !applied && view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" /> : null}\n\n{outcome == \"error\" && view.detail.failureKind == \"write_directory\" ? <ToolText text=\"That path is a folder.\" /> : null}\n\n{applied && view.detail.savedText != null ? <FileContent path={input.path} text={view.detail.savedText} />\n : <CodeBlock codeString={input.content} maxLines={40} />}\n"
       }
     },
-    "template_revision": 9,
+    "template_revision": 10,
     "tool": {
       "name": "write",
       "input_schema": {
@@ -1263,7 +1503,7 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "export const count = view.completion.fileCount ?? view.record.fileCount ?? 0\nexport const path = view.completion.path ?? view.record.path ?? \"\"\nexport const outcome = view.completion.outcome ?? view.record.outcome\nexport const added = view.completion.addedLines ?? view.record.addedLines\nexport const removed = view.completion.removedLines ?? view.record.removedLines\n\n<Slot width=\"fill\">\n<ToolHeader icon=\"edit\" title={count > 1 ? Text(count) + \" files\" : count == 1 && path != \"\" ? FileName(path) : \"Patch\"} subtitle={count == 1 && path != \"\" ? Folder(path) : null} truncate=\"middle\" failed={outcome == \"error\"}>\n<Slot width=\"short\">\n{outcome == \"error\" && count == 0 ? <ToolText text=\"Not applied\" size=\"small\" tone=\"danger\" />\n : outcome == \"partial\" ? <ToolText text=\"Partly applied\" size=\"small\" tone=\"warning\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" size=\"small\" tone=\"muted\" />\n : added != null && removed != null\n ? <Card appearance=\"clear\" direction=\"row\" gap=\"xs\"><ToolText text={\"+\" + Text(added)} font=\"mono\" size=\"small\" tone=\"success\" width=\"natural\" /><ToolText text={\"−\" + Text(removed)} font=\"mono\" size=\"small\" tone=\"danger\" width=\"natural\" /></Card>\n : view.call.phase == \"running\" && view.call.startedAtMs != null ? <Elapsed start={view.call.startedAtMs ?? 0} /> : null}\n</Slot>\n</ToolHeader>\n</Slot>\n"
@@ -1274,13 +1514,13 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "export const outcome = view.completion.outcome ?? view.record.outcome\nexport const count = view.completion.fileCount ?? view.record.fileCount ?? 0\nexport const added = view.completion.addedLines ?? view.record.addedLines\nexport const removed = view.completion.removedLines ?? view.record.removedLines\nexport const changes = count > 1 ? Text(count) + \" changes\" : \"1 change\"\nexport const failed = view.detail.patchFailureCount\nexport const total = count + (failed ?? 0)\nexport const files = view.detail.patchFileCount ?? total\n\n<CardHeader title=\"Patch\" subtitle={outcome == \"success\" ? \"Applied · \" + changes + (added != null && removed != null ? \" · +\" + Text(added) + \" −\" + Text(removed) : \"\")\n : outcome == \"partial\" && failed != null ? \"Partly applied · \" + Text(count) + \" of \" + Text(total) + \" changes\" : null} />\n\n{outcome == \"partial\" && failed == null ? <ToolText text=\"Partly applied\" tone=\"warning\" />\n : outcome == \"error\" && count == 0 ? <ToolText text=\"Not applied\" tone=\"danger\" /> : null}\n\n{outcome == \"error\" && view.detail.failureKind == \"patch_parse\" ? <ToolText text=\"The patch couldn’t be read.\" /> : null}\n\n{view.detail.truncated == true ? <ToolText text=\"Only part of the diff was kept.\" tone=\"warning\" /> : null}\n\n{Each(view.detail.files ?? [], \"file\", [\n  file.diff == null || file.diff == \"\" ? (files > 1 && file.path != null ? <ToolText size=\"large\" text={FileName(file.path ?? \"\")} /> : null)\n  : Contains(file.diff, \"\\n@@ \") ? <Diff path={files > 1 ? file.path : null} hunks={Each(Slice(Split(file.diff, \"\\n@@ \"), 1), \"hunk\",\n    First(Each([Split(hunk, \"\\n\")], \"lines\", {\n      oldStart: Abs(Number(First(Split(First(Split(First(lines), \" \")), \",\")))),\n      newStart: Number(First(Split(First(Slice(Split(First(lines), \" \"), 1)), \",\"))),\n      lines: Each(Slice(lines, 1, EndsWith(hunk, \"\\n\") ? -1 : Count(lines)), \"line\", {\n        kind: StartsWith(line, \"+\") ? \"add\" : StartsWith(line, \"-\") ? \"delete\" : StartsWith(line, \" \") ? \"context\" : \"plain\",\n        text: StartsWith(line, \"+\") || StartsWith(line, \"-\") || StartsWith(line, \" \") ? Slice(line, 1) : line\n      })\n    })))} />\n  : <Diff path={files > 1 ? file.path : null} hunks={[{lines: Each(Slice(Split(EndsWith(file.diff, \"\\n\") ? file.diff : file.diff + \"\\n\", \"\\n\"), 0, -1), \"line\", {kind: \"plain\", text: line})}]} />\n])}\n\n{Each(view.detail.patchFailures ?? [], \"failure\", [\n  <ToolText size=\"large\" text={FileName(failure.path ?? \"\")} />,\n  failure.kind == \"expected_lines\" ? <ToolText text=\"The lines to replace weren’t found.\" />\n    : failure.kind == \"context\" ? <ToolText text=\"The surrounding lines didn’t match.\" />\n    : <ToolText text=\"Failed\" tone=\"danger\" />,\n  failure.truncated == true ? <ToolText text=\"Only part of the diff was kept.\" tone=\"warning\" /> : null,\n  Count(failure.hunks ?? []) > 0 ? <Diff hunks={failure.hunks} /> : null\n])}\n"
       }
     },
-    "template_revision": 9,
+    "template_revision": 10,
     "tool": {
       "name": "apply_patch",
       "input_schema": {
@@ -1325,7 +1565,7 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "export const command = Trim(input.command)\nexport const hasCd = input.description == null && StartsWith(command, \"cd \")\nexport const andParts = hasCd ? Split(command, \"&&\") : []\nexport const semiParts = hasCd ? Split(command, \";\") : []\nexport const canSplit = hasCd && !IsError(andParts) && !IsError(semiParts)\nexport const andPrefix = canSplit ? First(andParts) ?? command : command\nexport const semiPrefix = canSplit ? First(semiParts) ?? command : command\nexport const useAnd = Len(andPrefix) < Len(semiPrefix)\nexport const prefix = useAnd ? andPrefix : semiPrefix\nexport const dir = canSplit ? Trim(Slice(Trim(prefix), 3)) : \"\"\nexport const oneWord = dir != \"\" && !Contains(dir, \" \") && !Contains(dir, \"\\t\") && !Contains(prefix, \"\\n\") && !Contains(prefix, \"\\r\")\nexport const literal = !Contains(dir, \"'\") && !Contains(dir, \"\\\"\") && !Contains(dir, \"$\") && !Contains(dir, \"\\\\\") && !Contains(dir, \"`\") && !Contains(dir, \"*\") && !Contains(dir, \"?\") && !Contains(dir, \"[\") && !Contains(dir, \"{\")\nexport const plainDir = oneWord && literal && !Contains(dir, \"|\") && !Contains(dir, \"&\") && !Contains(dir, \"<\") && !Contains(dir, \">\") && !Contains(dir, \"(\") && !Contains(dir, \")\") && !Contains(dir, \"#\")\nexport const rest = plainDir ? Trim(Slice(command, Len(prefix) + (useAnd ? 2 : 1))) : \"\"\nexport const hasRest = rest != \"\" && !StartsWith(rest, \"#\") && !StartsWith(rest, \";\") && !StartsWith(rest, \"&\") && !StartsWith(rest, \"|\")\n\nexport const endReason = view.completion.endReason ?? view.record.endReason\n\n<ToolHeader icon=\"terminal\" title={input.description ?? (hasRest ? rest : input.command)} truncate=\"middle\" failed={endReason != \"killed\" && (endReason == \"timed_out\" || ((view.completion.exitCode ?? view.record.exitCode) ?? 0) != 0 || view.call.isError == true)} />\n"
@@ -1336,13 +1576,13 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
-        "source": "<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" maxLines={1} tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : <ToolText text={view.output == null ? \"Output\" : \"Output · \" + Text(Count(Lines(view.output ?? \"\"))) + \" lines\"} />}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : view.output == null ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={view.output ?? \"\"} maxLines={40} />}\n"
+        "source": "<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n<ShellOutput task={view.completion.taskId ?? view.record.taskId}>\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" maxLines={1} tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : <ToolText text={view.output == null ? \"Output\" : \"Output · \" + Text(Count(Lines(view.output ?? \"\"))) + \" lines\"} />}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : view.output == null ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={view.output ?? \"\"} maxLines={40} />}\n</ShellOutput>\n"
       }
     },
-    "template_revision": 6,
+    "template_revision": 7,
     "tool": {
       "name": "bash",
       "input_schema": {
@@ -1420,7 +1660,7 @@
       "version": "1.0.0"
     }
   },
-  "tp2:bash:b1b9c46c6f578a6ac0c77a012009ac52df08218edf3bb96814a661a08f185629:1": {
+  "tp2:bash:7a7fc45cf76278648e4272981a54bcb78f7287fd56c1c797a5993f436021923a:1": {
     "record_schema": {
       "name": "aft/bash/1",
       "revision": 2,
@@ -1446,7 +1686,7 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "export const command = Trim(input.command)\nexport const hasCd = input.description == null && StartsWith(command, \"cd \")\nexport const andParts = hasCd ? Split(command, \"&&\") : []\nexport const semiParts = hasCd ? Split(command, \";\") : []\nexport const canSplit = hasCd && !IsError(andParts) && !IsError(semiParts)\nexport const andPrefix = canSplit ? First(andParts) ?? command : command\nexport const semiPrefix = canSplit ? First(semiParts) ?? command : command\nexport const useAnd = Len(andPrefix) < Len(semiPrefix)\nexport const prefix = useAnd ? andPrefix : semiPrefix\nexport const dir = canSplit ? Trim(Slice(Trim(prefix), 3)) : \"\"\nexport const oneWord = dir != \"\" && !Contains(dir, \" \") && !Contains(dir, \"\\t\") && !Contains(prefix, \"\\n\") && !Contains(prefix, \"\\r\")\nexport const literal = !Contains(dir, \"'\") && !Contains(dir, \"\\\"\") && !Contains(dir, \"$\") && !Contains(dir, \"\\\\\") && !Contains(dir, \"`\") && !Contains(dir, \"*\") && !Contains(dir, \"?\") && !Contains(dir, \"[\") && !Contains(dir, \"{\")\nexport const plainDir = oneWord && literal && !Contains(dir, \"|\") && !Contains(dir, \"&\") && !Contains(dir, \"<\") && !Contains(dir, \">\") && !Contains(dir, \"(\") && !Contains(dir, \")\") && !Contains(dir, \"#\")\nexport const rest = plainDir ? Trim(Slice(command, Len(prefix) + (useAnd ? 2 : 1))) : \"\"\nexport const hasRest = rest != \"\" && !StartsWith(rest, \"#\") && !StartsWith(rest, \";\") && !StartsWith(rest, \"&\") && !StartsWith(rest, \"|\")\n\nexport const endReason = view.completion.endReason ?? view.record.endReason\n\n<ToolHeader icon=\"terminal\" title={input.description ?? (hasRest ? rest : input.command)} truncate=\"middle\" failed={endReason != \"killed\" && (endReason == \"timed_out\" || ((view.completion.exitCode ?? view.record.exitCode) ?? 0) != 0 || view.call.isError == true)} />\n"
@@ -1457,13 +1697,13 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
-        "source": "<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" maxLines={1} tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : <ToolText text={view.output == null ? \"Output\" : \"Output · \" + Text(Count(Lines(view.output ?? \"\"))) + \" lines\"} />}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : view.output == null ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={view.output ?? \"\"} maxLines={40} />}\n"
+        "source": "<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n<ShellOutput task={view.completion.taskId ?? view.record.taskId}>\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" maxLines={1} tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : <ToolText text={view.output == null ? \"Output\" : \"Output · \" + Text(Count(Lines(view.output ?? \"\"))) + \" lines\"} />}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : view.output == null ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={view.output ?? \"\"} maxLines={40} />}\n</ShellOutput>\n"
       }
     },
-    "template_revision": 8,
+    "template_revision": 10,
     "tool": {
       "name": "bash",
       "input_schema": {
@@ -1488,8 +1728,12 @@
             "description": "Human-readable description shown in UI (5-10 words)",
             "type": "string"
           },
+          "escape_sandbox": {
+            "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
+            "type": "string"
+          },
           "wait": {
-            "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
+            "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
             "type": "boolean"
           },
           "sandbox": {
@@ -1538,6 +1782,242 @@
           "command",
           "description"
         ]
+      },
+      "version": "1.0.0"
+    }
+  },
+  "tp2:bash:9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27:1": {
+    "record_schema": {
+      "name": "aft/bash/1",
+      "revision": 2,
+      "fields": {
+        "endReason": "code",
+        "execution": "code",
+        "exitCode": "integer",
+        "outputBytes": "integer",
+        "phase": "code",
+        "runDurationMs": "integer",
+        "target": "code",
+        "taskId": "id"
+      },
+      "completion_fields": {
+        "tail": "text_lines"
+      }
+    },
+    "reads": [],
+    "template": {
+      "row": {
+        "schema": "occipital.template/1",
+        "profile": "tool_row",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
+        },
+        "reads": [],
+        "source": "export const command = Trim(input.command)\nexport const hasCd = input.description == null && StartsWith(command, \"cd \")\nexport const andParts = hasCd ? Split(command, \"&&\") : []\nexport const semiParts = hasCd ? Split(command, \";\") : []\nexport const canSplit = hasCd && !IsError(andParts) && !IsError(semiParts)\nexport const andPrefix = canSplit ? First(andParts) ?? command : command\nexport const semiPrefix = canSplit ? First(semiParts) ?? command : command\nexport const useAnd = Len(andPrefix) < Len(semiPrefix)\nexport const prefix = useAnd ? andPrefix : semiPrefix\nexport const dir = canSplit ? Trim(Slice(Trim(prefix), 3)) : \"\"\nexport const oneWord = dir != \"\" && !Contains(dir, \" \") && !Contains(dir, \"\\t\") && !Contains(prefix, \"\\n\") && !Contains(prefix, \"\\r\")\nexport const literal = !Contains(dir, \"'\") && !Contains(dir, \"\\\"\") && !Contains(dir, \"$\") && !Contains(dir, \"\\\\\") && !Contains(dir, \"`\") && !Contains(dir, \"*\") && !Contains(dir, \"?\") && !Contains(dir, \"[\") && !Contains(dir, \"{\")\nexport const plainDir = oneWord && literal && !Contains(dir, \"|\") && !Contains(dir, \"&\") && !Contains(dir, \"<\") && !Contains(dir, \">\") && !Contains(dir, \"(\") && !Contains(dir, \")\") && !Contains(dir, \"#\")\nexport const rest = plainDir ? Trim(Slice(command, Len(prefix) + (useAnd ? 2 : 1))) : \"\"\nexport const hasRest = rest != \"\" && !StartsWith(rest, \"#\") && !StartsWith(rest, \";\") && !StartsWith(rest, \"&\") && !StartsWith(rest, \"|\")\n\nexport const endReason = view.completion.endReason ?? view.record.endReason\n\n<ToolHeader icon=\"terminal\" title={input.description ?? (hasRest ? rest : input.command)} truncate=\"middle\" failed={endReason != \"killed\" && (endReason == \"timed_out\" || ((view.completion.exitCode ?? view.record.exitCode) ?? 0) != 0 || view.call.isError == true)} />\n"
+      },
+      "page": {
+        "schema": "occipital.template/1",
+        "profile": "tool_page",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
+        },
+        "reads": [],
+        "source": "<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n<ShellOutput task={view.completion.taskId ?? view.record.taskId}>\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" maxLines={1} tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : <ToolText text={view.output == null ? \"Output\" : \"Output · \" + Text(Count(Lines(view.output ?? \"\"))) + \" lines\"} />}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : view.output == null ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={view.output ?? \"\"} maxLines={40} />}\n</ShellOutput>\n"
+      }
+    },
+    "template_revision": 9,
+    "tool": {
+      "name": "bash",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "command": {
+            "description": "Shell command to execute. Supports pipes, redirection, and normal shell syntax.",
+            "type": "string"
+          },
+          "timeout": {
+            "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "workdir": {
+            "description": "Working directory for command execution. Relative paths resolve through the bridge; defaults to the current tool context/project root when omitted.",
+            "type": "string"
+          },
+          "description": {
+            "description": "Human-readable description shown in UI (5-10 words)",
+            "type": "string"
+          },
+          "escape_sandbox": {
+            "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
+            "type": "string"
+          },
+          "wait": {
+            "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
+            "type": "boolean"
+          },
+          "sandbox": {
+            "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
+            "type": "string",
+            "const": "host"
+          },
+          "background": {
+            "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+            "type": "boolean"
+          },
+          "compressed": {
+            "description": "When true or omitted, return compressed output with noisy terminal control sequences reduced. Set to false for raw output.",
+            "type": "boolean"
+          },
+          "pty": {
+            "description": "When true, spawn the command in a real PTY for interactive programs (python/node/bash REPLs, vim). Implies background: true automatically. Inspect with bash_status({ taskId, outputMode: \"screen\" }) and drive interactively with bash_write — its input accepts either a string OR an array like [ \"iHello\", { key: \"esc\" }, \":wq\", { key: \"enter\" } ] for atomic text+key sequences.",
+            "type": "boolean"
+          },
+          "ptyRows": {
+            "description": "PTY terminal height in rows — ignored when pty is false. Defaults to 24 when pty: true. Minimum 1, maximum 60.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 60
+          },
+          "ptyCols": {
+            "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 140
+          }
+        },
+        "required": [
+          "command",
+          "description"
+        ]
+      },
+      "version": "1.0.0"
+    }
+  },
+  "tp2:bash:b1b9c46c6f578a6ac0c77a012009ac52df08218edf3bb96814a661a08f185629:1": {
+    "record_schema": {
+      "name": "aft/bash/1",
+      "revision": 2,
+      "fields": {
+        "endReason": "code",
+        "execution": "code",
+        "exitCode": "integer",
+        "outputBytes": "integer",
+        "phase": "code",
+        "runDurationMs": "integer",
+        "target": "code",
+        "taskId": "id"
+      },
+      "completion_fields": {
+        "tail": "text_lines"
+      }
+    },
+    "reads": [],
+    "template": {
+      "row": {
+        "schema": "occipital.template/1",
+        "profile": "tool_row",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
+        },
+        "reads": [],
+        "source": "export const command = Trim(input.command)\nexport const hasCd = input.description == null && StartsWith(command, \"cd \")\nexport const andParts = hasCd ? Split(command, \"&&\") : []\nexport const semiParts = hasCd ? Split(command, \";\") : []\nexport const canSplit = hasCd && !IsError(andParts) && !IsError(semiParts)\nexport const andPrefix = canSplit ? First(andParts) ?? command : command\nexport const semiPrefix = canSplit ? First(semiParts) ?? command : command\nexport const useAnd = Len(andPrefix) < Len(semiPrefix)\nexport const prefix = useAnd ? andPrefix : semiPrefix\nexport const dir = canSplit ? Trim(Slice(Trim(prefix), 3)) : \"\"\nexport const oneWord = dir != \"\" && !Contains(dir, \" \") && !Contains(dir, \"\\t\") && !Contains(prefix, \"\\n\") && !Contains(prefix, \"\\r\")\nexport const literal = !Contains(dir, \"'\") && !Contains(dir, \"\\\"\") && !Contains(dir, \"$\") && !Contains(dir, \"\\\\\") && !Contains(dir, \"`\") && !Contains(dir, \"*\") && !Contains(dir, \"?\") && !Contains(dir, \"[\") && !Contains(dir, \"{\")\nexport const plainDir = oneWord && literal && !Contains(dir, \"|\") && !Contains(dir, \"&\") && !Contains(dir, \"<\") && !Contains(dir, \">\") && !Contains(dir, \"(\") && !Contains(dir, \")\") && !Contains(dir, \"#\")\nexport const rest = plainDir ? Trim(Slice(command, Len(prefix) + (useAnd ? 2 : 1))) : \"\"\nexport const hasRest = rest != \"\" && !StartsWith(rest, \"#\") && !StartsWith(rest, \";\") && !StartsWith(rest, \"&\") && !StartsWith(rest, \"|\")\n\nexport const endReason = view.completion.endReason ?? view.record.endReason\n\n<ToolHeader icon=\"terminal\" title={input.description ?? (hasRest ? rest : input.command)} truncate=\"middle\" failed={endReason != \"killed\" && (endReason == \"timed_out\" || ((view.completion.exitCode ?? view.record.exitCode) ?? 0) != 0 || view.call.isError == true)} />\n"
+      },
+      "page": {
+        "schema": "occipital.template/1",
+        "profile": "tool_page",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
+        },
+        "reads": [],
+        "source": "<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n<ShellOutput task={view.completion.taskId ?? view.record.taskId}>\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" maxLines={1} tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : <ToolText text={view.output == null ? \"Output\" : \"Output · \" + Text(Count(Lines(view.output ?? \"\"))) + \" lines\"} />}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : view.output == null ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={view.output ?? \"\"} maxLines={40} />}\n</ShellOutput>\n"
+      }
+    },
+    "template_revision": 9,
+    "tool": {
+      "name": "bash",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "background": {
+            "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+            "type": "boolean"
+          },
+          "command": {
+            "description": "Shell command to execute. Supports pipes, redirection, and normal shell syntax.",
+            "type": "string"
+          },
+          "compressed": {
+            "description": "When true or omitted, return compressed output with noisy terminal control sequences reduced. Set to false for raw output.",
+            "type": "boolean"
+          },
+          "description": {
+            "description": "Human-readable description shown in UI (5-10 words)",
+            "type": "string"
+          },
+          "pty": {
+            "description": "When true, spawn the command in a real PTY for interactive programs (python/node/bash REPLs, vim). Implies background: true automatically. Inspect with bash_status({ taskId, outputMode: \"screen\" }) and drive interactively with bash_write — its input accepts either a string OR an array like [ \"iHello\", { key: \"esc\" }, \":wq\", { key: \"enter\" } ] for atomic text+key sequences.",
+            "type": "boolean"
+          },
+          "ptyCols": {
+            "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+            "maximum": 140,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "ptyRows": {
+            "description": "PTY terminal height in rows — ignored when pty is false. Defaults to 24 when pty: true. Minimum 1, maximum 60.",
+            "maximum": 60,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "return_paths": {
+            "description": "With runon: up to 64 files to copy back from the build server after the command, as paths relative to workdir inside the project (up to 128 MiB in total). Each verified file replaces the local file at the same path; the result lists every path as returned or not returned, with the reason.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 64,
+            "type": "array"
+          },
+          "runon": {
+            "description": "Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add \",net\" for outbound internet (offline by default). `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). On Linux and Windows, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,16gb` or `windows,16gb` for a Rust build.",
+            "type": "string"
+          },
+          "sandbox": {
+            "const": "host",
+            "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
+            "type": "string"
+          },
+          "timeout": {
+            "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "wait": {
+            "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
+            "type": "boolean"
+          },
+          "workdir": {
+            "description": "Working directory for command execution. Relative paths resolve through the bridge; defaults to the current tool context/project root when omitted.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "command",
+          "description"
+        ],
+        "type": "object"
       },
       "version": "1.0.0"
     }
@@ -1568,7 +2048,7 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "export const command = Trim(input.command)\nexport const hasCd = input.description == null && StartsWith(command, \"cd \")\nexport const andParts = hasCd ? Split(command, \"&&\") : []\nexport const semiParts = hasCd ? Split(command, \";\") : []\nexport const canSplit = hasCd && !IsError(andParts) && !IsError(semiParts)\nexport const andPrefix = canSplit ? First(andParts) ?? command : command\nexport const semiPrefix = canSplit ? First(semiParts) ?? command : command\nexport const useAnd = Len(andPrefix) < Len(semiPrefix)\nexport const prefix = useAnd ? andPrefix : semiPrefix\nexport const dir = canSplit ? Trim(Slice(Trim(prefix), 3)) : \"\"\nexport const oneWord = dir != \"\" && !Contains(dir, \" \") && !Contains(dir, \"\\t\") && !Contains(prefix, \"\\n\") && !Contains(prefix, \"\\r\")\nexport const literal = !Contains(dir, \"'\") && !Contains(dir, \"\\\"\") && !Contains(dir, \"$\") && !Contains(dir, \"\\\\\") && !Contains(dir, \"`\") && !Contains(dir, \"*\") && !Contains(dir, \"?\") && !Contains(dir, \"[\") && !Contains(dir, \"{\")\nexport const plainDir = oneWord && literal && !Contains(dir, \"|\") && !Contains(dir, \"&\") && !Contains(dir, \"<\") && !Contains(dir, \">\") && !Contains(dir, \"(\") && !Contains(dir, \")\") && !Contains(dir, \"#\")\nexport const rest = plainDir ? Trim(Slice(command, Len(prefix) + (useAnd ? 2 : 1))) : \"\"\nexport const hasRest = rest != \"\" && !StartsWith(rest, \"#\") && !StartsWith(rest, \";\") && !StartsWith(rest, \"&\") && !StartsWith(rest, \"|\")\n\nexport const endReason = view.completion.endReason ?? view.record.endReason\n\n<ToolHeader icon=\"terminal\" title={input.description ?? (hasRest ? rest : input.command)} truncate=\"middle\" failed={endReason != \"killed\" && (endReason == \"timed_out\" || ((view.completion.exitCode ?? view.record.exitCode) ?? 0) != 0 || view.call.isError == true)} />\n"
@@ -1579,87 +2059,87 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
-        "source": "<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" maxLines={1} tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : <ToolText text={view.output == null ? \"Output\" : \"Output · \" + Text(Count(Lines(view.output ?? \"\"))) + \" lines\"} />}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : view.output == null ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={view.output ?? \"\"} maxLines={40} />}\n"
+        "source": "<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n<ShellOutput task={view.completion.taskId ?? view.record.taskId}>\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" maxLines={1} tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : <ToolText text={view.output == null ? \"Output\" : \"Output · \" + Text(Count(Lines(view.output ?? \"\"))) + \" lines\"} />}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : view.output == null ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={view.output ?? \"\"} maxLines={40} />}\n</ShellOutput>\n"
       }
     },
-    "template_revision": 8,
+    "template_revision": 9,
     "tool": {
       "name": "bash",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object",
         "properties": {
-          "command": {
-            "description": "Shell command to execute. Supports pipes, redirection, and normal shell syntax.",
-            "type": "string"
-          },
-          "timeout": {
-            "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 9007199254740991
-          },
-          "workdir": {
-            "description": "Working directory for command execution. Relative paths resolve through the bridge; defaults to the current tool context/project root when omitted.",
-            "type": "string"
-          },
-          "description": {
-            "description": "Human-readable description shown in UI (5-10 words)",
-            "type": "string"
-          },
-          "wait": {
-            "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
-            "type": "boolean"
-          },
-          "sandbox": {
-            "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-            "type": "string",
-            "const": "host"
-          },
           "background": {
             "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
             "type": "boolean"
+          },
+          "command": {
+            "description": "Shell command to execute. Supports pipes, redirection, and normal shell syntax.",
+            "type": "string"
           },
           "compressed": {
             "description": "When true or omitted, return compressed output with noisy terminal control sequences reduced. Set to false for raw output.",
             "type": "boolean"
           },
+          "description": {
+            "description": "Human-readable description shown in UI (5-10 words)",
+            "type": "string"
+          },
           "pty": {
             "description": "When true, spawn the command in a real PTY for interactive programs (python/node/bash REPLs, vim). Implies background: true automatically. Inspect with bash_status({ taskId, outputMode: \"screen\" }) and drive interactively with bash_write — its input accepts either a string OR an array like [ \"iHello\", { key: \"esc\" }, \":wq\", { key: \"enter\" } ] for atomic text+key sequences.",
             "type": "boolean"
           },
-          "ptyRows": {
-            "description": "PTY terminal height in rows — ignored when pty is false. Defaults to 24 when pty: true. Minimum 1, maximum 60.",
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 60
-          },
           "ptyCols": {
             "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-            "type": "integer",
+            "maximum": 140,
             "minimum": 1,
-            "maximum": 140
+            "type": "integer"
           },
-          "runon": {
-            "type": "string",
-            "description": "Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add \",net\" for outbound internet (offline by default). `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). On Linux and Windows, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,16gb` or `windows,16gb` for a Rust build."
+          "ptyRows": {
+            "description": "PTY terminal height in rows — ignored when pty is false. Defaults to 24 when pty: true. Minimum 1, maximum 60.",
+            "maximum": 60,
+            "minimum": 1,
+            "type": "integer"
           },
           "return_paths": {
-            "type": "array",
+            "description": "With runon: up to 64 files to copy back from the build server after the command, as paths relative to workdir inside the project (up to 128 MiB in total). Each verified file replaces the local file at the same path; the result lists every path as returned or not returned, with the reason.",
             "items": {
               "type": "string"
             },
             "maxItems": 64,
-            "description": "With runon: up to 64 files to copy back from the build server after the command, as paths relative to workdir inside the project (up to 128 MiB in total). Each verified file replaces the local file at the same path; the result lists every path as returned or not returned, with the reason."
+            "type": "array"
+          },
+          "runon": {
+            "description": "Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add \",net\" for outbound internet (offline by default). `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). On Linux and Windows, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,16gb` or `windows,16gb` for a Rust build.",
+            "type": "string"
+          },
+          "sandbox": {
+            "const": "host",
+            "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
+            "type": "string"
+          },
+          "timeout": {
+            "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "wait": {
+            "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
+            "type": "boolean"
+          },
+          "workdir": {
+            "description": "Working directory for command execution. Relative paths resolve through the bridge; defaults to the current tool context/project root when omitted.",
+            "type": "string"
           }
         },
         "required": [
           "command",
           "description"
-        ]
+        ],
+        "type": "object"
       },
       "version": "2.0.0"
     }
@@ -1690,7 +2170,7 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "export const command = Trim(input.command)\nexport const hasCd = input.description == null && StartsWith(command, \"cd \")\nexport const andParts = hasCd ? Split(command, \"&&\") : []\nexport const semiParts = hasCd ? Split(command, \";\") : []\nexport const canSplit = hasCd && !IsError(andParts) && !IsError(semiParts)\nexport const andPrefix = canSplit ? First(andParts) ?? command : command\nexport const semiPrefix = canSplit ? First(semiParts) ?? command : command\nexport const useAnd = Len(andPrefix) < Len(semiPrefix)\nexport const prefix = useAnd ? andPrefix : semiPrefix\nexport const dir = canSplit ? Trim(Slice(Trim(prefix), 3)) : \"\"\nexport const oneWord = dir != \"\" && !Contains(dir, \" \") && !Contains(dir, \"\\t\") && !Contains(prefix, \"\\n\") && !Contains(prefix, \"\\r\")\nexport const literal = !Contains(dir, \"'\") && !Contains(dir, \"\\\"\") && !Contains(dir, \"$\") && !Contains(dir, \"\\\\\") && !Contains(dir, \"`\") && !Contains(dir, \"*\") && !Contains(dir, \"?\") && !Contains(dir, \"[\") && !Contains(dir, \"{\")\nexport const plainDir = oneWord && literal && !Contains(dir, \"|\") && !Contains(dir, \"&\") && !Contains(dir, \"<\") && !Contains(dir, \">\") && !Contains(dir, \"(\") && !Contains(dir, \")\") && !Contains(dir, \"#\")\nexport const rest = plainDir ? Trim(Slice(command, Len(prefix) + (useAnd ? 2 : 1))) : \"\"\nexport const hasRest = rest != \"\" && !StartsWith(rest, \"#\") && !StartsWith(rest, \";\") && !StartsWith(rest, \"&\") && !StartsWith(rest, \"|\")\n\nexport const endReason = view.completion.endReason ?? view.record.endReason\n\n<ToolHeader icon=\"terminal\" title={input.description ?? (hasRest ? rest : input.command)} truncate=\"middle\" failed={endReason != \"killed\" && (endReason == \"timed_out\" || ((view.completion.exitCode ?? view.record.exitCode) ?? 0) != 0 || view.call.isError == true)} />\n"
@@ -1701,75 +2181,75 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
-        "source": "<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" maxLines={1} tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : <ToolText text={view.output == null ? \"Output\" : \"Output · \" + Text(Count(Lines(view.output ?? \"\"))) + \" lines\"} />}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : view.output == null ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={view.output ?? \"\"} maxLines={40} />}\n"
+        "source": "<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n<ShellOutput task={view.completion.taskId ?? view.record.taskId}>\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" maxLines={1} tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : <ToolText text={view.output == null ? \"Output\" : \"Output · \" + Text(Count(Lines(view.output ?? \"\"))) + \" lines\"} />}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : view.output == null ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={view.output ?? \"\"} maxLines={40} />}\n</ShellOutput>\n"
       }
     },
-    "template_revision": 7,
+    "template_revision": 8,
     "tool": {
       "name": "bash",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object",
         "properties": {
-          "command": {
-            "description": "Shell command to execute. Supports pipes, redirection, and normal shell syntax.",
-            "type": "string"
-          },
-          "timeout": {
-            "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 9007199254740991
-          },
-          "workdir": {
-            "description": "Working directory for command execution. Relative paths resolve through the bridge; defaults to the current tool context/project root when omitted.",
-            "type": "string"
-          },
-          "description": {
-            "description": "Human-readable description shown in UI (5-10 words)",
-            "type": "string"
-          },
-          "wait": {
-            "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
-            "type": "boolean"
-          },
-          "sandbox": {
-            "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-            "type": "string",
-            "const": "host"
-          },
           "background": {
             "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
             "type": "boolean"
+          },
+          "command": {
+            "description": "Shell command to execute. Supports pipes, redirection, and normal shell syntax.",
+            "type": "string"
           },
           "compressed": {
             "description": "When true or omitted, return compressed output with noisy terminal control sequences reduced. Set to false for raw output.",
             "type": "boolean"
           },
+          "description": {
+            "description": "Human-readable description shown in UI (5-10 words)",
+            "type": "string"
+          },
           "pty": {
             "description": "When true, spawn the command in a real PTY for interactive programs (python/node/bash REPLs, vim). Implies background: true automatically. Inspect with bash_status({ taskId, outputMode: \"screen\" }) and drive interactively with bash_write — its input accepts either a string OR an array like [ \"iHello\", { key: \"esc\" }, \":wq\", { key: \"enter\" } ] for atomic text+key sequences.",
             "type": "boolean"
           },
-          "ptyRows": {
-            "description": "PTY terminal height in rows — ignored when pty is false. Defaults to 24 when pty: true. Minimum 1, maximum 60.",
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 60
-          },
           "ptyCols": {
             "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-            "type": "integer",
+            "maximum": 140,
             "minimum": 1,
-            "maximum": 140
+            "type": "integer"
+          },
+          "ptyRows": {
+            "description": "PTY terminal height in rows — ignored when pty is false. Defaults to 24 when pty: true. Minimum 1, maximum 60.",
+            "maximum": 60,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "sandbox": {
+            "const": "host",
+            "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
+            "type": "string"
+          },
+          "timeout": {
+            "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "wait": {
+            "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
+            "type": "boolean"
+          },
+          "workdir": {
+            "description": "Working directory for command execution. Relative paths resolve through the bridge; defaults to the current tool context/project root when omitted.",
+            "type": "string"
           }
         },
         "required": [
           "command",
           "description"
-        ]
+        ],
+        "type": "object"
       },
       "version": "1.0.0"
     }
@@ -1800,7 +2280,7 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "export const command = Trim(input.command)\nexport const hasCd = input.description == null && StartsWith(command, \"cd \")\nexport const andParts = hasCd ? Split(command, \"&&\") : []\nexport const semiParts = hasCd ? Split(command, \";\") : []\nexport const canSplit = hasCd && !IsError(andParts) && !IsError(semiParts)\nexport const andPrefix = canSplit ? First(andParts) ?? command : command\nexport const semiPrefix = canSplit ? First(semiParts) ?? command : command\nexport const useAnd = Len(andPrefix) < Len(semiPrefix)\nexport const prefix = useAnd ? andPrefix : semiPrefix\nexport const dir = canSplit ? Trim(Slice(Trim(prefix), 3)) : \"\"\nexport const oneWord = dir != \"\" && !Contains(dir, \" \") && !Contains(dir, \"\\t\") && !Contains(prefix, \"\\n\") && !Contains(prefix, \"\\r\")\nexport const literal = !Contains(dir, \"'\") && !Contains(dir, \"\\\"\") && !Contains(dir, \"$\") && !Contains(dir, \"\\\\\") && !Contains(dir, \"`\") && !Contains(dir, \"*\") && !Contains(dir, \"?\") && !Contains(dir, \"[\") && !Contains(dir, \"{\")\nexport const plainDir = oneWord && literal && !Contains(dir, \"|\") && !Contains(dir, \"&\") && !Contains(dir, \"<\") && !Contains(dir, \">\") && !Contains(dir, \"(\") && !Contains(dir, \")\") && !Contains(dir, \"#\")\nexport const rest = plainDir ? Trim(Slice(command, Len(prefix) + (useAnd ? 2 : 1))) : \"\"\nexport const hasRest = rest != \"\" && !StartsWith(rest, \"#\") && !StartsWith(rest, \";\") && !StartsWith(rest, \"&\") && !StartsWith(rest, \"|\")\n\nexport const endReason = view.completion.endReason ?? view.record.endReason\n\n<ToolHeader icon=\"terminal\" title={input.description ?? (hasRest ? rest : input.command)} truncate=\"middle\" failed={endReason != \"killed\" && (endReason == \"timed_out\" || ((view.completion.exitCode ?? view.record.exitCode) ?? 0) != 0 || view.call.isError == true)} />\n"
@@ -1811,75 +2291,75 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
-        "source": "<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" maxLines={1} tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : <ToolText text={view.output == null ? \"Output\" : \"Output · \" + Text(Count(Lines(view.output ?? \"\"))) + \" lines\"} />}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : view.output == null ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={view.output ?? \"\"} maxLines={40} />}\n"
+        "source": "<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n<ShellOutput task={view.completion.taskId ?? view.record.taskId}>\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" maxLines={1} tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : <ToolText text={view.output == null ? \"Output\" : \"Output · \" + Text(Count(Lines(view.output ?? \"\"))) + \" lines\"} />}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : view.output == null ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={view.output ?? \"\"} maxLines={40} />}\n</ShellOutput>\n"
       }
     },
-    "template_revision": 7,
+    "template_revision": 8,
     "tool": {
       "name": "bash",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object",
         "properties": {
-          "command": {
-            "description": "Shell command to execute. Supports pipes, redirection, and normal shell syntax.",
-            "type": "string"
-          },
-          "timeout": {
-            "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 9007199254740991
-          },
-          "workdir": {
-            "description": "Working directory for command execution. Relative paths resolve through the bridge; defaults to the current tool context/project root when omitted.",
-            "type": "string"
-          },
-          "description": {
-            "description": "Human-readable description shown in UI (5-10 words)",
-            "type": "string"
-          },
-          "wait": {
-            "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
-            "type": "boolean"
-          },
-          "sandbox": {
-            "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-            "type": "string",
-            "const": "host"
-          },
           "background": {
             "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
             "type": "boolean"
+          },
+          "command": {
+            "description": "Shell command to execute. Supports pipes, redirection, and normal shell syntax.",
+            "type": "string"
           },
           "compressed": {
             "description": "When true or omitted, return compressed output with noisy terminal control sequences reduced. Set to false for raw output.",
             "type": "boolean"
           },
+          "description": {
+            "description": "Human-readable description shown in UI (5-10 words)",
+            "type": "string"
+          },
           "pty": {
             "description": "When true, spawn the command in a real PTY for interactive programs (python/node/bash REPLs, vim). Implies background: true automatically. Inspect with bash_status({ taskId, outputMode: \"screen\" }) and drive interactively with bash_write — its input accepts either a string OR an array like [ \"iHello\", { key: \"esc\" }, \":wq\", { key: \"enter\" } ] for atomic text+key sequences.",
             "type": "boolean"
           },
-          "ptyRows": {
-            "description": "PTY terminal height in rows — ignored when pty is false. Defaults to 24 when pty: true. Minimum 1, maximum 60.",
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 60
-          },
           "ptyCols": {
             "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-            "type": "integer",
+            "maximum": 140,
             "minimum": 1,
-            "maximum": 140
+            "type": "integer"
+          },
+          "ptyRows": {
+            "description": "PTY terminal height in rows — ignored when pty is false. Defaults to 24 when pty: true. Minimum 1, maximum 60.",
+            "maximum": 60,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "sandbox": {
+            "const": "host",
+            "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
+            "type": "string"
+          },
+          "timeout": {
+            "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "wait": {
+            "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
+            "type": "boolean"
+          },
+          "workdir": {
+            "description": "Working directory for command execution. Relative paths resolve through the bridge; defaults to the current tool context/project root when omitted.",
+            "type": "string"
           }
         },
         "required": [
           "command",
           "description"
-        ]
+        ],
+        "type": "object"
       },
       "version": "2.0.0"
     }
@@ -1910,7 +2390,7 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "export const command = Trim(input.command)\nexport const hasCd = input.description == null && StartsWith(command, \"cd \")\nexport const andParts = hasCd ? Split(command, \"&&\") : []\nexport const semiParts = hasCd ? Split(command, \";\") : []\nexport const canSplit = hasCd && !IsError(andParts) && !IsError(semiParts)\nexport const andPrefix = canSplit ? First(andParts) ?? command : command\nexport const semiPrefix = canSplit ? First(semiParts) ?? command : command\nexport const useAnd = Len(andPrefix) < Len(semiPrefix)\nexport const prefix = useAnd ? andPrefix : semiPrefix\nexport const dir = canSplit ? Trim(Slice(Trim(prefix), 3)) : \"\"\nexport const oneWord = dir != \"\" && !Contains(dir, \" \") && !Contains(dir, \"\\t\") && !Contains(prefix, \"\\n\") && !Contains(prefix, \"\\r\")\nexport const literal = !Contains(dir, \"'\") && !Contains(dir, \"\\\"\") && !Contains(dir, \"$\") && !Contains(dir, \"\\\\\") && !Contains(dir, \"`\") && !Contains(dir, \"*\") && !Contains(dir, \"?\") && !Contains(dir, \"[\") && !Contains(dir, \"{\")\nexport const plainDir = oneWord && literal && !Contains(dir, \"|\") && !Contains(dir, \"&\") && !Contains(dir, \"<\") && !Contains(dir, \">\") && !Contains(dir, \"(\") && !Contains(dir, \")\") && !Contains(dir, \"#\")\nexport const rest = plainDir ? Trim(Slice(command, Len(prefix) + (useAnd ? 2 : 1))) : \"\"\nexport const hasRest = rest != \"\" && !StartsWith(rest, \"#\") && !StartsWith(rest, \";\") && !StartsWith(rest, \"&\") && !StartsWith(rest, \"|\")\n\nexport const endReason = view.completion.endReason ?? view.record.endReason\n\n<ToolHeader icon=\"terminal\" title={input.description ?? (hasRest ? rest : input.command)} truncate=\"middle\" failed={endReason != \"killed\" && (endReason == \"timed_out\" || ((view.completion.exitCode ?? view.record.exitCode) ?? 0) != 0 || view.call.isError == true)} />\n"
@@ -1921,13 +2401,13 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
-        "source": "<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" maxLines={1} tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : <ToolText text={view.output == null ? \"Output\" : \"Output · \" + Text(Count(Lines(view.output ?? \"\"))) + \" lines\"} />}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : view.output == null ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={view.output ?? \"\"} maxLines={40} />}\n"
+        "source": "<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n<ShellOutput task={view.completion.taskId ?? view.record.taskId}>\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" maxLines={1} tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : <ToolText text={view.output == null ? \"Output\" : \"Output · \" + Text(Count(Lines(view.output ?? \"\"))) + \" lines\"} />}\n\n{view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n ? null : view.output == null ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={view.output ?? \"\"} maxLines={40} />}\n</ShellOutput>\n"
       }
     },
-    "template_revision": 6,
+    "template_revision": 7,
     "tool": {
       "name": "bash",
       "input_schema": {
@@ -2016,7 +2496,7 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "<ToolHeader icon=\"edit\" title={FileName(input.path)} subtitle={Folder(input.path)} truncate=\"middle\">\n<Slot width=\"short\">\n{view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" size=\"small\" tone=\"muted\" />\n : (view.completion.reason ?? view.record.reason) == \"no_match\" ? <ToolText text=\"No match\" size=\"small\" tone=\"danger\" />\n : (view.completion.reason ?? view.record.reason) == \"invalid_syntax\" || (view.completion.reason ?? view.record.reason) == \"syntax_error\" ? <ToolText text=\"Invalid syntax\" size=\"small\" tone=\"danger\" />\n : (view.completion.outcome ?? view.record.outcome) == \"partial\" ? <ToolText text=\"Partly applied\" size=\"small\" tone=\"warning\" />\n : (view.completion.outcome ?? view.record.outcome) == \"error\" ? <ToolText text=\"Failed\" size=\"small\" tone=\"danger\" />\n : (view.completion.addedLines ?? view.record.addedLines) != null && (view.completion.removedLines ?? view.record.removedLines) != null\n ? <Card appearance=\"clear\" direction=\"row\" gap=\"xs\"><ToolText text={\"+\" + Text(view.completion.addedLines ?? view.record.addedLines)} font=\"mono\" size=\"small\" tone=\"success\" width=\"natural\" /><ToolText text={\"−\" + Text(view.completion.removedLines ?? view.record.removedLines)} font=\"mono\" size=\"small\" tone=\"danger\" width=\"natural\" /></Card>\n : view.call.phase == \"running\" && view.call.startedAtMs != null ? <Elapsed start={view.call.startedAtMs ?? 0} /> : null}\n</Slot>\n</ToolHeader>\n"
@@ -2027,13 +2507,13 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "export const outcome = view.completion.outcome ?? view.record.outcome\nexport const reason = view.completion.reason ?? view.record.reason\nexport const added = view.completion.addedLines ?? view.record.addedLines\nexport const removed = view.completion.removedLines ?? view.record.removedLines\nexport const count = Count(input.edits ?? [])\nexport const changes = count > 1 ? Text(count) + \" changes\" : \"1 change\"\nexport const invalidSyntax = reason == \"invalid_syntax\" || reason == \"syntax_error\"\nexport const applied = outcome == \"success\" && reason != \"no_match\" && !invalidSyntax\n\n<CardHeader title=\"Edit\" subtitle={applied ? \"Applied · \" + changes + (added != null && removed != null ? \" · +\" + Text(added) + \" −\" + Text(removed) : \"\") : null} />\n\n{reason == \"no_match\" ? <ToolText text=\"Failed\" tone=\"danger\" />\n : invalidSyntax ? <ToolText text=\"Invalid syntax\" tone=\"danger\" />\n : outcome == \"partial\" ? <ToolText text=\"Partly applied\" tone=\"warning\" />\n : outcome == \"error\" ? <ToolText text=\"Failed\" tone=\"danger\" />\n : !applied && view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" /> : null}\n\n{reason == \"no_match\" ? <ToolText text=\"The lines to replace weren’t found.\" />\n : outcome == \"error\" && reason == \"file_not_found\" ? <ToolText text=\"The file doesn’t exist.\" /> : null}\n\n{view.detail.truncated == true ? <ToolText text=\"Only part of the diff was kept.\" tone=\"warning\" /> : null}\n\n{Count(view.detail.hunks ?? []) > 0 ? <Diff hunks={view.detail.hunks} /> : null}\n\n{view.call.phase == \"answered\" && view.call.isError != true && view.detail.truncated != true && Count(view.detail.hunks ?? []) == 0\n ? <ToolText text=\"The full diff is no longer kept. This shows the changes the agent asked for.\" tone=\"warning\" /> : null}\n\n{view.call.phase == \"answered\" && view.call.isError != true && view.detail.truncated != true && Count(view.detail.hunks ?? []) == 0\n ? Each(input.edits ?? [], \"edit\", <CodeBlock codeString={(edit.oldString ?? \"\") + \"\\n→\\n\" + (edit.newString ?? edit.content ?? \"\")} maxLines={40} />)\n : null}\n\n{view.call.phase == \"answered\" && view.call.isError != true && view.detail.truncated != true && Count(view.detail.hunks ?? []) == 0 && (input.appendContent != null || input.content != null)\n ? <CodeBlock codeString={\"→\\n\" + (input.appendContent ?? input.content ?? \"\")} maxLines={40} /> : null}\n"
       }
     },
-    "template_revision": 8,
+    "template_revision": 9,
     "tool": {
       "name": "edit",
       "input_schema": {
@@ -2077,7 +2557,7 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "<ToolHeader icon=\"edit\" title={FileName(input.path)} subtitle={Folder(input.path)} truncate=\"middle\">\n<Slot width=\"short\">\n{view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" size=\"small\" tone=\"muted\" />\n : (view.completion.reason ?? view.record.reason) == \"no_match\" ? <ToolText text=\"No match\" size=\"small\" tone=\"danger\" />\n : (view.completion.reason ?? view.record.reason) == \"invalid_syntax\" || (view.completion.reason ?? view.record.reason) == \"syntax_error\" ? <ToolText text=\"Invalid syntax\" size=\"small\" tone=\"danger\" />\n : (view.completion.outcome ?? view.record.outcome) == \"partial\" ? <ToolText text=\"Partly applied\" size=\"small\" tone=\"warning\" />\n : (view.completion.outcome ?? view.record.outcome) == \"error\" ? <ToolText text=\"Failed\" size=\"small\" tone=\"danger\" />\n : (view.completion.addedLines ?? view.record.addedLines) != null && (view.completion.removedLines ?? view.record.removedLines) != null\n ? <Card appearance=\"clear\" direction=\"row\" gap=\"xs\"><ToolText text={\"+\" + Text(view.completion.addedLines ?? view.record.addedLines)} font=\"mono\" size=\"small\" tone=\"success\" width=\"natural\" /><ToolText text={\"−\" + Text(view.completion.removedLines ?? view.record.removedLines)} font=\"mono\" size=\"small\" tone=\"danger\" width=\"natural\" /></Card>\n : view.call.phase == \"running\" && view.call.startedAtMs != null ? <Elapsed start={view.call.startedAtMs ?? 0} /> : null}\n</Slot>\n</ToolHeader>\n"
@@ -2088,13 +2568,13 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "export const outcome = view.completion.outcome ?? view.record.outcome\nexport const reason = view.completion.reason ?? view.record.reason\nexport const added = view.completion.addedLines ?? view.record.addedLines\nexport const removed = view.completion.removedLines ?? view.record.removedLines\nexport const count = Count(input.edits ?? [])\nexport const changes = count > 1 ? Text(count) + \" changes\" : \"1 change\"\nexport const invalidSyntax = reason == \"invalid_syntax\" || reason == \"syntax_error\"\nexport const applied = outcome == \"success\" && reason != \"no_match\" && !invalidSyntax\n\n<CardHeader title=\"Edit\" subtitle={applied ? \"Applied · \" + changes + (added != null && removed != null ? \" · +\" + Text(added) + \" −\" + Text(removed) : \"\") : null} />\n\n{reason == \"no_match\" ? <ToolText text=\"Failed\" tone=\"danger\" />\n : invalidSyntax ? <ToolText text=\"Invalid syntax\" tone=\"danger\" />\n : outcome == \"partial\" ? <ToolText text=\"Partly applied\" tone=\"warning\" />\n : outcome == \"error\" ? <ToolText text=\"Failed\" tone=\"danger\" />\n : !applied && view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" /> : null}\n\n{reason == \"no_match\" ? <ToolText text=\"The lines to replace weren’t found.\" />\n : outcome == \"error\" && reason == \"file_not_found\" ? <ToolText text=\"The file doesn’t exist.\" /> : null}\n\n{view.detail.truncated == true ? <ToolText text=\"Only part of the diff was kept.\" tone=\"warning\" /> : null}\n\n{Count(view.detail.hunks ?? []) > 0 ? <Diff hunks={view.detail.hunks} /> : null}\n\n{view.call.phase == \"answered\" && view.call.isError != true && view.detail.truncated != true && Count(view.detail.hunks ?? []) == 0\n ? <ToolText text=\"The full diff is no longer kept. This shows the changes the agent asked for.\" tone=\"warning\" /> : null}\n\n{view.call.phase == \"answered\" && view.call.isError != true && view.detail.truncated != true && Count(view.detail.hunks ?? []) == 0\n ? Each(input.edits ?? [], \"edit\", <CodeBlock codeString={(edit.oldString ?? \"\") + \"\\n→\\n\" + (edit.newString ?? edit.content ?? \"\")} maxLines={40} />)\n : null}\n\n{view.call.phase == \"answered\" && view.call.isError != true && view.detail.truncated != true && Count(view.detail.hunks ?? []) == 0 && (input.appendContent != null || input.content != null)\n ? <CodeBlock codeString={\"→\\n\" + (input.appendContent ?? input.content ?? \"\")} maxLines={40} /> : null}\n"
       }
     },
-    "template_revision": 8,
+    "template_revision": 9,
     "tool": {
       "name": "edit",
       "input_schema": {
@@ -2192,7 +2672,7 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "export const count = view.completion.fileCount ?? view.record.fileCount ?? 0\nexport const path = view.completion.path ?? view.record.path ?? \"\"\nexport const outcome = view.completion.outcome ?? view.record.outcome\nexport const added = view.completion.addedLines ?? view.record.addedLines\nexport const removed = view.completion.removedLines ?? view.record.removedLines\n\n<Slot width=\"fill\">\n<ToolHeader icon=\"edit\" title={count > 1 ? Text(count) + \" files\" : count == 1 && path != \"\" ? FileName(path) : \"Patch\"} subtitle={count == 1 && path != \"\" ? Folder(path) : null} truncate=\"middle\" failed={outcome == \"error\"}>\n<Slot width=\"short\">\n{outcome == \"error\" && count == 0 ? <ToolText text=\"Not applied\" size=\"small\" tone=\"danger\" />\n : outcome == \"partial\" ? <ToolText text=\"Partly applied\" size=\"small\" tone=\"warning\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" size=\"small\" tone=\"muted\" />\n : added != null && removed != null\n ? <Card appearance=\"clear\" direction=\"row\" gap=\"xs\"><ToolText text={\"+\" + Text(added)} font=\"mono\" size=\"small\" tone=\"success\" width=\"natural\" /><ToolText text={\"−\" + Text(removed)} font=\"mono\" size=\"small\" tone=\"danger\" width=\"natural\" /></Card>\n : view.call.phase == \"running\" && view.call.startedAtMs != null ? <Elapsed start={view.call.startedAtMs ?? 0} /> : null}\n</Slot>\n</ToolHeader>\n</Slot>\n"
@@ -2203,13 +2683,13 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "export const outcome = view.completion.outcome ?? view.record.outcome\nexport const count = view.completion.fileCount ?? view.record.fileCount ?? 0\nexport const added = view.completion.addedLines ?? view.record.addedLines\nexport const removed = view.completion.removedLines ?? view.record.removedLines\nexport const changes = count > 1 ? Text(count) + \" changes\" : \"1 change\"\nexport const failed = view.detail.patchFailureCount\nexport const total = count + (failed ?? 0)\nexport const files = view.detail.patchFileCount ?? total\n\n<CardHeader title=\"Patch\" subtitle={outcome == \"success\" ? \"Applied · \" + changes + (added != null && removed != null ? \" · +\" + Text(added) + \" −\" + Text(removed) : \"\")\n : outcome == \"partial\" && failed != null ? \"Partly applied · \" + Text(count) + \" of \" + Text(total) + \" changes\" : null} />\n\n{outcome == \"partial\" && failed == null ? <ToolText text=\"Partly applied\" tone=\"warning\" />\n : outcome == \"error\" && count == 0 ? <ToolText text=\"Not applied\" tone=\"danger\" /> : null}\n\n{outcome == \"error\" && view.detail.failureKind == \"patch_parse\" ? <ToolText text=\"The patch couldn’t be read.\" /> : null}\n\n{view.detail.truncated == true ? <ToolText text=\"Only part of the diff was kept.\" tone=\"warning\" /> : null}\n\n{Each(view.detail.files ?? [], \"file\", [\n  file.diff == null || file.diff == \"\" ? (files > 1 && file.path != null ? <ToolText size=\"large\" text={FileName(file.path ?? \"\")} /> : null)\n  : Contains(file.diff, \"\\n@@ \") ? <Diff path={files > 1 ? file.path : null} hunks={Each(Slice(Split(file.diff, \"\\n@@ \"), 1), \"hunk\",\n    First(Each([Split(hunk, \"\\n\")], \"lines\", {\n      oldStart: Abs(Number(First(Split(First(Split(First(lines), \" \")), \",\")))),\n      newStart: Number(First(Split(First(Slice(Split(First(lines), \" \"), 1)), \",\"))),\n      lines: Each(Slice(lines, 1, EndsWith(hunk, \"\\n\") ? -1 : Count(lines)), \"line\", {\n        kind: StartsWith(line, \"+\") ? \"add\" : StartsWith(line, \"-\") ? \"delete\" : StartsWith(line, \" \") ? \"context\" : \"plain\",\n        text: StartsWith(line, \"+\") || StartsWith(line, \"-\") || StartsWith(line, \" \") ? Slice(line, 1) : line\n      })\n    })))} />\n  : <Diff path={files > 1 ? file.path : null} hunks={[{lines: Each(Slice(Split(EndsWith(file.diff, \"\\n\") ? file.diff : file.diff + \"\\n\", \"\\n\"), 0, -1), \"line\", {kind: \"plain\", text: line})}]} />\n])}\n\n{Each(view.detail.patchFailures ?? [], \"failure\", [\n  <ToolText size=\"large\" text={FileName(failure.path ?? \"\")} />,\n  failure.kind == \"expected_lines\" ? <ToolText text=\"The lines to replace weren’t found.\" />\n    : failure.kind == \"context\" ? <ToolText text=\"The surrounding lines didn’t match.\" />\n    : <ToolText text=\"Failed\" tone=\"danger\" />,\n  failure.truncated == true ? <ToolText text=\"Only part of the diff was kept.\" tone=\"warning\" /> : null,\n  Count(failure.hunks ?? []) > 0 ? <Diff hunks={failure.hunks} /> : null\n])}\n"
       }
     },
-    "template_revision": 9,
+    "template_revision": 10,
     "tool": {
       "name": "patch",
       "input_schema": {
@@ -2251,7 +2731,7 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "<ToolHeader icon=\"edit\" title={FileName(input.path)} subtitle={Folder(input.path)} truncate=\"middle\">\n<Slot width=\"short\">\n{view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" size=\"small\" tone=\"muted\" />\n : (view.completion.reason ?? view.record.reason) == \"no_match\" ? <ToolText text=\"No match\" size=\"small\" tone=\"danger\" />\n : (view.completion.reason ?? view.record.reason) == \"invalid_syntax\" || (view.completion.reason ?? view.record.reason) == \"syntax_error\" ? <ToolText text=\"Invalid syntax\" size=\"small\" tone=\"danger\" />\n : (view.completion.outcome ?? view.record.outcome) == \"partial\" ? <ToolText text=\"Partly applied\" size=\"small\" tone=\"warning\" />\n : (view.completion.outcome ?? view.record.outcome) == \"error\" ? <ToolText text=\"Failed\" size=\"small\" tone=\"danger\" />\n : (view.completion.addedLines ?? view.record.addedLines) != null && (view.completion.removedLines ?? view.record.removedLines) != null\n ? <Card appearance=\"clear\" direction=\"row\" gap=\"xs\"><ToolText text={\"+\" + Text(view.completion.addedLines ?? view.record.addedLines)} font=\"mono\" size=\"small\" tone=\"success\" width=\"natural\" /><ToolText text={\"−\" + Text(view.completion.removedLines ?? view.record.removedLines)} font=\"mono\" size=\"small\" tone=\"danger\" width=\"natural\" /></Card>\n : view.call.phase == \"running\" && view.call.startedAtMs != null ? <Elapsed start={view.call.startedAtMs ?? 0} /> : null}\n</Slot>\n</ToolHeader>\n"
@@ -2262,13 +2742,13 @@
         "executionDialect": "1.0",
         "catalog": {
           "version": "1.1",
-          "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "reads": [],
         "source": "export const outcome = view.completion.outcome ?? view.record.outcome\nexport const reason = view.completion.reason ?? view.record.reason\nexport const added = view.completion.addedLines ?? view.record.addedLines\nexport const removed = view.completion.removedLines ?? view.record.removedLines\nexport const invalidSyntax = reason == \"invalid_syntax\" || reason == \"syntax_error\"\nexport const applied = outcome == \"success\" && !invalidSyntax\n\n<CardHeader title=\"Write\" subtitle={applied ? \"Applied · 1 change\" + (added != null && removed != null ? \" · +\" + Text(added) + \" −\" + Text(removed) : \"\") : null} />\n\n{invalidSyntax ? <ToolText text=\"Invalid syntax\" tone=\"danger\" />\n : outcome == \"partial\" ? <ToolText text=\"Partly applied\" tone=\"warning\" />\n : outcome == \"error\" ? <ToolText text=\"Failed\" tone=\"danger\" />\n : !applied && view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" /> : null}\n\n{outcome == \"error\" && view.detail.failureKind == \"write_directory\" ? <ToolText text=\"That path is a folder.\" /> : null}\n\n{applied && view.detail.savedText != null ? <FileContent path={input.path} text={view.detail.savedText} />\n : <CodeBlock codeString={input.content} maxLines={40} />}\n"
       }
     },
-    "template_revision": 9,
+    "template_revision": 10,
     "tool": {
       "name": "write",
       "input_schema": {

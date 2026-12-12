@@ -1453,6 +1453,14 @@ fn translate_bash(args: Value, project_root: &Path) -> Result<Translated, Transl
         }
         out.insert("sandbox".to_string(), sandbox.clone());
     }
+    if let Some(reason) = map_in.get("escape_sandbox") {
+        if !reason.is_string() {
+            return Err(invalid_request(
+                aft_engine::sandbox_spawn::sandbox_escape::REASON_INVALID,
+            ));
+        }
+        out.insert("escape_sandbox".to_string(), reason.clone());
+    }
     // `runon` is forwarded as written; the bash handler names an unknown
     // demand and decides whether this session may run remotely at all.
     // Some models fill every optional parameter, sending `runon: ""` for a
@@ -3598,10 +3606,10 @@ mod tests {
             let error = subc_translate_owned(tool, args.clone(), project)
                 .expect_err(&format!("{tool} {args}"));
             assert_eq!(error.code, "github_resource_not_file", "{tool} {args}");
-            assert!(
-                error.message.contains("github.write"),
-                "{tool}: refusal must say how GitHub writes work: {}",
-                error.message
+            assert_eq!(
+                error.message,
+                "Nothing changed: this tool requires a local file. To post a GitHub comment, use `write`; to edit a comment, use `edit` with one find/replace entry on the comment address. If comment writes are unavailable, ask the person to enable them and reconnect the session.",
+                "{tool}: refusal must say how GitHub writes work"
             );
         }
     }

@@ -96,7 +96,6 @@ describe.serial("OpenCode 2 boot resolves ONNX Runtime through the shared bootst
       resolveBinary: async () => "/never-spawned-aft",
       resolveStorageRoot: () => "/isolated/storage",
       buildConfigureParams: () => ({}),
-      startLspAutoInstall: () => null,
       isOrtAutoDownloadSupported: () => false,
       acquireBridge: async () => pool,
       releaseBridge: async (released: unknown) => {
@@ -143,8 +142,6 @@ describe.serial("OpenCode 2 boot resolves ONNX Runtime through the shared bootst
         ortCalls.push(storageDir);
         return "/managed/onnxruntime/1.24.4";
       },
-      startLspAutoInstall: () => null,
-      pushLspPaths: async () => {},
       isOrtAutoDownloadSupported: () => true,
       acquireBridge: realBridgePoolAcquire(pools),
       releaseBridge: bridge.releaseBridge,
@@ -291,6 +288,9 @@ describe.serial("OpenCode 1 and OpenCode 2 configure bridges identically", () =>
 
     expect(Object.keys(v2Configure ?? {}).sort()).toEqual(Object.keys(v1Configure).sort());
     expect(v2Configure).toEqual(v1Configure);
+    for (const key of ["lsp_paths_extra", "lsp_auto_install_binaries", "lsp_inflight_installs"]) {
+      expect(v1Configure).not.toHaveProperty(key);
+    }
     // The keys this parity exists for; a regression in either entry that drops
     // one fails the equality above, these name what went missing.
     for (const key of [
@@ -298,7 +298,6 @@ describe.serial("OpenCode 1 and OpenCode 2 configure bridges identically", () =>
       "harness",
       "storage_dir",
       "bash_permissions",
-      "lsp_auto_install_binaries",
       "aft_search_registered",
       "edit_slot_survives",
       "config",
@@ -334,8 +333,6 @@ describe.serial("OpenCode 2 live config reload", () => {
       resolveStorageRoot: () => join(tempDir as string, "storage"),
       buildConfigureParams: (_directory: string, state: Overrides) => ({ ...state, config: [] }),
       ensureOnnxRuntime: async () => null,
-      startLspAutoInstall: () => null,
-      pushLspPaths: async () => {},
       isOrtAutoDownloadSupported: () => false,
       acquireBridge: realBridgePoolAcquire(pools),
       releaseBridge: bridge.releaseBridge,
@@ -413,8 +410,6 @@ test("V2 linked-worktree boot preserves Location storage and shell permission ov
       config: [],
     }),
     ensureOnnxRuntime: async () => null,
-    startLspAutoInstall: () => null,
-    pushLspPaths: async () => {},
     isOrtAutoDownloadSupported: () => true,
     acquireBridge: realBridgePoolAcquire(pools),
     releaseBridge: bridge.releaseBridge,

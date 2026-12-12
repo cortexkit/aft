@@ -2974,11 +2974,11 @@ pub fn index_refusal_response(
 
 /// The callgraph index is turned off in the resolved configuration. Nothing
 /// was started; the user can enable `indexes.callgraph` to use this query.
-pub fn off_response(req_id: &str, operation: &str) -> Response {
+pub fn off_response(req_id: &str, _operation: &str) -> Response {
     callgraph_index_refusal(
         req_id,
         "callgraph_off",
-        format!("{operation}: the callgraph index is off (indexes.callgraph: false); enable it with aft setup to use callgraph queries"),
+        "The call-graph index is off. Use zoom or grep for a local check, or ask the person to enable call-graph indexing.".into(),
         IndexObservation::off(),
     )
 }
@@ -3669,6 +3669,9 @@ fn data_layer_record_keys(file: &str, current: blake3::Hash) -> Vec<String> {
         .is_some_and(|extension| extension == "h")
     {
         vec!["c".to_string(), "cpp".to_string(), "objc".to_string()]
+    } else if let Some(language) = crate::data_layer::grammar::downloaded_language(Path::new(file))
+    {
+        vec![language.to_string()]
     } else {
         language_for(file, &[]).into_iter().collect()
     };

@@ -37,36 +37,6 @@ const JSON: OptionSpec = OptionSpec::flag(&["--json"], "Print JSON.");
 
 const DOCTOR_DETAILS: &str = "These are the commands that ck doctor runs.\n";
 
-const PRUNE_LEGACY_DETAILS: &str =
-    "Deletes the index folders AFT used before version 0.64. AFT 0.64 and later
-keep all indexes in the data/ folder and never read the old ones.
-
-Without --yes, it only lists the folders and their sizes. Nothing is deleted.
-
-With --yes, it moves each folder into a .prune-legacy-<time> folder beside
-it, then deletes that folder. A folder that cannot be moved is skipped and
-listed with the reason. If a run stops early, the next run deletes what it
-left behind.
-
-It looks in the AFT storage folder (AFT_STORAGE_DIR, or the default) and in
-the cache folder set by storage.cache_dir, if there is one.
-
-It deletes views/, blobs/, callgraph/, index/, symbols/, artifact-owners/,
-migration/, semantic-batch-leases-v1/, everything in semantic/ except
-semantic/models/, and the callgraph/ folder inside each harness folder. It
-never deletes data/, the downloaded models in semantic/models/, your
-settings, your backups, or anything else.
-
-If a repository's meaning search has not finished its first fill, deleting
-the old indexes in semantic/ means its remaining chunks are embedded again
-instead of reused.
-
-AFT can keep running while this command runs.
-
-Exit codes: 0 done, 1 error, 2 wrong arguments, 3 refused (not an AFT
-storage folder, or another cleanup is running), 5 a folder was skipped.
-";
-
 const CLEAN_OLD_DETAILS: &str = "Explicit legacy exception: remove only views/, blobs/, callgraph/, semantic/, index/, symbols/ and inspect/ directly under the resolved, proven AFT storage root (aft.db or its owner marker). Harness folders and durable state are never selected. An active enrolled cache root on a separate device is required. Symlinks, foreign-device domains, nested mounts and hardlinks refuse cleanup. The prompt lists the exact folders and sizes and requires delete, or explicit --yes.
 ";
 
@@ -262,9 +232,6 @@ pub const COMMANDS: &[Command] = &[
         JSON.with_inline(true),
     ], json_flag: Some("--json")),
     command!("cache", "<command> [--help|-h]", "Manage AFT caches."),
-    command!("cache prune-legacy", "[options]", "Preview or remove index folders used before AFT 0.64.", options: &[
-        OptionSpec::flag(&["--yes", "-y"], "Remove folders instead of previewing the removal."),
-    ], details: PRUNE_LEGACY_DETAILS),
     command!("cache clean-old", "[options]", "Remove old caches after moving them to a separate device.", options: &[
         OptionSpec::flag(&["--yes"], "Confirm removal without prompting."),
     ], details: CLEAN_OLD_DETAILS),
@@ -275,6 +242,8 @@ pub const COMMANDS: &[Command] = &[
         value!("--failure-fd", "fd", "Report a launch failure on a file descriptor."),
         value!("--failure-marker", "path", "Write a marker file if the launch fails.", true),
         OptionSpec::flag(&["--remote-strict"], "Require the sandbox backend's strict remote mode."),
+        #[cfg(target_os = "linux")]
+        OptionSpec::flag(&["--bwrap-inner"], "Internal: run inside bubblewrap's namespace (used by AFT itself)."),
         #[cfg(feature = "test-timing-hooks")]
         value!("--test-start-gate", "path", "Wait for the test start gate."),
     ], operands: Operand::SandboxTarget),
@@ -435,8 +404,9 @@ impl<'a> Invocation<'a> {
             // --formats and --probe-login-shell-path ran before that check;
             // the sandbox and GitHub shim own their version arguments.
             "--subc" | "setup" | "fix-config" | "index" | "grammar-smoke" | "backups"
-            | "backups purge" | "cache" | "cache prune-legacy" | "cache clean-old" | "profile"
-            | "warmup" => self.args.iter().any(|arg| is_version(arg)),
+            | "backups purge" | "cache" | "cache clean-old" | "profile" | "warmup" => {
+                self.args.iter().any(|arg| is_version(arg))
+            }
             _ => false,
         }
     }
@@ -579,7 +549,6 @@ mod tests {
                 &["launcher-arg", "--subc=connection.json", flag],
                 &["warmup", "--root", flag],
                 &["cache", "unknown-subcommand", flag],
-                &["cache", "prune-legacy", "--yes", flag],
             ] {
                 let args = os_args(args);
                 let invocation = Invocation::parse(&args);

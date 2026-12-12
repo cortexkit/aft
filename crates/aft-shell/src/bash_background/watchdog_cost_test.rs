@@ -5,6 +5,94 @@ use super::test_support::watchdog_fixture as fixture;
 #[path = "store_sweeps_test.rs"]
 mod store_sweeps;
 
+thread_local! {
+    static TERMINAL_IMAGE_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn record_terminal_image_attempt() {
+    TERMINAL_IMAGE_ATTEMPTS.with(|attempts| attempts.set(attempts.get() + 1));
+}
+
+#[test]
+fn watchdog_cost_retirement_settles_terminal_scratch_once() {
+    let storage = tempfile::tempdir().unwrap();
+    let registry = BgTaskRegistry::default();
+    let (mut metadata, paths) = fixture(storage.path(), "session", true, 0);
+    metadata.sandbox_temp_dir = Some(storage.path().join("scratch"));
+    fs::create_dir(metadata.sandbox_temp_dir.as_ref().unwrap()).unwrap();
+    write_task_at(
+        &resolve_task_layout(&paths.session_dir, &paths.task_id).unwrap(),
+        &metadata,
+    )
+    .unwrap();
+    registry
+        .insert_rehydrated_task(metadata, paths.clone(), true)
+        .unwrap();
+    let task = registry.task(&paths.task_id).unwrap();
+    registry
+        .inner
+        .watchdog_tasks
+        .lock()
+        .unwrap()
+        .insert(task.task_id.clone(), task.clone());
+
+    TERMINAL_IMAGE_ATTEMPTS.set(0);
+    super::super::watchdog::run_pass(&registry, WatchdogPassCause::Tick, &mut HashMap::new());
+    assert_eq!(TERMINAL_IMAGE_ATTEMPTS.get(), 1);
+    assert!(registry.running_tasks().is_empty());
+    let saved = super::super::persistence::read_task(&paths.json).unwrap();
+    assert!(saved.sandbox_temp_delete_at.is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn watchdog_cost_unchanged_undelivered_tasks_skip_saved_image_probes() {
+    let storage = tempfile::tempdir().unwrap();
+    let registry = BgTaskRegistry::default();
+    const TASKS: usize = 16;
+    for _ in 0..TASKS {
+        fixture(storage.path(), "history", false, 2);
+    }
+    assert_eq!(registry.maybe_gc_persisted(storage.path()).unwrap(), 0);
+    assert_eq!(registry.maybe_gc_persisted(storage.path()).unwrap(), 0);
+    work_counts::reset();
+    assert_eq!(registry.maybe_gc_persisted(storage.path()).unwrap(), 0);
+    let counts = work_counts::get();
+    assert_eq!(counts.metadata_reads, 0);
+    assert!(
+        counts.stats <= 2 * TASKS + 2,
+        "warm GC repeated image path probes: {counts:?}"
+    );
+}
+
+#[test]
+fn watchdog_cost_saved_image_probe_resumes_after_memo_expires() {
+    let storage = tempfile::tempdir().unwrap();
+    let registry = BgTaskRegistry::default();
+    let (_, paths) = fixture(storage.path(), "history", false, 2);
+    let now = SystemTime::now();
+    let sweep = |elapsed| {
+        assert_eq!(
+            registry
+                .gc_persisted_with_clock(storage.path(), || now + elapsed, true)
+                .unwrap(),
+            0
+        );
+    };
+    // The first pass establishes the terminal verdict; the second confirms
+    // absence after the verdict's metadata identity has been validated.
+    sweep(Duration::ZERO);
+    sweep(Duration::ZERO);
+    let image = paths.io_dir.join(crate::pinned_executable::TASK_IMAGE_DIR);
+    fs::create_dir(&image).unwrap();
+    fs::write(image.join("launcher"), b"orphaned image").unwrap();
+    sweep(Duration::from_secs(30));
+    assert!(image.is_dir());
+    sweep(Duration::from_secs(60 * 60));
+    assert!(!image.exists());
+    assert!(paths.json.is_file() && paths.stdout.is_file());
+}
+
 #[test]
 fn watchdog_cost_gc_teardown_does_not_enumerate_or_resolve_sibling_history() {
     let storage = tempfile::tempdir().unwrap();
@@ -68,7 +156,7 @@ fn metadata_persistence_running_task(storage: &Path, registry: &BgTaskRegistry) 
     task.lock_state().unwrap().child_exit_observed = true;
     // Completion delivery also saves a rendered output preview. Suppress that
     // separate write so these fixtures count only terminal-state persistence.
-    *task.terminal_notification_routed.lock().unwrap() = true;
+    task.terminal_notification.lock().unwrap().routed = true;
     task
 }
 
@@ -530,6 +618,39 @@ fn measured_gc_lap(registry: &BgTaskRegistry, storage: &Path, label: &str) -> (u
         }
     }
     panic!("the measured sweep never completed lap {next_lap}");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "measurement; compare idle GC with actual bundle deletion"]
+fn shell_cpu_persisted_gc_measurement() {
+    for tasks in [16, 128, 512] {
+        for delivered in [false, true] {
+            let storage = tempfile::tempdir().unwrap();
+            let registry = BgTaskRegistry::default();
+            for _ in 0..tasks {
+                fixture(storage.path(), "history", delivered, 2);
+            }
+            let pass = |label| {
+                work_counts::reset();
+                let wall = Instant::now();
+                let cpu = cleanup_phase_timing::cleanup_cpu_ns();
+                let removed = registry.maybe_gc_persisted(storage.path()).unwrap();
+                let cpu = cleanup_phase_timing::cleanup_cpu_ns() - cpu;
+                let work = work_counts::get();
+                eprintln!("SHELL_CPU gc tasks={tasks} delivered={delivered} phase={label} removed={removed} cpu_us/pass={:.2} wall_us/pass={:.2} work={work:?}", cpu as f64 / 1e3, wall.elapsed().as_secs_f64() * 1e6);
+                removed
+            };
+            let removed = pass("cold");
+            assert_eq!(removed > 0, delivered);
+            if !delivered {
+                gc_until_lap(&registry, storage.path(), 1);
+                assert_eq!(pass("confirm-images"), 0);
+                gc_until_lap(&registry, storage.path(), 2);
+                assert_eq!(pass("warm"), 0);
+            }
+        }
+    }
 }
 
 #[cfg(unix)]

@@ -47,9 +47,11 @@ fn duration(ms: f64) -> String {
 
 pub fn completion(value: &Value) -> String {
     let raw_status = string(value, "status");
+    let reason = value["status_reason"].as_str();
+    let person = super::registry::person_stop_label(reason);
     let status = match raw_status {
         "timed_out" | "timeout" => "timed out".into(),
-        "killed" => "killed".into(),
+        "killed" => person.map_or_else(|| "killed".into(), |label| format!("killed, {label}")),
         _ => value
             .get("exit_code")
             .and_then(Value::as_f64)
@@ -67,7 +69,7 @@ pub fn completion(value: &Value) -> String {
         "- task {} ({status}{elapsed})",
         string(value, "task_id")
     )];
-    let reason = string(value, "status_reason");
+    let reason = reason.filter(|_| person.is_none()).unwrap_or_default();
     if value["output_incomplete"] == true || (raw_status == "failed" && !reason.is_empty()) {
         lines.push(format!(
             "    [{}]",
@@ -112,6 +114,15 @@ pub fn completion(value: &Value) -> String {
         "BACKGROUND BASH COMPLETED",
         &format!("{}{tail}", lines.join("\n")),
     )
+}
+
+#[test]
+fn person_stop_completion_notice_keeps_the_approved_line() {
+    let data = serde_json::json!({
+        "task_id": "bash-3f2a9c1d0e4b7a65", "status": "killed",
+        "status_reason": "stopped_by_person", "exit_code": 137, "duration_ms": 12000
+    });
+    assert_eq!(completion(&data), "<system-reminder>\n[BACKGROUND BASH COMPLETED]\n- task bash-3f2a9c1d0e4b7a65 (killed, stopped by the person, 12s)\n</system-reminder>");
 }
 
 fn wrap(label: &str, body: &str) -> String {

@@ -4,6 +4,7 @@
 pub mod directory_scope;
 pub use directory_scope::directory_scope;
 pub mod environment;
+pub mod project_controls;
 
 use aft_base::cortexkit_data::{self, Floor as DataFloor};
 
@@ -401,6 +402,8 @@ pub enum AccessDecision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccessDenial {
     Floor,
+    ProjectControl,
+    ProjectControlUnverified(std::io::ErrorKind, Option<i32>),
     OutsideRoots,
     ReadOnly,
     UnsafeTemp(temp::TempDenial),
@@ -600,6 +603,8 @@ pub struct AccessPolicy {
     pub grants: Vec<AccessGrant>,
     /// Built-in worker library reads are ordinary policy, not saved approvals.
     worker_read_grants: Vec<AccessGrant>,
+    worker: bool,
+    worker_project_controls: bool,
     pub scope_grants_denial: Option<ScopeGrantsDenial>,
     /// Shell-only configured write exceptions; they do not grant access to private stores.
     pub shell_write_allow: Vec<PathBuf>,
@@ -617,6 +622,31 @@ pub struct AccessPolicy {
     /// Native host compatibility roots, not additional shell write roots.
     pub standalone_main_roots: Vec<PathBuf>,
     linked_worktrees: Option<linked_worktree::Project>,
+}
+
+fn worker_checkout_location(path: &Path, bases: &[PathBuf]) -> Option<(PathBuf, PathBuf)> {
+    let bases = bases.to_vec();
+    crate::bounded_io::run(path, None, move |path| {
+        // Find the checkouts base before resolving anything below it. A checkout
+        // entry can be a symlink whose target is at a different depth.
+        let ancestors: Vec<_> = path.ancestors().collect();
+        Ok(ancestors.into_iter().rev().find_map(|ancestor| {
+            let base = bases
+                .iter()
+                .find(|base| base.as_path() == ancestor)
+                .or_else(|| {
+                    let resolved = aft_base::policy_path::canonicalize_lenient(ancestor)?;
+                    let resolved = crate::path_identity::normalize_path(&resolved);
+                    bases
+                        .iter()
+                        .find(|base| base.as_path() == resolved.as_path())
+                })?;
+            let relative = path.strip_prefix(ancestor).ok()?;
+            Some((base.clone(), relative.to_path_buf()))
+        }))
+    })
+    .ok()
+    .flatten()
 }
 
 impl AccessPolicy {
@@ -788,6 +818,8 @@ impl AccessPolicy {
             shell_write_floor,
             grants: Vec::new(),
             worker_read_grants: Vec::new(),
+            worker: false,
+            worker_project_controls: false,
             scope_grants_denial: scope_grants_denial(),
             shell_write_allow: config
                 .sandbox
@@ -819,6 +851,7 @@ impl AccessPolicy {
     ) {
         // Policies captured by a handler's off-thread work must also carry no
         // agent grants; a thread-local decision check alone would not do that.
+        self.worker = worker;
         self.worker_read_grants = if worker {
             rust_sources.grants()
         } else {
@@ -830,6 +863,36 @@ impl AccessPolicy {
             return;
         }
         self.grants = stored;
+    }
+
+    /// Return the worker's configured checkout and the checkout entry named by
+    /// an outside path, without following links below the checkouts base.
+    /// The path must be absolute and normalized.
+    pub fn outside_worker_checkout(&self, path: &Path) -> Option<(&Path, PathBuf)> {
+        if !self.worker || !path.is_absolute() {
+            return None;
+        }
+        let checkout = self.roots.first()?.as_path();
+        if !checkout.is_absolute() {
+            return None;
+        }
+        let (own_base, own_relative) =
+            worker_checkout_location(checkout, &self.private_store_carveouts)?;
+        // Use the worker's checkout depth instead of assuming a folder name
+        // or a fixed number of grouping directories under worktrees.
+        let depth = own_relative.components().count();
+        if depth == 0 {
+            return None;
+        }
+        let (base, relative) = worker_checkout_location(path, &self.private_store_carveouts)?;
+        if base == own_base && relative.starts_with(&own_relative) {
+            return None;
+        }
+        let requested_depth = relative.components().count();
+        let requested_checkout = relative
+            .ancestors()
+            .nth(requested_depth.checked_sub(depth)?)?;
+        Some((checkout, base.join(requested_checkout)))
     }
 
     pub fn decide(
@@ -1240,6 +1303,51 @@ impl AccessPolicy {
         self.decide_tree_write_using(path, FloorView::FileTools)
     }
 
+    pub fn set_worker_project_control_mode(&mut self, mode: Option<crate::config::SandboxMode>) {
+        self.worker_project_controls = mode.is_some_and(project_controls::enabled);
+    }
+
+    /// Check a file tool's spelling as well as the resolved identity it will
+    /// touch. The worker restriction never participates in shell grant admission.
+    pub fn decide_file_write(&self, spelled: &Path, identity: &Path, tree: bool) -> AccessDecision {
+        let decision = if tree {
+            self.decide_tree_write(identity)
+        } else {
+            self.decide(AccessOperation::Write, identity, false)
+        };
+        if self.worker_project_controls && !matches!(decision, AccessDecision::Deny(_)) {
+            let grants = self.grants.iter().filter(|grant| {
+                grant.operation == AccessOperation::Write && grant.kind == GrantKind::Subtree
+            });
+            let roots = self
+                .roots
+                .iter()
+                .chain(grants.map(|grant| &grant.path))
+                .map(PathBuf::as_path)
+                .collect::<Vec<_>>();
+            let exact_file_grant = self.grants.iter().any(|grant| {
+                grant.kind == GrantKind::File && grant.covers(AccessOperation::Write, identity)
+            });
+            match project_controls::protects_write(
+                &roots,
+                exact_file_grant,
+                spelled,
+                identity,
+                tree,
+            ) {
+                Ok(true) => return AccessDecision::Deny(AccessDenial::ProjectControl),
+                Err(error) => {
+                    return AccessDecision::Deny(AccessDenial::ProjectControlUnverified(
+                        error.kind(),
+                        error.raw_os_error(),
+                    ))
+                }
+                Ok(false) => {}
+            }
+        }
+        decision
+    }
+
     pub fn decide_shell_tree_write(&self, path: &Path) -> AccessDecision {
         self.decide_tree_write_using(path, FloorView::Shell)
     }
@@ -1550,6 +1658,42 @@ impl crate::read_policy::StoragePathPolicy for StoragePaths {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn worker_checkout_path_uses_own_checkout_depth() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let home = policy_path(temp.path());
+        let base = home
+            .join(cortexkit_data::HOME_DATA_DIR)
+            .join(cortexkit_data::WORKTREES);
+        let normalize = crate::path_identity::normalize_path;
+        let own = normalize(&base.join("repo/group/hash/own"));
+        let other = normalize(&base.join("another/group/hash/sibling"));
+        let path = normalize(&other.join("nested/file.rs"));
+        let mut policy = AccessPolicy::from_config(
+            &Config::default(),
+            &home.join("storage"),
+            vec![own.clone()],
+            &home,
+        );
+        assert_eq!(policy.outside_worker_checkout(&path), None);
+
+        policy.install_scope_grants(Vec::new(), true);
+        for path in [&path, &other] {
+            assert_eq!(
+                policy.outside_worker_checkout(path),
+                Some((own.as_path(), other.clone()))
+            );
+        }
+        for path in [
+            own.join("nested/file.rs"),
+            other.parent().unwrap().to_path_buf(),
+            home.join("another/group/hash/sibling/file.rs"),
+        ] {
+            assert_eq!(policy.outside_worker_checkout(&normalize(&path)), None);
+        }
+    }
+
     #[test]
     fn cortexkit_data_file_rules_are_absolute_even_in_a_project_root() {
         use super::*;
@@ -1957,6 +2101,26 @@ mod tests {
         assert_eq!(
             policy.decide_capability(AccessOperation::Write, GrantKind::Subtree, &target),
             AccessDecision::Ask
+        );
+    }
+
+    #[test]
+    fn project_controls_do_not_treat_a_missing_exact_file_as_a_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = policy_path(dir.path());
+        let root = base.join("project");
+        std::fs::create_dir(&root).unwrap();
+        let target = base.join("missing.json");
+        let mut policy = policy(&root, &base.join("store"));
+        policy.set_worker_project_control_mode(Some(crate::config::SandboxMode::Strict));
+        policy.grants.push(AccessGrant {
+            path: target.clone(),
+            kind: GrantKind::File,
+            operation: AccessOperation::Write,
+        });
+        assert_eq!(
+            policy.decide_file_write(&target, &target, true),
+            AccessDecision::Allow
         );
     }
 

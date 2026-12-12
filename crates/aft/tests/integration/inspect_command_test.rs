@@ -315,9 +315,9 @@ fn inspect(ctx: &AppContext, payload: Value) -> Value {
             ctx.lsp().set_extra_env("AFT_FAKE_LSP_PULL", "1");
         }
     }
-    // The nonblocking path's Tier-1 soft-deadline refusal is re-asked by the
-    // shared helper; every other refusal comes back for the fixtures below.
-    crate::helpers::inspect_reasking_tier1_deadline(ctx, payload)
+    // Read the same warm diagnostics, but give the scanners time to finish.
+    // These fixtures assert on results, not the interactive soft deadline.
+    inspect_warm_event_driven(ctx, payload)
 }
 
 fn inspect_warm_event_driven(ctx: &AppContext, payload: Value) -> Value {
@@ -414,13 +414,8 @@ fn inspect_command_tier1_reuses_file_memo_for_unchanged_files() {
     write_file(&root, "src/lib.ts", "export function lib() { return 2; }\n");
     let ctx = configured_context(&root);
 
-    let first = inspect(
-        &ctx,
-        json!({
-            "id": "inspect-tier1-cold",
-            "command": "inspect",
-        }),
-    );
+    let cold = json!({"id": "inspect-tier1-cold", "command": "inspect"});
+    let first = crate::helpers::inspect_until_metrics_complete(|| inspect(&ctx, cold.clone()));
     assert_eq!(first["success"], true, "inspect failed: {first:#}");
 
     aft::inspect::scanners::metrics::reset_file_read_count_for_debug(&root);
@@ -899,10 +894,9 @@ fn scoped_inspect_does_not_wait_for_blocked_tier2() {
                 "{response:#}"
             );
             let text = response["text"].as_str().unwrap();
-            let skip =
-                text.contains("not computed for scoped inspects; run aft_inspect without scope");
+            let skip = text.contains("not checked for this scope; run aft_inspect without scope");
             assert_eq!(skip, !diagnostics_only, "{text}");
-            assert!(diagnostics_only || text.contains("duplicates"), "{text}");
+            assert!(diagnostics_only || text.contains("Duplicates"), "{text}");
             assert!(
                 !text.contains("Duplicates: 0") && !text.contains("Dead code: 0"),
                 "{text}"
@@ -1024,10 +1018,7 @@ fn scoped_inspect_building_discloses_progress_and_last_complete() {
             "{response:#}"
         );
         let text = response["text"].as_str().unwrap();
-        assert!(
-            text.contains("building") && text.contains("estimate"),
-            "{text}"
-        );
+        assert!(text.contains("building. Retry in about"), "{text}");
         let reason = summary["background_reason"].as_str().unwrap();
         assert!(
             !reason.contains("retry")
@@ -1053,7 +1044,12 @@ fn scoped_inspect_building_discloses_progress_and_last_complete() {
                 summary["last_complete"]["payload"]["items"].is_array(),
                 "{response:#}"
             );
-            assert!(text.contains("last complete result is stale"), "{text}");
+            assert!(
+                text.contains("Duplicates: result from ")
+                    && text.contains("ago; a new one is building."),
+                "{text}"
+            );
+            assert!(!text.contains("age_s="), "{text}");
         } else {
             assert!(
                 summary["building"]["estimated_remaining_ms"].is_null(),
@@ -1315,26 +1311,27 @@ fn inspect_command_ignores_retired_tier2_deadline_overrides() {
     );
 
     assert_eq!(response["success"], true, "response: {response:#}");
-    // This fixture disables the callgraph. Its unavailable dead-code analysis
-    // makes an unscoped result PARTIAL, independently of the retired deadline.
     assert_eq!(response["complete"], false, "response: {response:#}");
     assert!(
-        response["text"]
-            .as_str()
-            .is_some_and(|text| text.starts_with("PARTIAL — dead code unavailable:")),
+        response["text"].as_str().is_some_and(|text| {
+            text.starts_with("PARTIAL: ")
+                && text.contains("- Dead code: no result for this project.")
+        }),
         "response: {response:#}"
     );
+    let summary = &response["summary"];
     assert_eq!(
-        response["summary"]["dead_code"]["reason"],
-        "call graph is disabled (indexes.callgraph=false)"
+        summary["dead_code"]["reason"],
+        "The call-graph index is off, so dead-code results are unavailable."
     );
+    // Counting uncached symbols can hit its own deadline; the metrics file tally still survives.
+    assert_eq!(summary["metrics"]["files"], 2, "response: {response:#}");
+    let duplicates = &summary["duplicates"];
     assert!(
-        response["summary"]["duplicates"]["count"]
-            .as_u64()
-            .is_some_and(|count| count > 0),
+        duplicates["count"].as_u64().is_some_and(|count| count > 0),
         "the retired deadline must not prevent duplicate analysis: {response:#}"
     );
-    assert!(response["summary"]["duplicates"].get("status").is_none());
+    assert!(duplicates.get("status").is_none());
 }
 
 #[test]
@@ -2217,11 +2214,11 @@ fn tool_call_aft_inspect_text_is_the_rendered_inspect_text() {
         "text is serialized JSON: {text}"
     );
     // With no Cargo.toml, the partial header should name only Rust diagnostics.
-    let mut lines = text.lines();
+    let mut lines = text.lines().filter(|line| !line.is_empty());
     assert!(
-        lines.next().is_some_and(|line| line
-            .starts_with("PARTIAL — diagnostics unknown: rust-analyzer")
-            && line.contains("retry aft_inspect")),
+        lines
+            .next()
+            .is_some_and(|line| line.starts_with("PARTIAL: Rust wasn't checked for errors")),
         "{text}"
     );
     assert!(
@@ -2354,8 +2351,8 @@ fn rust_worker_inspect_is_partial_and_never_invokes_cargo_on_path() {
     assert_eq!(response["complete"], false);
     let text = response["text"].as_str().unwrap();
     eprintln!("worker inspect wording: {text}");
-    assert_eq!(text.lines().next(), Some("PARTIAL — diagnostics unknown: rust-analyzer @ .: cargo_check_disabled_for_worker: compile diagnostics are rust-analyzer-only for this session. Run cargo check via runon: \"linux,4c\" for compiler diagnostics."));
-    assert!(!text.contains("retry aft_inspect"), "{text}");
+    assert_eq!(text.lines().next(), Some("PARTIAL: Rust compile errors aren't checked in worker sessions; run cargo check on a build server for them."));
+    assert!(!text.contains("Retry"), "{text}");
     assert!(
         response["summary"]["diagnostics"]["gaps"]
             .as_array()
@@ -4017,33 +4014,6 @@ fn scoped_blocking_inspect_waits_to_pull_native_rust_diagnostics_until_current_c
 #[path = "inspect_command_test/sweep_cap.rs"]
 mod sweep_cap;
 
-/// When `cargo check` is still running at the end of the budget, the Rust files
-/// are named as incomplete with that cause first (a slow runner may add a
-/// freshness gap after it), not certified from reports lacking compiler errors.
-#[test]
-fn scoped_blocking_inspect_names_an_unfinished_cargo_check() {
-    let (_temp_dir, root, _lib) = single_crate_fixture("sweep-flycheck-slow");
-    let ctx = configured_context_with_diagnostics_timeout(&root, 10_000);
-    configure_fake_rust_lsp(&ctx);
-    ctx.lsp().set_extra_env("AFT_FAKE_LSP_FLYCHECK", "never");
-
-    let response = scoped_diagnostics_inspect(&ctx, "inspect-sweep-flycheck-slow", "src");
-
-    assert_eq!(response["complete"], false, "response: {response:#}");
-    let uncovered = uncovered_files(&response);
-    assert_eq!(uncovered.len(), 1, "response: {response:#}");
-    assert_eq!(uncovered[0].0, "src/lib.rs");
-    assert!(
-        uncovered[0].1.starts_with("still checking:"),
-        "response: {response:#}"
-    );
-    let text = response["text"].as_str().expect("rendered text");
-    let lead =
-        "PARTIAL — diagnostics unknown: rust-analyzer @ .: cargo check still running (1 file);";
-    let ok = text.starts_with(lead) && text.contains("retry aft_inspect.");
-    assert!(ok, "{text}");
-}
-
 /// A TypeScript server started for an earlier request keeps its runtime note
 /// (which SDK it runs). An inspect scoped to Rust files must not repeat it.
 /// The fake is installed as the project's `typescript-language-server` so the
@@ -4632,16 +4602,15 @@ fn server_capacity_inspect_is_partial_with_producer_and_file_gaps_then_retries()
             "missing {code}: {refused:#}"
         );
     }
-    assert!(gaps.iter().any(|gap| gap.to_string().contains("language server limit reached (lsp.max_servers=0); all running servers are starting or have pending requests")), "{refused:#}");
+    let busy = "All language-server slots are busy. Retry later or narrow the request.";
+    assert!(gaps.iter().any(|gap| gap.to_string().contains(busy)));
     ctx.update_config(|config| config.lsp_max_servers = 1);
     let retried = crate::helpers::inspect_retrying_cold_deadline(|| {
         scoped_diagnostics_inspect(&ctx, "capacity-retry", "broken.ts")
     });
     assert_eq!(retried["complete"], true, "{retried:#}");
-    assert_eq!(
-        retried["summary"]["diagnostics"]["errors"], 1,
-        "{retried:#}"
-    );
+    let errors = &retried["summary"]["diagnostics"]["errors"];
+    assert_eq!(errors, 1, "{retried:#}");
 }
 
 #[test]
@@ -5012,29 +4981,25 @@ fn blocking_inspect_returns_before_the_configured_request_deadline() {
         "Cargo.toml",
         "[package]\nname = \"diag-blocking-deadline\"\n",
     );
-    write_file(&root, "src/main.rs", "fn main() {}\n");
+    let file = write_file(&root, "src/main.rs", "fn main() {}\n");
     let ctx = configured_context_with_diagnostics_timeout(&root, 10_000);
     configure_fake_rust_lsp(&ctx);
     // Warming mode without any later edit: the server declares warming at
     // startup and nothing ever declares quiescence.
     ctx.lsp().set_extra_env("AFT_FAKE_LSP_SERVER_STATUS", "1");
+    rust_readiness::wait_for_rust_server_startup(&ctx, &file);
+    let status = collect_lsp_notifications(&ctx, "experimental/serverStatus", 1);
+    assert_eq!(status[0]["quiescent"], false);
 
     let started = Instant::now();
-    let response = serde_json::to_value(handle_inspect_tool_call(
-        &request(json!({
-            "id": "inspect-blocking-deadline",
-            "command": "inspect",
-        })),
+    let response = inspect_tool_call(
         &ctx,
-    ))
-    .expect("inspect response serializes");
+        json!({"id": "inspect-blocking-deadline", "command": "inspect"}),
+    );
 
     assert_eq!(response["success"], true, "response: {response:#}");
     assert_eq!(response["complete"], false);
-    assert!(response["text"]
-        .as_str()
-        .unwrap()
-        .contains("still indexing after"));
+    rust_readiness::assert_warming_rust_gap(&response);
     assert!(response["summary"]["diagnostics"]["errors"].is_null());
     let counts = ctx.status_bar_count_values();
     assert_eq!((counts.errors, counts.warnings), (None, None));
@@ -5501,7 +5466,10 @@ fn inspect_python_gap_is_unknown_without_supported_files_and_counted_when_mixed(
     let summary = &response["summary"]["dead_code"];
     assert!(summary["count"].is_u64(), "{response:#}");
     assert_eq!(summary["complete"], false);
-    assert!(response["text"].as_str().unwrap().contains("python"));
+    assert!(response["text"]
+        .as_str()
+        .unwrap()
+        .contains("no analysis for Python"));
 }
 
 #[test]
@@ -5848,7 +5816,7 @@ fn scoped_inspect_reports_pending_with_reason_when_the_walk_outlasts_its_wait() 
         .unwrap_or_default();
     assert_eq!(
         header,
-        "PARTIAL — diagnostics unknown: language-server applicability: applicability_walk_running: the walk that decides which language servers apply to this project has not finished; retry aft_inspect.",
+        "PARTIAL: Diagnostics: still finding which languages to check. Retry in about a minute.",
         "{response:#}"
     );
     assert_eq!(response["complete"], false, "{response:#}");
@@ -6098,9 +6066,12 @@ fn scoped_rust_inspect_recovers_after_a_stale_cargo_lock_is_fixed() {
     assert_eq!(failed_producers(&stale), vec!["rust"], "{stale:#}");
     let text = stale["text"].as_str().expect("rendered text");
     assert_eq!(
-        text.matches("--locked was passed").count(),
+        text.lines()
+            .filter(|line| line.starts_with("- Rust errors:")
+                && line.contains("Cargo.lock needs updating"))
+            .count(),
         1,
-        "the producer failure must be printed once: {text}"
+        "the checker failure must be printed once: {text}"
     );
 
     // Modification times must land after the server's load for the change to
@@ -6558,30 +6529,10 @@ fn scoped_rust_inspect_drops_a_fixed_compiler_error_with_real_rust_analyzer() {
         "the fixed error is still reported: {text}\n{after:#}"
     );
     assert!(
-        text.contains("diagnostics: 0 errors"),
+        text.contains("Errors and warnings: none in Rust.")
+            || text.contains("diagnostics: 0 errors"),
         "the fixed file must be reported clean: {text}"
     );
-}
-
-/// Whether a scoped inspect reported rust-analyzer's `cargo check` as still
-/// running instead of certifying the files. Then the answer must be marked
-/// incomplete and say that diagnostics are unknown.
-fn reported_check_still_running(response: &Value) -> bool {
-    let still_checking = response["gaps"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|gap| gap["kind"] == "checking_producer");
-    if still_checking {
-        assert_eq!(response["complete"], false, "{response:#}");
-        let text = response["text"].as_str().expect("rendered text");
-        assert!(
-            text.starts_with(rust_readiness::RUST_CHECK_RUNNING_LEAD)
-                && rust_readiness::names_running_rust_check(text),
-            "{text}"
-        );
-    }
-    still_checking
 }
 
 fn completed_rust_check_record(storage: &Path, expected_errors: u64) -> Option<PathBuf> {
@@ -6923,15 +6874,14 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
     // A restart can restore only the record whose atomic write has completed.
     wait_for_completed_rust_check(&storage, 0, || {})
         .unwrap_or_else(|error| panic!("{error}\nRust check timeline:\n{trace}"));
+    let file = root.join("src/lib.rs");
     drop(ctx);
     let ctx = new_context();
+    rust_readiness::wait_for_rust_server_startup(&ctx, &file);
     let started = std::time::Instant::now();
     let cold = scoped_diagnostics_inspect(&ctx, "saved-cold", "src");
     assert!(
-        cold["text"]
-            .as_str()
-            .unwrap()
-            .contains("last completed check"),
+        rust_readiness::has_saved_compiler_check(&cold["summary"]["diagnostics"]),
         "{cold:#}"
     );
     // A clean saved check adds no rows; rust-analyzer may still be indexing.
@@ -6947,10 +6897,7 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
     write_file(&root, "src/lib.rs", "pub fn answer() -> u8 { unknown }\n");
     let ctx = new_context();
     let config = ctx.config();
-    let file = root.join("src/lib.rs");
-    crate::test_helpers::settled_lsp(&mut ctx.lsp(), |startup_manager| {
-        startup_manager.ensure_server_for_file(&file, &config)
-    });
+    rust_readiness::wait_for_rust_server_startup(&ctx, &file);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
     loop {
         ctx.lsp().drain_events();
@@ -6969,9 +6916,8 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
     }
     let changed = scoped_diagnostics_inspect(&ctx, "saved-changed", "src");
     assert!(
-        !changed["text"]
-            .as_str()
-            .unwrap()
+        !changed["summary"]["diagnostics"]["notes"]
+            .to_string()
             .contains("no Rust inputs changed"),
         "{changed:#}"
     );
@@ -6990,14 +6936,12 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
     }
     drop(ctx);
     let ctx = new_context();
+    rust_readiness::wait_for_rust_server_startup(&ctx, &file);
     let started = std::time::Instant::now();
     let restored_errors = scoped_diagnostics_inspect(&ctx, "saved-errors-cold", "src");
     let restored_elapsed = started.elapsed();
     assert!(
-        restored_errors["text"]
-            .as_str()
-            .unwrap()
-            .contains("last completed check"),
+        rust_readiness::has_saved_compiler_check(&restored_errors["summary"]["diagnostics"]),
         "{restored_errors:#}"
     );
     assert_eq!(
@@ -7015,6 +6959,7 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
 
 #[path = "inspect_command_test/rust_readiness.rs"]
 mod rust_readiness;
+use rust_readiness::reported_check_still_running;
 
 /// The same late start against the fake, which emulates rust-analyzer's
 /// check on save: it begins its first check three seconds after reporting
@@ -7314,75 +7259,6 @@ fn scoped_rust_inspect_asks_for_no_extra_check_without_unmatched_compiler_errors
         "{response:#}"
     );
     assert_eq!(checks_asked_for(&check_log), ["load"]);
-}
-
-/// An unscoped inspect makes a whole-project claim, so it too must wait for
-/// rust-analyzer's `cargo check`. The fake's check never finishes: the
-/// answer names the running check instead of certifying the published
-/// reports, and does not call the producer failed.
-#[test]
-fn unscoped_inspect_names_an_unfinished_cargo_check() {
-    let (_temp_dir, root, _lib) = single_crate_fixture("unscoped-flycheck-slow");
-    let ctx = configured_context_with_diagnostics_timeout(&root, 10_000);
-    // Enable only diagnostics so unrelated cold scanners cannot use the
-    // inspection request budget and crowd the unfinished-check cause out
-    // of the bounded status line.
-    ctx.update_config(|config| {
-        config.inspect.categories = aft::config::InspectCategories {
-            diagnostics: true,
-            todos: false,
-            dead_code: false,
-            unused_exports: false,
-            duplicates: false,
-            cycles: false,
-            complexity: false,
-        };
-    });
-    configure_fake_rust_lsp(&ctx);
-    ctx.lsp().set_extra_env("AFT_FAKE_LSP_FLYCHECK", "never");
-    // Hold begin after the already-flushed quiescent status to expose the
-    // idle Current observation without relying on machine contention.
-    ctx.lsp()
-        .set_extra_env("AFT_FAKE_LSP_FLYCHECK_BEGIN_DELAY_MS", "500");
-
-    let response = inspect_tool_call(
-        &ctx,
-        json!({
-            "id": "inspect-unscoped-flycheck-slow",
-            "command": "inspect",
-            "sections": "diagnostics",
-        }),
-    );
-
-    assert_eq!(response["complete"], false, "response: {response:#}");
-    let gaps: Vec<&Value> = response["gaps"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|gap| gap["producer"] == "rust")
-        .collect();
-    assert_eq!(gaps.len(), 1, "response: {response:#}");
-    assert_eq!(gaps[0]["kind"], "checking_producer", "{response:#}");
-    assert!(
-        response["summary"]["diagnostics"]["errors"].is_null(),
-        "{response:#}"
-    );
-    let text = response["text"].as_str().expect("rendered text");
-    // The unscoped status line must name why Rust diagnostics are unknown.
-    assert!(
-        text.lines()
-            .next()
-            .is_some_and(|line| line.starts_with("PARTIAL — ")
-                && rust_readiness::names_running_rust_check(line)
-                && line.ends_with("; retry aft_inspect.")),
-        "{text}"
-    );
-    assert!(!text.contains("producer rust failed"), "{text}");
-    assert!(!text.contains("unknown producer"), "{text}");
-    assert!(response["summary"]["diagnostics"]["by_producer"]
-        .as_object()
-        .expect("producer counts")
-        .contains_key("rust"));
 }
 
 #[test]

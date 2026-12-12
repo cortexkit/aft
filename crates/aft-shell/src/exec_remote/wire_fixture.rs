@@ -249,6 +249,7 @@ pub enum Script {
     PlacementCancelStallsWithOutput,
     AcceptedCancelStalls,
     AcceptedCancelStallsWithOutput,
+    AcceptedCancelWithGatedProof,
     GatedAdmissionBackstop {
         connect: bool,
         cancel: AdmissionCancel,
@@ -408,12 +409,36 @@ fn motor_route_closed(epoch: u32) -> [Frame; 2] {
     [closing, goodbye]
 }
 
-#[rustfmt::skip]
 pub(super) async fn daemon_with_route_restart(
     script: Script,
     claims: &[&str],
     clients: usize,
     restart: Option<RouteRestart>,
+) -> Daemon {
+    daemon_with_options(script, claims, clients, restart, (None, None)).await
+}
+
+#[cfg(test)]
+pub(super) async fn daemon_with_catalog_states(
+    states: (Option<&'static str>, Option<&'static str>),
+) -> Daemon {
+    daemon_with_options(
+        Script::Utf8,
+        &[super::client::CAPABILITY, SUBMISSION_KEY_CAPABILITY],
+        1,
+        None,
+        states,
+    )
+    .await
+}
+
+#[rustfmt::skip]
+async fn daemon_with_options(
+    script: Script,
+    claims: &[&str],
+    clients: usize,
+    restart: Option<RouteRestart>,
+    catalog_states: (Option<&'static str>, Option<&'static str>),
 ) -> Daemon {
     use subc_transport::connection_file::{self, ConnectionInfo, Endpoint, SCHEMA_VERSION};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -502,8 +527,11 @@ pub(super) async fn daemon_with_route_restart(
                              route_closed = true;
                              warming = true;
                          }
-                         replies.push(reply(FrameType::Response, json!({"op":"catalog.list", "generation":1, "subc_ops":["catalog.list"],
-                             "modules":[{"module_id":"executor-picked-by-capability", "roles":[], "control_ops":[], "capabilities":{"provides":claims, "requires":[]}}]})));
+                          let mut module = json!({"module_id":"executor-picked-by-capability", "roles":[], "control_ops":[], "capabilities":{"provides":claims, "requires":[]}});
+                          if let Some(state) = if route_epoch == 0 { catalog_states.0 } else { catalog_states.1 } {
+                              module["state"] = json!(state);
+                          }
+                          replies.push(reply(FrameType::Response, json!({"op":"catalog.list", "generation":1, "subc_ops":["catalog.list"], "modules":[module]})));
                      },
                     Some("route.open") if matches!(script, Script::GatedRoute) => {
                         let frame = reply(FrameType::Response, json!({"op":"route.open", "route_channel":40, "route_epoch":1}));
@@ -696,15 +724,23 @@ pub(super) async fn daemon_with_route_restart(
                                 replies.push(reply(FrameType::StreamEnd, Value::Null));
                             }
                         }
-                         "exec.run" if matches!(script, Script::AcceptedCancelStalls | Script::AcceptedCancelStallsWithOutput) => {
+                         "exec.run" if matches!(script, Script::AcceptedCancelStalls | Script::AcceptedCancelStallsWithOutput | Script::AcceptedCancelWithGatedProof) => {
                              replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Accepted(Accepted::new(id(), 1))).unwrap()));
+                             if matches!(script, Script::AcceptedCancelWithGatedProof) {
+                                 replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Started(Started::new(0, 123, 1))).unwrap()));
+                             }
                          }
-                         "exec.attach" if matches!(script, Script::AcceptedCancelStalls | Script::AcceptedCancelStallsWithOutput) => {
+                         "exec.attach" if matches!(script, Script::AcceptedCancelStalls | Script::AcceptedCancelStallsWithOutput | Script::AcceptedCancelWithGatedProof) => {
                              assert_eq!(body["params"]["job_id"], id().to_string());
                              let output = matches!(script, Script::AcceptedCancelStallsWithOutput).then(|| {
                                  reply(FrameType::StreamData, serde_json::to_value(late_cancel_output()).unwrap())
                              });
-                             let terminal = TerminalRecord::new(id(), Outcome::Exit { code: 7 }, u64::from(output.is_some()), 0, 0).with_ran(Ran::Remote);
+                             let started = matches!(script, Script::AcceptedCancelWithGatedProof);
+                             let outcome = if started {
+                                 assert!(cancelled);
+                                 Outcome::Cancelled
+                             } else { Outcome::Exit { code: 7 } };
+                             let terminal = TerminalRecord::new(id(), outcome, u64::from(output.is_some() || started), 0, 0).with_ran(Ran::Remote);
                              let terminal = reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Terminal(terminal)).unwrap());
                              let end = reply(FrameType::StreamEnd, Value::Null);
                              let writer = writer.clone();
@@ -1084,7 +1120,7 @@ pub(super) async fn daemon_with_route_restart(
                         _ => panic!("unexpected caller operation {body}"),
                     }
                 },
-                 FrameType::Cancel if matches!(script, Script::DetachSafeStages { .. } | Script::PlacementWait { .. } | Script::PlacementCancelStalls { .. } | Script::PlacementCancelStallsWithOutput | Script::AcceptedCancelStalls | Script::AcceptedCancelStallsWithOutput | Script::GatedAdmissionBackstop { .. } | Script::AttachUntilCancelled) => {},
+                 FrameType::Cancel if matches!(script, Script::DetachSafeStages { .. } | Script::PlacementWait { .. } | Script::PlacementCancelStalls { .. } | Script::PlacementCancelStallsWithOutput | Script::AcceptedCancelStalls | Script::AcceptedCancelStallsWithOutput | Script::AcceptedCancelWithGatedProof | Script::GatedAdmissionBackstop { .. } | Script::AttachUntilCancelled) => {},
                 FrameType::Cancel => {cancelled = true; stop.store(true,std::sync::atomic::Ordering::SeqCst);},
                 _ => {},
             }

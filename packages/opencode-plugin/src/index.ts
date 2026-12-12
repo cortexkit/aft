@@ -57,8 +57,6 @@ import {
 } from "./configure-warnings.js";
 import { createAutoUpdateCheckerHook } from "./hooks/auto-update-checker/index.js";
 import { bridgeLogger, error, log, warn } from "./logger.js";
-import { abortInFlightAutoInstalls } from "./lsp-auto-install.js";
-import { abortInFlightGithubInstalls } from "./lsp-github-install.js";
 import { prepareOpenCodeArguments } from "./normalize-schemas.js";
 import {
   cleanupWarnings,
@@ -91,6 +89,7 @@ import { coerceAftStatus, formatStatusMarkdown, NOT_STARTED_STATUS_TEXT } from "
 import { registerShutdownCleanup, schedulePassiveTimer } from "./shutdown-hooks.js";
 import { instrumentToolMap } from "./tool-perf.js";
 import { buildAftToolDefinitions, openCodeHashlineEffective } from "./tool-registration.js";
+import { sandboxEscapeAvailable } from "./tools/bash.js";
 import type { PluginContext } from "./types.js";
 import { appendHintsToSystem, buildHintsForRegisteredTools } from "./workflow-hints.js";
 
@@ -195,11 +194,11 @@ const PLUGIN_VERSION: string = resolvePluginVersion(import.meta.url);
  * dismisses an announcement, patch releases that don't bump ANNOUNCEMENT_VERSION
  * will not re-show it.
  */
-const ANNOUNCEMENT_VERSION = "0.71.0";
+const ANNOUNCEMENT_VERSION = "0.73.1";
 const ANNOUNCEMENT_FEATURES: string[] = [
-  "Large repositories switch back to an earlier branch without rebuilding their call graph.",
-  "The rarely used `aft_import` tool is gone, so every chat's prompt is smaller. Agents edit imports with `edit`.",
-  "On macOS and Windows, shell deny rules match program names in any letter case.",
+  "aft_zoom names where a missed symbol is defined.",
+  "More shell commands pass permission checks without asking.",
+  "bash_watch waits up to the session limit instead of refusing.",
 ];
 
 /**
@@ -294,12 +293,10 @@ async function initializePluginForDirectory(input: Parameters<Plugin>[0]) {
     client: input.client,
     directory: input.directory,
   };
-  // Binary resolution, the flat configure overrides, ONNX
-  // Runtime, and LSP auto-install all come from the bootstrap shared with the
-  // OpenCode 2 entry, so both hosts configure bridges identically.
+  // Both OpenCode entries share binary resolution, the flat configure
+  // overrides, and ONNX Runtime setup so they configure bridges identically.
   const bridgeEnvironment = await prepareBridgeEnvironment({
     configRoot: registrationRoot,
-    lspDirectory: input.directory,
     config: aftConfig,
     pluginVersion: PLUGIN_VERSION,
     notify: (message) => {
@@ -568,7 +565,6 @@ async function initializePluginForDirectory(input: Parameters<Plugin>[0]) {
       }
     }
     statusUnsubscribes.clear();
-    await Promise.allSettled([abortInFlightAutoInstalls(), abortInFlightGithubInstalls()]);
     try {
       rpcServer.stop();
     } catch {
@@ -970,11 +966,13 @@ async function initializePluginForDirectory(input: Parameters<Plugin>[0]) {
       toolInput: { tool: string; sessionID?: string },
       output: { args: unknown },
     ) => {
-      // OpenCode invokes this hook with raw model arguments before applying the
-      // registered schema. Normalize retired path spellings here so legacy
-      // values are not stripped as unknown properties first.
+      // Prepare raw arguments before the host schema can strip retired path
+      // spellings or a stale escape request.
       output.args = prepareOpenCodeArguments(toolInput.tool, output.args, {
         hashlineEffective: ctx.hashlineEffective,
+        sandboxEscapeAvailable: registeredTools.has(toolInput.tool)
+          ? sandboxEscapeAvailable(ctx.config)
+          : undefined,
       });
     },
     "command.execute.before": async (

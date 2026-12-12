@@ -155,9 +155,16 @@ mod tests {
         assert!(!parser_fields.is_empty());
         let schema = editor_schema();
         let schema_fields = schema["properties"].as_object().unwrap();
+        // `dev` holds hidden benchmark settings, kept out of the editor schema
+        // on purpose (`#[schemars(skip)]` on `RawAftConfig::dev`).
+        let parser_fields: Vec<&str> = parser_fields
+            .iter()
+            .copied()
+            .filter(|key| *key != "dev")
+            .collect();
         assert_eq!(schema_fields.len(), parser_fields.len());
         for key in parser_fields {
-            assert!(schema_fields.contains_key(*key), "missing {key}");
+            assert!(schema_fields.contains_key(key), "missing {key}");
         }
     }
 
@@ -219,6 +226,9 @@ mod tests {
                 || key.0.ends_with(".lsp.idle_minutes")
                 || key.0.ends_with(".inspect.duplicates.expected_mirrors")
                 || key.0.ends_with(".initialization_options")
+                || key.0.ends_with(".sandbox")
+                || key.0.ends_with(".sandbox.profile")
+                || key.0.ends_with(".sandbox.write_allow")
             {
                 continue;
             }

@@ -7,6 +7,8 @@ pub mod frames;
 
 pub mod buffer;
 pub mod capture_cut;
+#[cfg(target_os = "linux")]
+mod control_rollback;
 pub(crate) mod counted_mutex;
 mod exit_observer;
 mod gc_cursor;
@@ -52,6 +54,8 @@ pub mod viewed_task;
 pub use crate::task_watch_lines as watch_lines;
 pub mod watchdog;
 pub use crate::task_watches as watches;
+#[cfg(any(windows, test))]
+mod windows_pty_startup;
 pub(crate) mod windows_waiter;
 #[doc(hidden)]
 pub mod worker_thread;
@@ -369,6 +373,15 @@ impl SpawnReceipt {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .snapshot(std::time::Instant::now())
+    }
+
+    /// Sample completed Git policy work without delaying the response writer.
+    #[doc(hidden)]
+    pub fn try_git_policy_elapsed(&self) -> Option<Duration> {
+        let steps = self.startup_steps.try_lock().ok()?;
+        let step = BashStartupStep::GitPolicy;
+        (steps.seen & (1 << step.index()) != 0 && steps.current != step)
+            .then(|| steps.completed[step.index()])
     }
 
     #[cfg(feature = "test-timing-hooks")]
@@ -829,7 +842,7 @@ pub fn remote_for_runon(
     host_sandbox: bool,
 ) -> Result<RemoteLaunch, String> {
     if !config.remote_exec.enabled && !config.remote_exec.project_off {
-        return Err("runon is disabled by the user setting remote_exec.enabled".into());
+        return Err("Remote execution is disabled. Run locally if appropriate, or ask the person to enable remote builds.".into());
     }
     if cfg!(not(unix)) {
         return Err(
@@ -1257,7 +1270,7 @@ pub fn spawn_with_secrets(
         return Response::error(
             request_id,
             "feature_disabled",
-            "background bash is disabled; set `bash: { background: true }` (or `bash: true`) in aft.jsonc",
+            "Background commands are unavailable. Run in the foreground, or ask the person to enable background commands.",
         );
     }
 
@@ -1412,12 +1425,13 @@ pub fn spawn_with_secrets(
         {
             Ok(task) => task,
             Err(error) => {
+                crate::slog_warn!(
+                    "native sandbox failed to create the task artifact directory: {error}"
+                );
                 return Response::error(
                     request_id,
                     "sandbox_unavailable",
-                    format!(
-                        "native sandbox failed to create the task artifact directory: {error}; select sandbox.profile off to disable native sandboxing"
-                    ),
+                    "The sandbox could not prepare the task, so the command did not run. Ask the person to repair sandboxing or authorize a safe alternative.",
                 );
             }
         };
@@ -1460,7 +1474,7 @@ pub fn spawn_with_secrets(
             }
             let root = project_root.as_deref().unwrap_or(&workdir);
             provision_worker_read_broker(
-                &plan,
+                &mut plan,
                 remote.is_some(),
                 &gh_shim_ticket,
                 &task.paths.task_id,
@@ -1802,8 +1816,8 @@ pub(crate) fn spawn(
 }
 
 /// Decide, in one place, whether a jailed worker's shell receives the host-local
-/// GitHub read broker (socket, capability file and shim state directory in its
-/// private task temp). Strict and relaxed native launches both go through
+/// GitHub read broker (a socket beside its private task temp, and a capability
+/// file and shim state directory inside it). Strict and relaxed launches go through
 /// here, so their broker behaviour cannot drift apart. A remote launch or a
 /// profile that cannot protect the broker removes any broker paths from the
 /// child environment and logs the reason; provisioning failures are logged by
@@ -1811,7 +1825,7 @@ pub(crate) fn spawn(
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn provision_worker_read_broker(
-    plan: &crate::sandbox_spawn::SpawnPlan,
+    plan: &mut crate::sandbox_spawn::SpawnPlan,
     remote: bool,
     ticket: &crate::gh_shim_ticket::PendingTicket,
     task_id: &str,
@@ -1850,6 +1864,16 @@ fn provision_worker_read_broker(
         env,
         shim_enabled,
     );
+    // Provisioning clears inherited broker paths; only a successful setup
+    // publishes its own socket. Strict bubblewrap hides the socket's parent.
+    #[cfg(target_os = "linux")]
+    if let crate::sandbox_spawn::SpawnPlan::Launcher { profile, .. } = plan {
+        if let Some(mounts) = &mut profile.linux_mounts {
+            mounts.worker_read_broker_socket = env
+                .get(crate::gh_shim_worker_broker::SOCKET_ENV)
+                .map(PathBuf::from);
+        }
+    }
 }
 
 fn execution_error_response(request_id: &str, native: bool, message: String) -> Response {
@@ -1861,10 +1885,11 @@ fn execution_error_response(request_id: &str, native: bool, message: String) -> 
         // ran or advise disabling sandbox protection.
         Response::error(request_id, "internal_error", message)
     } else if native {
+        crate::slog_warn!("native sandbox failed before command execution: {message}");
         Response::error(
             request_id,
             "sandbox_unavailable",
-            format!("native sandbox failed before command execution: {message}; select sandbox.profile off to disable native sandboxing"),
+            "The command did not run because sandbox setup failed. Ask the person to repair sandboxing or authorize a safe alternative.",
         )
     } else {
         Response::error(request_id, "execution_failed", message)

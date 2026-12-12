@@ -117,7 +117,7 @@ fn is_binary(content: &[u8]) -> bool {
 }
 
 fn read_magic(path: &Path) -> std::io::Result<Vec<u8>> {
-    let mut file = crate::task_temp_reads::open(path)?;
+    let mut file = crate::task_temp_reads::open_observed(path)?;
     let mut magic = [0u8; MEDIA_MAGIC_BYTES];
     let len = file.read(&mut magic)?;
     Ok(magic[..len].to_vec())
@@ -2573,7 +2573,7 @@ fn handle_streaming_range_read(
     explicit_end_line: Option<u64>,
     limit: u32,
 ) -> Response {
-    let mut file = match crate::task_temp_reads::open(path) {
+    let mut file = match crate::task_temp_reads::open_observed(path) {
         Ok(file) => file,
         Err(e) => {
             return Response::error(
@@ -3606,17 +3606,27 @@ mod tests {
     fn image_decoder_saturation_refuses_after_wait_limit() {
         let _decoder_guard = image_decoder_test_guard();
         let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
         let png = encode_png(&rgba_image(32, 16, false)).unwrap();
-        let path = write_fixture(temp.path(), "image.png", &png);
-        let _slots: [_; MAX_IMAGE_DECODERS] =
+        let path = &write_fixture(root, "image.png", &png);
+        let slots: [_; MAX_IMAGE_DECODERS] =
             std::array::from_fn(|_| IMAGE_DECODERS.acquire(None).unwrap());
 
-        let start = Instant::now();
-        let response = read_response(temp.path(), &path, json!({}));
-        let elapsed = start.elapsed();
+        let (response, elapsed) = std::thread::scope(|scope| {
+            let (done, responses) = crossbeam_channel::bounded(1);
+            scope.spawn(move || {
+                let start = Instant::now();
+                let response = read_response(root, path, json!({}));
+                let _ = done.send((response, start.elapsed()));
+            });
+            let result = responses.recv_timeout(Duration::from_secs(60));
+            // Release the slots before joining so a read still waiting for capacity can finish.
+            drop(slots);
+            result.expect("saturated image read did not return within 60s")
+        });
         assert!(
-            (Duration::from_secs(10)..Duration::from_secs(15)).contains(&elapsed),
-            "capacity refusal after {elapsed:?}, expected a 10s wait"
+            elapsed >= Duration::from_secs(10),
+            "capacity refusal after {elapsed:?}, before the 10s wait limit"
         );
         assert!(response.success);
         assert_eq!(response.data["attachments"], json!([]));

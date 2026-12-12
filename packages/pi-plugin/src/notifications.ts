@@ -234,34 +234,3 @@ export function sendFeatureAnnouncement(
   markAnnouncementSeen(storageDir, "pi", version);
   return true;
 }
-
-export function formatLspInstallSummary(
-  skipped: readonly { id: string; reason: string }[],
-): string | undefined {
-  const actionable = skipped.filter(
-    (item) =>
-      ![
-        "auto_install: false",
-        "disabled by config",
-        "not relevant to project",
-        "already installed",
-        "another install in progress",
-      ].includes(item.reason.toLowerCase()),
-  );
-  if (!actionable.length) return undefined;
-  const lines = actionable.map((item) => `  • ${item.id}: ${item.reason}`).join("\n");
-  return (
-    `[lsp] skipped or failed to install ${actionable.length} server(s):\n${lines}\n` +
-    'Pin a working version with `lsp.versions: { "<package>": "<version>" }` if grace is blocking, ' +
-    "or set `lsp.auto_install: false` to suppress."
-  );
-}
-
-/** Retry UI delivery without repeating the warning logged when installation settled. */
-export function sendLspInstallSummary(
-  skipped: readonly { id: string; reason: string }[],
-  client?: unknown,
-): boolean {
-  const message = formatLspInstallSummary(skipped);
-  return message === undefined || notifyPi(client, message, "warning");
-}

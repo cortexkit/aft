@@ -616,7 +616,9 @@ pub fn syntax_for(lang: LangId) -> Option<&'static dyn ImportSyntax> {
         | LangId::ObjC
         | LangId::Toml
         | LangId::Luau
-        | LangId::Nix => None,
+        | LangId::Hlsl
+        | LangId::Nix
+        | LangId::SystemVerilog => None,
     }
 }
 

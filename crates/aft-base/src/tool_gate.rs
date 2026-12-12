@@ -116,16 +116,8 @@ fn refusal_for_tool(
     } else {
         tool
     };
-    let called_as = if call_name == public_name {
-        String::new()
-    } else {
-        format!(" (called as `{call_name}`)")
-    };
     let message = format!(
-        "{TOOL_DISABLED_CODE} {public_name}: `{public_name}`{called_as} is disabled by `disabled_tools` in aft.jsonc. \
-         To enable it, remove \"{tool}\" from `disabled_tools` in ~/.config/cortexkit/aft.jsonc \
-         (or the project's .cortexkit/aft.jsonc), or run `npx @cortexkit/aft setup`, then restart \
-         the host so the session reconnects."
+        "`{public_name}` is disabled for this session. Use an available tool or ask the person to enable it and reconnect the session."
     );
     Some(Response::error_with_data(
         request_id,
@@ -257,13 +249,7 @@ mod tests {
         assert_eq!(refusal.data["code"], TOOL_DISABLED_CODE);
         assert_eq!(refusal.data["tool"], "aft_delete");
         let message = refusal.data["message"].as_str().unwrap();
-        assert!(
-            message.starts_with("tool_disabled aft_delete:"),
-            "{message}"
-        );
-        assert!(message.contains("aft.jsonc"));
-        assert!(message.contains("remove \"aft_delete\" from `disabled_tools`"));
-        assert!(message.contains("npx @cortexkit/aft setup"));
+        assert_eq!(message, "`aft_delete` is disabled for this session. Use an available tool or ask the person to enable it and reconnect the session.");
     }
 
     #[test]

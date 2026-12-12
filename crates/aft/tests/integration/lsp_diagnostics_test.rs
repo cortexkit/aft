@@ -262,8 +262,12 @@ fn pyright_diagnostics_for(
     file: &std::path::Path,
     source_text: &str,
     config: &Config,
+    binary: Option<PathBuf>,
 ) -> Vec<StoredDiagnostic> {
     let ctx = pyright_context(config);
+    if let Some(binary) = binary {
+        ctx.lsp().override_binary(ServerKind::Python, binary);
+    }
     // Start the server first so its startup does not use up the edit's
     // diagnostics budget, which production caps at 10 seconds.
     assert!(
@@ -371,13 +375,14 @@ fn pyright_uses_pyrightconfig_extra_paths_above_nearer_requirements_marker() {
         ..Config::default()
     };
 
-    let ignored_diagnostics = pyright_diagnostics_for(&source, &source_text, &ignored_config);
+    let ignored_diagnostics = pyright_diagnostics_for(&source, &source_text, &ignored_config, None);
     assert!(
         has_fakepkg_missing_import(&ignored_diagnostics),
         "control should report a missing import when pyrightconfig.json is outside the LSP root; diagnostics: {ignored_diagnostics:?}"
     );
 
-    let resolved_diagnostics = pyright_diagnostics_for(&source, &source_text, &default_config);
+    let resolved_diagnostics =
+        pyright_diagnostics_for(&source, &source_text, &default_config, None);
     assert!(
         !has_fakepkg_missing_import(&resolved_diagnostics),
         "pyright should honor pyrightconfig.json extraPaths from the selected workspace root; diagnostics: {resolved_diagnostics:?}"
@@ -431,11 +436,10 @@ fn pyright_uses_nested_workspace_virtualenv_for_imports() {
     fs::write(&source, source_text).expect("write source");
     let config = Config {
         project_root: Some(repository),
-        lsp_paths_extra: vec![pyright.parent().unwrap().to_path_buf()],
         ..Config::default()
     };
 
-    let diagnostics = pyright_diagnostics_for(&source, source_text, &config);
+    let diagnostics = pyright_diagnostics_for(&source, source_text, &config, Some(pyright));
 
     assert!(
         !has_fakepkg_missing_import(&diagnostics),
@@ -573,6 +577,7 @@ fn custom_pull_only_server_reports_diagnostics_on_edit_and_inspect() {
         .expect("link cached fake custom server");
 
     let mut aft = AftProcess::spawn_with_env(&[
+        ("PATH", bin_dir.as_os_str()),
         ("AFT_FAKE_LSP_PULL", std::ffi::OsStr::new("1")),
         ("AFT_FAKE_LSP_DISABLE_PUSH", std::ffi::OsStr::new("1")),
         (
@@ -586,7 +591,6 @@ fn custom_pull_only_server_reports_diagnostics_on_edit_and_inspect() {
             "command": "configure",
             "harness": "opencode",
             "project_root": root,
-            "lsp_paths_extra": [bin_dir],
             "config": crate::helpers::user_config(serde_json::json!({
                 "lsp": {
                     "servers": {
@@ -4778,17 +4782,24 @@ fn main() {
                 .map_or(base_target, |target| root.join(target))
         };
         let shared_build = "{workspace-root}/shared/{workspace-path-hash}";
-        let lsp = if mode == "environment" {
-            serde_json::json!({"servers": {"rust": {"env": {
-                "CARGO_TARGET_DIR": base_target.to_string_lossy()
-            }}}})
-        } else if mode == "build-environment" {
-            serde_json::json!({"servers": {"rust": {"env": {
-                "CARGO_BUILD_BUILD_DIR": shared_build
-            }}}})
-        } else {
-            serde_json::json!({})
-        };
+        // The fixture has no dependencies, and testing Cargo's locks does not
+        // require rust-analyzer to load std sources. Cargo offline mode does not
+        // stop rust-analyzer from asking rustup to download a missing rust-src.
+        let mut env = serde_json::json!({"CARGO_NET_OFFLINE": "true"});
+        match mode {
+            "environment" => env["CARGO_TARGET_DIR"] = base_target.to_string_lossy().into(),
+            "build-environment" => env["CARGO_BUILD_BUILD_DIR"] = shared_build.into(),
+            _ => {}
+        }
+        let lsp = serde_json::json!({
+            "servers": {"rust": {
+                "env": env,
+                "initialization_options": serde_json::json!({
+                    "checkOnSave": true,
+                    "cargo": {"sysroot": null}
+                }).to_string()
+            }}
+        });
         let generated = Command::new("cargo")
             .args(["generate-lockfile", "--offline"])
             .current_dir(&root)
@@ -4796,7 +4807,6 @@ fn main() {
             .unwrap();
         assert!(generated.status.success(), "{generated:?}");
         let ctx = configured_rust_context_with_lsp(&root, lsp);
-        enable_automatic_rust_checks(&ctx);
         let trace = aft::lsp::CompletedRustCheckTrace::start(&root);
         let clean = poll_lsp_diagnostics(&ctx, &source, Duration::from_secs(90), |r| {
             r["complete"] == true

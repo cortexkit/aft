@@ -167,7 +167,7 @@ async fn step_order_normal_foreground_promotion_does_not_release_a_running_shell
             None,
             1000,
             false,
-            false,
+            WaitLimitCaller::Primary,
             Some(1000),
             None,
             Default::default(),
@@ -186,6 +186,7 @@ async fn step_order_normal_foreground_promotion_does_not_release_a_running_shell
             None,
             false,
             received_at.into(),
+            None,
         ),
     )
     .await

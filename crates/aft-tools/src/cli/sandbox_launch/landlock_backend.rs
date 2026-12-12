@@ -1,4 +1,8 @@
+use aft::config::SandboxMode;
 use aft::sandbox_profile::SandboxProfile;
+use aft_db::sandbox_profile::read_split::{
+    paths_overlap, split_root_read_grants, SecureReadDirectoryLister,
+};
 use landlock::{
     AccessFs, BitFlags, CompatLevel, Compatible, LandlockStatus, PathBeneath, Ruleset, RulesetAttr,
     RulesetCreatedAttr, RulesetStatus, Scope, ABI,
@@ -6,6 +10,7 @@ use landlock::{
 use std::ffi::{CString, OsStr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Component, Path, PathBuf};
 use std::{borrow::Cow, collections::BTreeMap};
 
@@ -18,16 +23,75 @@ pub(super) const REQUIRED_REFER_ABI: ABI = ABI::V2;
 /// V3 closes the `truncate(2)` gap in the write allowlist.
 pub(super) const REQUIRED_WRITE_ABI: ABI = ABI::V3;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub(super) struct AppliedLandlock {
     pub effective_abi: ABI,
     pub partially_enforced: bool,
     pub yama_same_uid_exposed: bool,
     pub signal_scope_enforced: bool,
+    pub unenforced_reads: Vec<PathBuf>,
 }
 
-pub(super) fn apply(profile: &SandboxProfile) -> Result<AppliedLandlock, String> {
-    apply_with_write_policy(profile, None)
+pub(super) fn apply(
+    profile: &SandboxProfile,
+    listing_dirs: &[PathBuf],
+    exact_write_denies: &[PathBuf],
+) -> Result<AppliedLandlock, String> {
+    if matches!(
+        profile.mode,
+        SandboxMode::Standard | SandboxMode::Credentials
+    ) {
+        return apply_split_root_reads(profile);
+    }
+    apply_with_write_policy(profile, None, listing_dirs, exact_write_denies)
+}
+
+pub(super) fn apply_inside_bubblewrap(
+    profile: &SandboxProfile,
+    listing_dirs: &[PathBuf],
+) -> Result<AppliedLandlock, String> {
+    if matches!(
+        profile.mode,
+        SandboxMode::Standard | SandboxMode::Credentials
+    ) {
+        // The mounts already enforce the path policy; Landlock only adds signal scoping.
+        return probe_with_signal_scope(profile.worker_jail);
+    }
+    apply_with_write_policy(profile, None, listing_dirs, &[])
+}
+
+fn apply_split_root_reads(profile: &SandboxProfile) -> Result<AppliedLandlock, String> {
+    let (reads, listed) =
+        split_root_read_grants(&profile.read_deny, &mut SecureReadDirectoryLister)?;
+    let unenforced_reads = profile
+        .read_deny
+        .iter()
+        .filter(|deny| is_unix_socket(deny) || reads.iter().any(|grant| paths_overlap(deny, grant)))
+        .cloned()
+        .collect();
+    close_inherited_fds()?;
+    let root = Path::new("/");
+    let mut applied = apply_paths(
+        reads
+            .iter()
+            .map(|path| (path.as_path(), listed.binary_search(path).is_ok())),
+        [root],
+        SpecialReadGrants {
+            // Directory listings remain broad; file contents and execution do not.
+            listing_dirs: &[root.to_path_buf()],
+            ..Default::default()
+        },
+        false,
+        profile.worker_jail,
+        false,
+        Vec::new(),
+    )?;
+    applied.unenforced_reads = unenforced_reads;
+    Ok(applied)
+}
+
+pub(super) fn is_unix_socket(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
 }
 
 pub(super) fn apply_remote(profile: &SandboxProfile) -> Result<AppliedLandlock, String> {
@@ -39,19 +103,15 @@ pub(super) fn apply_remote(profile: &SandboxProfile) -> Result<AppliedLandlock, 
     }
     let mut restricted = profile.clone();
     restricted.writable_roots.clear();
-    apply_with_write_policy(&restricted, Some(folder))
+    apply_with_write_policy(&restricted, Some(folder), &[], &[])
 }
 
 fn apply_with_write_policy(
     profile: &SandboxProfile,
     remote_folder: Option<&Path>,
+    listing_dirs: &[PathBuf],
+    exact_write_denies: &[PathBuf],
 ) -> Result<AppliedLandlock, String> {
-    if profile.mode == aft::config::SandboxMode::Relaxed {
-        // Landlock cannot subtract protected paths from a root-wide grant.
-        // Grant reads and writes beneath /, then list each unenforced path on
-        // stderr in emit_linux_warning; relaxed is not a Linux access boundary.
-        return probe_with_signal_scope(profile.worker_jail);
-    }
     // Recheck after launcher canonicalization: a changed symlink must not turn
     // the configured connection-file deny into an additive Landlock grant.
     for (grants, denies) in [
@@ -122,6 +182,13 @@ fn apply_with_write_policy(
         .map(|folder| remote_writes::prepare(profile, folder))
         .transpose()?
         .unwrap_or_default();
+    // Landlock can omit individual file rules without changing directory grants.
+    // A file must also exist because each rule is tied to an opened path.
+    let writable_files = profile
+        .writable_files
+        .iter()
+        .filter(|file| !exact_write_denies.contains(file) && file.is_file())
+        .map(PathBuf::as_path);
     // Git and other standard tools open /dev/null read-write; granting only
     // file rights on this sink does not make any persistent path writable.
     apply_paths(
@@ -132,17 +199,12 @@ fn apply_with_write_policy(
         profile
             .write_allow_roots()
             .into_iter()
-            // Landlock grants rights on an opened file, so a writable file
-            // that does not exist yet stays unwritable here.
-            .chain(
-                profile
-                    .writable_files
-                    .iter()
-                    .map(PathBuf::as_path)
-                    .filter(|file| file.is_file()),
-            )
+            .chain(writable_files)
             .chain([Path::new("/dev/null")]),
-        &session_reads,
+        SpecialReadGrants {
+            session_files: &session_reads,
+            listing_dirs,
+        },
         yama_same_uid_exposed,
         profile.worker_jail,
         remote_folder.is_some(),
@@ -173,7 +235,7 @@ fn session_read_buffer_peak() -> usize {
     SESSION_READ_BUFFER_PEAK.with(std::cell::Cell::get)
 }
 
-fn session_task_read_paths(root: &Path) -> Result<Vec<PathBuf>, String> {
+pub(super) fn session_task_read_paths(root: &Path) -> Result<Vec<PathBuf>, String> {
     use aft::bash_background::persistence::{
         readable_task_file_names, validate_task_id, TaskLayout,
     };
@@ -265,7 +327,7 @@ fn probe_with_signal_scope(scope_signals: bool) -> Result<AppliedLandlock, Strin
     apply_paths(
         [(Path::new("/"), false)],
         [Path::new("/")],
-        &[],
+        SpecialReadGrants::default(),
         false,
         scope_signals,
         false,
@@ -273,10 +335,16 @@ fn probe_with_signal_scope(scope_signals: bool) -> Result<AppliedLandlock, Strin
     )
 }
 
+#[derive(Default)]
+struct SpecialReadGrants<'a> {
+    session_files: &'a [PathBuf],
+    listing_dirs: &'a [PathBuf],
+}
+
 fn apply_paths<'a>(
     read_paths: impl IntoIterator<Item = (&'a Path, bool)>,
     write_paths: impl IntoIterator<Item = &'a Path>,
-    exact_read_paths: &[PathBuf],
+    special_reads: SpecialReadGrants<'_>,
     yama_same_uid_exposed: bool,
     scope_signals: bool,
     remote: bool,
@@ -314,6 +382,13 @@ fn apply_paths<'a>(
         let (path, opened) = rule?;
         let access = if read_paths.remove(path.as_ref()).is_some() {
             read_access | write_access
+        } else if opened.is_dir
+            && special_reads
+                .listing_dirs
+                .iter()
+                .any(|dir| dir.as_path() == path.as_ref())
+        {
+            write_access | AccessFs::ReadDir
         } else {
             write_access
         };
@@ -343,7 +418,7 @@ fn apply_paths<'a>(
             })?;
     }
 
-    for path in exact_read_paths {
+    for path in special_reads.session_files {
         let Some(opened) = open_read_rule_path(path, true)? else {
             continue;
         };
@@ -388,6 +463,7 @@ fn apply_paths<'a>(
         partially_enforced: false,
         yama_same_uid_exposed,
         signal_scope_enforced: scope_signals && apply_signal_scope()?,
+        unenforced_reads: Vec::new(),
     })
 }
 
@@ -683,6 +759,41 @@ pub(super) fn abi_label(abi: ABI) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_root_reads_deny_the_target_of_a_symlinked_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let parent = root.join("actual");
+        let alias = root.join("alias");
+        std::fs::create_dir(&parent).unwrap();
+        std::os::unix::fs::symlink(&parent, &alias).unwrap();
+        let deny = parent.join("key");
+        let allowed = parent.join("unrelated");
+        std::fs::write(&deny, "secret").unwrap();
+        std::fs::write(&allowed, "public").unwrap();
+        let mut profile = SandboxProfile::build(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            root,
+        )
+        .unwrap();
+        profile.mode = SandboxMode::Credentials;
+        profile.read_deny = vec![alias.join("key")];
+        let profile = profile.canonicalize_for_launch().unwrap();
+        assert!(profile.read_deny.contains(&deny));
+        let (reads, _) =
+            split_root_read_grants(&profile.read_deny, &mut SecureReadDirectoryLister).unwrap();
+        assert!(reads.contains(&allowed));
+        assert!(reads
+            .iter()
+            .all(|grant| !paths_overlap(grant, &deny) && !grant.starts_with(&alias)));
+    }
 
     #[test]
     fn vanished_listed_read_rule_is_omitted_after_validation() {

@@ -97,7 +97,9 @@ describe.serial("Pi live config reload", () => {
     f.reload.reload();
     await expect(
       executeTool(refreshed, { path: join(f.root, "outside.txt") }, makeExtContext(f.projectDir)),
-    ).rejects.toThrow("restrict_to_project_root");
+    ).rejects.toThrow(
+      "The path is outside the allowed project. Use a project path, or ask the person to allow access outside the project. This call cannot override the restriction.",
+    );
   });
   test("revision_reads replaces captured host schemas in both directions", async () => {
     const f = await fixture('{"revision_reads":false}');
@@ -132,7 +134,9 @@ describe.serial("Pi live config reload", () => {
     writeFileSync(f.userPath, '{ "restrict_to_project_root": true }');
     expect(f.reload.reload()?.applied).toEqual(["restrict_to_project_root"]);
 
-    await expect(write()).rejects.toThrow("restrict_to_project_root");
+    await expect(write()).rejects.toThrow(
+      "The path is outside the allowed project. Use a project path, or ask the person to allow access outside the project. This call cannot override the restriction.",
+    );
   });
 
   test("a bash wait setting applies live and a restart-only one does not", async () => {

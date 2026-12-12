@@ -7,7 +7,7 @@
  * also refreshes the optional `ref` argument on already registered tools.
  */
 
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, mock, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -145,18 +145,34 @@ describe.serial("OpenCode live config reload", () => {
   test("a bash_watch cap edit reaches the next call; a restart-only key does not", async () => {
     const f = await fixture('{ "bash": { "watch_sync_max_ms": 120000, "background": true } }');
     const watchTool = createBashWatchTool(f.ctx);
+    const beforeMetadata = mock(() => {});
     await expect(
-      watchTool.execute({ taskId: "t", timeoutMs: 5_000 }, sdkContext()),
+      watchTool.execute(
+        { taskId: "t", timeoutMs: 5_000 },
+        { ...sdkContext(), metadata: beforeMetadata as never },
+      ),
     ).resolves.toContain("task exited");
+    expect(
+      (beforeMetadata.mock.calls.at(-1)?.[0] as { metadata: { effectiveWaitMs: number } }).metadata
+        .effectiveWaitMs,
+    ).toBe(5_000);
 
     writeFileSync(f.userPath, '{ "bash": { "watch_sync_max_ms": 1000, "background": false } }');
     const result = f.reload.reload();
 
     expect(result?.applied).toEqual(["bash.watch_sync_max_ms"]);
     expect(result?.deferred).toContain("bash.background");
+    const afterMetadata = mock(() => {});
     await expect(
-      watchTool.execute({ taskId: "t", timeoutMs: 5_000 }, sdkContext()),
-    ).rejects.toThrow("timeoutMs must be between 1 and 1000 (bash.watch_sync_max_ms)");
+      watchTool.execute(
+        { taskId: "t", timeoutMs: 5_000 },
+        { ...sdkContext(), metadata: afterMetadata as never },
+      ),
+    ).resolves.toContain("task exited");
+    expect(
+      (afterMetadata.mock.calls.at(-1)?.[0] as { metadata: { effectiveWaitMs: number } }).metadata
+        .effectiveWaitMs,
+    ).toBe(1_000);
     // A `background` change is deferred until restart because it changes the
     // bash schema the model sees.
     expect(resolveBashConfig(f.ctx.config).background).toBe(true);

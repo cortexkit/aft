@@ -6,10 +6,7 @@ use super::{
     policy::is_static_word,
     Command,
 };
-use crate::bash_permissions::{
-    path_resolution,
-    scan::{is_file_operand, FILE_COMMANDS},
-};
+use crate::bash_permissions::{path_resolution, scan::FILE_COMMANDS};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Shape {
@@ -81,7 +78,9 @@ pub(super) fn native_targets(command: &Command, program: &str, cwd: Option<&Path
     command.raw_words[1..]
         .iter()
         .zip(&command.words[1..])
-        .filter(|(_, word)| is_file_operand(program, word))
+        .filter(|(_, word)| {
+            !(word.starts_with('-') || (program == "chmod" && word.starts_with('+')))
+        })
         .filter_map(|(raw, word)| resolve(raw, word, true, cwd))
         .collect()
 }

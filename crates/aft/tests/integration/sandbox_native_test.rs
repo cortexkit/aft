@@ -44,11 +44,11 @@ fn configure_native_policy(
     read_deny: &[PathBuf],
 ) -> Value {
     // `sandbox.enabled` was replaced by per-role profiles: true meant strict
-    // for both roles, false meant relaxed workers and unconfined heads.
+    // for both roles, false meant Standard workers and unconfined heads.
     let (worker, head) = if enabled {
         ("strict", "strict")
     } else {
-        ("relaxed", "off")
+        ("standard", "off")
     };
     aft.send(
         &json!({
@@ -1236,6 +1236,7 @@ fn linked_worktree_reads_shared_git_metadata_but_not_hooks() {
 #[cfg(target_os = "linux")]
 #[test]
 fn native_secret_floor_refuses_home_write_allow_and_home_project_root() {
+    const REFUSAL: &str = "Sandbox setup failed before the command ran. Ask the person to repair sandboxing or authorize a safe alternative.";
     skip_if_landlock_absent!();
     let fixture = tempfile::tempdir().unwrap();
     let project = fixture.path().join("project");
@@ -1260,10 +1261,13 @@ fn native_secret_floor_refuses_home_write_allow_and_home_project_root() {
     );
     let write_allow = foreground(&mut aft, "home-write-allow-refusal", "true");
     assert_eq!(write_allow["code"], "sandbox_unavailable");
-    assert!(write_allow["message"]
-        .as_str()
-        .is_some_and(|message| message.contains("overlaps mandatory secret floor")));
-    assert!(aft.shutdown().success());
+    assert_eq!(write_allow["message"], REFUSAL);
+    let (exit, stderr) = aft.stderr_output();
+    assert!(exit.success(), "{stderr}");
+    assert!(
+        stderr.contains("overlaps mandatory secret floor"),
+        "{stderr}"
+    );
 
     let mut aft = AftProcess::spawn_with_env(&[("HOME", OsStr::new(&home))]);
     let configured = configure_native(&mut aft, &home, &storage, true);
@@ -1273,10 +1277,13 @@ fn native_secret_floor_refuses_home_write_allow_and_home_project_root() {
     );
     let project_root = foreground(&mut aft, "home-project-refusal", "true");
     assert_eq!(project_root["code"], "sandbox_unavailable");
-    assert!(project_root["message"]
-        .as_str()
-        .is_some_and(|message| message.contains("overlaps mandatory secret floor")));
-    assert!(aft.shutdown().success());
+    assert_eq!(project_root["message"], REFUSAL);
+    let (exit, stderr) = aft.stderr_output();
+    assert!(exit.success(), "{stderr}");
+    assert!(
+        stderr.contains("overlaps mandatory secret floor"),
+        "{stderr}"
+    );
 }
 
 #[test]

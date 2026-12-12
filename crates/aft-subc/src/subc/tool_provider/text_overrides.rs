@@ -1,0 +1,456 @@
+//! User-owned benchmark inputs, separate from the schemas used to admit calls.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
+
+use cortexkit_role_tool_provider::{catalog::CapabilityGuide, OVERRIDE_INVALID, UNKNOWN_OVERRIDE};
+use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Deserializer};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use subc_protocol::ErrorBody;
+
+use super::catalog_guides::{self, MAX_GUIDE_BYTES};
+use super::{guidance, runner_tool_name, versions, CatalogPreset, CatalogTool};
+use crate::config_live::ConfigFileWatch;
+
+#[cfg(test)]
+pub(in crate::subc) mod tests;
+
+pub(in crate::subc) const PARAM: &str = "text_override";
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Text {
+    v: u32,
+    #[serde(default, deserialize_with = "unique_map")]
+    tools: BTreeMap<String, ToolText>,
+    #[serde(default, deserialize_with = "unique_map")]
+    pub(super) system_text: BTreeMap<String, String>,
+    #[serde(default, deserialize_with = "unique_map")]
+    guides: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolText {
+    #[serde(default, deserialize_with = "string_if_present")]
+    description: Option<String>,
+    #[serde(default, deserialize_with = "unique_map")]
+    parameters: BTreeMap<String, String>,
+    #[serde(default)]
+    hidden: bool,
+}
+
+fn string_if_present<'de, D: Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(de).map(Some)
+}
+
+fn unique_map<'de, D, V>(de: D) -> Result<BTreeMap<String, V>, D::Error>
+where
+    D: Deserializer<'de>,
+    V: Deserialize<'de>,
+{
+    struct UniqueMap<V>(std::marker::PhantomData<V>);
+    impl<'de, V: Deserialize<'de>> serde::de::Visitor<'de> for UniqueMap<V> {
+        type Value = BTreeMap<String, V>;
+
+        fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            out.write_str("an object with unique keys")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut fields = BTreeMap::new();
+            while let Some((key, value)) = map.next_entry::<String, V>()? {
+                if fields.contains_key(&key) {
+                    return Err(serde::de::Error::custom(format!("duplicate key {key:?}")));
+                }
+                fields.insert(key, value);
+            }
+            Ok(fields)
+        }
+    }
+    de.deserialize_map(UniqueMap(std::marker::PhantomData))
+}
+
+/// Union of every served spelling and schema variant, independent of the current selection.
+static PARAMETER_PATHS: LazyLock<BTreeMap<String, BTreeSet<String>>> = LazyLock::new(|| {
+    let mut paths = BTreeMap::new();
+    for tool in versions::current_pin_tools() {
+        for name in [&*tool.name, runner_tool_name(&tool.name)] {
+            collect_paths(
+                &tool.input_schema,
+                "",
+                paths.entry(name.to_owned()).or_default(),
+            );
+        }
+    }
+    paths
+});
+
+fn collect_paths(schema: &Value, parent: &str, paths: &mut BTreeSet<String>) {
+    if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+        for (name, child) in properties {
+            let path = if parent.is_empty() {
+                name.clone()
+            } else {
+                format!("{parent}.{name}")
+            };
+            paths.insert(path.clone());
+            collect_paths(child, &path, paths);
+        }
+    }
+    if let Some(child) = schema.get("items").filter(|child| child.is_object()) {
+        let path = format!("{parent}[]");
+        paths.insert(path.clone());
+        collect_paths(child, &path, paths);
+    }
+    for keyword in ["anyOf", "oneOf", "allOf"] {
+        if let Some(branches) = schema.get(keyword).and_then(Value::as_array) {
+            for branch in branches {
+                collect_paths(branch, parent, paths);
+            }
+        }
+    }
+}
+
+impl Text {
+    fn validate(&self) -> Result<(), String> {
+        if self.v != 1 {
+            return Err(format!(
+                "unsupported override version {} (expected 1)",
+                self.v
+            ));
+        }
+        for (name, tool) in &self.tools {
+            let paths = PARAMETER_PATHS
+                .get(name)
+                .ok_or_else(|| format!("unknown tool {name:?}"))?;
+            for path in tool.parameters.keys() {
+                if !paths.contains(path) {
+                    return Err(format!("unknown parameter {path:?} for tool {name:?}"));
+                }
+            }
+        }
+        for id in self.system_text.keys() {
+            if !guidance::SECTIONS.contains(&id.as_str()) {
+                return Err(format!("unknown system-text section {id:?}"));
+            }
+        }
+        for (id, guide) in &self.guides {
+            if !catalog_guides::known_id(id) {
+                return Err(format!("unknown capability guide {id:?}"));
+            }
+            validate_guide_length(id, guide)?;
+        }
+        Ok(())
+    }
+
+    fn hidden(&self, name: &str) -> bool {
+        self.tools.get(name).is_some_and(|tool| tool.hidden)
+    }
+
+    pub(super) fn hide_tools(&self, tools: &mut Vec<CatalogTool>) -> bool {
+        let before = tools.len();
+        tools.retain(|tool| {
+            !self.hidden(&tool.name) && (tool.name != "bash_watch" || !self.hidden("bash"))
+        });
+        tools.len() != before
+    }
+
+    pub(super) fn replace_tool_text(&self, tools: &mut [CatalogTool], served: &[String]) {
+        for tool in tools {
+            if let Some(replacement) = self.tools.get(&tool.name) {
+                if let Some(description) = &replacement.description {
+                    tool.description = Some(super::resolve_tool_references(description, served));
+                }
+                replace_parameters(&mut tool.input_schema, "", &replacement.parameters, served);
+            }
+        }
+    }
+}
+
+fn validate_guide_length(id: &str, guide: &str) -> Result<(), String> {
+    let bytes = guide.len();
+    if !(1..=MAX_GUIDE_BYTES).contains(&bytes) {
+        return Err(format!(
+            "capability guide {id:?} must contain 1–{MAX_GUIDE_BYTES} bytes (got {bytes})"
+        ));
+    }
+    Ok(())
+}
+
+fn replace_parameters(
+    schema: &mut Value,
+    path: &str,
+    replacements: &BTreeMap<String, String>,
+    served: &[String],
+) {
+    if let Some(replacement) = replacements.get(path) {
+        if let Some(node) = schema.as_object_mut() {
+            node.insert(
+                "description".into(),
+                json!(super::resolve_tool_references(replacement, served)),
+            );
+        }
+    }
+    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        for (name, child) in properties {
+            let child_path = if path.is_empty() {
+                name.clone()
+            } else {
+                format!("{path}.{name}")
+            };
+            replace_parameters(child, &child_path, replacements, served);
+        }
+    }
+    if let Some(child) = schema.get_mut("items").filter(|child| child.is_object()) {
+        replace_parameters(child, &format!("{path}[]"), replacements, served);
+    }
+    for keyword in ["anyOf", "oneOf", "allOf"] {
+        if let Some(branches) = schema.get_mut(keyword).and_then(Value::as_array_mut) {
+            for branch in branches {
+                replace_parameters(branch, path, replacements, served);
+            }
+        }
+    }
+}
+
+type Paths = BTreeMap<String, PathBuf>;
+
+#[derive(Default)]
+pub(in crate::subc) struct Registry {
+    // Both setting updates and file callbacks serialize behind this lock. The wire
+    // readers only see complete, immutable snapshots, and never wait on file I/O.
+    watches: Mutex<BTreeMap<PathBuf, ConfigFileWatch>>,
+    snapshot: RwLock<Arc<Snapshot>>,
+}
+
+#[derive(Default)]
+struct Snapshot {
+    entries: BTreeMap<String, Entry>,
+    disabled_tools: Vec<String>,
+    advertised: bool,
+}
+
+struct Entry {
+    path: PathBuf,
+    digest: Option<String>,
+    text: Result<Arc<Text>, String>,
+}
+
+pub(in crate::subc) struct Selection {
+    pub(super) name: String,
+    pub(super) digest: String,
+    pub(super) text: Arc<Text>,
+}
+
+impl Selection {
+    pub(super) fn replace_guides(
+        &self,
+        guides: &mut BTreeMap<String, CapabilityGuide>,
+        served: &[String],
+    ) -> Result<(), ErrorBody> {
+        for (id, guide) in guides {
+            if let Some(replacement) = self.text.guides.get(id) {
+                let rendered = super::resolve_tool_references(replacement, served);
+                validate_guide_length(id, &rendered).map_err(|reason| {
+                    invalid_override(
+                        &self.name,
+                        format!("after resolving tool references, {reason}"),
+                    )
+                })?;
+                guide.guide = rendered;
+                guide.sections.clear();
+            }
+        }
+        Ok(())
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    let first = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    let mut bytes = name.bytes();
+    name.len() <= 64
+        && bytes.next().is_some_and(first)
+        && bytes.all(|c| first(c) || matches!(c, b'.' | b'_' | b'-'))
+}
+
+fn refusal(reason: &str, message: impl Into<String>) -> ErrorBody {
+    ErrorBody::new("invalid_request", message)
+        .with_detail(json!({"field": "params.text_override", "reason": reason}))
+}
+
+fn invalid_override(name: &str, reason: impl std::fmt::Display) -> ErrorBody {
+    refusal(
+        OVERRIDE_INVALID,
+        format!("catalog text override {name:?} is invalid: {reason}"),
+    )
+}
+
+pub(super) fn request_name(value: &Value) -> Result<&str, ErrorBody> {
+    value
+        .as_str()
+        .filter(|name| valid_name(name))
+        .ok_or_else(|| {
+            refusal(
+                UNKNOWN_OVERRIDE,
+                "params.text_override must name a configured catalog text override",
+            )
+        })
+}
+
+fn load(name: &str, path: &Path) -> Entry {
+    let mut digest = None;
+    let read = || -> Result<Vec<u8>, String> {
+        if !path.is_absolute() {
+            return Err("override path must be absolute".into());
+        }
+        let read_error = |error| format!("cannot read override: {error}");
+        if !path.metadata().map_err(read_error)?.is_file() {
+            return Err("override path must name a regular file".into());
+        }
+        std::fs::read(path).map_err(read_error)
+    };
+    let bytes = read().map(|bytes| {
+        digest = Some(format!("{:x}", Sha256::digest(&bytes)));
+        bytes
+    });
+    let text = if !valid_name(name) {
+        Err("override name must match ^[a-z0-9][a-z0-9._-]{0,63}$".into())
+    } else {
+        bytes.and_then(|bytes| {
+            let text: Text = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+            text.validate()?;
+            Ok(Arc::new(text))
+        })
+    };
+    Entry {
+        path: path.to_owned(),
+        digest,
+        text,
+    }
+}
+
+impl Registry {
+    pub(in crate::subc) fn configure(self: &Arc<Self>, config: &crate::config::Config) {
+        let paths = &config.text_overrides;
+        let mut watches = self.watches.lock();
+        watches.retain(|path, _| paths.values().any(|candidate| candidate == path));
+        for path in paths.values().filter(|path| path.is_absolute()) {
+            watches.entry(path.clone()).or_insert_with(|| {
+                let registry = Arc::downgrade(self);
+                let changed = path.clone();
+                ConfigFileWatch::start_with_catch_up(
+                    path.clone(),
+                    Arc::new(move || {
+                        if let Some(registry) = registry.upgrade() {
+                            registry.reload(&changed);
+                        }
+                    }),
+                )
+            });
+        }
+        self.publish(paths, config.disabled_tools.clone());
+    }
+
+    fn reload(&self, changed: &Path) {
+        let watches = self.watches.lock();
+        if !watches.contains_key(changed) {
+            return;
+        }
+        let previous = self.snapshot.read().clone();
+        let paths = previous
+            .entries
+            .iter()
+            .map(|(name, entry)| (name.clone(), entry.path.clone()))
+            .collect();
+        self.publish(&paths, previous.disabled_tools.clone());
+    }
+
+    fn publish(&self, paths: &Paths, disabled_tools: Vec<String>) {
+        let entries: BTreeMap<_, _> = paths
+            .iter()
+            .map(|(name, path)| (name.clone(), load(name, path)))
+            .collect();
+        // A named override can be configured even when its file is broken.
+        let advertised = entries.keys().any(|name| valid_name(name));
+        *self.snapshot.write() = Arc::new(Snapshot {
+            entries,
+            disabled_tools,
+            advertised,
+        });
+    }
+
+    pub(super) fn advertised(&self) -> bool {
+        self.snapshot.read().advertised
+    }
+
+    pub(in crate::subc) fn resolve(
+        &self,
+        request: &super::CatalogRequest,
+    ) -> Result<Option<Selection>, ErrorBody> {
+        let Some(value) = request.params.get(PARAM) else {
+            return Ok(None);
+        };
+        let name = request_name(value)?;
+        let snapshot = self.snapshot.read();
+        let entry = snapshot
+            .entries
+            .get(name)
+            .filter(|_| snapshot.advertised)
+            .ok_or_else(|| {
+                refusal(
+                    UNKNOWN_OVERRIDE,
+                    format!("no catalog text override {name:?} is available"),
+                )
+            })?;
+        let text = entry
+            .text
+            .as_ref()
+            .map_err(|reason| invalid_override(name, reason))?;
+        Ok(Some(Selection {
+            name: name.into(),
+            digest: entry
+                .digest
+                .clone()
+                .expect("validated override has file bytes"),
+            text: text.clone(),
+        }))
+    }
+
+    pub(in crate::subc) fn status(&self) -> Option<Value> {
+        let snapshot = self.snapshot.read().clone();
+        if snapshot.entries.is_empty() {
+            return None;
+        }
+        let powershell = crate::bash_background::powershell_available();
+        Some(Value::Array(snapshot.entries.iter().map(|(name, entry)| {
+            let mut item = json!({"name": name, "path": entry.path, "digest": entry.digest});
+            match &entry.text {
+                Ok(text) => {
+                    let hidden = text.tools.iter().filter_map(|(name, tool)| tool.hidden.then_some(name)).collect::<Vec<_>>();
+                    let effective = |preset| {
+                        let mut tools = super::tools_for_session(preset, &snapshot.disabled_tools, powershell, false, false);
+                        text.hide_tools(&mut tools);
+                        tools.into_iter().map(|tool| tool.name).collect::<Vec<_>>()
+                    };
+                    item["valid"] = json!(true);
+                    item["hidden_tools"] = json!(hidden);
+                    item["effective_tools"] = json!({"head": effective(CatalogPreset::Head), "worker": effective(CatalogPreset::Worker)});
+                }
+                Err(reason) => {
+                    item["valid"] = json!(false);
+                    item["reason"] = json!(reason);
+                    item["hidden_tools"] = json!([]);
+                    item["effective_tools"] = Value::Null;
+                }
+            }
+            item
+        }).collect()))
+    }
+}

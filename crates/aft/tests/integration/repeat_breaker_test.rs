@@ -20,6 +20,12 @@ pub(super) fn transport_fixture_arguments(root: &Path, description: &str) -> Val
     })
 }
 
+fn ndjson_glob_response_timeout(call_index: usize) -> Duration {
+    // The first request after configure waits for the database to open and
+    // session state to replay. Later glob calls reuse that initialization.
+    Duration::from_secs(if call_index == 0 { 30 } else { 5 })
+}
+
 /// File the rewritten-grep fixtures search; one line matches the needle.
 pub(super) const REWRITE_FIXTURE_FILE: &str = "historian.repeat-fixture";
 
@@ -50,11 +56,8 @@ pub(super) fn assert_answered_by_rewrite(text: &str) {
     );
 }
 
-/// Foreground wait window for the fixtures below: long enough for the quick
-/// command to finish inside it, short enough for the slow one to outlive it.
-/// A loaded Windows runner has taken longer than 1.5 s just to start the
-/// shell for the 0.2 s command, so the window leaves room for that; the slow
-/// command sleeps well past it.
+/// Foreground window for the promotion probe. The slow command sleeps well
+/// past it; standalone probes for the finished reply wait for completion.
 pub(super) const REPEAT_FOREGROUND_WAIT_MS: u64 = 4_000;
 pub(super) const FINISHED_MARKER: &str = "repeat-native-finished";
 
@@ -267,11 +270,7 @@ fn repeat_breaker_ndjson_carries_the_worker_role_on_tool_call_and_raw_bash() {
     let project = tempfile::tempdir().expect("worker repeat project");
     std::fs::write(project.path().join("stable.repeat-fixture"), "stable")
         .expect("write repeat fixture");
-    let wait_ms = REPEAT_FOREGROUND_WAIT_MS.to_string();
-    let mut aft = AftProcess::spawn_with_env(&[(
-        "AFT_TEST_FOREGROUND_WAIT_MS",
-        std::ffi::OsStr::new(&wait_ms),
-    )]);
+    let mut aft = AftProcess::spawn();
     aft.configure(project.path());
     let mut tool_texts = Vec::new();
     let mut bash_texts = Vec::new();
@@ -287,7 +286,7 @@ fn repeat_breaker_ndjson_carries_the_worker_role_on_tool_call_and_raw_bash() {
                 "arguments": transport_fixture_arguments(project.path(), description),
             }))
             .expect("serialize worker tool call"),
-            Duration::from_secs(5),
+            ndjson_glob_response_timeout(index),
         );
         tool_texts.push(response["text"].as_str().unwrap_or_default().to_string());
 
@@ -295,6 +294,9 @@ fn repeat_breaker_ndjson_carries_the_worker_role_on_tool_call_and_raw_bash() {
         let object = params.as_object_mut().expect("bash arguments object");
         object.insert("workdir".to_string(), json!(project.path()));
         object.insert("foreground_orchestrate".to_string(), json!(true));
+        // Wait for the finished reply rather than racing shell startup against
+        // the promotion window.
+        object.insert("block_to_completion".to_string(), json!(true));
         let response = aft.send_with_timeout(
             &serde_json::to_string(&json!({
                 "id": format!("worker-raw-bash-{index}"),
@@ -309,7 +311,12 @@ fn repeat_breaker_ndjson_carries_the_worker_role_on_tool_call_and_raw_bash() {
             .expect("serialize worker raw bash"),
             Duration::from_secs(20),
         );
-        bash_texts.push(response["output"].as_str().unwrap_or_default().to_string());
+        assert_eq!(response["success"], true, "worker raw bash: {response:?}");
+        let output = response["output"]
+            .as_str()
+            .unwrap_or_else(|| panic!("worker raw bash response missing output: {response:?}"));
+        assert_finished_in_foreground(output);
+        bash_texts.push(output.to_string());
         if index < 2 {
             std::thread::sleep(Duration::from_secs(16));
         }
@@ -986,7 +993,7 @@ fn repeat_breaker_ndjson_real_binary_uses_shared_transport_fixture() {
                 "arguments": transport_fixture_arguments(project.path(), description),
             }))
             .expect("serialize repeat request"),
-            Duration::from_secs(5),
+            ndjson_glob_response_timeout(index),
         );
         let text = response["text"]
             .as_str()
@@ -1119,7 +1126,8 @@ fn repeat_breaker_standalone_raw_bash_steers_on_every_answer_path() {
             object.insert("notify_on_completion".to_string(), json!(false));
             object.insert("pty".to_string(), json!(false));
             object.insert("foreground_orchestrate".to_string(), json!(true));
-            object.insert("block_to_completion".to_string(), json!(false));
+            // Only the promotion probe needs the short foreground window.
+            object.insert("block_to_completion".to_string(), json!(kind == "finished"));
             object.insert("wait".to_string(), json!(false));
             let response = aft.send_with_timeout(
                 &serde_json::to_string(&json!({

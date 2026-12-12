@@ -75,6 +75,10 @@ pub struct PhaseTrace {
     arrival_order: u64,
     stop_owner: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
     launch_restore_wait: std::time::Duration,
+    dispatch_polled: bool,
+    pre_dispatch_wait: Option<(&'static str, Instant)>,
+    pre_dispatch_attributed: Duration,
+    pre_dispatch_stages: Vec<(&'static str, Duration)>,
     executor_submitted: Option<Instant>,
     job_admitted: Option<Instant>,
     queue_observation: Option<crate::executor::QueueObservation>,
@@ -164,6 +168,10 @@ impl PhaseTrace {
             arrival_order: 0,
             stop_owner: None,
             launch_restore_wait: std::time::Duration::ZERO,
+            dispatch_polled: false,
+            pre_dispatch_wait: None,
+            pre_dispatch_attributed: Duration::ZERO,
+            pre_dispatch_stages: Vec::new(),
             executor_submitted: None,
             job_admitted: None,
             queue_observation: None,
@@ -183,7 +191,50 @@ impl PhaseTrace {
         }
     }
 
+    /// Mark when the shared ingress loop first handles the frame or resumes it
+    /// after a deferred admission stage.
+    pub fn mark_dispatch_poll(&mut self) {
+        if !self.dispatch_polled {
+            self.dispatch_polled = true;
+            self.note_pre_dispatch_wait("ingress", self.frame_decoded.elapsed());
+        }
+        self.finish_pre_dispatch_wait();
+    }
+
+    pub fn begin_pre_dispatch_wait(&mut self, stage: &'static str) {
+        self.finish_pre_dispatch_wait();
+        self.pre_dispatch_wait = Some((stage, Instant::now()));
+    }
+
+    fn finish_pre_dispatch_wait(&mut self) {
+        if let Some((stage, started)) = self.pre_dispatch_wait.take() {
+            self.note_pre_dispatch_wait(stage, started.elapsed());
+        }
+    }
+
+    fn note_pre_dispatch_wait(&mut self, stage: &'static str, elapsed: Duration) {
+        self.pre_dispatch_attributed += elapsed;
+        self.note_pre_dispatch_stage(stage, elapsed);
+    }
+
+    pub fn note_pre_dispatch_stage(&mut self, stage: &'static str, elapsed: Duration) {
+        // Avoid allocating on the common path for a sub-millisecond stage.
+        if elapsed < Duration::from_millis(1) {
+            return;
+        }
+        if let Some((_, total)) = self
+            .pre_dispatch_stages
+            .iter_mut()
+            .find(|(name, _)| *name == stage)
+        {
+            *total += elapsed;
+        } else {
+            self.pre_dispatch_stages.push((stage, elapsed));
+        }
+    }
+
     pub fn mark_executor_submitted(&mut self) {
+        self.finish_pre_dispatch_wait();
         self.executor_submitted = Some(Instant::now());
     }
 
@@ -294,6 +345,7 @@ impl PhaseTrace {
         let execute_done = self.execute_done?;
         let format_done = self.format_done?;
         let finalize_done = self.finalize_done?;
+        let pre_dispatch = executor_submitted.duration_since(self.frame_decoded);
         // A call refused before argument translation started has no setup
         // mark; all of its pre-dispatch time then counts as translate.
         let (setup_done, cpu_setup_done) = match self.setup_done {
@@ -313,6 +365,9 @@ impl PhaseTrace {
                 finalize: ThreadCpuSample::elapsed(self.cpu.format_done, self.cpu.finalize_done),
                 egress_prepare: egress.prepare_cpu,
             },
+            pre_dispatch,
+            pre_dispatch_other: pre_dispatch.saturating_sub(self.pre_dispatch_attributed),
+            pre_dispatch_stages: self.pre_dispatch_stages,
             queue: job_admitted.duration_since(executor_submitted),
             queue_observation: self.queue_observation,
             setup: setup_done.duration_since(job_admitted),
@@ -1005,8 +1060,16 @@ fn run_tool_call_with_origin(
                 && fetches_urls(&prepared.request.command))
             .then(crate::url_fetch::timing::begin);
             let outline_handler_started = outline_started.map(|_| Instant::now());
-            let mut response = if prepared.request.command == "inspect" {
-                crate::commands::inspect::handle_inspect_tool_call(&prepared.request, app_ctx)
+            let is_inspect = prepared.request.command == "inspect";
+            let mut response = if is_inspect {
+                let mut response =
+                    crate::commands::inspect::handle_inspect_tool_call(&prepared.request, app_ctx);
+                crate::commands::inspect::attach_tool_call_watcher_gap(
+                    &prepared.request,
+                    &mut response,
+                    watcher_pending,
+                );
+                response
             } else {
                 dispatch(prepared.request, app_ctx)
             };
@@ -1020,7 +1083,9 @@ fn run_tool_call_with_origin(
             let outline_after_started = outline_started.map(|_| Instant::now());
             let search_waits = search_waits.and_then(|scope| scope.finish());
             response = crate::bounded_io::finish_response(response);
-            crate::response_finalize::attach_watcher_query_gap(&mut response, watcher_pending);
+            if !is_inspect {
+                crate::response_finalize::attach_watcher_query_gap(&mut response, watcher_pending);
+            }
             if let Some((req_id, session)) = &requester {
                 crate::response_finalize::attach_request_callgraph_pending_gaps(
                     &mut response,
@@ -1320,6 +1385,65 @@ fn refusal_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synchronous_inspect_updates_status_for_pending_file_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let file = root.join("note.rs");
+        std::fs::write(&file, "// TODO: edit the note\n").unwrap();
+        let mut config = crate::config::Config {
+            project_root: Some(root.clone()),
+            storage_dir: Some(root.join("storage")),
+            ..Default::default()
+        };
+        // Isolate watcher freshness from whether the TODO scanner has warmed up.
+        config.inspect.categories.todos = false;
+        let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
+        ctx.set_harness(crate::harness::Harness::Opencode);
+        let inspect = |request_id: &str| {
+            let args = json!({"scope":"note.rs", "sections":["todos"]});
+            let tool_ctx = ToolCallContext {
+                project_root: root.clone(),
+                request_id: request_id.into(),
+                ..Default::default()
+            };
+            let ToolCallOutcome::Unary(result) = run_tool_call(
+                "inspect",
+                args.clone(),
+                &crate::subc_format::FormatContext::from_tool_call("inspect", &args, &root),
+                &tool_ctx,
+                &ctx,
+                &|_, _| panic!("expected the synchronous inspect handler"),
+                None,
+                None,
+            );
+            assert!(result.response.success, "{:?}", result.response);
+            result
+        };
+        let fresh = inspect("watcher-current");
+        assert_eq!(fresh.text.lines().next(), Some("FRESH"), "{}", fresh.text);
+
+        let counters = ctx.watcher_counters();
+        let _arrival = counters.directory_arrival_guard();
+        assert!(ctx.watcher_query_has_pending_changes());
+        let pending = inspect("watcher-pending");
+        let gap = "Files: recent file changes aren't applied yet, so results may miss them. Retry.";
+        assert_eq!(pending.response.data["complete"], false);
+        assert_eq!(pending.response.data["inspect_terminal"], "partial");
+        assert_eq!(
+            pending.text.lines().next(),
+            Some(format!("PARTIAL: {gap}").as_str()),
+            "{}",
+            pending.text
+        );
+        let (_, gaps) = pending.text.split_once("\nNot checked:\n").unwrap();
+        assert!(
+            gaps.lines().any(|line| line == format!("- {gap}")),
+            "{}",
+            pending.text
+        );
+    }
 
     #[test]
     fn refusal_delivers_pending_notice_without_rewording() {
@@ -1962,13 +2086,13 @@ mod tests {
             serde_json::json!({"path": file, "oldString": missing, "newString": replacement}),
         );
         let expected = format!(
-            " wait_ms=0 cmd=batch target=file edits=1 match_bytes={} replacement_bytes={} outcome=batch_edit_failed root=/repo",
+            " wait_ms=0 cmd=batch target=file edits=1 match_bytes={} replacement_bytes={} outcome=batch_edit_failed pre_dispatch_ms=",
             missing.len(),
             replacement.len()
         );
         assert!(
-            failed.contains(&expected),
-            "expected {expected:?}\nin full slow-call line {failed:?}"
+            failed.contains(&expected) && failed.ends_with(" root=/repo"),
+            "expected {expected:?} and a trailing root=/repo\nin full slow-call line {failed:?}"
         );
 
         let applied = slow_edit_line(
@@ -2113,26 +2237,13 @@ mod tests {
     fn phase_trace_reports_execution_and_writer_egress_subphases() {
         let t0 = Instant::now();
         let trace = PhaseTrace {
-            frame_decoded: t0,
-            arrival_order: 0,
-            stop_owner: None,
-            launch_restore_wait: Duration::ZERO,
             executor_submitted: Some(t0 + Duration::from_millis(1)),
             job_admitted: Some(t0 + Duration::from_millis(3)),
-            queue_observation: None,
-            setup_done: None,
             translate_done: Some(t0 + Duration::from_millis(6)),
             execute_done: Some(t0 + Duration::from_millis(10)),
             format_done: Some(t0 + Duration::from_millis(15)),
             finalize_done: Some(t0 + Duration::from_millis(21)),
-            cpu: PhaseCpuTrace::default(),
-            waiting_on: WaitingOn::None,
-            waiting_on_build_id: None,
-            wait_ms: 0,
-            intentional_wait: false,
-            arg_shape: None,
-            edit_phases: None,
-            deferred_search_waits: None,
+            ..PhaseTrace::new(t0)
         };
 
         let phases = trace
@@ -2150,6 +2261,8 @@ mod tests {
             })
             .unwrap();
 
+        assert_eq!(phases.pre_dispatch, Duration::from_millis(1));
+        assert_eq!(phases.pre_dispatch_other, Duration::from_millis(1));
         assert_eq!(phases.queue, Duration::from_millis(2));
         assert_eq!(phases.setup, Duration::ZERO);
         assert_eq!(phases.translate, Duration::from_millis(3));

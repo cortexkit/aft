@@ -2481,21 +2481,12 @@ mod tests {
         }
 
         pub(super) fn command(&self, output: &str) -> String {
-            if cfg!(windows) {
-                let release = self
-                    .0
-                    .to_string_lossy()
-                    .replace('\\', "/")
-                    .replace('\'', "''");
-                let output = output.replace('\'', "''");
-                format!("while (-not (Test-Path -LiteralPath '{release}')) {{ Start-Sleep -Milliseconds 50 }}; Write-Output '{output}'")
-            } else {
-                let release = self.0.to_string_lossy().replace('\'', "'\\''");
-                let output = output.replace('\'', "'\\''");
-                format!(
-                    "while [ ! -f '{release}' ]; do sleep 0.05; done; printf '%s\\n' '{output}'"
-                )
-            }
+            let release = self.0.to_string_lossy();
+            #[cfg(windows)]
+            let release = release.replace('\\', "/");
+            let release = release.replace('\'', "'\\''");
+            let output = output.replace('\'', "'\\''");
+            format!("while [ ! -f '{release}' ]; do sleep 0.05; done; printf '%s\\n' '{output}'")
         }
 
         pub(super) fn release(&self) {
@@ -4228,7 +4219,6 @@ mod tests {
                 reliable_tx,
                 lossy_overflow: Arc::clone(&lossy_overflow),
                 lossy_seq: Arc::new(AtomicU64::new(0)),
-                fleet_status_client: FleetStatusClient::channel(1).0,
             },
             root.clone(),
         );

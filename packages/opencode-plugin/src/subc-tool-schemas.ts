@@ -188,7 +188,9 @@ export function buildSubcToolSchemas(
   revisionReads = false,
 ): Record<SubcBareToolName, Record<string, unknown>> {
   const ctx = makeSubcSchemaStubCtx(revisionReads);
-  const bash = createBashTool(ctx);
+  // The runner catalog is shared across hosts. Only tool schemas registered
+  // for an OpenCode session follow that session's platform.
+  const bash = createBashTool(ctx, undefined, "runner");
   const read = createReadTool(ctx);
   const hoisted = hoistedTools(ctx);
   const {
@@ -252,12 +254,14 @@ export function buildSubcToolSchemas(
   // The powershell entry is always generated; whether it is advertised is
   // decided per host when the Rust manifest is served (only where pwsh runs).
   // It never carries `runon`: the remote runner runs bash, not PowerShell.
+  const powershellProperties = { ...bashProperties };
+  delete powershellProperties.escape_sandbox;
   const powershellSchema = {
     ...bashSchema,
     properties: {
-      ...bashProperties,
+      ...powershellProperties,
       description: {
-        ...(bashProperties.description as Record<string, unknown>),
+        ...(powershellProperties.description as Record<string, unknown>),
         description:
           "Short 5-10 word human-readable summary shown in OpenCode UI metadata instead of raw shell syntax.",
       },
@@ -345,10 +349,8 @@ export const SUBC_BARE_TOOL_NAMES: readonly SubcBareToolName[] = BARE_TOOL_ORDER
  * the base artifact unchanged except for a runner head (a head whose catalog
  * request names its model), which is also served `head.bash_watch`.
  *
- * A worker is a delegated session: once its turn ends it has delivered its
- * result, and nothing (no completion reminder, no async notification) wakes
- * it. Waiting descriptions use the same builders as the OpenCode tools;
- * Remote-run advice appears only when remote runs are enabled. `bash` tells
+ * The runner's `bash_watch` uses the OpenCode arguments without asynchronous
+ * watch support. Remote-run advice appears only when remote runs are enabled. `bash` tells
  * workers how to wait when commands move to the background, and `bash_status`
  * points at `bash_watch`, which uses its worker description.
  */
@@ -389,6 +391,11 @@ function workerBashWatchSchema(
 ): Record<string, unknown> {
   const clone = structuredClone(schema);
   const properties = clone.properties as Record<string, Record<string, unknown>>;
+  properties.timeoutMs = {
+    ...properties.timeoutMs,
+    description:
+      "Optional, in milliseconds. Leave it out unless you want the watch to return sooner.",
+  };
   properties.background = {
     ...properties.background,
     description:
@@ -424,6 +431,11 @@ function headBashWatchSchema(
     }
     delete properties[asyncOnly];
   }
+  properties.timeoutMs = {
+    ...properties.timeoutMs,
+    description:
+      "Optional duration in milliseconds for a synchronous watch. Omit it for the normal short wait. If the watch returns while the task is still running, do remaining independent work or wait for the completion notice.",
+  };
   const pattern = properties.pattern;
   if (
     typeof pattern?.description !== "string" ||

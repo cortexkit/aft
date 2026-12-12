@@ -7,11 +7,13 @@ use std::path::Path;
 use tree_sitter::Node;
 
 mod commands;
+mod lines;
 mod numbers;
 mod words;
 use super::{executable_case::ExecutableNames, indirect::ShellSyntax};
 use commands::Assignment;
 pub(super) use numbers::integer;
+pub(super) use words::bare_comparison_word;
 use words::{children, fields, fixed, name, text};
 
 #[derive(Default)]
@@ -20,6 +22,7 @@ pub(super) struct Readable {
     delegated: HashMap<usize, Vec<super::indirect::Script>>,
     code_files: HashMap<usize, Vec<super::indirect::CodeFile>>,
     cwd_effects: HashSet<usize>,
+    changes_cwd: bool,
     may_change_exports: bool,
     write_dirs: Vec<(String, Option<Range<usize>>)>,
     signal_trap: bool,
@@ -50,6 +53,14 @@ impl Readable {
         self.cwd_effects.contains(&node.start_byte())
     }
 
+    /// Whether any command in the line, at any depth, may change this
+    /// shell's directory (`cd`, `pushd`, `popd`, `source`, a trap, the
+    /// `command` builtin) or runs code the scan delegates. Calls of the
+    /// line's own functions are not counted; their bodies are scanned.
+    pub(super) fn changes_cwd(&self) -> bool {
+        self.changes_cwd
+    }
+
     /// A trap handler installed for a signal other than EXIT can run between
     /// any two commands, and it may change directory there. No path in the
     /// line can then be resolved against a working directory the scanner tracked.
@@ -64,6 +75,7 @@ struct Checker<'a> {
     input_tail: bool,
     names: ExecutableNames,
     launch_names: Option<&'a HashSet<String>>,
+    check_local_paths: bool,
     functions: HashSet<&'a str>,
     may_change_cwd: bool,
     readable: Readable,
@@ -76,6 +88,7 @@ pub(super) fn check(
     syntax: ShellSyntax,
     names: ExecutableNames,
     launch_names: Option<&HashSet<String>>,
+    check_local_paths: bool,
 ) -> Option<Readable> {
     // The Bash grammar does not model zsh, whether it runs the line or a payload.
     if syntax == ShellSyntax::Zsh {
@@ -90,6 +103,23 @@ pub(super) fn check(
     if syntax == ShellSyntax::Bun && !bun_simple_commands(root, source) {
         return None;
     }
+    // No command owns the words after the target, so no argv shows them.
+    if super::redirect_args::orphaned(root) {
+        return None;
+    }
+    // Commands in a function definition's redirect words run at each call,
+    // in the directory of that moment, which the scan does not resolve them
+    // in.
+    if super::redirect_args::function_redirects(root)
+        .into_iter()
+        .any(super::redirect_args::runs_commands)
+    {
+        return None;
+    }
+    // A newline the grammar reads differently from bash can hide commands.
+    if lines::joins_lines(root, source) {
+        return None;
+    }
     let classify = |launch_names: Option<&HashSet<String>>| {
         let mut checker = Checker {
             source,
@@ -97,6 +127,7 @@ pub(super) fn check(
             input_tail,
             names,
             launch_names,
+            check_local_paths,
             functions: HashSet::new(),
             may_change_cwd: false,
             readable: Readable::default(),

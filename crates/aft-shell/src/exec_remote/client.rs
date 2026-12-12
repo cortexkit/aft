@@ -175,7 +175,7 @@ impl ExecRemoteClient {
     }
 
     pub async fn connect(connection_file: &Path, identity: BindIdentity) -> Result<Self, Error> {
-        let consumer = crate::fleet_status::connect_subc_consumer(
+        let consumer = aft_base::registration::connect_consumer(
             "exec_remote",
             connection_file,
             ConsumerOptions::default(),
@@ -417,7 +417,7 @@ impl ExecRemoteClient {
         let provided: Arc<[String]> = catalog
             .modules
             .iter()
-            .filter(|module| module.module_id == route.module_id)
+            .filter(|module| module.is_running() && module.module_id == route.module_id)
             .inspect(|_| listed = true)
             .filter_map(|module| module.capabilities.as_ref())
             .flat_map(|capabilities| capabilities.provides.iter().cloned())

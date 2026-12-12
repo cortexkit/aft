@@ -11,7 +11,7 @@ use super::{
 use crate::bash_permissions::{
     arity,
     scan::{
-        parse_failed_ask, push_ask, push_external_path, resolve_existing, ReadExemption,
+        parse_failed_ask, push_ask, push_external_path, resolve_on_disk, ReadExemption,
         READ_ONLY_FILE_COMMANDS,
     },
     PermissionAsk, PermissionKind,
@@ -44,8 +44,8 @@ pub(in crate::bash_permissions) fn permission_asks(
             vec![parse_failed_ask(false)]
         };
     }
-    let root = resolve_existing(project_root);
-    let cwd = resolve_existing(cwd);
+    let root = resolve_on_disk(project_root);
+    let cwd = resolve_on_disk(cwd);
     let names: Vec<_> = commands
         .iter()
         .map(|command| {

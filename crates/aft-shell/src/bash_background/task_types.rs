@@ -1,10 +1,15 @@
 use super::*;
 
 pub struct BgTask {
+    // Keep the job's name and accounting alive even if its root exits first.
+    #[cfg(windows)]
+    pub(super) windows_job: Option<Arc<super::super::memory_limit::windows::Job>>,
     pub(super) start_view: Mutex<Option<crate::gh_shim_speech::start_view::StartView>>,
     #[cfg(unix)]
     pub(super) provider_preflight: Mutex<Option<Arc<crate::shell_env_provider::PreflightLayout>>>,
     pub(super) changed_files: Option<Arc<crate::bash_changed_files::Capture>>,
+    #[cfg(target_os = "linux")]
+    pub(super) control_rollback: Mutex<Option<super::super::control_rollback::PendingCapture>>,
     /// Absent after replay: secret values must never be persisted or recovered
     /// from payload files. Completion notices withhold output when this is absent.
     pub(super) completion_secrets: Mutex<Option<crate::log_redact::SecretValues>>,
@@ -45,9 +50,11 @@ pub struct BgTask {
     /// Terminal launcher images cannot be created again. Once removal or an
     /// absent image is confirmed, later cleanup passes need no task/IO probes.
     pub(super) terminal_image_cleaned: AtomicBool,
-    /// Serialize terminal notification routing, including watch safety nets.
-    /// Delivery acknowledgement remains separate so pending results can replay.
-    pub(super) terminal_notification_routed: Mutex<bool>,
+    /// Serialize terminal notification routing. Take this before task state or
+    /// the completion queue, and release it before I/O or sending frames.
+    pub(super) terminal_notification: Mutex<TerminalNotification>,
+    /// Lets a racing terminal watch wait without pinning the publication lock.
+    pub(super) terminal_notification_sent: std::sync::Condvar,
     /// The project registry whose sessions receive this task's completion
     /// and cancelled-call notices, when the task is shared between registries
     /// (see `SavedRemoteTaskClaim`): the first registry that is not a
@@ -57,6 +64,7 @@ pub struct BgTask {
     /// Lets the watchdog's per-tick exit-marker check skip the full marker
     /// read while the marker is still the empty file it found last time.
     pub(super) exit_marker_probe: Mutex<super::super::persistence::ExitMarkerProbe>,
+    pub(super) poll_artifacts: poll_artifacts::TaskPollObservations,
     #[cfg(unix)]
     pub(super) adopted_exit: Mutex<super::super::exit_observer::AdoptedExit>,
     pub(crate) state: Mutex<BgTaskState>,
@@ -105,7 +113,16 @@ pub struct BgTask {
 }
 
 impl BgTask {
+    pub(super) fn has_live_windows_job(&self) -> bool {
+        #[cfg(windows)]
+        if let Some(job) = &self.windows_job {
+            return !matches!(job.active_processes(), Ok(0));
+        }
+        false
+    }
+
     pub(super) fn mark_terminal_now(&self) {
+        self.poll_artifacts.clear_preview();
         #[cfg(unix)]
         self.finish_local_capture_command();
         if let Ok(mut terminal_at) = self.terminal_at.lock() {
@@ -118,6 +135,16 @@ impl BgTask {
 pub enum TaskRuntime {
     Piped(Option<Child>),
     Pty(Option<PtyRuntime>),
+}
+
+#[derive(Default)]
+pub(super) struct TerminalNotification {
+    pub(super) routed: bool,
+    /// The normal publisher claimed the push and has not left its callback.
+    pub(super) sending_normal_push: bool,
+    /// A late watch owns terminal delivery even after its scan clears the
+    /// in-memory watch. This is not a delivery acknowledgement.
+    pub(super) watch_took_over: bool,
 }
 
 pub struct BgTaskState {

@@ -1,19 +1,238 @@
 use super::*;
 
-pub(super) const RUST_CHECK_RUNNING_LEAD: &str =
-    "PARTIAL — diagnostics unknown: rust-analyzer @ .: cargo check ";
+pub(super) const RUST_CHECK_RUNNING_LEAD: &str = "PARTIAL: Rust wasn't checked for errors";
 
-/// True when `text` reports a running Rust check. The reason reads "still
-/// running" until a full check has finished in this checkout; after that it
-/// names the elapsed time and the last full check's duration instead.
+/// A report with the current Rust check still running has retry guidance.
 pub(super) fn names_running_rust_check(text: &str) -> bool {
-    text.split("diagnostics unknown: rust-analyzer @ .: cargo check ")
-        .skip(1)
-        .any(|rest| {
-            rest.starts_with("still running")
-                || (rest.starts_with("running for ")
-                    && rest.contains("; the last full check here took "))
-        })
+    text.contains("the checker is still starting") && text.contains("Retry in about")
+}
+
+pub(super) fn assert_warming_rust_gap(response: &Value) {
+    let text = response["text"].as_str().unwrap();
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("- Rust errors: ") && names_running_rust_check(line)),
+        "{text}"
+    );
+    assert!(
+        response["gaps"].as_array().unwrap().iter().any(|gap| {
+            gap["producer"] == "rust"
+                && gap["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("still indexing after"))
+        }),
+        "{response:#}"
+    );
+}
+
+#[test]
+fn unscoped_inspect_names_rust_that_starts_after_its_startup_wait() {
+    use aft::commands::inspect::{
+        deferred_inspect_test_lock, handle_inspect_with_hang_budget_for_test,
+        install_deferred_inspect_body_gate_for_request_for_test,
+    };
+
+    const ID: &str = "late-rust-start-before-diagnostics";
+    let _gate_lock = deferred_inspect_test_lock();
+    let (temp, root, _) = single_crate_fixture(ID);
+    let ctx = configured_context(&root);
+    let initialize = temp.path().join("release-initialize");
+    let _release_on_drop = crate::helpers::ReleaseOnDrop::new(&initialize);
+    configure_fake_rust_lsp(&ctx);
+    ctx.lsp().set_extra_env("AFT_FAKE_LSP_SERVER_STATUS", "1");
+    ctx.lsp().set_extra_env(
+        "AFT_FAKE_LSP_INIT_RELEASE_FILE",
+        initialize.to_str().unwrap(),
+    );
+
+    let (entered_diagnostics, collect) =
+        install_deferred_inspect_body_gate_for_request_for_test(&format!("{ID}:diagnostics"));
+    let response = thread::scope(|scope| {
+        let inspect = scope.spawn(|| {
+            handle_inspect_with_hang_budget_for_test(
+                &request(json!({"id": ID, "command": "inspect"})),
+                &ctx,
+                Duration::from_secs(35),
+            )
+        });
+        entered_diagnostics
+            .recv_timeout(Duration::from_secs(30))
+            .expect("inspect must reach diagnostics while initialize is held");
+        {
+            let lsp = ctx.lsp();
+            assert!(lsp.has_pending_startups());
+            assert!(lsp.active_server_keys().is_empty());
+        }
+        // The startup wait is over, but the detached handshake can still
+        // register a warming client before diagnostics takes its snapshot.
+        fs::write(&initialize, []).unwrap();
+        let status = collect_lsp_notifications(&ctx, "experimental/serverStatus", 1);
+        assert_eq!(status[0]["quiescent"], false);
+        {
+            let lsp = ctx.lsp();
+            assert!(lsp
+                .active_server_keys()
+                .iter()
+                .any(|key| key.kind == ServerKind::Rust && lsp.server_is_warming(key)));
+        }
+        collect.send(()).expect("diagnostics must still be gated");
+        serde_json::to_value(inspect.join().unwrap()).unwrap()
+    });
+
+    assert_eq!(response["success"], true, "{response:#}");
+    assert_eq!(response["complete"], false, "{response:#}");
+    assert_warming_rust_gap(&response);
+    assert!(!response["text"]
+        .as_str()
+        .unwrap()
+        .contains("Diagnostics: didn't finish this time"));
+    let diagnostics = &response["summary"]["diagnostics"];
+    assert!(diagnostics["errors"].is_null(), "{response:#}");
+    let gaps = diagnostics["gaps"].as_array().unwrap();
+    assert_eq!(gaps.len(), 1, "{response:#}");
+    assert_eq!(gaps[0]["kind"], "failed_producer", "{response:#}");
+}
+
+/// When `cargo check` is still running at the end of the budget, the Rust files
+/// are named as incomplete with that cause first (a slow runner may add a
+/// freshness gap after it), not certified from reports lacking compiler errors.
+#[test]
+fn scoped_blocking_inspect_names_an_unfinished_cargo_check() {
+    let (_temp_dir, root, file) = single_crate_fixture("sweep-flycheck-slow");
+    let ctx = configured_context_with_diagnostics_timeout(&root, 10_000);
+    configure_fake_rust_lsp(&ctx);
+    ctx.lsp().set_extra_env("AFT_FAKE_LSP_FLYCHECK", "never");
+    wait_for_rust_server_startup(&ctx, &file);
+    // The fake emits BEGIN during initialization and never emits END in this mode.
+    let progress = collect_lsp_notifications(&ctx, "$/progress", 1);
+    assert_eq!(progress[0]["token"], "rust-analyzer/flycheck/0");
+    assert_eq!(progress[0]["value"]["kind"], "begin");
+
+    let response = scoped_diagnostics_inspect(&ctx, "inspect-sweep-flycheck-slow", "src");
+
+    assert_eq!(response["complete"], false, "response: {response:#}");
+    let uncovered = uncovered_files(&response);
+    assert_eq!(uncovered.len(), 1, "response: {response:#}");
+    assert_eq!(uncovered[0].0, "src/lib.rs");
+    assert!(
+        uncovered[0].1.starts_with("still checking:"),
+        "response: {response:#}"
+    );
+    let text = response["text"].as_str().expect("rendered text");
+    assert!(
+        text.starts_with(RUST_CHECK_RUNNING_LEAD) && names_running_rust_check(text),
+        "{text}"
+    );
+}
+
+/// An unscoped inspect makes a whole-project claim, so it too must wait for
+/// rust-analyzer's `cargo check`. The fake's check never finishes: the
+/// answer names the running check instead of certifying the published
+/// reports, and does not call the producer failed.
+#[test]
+fn unscoped_inspect_names_an_unfinished_cargo_check() {
+    let (_temp_dir, root, file) = single_crate_fixture("unscoped-flycheck-slow");
+    let ctx = configured_context_with_diagnostics_timeout(&root, 10_000);
+    // Disable the unrelated configurable scanners. Unscoped inspect still
+    // collects Metrics, so prime its file and symbol caches before it runs.
+    ctx.update_config(|config| {
+        config.inspect.categories = aft::config::InspectCategories {
+            diagnostics: true,
+            todos: false,
+            dead_code: false,
+            unused_exports: false,
+            duplicates: false,
+            cycles: false,
+            complexity: false,
+        };
+    });
+    // A scoped Metrics request over the root exercises the same filesystem
+    // census and final stat check without spending time on Rust diagnostics.
+    let warmup = inspect_tool_call(
+        &ctx,
+        json!({
+            "id": "warm-unscoped-flycheck-fixture",
+            "command": "inspect",
+            "scope": ".",
+            "sections": "metrics",
+        }),
+    );
+    assert_eq!(warmup["inspect_terminal"], "fresh", "{warmup:#}");
+    let metrics = &warmup["summary"]["metrics"];
+    assert_eq!(metrics["symbols_complete"], true, "{warmup:#}");
+    assert!(
+        metrics["symbols_counted_files"].as_u64().unwrap_or(0) > 0,
+        "{warmup:#}"
+    );
+    assert!(
+        ctx.wait_for_project_applicability(Duration::from_secs(30)),
+        "project applicability walk did not finish"
+    );
+
+    configure_fake_rust_lsp(&ctx);
+    ctx.lsp().set_extra_env("AFT_FAKE_LSP_FLYCHECK", "never");
+    // Leave time between workspace readiness and the first compiler check.
+    // An idle analyzer has not yet proved that the workspace compiles.
+    ctx.lsp()
+        .set_extra_env("AFT_FAKE_LSP_FLYCHECK_BEGIN_DELAY_MS", "500");
+    wait_for_rust_server_startup(&ctx, &file);
+
+    let response = inspect_tool_call(
+        &ctx,
+        json!({
+            "id": "inspect-unscoped-flycheck-slow",
+            "command": "inspect",
+            "sections": "diagnostics",
+        }),
+    );
+
+    assert_eq!(response["complete"], false, "response: {response:#}");
+    let gaps: Vec<&Value> = response["gaps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|gap| gap["producer"] == "rust")
+        .collect();
+    assert_eq!(gaps.len(), 1, "response: {response:#}");
+    assert_eq!(gaps[0]["kind"], "checking_producer", "{response:#}");
+    assert!(
+        response["summary"]["diagnostics"]["errors"].is_null(),
+        "{response:#}"
+    );
+    let text = response["text"].as_str().expect("rendered text");
+    // The unscoped status line must name why Rust diagnostics are unknown.
+    assert!(
+        text.lines()
+            .next()
+            .is_some_and(|line| line.starts_with(RUST_CHECK_RUNNING_LEAD)
+                && names_running_rust_check(line)
+                && line.contains("Retry in about")),
+        "{text}"
+    );
+    assert!(!text.contains("producer rust failed"), "{text}");
+    assert!(!text.contains("unknown producer"), "{text}");
+    assert!(response["summary"]["diagnostics"]["by_producer"]
+        .as_object()
+        .expect("producer counts")
+        .contains_key("rust"));
+}
+
+/// A pending Rust check must not certify diagnostics for the current files.
+pub(super) fn reported_check_still_running(response: &Value) -> bool {
+    let still_checking = response["gaps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|gap| gap["kind"] == "checking_producer");
+    if still_checking {
+        assert_eq!(response["complete"], false, "{response:#}");
+        let text = response["text"].as_str().expect("rendered text");
+        assert!(
+            text.starts_with(RUST_CHECK_RUNNING_LEAD) && names_running_rust_check(text),
+            "{text}"
+        );
+    }
+    still_checking
 }
 
 pub(super) fn assert_gated_completed_check(response: &Value, expected_errors: u64) {
@@ -21,12 +240,31 @@ pub(super) fn assert_gated_completed_check(response: &Value, expected_errors: u6
     assert_eq!(response["complete"], true, "{response:#}");
     assert_eq!(diagnostics["errors"], expected_errors, "{response:#}");
     assert_eq!(diagnostics["coverage"]["authoritative"], 1, "{response:#}");
+    assert!(has_saved_compiler_check(diagnostics), "{response:#}");
+}
+
+pub(super) fn has_saved_compiler_check(diagnostics: &Value) -> bool {
+    diagnostics["notes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|note| note.contains("from the last completed check"))
+}
+
+// Let process startup and initialize finish outside inspect's shorter startup
+// wait. The analyzer can still be indexing or running its first compiler check.
+pub(super) fn wait_for_rust_server_startup(ctx: &AppContext, file: &Path) {
+    let config = ctx.config();
+    let outcome = crate::test_helpers::settled_lsp(&mut ctx.lsp(), |manager| {
+        manager.ensure_server_for_file_detailed(file, &config)
+    });
     assert!(
-        response["text"]
-            .as_str()
-            .unwrap()
-            .contains("from the last completed check"),
-        "{response:#}"
+        outcome
+            .successful
+            .iter()
+            .any(|key| key.kind == ServerKind::Rust),
+        "rust-analyzer did not start: {outcome:?}"
     );
 }
 
@@ -115,7 +353,7 @@ fn only_the_named_cargo_delay_is_retried() {
 /// BEGIN reaches the reader before the sender records the acknowledged input.
 #[test]
 fn scoped_rust_inspect_reports_an_unstarted_first_check_as_unknown_then_asks_again() {
-    let (_temp_dir, root, _lib) = single_crate_fixture("first-check-dropped");
+    let (temp_dir, root, file) = single_crate_fixture("first-check-dropped");
     write_file(
         &root,
         "src/lib.rs",
@@ -125,7 +363,25 @@ fn scoped_rust_inspect_reports_an_unstarted_first_check_as_unknown_then_asks_aga
     configure_fake_rust_lsp(&ctx);
     ctx.lsp().set_extra_env("AFT_FAKE_LSP_CHECK_ON_SAVE", "0");
     ctx.lsp().set_extra_env("AFT_FAKE_LSP_CHECK_DROP", "load");
+    let check_log = temp_dir.path().join("check-log");
+    ctx.lsp()
+        .set_extra_env("AFT_FAKE_LSP_CHECK_LOG", check_log.to_str().unwrap());
     let trace = aft::lsp::CompletedRustCheckTrace::wait_for_run_flycheck_begin(&root);
+    wait_for_rust_server_startup(&ctx, &file);
+    // The log marks the fake's decision without draining the quiescence
+    // notification that tells inspect to expect the load check.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let checks = checks_asked_for(&check_log);
+        if checks == ["load dropped"] {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "fake server did not log its dropped load check: {checks:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
 
     let first = scoped_diagnostics_inspect(&ctx, "first-check-dropped", "src/lib.rs");
     assert!(
@@ -384,17 +640,19 @@ fn scoped_rust_inspect_does_not_certify_a_cancelled_pull_with_a_saved_compiler_c
         lsp.set_extra_env("AFT_FAKE_LSP_PULL", "1");
         lsp.set_extra_env("AFT_FAKE_LSP_DISABLE_PUSH", "1");
         lsp.set_extra_env("AFT_FAKE_LSP_PULL_CANCEL", "always-with-pending-check");
+        // Saved-check validation reruns the tool version probes under a short
+        // deadline. Use the fixture's `-vV` response rather than asking rustup
+        // to launch a real compiler on a busy runner.
+        lsp.set_extra_env("RUSTC", fake_server_path().to_str().unwrap());
+        lsp.set_extra_env("AFT_FAKE_CARGO_CHECK", "1");
     }
 
     let response = scoped_diagnostics_inspect(&ctx, "cancelled-pull-saved-check", "src/lib.rs");
-    assert!(
-        response["text"]
-            .as_str()
-            .unwrap()
-            .contains("from the last completed check"),
-        "the compiler check must be saved before the cancelled retry: {response:#}\n{trace}"
-    );
     let diagnostics = &response["summary"]["diagnostics"];
+    assert!(
+        has_saved_compiler_check(diagnostics),
+        "inspect must retain the validated compiler check alongside the cancelled retry: {response:#}\n{trace}"
+    );
     assert_eq!(diagnostics["coverage"]["files"], 1, "{response:#}");
     assert_eq!(diagnostics["coverage"]["examined"], 1, "{response:#}");
     assert_eq!(diagnostics["coverage"]["authoritative"], 0, "{response:#}");

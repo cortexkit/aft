@@ -446,7 +446,8 @@
               "type": "string",
               "enum": [
                 "off",
-                "relaxed",
+                "credentials",
+                "standard",
                 "strict"
               ]
             },
@@ -455,7 +456,8 @@
               "type": "string",
               "enum": [
                 "off",
-                "relaxed",
+                "credentials",
+                "standard",
                 "strict"
               ]
             }
@@ -791,6 +793,11 @@
           "description": "Set the base address of the embedding provider's server; OpenAI-compatible providers need one.",
           "type": "string"
         },
+        "api_key": {
+          "description": "Name the CortexKit vault credential for the embedding provider using a {vault:<credential id>} reference.",
+          "type": "string",
+          "pattern": "^\\{vault:[\\x21-\\x7A\\x7C\\x7E]+\\}$"
+        },
         "api_key_env": {
           "description": "Name the environment variable that holds the API key for the embedding provider.",
           "type": "string"
@@ -856,6 +863,11 @@
             "endpoint": {
               "description": "Set the base address of the remote reranking server.",
               "type": "string"
+            },
+            "api_key": {
+              "description": "Name the CortexKit vault credential for the remote reranking server using a {vault:<credential id>} reference.",
+              "type": "string",
+              "pattern": "^\\{vault:[\\x21-\\x7A\\x7C\\x7E]+\\}$"
             },
             "api_key_env": {
               "description": "Name the environment variable that holds the API key for the remote reranking server.",
@@ -1368,7 +1380,8 @@
                     "type": "string",
                     "enum": [
                       "off",
-                      "relaxed",
+                      "credentials",
+                      "standard",
                       "strict"
                     ]
                   },
@@ -1377,7 +1390,8 @@
                     "type": "string",
                     "enum": [
                       "off",
-                      "relaxed",
+                      "credentials",
+                      "standard",
                       "strict"
                     ]
                   }
@@ -1713,6 +1727,11 @@
                 "description": "Set the base address of the embedding provider's server; OpenAI-compatible providers need one.",
                 "type": "string"
               },
+              "api_key": {
+                "description": "Name the CortexKit vault credential for the embedding provider using a {vault:<credential id>} reference.",
+                "type": "string",
+                "pattern": "^\\{vault:[\\x21-\\x7A\\x7C\\x7E]+\\}$"
+              },
               "api_key_env": {
                 "description": "Name the environment variable that holds the API key for the embedding provider.",
                 "type": "string"
@@ -1778,6 +1797,11 @@
                   "endpoint": {
                     "description": "Set the base address of the remote reranking server.",
                     "type": "string"
+                  },
+                  "api_key": {
+                    "description": "Name the CortexKit vault credential for the remote reranking server using a {vault:<credential id>} reference.",
+                    "type": "string",
+                    "pattern": "^\\{vault:[\\x21-\\x7A\\x7C\\x7E]+\\}$"
                   },
                   "api_key_env": {
                     "description": "Name the environment variable that holds the API key for the remote reranking server.",

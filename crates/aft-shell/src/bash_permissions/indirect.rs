@@ -66,6 +66,10 @@ pub(super) struct Script {
     pub syntax: Option<ShellSyntax>,
     /// Only argv rendering adds quotes around `time` to avoid parsing a keyword.
     pub quoted_argv_time: bool,
+    /// Whether a launcher such as `env` or `nohup` runs the code's first word
+    /// as a program file. Such a launcher looks the name up in `PATH` itself,
+    /// so the builtins of the shell that parsed the launcher line don't apply.
+    pub runs_file: bool,
 }
 
 pub(super) const QUOTED_ARGV_TIME: &str = "'time'";
@@ -115,11 +119,28 @@ impl Delegation {
                 input_tail,
                 syntax,
                 quoted_argv_time: false,
+                runs_file: false,
             });
         }
     }
 
     fn argv(&mut self, args: Words<'_>, same_directory: bool) -> Known<()> {
+        // The launcher runs a file named exec, not the shell's exec builtin.
+        // Parsing its argv as shell code would check the builtin's operand
+        // and miss the file the launcher actually runs.
+        if args.first().and_then(Word::as_deref) == Some("exec") {
+            return Err(());
+        }
+        self.push_argv(args, same_directory, true)
+    }
+
+    /// An argv that a shell runs as a simple command, such as the operand of
+    /// the `command` builtin, so the shell's own builtins can still run it.
+    fn shell_argv(&mut self, args: Words<'_>, same_directory: bool) -> Known<()> {
+        self.push_argv(args, same_directory, false)
+    }
+
+    fn push_argv(&mut self, args: Words<'_>, same_directory: bool, runs_file: bool) -> Known<()> {
         if !args.is_empty() {
             // The executable must be known. Its arguments can keep their
             // shell spelling as input to the scanner, which applies the
@@ -153,6 +174,7 @@ impl Delegation {
                 input_tail: args.last().is_some_and(|word| word.input_placeholder),
                 syntax: None,
                 quoted_argv_time,
+                runs_file,
             });
         }
         Ok(())
@@ -160,6 +182,41 @@ impl Delegation {
 
     fn literal_argv(&mut self, args: Words<'_>, same_directory: bool) -> Known<()> {
         if args.iter().any(|arg| arg.as_deref().is_none()) {
+            return Err(());
+        }
+        self.argv(args, same_directory)
+    }
+
+    /// Direct launchers run an executable, not shell syntax or a builtin.
+    /// Reject heads a shell reparse could interpret as control flow or a
+    /// directory-change builtin that the scanner skips for shell rules.
+    fn executable_argv(&mut self, args: Words<'_>, same_directory: bool) -> Known<()> {
+        let target = word(args, 0)?;
+        if target.is_empty()
+            || target.starts_with('-')
+            || matches!(
+                target,
+                "cd" | "pushd"
+                    | "popd"
+                    | "if"
+                    | "then"
+                    | "else"
+                    | "elif"
+                    | "fi"
+                    | "for"
+                    | "while"
+                    | "until"
+                    | "do"
+                    | "done"
+                    | "case"
+                    | "in"
+                    | "esac"
+                    | "function"
+                    | "select"
+                    | "coproc"
+                    | "exec"
+            )
+        {
             return Err(());
         }
         self.argv(args, same_directory)
@@ -208,8 +265,12 @@ pub(super) fn inspect(
     // macOS ships executable wrappers for some shell builtins. Match those
     // by basename too, so using an explicit path does not change the model.
     let basename = program_name(basename(&head), names);
-    let Some(name) = launcher_name(&basename) else {
-        return result;
+    let name = match head.as_str() {
+        "exec" => "exec", // An explicit path is not the builtin.
+        _ => match launcher_name(&basename) {
+            Some(name) => name,
+            None => return result,
+        },
     };
     let mut args: Vec<_> = raw[1..]
         .iter()
@@ -225,6 +286,7 @@ pub(super) fn inspect(
 
 /// Inspect argv that another shell has already parsed. The caller supplies the
 /// executable's normalized basename and passes only known literal arguments.
+#[cfg(any(windows, test))]
 pub(super) fn inspect_argv(name: &str, args: &[String], names: ExecutableNames) -> Delegation {
     let mut result = Delegation {
         environment_ignores_case: names.environment_ignores_case(),
@@ -244,6 +306,7 @@ fn inspect_launcher(
     time_keyword: bool,
 ) -> Known<()> {
     match name {
+        "exec" => return result.executable_argv(args, true),
         "command" => {
             let target = word(args, 0)?;
             return if target == "-v" {
@@ -251,7 +314,7 @@ fn inspect_launcher(
             } else if target.is_empty() || target.starts_with('-') {
                 Err(())
             } else {
-                result.argv(args, true)
+                result.shell_argv(args, true)
             };
         }
         "jobs" => return allowed_options::Options::new("lnprs", "", &[], &[]).check(args),
@@ -707,7 +770,7 @@ fn direct(
         "time" if time_keyword && args.first().is_some_and(|arg| arg.raw == "!") => {
             // A bare `!` after the shell keyword negates the following
             // pipeline; it is not an executable name.
-            return result.argv(&args[1..], true);
+            return result.shell_argv(&args[1..], true);
         }
         "timeout" => {
             fixed_before_options(scalar(args, 0)?, &flags)?;
@@ -759,7 +822,11 @@ fn direct(
         }
         _ => {}
     }
-    result.argv(args, same_directory)
+    if time_keyword {
+        result.shell_argv(args, same_directory)
+    } else {
+        result.argv(args, same_directory)
+    }
 }
 
 fn assignment(word: &str) -> bool {

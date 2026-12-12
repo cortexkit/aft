@@ -24,6 +24,7 @@ mod file_language;
 mod freshness;
 pub use file_language::dynamic_language_for_extension;
 mod grammar_selection;
+pub(crate) mod hlsl;
 mod navigation_symbols;
 mod parse_deadline;
 mod rust_macro_bodies;
@@ -91,12 +92,20 @@ const JS_QUERY: &str = r#"
 (class_declaration
   name: (identifier) @class.name) @class.def
 
-;; method definitions inside classes
+;; methods and function-valued fields inside classes
 (class_declaration
   name: (identifier) @method.class_name
-  body: (class_body
-    (method_definition
-      name: (property_identifier) @method.name) @method.def))
+  body: (class_body [
+    (method_definition name: (property_identifier) @method.name)
+    (field_definition
+      property: (_) @method.name
+      value: [
+        (arrow_function)
+        (function_expression)
+        (call_expression
+          arguments: (arguments [(arrow_function) (function_expression)]))
+      ])
+  ] @method.def))
 
 ;; top-level const/let variable declarations
 (lexical_declaration
@@ -197,73 +206,7 @@ const C_QUERY: &str = r#"
   name: (identifier) @macro.name) @macro.def
 "#;
 
-const CPP_QUERY: &str = r#"
-;; free function definitions
-(function_definition
-  declarator: (function_declarator
-    declarator: (identifier) @fn.name)) @fn.def
-
-;; free function declarations
-(declaration
-  declarator: (function_declarator
-    declarator: (identifier) @fn.name)) @fn.def
-
-;; inline method definitions / declarations inside class bodies
-(function_definition
-  declarator: (function_declarator
-    declarator: (field_identifier) @method.name)) @method.def
-
-(field_declaration
-  declarator: (function_declarator
-    declarator: (field_identifier) @method.name)) @method.def
-
-;; qualified functions / methods
-(function_definition
-  declarator: (function_declarator
-    declarator: (qualified_identifier
-      scope: (_) @qual.scope
-      name: (identifier) @qual.name))) @qual.def
-
-(declaration
-  declarator: (function_declarator
-    declarator: (qualified_identifier
-      scope: (_) @qual.scope
-      name: (identifier) @qual.name))) @qual.def
-
-;; class / struct / enum / namespace declarations
-(class_specifier
-  name: (_) @class.name) @class.def
-
-(struct_specifier
-  name: (_) @struct.name) @struct.def
-
-(enum_specifier
-  name: (_) @enum.name) @enum.def
-
-(namespace_definition
-  name: (_) @namespace.name) @namespace.def
-
-;; template declarations
-(template_declaration
-  (class_specifier
-    name: (_) @template.class.name) @template.class.item) @template.class.def
-
-(template_declaration
-  (struct_specifier
-    name: (_) @template.struct.name) @template.struct.item) @template.struct.def
-
-(template_declaration
-  (function_definition
-    declarator: (function_declarator
-      declarator: (identifier) @template.fn.name)) @template.fn.item) @template.fn.def
-
-(template_declaration
-  (function_definition
-    declarator: (function_declarator
-      declarator: (qualified_identifier
-        scope: (_) @template.qual.scope
-        name: (identifier) @template.qual.name))) @template.qual.item) @template.qual.def
-"#;
+const CPP_QUERY: &str = include_str!("parser/cpp.scm");
 
 const ZIG_QUERY: &str = r#"
 ;; functions
@@ -769,7 +712,7 @@ fn query_for(lang: LangId) -> Option<&'static str> {
         LangId::Groovy => Some(GROOVY_QUERY),
         LangId::ObjC => Some(OBJC_QUERY),
         LangId::Toml => None,
-        LangId::Luau => None,
+        LangId::Luau | LangId::SystemVerilog | LangId::Hlsl => None,
         LangId::Nix => None,
     }
 }
@@ -832,7 +775,7 @@ fn compile_query(lang: LangId) -> Result<Query, String> {
 
 test_support_visibility! {
 fn cached_query_for(lang: LangId) -> Result<Option<&'static Query>, AftError> {
-    if lang == LangId::Luau {
+    if matches!(lang, LangId::Luau | LangId::Hlsl) {
         grammar_for(lang)?;
         return Ok(None);
     }
@@ -871,7 +814,9 @@ fn cached_query_for(lang: LangId) -> Result<Option<&'static Query>, AftError> {
         | LangId::Yaml
         | LangId::Toml
         | LangId::Luau
-        | LangId::Nix => None,
+        | LangId::Hlsl
+        | LangId::Nix
+        | LangId::SystemVerilog => None,
     };
 
     query
@@ -884,27 +829,8 @@ fn cached_query_for(lang: LangId) -> Result<Option<&'static Query>, AftError> {
 }
 }
 
-pub fn read_source(path: &Path) -> std::io::Result<String> {
-    #[cfg(any(test, feature = "test-support"))]
-    work_counters::SOURCE_READS.with(|count| count.set(count.get() + 1));
-    if !crate::bounded_io::skip_disclosure_active() {
-        return crate::bounded_io::read_to_string(path);
-    }
-    let mut reader = crate::bounded_io::reader(path, None)?;
-    crate::large_read_counts::allow_whole(
-        crate::large_read_counts::Site::ParseSource,
-        path,
-        reader.size_at_open(),
-    )?;
-    let bytes = reader.append(Vec::new(), reader.size_at_open() as usize)?;
-    let source = String::from_utf8(bytes)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    crate::large_read_counts::record_whole(
-        crate::large_read_counts::Site::ParseSource,
-        source.len(),
-    );
-    Ok(source)
-}
+mod source_read;
+pub use source_read::read_source;
 
 test_support_visibility! {
 /// Keep the completed read's allocation; an Arc<str> conversion copies its bytes.
@@ -922,6 +848,7 @@ pub fn parse_source_with_cached_parser(
     parse_resolved_source(path, source, lang).map(|(tree, _)| tree)
 }
 
+pub mod downloaded;
 mod header_cache;
 #[cfg(any(test, feature = "test-support"))]
 pub use header_cache::HEADER_PARSE_ON_MISS;
@@ -2367,6 +2294,12 @@ fn extract_symbols_from_tree_unbounded<'tree>(
             .map(|declaration| luau_symbol(source, declaration))
             .collect());
     }
+    if lang == LangId::SystemVerilog {
+        return crate::systemverilog::extract_symbols(source, root);
+    }
+    if lang == LangId::Hlsl {
+        return hlsl::symbols(source, root);
+    }
 
     let query = cached_query_for(lang)?.ok_or_else(|| AftError::InvalidRequest {
         message: format!("no query patterns implemented for {:?} yet", lang),
@@ -2408,7 +2341,9 @@ fn extract_symbols_from_tree_unbounded<'tree>(
         | LangId::Json
         | LangId::Yaml
         | LangId::Toml
-        | LangId::Nix => unreachable!("handled before query lookup"),
+        | LangId::Hlsl
+        | LangId::Nix
+        | LangId::SystemVerilog => unreachable!("handled before query lookup"),
     }
 }
 
@@ -2506,6 +2441,7 @@ fn node_range_with_decorators_inner<'tree>(
             | LangId::Cpp
             | LangId::Cuda
             | LangId::Metal
+            | LangId::Hlsl
             | LangId::ObjC
             | LangId::Zig
             | LangId::CSharp
@@ -2546,7 +2482,8 @@ fn node_range_with_decorators_inner<'tree>(
             | LangId::Json
             | LangId::Yaml
             | LangId::Toml
-            | LangId::Nix => false,
+            | LangId::Nix
+            | LangId::SystemVerilog => false,
         };
 
         if should_include {
@@ -2919,9 +2856,6 @@ fn extract_ts_symbols<'tree>(
         let mut method_class_name_node = None;
         let mut method_name_node = None;
         let mut method_def_node = None;
-        let mut class_property_class_name_node = None;
-        let mut class_property_name_node = None;
-        let mut class_property_def_node = None;
         let mut interface_name_node = None;
         let mut interface_def_node = None;
         let mut interface_member_interface_name_node = None;
@@ -2959,9 +2893,6 @@ fn extract_ts_symbols<'tree>(
                 "method.class_name" => method_class_name_node = Some(cap.node),
                 "method.name" => method_name_node = Some(cap.node),
                 "method.def" => method_def_node = Some(cap.node),
-                "class_property.class_name" => class_property_class_name_node = Some(cap.node),
-                "class_property.name" => class_property_name_node = Some(cap.node),
-                "class_property.def" => class_property_def_node = Some(cap.node),
                 "interface.name" => interface_name_node = Some(cap.node),
                 "interface.def" => interface_def_node = Some(cap.node),
                 "interface_member.interface_name" => {
@@ -3039,7 +2970,7 @@ fn extract_ts_symbols<'tree>(
             });
         }
 
-        // Method definition
+        // Class method or function-valued field
         if let (Some(class_name_node), Some(name_node), Some(def_node)) =
             (method_class_name_node, method_name_node, method_def_node)
         {
@@ -3053,24 +2984,6 @@ fn extract_ts_symbols<'tree>(
                 exported: false, // methods inherit export from class
                 parent: Some(class_name),
             });
-        }
-
-        // Callable class property
-        if let (Some(class_name_node), Some(name_node), Some(def_node)) = (
-            class_property_class_name_node,
-            class_property_name_node,
-            class_property_def_node,
-        ) {
-            let class_name = node_text(source, &class_name_node);
-            push_ts_member_symbol(
-                &mut symbols,
-                source,
-                name_node,
-                def_node,
-                class_name,
-                SymbolKind::Method,
-                nav,
-            );
         }
 
         // Interface declaration
@@ -6749,7 +6662,27 @@ fn push_captured_symbol(
     scope_chain: Vec<String>,
     exported: bool,
 ) {
-    symbols.push(Symbol {
+    symbols.push(captured_symbol(
+        source,
+        lang,
+        name_node,
+        def_node,
+        kind,
+        scope_chain,
+        exported,
+    ));
+}
+
+fn captured_symbol(
+    source: &str,
+    lang: LangId,
+    name_node: Node,
+    def_node: Node,
+    kind: SymbolKind,
+    scope_chain: Vec<String>,
+    exported: bool,
+) -> Symbol {
+    Symbol {
         name: node_text(source, &name_node).to_string(),
         kind,
         range: node_range_with_decorators(&def_node, source, lang),
@@ -6757,7 +6690,7 @@ fn push_captured_symbol(
         parent: scope_chain.last().cloned(),
         scope_chain,
         exported,
-    });
+    }
 }
 
 fn range_spanning_nodes(start_node: &Node, end_node: &Node) -> Range {
@@ -7612,20 +7545,8 @@ fn lua_scope_chain(node: &Node, source: &str) -> Vec<String> {
     chain
 }
 
-pub fn luau_symbol(source: &str, declaration: crate::luau::Declaration<'_>) -> Symbol {
-    let mut symbols = Vec::new();
-    push_captured_symbol(
-        &mut symbols,
-        source,
-        LangId::Luau,
-        declaration.name,
-        declaration.definition,
-        declaration.kind,
-        declaration.parent.into_iter().collect(),
-        declaration.exported,
-    );
-    symbols.remove(0)
-}
+mod luau_symbols;
+pub use luau_symbols::luau_symbol;
 
 fn extract_lua_symbols(source: &str, root: &Node, query: &Query) -> Result<Vec<Symbol>, AftError> {
     let lang = LangId::Lua;

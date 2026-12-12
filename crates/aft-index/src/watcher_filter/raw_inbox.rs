@@ -26,10 +26,10 @@ type RawEvent = notify::Result<notify::Event>;
 
 /// A backend's end of the inbox. Sending never waits for a slot to open.
 ///
-/// A backend can also feed a plain unbounded channel (the config-file
-/// watchers and backend tests do), through `From<mpsc::Sender<_>>`.
+/// A backend can also feed a plain unbounded channel through
+/// `From<mpsc::Sender<_>>`, for example in backend tests.
 #[derive(Clone)]
-pub struct RawEventSender(SenderKind);
+pub struct RawEventSender(SenderKind, Option<fn(&RawEvent) -> bool>);
 
 enum SenderKind {
     Inbox(Arc<InboxState>),
@@ -95,11 +95,18 @@ impl Drop for SenderKind {
 
 impl From<mpsc::Sender<RawEvent>> for RawEventSender {
     fn from(sender: mpsc::Sender<RawEvent>) -> Self {
-        Self(SenderKind::Channel(sender))
+        Self(SenderKind::Channel(sender), None)
     }
 }
 
 impl RawEventSender {
+    /// Drop unwanted events before they occupy an inbox slot or flag overflow.
+    #[must_use]
+    pub fn filtered(mut self, accept: fn(&RawEvent) -> bool) -> Self {
+        self.1 = Some(accept);
+        self
+    }
+
     /// Reuse the project attachment's resolved root for filter diagnostics.
     /// It belongs to this inbox, not to the process-wide root counters.
     #[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
@@ -116,6 +123,9 @@ impl RawEventSender {
     ///
     /// The receiver was dropped; the event is handed back.
     pub fn send(&self, event: RawEvent) -> Result<(), mpsc::SendError<RawEvent>> {
+        if self.1.is_some_and(|accept| !accept(&event)) {
+            return Ok(());
+        }
         let state = match &self.0 {
             SenderKind::Inbox(state) => state,
             SenderKind::Channel(sender) => return sender.send(event),
@@ -180,9 +190,8 @@ pub fn raw_event_channel() -> (RawEventSender, RawEventReceiver) {
 }
 
 #[must_use]
-pub(crate) fn raw_event_channel_with_capacity(
-    capacity: usize,
-) -> (RawEventSender, RawEventReceiver) {
+/// A bounded inbox with a caller-specific capacity in events.
+pub fn raw_event_channel_with_capacity(capacity: usize) -> (RawEventSender, RawEventReceiver) {
     let state = Arc::new(InboxState {
         max_events: capacity,
         attachment_root: OnceLock::new(),
@@ -196,7 +205,7 @@ pub(crate) fn raw_event_channel_with_capacity(
         ready: Condvar::new(),
     });
     (
-        RawEventSender(SenderKind::Inbox(Arc::clone(&state))),
+        RawEventSender(SenderKind::Inbox(Arc::clone(&state)), None),
         RawEventReceiver { state },
     )
 }

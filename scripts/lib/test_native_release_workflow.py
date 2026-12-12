@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Keep landing CI fast and publication bound to shipped-profile E2E artifacts."""
 
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 import importlib.util
 import io
@@ -10,6 +11,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import textwrap
@@ -34,7 +36,7 @@ COVERED = {
 }
 PLATFORMS = ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-arm64", "win32-x64")
 TAG_PUBLISH_GUARD = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
-RELEASE_CRATES = ("aft-tokenizer", "aft-secret-rules", "aft-store", "aft-base", "aft-db", "aft-parse", "aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-engine", "aft-tools", "aft-subc", "agent-file-tools")
+RELEASE_CRATES = ("aft-tokenizer", "aft-secret-rules", "aft-store", "aft-base", "aft-db", "aft-parse", "aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-lsp-install", "aft-engine", "aft-tools", "aft-subc", "agent-file-tools")
 REHEARSAL_VERSION = "0.63.5-rehearsal.1.1"
 
 
@@ -77,6 +79,67 @@ def write_rehearsal_crate(path, pin=f"={REHEARSAL_VERSION}"):
         member = tarfile.TarInfo(f"{path.stem}/Cargo.toml")
         member.size = len(contents)
         archive.addfile(member, io.BytesIO(contents))
+
+
+class GlibcFloorTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("check_glibc_floor", ROOT / "scripts/check-glibc-floor.py")
+        assert spec is not None and spec.loader is not None
+        cls.script = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.script)
+
+    def check_binary(self, *imports, native_ci=False, binding="GLOBAL"):
+        readelf_output = "\n".join(
+            f"  {i}: 0000000000000000 0 FUNC {binding} DEFAULT UND {name} ({i})"
+            for i, name in enumerate(imports, 1)
+        )
+        readelf_output += "\n  99: 0000000000000100 8 FUNC GLOBAL DEFAULT 12 defined@@GLIBC_2.99\n"
+        stderr = io.StringIO()
+        with mock.patch("subprocess.check_output", return_value=readelf_output) as readelf:
+            with redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+                result = self.script.check(Path("aft"), native_ci=native_ci)
+        readelf.assert_called_once_with(["readelf", "--dyn-syms", "--wide", "aft"], text=True)
+        return result, stderr.getvalue()
+
+    def test_release_accepts_the_floor_and_older_patch_versions(self):
+        self.assertEqual(self.check_binary("old@GLIBC_2.2.5", "floor@GLIBC_2.23"), (True, ""))
+
+    def test_release_rejects_all_later_imports_and_unknown_versions(self):
+        offenders = ("next@GLIBC_2.24", "future@GLIBC_2.100", "internal@GLIBC_PRIVATE")
+        passed, error = self.check_binary("floor@GLIBC_2.23", *offenders)
+        self.assertFalse(passed)
+        for requirement in offenders:
+            self.assertIn(requirement, error)
+
+    def test_native_ci_exempts_only_reviewed_symbol_versions(self):
+        start = "__libc_start_main@GLIBC_2.34"
+        self.assertEqual(self.check_binary(start, native_ci=True), (True, ""))
+        self.assertFalse(self.check_binary(start)[0])
+        offenders = ("renameat2@GLIBC_2.28", "memfd_create@GLIBC_2.27", "__libc_start_main@GLIBC_2.35")
+        passed, error = self.check_binary(start, *offenders, native_ci=True)
+        self.assertFalse(passed)
+        for requirement in offenders:
+            self.assertIn(requirement, error)
+        self.assertNotIn(start, error)
+        self.assertIn("Use a raw syscall", error)
+
+    def test_native_ci_does_not_exempt_strong_references_to_optional_wrappers(self):
+        statx = "statx@GLIBC_2.28"
+        self.assertEqual(self.check_binary(statx, native_ci=True, binding="WEAK"), (True, ""))
+        self.assertFalse(self.check_binary(statx, binding="WEAK")[0])
+        passed, error = self.check_binary(statx, native_ci=True)
+        self.assertFalse(passed)
+        self.assertIn(statx, error)
+
+    def test_missing_imports_or_readelf_failure_cannot_pass(self):
+        passed, error = self.check_binary()
+        self.assertFalse(passed)
+        self.assertIn("no required GLIBC versions", error)
+        with mock.patch("subprocess.check_output", side_effect=subprocess.CalledProcessError(1, "readelf")):
+            with redirect_stderr(io.StringIO()) as stderr:
+                self.assertFalse(self.script.check(Path("aft"), native_ci=False))
+        self.assertIn("cannot inspect dynamic symbols", stderr.getvalue())
 
 
 class NarliHoldScriptTests(unittest.TestCase):
@@ -433,7 +496,10 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                 self.assertIn("pack-binary", commands(build))
                 e2e = jobs[f"e2e-{platform}"]
                 self.assertEqual(e2e["needs"], f"build-{platform}")
-                self.assertNotIn("if", e2e)
+                if platform == "darwin-arm64":
+                    self.assertEqual(e2e["if"], "needs.build-darwin-arm64.outputs.hold_granted == 'true'")
+                else:
+                    self.assertNotIn("if", e2e)
                 self.assertNotIn("continue-on-error", e2e)
                 self.assertNotIn("cargo build", commands(e2e))
                 self.assertIn(harness, commands(e2e))
@@ -555,7 +621,7 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                 manifest = fixture / "packages" / package / "package.json"
                 manifest.parent.mkdir(parents=True)
                 manifest.write_text(json.dumps({"version": "0.65.0"}))
-            crates = ("aft", "aft-base", "aft-db", "aft-edit", "aft-engine", "aft-github", "aft-index", "aft-inspect", "aft-parse", "aft-shell", "aft-store", "aft-subc", "aft-tokenizer", "aft-tools", "secret-rules")
+            crates = ("aft", "aft-base", "aft-db", "aft-edit", "aft-engine", "aft-github", "aft-index", "aft-inspect", "aft-lsp-install", "aft-parse", "aft-shell", "aft-store", "aft-subc", "aft-tokenizer", "aft-tools", "secret-rules")
             for crate in crates:
                 manifest = fixture / "crates" / crate / "Cargo.toml"
                 manifest.parent.mkdir(parents=True)
@@ -580,6 +646,9 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                 f"crates/aft-shell/Cargo.toml:\n  version: {current} → {version}",
                 f"crates/aft-shell/Cargo.toml:\n  aft-github dep version: {current} → {version}",
                 f"crates/aft-engine/Cargo.toml:\n  aft-shell dep version: {current} → {version}",
+                f"crates/aft-lsp-install/Cargo.toml:\n  version: {current} → {version}",
+                f"crates/aft-lsp-install/Cargo.toml:\n  aft-base dep version: {current} → {version}",
+                f"crates/aft-engine/Cargo.toml:\n  aft-lsp-install dep version: {current} → {version}",
                 f"crates/aft-engine/Cargo.toml:\n  version: {current} → {version}",
                 f"crates/aft-engine/Cargo.toml:\n  aft-base dep version: {current} → {version}",
                 f"crates/aft-tools/Cargo.toml:\n  version: {current} → {version}",
@@ -621,19 +690,76 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         self.assertEqual(self.jobs["gate"]["if"], "github.event_name == 'push'")
         self.assertEqual(
             self.rehearsal["if"],
-            "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'",
+            "(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && "
+            "needs.build-darwin-arm64.outputs.hold_granted == 'true' && "
+            "needs.build-darwin-x64.outputs.hold_granted == 'true'",
         )
         required = {name for name in self.jobs if name.startswith(("build-", "e2e-"))}
         self.assertEqual(set(self.rehearsal["needs"]), required)
         self.assertNotIn("gate", self.rehearsal["needs"])
         windows_jobs = {"build-win32-arm64", "build-win32-x64", "e2e-win32-x64"}
         self.assertTrue(windows_jobs <= required)
+        mac_mini_builds = {"build-darwin-arm64", "build-darwin-x64"}
+        self.assertTrue(mac_mini_builds <= required)
+        self.assertEqual(self.jobs["e2e-darwin-arm64"]["needs"], "build-darwin-arm64")
         for name in required:
             with self.subTest(job=name):
-                self.assertNotIn("if", self.jobs[name])
-                self.assertNotIn("continue-on-error", self.jobs[name])
+                job = self.jobs[name]
+                if name == "e2e-darwin-arm64":
+                    self.assertEqual(job["if"], "needs.build-darwin-arm64.outputs.hold_granted == 'true'")
+                elif name not in mac_mini_builds:
+                    self.assertNotIn("if", job)
+                if name not in mac_mini_builds:
+                    self.assertNotIn("mac-mini-window", job.get("needs", ()))
+                self.assertNotIn("continue-on-error", job)
         self.assertEqual(self.rehearsal["permissions"], {"contents": "read", "actions": "read"})
         self.assertNotIn("secrets.", json.dumps(self.rehearsal))
+
+    def test_scheduled_mac_hold_skips_after_0600_or_if_the_grant_has_not_arrived(self):
+        spec = importlib.util.spec_from_file_location("ci_mac_hold", ROOT / "scripts/ci/macos-hold.py")
+        hold = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hold)
+        cutoff = datetime(2026, 9, 1, 6, tzinfo=timezone.utc)
+        cases = (
+            ("schedule", cutoff, False, False),
+            ("schedule", cutoff - timedelta(seconds=1), False, True),
+            ("schedule", cutoff - timedelta(seconds=1), True, True),
+            ("push", cutoff, True, True),
+            ("workflow_dispatch", cutoff, True, True),
+        )
+        for event, start, expect_grant, expect_request in cases:
+            with self.subTest(event=event, start=start), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                now = start
+                wait_durations = []
+                env = dict(GITHUB_EVENT_NAME=event, GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="1",
+                           GITHUB_JOB="build-darwin-arm64", GITHUB_OUTPUT=str(root / "output"),
+                           GITHUB_STEP_SUMMARY=str(root / "summary"))
+
+                def sleep(seconds):
+                    nonlocal now
+                    self.assertTrue((root / "hold.json").exists())
+                    wait_durations.append(seconds)
+                    now += timedelta(seconds=seconds)
+
+                with (
+                    mock.patch.dict(os.environ, env),
+                    mock.patch.object(sys, "argv", ["macos-hold.py", "acquire", "--release-window"]),
+                    mock.patch.object(hold.protocol, "HOLD_DIR", root),
+                    mock.patch.object(hold.protocol, "GRANT_DIR", root),
+                    mock.patch.object(hold.protocol, "utcnow", lambda: now),
+                    mock.patch.object(hold.protocol.time, "sleep", sleep),
+                    mock.patch.object(hold.protocol.Hold, "granted", return_value=expect_grant),
+                    mock.patch.object(hold.protocol.Hold, "request", autospec=True,
+                                      side_effect=hold.protocol.Hold.request) as request,
+                ):
+                    self.assertEqual(hold.main(), 0)
+                    self.assertEqual(request.call_count, int(expect_request))
+
+                self.assertEqual((root / "output").read_text(), f"granted={str(expect_grant).lower()}\n")
+                self.assertEqual((root / "hold.json").exists(), expect_grant)
+                self.assertEqual(wait_durations, [1.0] if expect_request and not expect_grant else [])
+                self.assertEqual((root / "summary").exists(), not expect_grant)
 
     def test_schedule_and_dispatch_skip_every_external_publication_step(self):
         external_jobs = set()
@@ -733,31 +859,18 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
             self.assertIn(f"cross build --release --target {target}", commands(job))
             cross = next(step for step in job["steps"] if step.get("name") == "Install cross")
             self.assertEqual(cross["with"]["tool"], "cross@0.2.5")
-        script = inline_python(self.rehearsal, "Audit Linux glibc floor")
-        below_floor = "  1: 0 0 FUNC GLOBAL DEFAULT UND f@GLIBC_2.2.5\n  2: 0 0 FUNC GLOBAL DEFAULT UND g@GLIBC_2.23"
-        with mock.patch("subprocess.check_output", side_effect=[below_floor, below_floor]) as readelf:
-            exec(script, {})
-        self.assertEqual(readelf.call_args_list, [
-            mock.call(["readelf", "--dyn-syms", "--wide", f"packages/npm/{platform}/bin/aft"], text=True)
-            for platform in ("linux-x64", "linux-arm64")
-        ])
+        steps = {step.get("name"): step.get("run") for step in self.rehearsal["steps"]}
+        self.assertEqual(
+            steps["Audit Linux glibc floor"],
+            "python3 scripts/check-glibc-floor.py packages/npm/linux-x64/bin/aft packages/npm/linux-arm64/bin/aft",
+        )
 
-    def test_glibc_audit_rejects_above_floor_on_either_architecture_and_empty_symbols(self):
-        script = inline_python(self.rehearsal, "Audit Linux glibc floor")
-        good = "  1: 0 0 FUNC GLOBAL DEFAULT UND f@GLIBC_2.23"
-        for index, platform in enumerate(("linux-x64", "linux-arm64")):
-            for version in ("2.24", "2.28", "2.100", "PRIVATE"):
-                with self.subTest(platform=platform, version=version):
-                    outputs = [good] * index + [f"  1: 0 0 FUNC GLOBAL DEFAULT UND statx@GLIBC_{version}"]
-                    with mock.patch("subprocess.check_output", side_effect=outputs):
-                        with self.assertRaisesRegex(SystemExit, f"{platform} requires GLIBC_{version}"):
-                            exec(script, {})
-        with mock.patch("subprocess.check_output", return_value=""):
-            with self.assertRaisesRegex(SystemExit, "no required GLIBC versions"):
-                exec(script, {})
-        with mock.patch("subprocess.check_output", side_effect=subprocess.CalledProcessError(1, "readelf")):
-            with self.assertRaises(subprocess.CalledProcessError):
-                exec(script, {})
+    def test_glibc_audit_reuses_the_normal_linux_tests_binary(self):
+        unit = parser.parse_workflow(str(ROOT / ".github/workflows/_unit-suite.yml"))
+        steps = unit["jobs"]["unit-linux"]["steps"]
+        index = next(i for i, step in enumerate(steps) if step.get("name") == "Check Linux glibc imports")
+        self.assertEqual(steps[index - 1]["run"], "cargo build --features wasm-grammars -p agent-file-tools")
+        self.assertEqual(steps[index]["run"], "python3 scripts/check-glibc-floor.py --native-ci target/debug/aft")
 
     def test_crate_size_check_accepts_small_archives_and_rejects_limit_or_missing_crates(self):
         script = inline_python(self.rehearsal, "Check packaged crate sizes")
@@ -779,7 +892,7 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "must require aft-engine =" + re.escape(REHEARSAL_VERSION)):
                     exec(script, {})
                 write_rehearsal_crate(upper)
-                for name in ("agent-file-tools", "aft-parse", "aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-engine", "aft-tools", "aft-subc"):
+                for name in ("agent-file-tools", "aft-parse", "aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-lsp-install", "aft-engine", "aft-tools", "aft-subc"):
                     archive = next(file for file in files if file.name.startswith(name + "-"))
                     for size in (10 * 1024 * 1024, 10 * 1024 * 1024 + 1):
                         with self.subTest(package=name, size=size):

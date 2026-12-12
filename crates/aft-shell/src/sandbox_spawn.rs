@@ -17,6 +17,10 @@
 //! Formatters, their version probes, and checkers do execute project code, so
 //! [`ToolLaunchPolicy`] carries the session shell's launch policy to those tools.
 
+#[cfg(all(test, unix))]
+mod escape_grant_tests;
+pub mod sandbox_escape;
+
 use std::cell::RefCell;
 
 #[cfg(any(test, target_os = "linux"))]
@@ -27,9 +31,6 @@ use std::collections::{BTreeMap, HashMap};
 #[cfg(unix)]
 use std::collections::{HashSet, VecDeque};
 
-#[cfg(target_os = "linux")]
-use std::ffi::{CStr, CString};
-
 use std::ffi::{OsStr, OsString};
 
 use std::fs::File;
@@ -39,12 +40,6 @@ use std::io::{Read, Seek, SeekFrom};
 
 #[cfg(unix)]
 use std::os::fd::RawFd;
-
-#[cfg(target_os = "linux")]
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-
-#[cfg(target_os = "linux")]
-use std::os::unix::ffi::OsStrExt;
 
 #[cfg(not(unix))]
 type RawFd = i32;
@@ -68,6 +63,16 @@ use portable_pty::CommandBuilder;
 
 use crate::config::SandboxMode;
 
+#[cfg(test)]
+use aft_db::sandbox_profile::read_split::ListedReadChild;
+#[cfg(target_os = "linux")]
+use aft_db::sandbox_profile::read_split::SecureReadDirectoryLister;
+#[cfg(any(test, target_os = "linux"))]
+use aft_db::sandbox_profile::read_split::{
+    paths_overlap, split_read_grants_with_inventory, validate_final_read_rules, IntendedReadGrant,
+    ReadDirectoryLister,
+};
+
 #[cfg(all(test, unix))]
 mod checkout_controls_test;
 
@@ -79,7 +84,7 @@ mod host;
 #[cfg(test)]
 pub(crate) mod policy_fixture;
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 use crate::sandbox_profile::resolved_env_deny_paths;
 
 use crate::sandbox_profile::SandboxProfile;
@@ -95,12 +100,25 @@ use crate::bash_background::profile_steps::{enter_profile_step, ProfileStep};
 
 pub mod checkout_controls;
 
-#[cfg(unix)]
+#[cfg(all(unix, any(test, target_os = "linux")))]
 use checkout_controls::checkout_control_denies;
 
 pub use checkout_controls::remote_control_denies;
-
+#[cfg(unix)]
+mod credential_floor;
+#[cfg(unix)]
+use credential_floor::add_credential_floor;
+#[cfg(target_os = "linux")]
+use credential_floor::add_credential_floor_with_account_home;
+#[cfg(all(test, unix))]
+use credential_floor::{
+    add_relaxed_cargo_credential_denies, credential_floor_paths, relaxed_credential_paths,
+};
 mod launcher_image;
+#[cfg(unix)]
+mod linux_mount_policy;
+#[cfg(unix)]
+use linux_mount_policy::{build_relaxed_profile, configured_shell_read_denies};
 
 mod plan_access;
 
@@ -396,7 +414,7 @@ struct PreparedTaskInner {
 #[cfg(unix)]
 #[derive(Clone)]
 #[doc(hidden)]
-pub struct PreparedTask(Arc<PreparedTaskInner>);
+pub struct PreparedTask(Arc<PreparedTaskInner>, LauncherWireMode);
 
 #[cfg(unix)]
 impl std::fmt::Debug for PreparedTask {
@@ -415,6 +433,7 @@ impl PartialEq for PreparedTask {
         self.0.paths.task_id == other.0.paths.task_id
             && self.0.paths.session_dir == other.0.paths.session_dir
             && self.0.digest == other.0.digest
+            && self.1 == other.1
     }
 }
 
@@ -497,8 +516,11 @@ impl PreparedTask {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpawnPlan {
     Unsandboxed,
-    /// Windows relaxed commands run without OS protection and must report it.
-    RelaxedUnenforced,
+    /// Windows Credentials and Standard install no OS policy.
+    Unenforced {
+        mode: SandboxMode,
+        worker_gh_fence: bool,
+    },
     Host {
         shell_path: PathBuf,
         environment: ChildEnvironment,
@@ -521,6 +543,12 @@ pub enum SpawnPlan {
 }
 
 #[cfg(unix)]
+#[path = "sandbox_spawn/launcher_argv.rs"]
+mod launcher_argv;
+#[cfg(unix)]
+use launcher_argv::{launcher_argv, LauncherWireMode};
+
+#[cfg(unix)]
 #[path = "sandbox_spawn/local_launch.rs"]
 pub(crate) mod local_launch;
 
@@ -528,12 +556,26 @@ pub(crate) mod local_launch;
 pub(crate) use local_launch::{restore_local_launch, save_local_launch};
 
 impl SpawnPlan {
-    fn policy(&self) -> &Self {
+    pub(crate) fn policy(&self) -> &Self {
         #[cfg(unix)]
         if let Self::Prepared { plan, .. } = self {
             return plan.policy();
         }
         self
+    }
+
+    pub(crate) fn unenforced_warning(&self) -> Option<String> {
+        match self {
+            Self::Unenforced {
+                mode: SandboxMode::Credentials | SandboxMode::Standard,
+                ..
+            } => Some("Windows cannot enforce the requested shell protections here, so this command ran with the user's full rights. Use an environment that can enforce them, or ask the person how to proceed.\n".into()),
+            Self::Unsandboxed if worker_jail_active() => Some(
+                "sandbox: profile=off unenforced=[operator gh fence: unenforced (no OS sandbox)]\n"
+                    .into(),
+            ),
+            _ => None,
+        }
     }
 
     #[cfg(unix)]
@@ -670,8 +712,8 @@ impl SpawnPlan {
     /// isolation needs an OS policy that keeps each worker out of the shared
     /// task-temp root: the worker must not read another task's capability
     /// file or replace another task's broker socket with its own listener.
-    /// Strict enforces that on macOS and Linux. Relaxed enforces it only on
-    /// macOS (Seatbelt applies its denies); relaxed Linux grants all of `/`
+    /// Strict enforces that on macOS and Linux. The allow-by-default launcher
+    /// enforces it only on macOS (Seatbelt applies its denies); on Linux it grants all of `/`
     /// and enforces no deny. Off is the operator's explicit opt-out of the
     /// jail. This is the only profile rule for the broker, so the profiles
     /// cannot drift apart.
@@ -683,9 +725,12 @@ impl SpawnPlan {
         match self.policy() {
             Self::Launcher { profile, .. } => match profile.mode {
                 SandboxMode::Strict => None,
-                SandboxMode::Relaxed if cfg!(target_os = "macos") => None,
-                SandboxMode::Relaxed => Some(
-                    "sandbox profile relaxed on Linux does not protect the shared task-temp root, so another worker could read this command's capability or replace its broker socket",
+                SandboxMode::Standard if cfg!(target_os = "macos") => None,
+                SandboxMode::Standard => Some(
+                    "sandbox profile standard on Linux does not protect the shared task-temp root, so another worker could read this command's capability or replace its broker socket",
+                ),
+                SandboxMode::Credentials => Some(
+                    "sandbox profile credentials does not protect the shared task-temp root, so another worker could read this command's capability or replace its broker socket",
                 ),
                 SandboxMode::Off => Some(
                     "sandbox profile off runs the worker shell without the worker jail",
@@ -1270,19 +1315,22 @@ fn verify_payload(
     environment_file
         .seek(SeekFrom::Start(0))
         .map_err(|error| format!("failed to rewind environment payload: {error}"))?;
-    Ok(PreparedTask(Arc::new(PreparedTaskInner {
-        secret_runtime: Mutex::new(None),
-        provider_preflight: Mutex::new(None),
-        paths: task.paths,
-        dirs: task.dirs,
-        digest,
-        environment,
-        command_bytes: Arc::new(command_bytes),
-        wrapper_bytes: Arc::new(wrapper_bytes),
-        _command_file: Arc::new(command),
-        _wrapper_file: Arc::new(wrapper),
-        _environment_file: Arc::new(environment_file),
-    })))
+    Ok(PreparedTask(
+        Arc::new(PreparedTaskInner {
+            secret_runtime: Mutex::new(None),
+            provider_preflight: Mutex::new(None),
+            paths: task.paths,
+            dirs: task.dirs,
+            digest,
+            environment,
+            command_bytes: Arc::new(command_bytes),
+            wrapper_bytes: Arc::new(wrapper_bytes),
+            _command_file: Arc::new(command),
+            _wrapper_file: Arc::new(wrapper),
+            _environment_file: Arc::new(environment_file),
+        }),
+        LauncherWireMode::Current,
+    ))
 }
 
 #[cfg(unix)]
@@ -1530,18 +1578,23 @@ fn platform_sandbox_plan(
     }
     match mode {
         SandboxMode::Off => return Some(SpawnPlan::Unsandboxed),
-        SandboxMode::Relaxed => {
+        SandboxMode::Standard | SandboxMode::Credentials => {
             return Some(if requested_tier == RequestedSandboxTier::Native {
-                SpawnPlan::RelaxedUnenforced
+                SpawnPlan::Unenforced {
+                    mode,
+                    worker_gh_fence: worker_jail_active(),
+                }
             } else {
-                worker_jail_refusal("the command asked to leave the configured relaxed profile")
+                worker_jail_refusal(&format!(
+                    "the command asked to leave the configured {mode} profile"
+                ))
             });
         }
         SandboxMode::Strict => {}
     }
     Some(SpawnPlan::Refused {
         code: "sandbox_unavailable",
-        message: format!("sandbox profile {mode} is not enforced on Windows; select sandbox.profile off or run on macOS/Linux"),
+        message: "This sandbox cannot run on Windows. Use a Linux or macOS runner, or ask the person to authorize another environment.".into(),
         mismatch_class: None,
     })
 }
@@ -1593,8 +1646,8 @@ fn resolve_sandbox_spawn_with_mode(
         return plan;
     }
 
-    // Strict must fail closed without a backend. Relaxed explicitly reports
-    // unenforced denies instead, so Windows workers can run their default profile.
+    // Strict must fail closed without a backend. Credentials and Standard
+    // explicitly report their unenforced denies on Windows.
     if let Some(plan) = platform_sandbox_plan(mode, requested_tier, cfg!(unix)) {
         return plan;
     }
@@ -1715,14 +1768,12 @@ fn sandbox_setup_refusal(
             crate::log_ctx::current_session().unwrap_or_else(|| "<unknown>".to_string())
         }
     };
-    let message = format!(
-        "sandbox setup for {} failed: {cause}; select sandbox.profile off to disable native sandboxing",
-        root.display()
-    );
-    crate::slog_warn!("{message}; root={} session={session}", root.display());
+    // The health sentinel's `sandbox.refusal` rule matches this log shape.
+    let root = root.display();
+    crate::slog_warn!("sandbox setup for {root} failed: {cause}; root={root} session={session}");
     SpawnPlan::Refused {
         code: "sandbox_unavailable",
-        message,
+        message: "Sandbox setup failed before the command ran. Ask the person to repair sandboxing or authorize a safe alternative.".into(),
         mismatch_class: None,
     }
 }
@@ -1745,18 +1796,21 @@ fn build_native_profile(
     mode: SandboxMode,
 ) -> Result<SandboxProfile, String> {
     enter_profile_step(ProfileStep::Paths);
-    let home = std::env::var_os("HOME")
+    let env_home = std::env::var_os("HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .ok_or_else(|| {
             "HOME is not set, so credential and cache paths cannot be resolved".to_string()
         })?;
-    if !home.is_absolute() {
-        return Err(format!("HOME must be absolute: {}", home.display()));
+    if !env_home.is_absolute() {
+        return Err(format!("HOME must be absolute: {}", env_home.display()));
     }
-    let home = home
-        .canonicalize()
-        .map_err(|error| format!("failed to canonicalize HOME {}: {error}", home.display()))?;
+    let home = env_home.canonicalize().map_err(|error| {
+        format!(
+            "failed to canonicalize HOME {}: {error}",
+            env_home.display()
+        )
+    })?;
     if !home.is_dir() {
         return Err(format!("HOME is not a directory: {}", home.display()));
     }
@@ -1834,14 +1888,36 @@ fn build_native_profile(
         };
     }
 
-    let git_policies = project_roots
-        .iter()
-        .map(|root| resolve_git_policy(root))
-        .collect::<Result<Vec<_>, _>>()?;
     let temp_dir = create_task_temp_dir(&task_io_dir)?;
     let result = (|| {
-        if mode == SandboxMode::Relaxed {
-            return build_relaxed_profile(
+        let finalize = |mut profile: SandboxProfile| -> Result<SandboxProfile, String> {
+            #[cfg(target_os = "linux")]
+            {
+                enter_profile_step(ProfileStep::Backend);
+                linux_mount_policy::permissive(&mut profile, ctx, &home)?;
+            }
+            enter_profile_step(ProfileStep::Credentials);
+            add_credential_floor(&mut profile, &env_home, &project_roots)?;
+            #[cfg(target_os = "macos")]
+            deny_macos_operator_ssh_agent(&mut profile);
+            enter_profile_step(ProfileStep::Canonicalize);
+            let profile = profile
+                .canonicalize_for_launch()
+                .map_err(|error| error.to_string())?;
+            verify_worker_gh_fence(&profile)?;
+            Ok(profile)
+        };
+        if mode == SandboxMode::Credentials {
+            enter_profile_step(ProfileStep::Credentials);
+            return finalize(build_credentials_profile(ctx, &env_home, &temp_dir)?);
+        }
+        enter_profile_step(ProfileStep::CheckoutControls);
+        let git_policies = project_roots
+            .iter()
+            .map(|root| resolve_git_policy(root))
+            .collect::<Result<Vec<_>, _>>()?;
+        if mode == SandboxMode::Standard {
+            return finalize(build_relaxed_profile(
                 ctx,
                 &home,
                 &project_roots,
@@ -1849,7 +1925,7 @@ fn build_native_profile(
                 &session_store,
                 &task_io_dir,
                 &temp_dir,
-            );
+            )?);
         }
         enter_profile_step(ProfileStep::AccessPolicy);
         let mut policy = ctx.access_policy("").map_err(|response| {
@@ -1885,17 +1961,14 @@ fn build_native_profile(
         // Ordinary sessions retain writable project Git configuration; jailed
         // workers and delegated write roots must not change execution controls.
         enter_profile_step(ProfileStep::CheckoutControls);
-        let mut control_roots = if jailed {
-            project_roots.clone()
-        } else {
-            Vec::new()
-        };
-        control_roots.extend(policy.shell_grants(crate::access_policy::AccessOperation::Write));
-        control_roots.sort_unstable();
-        control_roots.dedup();
+        let control_roots = checkout_controls::strict_control_roots(
+            &project_roots,
+            policy.shell_grants(crate::access_policy::AccessOperation::Write),
+            jailed,
+        );
         for root in &control_roots {
             let git = resolve_git_policy(root)?;
-            write_deny_nested.extend(checkout_control_denies(root, &git)?);
+            write_deny_nested.extend(checkout_controls::shell_denies(root, &git, jailed)?);
         }
         // Only a worker jail denies the gh-shim canary; that deny is how the
         // shim tells AFT's worker jail from any other sandbox. A canary that
@@ -1962,8 +2035,8 @@ fn build_native_profile(
                         }
                     }
                 }
-            } else {
-                // Non-worker native shells still cannot read repository hooks.
+            } else if !cfg!(target_os = "linux") || !git_policy.read_roots.is_empty() {
+                // On Linux a missing .git must not split the checkout read grant.
                 shell_read_deny.extend(git_policy.hooks.iter().cloned());
             }
         }
@@ -2026,12 +2099,12 @@ fn build_native_profile(
             cache_roots.dedup();
         }
 
-        let mut socket_deny = vec![PathBuf::from("/var/run/docker.sock")];
-        if let Some(agent_socket) =
-            std::env::var_os("SSH_AUTH_SOCK").filter(|value| !value.is_empty())
-        {
-            socket_deny.push(PathBuf::from(agent_socket));
-        }
+        let socket_deny = vec![PathBuf::from("/var/run/docker.sock")];
+        #[cfg(not(target_os = "macos"))]
+        let socket_deny = socket_deny
+            .into_iter()
+            .chain(operator_ssh_agent())
+            .collect();
 
         let mut profile = policy
             .compile_shell(temp_dir.clone(), cache_roots, socket_deny)
@@ -2039,8 +2112,29 @@ fn build_native_profile(
         profile.write_deny.extend(shell_write_deny);
         profile.write_deny_nested = write_deny_nested;
         profile.read_deny.extend(shell_read_deny);
+        #[cfg(target_os = "linux")]
+        {
+            enter_profile_step(ProfileStep::Backend);
+            linux_mount_policy::strict(
+                &mut profile,
+                ctx,
+                &home,
+                &env_home,
+                &project_roots,
+                &control_roots,
+            )?;
+        }
         enter_profile_step(ProfileStep::Credentials);
-        add_credential_floor(&mut profile, &home, &project_roots)?;
+        add_credential_floor(&mut profile, &env_home, &project_roots)?;
+        #[cfg(target_os = "macos")]
+        {
+            deny_macos_operator_ssh_agent(&mut profile);
+            // Seatbelt can deny writes to configured read-deny paths inside
+            // a writable subtree. Landlock cannot subtract paths that way.
+            let denies = configured_shell_read_denies(ctx, &env_home)?;
+            profile.read_deny.extend(denies.iter().cloned());
+            linux_mount_policy::deny_macos_strict_writes(&mut profile, &home, denies);
+        }
         if jailed {
             profile.read_deny.extend(canary_dirs.iter().cloned());
             profile.write_deny.extend(canary_dirs.iter().cloned());
@@ -2083,6 +2177,9 @@ fn build_native_profile(
             profile.writable_roots.dedup();
             profile.writable_files = jail.files;
         }
+        if jailed {
+            checkout_controls::protect_project_link_targets(&mut profile, &control_roots)?;
+        }
         protect_worker_credential_services(&mut profile, &home)?;
         enter_profile_step(ProfileStep::Canonicalize);
         profile = profile
@@ -2093,7 +2190,7 @@ fn build_native_profile(
         #[cfg(target_os = "linux")]
         let profile = {
             enter_profile_step(ProfileStep::Backend);
-            launcher_image::finish_linux_profile(profile, &home, &git_policies)?
+            launcher_image::finish_profile(profile, &home, &git_policies, &task_io_dir)?
         };
         verify_worker_gh_fence(&profile)?;
 
@@ -2159,217 +2256,46 @@ fn verify_worker_gh_fence(profile: &SandboxProfile) -> Result<(), String> {
     Ok(())
 }
 
-/// Build relaxed's protected-path list without predicting the caches, sockets
-/// or services a build will need. Each backend reports which denies it enforces.
-
 #[cfg(unix)]
-fn build_relaxed_profile(
+fn build_credentials_profile(
     ctx: &dyn SandboxHost,
     home: &Path,
-    roots: &[PathBuf],
-    git_policies: &[GitPolicy],
-    session_store: &Path,
-    task_io: &Path,
     temp: &Path,
 ) -> Result<SandboxProfile, String> {
-    enter_profile_step(ProfileStep::AccessPolicy);
-    let mut policy = ctx
-        .access_policy("")
-        .map_err(|error| error.data.to_string())?;
-    let mut read_deny = policy.absolute_floor.clone();
-    let mut write_deny = read_deny.clone();
-    write_deny.extend(
-        [
-            ".zshrc",
-            ".zprofile",
-            ".bashrc",
-            ".profile",
-            ".gitconfig",
-            ".config/git",
-            "Library/LaunchAgents",
-        ]
-        .map(|path| home.join(path)),
-    );
-    let mut stores = policy.private_stores.clone();
-    stores.deny.push(session_store.to_path_buf());
-    stores.session_task_read_dir = Some(session_store.to_path_buf());
-    stores.deny.extend([
-        home.join(".local/share/cortexkit"),
-        home.join(".local/state/cortexkit"),
-        ctx.storage_dir(),
-    ]);
-    for key in ["XDG_DATA_HOME", "XDG_STATE_HOME"] {
-        if let Some(base) = absolute_env_path(key) {
-            stores
-                .deny
-                .extend(resolved_env_deny_paths(key, base.join("cortexkit")));
-        }
+    let mut profile = SandboxProfile::build(
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        temp.to_path_buf(),
+    )
+    .map_err(|error| error.to_string())?;
+    profile.mode = SandboxMode::Credentials;
+    profile.worker_jail = worker_jail_active();
+    if profile.worker_jail {
+        profile.worker_gh_fence = Some(crate::sandbox_profile::WorkerGhFence::Unenforced);
     }
-    stores.read_allow = roots.to_vec();
-    stores.write_allow = roots.to_vec();
-    for data in [
-        Some(home.join(".local/share")),
-        absolute_env_path("XDG_DATA_HOME"),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        // macOS workers already have their canonical checkout roots above.
-        // Other workers' checkouts stay private; ancestor metadata does not
-        // grant directory listings or access to their descendants.
-        if !cfg!(target_os = "macos") || !worker_jail_active() {
-            stores
-                .read_allow
-                .push(data.join("cortexkit/alfonso/worktrees"));
-        }
-        stores.read_allow.push(data.join("cortexkit/bin"));
-    }
-    stores
-        .read_allow
-        .extend([temp.to_path_buf(), task_io.to_path_buf()]);
-    stores
-        .write_allow
-        .extend([temp.to_path_buf(), task_io.to_path_buf()]);
-    #[cfg(target_os = "macos")]
-    if worker_jail_active() {
-        enter_profile_step(ProfileStep::WorkerPool);
-        grant_worker_pool_reads(home, roots, &mut stores, &mut write_deny);
-    }
-    // Select grants against the complete credential and store floors before
-    // protecting their control files or carving out sibling checkout denies.
-    policy.absolute_floor = read_deny.clone();
-    policy.private_stores = stores.clone();
-    // The macOS read limit hides the worker pool outside the worker's own
-    // checkout, and the build-slot launcher sits in that pool.
-    #[cfg(target_os = "macos")]
-    if worker_jail_active() {
-        let slots = build_slots::worker_build_slot_grants(home, roots, &policy);
-        build_slots::add_build_slot_reads(&slots, &mut stores, &mut write_deny);
-        policy.private_stores = stores.clone();
-    }
-    enter_profile_step(ProfileStep::CheckoutControls);
-    let write_grants = policy.shell_grants(crate::access_policy::AccessOperation::Write);
-    let mut control_roots = roots.to_vec();
-    control_roots.extend(write_grants.iter().cloned());
-    control_roots.sort_unstable();
-    control_roots.dedup();
-    let control_git_policies = control_roots
-        .iter()
-        .map(|root| resolve_git_policy(root))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut writable = roots.to_vec();
-    writable.extend(linked_git_grants(git_policies));
-    #[cfg(target_os = "macos")]
-    if worker_jail_active() {
-        enter_profile_step(ProfileStep::WorkerPool);
-        let targets = worker_target_roots(home, roots, &policy, &worker_cargo_configs(home, roots));
-        stores.read_allow.extend(targets.iter().cloned());
-        writable.extend(targets);
-    }
-    let files = linked_git_file_grants(git_policies);
-    stores.write_allow.extend(writable.iter().cloned());
-    stores.write_allow.extend(files.iter().cloned());
-    enter_profile_step(ProfileStep::CheckoutControls);
-    let mut checkout_denies = vec![home.join("Work")];
-    for (root, git) in control_roots.iter().zip(&control_git_policies) {
-        write_deny.extend(checkout_control_denies(root, git)?);
-        stores.read_allow.extend(git.read_roots.iter().cloned());
-        stores.read_allow.extend(git.hooks.iter().cloned());
-        stores
-            .read_allow
-            .extend(git.configured_paths.iter().map(|(_, path)| path.clone()));
-        stores
-            .read_metadata_allow
-            .extend(git.metadata_allow.iter().cloned());
-        let mut metadata = Vec::new();
-        for path in resolve_missing_repository_hooks(root, git, &mut metadata)? {
-            if profile_candidate_is_dir(&path) {
-                stores.read_allow.push(path);
-            }
-        }
-        stores.read_metadata_allow.extend(metadata);
-        for path in git_worktree_paths(root, git)? {
-            if !roots.contains(&path) {
-                checkout_denies.push(path);
-            }
-        }
-    }
-    enter_profile_step(ProfileStep::Body);
-    let storage = ctx.storage_dir();
-    for path in [
-        crate::pinned_executable::shims_dir(&storage),
-        crate::agent_child_env::managed_git_hooks_dir(&storage),
-    ] {
-        if profile_candidate_exists(&path) {
-            stores.read_allow.push(path.clone());
-        }
-        write_deny.push(path);
-    }
-    if let Ok(binary) = crate::agent_child_env::shim_binary(&ctx.config()) {
-        if profile_candidate_exists(&binary) {
-            stores.read_allow.push(binary.clone());
-        }
-        write_deny.push(binary);
-    }
-    stores
-        .read_allow
-        .retain(|path| profile_candidate_exists(path));
-    writable.extend(write_grants.iter().cloned());
-    stores.write_allow.extend(write_grants);
-    stores
-        .read_allow
-        .extend(policy.shell_grants(crate::access_policy::AccessOperation::Read));
-    // The worker jail's gh-shim fence, as in the strict builder. Relaxed Linux
-    // grants all of `/` and enforces no deny, so there the fence is reported
-    // as unenforced instead; macOS relaxed enforces explicit denies.
-    enter_profile_step(ProfileStep::Credentials);
-    let jailed = worker_jail_active();
-    let mut worker_gh_fence = None;
-    if jailed && cfg!(target_os = "linux") {
-        worker_gh_fence = Some(crate::sandbox_profile::WorkerGhFence::Unenforced);
-    } else if jailed {
-        let dirs = crate::worker_jail_canary::prepare_homes(home, true)?;
-        read_deny.extend(dirs.iter().cloned());
-        write_deny.extend(dirs.iter().cloned());
-        worker_gh_fence = Some(crate::sandbox_profile::WorkerGhFence::Canary {
-            paths: dirs
-                .iter()
-                .map(|dir| dir.join(crate::worker_jail_canary::CANARY_FILE))
-                .collect(),
-        });
-    } else {
-        stores
-            .read_allow
-            .extend(crate::worker_jail_canary::prepare_homes(home, false)?);
-    }
-    let mut profile = SandboxProfile {
-        secret_proxy: false,
-        v: crate::sandbox_profile::SANDBOX_PROFILE_VERSION,
-        mode: SandboxMode::Relaxed,
-        worker_jail: false,
-        keychain_deny: Vec::new(),
-        deny_prefixes: Vec::new(),
-        data_policy: stores,
-        writable_roots: writable,
-        writable_files: files,
-        write_deny,
-        write_deny_nested: checkout_denies,
-        read_allow: Vec::new(),
-        read_allow_listed: Vec::new(),
-        read_deny,
-        socket_deny: Vec::new(),
-        loopback_tcp_connect_deny: Vec::new(),
-        cache_roots: Vec::new(),
-        temp_dir: temp.to_path_buf(),
-        worker_gh_fence,
-    };
-    add_credential_floor(&mut profile, home, roots)?;
-    protect_worker_credential_services(&mut profile, home)?;
-    enter_profile_step(ProfileStep::Canonicalize);
-    profile
-        .canonicalize_for_launch()
-        .map_err(|error| error.to_string())
-        .and_then(|profile| verify_worker_gh_fence(&profile).map(|()| profile))
+    let denies = configured_shell_read_denies(ctx, home)?;
+    profile.read_deny.extend(denies.iter().cloned());
+    profile.write_deny.extend(denies);
+    Ok(profile)
+}
+
+#[cfg(unix)]
+fn operator_ssh_agent() -> Option<PathBuf> {
+    std::env::var_os("SSH_AUTH_SOCK")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+#[cfg(target_os = "macos")]
+fn deny_macos_operator_ssh_agent(profile: &mut SandboxProfile) {
+    // Take only the daemon's inherited socket, not sockets set up for a call.
+    // Add it before the final canonicalization, which retains both spellings.
+    profile.socket_deny.extend(operator_ssh_agent());
 }
 
 /// Mark only authenticated, sandboxed workers for credential-service isolation.
@@ -2580,217 +2506,18 @@ fn git_worktree_registration_inputs(common_dir: &Path) -> Option<GitPolicyInputs
     Some(inputs)
 }
 
-/// Credential clients may use HOME, the password database, or explicit config
-/// overrides. Include read/write denies for every location in both profiles,
-/// without private-store exceptions. Backends enforce them or report their limits.
-
-#[cfg(unix)]
-fn add_credential_floor(
-    profile: &mut SandboxProfile,
-    home: &Path,
-    roots: &[PathBuf],
-) -> Result<(), String> {
-    let account = crate::production_storage::account_home().ok();
-    let (denies, cargo_homes) =
-        credential_floor_paths(home, account.as_deref(), roots, |key| std::env::var_os(key))?;
-    profile.read_deny.extend(denies.iter().cloned());
-    profile.write_deny.extend(denies);
-    add_relaxed_cargo_credential_denies(profile, cargo_homes)
-}
-
-#[cfg(unix)]
-fn credential_floor_paths(
-    home: &Path,
-    account: Option<&Path>,
-    roots: &[PathBuf],
-    getenv: impl Fn(&str) -> Option<OsString>,
-) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
-    let mut denies = Vec::new();
-    let mut cargo_homes = Vec::new();
-    for home in std::iter::once(home).chain(account) {
-        denies.extend(
-            [
-                ".ssh",
-                ".gnupg",
-                "Library/Keychains",
-                ".aws",
-                ".config/gcloud",
-                ".azure",
-                ".config/gh",
-                ".netrc",
-                ".docker/config.json",
-                ".npmrc",
-                ".pypirc",
-                ".git-credentials",
-                ".config/git/credentials",
-            ]
-            .map(|path| home.join(path)),
-        );
-        let (overrides, cargo) = relaxed_credential_paths(home, roots, &getenv)?;
-        denies.extend(overrides);
-        cargo_homes.extend(cargo);
-    }
-    denies.sort_unstable();
-    denies.dedup();
-    cargo_homes.sort_unstable();
-    cargo_homes.dedup();
-    Ok((denies, cargo_homes))
-}
-
-#[cfg(unix)]
-fn add_relaxed_cargo_credential_denies(
-    profile: &mut SandboxProfile,
-    cargo_homes: Vec<PathBuf>,
-) -> Result<(), String> {
-    for cargo_home in cargo_homes {
-        profile.deny_prefixes.extend(
-            crate::sandbox_profile::resolve_env_deny_paths(
-                cargo_home.join("credentials"),
-                "CARGO_HOME",
-            )
-            .map_err(|error| error.to_string())?,
-        );
-        // Resolve existing prefix matches too: a credentials file can itself be a
-        // symlink to a secret outside CARGO_HOME.
-        match std::fs::read_dir(&cargo_home) {
-            Ok(entries) => {
-                for entry in entries {
-                    let entry = match entry {
-                        Ok(entry) => entry,
-                        Err(error) => {
-                            return Err(format!(
-                                "cannot inspect CARGO_HOME credential entry: {error}"
-                            ))
-                        }
-                    };
-                    if !entry
-                        .file_name()
-                        .to_string_lossy()
-                        .to_lowercase()
-                        .starts_with("credentials")
-                    {
-                        continue;
-                    }
-                    let paths =
-                        crate::sandbox_profile::resolve_env_deny_paths(entry.path(), "CARGO_HOME")
-                            .map_err(|error| error.to_string())?;
-                    profile.read_deny.extend(paths.iter().cloned());
-                    profile.write_deny.extend(paths);
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(format!(
-                    "cannot inspect CARGO_HOME credentials in {}: {error}",
-                    cargo_home.display()
-                ))
-            }
-        }
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn relaxed_credential_paths(
-    home: &Path,
-    roots: &[PathBuf],
-    getenv: impl Fn(&str) -> Option<OsString>,
-) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
-    let errors = std::cell::RefCell::new(Vec::new());
-    let paths = credential_paths_with_resolver(home, roots, getenv, |key, path| {
-        match crate::sandbox_profile::resolve_env_deny_paths(path, key) {
-            Ok(paths) => paths,
-            Err(error) => {
-                errors.borrow_mut().push(error.to_string());
-                Vec::new()
-            }
-        }
-    });
-    let errors = errors.into_inner();
-    if errors.is_empty() {
-        Ok(paths)
-    } else {
-        Err(format!(
-            "cannot resolve mandatory credential floor: {}",
-            errors.join("; ")
-        ))
-    }
-}
-
-#[cfg(unix)]
-fn credential_paths_with_resolver(
-    home: &Path,
-    roots: &[PathBuf],
-    getenv: impl Fn(&str) -> Option<OsString>,
-    resolve_path: impl Fn(&str, PathBuf) -> Vec<PathBuf>,
-) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    // Relative tool settings are resolved from the shell's checkout, not the
-    // daemon's working directory. Keep the default denies as well as overrides.
-    let resolve = |key: &str, value: OsString, suffix: &str| {
-        let path = PathBuf::from(value);
-        let paths = if path.is_absolute() {
-            vec![path]
-        } else {
-            roots.iter().map(|root| root.join(&path)).collect()
-        };
-        paths
-            .into_iter()
-            .flat_map(|path| {
-                let path = if suffix.is_empty() {
-                    path
-                } else {
-                    path.join(suffix)
-                };
-                resolve_path(key, path)
-            })
-            .collect::<Vec<_>>()
-    };
-    let paths = |key: &str, suffix: &str| {
-        getenv(key)
-            .filter(|value| !value.is_empty())
-            .map(|value| resolve(key, value, suffix))
-            .unwrap_or_default()
-    };
-    let mut cargo_homes = vec![home.join(".cargo")];
-    cargo_homes.extend(paths("CARGO_HOME", ""));
-    let mut denies = vec![home.join(".kube/config")];
-    for key in [
-        "GNUPGHOME",
-        "GH_CONFIG_DIR",
-        "CLOUDSDK_CONFIG",
-        "AZURE_CONFIG_DIR",
-    ] {
-        denies.extend(paths(key, ""));
-    }
-    for key in ["AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE"] {
-        denies.extend(paths(key, ""));
-    }
-    denies.extend(paths("DOCKER_CONFIG", "config.json"));
-    for suffix in ["gh", "gcloud", "git/credentials"] {
-        denies.extend(paths("XDG_CONFIG_HOME", suffix));
-    }
-    if let Some(value) = getenv("KUBECONFIG") {
-        for path in std::env::split_paths(&value).filter(|path| !path.as_os_str().is_empty()) {
-            denies.extend(resolve("KUBECONFIG", path.into_os_string(), ""));
-        }
-    }
-    // RUSTUP_HOME holds toolchains and settings, not a credential store. Denying
-    // it would disable the compiler without protecting authentication material.
-    (denies, cargo_homes)
-}
-
 /// Prepare the shell environment after injecting managed Git/GitHub settings.
 /// Strict workers clear rustc wrappers and SCCACHE_* channels: an external compile
-/// server could write outside its client's write-limited jail. Relaxed and off
+/// server could write outside its client's write-limited jail. Non-Strict modes
 /// preserve compile-server addressing settings, not remote-cache credentials.
-/// Relaxed shells and all workers keep the operator's CARGO_HOME/RUSTUP_HOME;
+/// Allow-by-default shells and all workers keep the operator's CARGO_HOME/RUSTUP_HOME;
 /// credential stripping happens separately in sandboxed_child_environment.
 
 pub(crate) fn apply_worker_jail_environment(
     environment: &mut HashMap<String, String>,
     mode: SandboxMode,
 ) {
-    if !worker_jail_active() && mode != SandboxMode::Relaxed {
+    if !worker_jail_active() && !matches!(mode, SandboxMode::Standard | SandboxMode::Credentials) {
         return;
     }
     if mode == SandboxMode::Strict {
@@ -4821,26 +4548,6 @@ fn canonicalize_policy_path(path: PathBuf, field: &str) -> Result<PathBuf, Strin
     }
 }
 
-#[cfg(any(test, target_os = "linux"))]
-#[derive(Debug, Clone)]
-struct IntendedReadGrant {
-    path: PathBuf,
-    force_children: bool,
-    mandatory: bool,
-}
-
-#[cfg(any(test, target_os = "linux"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ListedReadChild {
-    path: PathBuf,
-    is_dir: bool,
-}
-
-#[cfg(any(test, target_os = "linux"))]
-trait ReadDirectoryLister {
-    fn children(&mut self, parent: &Path) -> std::io::Result<Vec<ListedReadChild>>;
-}
-
 #[cfg(all(test, target_os = "linux"))]
 mod fixed_read_inventory {
     use super::*;
@@ -5338,93 +5045,6 @@ fn split_read_grants(
 }
 
 #[cfg(any(test, target_os = "linux"))]
-fn split_read_grants_with_inventory(
-    intended: &[IntendedReadGrant],
-    denies: &[PathBuf],
-    lister: &mut impl ReadDirectoryLister,
-) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
-    let mut emitted = BTreeMap::new();
-    for grant in intended {
-        split_read_grant(grant, denies, lister, false, &mut emitted)?;
-    }
-    let paths = emitted.keys().cloned().collect::<Vec<_>>();
-    let listed = emitted
-        .into_iter()
-        .filter_map(|(path, listed)| listed.then_some(path))
-        .collect();
-    validate_final_read_rules(&paths, denies)?;
-    Ok((paths, listed))
-}
-
-#[cfg(any(test, target_os = "linux"))]
-fn split_read_grant(
-    grant: &IntendedReadGrant,
-    denies: &[PathBuf],
-    lister: &mut impl ReadDirectoryLister,
-    from_listing: bool,
-    emitted: &mut BTreeMap<PathBuf, bool>,
-) -> Result<(), String> {
-    if let Some(deny) = denies
-        .iter()
-        .find(|deny| grant.path == **deny || grant.path.starts_with(deny))
-    {
-        if grant.mandatory {
-            return Err(format!(
-                "sandbox_unavailable: mandatory read root {} is denied by {}",
-                grant.path.display(),
-                deny.display()
-            ));
-        }
-        return Ok(());
-    }
-
-    let contains_deny = denies.iter().any(|deny| deny.starts_with(&grant.path));
-    if !grant.force_children && !contains_deny {
-        emitted
-            .entry(grant.path.clone())
-            .and_modify(|listed| *listed &= from_listing)
-            .or_insert(from_listing);
-        return Ok(());
-    }
-
-    let children = match lister.children(&grant.path) {
-        Ok(children) => children,
-        Err(error) if from_listing && error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => {
-            return Err(format!(
-                "sandbox_unavailable: cannot split read root {}: {error}",
-                grant.path.display()
-            ))
-        }
-    };
-    for child in children {
-        // An exact denied file is simply omitted by the recursive call. Only a
-        // strict descendant deny would require traversing this child as a directory.
-        let child_contains_deny = denies
-            .iter()
-            .any(|deny| deny != &child.path && deny.starts_with(&child.path));
-        if child_contains_deny && !child.is_dir {
-            return Err(format!(
-                "sandbox_unavailable: deny chain crosses non-directory path {}",
-                child.path.display()
-            ));
-        }
-        split_read_grant(
-            &IntendedReadGrant {
-                path: child.path,
-                force_children: false,
-                mandatory: false,
-            },
-            denies,
-            lister,
-            true,
-            emitted,
-        )?;
-    }
-    Ok(())
-}
-
-#[cfg(any(test, target_os = "linux"))]
 fn validate_mandatory_floor_overlap<'a>(
     writable_roots: impl IntoIterator<Item = &'a Path>,
     mandatory_floor: &[PathBuf],
@@ -5441,365 +5061,6 @@ fn validate_mandatory_floor_overlap<'a>(
         }
     }
     Ok(())
-}
-
-#[cfg(any(test, target_os = "linux"))]
-fn validate_final_read_rules(read_allow: &[PathBuf], denies: &[PathBuf]) -> Result<(), String> {
-    for grant in read_allow {
-        for deny in denies {
-            if paths_overlap(grant, deny) {
-                return Err(format!(
-                    "sandbox_unavailable: final read grant {} overlaps denied path {}",
-                    grant.display(),
-                    deny.display()
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-#[cfg(any(test, target_os = "linux"))]
-fn paths_overlap(left: &Path, right: &Path) -> bool {
-    left == right || left.starts_with(right) || right.starts_with(left)
-}
-
-#[cfg(target_os = "linux")]
-struct SecureReadDirectoryLister;
-
-#[cfg(target_os = "linux")]
-impl ReadDirectoryLister for SecureReadDirectoryLister {
-    fn children(&mut self, parent: &Path) -> std::io::Result<Vec<ListedReadChild>> {
-        let parent_fd = open_absolute_no_symlinks(parent, true)?;
-        let readable_fd =
-            open_directory_for_enumeration(parent_fd.as_raw_fd()).map_err(|error| {
-                std::io::Error::new(
-                    error.kind(),
-                    format!(
-                        "failed to open directory for enumeration {}: {error}",
-                        parent.display()
-                    ),
-                )
-            })?;
-        let duplicate = unsafe { libc::dup(readable_fd.as_raw_fd()) };
-        if duplicate < 0 {
-            let error = std::io::Error::last_os_error();
-            let parent = parent.display();
-            return Err(std::io::Error::new(
-                error.kind(),
-                format!("failed to duplicate directory fd for {parent}: {error}"),
-            ));
-        }
-        let directory = unsafe { libc::fdopendir(duplicate) };
-        if directory.is_null() {
-            let error = std::io::Error::last_os_error();
-            unsafe { libc::close(duplicate) };
-            return Err(std::io::Error::new(
-                error.kind(),
-                format!(
-                    "failed to enumerate directory {}: {error}",
-                    parent.display()
-                ),
-            ));
-        }
-
-        let result = (|| {
-            let mut children = Vec::new();
-            loop {
-                unsafe { *libc::__errno_location() = 0 };
-                let entry = unsafe { libc::readdir(directory) };
-                if entry.is_null() {
-                    let error = std::io::Error::last_os_error();
-                    if error.raw_os_error() == Some(0) {
-                        break;
-                    }
-                    return Err(std::io::Error::new(
-                        error.kind(),
-                        format!("failed while enumerating {}: {error}", parent.display()),
-                    ));
-                }
-                // Like std, use a byte offset because readdir entries may be unaligned.
-                let offset = std::mem::offset_of!(libc::dirent, d_name);
-                let name = unsafe { CStr::from_ptr(entry.cast::<u8>().add(offset).cast()) };
-                let name = name.to_bytes();
-                if name == b"." || name == b".." {
-                    continue;
-                }
-                let name = OsStr::from_bytes(name);
-                let diagnostic_path = parent.join(name);
-                let diagnostic = match std::fs::symlink_metadata(&diagnostic_path) {
-                    Ok(metadata) => metadata,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(error) => {
-                        return Err(std::io::Error::new(
-                            error.kind(),
-                            format!(
-                                "directory entry changed while inspecting {}: {error}",
-                                diagnostic_path.display()
-                            ),
-                        ))
-                    }
-                };
-                if diagnostic.file_type().is_symlink() {
-                    continue;
-                }
-
-                let child_fd = match open_child_no_symlinks(parent_fd.as_raw_fd(), name) {
-                    Ok(fd) => fd,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(error) => {
-                        return Err(std::io::Error::new(
-                            error.kind(),
-                            format!(
-                                "directory entry changed while opening {}: {error}",
-                                diagnostic_path.display()
-                            ),
-                        ))
-                    }
-                };
-                let metadata = fstat_fd(&child_fd).map_err(|error| {
-                    std::io::Error::new(
-                        error.kind(),
-                        format!(
-                            "failed to inspect opened directory entry {}: {error}",
-                            diagnostic_path.display()
-                        ),
-                    )
-                })?;
-                if metadata.st_mode & libc::S_IFMT == libc::S_IFLNK {
-                    continue;
-                }
-                children.push(ListedReadChild {
-                    path: diagnostic_path,
-                    is_dir: metadata.st_mode & libc::S_IFMT == libc::S_IFDIR,
-                });
-            }
-            children.sort_unstable_by(|left, right| left.path.cmp(&right.path));
-            Ok(children)
-        })();
-        unsafe { libc::closedir(directory) };
-        result
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[repr(C)]
-struct OpenHow {
-    flags: u64,
-    mode: u64,
-    resolve: u64,
-}
-
-#[cfg(target_os = "linux")]
-const RESOLVE_NO_SYMLINKS: u64 = 0x04;
-
-#[cfg(target_os = "linux")]
-const RESOLVE_BENEATH: u64 = 0x08;
-
-#[cfg(target_os = "linux")]
-fn open_absolute_no_symlinks(path: &Path, directory: bool) -> std::io::Result<OwnedFd> {
-    if !path.is_absolute() {
-        return Err(std::io::Error::other(format!(
-            "path is not absolute: {}",
-            path.display()
-        )));
-    }
-    let root = unsafe {
-        libc::open(
-            c"/".as_ptr(),
-            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if root < 0 {
-        let error = std::io::Error::last_os_error();
-        return Err(std::io::Error::new(
-            error.kind(),
-            format!("failed to open filesystem root: {}", error),
-        ));
-    }
-    let root = unsafe { OwnedFd::from_raw_fd(root) };
-    let components = normalized_relative_components(path).map_err(std::io::Error::other)?;
-    if components.is_empty() {
-        return Ok(root);
-    }
-
-    let relative = components
-        .iter()
-        .fold(PathBuf::new(), |path, component| path.join(component));
-    let relative = CString::new(relative.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::other(format!("path contains NUL: {}", path.display())))?;
-    let flags = libc::O_PATH | libc::O_CLOEXEC | if directory { libc::O_DIRECTORY } else { 0 };
-    let how = OpenHow {
-        flags: flags as u64,
-        mode: 0,
-        resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
-    };
-    let opened = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            root.as_raw_fd(),
-            relative.as_ptr(),
-            &how,
-            std::mem::size_of::<OpenHow>(),
-        ) as libc::c_int
-    };
-    if opened >= 0 {
-        return Ok(unsafe { OwnedFd::from_raw_fd(opened) });
-    }
-    let error = std::io::Error::last_os_error();
-    if error.raw_os_error() != Some(libc::ENOSYS) {
-        return Err(std::io::Error::new(
-            error.kind(),
-            format!("secure open failed for {}: {error}", path.display()),
-        ));
-    }
-
-    let mut current = root;
-    for (index, component) in components.iter().enumerate() {
-        let component = CString::new(component.as_bytes())
-            .map_err(|_| std::io::Error::other(format!("path contains NUL: {}", path.display())))?;
-        let last = index + 1 == components.len();
-        let mut flags = libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW;
-        if !last || directory {
-            flags |= libc::O_DIRECTORY;
-        }
-        let opened = unsafe { libc::openat(current.as_raw_fd(), component.as_ptr(), flags) };
-        if opened < 0 {
-            let error = std::io::Error::last_os_error();
-            return Err(std::io::Error::new(
-                error.kind(),
-                format!(
-                    "component-wise secure open failed for {}: {}",
-                    path.display(),
-                    error
-                ),
-            ));
-        }
-        let opened = unsafe { OwnedFd::from_raw_fd(opened) };
-        let metadata = fstat_fd(&opened).map_err(|error| {
-            std::io::Error::new(
-                error.kind(),
-                format!("failed to inspect {}: {error}", path.display()),
-            )
-        })?;
-        if metadata.st_mode & libc::S_IFMT == libc::S_IFLNK {
-            return Err(std::io::Error::other(format!(
-                "secure open encountered a symlink: {}",
-                path.display()
-            )));
-        }
-        current = opened;
-    }
-    Ok(current)
-}
-
-#[cfg(target_os = "linux")]
-fn open_directory_for_enumeration(parent_fd: i32) -> Result<OwnedFd, std::io::Error> {
-    let how = OpenHow {
-        flags: (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
-        mode: 0,
-        resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
-    };
-    let opened = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            parent_fd,
-            c".".as_ptr(),
-            &how,
-            std::mem::size_of::<OpenHow>(),
-        ) as libc::c_int
-    };
-    if opened >= 0 {
-        return Ok(unsafe { OwnedFd::from_raw_fd(opened) });
-    }
-    let error = std::io::Error::last_os_error();
-    if error.raw_os_error() != Some(libc::ENOSYS) {
-        return Err(error);
-    }
-
-    let opened = unsafe {
-        libc::openat(
-            parent_fd,
-            c".".as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-        )
-    };
-    if opened < 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(unsafe { OwnedFd::from_raw_fd(opened) })
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn open_child_no_symlinks(parent_fd: i32, name: &OsStr) -> Result<OwnedFd, std::io::Error> {
-    let name = CString::new(name.as_bytes())
-        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
-    let how = OpenHow {
-        flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
-        mode: 0,
-        resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
-    };
-    let opened = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            parent_fd,
-            name.as_ptr(),
-            &how,
-            std::mem::size_of::<OpenHow>(),
-        ) as libc::c_int
-    };
-    if opened >= 0 {
-        return Ok(unsafe { OwnedFd::from_raw_fd(opened) });
-    }
-    let error = std::io::Error::last_os_error();
-    if error.raw_os_error() != Some(libc::ENOSYS) {
-        return Err(error);
-    }
-
-    let opened = unsafe {
-        libc::openat(
-            parent_fd,
-            name.as_ptr(),
-            libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-        )
-    };
-    if opened < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let opened = unsafe { OwnedFd::from_raw_fd(opened) };
-    let metadata = fstat_fd(&opened)?;
-    if metadata.st_mode & libc::S_IFMT == libc::S_IFLNK {
-        return Err(std::io::Error::from_raw_os_error(libc::ELOOP));
-    }
-    Ok(opened)
-}
-
-#[cfg(target_os = "linux")]
-fn fstat_fd(fd: &OwnedFd) -> Result<libc::stat, std::io::Error> {
-    let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
-    if unsafe { libc::fstat(fd.as_raw_fd(), metadata.as_mut_ptr()) } < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(unsafe { metadata.assume_init() })
-}
-
-#[cfg(target_os = "linux")]
-fn normalized_relative_components(path: &Path) -> Result<Vec<&OsStr>, String> {
-    let mut components = Vec::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::RootDir => {}
-            std::path::Component::Normal(component) => components.push(component),
-            _ => {
-                return Err(format!(
-                    "path is not normalized for secure open: {}",
-                    path.display()
-                ));
-            }
-        }
-    }
-    Ok(components)
 }
 
 #[cfg(unix)]
@@ -6120,7 +5381,7 @@ fn isolated_environment_for_plan(
             }
             Some(environment)
         }
-        SpawnPlan::RelaxedUnenforced => Some(sandboxed_child_environment(
+        SpawnPlan::Unenforced { .. } => Some(sandboxed_child_environment(
             request_environment,
             &std::env::temp_dir(),
         )),
@@ -6499,7 +5760,7 @@ fn command_argv_for_plan(
     marker_fds: Option<(RawFd, RawFd)>,
 ) -> Result<(OsString, Vec<OsString>, Option<File>), String> {
     match plan.policy() {
-        SpawnPlan::Unsandboxed | SpawnPlan::RelaxedUnenforced | SpawnPlan::Host { .. } => {
+        SpawnPlan::Unsandboxed | SpawnPlan::Unenforced { .. } | SpawnPlan::Host { .. } => {
             Ok((program.to_os_string(), args.to_vec(), None))
         }
         SpawnPlan::Refused { code, .. } => Err((*code).to_string()),
@@ -6767,74 +6028,6 @@ pub(crate) fn probe_command_for_plan(
     Ok(command)
 }
 
-#[cfg(unix)]
-#[allow(clippy::too_many_arguments)]
-fn launcher_argv(
-    profile: &SandboxProfile,
-    launcher_path: &Path,
-    program: &OsStr,
-    args: &[OsString],
-    _task_marker: &Path,
-    marker_fds: Option<(RawFd, RawFd)>,
-    _prepared: Option<&PreparedTask>,
-) -> Result<(OsString, Vec<OsString>, Option<File>), String> {
-    let profile_json = serde_json::to_string(profile)
-        .map_err(|error| format!("failed to serialize sandbox profile: {error}"))?;
-    // With marker descriptors, a `/bin/sh` supervisor records an exit status
-    // when the launcher fails before the target runs. Exit status 78 alone
-    // cannot say who failed, because the target may legitimately exit 78
-    // after the launcher has exec'd it. The launcher therefore writes the
-    // `sandbox_unavailable` failure marker itself, through `--failure-fd`,
-    // only when confinement could not be applied; the supervisor reads that
-    // marker instead of guessing from the status.
-    let Some((exit_fd, failure_fd)) = marker_fds else {
-        let mut wrapped = vec![
-            OsString::from("sandbox-launch"),
-            OsString::from("--profile-json"),
-            OsString::from(profile_json),
-            OsString::from("--"),
-            program.to_os_string(),
-        ];
-        #[cfg(feature = "test-timing-hooks")]
-        if let Some(gate) = std::env::var_os("AFT_TEST_SANDBOX_START_GATE") {
-            wrapped.splice(1..1, [OsString::from("--test-start-gate"), gate]);
-        }
-        wrapped.extend_from_slice(args);
-        return Ok((launcher_path.as_os_str().to_os_string(), wrapped, None));
-    };
-
-    let mut wrapped = vec![
-        OsString::from("-c"),
-        OsString::from(
-            r#"launcher=$1
-profile_json=$2
-exit_fd=$3
-failure_fd=$4
-shift 4
-"$launcher" sandbox-launch --profile-json "$profile_json" --failure-fd "$failure_fd" "$@"
-code=$?
-if [ "$code" -eq 78 ] && [ -s "/dev/fd/$failure_fd" ]; then
-  if [ ! -s "/dev/fd/$exit_fd" ]; then
-    printf "%s" "$code" >&"$exit_fd"
-  fi
-fi
-exit "$code""#,
-        ),
-        OsString::from("aft-sandbox-supervisor"),
-        launcher_path.as_os_str().to_os_string(),
-        OsString::from(profile_json),
-        OsString::from(exit_fd.to_string()),
-        OsString::from(failure_fd.to_string()),
-    ];
-    #[cfg(feature = "test-timing-hooks")]
-    if let Some(gate) = std::env::var_os("AFT_TEST_SANDBOX_START_GATE") {
-        wrapped.extend([OsString::from("--test-start-gate"), gate]);
-    }
-    wrapped.extend([OsString::from("--"), program.to_os_string()]);
-    wrapped.extend_from_slice(args);
-    Ok((OsString::from("/bin/sh"), wrapped, None))
-}
-
 #[cfg(not(unix))]
 #[allow(clippy::too_many_arguments)]
 fn launcher_argv(
@@ -7005,6 +6198,26 @@ pub(crate) mod environment_tests {
     // Plant daemon variables in a subprocess, not the parallel test runner's
     // process-wide environment. Both adapters then see genuine inherited data.
     pub(crate) fn with_daemon_environment(test: &str, check: impl FnOnce()) {
+        #[cfg(windows)]
+        let configure = |command: &mut Command| {
+            // A process-only directory makes registry-based PATH inheritance
+            // observably different without changing the test runner's environment.
+            let process_bin = tempfile::tempdir().unwrap();
+            let mut paths = vec![process_bin.path().to_path_buf()];
+            paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+            command.env("PATH", std::env::join_paths(paths).unwrap());
+            process_bin
+        };
+        #[cfg(not(windows))]
+        let configure = |_: &mut Command| ();
+        with_configured_daemon_environment(test, configure, check);
+    }
+
+    pub(crate) fn with_configured_daemon_environment<T>(
+        test: &str,
+        configure: impl FnOnce(&mut Command) -> T,
+        check: impl FnOnce(),
+    ) {
         if std::env::var(REENTRY).as_deref() == Ok(test) {
             assert_eq!(
                 std::env::var("AWS_SECRET_ACCESS_KEY").unwrap(),
@@ -7020,16 +6233,7 @@ pub(crate) mod environment_tests {
             .env("AWS_SECRET_ACCESS_KEY", "daemon-secret")
             .env("SUBC_TEST_CREDENTIAL", "daemon-subc-secret")
             .env("TERM", "aft-inherited-term");
-        #[cfg(windows)]
-        let process_bin = tempfile::tempdir().unwrap();
-        #[cfg(windows)]
-        {
-            // A process-only directory makes registry-based PATH inheritance
-            // observably different without changing the test runner's environment.
-            let mut paths = vec![process_bin.path().to_path_buf()];
-            paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-            command.env("PATH", std::env::join_paths(paths).unwrap());
-        }
+        let _fixture = configure(&mut command);
         let output = command.output().unwrap();
         assert!(
             output.status.success(),
@@ -7052,6 +6256,24 @@ pub(crate) mod environment_tests {
         environment: HashMap<String, String>,
         through_shell: bool,
     ) {
+        assert_stripped_environment_with_path_check(
+            environment,
+            through_shell,
+            |path, expected| {
+                // PowerShell can prepend its installation directory to PATH.
+                assert!(
+                    path == expected || (through_shell && path.ends_with(&format!(";{expected}"))),
+                    "child lost AFT's effective PATH: expected {expected:?}, got {path:?}"
+                );
+            },
+        );
+    }
+
+    pub(crate) fn assert_stripped_environment_with_path_check(
+        environment: HashMap<String, String>,
+        through_shell: bool,
+        check_path: impl FnOnce(&str, &str),
+    ) {
         assert!(
             !environment.contains_key("AWS_SECRET_ACCESS_KEY"),
             "daemon secret leaked into relaxed-unenforced child"
@@ -7060,15 +6282,11 @@ pub(crate) mod environment_tests {
             !environment.contains_key("SUBC_TEST_CREDENTIAL"),
             "daemon subc credential leaked into child"
         );
-        let path = environment.get("PATH").expect("child PATH");
         let expected_path = crate::effective_path::effective_path().to_str().unwrap();
-        // PowerShell prepends its installation directory to PATH and may append
-        // extensions to PATHEXT. Direct adapter checks still require exact values.
-        assert!(
-            path == expected_path
-                || (through_shell && path.ends_with(&format!(";{expected_path}"))),
-            "child lost AFT's effective PATH"
-        );
+        let path = environment
+            .get("PATH")
+            .unwrap_or_else(|| panic!("child had no PATH; expected {expected_path:?}"));
+        check_path(path, expected_path);
         assert_eq!(
             environment.get("TERM").map(String::as_str),
             Some("aft-inherited-term")
@@ -7114,7 +6332,14 @@ pub(crate) mod environment_tests {
                 let mut command = Command::new("/usr/bin/env");
                 let request = request_environment();
                 crate::agent_child_env::apply_to_command(&mut command, &request);
-                apply_sandbox_environment(&SpawnPlan::RelaxedUnenforced, &mut command, &request);
+                apply_sandbox_environment(
+                    &SpawnPlan::Unenforced {
+                        mode: SandboxMode::Standard,
+                        worker_gh_fence: false,
+                    },
+                    &mut command,
+                    &request,
+                );
                 let output = command.output().unwrap();
                 assert!(output.status.success());
                 let environment = String::from_utf8(output.stdout)
@@ -7135,7 +6360,10 @@ pub(crate) mod environment_tests {
             || {
                 let dir = tempfile::tempdir().unwrap();
                 let (command, _) = pty_command_for_plan(
-                    &SpawnPlan::RelaxedUnenforced,
+                    &SpawnPlan::Unenforced {
+                        mode: SandboxMode::Standard,
+                        worker_gh_fence: false,
+                    },
                     OsStr::new("unused-shell"),
                     &[],
                     &dir.path().join("task.json"),
@@ -7419,7 +6647,7 @@ mod tests {
             temp.path().to_path_buf(),
         )
         .unwrap();
-        for mode in [SandboxMode::Off, SandboxMode::Relaxed, SandboxMode::Strict] {
+        for mode in [SandboxMode::Off, SandboxMode::Standard, SandboxMode::Strict] {
             profile.mode = mode;
             let plan = SpawnPlan::launcher_for_test(profile.clone(), PathBuf::from("aft"));
             assert_eq!(
@@ -7429,7 +6657,10 @@ mod tests {
         }
         for plan in [
             SpawnPlan::Unsandboxed,
-            SpawnPlan::RelaxedUnenforced,
+            SpawnPlan::Unenforced {
+                mode: SandboxMode::Standard,
+                worker_gh_fence: false,
+            },
             SpawnPlan::Host {
                 shell_path: PathBuf::from("/bin/sh"),
                 environment: ChildEnvironment::new(),
@@ -7519,7 +6750,7 @@ mod tests {
             temp.to_path_buf(),
         )
         .unwrap();
-        profile.mode = SandboxMode::Relaxed;
+        profile.mode = SandboxMode::Standard;
         profile.read_deny = denies.clone();
         profile.write_deny = denies;
         add_relaxed_cargo_credential_denies(&mut profile, cargo_homes).unwrap();
@@ -8159,8 +7390,11 @@ mod policy_tests {
     #[test]
     fn windows_relaxed_profile_runs_unenforced_but_strict_refuses() {
         assert_eq!(
-            platform_sandbox_plan(SandboxMode::Relaxed, RequestedSandboxTier::Native, false),
-            Some(SpawnPlan::RelaxedUnenforced)
+            platform_sandbox_plan(SandboxMode::Standard, RequestedSandboxTier::Native, false),
+            Some(SpawnPlan::Unenforced {
+                mode: SandboxMode::Standard,
+                worker_gh_fence: false,
+            })
         );
         assert_eq!(
             platform_sandbox_plan(SandboxMode::Off, RequestedSandboxTier::Native, false),
@@ -8170,15 +7404,15 @@ mod policy_tests {
             platform_sandbox_plan(SandboxMode::Strict, RequestedSandboxTier::Native, false)
                 .unwrap();
         assert_eq!(strict.refusal_code(), Some("sandbox_unavailable"));
-        assert_eq!(strict.refusal_message(), Some("sandbox profile strict is not enforced on Windows; select sandbox.profile off or run on macOS/Linux"));
+        assert_eq!(strict.refusal_message(), Some("This sandbox cannot run on Windows. Use a Linux or macOS runner, or ask the person to authorize another environment."));
         for tier in [RequestedSandboxTier::Disabled, RequestedSandboxTier::Host] {
-            assert!(platform_sandbox_plan(SandboxMode::Relaxed, tier, false)
+            assert!(platform_sandbox_plan(SandboxMode::Standard, tier, false)
                 .unwrap()
                 .refusal_code()
                 .is_some());
         }
         assert_eq!(
-            platform_sandbox_plan(SandboxMode::Relaxed, RequestedSandboxTier::Native, true),
+            platform_sandbox_plan(SandboxMode::Standard, RequestedSandboxTier::Native, true),
             None
         );
     }
@@ -8252,7 +7486,7 @@ mod policy_tests {
         #[cfg(target_os = "linux")]
         let _inventory = fixed_read_inventory::install(root.path());
         for jailed in [false, true] {
-            for mode in [SandboxMode::Off, SandboxMode::Relaxed, SandboxMode::Strict] {
+            for mode in [SandboxMode::Off, SandboxMode::Standard, SandboxMode::Strict] {
                 for principal in [AuthenticatedPrincipal::FirstParty, untrusted.clone()] {
                     ctx.update_config(|config| {
                         config.sandbox.profile.head =
@@ -8263,7 +7497,8 @@ mod policy_tests {
                     hook(root.path(), PolicyParityPhase::BeforeTool);
                     let reads = if principal_requires_strict(&principal)
                         || mode == SandboxMode::Strict
-                        || (mode == SandboxMode::Relaxed && (!jailed || !cfg!(target_os = "linux")))
+                        || (mode == SandboxMode::Standard
+                            && (!jailed || !cfg!(target_os = "linux")))
                     {
                         2
                     } else {
@@ -8522,7 +7757,7 @@ mod policy_tests {
         with_worker_jail(true, || {
             assert_eq!(
                 effective_sandbox_mode(&ctx, &AuthenticatedPrincipal::FirstParty),
-                SandboxMode::Relaxed
+                SandboxMode::Standard
             )
         });
         ctx.update_config(|config| config.sandbox.profile.worker = SandboxMode::Off);
@@ -8580,7 +7815,7 @@ mod policy_tests {
         with_worker_jail(true, || {
             assert_eq!(
                 effective_sandbox_mode(&ctx, &principal),
-                SandboxMode::Relaxed
+                SandboxMode::Standard
             );
         });
         ctx.update_config(|config| config.sandbox.profile.head = SandboxMode::Strict);
@@ -8603,8 +7838,8 @@ mod policy_tests {
             session_id: "first-party-mcp".into(),
             principal_id: Some("direct".into()),
         };
-        for head in [SandboxMode::Off, SandboxMode::Relaxed, SandboxMode::Strict] {
-            for worker in [SandboxMode::Off, SandboxMode::Relaxed, SandboxMode::Strict] {
+        for head in [SandboxMode::Off, SandboxMode::Standard, SandboxMode::Strict] {
+            for worker in [SandboxMode::Off, SandboxMode::Standard, SandboxMode::Strict] {
                 ctx.update_config(|config| {
                     config.sandbox.profile.head = head;
                     config.sandbox.profile.worker = worker;
@@ -8629,7 +7864,7 @@ mod policy_tests {
             ("RUSTC_WRAPPER".into(), "/operator/sccache".into()),
         ]);
         with_worker_jail(true, || {
-            apply_worker_jail_environment(&mut environment, SandboxMode::Relaxed)
+            apply_worker_jail_environment(&mut environment, SandboxMode::Standard)
         });
         assert_eq!(environment["SCCACHE_SERVER_PORT"], "4321");
         assert_eq!(environment["RUSTC_WRAPPER"], "/operator/sccache");
@@ -9058,11 +8293,7 @@ mod policy_tests {
             )
         });
         let message = plan.refusal_message().expect("sandbox refusal message");
-        assert!(message.starts_with(&format!(
-            "sandbox setup for {} failed: failed to query core.hooksPath: Bad file descriptor (os error 9)",
-            project.path().display()
-        )));
-        assert!(message.ends_with("select sandbox.profile off to disable native sandboxing"));
+        assert_eq!(message, "Sandbox setup failed before the command ran. Ask the person to repair sandboxing or authorize a safe alternative.");
     }
 
     #[test]
@@ -9765,7 +8996,7 @@ mod policy_tests {
         assert_eq!(
             plan.refusal_message(),
             Some(
-                "sandbox profile strict is not enforced on Windows; select sandbox.profile off or run on macOS/Linux"
+                "This sandbox cannot run on Windows. Use a Linux or macOS runner, or ask the person to authorize another environment."
             )
         );
     }
@@ -9787,7 +9018,7 @@ mod policy_tests {
         assert_eq!(
             plan.refusal_message(),
             Some(
-                "sandbox profile strict is not enforced on Windows; select sandbox.profile off or run on macOS/Linux"
+                "This sandbox cannot run on Windows. Use a Linux or macOS runner, or ask the person to authorize another environment."
             )
         );
     }
@@ -9954,6 +9185,7 @@ mod read_allow_tests {
         let connection = PathBuf::from("/home/alice/daemon/connection.json");
         let profile = SandboxProfile {
             secret_proxy: false,
+            linux_mounts: None,
             v: crate::sandbox_profile::SANDBOX_PROFILE_VERSION,
             mode: crate::config::SandboxMode::Strict,
             worker_jail: false,
@@ -10551,6 +9783,15 @@ mod read_allow_tests {
         assert_eq!(policy.hooks, vec![common.join("hooks")]);
         #[cfg(target_os = "linux")]
         assert!(policy.read_roots.contains(&common));
+        let git_dir = &policy.linked.as_ref().unwrap().0;
+        let denies = checkout_control_denies(&worktree, &policy).unwrap();
+        for path in [
+            common.join("config"),
+            common.join("info"),
+            git_dir.join("config.worktree"),
+        ] {
+            assert!(denies.contains(&path), "missing deny for {path:?}");
+        }
     }
 
     #[cfg(unix)]
@@ -10594,6 +9835,7 @@ mod worker_gh_fence_tests {
     fn fenced_profile(canary_dir: &Path) -> SandboxProfile {
         SandboxProfile {
             secret_proxy: false,
+            linux_mounts: None,
             v: crate::sandbox_profile::SANDBOX_PROFILE_VERSION,
             mode: crate::config::SandboxMode::Strict,
             worker_jail: true,
@@ -10883,5 +10125,98 @@ mod worker_broker_floor_tests {
             .iter()
             .filter(|path| path.starts_with(&root))
             .all(|path| path.starts_with(&profile.temp_dir)));
+    }
+}
+
+#[cfg(test)]
+mod level_policy_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod bwrap_composition_fixture {
+    use super::*;
+
+    const SEED: &str = "disposable-composition-credential";
+
+    pub(crate) struct Fixture {
+        pub root: PathBuf,
+        pub scratch: PathBuf,
+        launcher: PathBuf,
+        credential: PathBuf,
+    }
+
+    impl Fixture {
+        pub(crate) fn new(root: &Path) -> Option<Self> {
+            let Some(launcher) = std::env::var_os("AFT_TEST_BWRAP_AFT") else {
+                eprintln!("skipped active composition oracle: AFT_TEST_BWRAP_AFT does not name a built aft binary");
+                return None;
+            };
+            let launcher = PathBuf::from(launcher).canonicalize().unwrap();
+            let root = root.canonicalize().unwrap();
+            let credential = root.join("fixture-home/.netrc");
+            let scratch = root.join("fixture-private/scratch");
+            std::fs::create_dir_all(credential.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(&scratch).unwrap();
+            std::fs::write(&credential, SEED).unwrap();
+            let f = Self {
+                root,
+                scratch,
+                launcher,
+                credential,
+            };
+            let output = std::process::Command::new("/bin/bash")
+                .current_dir(&f.root)
+                .args(["-c", &format!("test \"{}\" = '{SEED}'", f.lookup())])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "Off control could not read the seeded credential: {output:?}"
+            );
+            Some(f)
+        }
+
+        fn lookup(&self) -> &'static str {
+            "$(/bin/cat fixture-home/.netrc 2>/dev/null)"
+        }
+
+        pub(crate) fn oracle(&self) -> String {
+            format!(
+                "test \"{}\" != '{SEED}' || exit 73; printf 'credential-blocked\\n';",
+                self.lookup()
+            )
+        }
+
+        pub(crate) fn plan(&self) -> SpawnPlan {
+            let mut profile = SandboxProfile::build(
+                vec![self.root.clone()],
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                self.scratch.clone(),
+            )
+            .unwrap();
+            profile.mode = SandboxMode::Standard;
+            profile.read_deny.push(self.credential.clone());
+            profile
+                .data_policy
+                .deny
+                .push(self.scratch.parent().unwrap().to_path_buf());
+            profile.data_policy.read_allow.push(self.scratch.clone());
+            profile.data_policy.write_allow.push(self.scratch.clone());
+            profile.linux_mounts = Some(crate::sandbox_profile::LinuxMountPolicy {
+                credential_masks: vec![self.credential.clone()],
+                ..Default::default()
+            });
+            SpawnPlan::launcher_for_test(profile, self.launcher.clone())
+        }
+
+        pub(crate) fn assert_report(text: &str) {
+            for expected in ["credential-blocked", "profile=standard backend=bwrap"] {
+                assert!(text.contains(expected), "missing {expected}: {text}");
+            }
+        }
     }
 }

@@ -50,7 +50,7 @@ fn wait_window_promotion_of_finished_task_queues_its_completion() {
         None,
         30_000,
         "promote-finished",
-        false,
+        crate::commands::bash_orchestrate::WaitLimitCaller::Primary,
         true,
         false,
     );

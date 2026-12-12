@@ -125,7 +125,20 @@ struct Publication {
 }
 #[cfg(test)]
 thread_local! { static TEST_SINK: RefCell<Option<Vec<Publication>>> = const { RefCell::new(None) }; }
+#[cfg(all(test, unix))]
+mod routed_test_sink;
+#[cfg(all(test, unix))]
+pub(in crate::subc) use routed_test_sink::RoutedTestSink;
+
 pub(crate) fn enabled() -> bool {
+    #[cfg(all(test, unix))]
+    if routed_test_sink::active() {
+        return true;
+    }
+    writer_enabled()
+}
+
+fn writer_enabled() -> bool {
     #[cfg(test)]
     if TEST_SINK.with(|sink| sink.borrow().is_some()) {
         return true;
@@ -193,7 +206,10 @@ fn register_in(
         count(RegisterNoCallKey);
         return;
     }
-    if !enabled() {
+    let enabled = writer_enabled();
+    #[cfg(all(test, unix))]
+    let enabled = enabled || routed_test_sink::contains(&key(ledger_key));
+    if !enabled {
         count(RegisterDisabled);
         if display_switch().is_err() {
             count(RegisterOptOut);
@@ -630,6 +646,13 @@ fn emit_batch(capture: &Capture, mut snapshots: Vec<(DisplayKind, Value)>) -> bo
     if snapshots.is_empty() {
         return false;
     }
+    #[cfg(all(test, unix))]
+    if routed_test_sink::publish(&capture.capture_key, &snapshots) {
+        for _ in &snapshots {
+            count(Emitted);
+        }
+        return true;
+    }
     #[cfg(test)]
     if TEST_SINK.with(|sink| {
         if let Some(sink) = sink.borrow_mut().as_mut() {
@@ -977,20 +1000,16 @@ async fn send_loop(connection_file: PathBuf, mut receiver: tokio::sync::mpsc::Re
         }
         let mut retry = true;
         if let Some(client) = consumer.as_ref() {
-            // Resolution includes warming modules and refuses ambiguity. Resolve
+            // Running display providers may still be warming. Resolve
             // again for every attempt, even when a prior route was usable.
             let module_id = match client.catalog_list().await {
                 Ok(catalog) => {
                     let display = declared_display(&catalog.modules);
                     if display.is_none() {
-                        let present = catalog.modules.iter().any(|module| {
-                            module.capabilities.as_ref().is_some_and(|caps| {
-                                caps.provides.iter().any(|capability| {
-                                    capability
-                                        == cortexkit_role_tool_display::TOOL_DISPLAY_CAPABILITY
-                                })
-                            })
-                        });
+                        let present =
+                            crate::late_result_bus::display::display_claimants(&catalog.modules)
+                                .next()
+                                .is_some();
                         count(if present {
                             WriterAmbiguousDisplay
                         } else {
@@ -1223,12 +1242,12 @@ fn bash_reply_in(registry: &Captures, display: &mut TaskDisplay, body: BashBodie
     };
     capture.began.get_or_insert_with(Instant::now);
     end_person_wait(&mut capture);
-    if capture.bash.is_none() {
+    if capture.bash.is_none() || (deferred && !capture.deferred) {
         capture.bash = Some(body);
     }
-    capture.deferred = deferred;
+    capture.deferred |= deferred;
     display.reply_produced = true;
-    display.deferred = deferred;
+    display.deferred = capture.deferred;
     display.held_ms = capture.held_ms;
     if let Some(began) = capture.began.take() {
         capture.processing_ms = capture

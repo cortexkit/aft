@@ -156,7 +156,19 @@ fn standalone_configure_replays_completed_task_before_queued_completion_drain() 
     assert!(aft.shutdown().success());
 }
 
-fn read_http_request(stream: &mut TcpStream) -> String {
+/// Reads one HTTP request from a fake embedding connection. Returns `None`
+/// when that client attempt went away before sending a well-formed request:
+/// a reset/aborted connection (the client legitimately gives up on an
+/// attempt when it times out and retries, which surfaces as
+/// `ConnectionReset`/`ConnectionAborted` here, e.g. Os 10054 on Windows),
+/// or a read timeout that produced no bytes. The caller skips such attempts
+/// and goes back to accepting the next connection; the test still fails if no
+/// well-formed request arrives within its own overall bound.
+fn read_http_request(stream: &mut TcpStream) -> Option<String> {
+    read_http_request_with_timeout(stream, Duration::from_secs(2))
+}
+
+fn read_http_request_with_timeout(stream: &mut TcpStream, timeout: Duration) -> Option<String> {
     // On macOS an accepted socket inherits O_NONBLOCK from a nonblocking
     // listener, so a read before the request arrives fails with WouldBlock
     // instead of waiting. Make the timeout below the only limit.
@@ -164,33 +176,61 @@ fn read_http_request(stream: &mut TcpStream) -> String {
         .set_nonblocking(false)
         .expect("make embedding stream blocking");
     stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
+        .set_read_timeout(Some(timeout))
         .expect("set embedding read timeout");
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
-        let count = stream.read(&mut chunk).expect("read embedding request");
-        if count == 0 {
-            break;
-        }
-        bytes.extend_from_slice(&chunk[..count]);
-        let Some(header_end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") else {
-            continue;
-        };
-        let headers = String::from_utf8_lossy(&bytes[..header_end]);
-        let content_length = headers
-            .lines()
-            .find_map(|line| {
-                line.to_ascii_lowercase()
-                    .strip_prefix("content-length:")
-                    .and_then(|value| value.trim().parse::<usize>().ok())
-            })
-            .unwrap_or(0);
-        if bytes.len() >= header_end + 4 + content_length {
-            break;
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                // Clean EOF before a complete request: the client went away
+                // (a complete request would have returned via the length
+                // check below).
+                return None;
+            }
+            Ok(count) => {
+                bytes.extend_from_slice(&chunk[..count]);
+                let Some(header_end) = bytes.windows(4).position(|window| window == b"\r\n\r\n")
+                else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&bytes[..header_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if bytes.len() >= header_end + 4 + content_length {
+                    break;
+                }
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ConnectionReset
+                    || error.kind() == std::io::ErrorKind::ConnectionAborted =>
+            {
+                // The client gave up on this attempt before the server read
+                // it; timeouts and retries make this legitimate.
+                return None;
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                if bytes.is_empty() {
+                    // Nothing arrived within the read timeout.
+                    return None;
+                }
+                // A partial request that stalled; keep waiting for the rest.
+                continue;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => panic!("read embedding request: {error}"),
         }
     }
-    String::from_utf8(bytes).expect("embedding request is utf-8")
+    Some(String::from_utf8(bytes).expect("embedding request is utf-8"))
 }
 
 fn write_embedding_response(stream: &mut TcpStream) {
@@ -221,7 +261,11 @@ fn start_embedding_server() -> (
         let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline {
             let (mut stream, _) = listener.accept().expect("accept embedding request");
-            let request = read_http_request(&mut stream);
+            let Some(request) = read_http_request(&mut stream) else {
+                // That client attempt went away before sending a request;
+                // wait for the retry within the deadline below.
+                continue;
+            };
             if request.contains(SEARCH_QUERY) {
                 query_started_tx
                     .send(())
@@ -242,6 +286,76 @@ fn start_embedding_server() -> (
         release_tx,
         handle,
     )
+}
+
+/// The dropped-connection path in `read_http_request`: a client that goes
+/// away (clean close/reset, or silence until the read timeout) must be
+/// skipped so the next connection is still served, instead of panicking the
+/// fake server thread.
+#[test]
+fn fake_embedding_server_skips_abandoned_attempts() {
+    use std::io::Read as _;
+
+    const TIMEOUT: Duration = Duration::from_millis(200);
+    const MARKER: &str = "fake-embedding-liveness-probe";
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind probe server");
+    let address = listener.local_addr().expect("probe server address");
+    let (done_tx, done_rx) = mpsc::channel::<(usize, String)>();
+    let server = thread::spawn(move || {
+        let mut skipped = 0;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let (mut stream, _) = listener.accept().expect("accept probe request");
+            match read_http_request_with_timeout(&mut stream, TIMEOUT) {
+                None => skipped += 1,
+                Some(request) => {
+                    write_embedding_response(&mut stream);
+                    let _ = done_tx.send((skipped, request));
+                    return;
+                }
+            }
+        }
+        panic!("well-formed probe request did not reach the fake server");
+    });
+
+    // Attempt one goes away without sending anything (clean close on the
+    // client; a reset/abort from a timed-out client lands on the same
+    // `None` path in the helper).
+    drop(TcpStream::connect(address).expect("probe connect-and-close"));
+    // Attempt two stays silent past the read timeout, then goes away.
+    let silent = TcpStream::connect(address).expect("probe silent connect");
+    thread::sleep(TIMEOUT + Duration::from_millis(300));
+    drop(silent);
+
+    // Attempt three is well-formed and must still be answered.
+    let body = format!(r#"{{"input":"{MARKER}"}}"#);
+    let mut good = TcpStream::connect(address).expect("probe good connect");
+    good.set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("probe read timeout");
+    write!(
+        good,
+        "POST /embeddings HTTP/1.1\r\nHost: {address}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .expect("probe write request");
+    let mut reply = String::new();
+    good.read_to_string(&mut reply)
+        .expect("probe read response");
+    assert!(
+        reply.starts_with("HTTP/1.1 200 OK"),
+        "probe request not answered: {reply:?}"
+    );
+
+    let (skipped, request) = done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("probe server result");
+    assert_eq!(skipped, 2, "abandoned attempts were not both skipped");
+    assert!(
+        request.contains(MARKER),
+        "server saw the wrong request: {request:?}"
+    );
+    server.join().expect("probe server joins");
 }
 
 #[test]
@@ -508,7 +622,7 @@ fn assert_read_answers_during_inspect_lsp_work(
     );
 }
 
-/// An inspect walks the project to decide which language servers apply. The
+/// An inspect walks its scope to decide which language servers apply. The
 /// walk used to run under the language-server manager lock, and the
 /// standalone loop takes that lock between requests (LSP event drains,
 /// configure maintenance, the status bar), so a read sent during the walk
@@ -527,6 +641,10 @@ fn standalone_read_answers_while_inspect_walks_for_language_servers() {
             "AFT_TEST_APPLICABILITY_WALK_DELAY_MS",
             std::ffi::OsStr::new(&delay_ms),
         ),
+        (
+            "AFT_TEST_APPLICABILITY_WALK_SCOPED_ONLY",
+            std::ffi::OsStr::new("1"),
+        ),
         ("AFT_TEST_APPLICABILITY_WALK_SIGNAL", signal.as_os_str()),
     ]);
     let configure = aft.send(&configure_without_indexes(&project));
@@ -540,7 +658,7 @@ fn standalone_read_answers_while_inspect_walks_for_language_servers() {
         &signal,
         "the applicability walk",
         "src/main.rs",
-        json!({"sections": ["diagnostics"]}),
+        json!({"sections": ["diagnostics"], "scope": "src"}),
     );
     assert!(aft.shutdown().success());
 }
@@ -577,6 +695,7 @@ fn standalone_read_answers_while_inspect_initializes_a_language_server() {
     let signal = temp_dir.path().join("initialize-started");
     let delay_ms = SLOW_LSP_WORK.as_millis().to_string();
     let mut aft = AftProcess::spawn_with_env(&[
+        ("PATH", bin_dir.as_os_str()),
         (
             "AFT_FAKE_LSP_INIT_DELAY_MS",
             std::ffi::OsStr::new(&delay_ms),
@@ -589,7 +708,6 @@ fn standalone_read_answers_while_inspect_initializes_a_language_server() {
             "command": "configure",
             "harness": "opencode",
             "project_root": project.display().to_string(),
-            "lsp_paths_extra": [bin_dir.display().to_string()],
             "config": user_config(json!({
                 "indexes": { "trigram": false, "semantic": false, "callgraph": false },
                 "inspect": {"diagnostics_timeout_ms": 30000},
@@ -694,7 +812,11 @@ fn standalone_control_replies_while_meaning_fill_holds_members() {
     let embedder = thread::spawn(move || loop {
         match listener.accept() {
             Ok((mut stream, _)) => {
-                read_http_request(&mut stream);
+                if read_http_request(&mut stream).is_none() {
+                    // That client attempt went away before sending a request;
+                    // go back to accepting the next connection.
+                    continue;
+                }
                 write_embedding_response(&mut stream);
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1281,9 +1403,13 @@ const WARMING_DIAGNOSTICS_BUDGET_MS: u64 = 10_000;
 /// The bound is that budget itself, so a loaded runner's slower reply still
 /// passes while a reply that waited the full budget fails.
 fn assert_returned_without_waiting_for_diagnostics(elapsed: Duration) {
+    assert_returned_within_budget(elapsed, WARMING_DIAGNOSTICS_BUDGET_MS);
+}
+
+fn assert_returned_within_budget(elapsed: Duration, budget_ms: u64) {
     assert!(
-        elapsed < Duration::from_millis(WARMING_DIAGNOSTICS_BUDGET_MS),
-        "inspect waited {elapsed:?}, as long as its {WARMING_DIAGNOSTICS_BUDGET_MS} ms diagnostics budget"
+        elapsed < Duration::from_millis(budget_ms),
+        "inspect waited {elapsed:?}, as long as its {budget_ms} ms diagnostics budget"
     );
 }
 
@@ -1379,19 +1505,33 @@ fn warming_rust_inspect_response(
             thread::sleep(Duration::from_millis(10));
         }
     }
-    let started = Instant::now();
-    let response = aft.send_with_timeout(
-        &json!({
-            "id": "partial-inspect", "command": "inspect", "scope": "crates"
-        })
-        .to_string(),
-        Duration::from_millis(diagnostics_timeout_ms) + Duration::from_secs(5),
-    );
-    eprintln!(
-        "partial inspect elapsed={:?} response={response:#}",
-        started.elapsed()
-    );
-    let elapsed = started.elapsed();
+    let response_timeout = Duration::from_millis(diagnostics_timeout_ms) + Duration::from_secs(5);
+    let check_watchdog = Instant::now() + Duration::from_secs(60);
+    let pause = Duration::from_millis(50);
+    let mut attempt = 0;
+    let (response, elapsed) = loop {
+        attempt += 1;
+        let started = Instant::now();
+        let response = aft.send_with_timeout(
+            &json!({
+                "id": format!("partial-inspect-{attempt}"), "command": "inspect", "scope": "crates"
+            })
+            .to_string(),
+            response_timeout,
+        );
+        let elapsed = started.elapsed();
+        eprintln!("partial inspect attempt={attempt} elapsed={elapsed:?} response={response:#}");
+        // The fake Cargo marker only says the child ran. Inspect must accept
+        // the check result before its counts can appear alongside warming LSP.
+        if rust_env.get("AFT_FAKE_CARGO_CHECK").is_none() || !warming_check_pending(&response) {
+            break (response, elapsed);
+        }
+        assert!(
+            check_watchdog.saturating_duration_since(Instant::now()) >= response_timeout + pause,
+            "inspect did not report the completed Cargo check: {response:#}"
+        );
+        thread::sleep(pause);
+    };
     if rust_env.get("AFT_FAKE_CARGO_CHECK").is_some() {
         assert_eq!(fs::read_to_string(check_marker).unwrap(), "checked\n");
     }
@@ -1399,33 +1539,114 @@ fn warming_rust_inspect_response(
     (response, elapsed)
 }
 
+fn warming_check_pending(response: &Value) -> bool {
+    if response["success"] != true || response["complete"] != false {
+        return false;
+    }
+    let Some(gaps) = response["gaps"].as_array() else {
+        return false;
+    };
+    // The request deadline can publish a fallback even if the Cargo child
+    // already ran. Once the files are counted, the fallback lists them as
+    // uncovered without attributing the gaps to a diagnostics producer.
+    let budget_gap = |gap: &Value| {
+        gap["kind"] == "analysis_incomplete"
+            && gap["reason"] == "analysis did not finish within its wait budget"
+    };
+    if gaps.iter().any(budget_gap)
+        && gaps.iter().all(|gap| {
+            budget_gap(gap)
+                || (gap["kind"] == "scope_inventory_pending"
+                    && gap["reason"] == "directory files not yet counted")
+                || (gap["kind"] == "uncovered_file"
+                    && gap["reason"]
+                        == "no diagnostics for the current file content arrived in time; retry aft_inspect"
+                    && gap.get("cause").is_none())
+        })
+    {
+        return true;
+    }
+
+    let check_pending = |gap: &Value| {
+        gap["kind"] == "checking_producer"
+            && gap["producer"] == "rust"
+            && matches!(
+                gap["reason"].as_str(),
+                Some("cargo check running for aft_inspect; retry" | "cargo check for aft_inspect completed, but Rust inputs could not be re-verified before the inspect deadline; retry aft_inspect")
+            )
+    };
+    gaps.iter().any(check_pending)
+        && gaps.iter().all(|gap| {
+            gap["categories"] == json!(["diagnostics"])
+                && (check_pending(gap)
+                    || (gap["kind"] == "uncovered_file"
+                        && gap["file"] == "crates/lib.rs"
+                        && gap["cause"]["producer"] == "rust"))
+        })
+}
+
+#[test]
+fn standalone_inspect_warming_retry_accepts_deadline_gaps_after_inventory() {
+    let budget = json!({
+        "kind": "analysis_incomplete",
+        "reason": "analysis did not finish within its wait budget",
+        "categories": ["diagnostics"]
+    });
+    let uncovered = json!({
+        "kind": "uncovered_file",
+        "file": "crates/lib.rs",
+        "reason": "no diagnostics for the current file content arrived in time; retry aft_inspect",
+        "categories": ["diagnostics"]
+    });
+    let mut response = json!({"success": true, "complete": false, "gaps": [budget, uncovered]});
+    assert!(warming_check_pending(&response), "{response:#}");
+
+    for (field, value) in [
+        ("kind", json!("failed_producer")),
+        ("reason", json!("workspace analysis is warming")),
+        ("cause", json!({"producer": "rust"})),
+    ] {
+        let mut unrelated = response.clone();
+        unrelated["gaps"][1][field] = value;
+        assert!(!warming_check_pending(&unrelated), "{unrelated:#}");
+    }
+    response["gaps"].as_array_mut().unwrap().remove(0);
+    assert!(!warming_check_pending(&response), "{response:#}");
+}
+
 #[test]
 fn standalone_inspect_preserves_partial_results_when_rust_keeps_indexing() {
     // Without Cargo.toml, an analyzer still indexing cannot confirm complete diagnostics.
-    let (response, elapsed) =
-        warming_rust_inspect_response(false, WARMING_DIAGNOSTICS_BUDGET_MS, json!({}));
+    // Use the full 20-second inspect request budget so startup and response
+    // assembly have room on either side of the analyzer's quiescence wait.
+    let (response, elapsed) = warming_rust_inspect_response(false, 20_000, json!({}));
     assert_eq!(response["success"], true, "{response:#}");
     assert_eq!(response["complete"], false);
     assert!(
         !response.to_string().contains("\"producer\":\"typescript\""),
         "{response:#}"
     );
-    assert!(response["text"]
-        .as_str()
-        .unwrap()
-        .contains("still indexing after"));
+    assert!(
+        response["gaps"].as_array().unwrap().iter().any(|gap| {
+            gap["producer"] == "rust"
+                && gap["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("still indexing after"))
+        }),
+        "{response:#}"
+    );
     assert!(response["summary"]["diagnostics"]["errors"].is_null());
+    let text = response["text"].as_str().unwrap();
     // A scoped inspect no longer writes its scoped counts into the project
     // status bar, so on a fresh project with nothing known project-wide the
     // bar may be absent. When it is shown, diagnostics must read as unknown,
     // never as a made-up numeric error count.
-    let text = response["text"].as_str().unwrap();
     assert!(
         !text.contains("[AFT ") || text.contains("[AFT E? W?"),
         "{response:#}"
     );
     assert!(!text.contains("[AFT E0"), "{response:#}");
-    assert_returned_without_waiting_for_diagnostics(elapsed);
+    assert_returned_within_budget(elapsed, 20_000);
 }
 
 #[test]
@@ -1462,8 +1683,23 @@ fn assert_completed_check_with_warming_analyzer(response: &Value) {
     );
     let text = response["text"].as_str().unwrap();
     assert!(text.starts_with("PARTIAL"), "{text}");
-    assert!(text.contains("workspace analysis is warming"), "{text}");
-    assert!(text.contains("from the last completed check"), "{text}");
+    assert!(
+        text.contains("- Rust errors: 1 file; the checker is still starting. Retry in about"),
+        "{text}"
+    );
+    let notes = diagnostics["notes"].as_array().unwrap();
+    for expected in [
+        "workspace analysis is warming",
+        "from the last completed check",
+    ] {
+        assert!(
+            notes
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|note| note.contains(expected)),
+            "{response:#}"
+        );
+    }
 }
 
 #[cfg(unix)]

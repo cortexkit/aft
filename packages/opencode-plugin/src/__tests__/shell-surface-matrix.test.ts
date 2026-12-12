@@ -1,15 +1,16 @@
 /**
  * The shell tool surface shown to a model must match the features that are on.
  *
- * Every parameter, companion tool and description sentence of the shell family
- * depends on one setting: `compressed` on `bash.compress`; `wait`,
- * `background`, the PTY parameters and the companion tools (`bash_status`,
- * `bash_watch`, `bash_write`, `bash_kill`) on `bash.background`; `sandbox` on
- * `sandbox.profile.head`. A model shown an option that does nothing, or a tool whose
- * description points at a parameter it cannot pass, wastes calls on it. This
- * file walks every combination of the three settings through the production
- * registration path of both plugins and checks the schema keys, the registered
- * names, and that no description or workflow hint names something absent.
+ * Without a daemon connection, most parameters, companion tools and description
+ * sentences depend on one setting:
+ * `compressed` on `bash.compress`; `wait`, `background`, the pseudo-terminal
+ * (PTY) parameters and the companion tools (`bash_status`, `bash_watch`,
+ * `bash_write`, `bash_kill`) on `bash.background`; and `sandbox` on
+ * `sandbox.profile.head`. `escape_sandbox` also needs a daemon connection.
+ * Advertising a no-op option or naming a missing parameter wastes calls. This
+ * file walks every combination of the three settings through both plugins'
+ * production registration paths.
+ * It checks the schemas, registered names, descriptions, and workflow hints.
  */
 import { describe, expect, test } from "bun:test";
 import type {
@@ -45,11 +46,12 @@ function label(combo: Combo): string {
   return `compress=${combo.compress ? "on" : "off"} background=${combo.background ? "on" : "off"} sandbox=${combo.sandbox ? "on" : "off"}`;
 }
 
-function configFor(combo: Combo): Record<string, unknown> {
+function configFor(combo: Combo, daemon = false): Record<string, unknown> {
   return {
     disabled_tools: [],
     bash: { compress: combo.compress, background: combo.background },
     ...(combo.sandbox ? { sandbox: { profile: { head: "strict" } } } : {}),
+    ...(daemon ? { subc: { connection_file: "/run/subc-connection.json" } } : {}),
   };
 }
 
@@ -57,7 +59,7 @@ function expectedBashKeys(combo: Combo): string[] {
   const keys = ["command", "timeout", "workdir", "description"];
   if (combo.background) keys.push("wait", "background", "pty", "ptyRows", "ptyCols");
   if (combo.compress) keys.push("compressed");
-  if (combo.sandbox) keys.push("sandbox");
+  if (combo.sandbox && process.platform !== "win32") keys.push("sandbox");
   return keys.sort();
 }
 
@@ -77,7 +79,6 @@ function forbiddenPatterns(combo: Combo): Array<{ what: string; pattern: RegExp 
       { what: "wait detachment", pattern: /detach/i },
     );
   }
-  if (!combo.sandbox) forbidden.push({ what: "sandbox", pattern: /\bsandbox/i });
   return forbidden;
 }
 
@@ -141,8 +142,8 @@ function stubContext(config: Record<string, unknown>): OpenCodeContext & PiConte
   return { pool, config, storageDir: "/tmp/aft-shell-surface-matrix" } as never;
 }
 
-function openCodeSurface(combo: Combo) {
-  const config = configFor(combo);
+function openCodeSurface(combo: Combo, daemon = false) {
+  const config = configFor(combo, daemon);
   const tools = buildOpenCodeToolMap(
     stubContext(config) as OpenCodeContext,
     config as OpenCodeConfig,
@@ -223,6 +224,27 @@ function capturePi(
   }
   const hints = handlers[0]?.({ systemPrompt: "" }).systemPrompt ?? "";
   return { tools, hints };
+}
+
+for (const plugin of ["OpenCode", "Pi"] as const) {
+  test(`${plugin} Windows head omits both sandbox escape arguments`, () => {
+    const platform = process.platform;
+    Object.defineProperty(process, "platform", { value: "win32" });
+    try {
+      const combo = { background: true, compress: true, sandbox: true };
+      const piBash = () =>
+        capturePi(configFor(combo, true)).tools.get("bash")?.parameters as {
+          properties?: Record<string, unknown>;
+        };
+      const args =
+        plugin === "OpenCode" ? openCodeSurface(combo, true).tools.bash?.args : piBash().properties;
+      expect(args).toBeDefined();
+      expect(args?.sandbox).toBeUndefined();
+      expect(args?.escape_sandbox).toBeUndefined();
+    } finally {
+      Object.defineProperty(process, "platform", { value: platform });
+    }
+  });
 }
 
 describe("Pi shell surface follows bash.compress, bash.background and sandbox.profile.head", () => {

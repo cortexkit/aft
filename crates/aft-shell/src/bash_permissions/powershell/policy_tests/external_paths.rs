@@ -32,6 +32,7 @@ fn powershell_asks(
         windows_launch_syntax(&[shell]),
         ExecutableNames::WINDOWS,
         None,
+        false,
     )
 }
 

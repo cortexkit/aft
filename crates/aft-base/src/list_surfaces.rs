@@ -432,7 +432,7 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
         reasons: &[ReasonEntry {
             reason: Reason::Cap,
             kind: ReasonKind::Selecting,
-            predicate_name: "details_for, attach_diagnostics_page, generated_details_for, test_only_details_for, uncovered_files_details_for, topk_limiting, write_skipped_files, filter_payload_for_scope, SKIPPED_FILES_LIMIT, attach_complexity_size_skips",
+            predicate_name: "attach_findings_page, attach_diagnostics_page, generated_details_for, test_only_details_for, uncovered_files_details_for, topk_limiting, write_skipped_files, filter_payload_for_scope, SKIPPED_FILES_LIMIT, attach_complexity_size_skips",
         }],
     },
     SurfaceEntry {
@@ -963,13 +963,13 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "aft_zoom displays at most 15 file-local call references per annotation section and counts omitted references with +N more; all annotation entries remain in the structured response",
     },
     ExclusionEntry {
-        file: "bash_background/registry.rs",
+        file: "bash_background/registry/task_index.rs",
         enclosing_item: "format_background_slot_refusal",
         location_or_primitive: "SLOT_REFUSAL_MAX_ROWS / SLOT_REFUSAL_COMMAND_CHARS .take()",
         reason: "a background-launch error previews at most eight of the caller's slot holders, counts omitted own holders and other sessions' holders, and shortens command labels with an ellipsis; this is actionable refusal context, not a paginated task-result list",
     },
     ExclusionEntry {
-        file: "bash_background/registry.rs",
+        file: "bash_background/registry/kill.rs",
         enclosing_item: "kill_survivors_line",
         location_or_primitive: "KILL_SURVIVORS_NAMED .take()",
         reason: "the one-line kill-survivor notice names the first three surviving processes and counts the rest with +N more; every listed survivor stays in the structured live_descendants field",
@@ -1035,7 +1035,7 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "per-root status wire scheduling budget; remaining route deliveries retain the latest state and resume on later turns without omitting recipients",
     },
     ExclusionEntry {
-        file: "bash_background/registry.rs",
+        file: "bash_background/registry/garbage_collection.rs",
         enclosing_item: "cleanup_finished_at_with, gc_harness_stores",
         location_or_primitive: "GC_ENTRY_BUDGET maintenance queue and namespace iterator",
         reason: "internal housekeeping advances bounded round-robin queues and resumable directory iterators; retained work is revisited on later passes, not truncated from an agent-visible list",
@@ -1215,7 +1215,7 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "startup value migration bounds source rows before copying and skips an oversized batch atomically; fallback reads select one authoritative row by identical key and deterministic recency, not an agent result list; originals remain available for rollback",
     },
     ExclusionEntry {
-        file: "bash_background/registry.rs",
+        file: "bash_background/registry/task_records.rs",
         enclosing_item: "try_scope_background_tasks",
         location_or_primitive: "remaining iterator budget",
         reason: "scope.background_tasks shares its bounded scan budget with saved records and returns complete false on exhaustion, never a complete empty done-gate snapshot",
@@ -1532,7 +1532,7 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "bash live-tail (bash_status polling) output is shown raw by design and carries no truncation envelope",
     },
     ExclusionEntry {
-        file: "bash_background/registry.rs",
+        file: "bash_background/registry/artifact_access.rs",
         enclosing_item: "read_artifact_page",
         location_or_primitive: "ARTIFACT_PAGE_BYTES",
         reason: "raw artifact transport is paged in bytes, not output lines or list records; callers continue at the actual returned byte offset and has_more discloses a captured backlog rather than claiming exhaustion",
@@ -1608,6 +1608,18 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         enclosing_item: "suggest_close_symbols",
         location_or_primitive: "commands::zoom::resolve_zoom_symbol candidate suggestion",
         reason: "did-you-mean candidate suggestion trimming for invalid symbol error messages",
+    },
+    ExclusionEntry {
+        file: "commands/zoom/definition_hint.rs",
+        enclosing_item: "hint_before",
+        location_or_primitive: "MAX_ZOOM_SYMBOL_SUGGESTIONS definition preview",
+        reason: "previews possible targets in a symbol-not-found error, which already gives the count of all readable definitions",
+    },
+    ExclusionEntry {
+        file: "commands/zoom/definition_hint.rs",
+        enclosing_item: "hint_before",
+        location_or_primitive: "MAX_DEFINITION_FILES",
+        reason: "admission limit on a speculative name lookup; a broad lookup produces no suggestion, not a truncated result list",
     },
     ExclusionEntry {
         file: "commands/grep.rs",
@@ -1750,13 +1762,37 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         file: "commands/inspect.rs",
         enclosing_item: "partial_reason_from_parts",
         location_or_primitive: "commands::inspect::MAX_INSPECT_HEADER_PARTS",
-        reason: "the PARTIAL status line shows every explicitly requested cause first, then previews unrequested causes up to MAX_INSPECT_HEADER_PARTS total parts and says `+N more`; every scanner reason stays in the body and the structured gaps, diagnostic overflow reasons are rendered in the body, and the cap never changes `complete`",
+        reason: "the structured partial_reason field previews causes; all detailed causes remain in structured gaps and the cap never changes completeness",
     },
     ExclusionEntry {
         file: "commands/inspect/gap_render.rs",
         enclosing_item: "incomplete_analysis_reason_with_files",
         location_or_primitive: "commands::inspect::MAX_PARSE_FAILURE_FILES",
         reason: "an incomplete-analysis explanation previews five parse-failure paths with their parse reasons and says `+N more`; this is a coverage gap, not a findings page. The full failure count and structured parse_errors stay visible and scope can narrow the affected files; the preview never changes completeness",
+    },
+    ExclusionEntry {
+        file: "commands/inspect/reply.rs",
+        enclosing_item: "render_default_diagnostics",
+        location_or_primitive: "default preview of ten errors and five warnings",
+        reason: "summary prose previews errors and warnings and counts the remaining rows; the diagnostics section uses the existing pageable detail surface",
+    },
+    ExclusionEntry {
+        file: "commands/inspect/text_gaps.rs",
+        enclosing_item: "gap, unsupported_languages, push_file_gap",
+        location_or_primitive: "two oversized paths, three unsupported languages, MAX_PARSE_FAILURE_FILES",
+        reason: "coverage prose previews the paths or languages and reports the number omitted; the structured gaps are not cut by these previews",
+    },
+    ExclusionEntry {
+        file: "commands/inspect/text_gaps.rs",
+        enclosing_item: "root_gap",
+        location_or_primitive: "walk_truncated",
+        reason: "identifies a structured scope-coverage reason for display after the walk; no files or results are cut here",
+    },
+    ExclusionEntry {
+        file: "commands/inspect/text_gaps/diagnostics.rs",
+        enclosing_item: "classify",
+        location_or_primitive: "walk_truncated",
+        reason: "identifies a structured diagnostics-coverage reason for display after the walk; no files or results are cut here",
     },
     ExclusionEntry {
         file: "bounded_io.rs",

@@ -1,5 +1,6 @@
 /// <reference path="../bun-test.d.ts" />
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
@@ -24,6 +25,45 @@ const REMOTE_GUIDANCE =
 const PLACEHOLDER = JSON.stringify({ type: "object" });
 
 describe("subc tool schemas artifact", () => {
+  test("runner schema checksums match the published bytes on every host OS", () => {
+    const checksum = (data: string) => createHash("sha256").update(data).digest("hex");
+    const expected = [ARTIFACT_PATH, PRESETS_PATH, REMOTE_PATH].map((file) =>
+      checksum(fs.readFileSync(file, "utf8")),
+    );
+    const platform = process.platform;
+    try {
+      for (const host of ["linux", "darwin", "win32"]) {
+        Object.defineProperty(process, "platform", { value: host });
+        const fresh = [
+          buildSubcToolSchemasJson(),
+          buildSubcToolPresetsJson(),
+          buildSubcRemoteToolSchemasJson(),
+        ];
+        expect(fresh.map(checksum), host).toEqual(expected);
+      }
+    } finally {
+      Object.defineProperty(process, "platform", { value: platform });
+    }
+  });
+
+  test("bash alone offers the optional escape reason in every shell schema", () => {
+    const schemas = [
+      buildSubcToolSchemas(),
+      buildSubcToolSchemas(true),
+      buildSubcToolPresets().worker,
+    ];
+    for (const schema of schemas) {
+      const bash = schema.bash as {
+        properties?: Record<string, unknown>;
+        required?: string[];
+      };
+      const powershell = schema.powershell as { properties?: Record<string, unknown> };
+      expect(bash.properties?.escape_sandbox).toMatchObject({ type: "string" });
+      expect(bash.required ?? []).not.toContain("escape_sandbox");
+      expect(powershell.properties?.escape_sandbox).toBeUndefined();
+    }
+  });
+
   test("default schemas omit the remote parameter and guidance", () => {
     const schemas = [
       ...Object.values(buildSubcToolSchemas()),
@@ -69,7 +109,7 @@ describe("subc tool schemas artifact", () => {
     expect(buildSubcToolPresetsJson()).toBe(fs.readFileSync(PRESETS_PATH, "utf8"));
   });
 
-  test("worker preset texts never promise a wake-up or tell the worker to end its turn", () => {
+  test("runner watch wording describes completion delivery and role-specific durations", () => {
     const presets = JSON.parse(fs.readFileSync(PRESETS_PATH, "utf8")) as Record<
       string,
       Record<string, Record<string, unknown>>
@@ -81,12 +121,26 @@ describe("subc tool schemas artifact", () => {
       "powershell",
     ]);
     for (const [tool, schema] of Object.entries(presets.worker)) {
+      if (tool === "bash_watch") continue;
       const text = JSON.stringify(schema).toLowerCase();
       for (const phrase of ["completion reminder", "end the turn", "end your turn", "remind you"]) {
         expect(text.includes(phrase), `${tool}: ${phrase}`).toBe(false);
       }
     }
-    expect(presets.worker.bash_watch.description as string).toContain("never wakes you");
+    expect(presets.worker.bash_watch.description).toBe(
+      "Wait for a background bash task to exit or print a pattern; a remote job ID works too. Leave out timeoutMs: the watch waits as long as it can, then says the task is still running. When a background task ends, its result reaches you even if you have ended your turn, so you can also end your turn and let it wake you. Don't report a result before the task finishes, and never loop bash_status to wait.",
+    );
+    expect(presets.head.bash_watch.description).toStartWith(
+      "Watch a background bash task; a remote job ID works too. Use a synchronous watch for a short remaining wait. If it returns while the task is still running, do other work or let the completion notice bring the result; don't poll status.",
+    );
+    expect(presets.worker.bash_watch.properties).toHaveProperty(
+      "timeoutMs.description",
+      "Optional, in milliseconds. Leave it out unless you want the watch to return sooner.",
+    );
+    expect(presets.head.bash_watch.properties).toHaveProperty(
+      "timeoutMs.description",
+      "Optional duration in milliseconds for a synchronous watch. Omit it for the normal short wait. If the watch returns while the task is still running, do remaining independent work or wait for the completion notice.",
+    );
   });
 
   test("all bare names present with object schemas", () => {

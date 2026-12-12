@@ -1,6 +1,6 @@
 [package]
 name = "aft-shell"
-version = "0.71.0"
+version = "0.73.1"
 edition = "2021"
 description = "Shell execution and background tasks for Agent Foundational Toolkit"
 license = "MIT"
@@ -22,27 +22,27 @@ test-timing-hooks = ["aft-base/test-timing-hooks", "aft-db/test-timing-hooks", "
 test-hooks = ["aft-base/test-hooks", "aft-base/test-support", "aft-db/test-hooks", "aft-db/test-support", "aft-edit/test-hooks", "aft-edit/test-support", "aft-github/test-hooks", "aft-github/test-support", "aft-index/test-hooks", "aft-index/test-support", "aft-inspect/test-hooks", "aft-inspect/test-support", "aft-parse/test-hooks", "aft-parse/test-support"]
 
 [dependencies]
-aft-base = { path = "../aft-base", version = "0.71.0" }
-aft-db = { path = "../aft-db", version = "0.71.0" }
-aft-edit = { path = "../aft-edit", version = "0.71.0" }
-aft-github = { path = "../aft-github", version = "0.71.0" }
-aft-index = { path = "../aft-index", version = "0.71.0" }
-aft-parse = { path = "../aft-parse", version = "0.71.0" }
-aft-store = { path = "../aft-store", version = "0.71.0" }
-aft-tokenizer = { path = "../aft-tokenizer", version = "0.71.0" }
-secret-rules = { path = "../secret-rules", version = "0.71.0", package = "aft-secret-rules" }
+aft-base = { path = "../aft-base", version = "0.73.1" }
+aft-db = { path = "../aft-db", version = "0.73.1" }
+aft-edit = { path = "../aft-edit", version = "0.73.1" }
+aft-github = { path = "../aft-github", version = "0.73.1" }
+aft-index = { path = "../aft-index", version = "0.73.1" }
+aft-parse = { path = "../aft-parse", version = "0.73.1" }
+aft-store = { path = "../aft-store", version = "0.73.1" }
+aft-tokenizer = { path = "../aft-tokenizer", version = "0.73.1" }
+secret-rules = { path = "../secret-rules", version = "0.73.1", package = "aft-secret-rules" }
 async-nats = { version = "0.50", default-features = false, features = ["jetstream", "ring"] }
 base64 = "0.22"
 blake3 = "1"
 bytes = "1"
-cortexkit-bus-client = "=0.5.1"
+cortexkit-bus-client = "=0.5.4"
 cortexkit-bus-naming = "=0.4.6"
 cortexkit-exec-remote-types = "=0.2.24"
 cortexkit-worktree-include = "=0.1.0"
 cortexkit-role-agent-orchestrator = "=0.2.0"
 cortexkit-role-llm-runner = "=0.10.9"
-cortexkit-role-tool-display = "=0.1.16"
-cortexkit-role-tool-provider = "=0.15.27"
+cortexkit-role-tool-display = "=0.1.17"
+cortexkit-role-tool-provider = "=0.15.33"
 crossbeam-channel = "0.5"
 filetime = { version = "0.2.29", optional = true }
 getrandom = "0.3"
@@ -64,15 +64,15 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = { version = "0.10", features = ["compress"] }
 similar = "2"
-subc-client-rs = ">=0.47.3, <0.48"
-subc-os = { version = "=0.1.61", features = ["tokio"] }
-subc-protocol = "=0.39.3"
-subc-transport = "=0.19.0"
+subc-client-rs = ">=0.49.1, <0.50"
+subc-os = { version = "=0.1.63", features = ["tokio"] }
+subc-protocol = "=0.40.0"
+subc-transport = "=0.20.0"
 tempfile = { version = "3.27.0", optional = true }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
 tokio-util = { version = "0.7", features = ["io"] }
 toml = { version = "0.8", default-features = false, features = ["parse"] }
-tree-sitter = "=0.26.7"
+tree-sitter = "=0.26.13"
 tree-sitter-bash = "0.25"
 tree-sitter-javascript = "0.25"
 tree-sitter-python = "0.25"
@@ -81,7 +81,7 @@ which = "7"
 zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
-aft-inspect = { path = "../aft-inspect", version = "0.71.0" }
+aft-inspect = { path = "../aft-inspect", version = "0.73.1" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
@@ -97,10 +97,10 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 futures-util = "0.3"
-aft-base = { path = "../aft-base", version = "0.71.0", features = ["test-support"] }
-aft-db = { path = "../aft-db", version = "0.71.0", features = ["test-support"] }
-aft-github = { path = "../aft-github", version = "0.71.0", features = ["test-support"] }
-cortexkit-role-tool-provider = { version = "=0.15.27", features = ["test-vectors"] }
+aft-base = { path = "../aft-base", version = "0.73.1", features = ["test-support"] }
+aft-db = { path = "../aft-db", version = "0.73.1", features = ["test-support"] }
+aft-github = { path = "../aft-github", version = "0.73.1", features = ["test-support"] }
+cortexkit-role-tool-provider = { version = "=0.15.33", features = ["test-vectors"] }
 cortexkit-test-support = "=0.1.14"
 filetime = "0.2"
 ignore = "0.4"
@@ -108,4 +108,4 @@ tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 
 [target.'cfg(unix)'.dev-dependencies]
-aft-inspect = { path = "../aft-inspect", version = "0.71.0", features = ["test-support"] }
+aft-inspect = { path = "../aft-inspect", version = "0.73.1", features = ["test-support"] }

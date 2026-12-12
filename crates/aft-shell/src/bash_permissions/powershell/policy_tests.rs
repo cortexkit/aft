@@ -23,6 +23,7 @@ fn asks(line: &str, cwd: &Path, shell: WindowsShell) -> Vec<PermissionAsk> {
         windows_launch_syntax(&plan),
         ExecutableNames::WINDOWS,
         None,
+        false,
     )
 }
 
@@ -56,6 +57,22 @@ fn powershell_windows_variants_choose_the_reader_and_keep_cmd_unreadable() {
         }
     }
     assert!(asks(source, root.path(), WindowsShell::Cmd)[0].unreadable);
+}
+
+#[test]
+fn powershell_git_status_names_the_command_instead_of_a_wildcard() {
+    let root = tempfile::tempdir().unwrap();
+    let source = "git --git-dir=missing-repository status";
+    for shell in [WindowsShell::Pwsh, WindowsShell::Powershell] {
+        let asks = asks(source, root.path(), shell);
+        let [ask] = asks.as_slice() else {
+            panic!("expected one Bash ask, got {asks:?}");
+        };
+        assert_eq!(ask.kind, crate::bash_permissions::PermissionKind::Bash);
+        assert!(!ask.unreadable, "{ask:?}");
+        assert_eq!(ask.patterns, [source]);
+        assert_eq!(ask.always, ["git --git-dir=missing-repository *"]);
+    }
 }
 
 #[test]
@@ -387,6 +404,7 @@ fn powershell_native_pwsh_runs_only_after_fixture_policy_allows() {
             windows_launch_syntax(&candidates),
             ExecutableNames::WINDOWS,
             None,
+            false,
         );
         let decide = |ask: &PermissionAsk| {
             if ask.unreadable {

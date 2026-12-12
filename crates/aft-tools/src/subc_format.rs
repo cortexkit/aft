@@ -447,7 +447,9 @@ pub(crate) fn format_response_unbounded(
             };
         }
     }
-    crate::response_finalize::append_watcher_query_notice(&mut text, response);
+    if bare_name != "inspect" || !has_current_inspect_header(&text) {
+        crate::response_finalize::append_watcher_query_notice(&mut text, response);
+    }
     if bare_name == "callgraph" {
         crate::response_finalize::append_callgraph_pending_notice(&mut text, response);
         text = prepend_callgraph_skipped_denied(text, data);
@@ -1218,7 +1220,9 @@ pub(crate) fn format_bash_task_status_header(
     }
     let mut text = format!("Task {task_id}: {status}");
     if status == "killed" {
-        if let Some(label) = crate::bash_background::registry::scope_end_label(status_reason) {
+        if let Some(label) = crate::bash_background::registry::scope_end_label(status_reason)
+            .or_else(|| crate::bash_background::registry::person_stop_label(status_reason))
+        {
             text.push_str(&format!(" ({label})"));
         }
     }
@@ -1239,12 +1243,15 @@ fn format_bash_status(
         .get("status")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    let status_reason = data.get("status_reason").and_then(Value::as_str);
+    let person = crate::bash_background::registry::person_stop_label(status_reason);
     let mut text = format_bash_task_status_header(
         task_id,
         status,
         data.get("exit_code").and_then(Value::as_i64),
-        data.get("status_reason").and_then(Value::as_str),
+        status_reason,
     );
+    let person_note = person.filter(|_| status == "fate_unknown");
     let mut paged = false;
     for (stream, cursor) in [("output", "outputOffset"), ("stderr", "stderrOffset")] {
         if let Some(page) = data
@@ -1260,6 +1267,9 @@ fn format_bash_status(
         }
     }
     if paged {
+        if let Some(label) = person_note {
+            text.push_str(&format!("\n[{label}]"));
+        }
         return text;
     }
     if let Some(duration_ms) = data.get("duration_ms").and_then(Value::as_u64).filter(|_| {
@@ -1283,10 +1293,10 @@ fn format_bash_status(
     if let Some(note) = data.get("remote_phase_note").and_then(Value::as_str) {
         text.push_str(&format!(" · {note}"));
     }
-    let status_reason = data
-        .get("status_reason")
-        .and_then(Value::as_str)
-        .filter(|reason| !reason.is_empty());
+    if let Some(label) = person_note {
+        text.push_str(&format!("\n[{label}]"));
+    }
+    let status_reason = status_reason.filter(|reason| !reason.is_empty() && person.is_none());
     if data.get("output_incomplete").and_then(Value::as_bool) == Some(true)
         || (status == "failed" && status_reason.is_some())
     {
@@ -3211,6 +3221,9 @@ fn format_inspect(response: &Response) -> String {
         return text;
     }
     let body = if let Some(text) = response.data.get("text").and_then(Value::as_str) {
+        if has_current_inspect_header(text) {
+            return text.to_string();
+        }
         if response.data["inspect_terminal"] == "partial" {
             text.to_string()
         } else {
@@ -3229,6 +3242,10 @@ fn format_inspect(response: &Response) -> String {
         Some(_) => body,
         None => body,
     }
+}
+
+fn has_current_inspect_header(text: &str) -> bool {
+    text == "FRESH" || text.starts_with("FRESH\n") || text.starts_with("PARTIAL: ")
 }
 
 #[cfg(test)]
@@ -4821,10 +4838,30 @@ fn format_status(data: &Value) -> String {
     if let Some(features) = data.get("features").and_then(Value::as_object) {
         let flags = features
             .iter()
-            .map(|(name, value)| match value {
-                Value::Bool(true) => format!("{name} on"),
-                Value::Bool(false) => format!("{name} off"),
-                other => format!("{name} {}", value_as_display(other)),
+            .map(|(name, value)| match (name.as_str(), value) {
+                ("format_on_edit", Value::Bool(on)) => {
+                    format!("formatting after edits: {}", if *on { "on" } else { "off" })
+                }
+                ("validate_on_edit", Value::String(mode)) => format!(
+                    "validation after edits: {}",
+                    if mode == "syntax" {
+                        "syntax only"
+                    } else {
+                        mode
+                    }
+                ),
+                ("restrict_to_project_root", Value::Bool(on)) => {
+                    format!(
+                        "file access limited to the project: {}",
+                        if *on { "yes" } else { "no" }
+                    )
+                }
+                ("backup", Value::Bool(on)) => {
+                    format!("undo backups: {}", if *on { "on" } else { "off" })
+                }
+                (_, Value::Bool(true)) => format!("{name} on"),
+                (_, Value::Bool(false)) => format!("{name} off"),
+                (_, other) => format!("{name} {}", value_as_display(other)),
             })
             .collect::<Vec<_>>()
             .join(", ");
@@ -5894,6 +5931,31 @@ mod bash_companion_format_tests {
                 Some("raw"),
             ),
             "Task bash-1: completed\nr"
+        );
+    }
+
+    #[test]
+    fn bash_status_names_a_person_stop_without_hiding_unknown_fate() {
+        let mut data = json!({
+            "task_id": "bash-3f2a9c1d0e4b7a65", "status": "killed",
+            "status_reason": "stopped_by_person", "exit_code": 137, "duration_ms": 12000
+        });
+        assert_eq!(
+            format_bash_status(&data, None, false, false),
+            "Task bash-3f2a9c1d0e4b7a65: killed (stopped by the person) (exit 137) 12s"
+        );
+        data["status"] = json!("fate_unknown");
+        data["exit_code"] = Value::Null;
+        assert_eq!(
+            format_bash_status(&data, None, false, false),
+            "Task bash-3f2a9c1d0e4b7a65: fate_unknown 12s\n[stopped by the person]"
+        );
+        assert_eq!(format_bash_kill(&data),
+            "Task bash-3f2a9c1d0e4b7a65: fate_unknown\nTermination not confirmed. Check bash_status before starting a replacement.");
+        data["output_preview"] = json!("AFT could not confirm the kill: the command's processes could no longer be identified, so no signal was sent.");
+        assert_eq!(
+            format_bash_status(&data, None, false, false),
+            "Task bash-3f2a9c1d0e4b7a65: fate_unknown 12s\n[stopped by the person]\nAFT could not confirm the kill: the command's processes could no longer be identified, so no signal was sent."
         );
     }
 

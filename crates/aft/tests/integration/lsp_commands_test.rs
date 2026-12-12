@@ -316,6 +316,74 @@ fn standalone_ndjson_polls_cold_navigation_off_the_input_loop() {
     assert!(aft.shutdown().success());
 }
 
+#[cfg(unix)]
+#[test]
+fn standalone_head_read_and_cancel_do_not_wait_for_worker_analyzer_exit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (temp, file) = rust_workspace_with_file();
+    let bin = temp.path().join("bin");
+    let child_pid = temp.path().join("child-pid");
+    fs::create_dir(&bin).unwrap();
+    let wrapper = bin.join("rust-analyzer");
+    fs::write(
+        &wrapper,
+        "#!/bin/sh\necho $$ > \"$AFT_TEST_CHILD_PID\"\nexec \"$AFT_TEST_FAKE_RUST\" \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut paths = vec![bin];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let path = std::env::join_paths(paths).unwrap();
+    let fake = fake_server_path();
+    let mut aft = AftProcess::spawn_with_env(&[
+        ("PATH", &path),
+        ("AFT_TEST_CHILD_PID", child_pid.as_os_str()),
+        ("AFT_TEST_FAKE_RUST", fake.as_os_str()),
+        ("AFT_FAKE_LSP_EXIT_DELAY_MS", "30000".as_ref()),
+        ("AFT_FAKE_LSP_IGNORE_SIGTERM", "1".as_ref()),
+    ]);
+    let hover = aft.send(
+        &serde_json::json!({
+            "id": "worker-hover", "command": "lsp_hover", "worker_session": true,
+            "file": file, "line": 1, "character": 1,
+        })
+        .to_string(),
+    );
+    assert_eq!(hover["success"], true, "{hover:#}");
+    let pid = fs::read_to_string(child_pid)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    aft.send_silent(
+        &serde_json::json!({"id":"head-read", "command":"read", "file":file}).to_string(),
+    );
+    aft.send_silent(
+        r#"{"id":"head-cancel","command":"cancel_request","params":{"id":"worker-hover"}}"#,
+    );
+    let mut answered = [false; 2];
+    for _ in 0..answered.len() {
+        let reply = aft.try_read_next_timeout(Duration::from_secs(30)).unwrap();
+        assert_eq!(reply["success"], true, "{reply:#}");
+        match reply["id"].as_str().unwrap() {
+            "head-read" => answered[0] = true,
+            "head-cancel" => {
+                assert_eq!(reply["request_id"], "worker-hover");
+                answered[1] = true;
+            }
+            _ => panic!("unexpected reply: {reply:#}"),
+        }
+        assert!(
+            aft::process_identity::is_process_alive(pid),
+            "the request loop waited for the worker analyzer to exit before {reply:#}"
+        );
+    }
+    assert_eq!(answered, [true; 2]);
+    assert!(aft.shutdown().success());
+}
+
 /// Wait up to `timeout` for `path` to exist.
 fn wait_for_file(path: &std::path::Path, timeout: Duration) -> bool {
     let deadline = std::time::Instant::now() + timeout;

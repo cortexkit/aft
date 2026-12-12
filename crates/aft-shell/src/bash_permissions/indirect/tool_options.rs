@@ -3,6 +3,7 @@ use super::{
 };
 
 mod cargo;
+mod docker;
 mod runners;
 mod sed;
 
@@ -12,9 +13,11 @@ pub(super) enum Model {
     Options(Options),
     Runner(runners::Runner),
     Cargo,
+    Docker,
     Tar,
     Make,
     Sed,
+    Sort,
 }
 
 impl Model {
@@ -31,7 +34,7 @@ impl Model {
             "mise" => Self::Commands(&[&["ls"], &["version"]]),
             "kubectl" => Self::Commands(&[&["get"], &["version"]]),
             "nix" => Self::Commands(&[&["flake", "show"]]),
-            "docker" => Self::Commands(&[&["images"], &["ps"], &["compose", "ps"]]),
+            "docker" => Self::Docker,
             "tar" | "gtar" | "bsdtar" => Self::Tar,
             "make" | "gmake" => Self::Make,
             "cargo" => Self::Cargo,
@@ -41,6 +44,7 @@ impl Model {
             "rg" => Self::Options(RG),
             "man" => Self::Options(MAN),
             "sed" | "gsed" => Self::Sed,
+            "sort" | "gsort" => Self::Sort,
             _ => Self::Runner(runners::Runner::for_name(name)?),
         })
     }
@@ -52,9 +56,11 @@ impl Model {
             Self::Options(options) => options.check(args),
             Self::Runner(runner) => runner.check(args, result),
             Self::Cargo => cargo::check(args),
+            Self::Docker => docker::check(args, result),
             Self::Tar => check_tar(args),
             Self::Make => check_make(args, result),
             Self::Sed => sed::check(args),
+            Self::Sort => check_sort(args, result),
         }
     }
 }
@@ -261,3 +267,86 @@ const MAN: Options = Options::new(
     &["whatis", "apropos", "where", "help", "version"],
     &["manpath", "systems", "sections"],
 );
+
+/// `sort --compress-program=PROG` (GNU and BSD, any abbreviation from
+/// `--co`, the value attached or in the next word) runs `PROG` and
+/// `PROG -d` on its temporary files, so `PROG` is checked as a command of
+/// its own. A program name with an expansion, or a word with one that may
+/// expand to the option, can't be read.
+fn check_sort(args: Words<'_>, result: &mut Delegation) -> Known<()> {
+    const OPTION: &str = "--compress-program";
+    // Whether the long option `name` (with its dashes) spells this one.
+    let names_option = |name: &str| name.starts_with("--co") && OPTION.starts_with(name);
+    let mut index = 0;
+    while let Some(arg) = args.get(index) {
+        index += 1;
+        let Some(text) = arg.as_deref() else {
+            let prefix = arg.scalar_prefix().ok_or(())?;
+            let may_be_option = match prefix.split_once('=') {
+                Some((name, _)) => names_option(name),
+                None => OPTION.starts_with(prefix) || names_option(prefix),
+            };
+            if may_be_option {
+                return Err(());
+            }
+            continue;
+        };
+        if text == "--" {
+            break;
+        }
+        if sort_takes_next(text) && index < args.len() {
+            // A separate value must stay one word. If it can split, only
+            // the first resulting word is consumed as the value.
+            scalar(args, index)?;
+            index += 1;
+            continue;
+        }
+        let (name, value) = match text.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (text, None),
+        };
+        if !names_option(name) {
+            continue;
+        }
+        let program = match value {
+            Some(value) => value,
+            // Without a value sort refuses the option and runs nothing.
+            None if index == args.len() => break,
+            None => {
+                index += 1;
+                word(args, index - 1)?
+            }
+        };
+        if program.is_empty() {
+            return Err(());
+        }
+        let program = super::Word::from_raw(&super::quote(program), true);
+        result.literal_argv(std::slice::from_ref(&program), true)?;
+    }
+    Ok(())
+}
+
+fn sort_takes_next(option: &str) -> bool {
+    if let Some(long) = option.strip_prefix("--") {
+        // Required arguments only; --check's optional mode is attached.
+        return matches!(
+            long,
+            "batch-size"
+                | "buffer-size"
+                | "field-separator"
+                | "files0-from"
+                | "key"
+                | "output"
+                | "parallel"
+                | "random-source"
+                | "sort"
+                | "temporary-directory"
+        );
+    }
+    option.strip_prefix('-').is_some_and(|flags| {
+        // The first short option that takes a value ends the bundle. Any
+        // remaining characters are its attached value, not more flags.
+        let mut flags = flags.chars();
+        flags.find(|flag| "kotTS".contains(*flag)).is_some() && flags.as_str().is_empty()
+    })
+}

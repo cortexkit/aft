@@ -21,6 +21,7 @@ pub(crate) fn user_only(path: &str) -> bool {
         "sandbox.read_deny",
         "sandbox.write_allow",
         "disabled_tools",
+        "dev",
     ];
     SECTIONS.iter().any(|section| {
         path == *section
@@ -32,10 +33,12 @@ pub(crate) fn user_only(path: &str) -> bool {
         "semantic.backend"
             | "semantic.base_url"
             | "semantic.api_key_env"
+            | "semantic.api_key"
             | "semantic.query_timeout_ms"
             | "search.rerank.model"
             | "search.rerank.endpoint"
             | "search.rerank.api_key_env"
+            | "search.rerank.api_key"
             | "search.rerank.top_n"
             | "search.rerank.timeout_ms"
             | "lsp.auto_install"
@@ -62,9 +65,10 @@ pub(super) fn set(node: &mut Map<String, Value>, path: &str) {
         },
     );
     let (bound, ordering) = match path {
-        "sandbox.profile.worker" | "sandbox.profile.head" => {
-            ("raise_only", Some(json!(["off", "relaxed", "strict"])))
-        }
+        "sandbox.profile.worker" | "sandbox.profile.head" => (
+            "raise_only",
+            Some(json!(["off", "credentials", "standard", "strict"])),
+        ),
         "remote_exec.enabled" | "indexes.trigram" | "indexes.semantic" | "indexes.callgraph" => {
             ("lower_only", Some(json!([false, true])))
         }

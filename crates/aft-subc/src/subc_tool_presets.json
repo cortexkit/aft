@@ -28,7 +28,7 @@
           ]
         },
         "timeoutMs": {
-          "description": "Sync-only timeout in milliseconds. In a main session: default 30000, max `bash.watch_sync_max_ms` (120000 by default). In a delegated session: omit it to wait up to the worker wait limit (`bash.worker_wait_max_ms`, 30 minutes by default), after which the watch reports the command is still running; a value you pass is clamped to that worker limit.",
+          "description": "Optional duration in milliseconds for a synchronous watch. Omit it for the normal short wait. If the watch returns while the task is still running, do remaining independent work or wait for the completion notice.",
           "type": "integer",
           "minimum": 1,
           "maximum": 1800000
@@ -37,7 +37,7 @@
       "required": [
         "taskId"
       ],
-      "description": "Watch a background bash task; a remote job ID works too. Sync waits default to 30s in a main session (max `bash.watch_sync_max_ms`, 120s by default); in a delegated session a sync wait without a timeout waits up to the worker wait limit (`bash.worker_wait_max_ms`, 30 minutes by default), then reports it is still running; watch again to keep waiting. An explicit timeout never exceeds that worker limit. In a main session sync waits are for a short remaining wait on a task; for anything longer, first do the work that doesn't need the result, end the turn only when everything left needs it, and let the completion reminder wake you, or use `bash({wait:true})` when the result is needed before anything else. Never loop bash_status to wait."
+      "description": "Watch a background bash task; a remote job ID works too. Use a synchronous watch for a short remaining wait. If it returns while the task is still running, do other work or let the completion notice bring the result; don't poll status. In a main session sync waits are for a short remaining wait on a task; for anything longer, first do the work that doesn't need the result, end the turn only when everything left needs it, and let the completion reminder wake you, or use `bash({wait:true})` when the result is needed before anything else. Never loop bash_status to wait."
     }
   },
   "worker": {
@@ -63,8 +63,12 @@
           "description": "Human-readable description shown in UI (5-10 words)",
           "type": "string"
         },
+        "escape_sandbox": {
+          "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
+          "type": "string"
+        },
         "wait": {
-          "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
+          "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
           "type": "boolean"
         },
         "sandbox": {
@@ -188,7 +192,7 @@
           "type": "boolean"
         },
         "timeoutMs": {
-          "description": "Sync-only timeout in milliseconds. In a main session: default 30000, max `bash.watch_sync_max_ms` (120000 by default). In a delegated session: omit it to wait up to the worker wait limit (`bash.worker_wait_max_ms`, 30 minutes by default), after which the watch reports the command is still running; a value you pass is clamped to that worker limit.",
+          "description": "Optional, in milliseconds. Leave it out unless you want the watch to return sooner.",
           "type": "integer",
           "minimum": 1,
           "maximum": 1800000
@@ -206,7 +210,7 @@
       "required": [
         "taskId"
       ],
-      "description": "Watch a background bash task and wait until it exits or prints a pattern; a remote job ID works too. Sync waits default to 30s in a main session (max `bash.watch_sync_max_ms`, 120s by default); in a delegated session a sync wait without a timeout waits up to the worker wait limit (`bash.worker_wait_max_ms`, 30 minutes by default), then reports it is still running; watch again to keep waiting. An explicit timeout never exceeds that worker limit. A background task never wakes you, so wait on it before you report a result. Call bash_watch again to keep waiting; don't report a result until the command finishes. Never loop bash_status to wait."
+      "description": "Wait for a background bash task to exit or print a pattern; a remote job ID works too. Leave out timeoutMs: the watch waits as long as it can, then says the task is still running. When a background task ends, its result reaches you even if you have ended your turn, so you can also end your turn and let it wake you. Don't report a result before the task finishes, and never loop bash_status to wait."
     },
     "powershell": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -231,7 +235,7 @@
           "type": "string"
         },
         "wait": {
-          "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
+          "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
           "type": "boolean"
         },
         "sandbox": {

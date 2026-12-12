@@ -49,6 +49,7 @@ use std::sync::{mpsc, Arc, Mutex, RwLock, TryLockError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::db::TrackedConnection;
+use crate::lsp_install::InstallCoordinator;
 use lsp_types::FileChangeType;
 use notify::RecommendedWatcher;
 use serde::Serialize;
@@ -187,10 +188,7 @@ use crate::bash_background::{BgCompletion, BgTaskHealthCounts, BgTaskRegistry};
 use crate::checkpoint::CheckpointStore;
 use crate::config::Config;
 use crate::harness::Harness;
-use crate::inspect::{
-    InspectCategory, InspectManager, InspectSnapshot, Tier2ExternalGates, Tier2RefreshScheduler,
-    Tier2TriggerReason,
-};
+use crate::inspect::{InspectCategory, InspectManager, Tier2RefreshScheduler, Tier2TriggerReason};
 use crate::language::LanguageProvider;
 use crate::lsp::manager::{LspManager, StaleDiagnosticsMark};
 use crate::lsp::registry::is_config_file_path_with_custom;
@@ -209,6 +207,9 @@ mod executor_adapter;
 pub mod external_checkouts;
 #[path = "context_index_host.rs"]
 mod index_host;
+mod status_debounce;
+mod todo_refresh;
+use status_debounce::status_debounce_sender;
 
 pub type Executor = crate::executor::Executor<AppContext>;
 pub type ExecutorJob = crate::executor::ExecutorJob<AppContext>;
@@ -261,7 +262,6 @@ pub fn progress_origin_guard(
     }))
 }
 pub type SharedStdoutWriter = Arc<Mutex<BufWriter<io::Stdout>>>;
-const STATUS_DEBOUNCE_MS: u64 = 1_000;
 
 thread_local! {
     /// Config snapshots pinned by the requests running on this thread, keyed
@@ -774,7 +774,7 @@ impl RootHealthSnapshot {
 pub struct StatusEmitter {
     state: Arc<StatusEmitterState>,
     notify: mpsc::Sender<Weak<StatusEmitterState>>,
-    context: Mutex<Weak<AppContext>>,
+    context: Arc<Mutex<Weak<AppContext>>>,
     #[cfg(test)]
     pub(crate) snapshot_builds: AtomicUsize,
     #[cfg(any(test, feature = "test-support"))]
@@ -844,6 +844,8 @@ struct HealthMemoryWalks {
 /// of reporting "pending" while it runs.
 #[derive(Default)]
 struct ProjectApplicabilityProgress {
+    /// Identifies the newest request so the worker can skip superseded walks.
+    requested: AtomicU64,
     /// The highest walk epoch that has finished, however it ended.
     settled: AtomicU64,
     gate: parking_lot::Mutex<ApplicabilityWalkGate>,
@@ -1295,7 +1297,7 @@ impl StatusEmitter {
                 emitting: AtomicBool::new(false),
             }),
             notify: status_debounce_sender(),
-            context: Mutex::new(Weak::new()),
+            context: Arc::default(),
             #[cfg(test)]
             snapshot_builds: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-support"))]
@@ -1320,81 +1322,6 @@ impl StatusEmitter {
             *latest = Some(PendingStatusSnapshot::Context(context));
         }
         let _ = self.notify.send(Arc::downgrade(&self.state));
-    }
-}
-
-/// The sender into the one debounce thread that serves every context's status
-/// emitter. A thread per context would sit blocked for as long as the context
-/// lives, and the daemon keeps a context for every root it has served, idle
-/// or not.
-fn status_debounce_sender() -> mpsc::Sender<Weak<StatusEmitterState>> {
-    static SENDER: std::sync::LazyLock<mpsc::Sender<Weak<StatusEmitterState>>> =
-        std::sync::LazyLock::new(|| {
-            let (notify, rx) = mpsc::channel();
-            std::thread::Builder::new()
-                .name("aft-status-debounce".to_string())
-                .spawn(move || status_debounce_loop(rx))
-                .expect("spawn status debounce thread");
-            notify
-        });
-    SENDER.clone()
-}
-
-/// Coalesce status signals per emitter: the first signal opens a window of
-/// `STATUS_DEBOUNCE_MS`, later signals inside it only replace the pending
-/// snapshot, and the window's close pushes the latest one. Windows of
-/// different emitters run independently. Returns once every sender is gone.
-///
-/// This thread only keeps time. Building a push can read the project's
-/// filesystem, which may sit on a slow or unavailable mount, so each push is
-/// built and sent on a thread of its own: one stalled project then delays
-/// only its own status. An emitter whose previous push is still running gets
-/// its window re-armed, so its latest snapshot follows once that push ends
-/// and it never has more than one push thread.
-fn status_debounce_loop(rx: mpsc::Receiver<Weak<StatusEmitterState>>) {
-    // Every window has the same length, so arrival order is deadline order.
-    let mut windows: VecDeque<(Instant, Weak<StatusEmitterState>)> = VecDeque::new();
-    loop {
-        let now = Instant::now();
-        while windows
-            .front()
-            .is_some_and(|(deadline, _)| *deadline <= now)
-        {
-            let Some((_, state)) = windows.pop_front() else {
-                break;
-            };
-            // A context dropped inside its window pushes nothing.
-            let Some(strong) = state.upgrade() else {
-                continue;
-            };
-            if strong.emitting.swap(true, Ordering::AcqRel) {
-                windows.push_back((now + Duration::from_millis(STATUS_DEBOUNCE_MS), state));
-                continue;
-            }
-            spawn_status_emit(strong);
-        }
-        let signalled = match windows.front() {
-            Some((deadline, _)) => {
-                match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                    Ok(state) => state,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                }
-            }
-            None => match rx.recv() {
-                Ok(state) => state,
-                Err(_) => return,
-            },
-        };
-        if !windows
-            .iter()
-            .any(|(_, open)| Weak::ptr_eq(open, &signalled))
-        {
-            windows.push_back((
-                Instant::now() + Duration::from_millis(STATUS_DEBOUNCE_MS),
-                signalled,
-            ));
-        }
     }
 }
 
@@ -2042,6 +1969,7 @@ pub struct App {
     /// The authenticated module connection's endpoint, independent of model
     /// backend configuration. Consumer routes must use this same daemon.
     subc_connection_file: parking_lot::RwLock<Option<PathBuf>>,
+    provider_vault: std::sync::OnceLock<aft_base::provider_vault::ProviderVault>,
     pub route_delivery_sessions: Arc<crate::bash_background::registry::RouteDeliverySessions>,
     lifecycle_census: crate::lifecycle_census::LifecycleCensusCache,
     active_watchers: AtomicUsize,
@@ -2049,6 +1977,7 @@ pub struct App {
     open_routes: AtomicUsize,
     lsp_child_registry: crate::lsp::child_registry::LspChildRegistry,
     lsp_capacity: Arc<parking_lot::Mutex<crate::lsp::manager::ServerCapacity>>,
+    installer: InstallCoordinator,
     stdout_writer: SharedStdoutWriter,
     provider_factory: LanguageProviderFactory,
     /// Weak actor references let status attribute process RSS across roots
@@ -2060,26 +1989,6 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(provider_factory: LanguageProviderFactory) -> Self {
-        Self {
-            db: parking_lot::Mutex::new(None),
-            subc_connection_file: parking_lot::RwLock::new(None),
-            route_delivery_sessions: Arc::default(),
-            lifecycle_census: crate::lifecycle_census::LifecycleCensusCache::default(),
-            active_watchers: AtomicUsize::new(0),
-            active_actor_roots: AtomicUsize::new(0),
-            open_routes: AtomicUsize::new(0),
-            lsp_child_registry: crate::lsp::child_registry::LspChildRegistry::new(),
-            lsp_capacity: Arc::default(),
-            stdout_writer: Arc::new(Mutex::new(BufWriter::new(io::stdout()))),
-            provider_factory,
-            memory_contexts: parking_lot::Mutex::new(BTreeMap::new()),
-            project_folder_readers: Default::default(),
-            #[cfg(any(test, feature = "test-support"))]
-            test_storage: crate::test_storage::storage_for_context(),
-        }
-    }
-
     /// Create the shared process `App` handle required by the actor split.
     pub fn shared(provider_factory: LanguageProviderFactory) -> Arc<Self> {
         Arc::new(Self::new(provider_factory))
@@ -2114,10 +2023,6 @@ impl App {
         }
         crate::test_storage::assert_context(&config);
         config
-    }
-
-    pub fn lsp_child_registry(&self) -> crate::lsp::child_registry::LspChildRegistry {
-        self.lsp_child_registry.clone()
     }
 
     pub fn publish_lifecycle_census(
@@ -2595,17 +2500,10 @@ pub struct AppContext {
     lsp_manager: Arc<parking_lot::Mutex<LspManager>>,
     /// The LSP manager's "a worker used this root" flag, readable without the
     /// manager lock (see [`AppContext::disable_rust_cargo_for_worker`]).
-    lsp_rust_worker_policy: Arc<std::sync::atomic::AtomicBool>,
+    lsp_rust_worker_policy: Arc<crate::lsp::manager::RustAnalyzerPolicy>,
     lsp_diagnostics_activity: Arc<parking_lot::Mutex<crate::lsp::manager::DiagnosticsActivity>>,
-    /// Advances with every configuration publication; a background
-    /// language-server applicability walk stores its result only while it
-    /// still matches (see `refresh_project_applicability`).
-    project_applicability_epoch: Arc<AtomicU64>,
-    /// The highest `project_applicability_epoch` value whose applicability
-    /// walk has finished, however it ended. When it has caught up with
-    /// `project_applicability_epoch`, no walk for the current configuration
-    /// is still running.
-    project_applicability_progress: Arc<ProjectApplicabilityProgress>,
+    project_applicability: Arc<lsp_applicability::ProjectApplicability>,
+    installer_applicability_observer: Option<lsp_applicability::InstallerObserver>,
     /// The last walk of this root's semantic index, trigram index and symbol
     /// cache that the health rollup made for its memory estimate. A later
     /// rollup reuses it while those indexes' `memory_shape` counters are
@@ -2701,9 +2599,6 @@ pub struct AppContext {
     progress_sender: SharedProgressSender,
     status_emitter: StatusEmitter,
     meaning_openers: Arc<AtomicUsize>,
-    /// Present only for daemon-bound actors. Standalone NDJSON contexts never
-    /// acquire a status-holder transport and therefore keep the solo bar path.
-    fleet_status_client: RwLock<Option<crate::fleet_status::FleetStatusClient>>,
     /// Temporary state used to avoid repeatedly emitting the legacy status-bar
     /// response fields. It is no longer needed once those fields are removed.
     status_bar_last_emitted: StatusBarEmission,
@@ -2782,6 +2677,7 @@ impl Drop for ForceRestrictGuard<'_> {
 
 impl Drop for AppContext {
     fn drop(&mut self) {
+        drop(self.installer_applicability_observer.take());
         self.subc_lifecycle
             .mark_unbound(self.configure_generation.as_ref());
         if let Some(runtime) = self.watcher_thread.get_mut().take() {
@@ -2887,6 +2783,7 @@ pub fn callgraph_cold_build_spawn_count_for_test() -> usize {
 }
 
 mod lsp_access;
+mod lsp_applicability;
 mod post_edit_diagnostics;
 mod route_lifetime;
 pub use route_lifetime::MeaningOpenerGuard;
@@ -2973,6 +2870,7 @@ impl AppContext {
         #[cfg(any(test, feature = "test-support"))]
         let config = app.isolate_test_config(config);
         let mut config = config;
+        config.attach_provider_vault(app.provider_vault.get());
         if (config.cache_dir.is_some()
             || config.cache_config_unknown.is_some()
             || config.cache_unavailable.is_some())
@@ -2983,14 +2881,7 @@ impl AppContext {
             }
         }
         let bash_compress_enabled = config.experimental_bash_compress;
-        #[cfg(any(test, feature = "test-support"))]
-        let backup = if app.has_isolated_test_storage() {
-            BackupStore::new_for_unit_test()
-        } else {
-            BackupStore::new()
-        };
-        #[cfg(not(any(test, feature = "test-support")))]
-        let backup = BackupStore::new();
+        let (backup, checkpoint_store) = runtime_handles::history_stores(&app, &config);
         let watcher_counters = config
             .project_root
             .as_deref()
@@ -3012,27 +2903,35 @@ impl AppContext {
             .downcast_ref::<TreeSitterProvider>()
             .map(|provider| provider.symbol_cache())
             .unwrap_or_else(|| Arc::new(std::sync::RwLock::new(SymbolCache::new())));
-        let mut lsp_manager = LspManager::new();
+        let mut lsp_manager = LspManager::with_installer_state(app.installer_state());
         let lsp_pending_change_slot = lsp_manager.pending_change_slot();
         lsp_manager.set_server_capacity(Arc::clone(&app.lsp_capacity));
         lsp_manager.set_child_registry(app.lsp_child_registry());
-        lsp_manager.set_search_paths(config.lsp_paths_extra.clone());
         // Apply the configured diagnostic LRU cap (default 5000, 0 = unbounded)
         // so the documented `lsp.diagnostic_cache_size` knob takes effect.
         lsp_manager.set_diagnostic_capacity(config.diagnostic_cache_size);
         let bash_background = BgTaskRegistry::new(Arc::clone(&progress_sender));
         runtime_handles::configure_background_scope(&bash_background, &app, &config);
         let compression_aggregates = bash_background.compression_aggregate_cache();
-        let checkpoint_store = CheckpointStore::new();
         let checkpoint_namespace_request = checkpoint_store.namespace_request();
         let cache_leases = config.cache_lease.clone().into_iter().collect();
+        let config = Arc::new(RwLock::new(Arc::new(config)));
+        let lsp_rust_worker_policy = lsp_manager.rust_worker_policy();
+        let lsp_diagnostics_activity = lsp_manager.diagnostics_activity();
+        let lsp_manager = Arc::new(parking_lot::Mutex::new(lsp_manager));
+        let project_applicability = Arc::new(lsp_applicability::ProjectApplicability::new(
+            Arc::clone(&lsp_manager),
+            Arc::clone(&status_emitter.context),
+        ));
+        let installer_applicability_observer =
+            project_applicability.observe_installer(&app, &config);
         let context = AppContext {
             app: Arc::clone(&app),
             provider,
             backup: parking_lot::Mutex::new(backup),
             checkpoint: parking_lot::Mutex::new(checkpoint_store),
             checkpoint_namespace_request,
-            config: Arc::new(RwLock::new(Arc::new(config))),
+            config,
             config_publication: parking_lot::Mutex::new(()),
             config_pin_identity: next_config_pin_identity(),
             config_live: crate::config_live::ConfigLiveState::default(),
@@ -3116,11 +3015,11 @@ impl AppContext {
             watcher_thread: parking_lot::Mutex::new(None),
             watcher_runtime_identity: parking_lot::Mutex::new(None),
             watcher_counters: RwLock::new(watcher_counters),
-            lsp_rust_worker_policy: lsp_manager.rust_worker_policy(),
-            lsp_diagnostics_activity: lsp_manager.diagnostics_activity(),
-            lsp_manager: Arc::new(parking_lot::Mutex::new(lsp_manager)),
-            project_applicability_epoch: Arc::new(AtomicU64::new(0)),
-            project_applicability_progress: Arc::default(),
+            lsp_rust_worker_policy,
+            lsp_diagnostics_activity,
+            lsp_manager,
+            project_applicability,
+            installer_applicability_observer: Some(installer_applicability_observer),
             health_memory_walk: parking_lot::Mutex::new(HealthMemoryWalks::default()),
             lsp_post_edit_worker_running: Arc::new(AtomicBool::new(false)),
             lsp_watcher_forward_slot: Default::default(),
@@ -3164,7 +3063,6 @@ impl AppContext {
             progress_sender: Arc::clone(&progress_sender),
             status_emitter,
             meaning_openers: Default::default(),
-            fleet_status_client: RwLock::new(None),
             status_bar_last_emitted: StatusBarEmission::default(),
             status_bar_cached: RwLock::new(StatusBarCache::default()),
             repeat_breaker: crate::repeat_state::RepeatBreaker::default(),
@@ -4015,23 +3913,6 @@ impl AppContext {
         &self.status_emitter
     }
 
-    pub fn install_fleet_status_client(
-        &self,
-        client: Option<crate::fleet_status::FleetStatusClient>,
-    ) {
-        *self
-            .fleet_status_client
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = client;
-    }
-
-    pub fn fleet_status_client(&self) -> Option<crate::fleet_status::FleetStatusClient> {
-        self.fleet_status_client
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
     /// Get a clone of the current progress sender for use from background
     /// threads. Returns `None` when the main loop hasn't installed one (tests,
     /// CLI without push frames).
@@ -4076,7 +3957,7 @@ impl AppContext {
     pub fn mark_subc_unbound(&self) {
         self.subc_lifecycle
             .mark_unbound(self.configure_generation.as_ref());
-        crate::provisional_identity_retry::cancel(self);
+        crate::lsp_install::unbind_context(&self.app, self);
         self.repeat_breaker.clear();
     }
 
@@ -5615,189 +5496,26 @@ impl AppContext {
         self.note_request();
     }
 
-    /// Refreshes the project snapshot on one worker. Batches arriving during a
-    /// walk replace one pending request instead of creating waiting threads.
     fn refresh_project_applicability(&self, config: Arc<Config>, root_changed: bool) {
-        // Applicability only reads project files and LSP settings. A detached
-        // walk must not keep storage locks and pinned directories alive after
-        // the context's last storage-using owner has gone away.
-        let mut walk_config = (*config).clone();
-        walk_config.cache_lease = None;
-        walk_config.storage_lease = None;
-        let config = Arc::new(walk_config);
-        let progress = Arc::clone(&self.project_applicability_progress);
-        let mut refresh = progress.refresh.lock();
-        let epoch = self
-            .project_applicability_epoch
-            .fetch_add(1, Ordering::SeqCst)
-            .wrapping_add(1);
-        let root_changed = root_changed
-            || refresh
-                .pending
-                .as_ref()
-                .is_some_and(|request| request.root_changed);
-        refresh.pending = Some(ApplicabilityRefresh {
-            config,
-            epoch,
-            root_changed,
-        });
-        if refresh.running {
-            return;
-        }
-        if refresh
-            .pending
-            .as_ref()
-            .is_some_and(|request| request.config.project_root.is_none())
-        {
-            refresh.pending = None;
-            drop(refresh);
-            progress.settle(epoch);
-            return;
-        }
-        refresh.running = true;
-        drop(refresh);
-        let epochs = Arc::clone(&self.project_applicability_epoch);
-        let manager = Arc::clone(&self.lsp_manager);
-        let status_context = self
-            .status_emitter
-            .context
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        #[cfg(test)]
-        progress.refresh_spawns.fetch_add(1, Ordering::SeqCst);
-        let worker_progress = Arc::clone(&progress);
-        let spawned = std::thread::Builder::new()
-            .name("aft-lsp-applicability".to_string())
-            .spawn(move || {
-                // A panic must release the worker reservation as well as waiters.
-                struct WorkerGuard(Arc<ProjectApplicabilityProgress>, bool);
-                impl Drop for WorkerGuard {
-                    fn drop(&mut self) {
-                        if self.1 {
-                            let pending = {
-                                let mut refresh = self.0.refresh.lock();
-                                refresh.running = false;
-                                refresh.pending.take()
-                            };
-                            if let Some(request) = pending {
-                                self.0.settle(request.epoch);
-                            }
-                        }
-                    }
-                }
-                struct Settled(Arc<ProjectApplicabilityProgress>, u64);
-                impl Drop for Settled {
-                    fn drop(&mut self) {
-                        self.0.settle(self.1);
-                    }
-                }
-                let progress = worker_progress;
-                let mut worker = WorkerGuard(Arc::clone(&progress), true);
-                loop {
-                    let request = {
-                        let mut refresh = progress.refresh.lock();
-                        match refresh.pending.take() {
-                            Some(request) => request,
-                            None => {
-                                refresh.running = false;
-                                worker.1 = false;
-                                break;
-                            }
-                        }
-                    };
-                    let ApplicabilityRefresh {
-                        config,
-                        epoch,
-                        root_changed,
-                    } = request;
-                    let settled = Settled(Arc::clone(&progress), epoch);
-                    // Even a superseded root change must clear the previous root's
-                    // snapshot: a later watcher-only request may now own publication.
-                    if root_changed {
-                        manager.lock().clear_project_applicability();
-                    }
-                    let Some(root) = config.project_root.as_deref() else {
-                        continue;
-                    };
-                    let current = || epochs.load(Ordering::SeqCst) == epoch;
-                    progress.pause_while_held();
-                    if !current() {
-                        continue;
-                    }
-                    #[cfg(test)]
-                    progress.note_scan_for_test();
-                    let walk = match crate::lsp::manager::walk_applicable_area(
-                        root, None, &config, None,
-                    ) {
-                        Ok(walk) => walk,
-                        Err(error) => {
-                            // Entry-limit failures are logged by the cache once
-                            // per retry, not on every lookup during backoff.
-                            if !matches!(
-                                error,
-                                crate::lsp::manager::ApplicabilityResolutionError::EntryLimitReached { .. }
-                            ) {
-                                crate::slog_warn!(
-                                    "language-server applicability walk stopped early: {error:?}"
-                                );
-                            }
-                            if current() {
-                                let mut lsp = manager.lock();
-                                if current() {
-                                    lsp.clear_project_applicability();
-                                }
-                            }
-                            continue;
-                        }
-                    };
-                    {
-                        let mut lsp = manager.lock();
-                        if !current() {
-                            continue;
-                        }
-                        let snapshot = lsp.classify_applicable_servers(walk, &config);
-                        lsp.store_project_applicability(snapshot);
-                    }
-                    // Waiters need the stored result, not status publication.
-                    drop(settled);
-                    if let Some(ctx) = status_context.upgrade() {
-                        ctx.signal_status_changed();
-                    }
-                }
-            });
-        if let Err(error) = spawned {
-            let pending = {
-                let mut refresh = progress.refresh.lock();
-                refresh.running = false;
-                refresh.pending.take()
-            };
-            if let Some(request) = pending {
-                progress.settle(request.epoch);
-            }
-            crate::slog_warn!("could not start the language-server applicability walk: {error}");
-        }
+        self.project_applicability.refresh(config, root_changed);
     }
 
-    /// Whether the applicability walk started by the latest configuration
-    /// publication is still running.
+    /// Whether the latest applicability refresh is still running.
     pub fn project_applicability_walk_running(&self) -> bool {
-        let latest = self.project_applicability_epoch.load(Ordering::SeqCst);
-        self.project_applicability_progress
-            .settled
-            .load(Ordering::SeqCst)
-            < latest
+        let progress = &self.project_applicability.progress;
+        let latest = progress.requested.load(Ordering::SeqCst);
+        progress.settled.load(Ordering::SeqCst) < latest
     }
 
-    /// Waits, at most `timeout`, until the language-server applicability walk
-    /// started by the latest configuration publication has finished. Returns
+    /// Waits, at most `timeout`, until the latest language-server applicability
+    /// refresh has finished. Returns
     /// whether it finished. Callers that turn applicability into a reported
     /// diagnostics state (blocking inspect, tests reading the status bar right
     /// after configure) use it so a walk still running is not reported as
     /// "pending" diagnostics.
     pub fn wait_for_project_applicability(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
-        let progress = &self.project_applicability_progress;
+        let progress = &self.project_applicability.progress;
         let mut gate = progress.gate.lock();
         gate.waiters += 1;
         let finished = loop {
@@ -5817,14 +5535,14 @@ impl AppContext {
     /// root's result does so before pausing.
     #[doc(hidden)]
     pub fn hold_project_applicability_walks_for_test(&self) -> ProjectApplicabilityHold {
-        self.project_applicability_progress.gate.lock().held = true;
-        ProjectApplicabilityHold(Arc::clone(&self.project_applicability_progress))
+        self.project_applicability.progress.gate.lock().held = true;
+        ProjectApplicabilityHold(Arc::clone(&self.project_applicability.progress))
     }
 
     /// Test hook: how many callers are inside `wait_for_project_applicability`.
     #[doc(hidden)]
     pub fn project_applicability_waiters_for_test(&self) -> usize {
-        self.project_applicability_progress.gate.lock().waiters
+        self.project_applicability.progress.gate.lock().waiters
     }
 
     /// Publish `config` only if the published snapshot is still `expected`.
@@ -5874,6 +5592,7 @@ impl AppContext {
                 return None;
             };
             let mut next = next;
+            next.attach_provider_vault(self.app.provider_vault.get());
             next.aft_search_registered = next.tool_registered("aft_search");
             #[cfg(any(test, feature = "test-support"))]
             let next = self.app.isolate_test_config(next);
@@ -6950,51 +6669,6 @@ impl AppContext {
         self.tick_tier2_refresh_scheduler_at(Instant::now(), changed_path_count)
     }
 
-    #[doc(hidden)]
-    pub fn tick_tier2_refresh_scheduler_at(
-        &self,
-        now: Instant,
-        changed_path_count: usize,
-    ) -> Option<Tier2TriggerReason> {
-        let manager = self.inspect_manager();
-        let can_write = self.inspect_writer()
-            && self.heavy_root_work_allowed()
-            && manager.automatic_tier2_refresh_allowed();
-        let in_flight = manager.tier2_any_in_flight();
-        let gates = Tier2ExternalGates {
-            semantic_cold_seed_active: self.semantic_cold_seed_active(),
-        };
-        let mut scheduler = self.tier2_refresh_scheduler.lock();
-        let decision =
-            scheduler.tick_with_gates(now, changed_path_count, can_write, in_flight, gates);
-        // A deadline the scheduler works out and then does not honour is
-        // invisible otherwise. Name the predicate that held it, once per
-        // overdue stretch.
-        let overdue_block = if decision.is_none() {
-            scheduler.take_overdue_dispatch_block(now, can_write, in_flight, gates)
-        } else {
-            None
-        };
-        drop(scheduler);
-
-        if let Some(block) = overdue_block {
-            crate::slog_info!(
-                "todos refresh deadline passed without dispatch: blocked_by={}, pending_paths={}",
-                block.as_str(),
-                self.pending_tier2_paths
-                    .try_lock()
-                    .map(|paths| paths.len().to_string())
-                    .unwrap_or_else(|| "busy".to_string())
-            );
-        }
-
-        if let Some(reason) = decision {
-            self.start_tier2_refresh(reason, manager);
-        }
-
-        decision
-    }
-
     /// True when the refresh this root's scheduler has already promised is
     /// due and no external gate is holding it back.
     ///
@@ -7011,6 +6685,7 @@ impl AppContext {
             || self.try_heavy_root_work_allowed() != Some(true)
             || !self.inspect_manager.automatic_tier2_refresh_enabled()
             || self.semantic_cold_seed_active()
+            || !todo_refresh::enabled(&self.config())
         {
             return false;
         }
@@ -7049,60 +6724,6 @@ impl AppContext {
     #[doc(hidden)]
     pub fn tier2_pull_demand_pending(&self) -> bool {
         self.tier2_refresh_scheduler.lock().pull_demand_pending()
-    }
-
-    /// Refresh the status bar's TODO count, which only an explicit
-    /// `aft_inspect` would otherwise compute. This is the only analysis the
-    /// scheduler runs: dead code, unused exports, duplicates, cycles and
-    /// complexity cost seconds and hundreds of MB on a large repository, so
-    /// they run only when an agent asks for them. The completion is drained
-    /// with the other inspect completions, which refreshes the bar.
-    fn start_tier2_refresh(&self, reason: Tier2TriggerReason, manager: Arc<InspectManager>) {
-        let generation = self.configure_generation();
-        let Some(snapshot) = self.tier2_refresh_snapshot().filter(|snapshot| {
-            let inspect = &snapshot.config.inspect;
-            inspect.enabled
-                && inspect.category_enabled(InspectCategory::Todos)
-                && self.inspect_writer()
-                && self.heavy_root_work_allowed()
-                && manager.automatic_tier2_refresh_allowed()
-                // An unbound root does no work, not even listing its files.
-                && self.run_if_subc_bound_generation(generation, || ()).is_some()
-        }) else {
-            return;
-        };
-        // The scope list may walk the repository, so it is built before
-        // admission, which holds the lifecycle lock that unbinding waits on.
-        let inventory = crate::inspect::inventory::for_background_job(&snapshot.project_root);
-        let _ = self.run_if_subc_bound_generation(generation, || {
-            let _inventory = inventory.install();
-            let scope = crate::inspect::JobScope::for_project(snapshot.project_root.clone());
-            match manager.submit_background(snapshot, InspectCategory::Todos, scope) {
-                Ok(_) => crate::slog_info!("todos refresh scheduled: reason={}", reason.as_str()),
-                Err(error) => crate::slog_info!("todos refresh not scheduled: {}", error),
-            }
-        });
-    }
-
-    fn tier2_refresh_snapshot(&self) -> Option<InspectSnapshot> {
-        self.harness_opt()?;
-        let config = self.config();
-        let project_root = config
-            .project_root
-            .clone()
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-        // Normalized, not bare-canonical: scoped diagnostics compare
-        // LSP-reported paths (normalized form) against this root with
-        // starts_with, and a verbatim root on Windows matches nothing.
-        let project_root = crate::path_identity::canonicalize_normalized(&project_root);
-        Some(InspectSnapshot::new_with_capabilities(
-            project_root,
-            self.inspect_dir(),
-            config,
-            self.symbol_cache(),
-            self.inspect_writer(),
-            self.callgraph_writer(),
-        ))
     }
 
     /// Access the shared symbol cache.
@@ -8927,7 +8548,7 @@ impl AppContext {
     /// Apply the normal session read policy without entering an approval route.
     /// Keep the caller's policy context intact, including plugin read exemptions,
     /// but refuse a path that would require an outside-access ask.
-    pub(crate) fn validate_read_path_without_approval(
+    pub fn validate_read_path_without_approval(
         &self,
         req_id: &str,
         session_id: &str,
@@ -9339,6 +8960,7 @@ impl AppContext {
         // refusals that the admitted route applies.
         let guarded = standalone || self.missing_plugin_route();
         let temp_override = crate::access_policy::temp::roots_override();
+        let worker_control_mode = path_access::worker_control_mode(self, worker);
         let scope_grants_denial = crate::access_policy::scope_grants_denial();
         let linked_worktrees = if outside_ask && linked_worktree::in_head_scope() {
             roots
@@ -9358,6 +8980,7 @@ impl AppContext {
                 policy.standalone_managed_temp_roots = crate::access_policy::temp::managed_roots();
             }
             policy.install_scope_grants(grants, worker);
+            policy.set_worker_project_control_mode(worker_control_mode);
             policy.mode = mode;
             if standalone && outside_ask {
                 policy.standalone_temp_roots =
@@ -9390,19 +9013,6 @@ impl AppContext {
         Some(root)
     }
 
-    fn current_call_is_worker(&self) -> bool {
-        let Some(scope) = crate::access_policy::current_scope() else {
-            return false;
-        };
-        let Some(db) = self.db() else {
-            return false;
-        };
-        let Ok(conn) = db.lock() else {
-            return false;
-        };
-        crate::db::access_grants::is_worker(&conn, &scope).unwrap_or(false)
-    }
-
     fn worker_root_search_refusal(
         &self,
         req_id: &str,
@@ -9412,7 +9022,7 @@ impl AppContext {
         search_tool?;
         if !relative_components_under_root(&normalize_path(original))
             .is_some_and(|relative| relative.as_os_str().is_empty())
-            || !self.current_call_is_worker()
+            || !path_access::current_call_is_worker(self)
             || !matches!(
                 crate::access_policy::current_ask_route(),
                 crate::access_policy::AskRoute::Consent { .. }
@@ -9454,9 +9064,9 @@ impl AppContext {
             };
             identity.starts_with(crate::path_identity::normalize_path(&absolute))
         });
-        let decision = self
-            .access_policy(req_id)?
-            .decide(AccessOperation::Read, &identity, false);
+        let policy = self.access_policy(req_id)?;
+        let operation = AccessOperation::Read;
+        let decision = policy.decide(operation, &identity, false);
         if denied || matches!(decision, AccessDecision::Deny(_)) {
             return Err(crate::protocol::Response::error(
                 req_id,
@@ -9468,7 +9078,7 @@ impl AppContext {
             ));
         }
         if decision == AccessDecision::Ask {
-            self.answer_ask(req_id, location, &identity, AccessOperation::Read, None)?;
+            self.answer_ask(req_id, location, &identity, operation, None, &policy)?;
         }
         Ok(())
     }
@@ -9597,13 +9207,15 @@ impl AppContext {
         let route_missing = self.missing_plugin_route()
             && !policy.roots.iter().any(|root| identity.starts_with(root));
         let decide = |policy: &crate::access_policy::AccessPolicy| {
-            if preserve_final {
-                policy.decide_tree_write(&identity)
-            } else if operation == AccessOperation::Read {
-                policy.decide_resolved(operation, &identity, owned_artifact)
-            } else {
-                policy.decide(operation, &identity, owned_artifact)
-            }
+            path_access::decide(
+                self,
+                policy,
+                original,
+                &identity,
+                operation,
+                preserve_final,
+                owned_artifact,
+            )
         };
         let mut decision = decide(&policy);
         if let crate::access_policy::AskRoute::Plugin { scope, .. } =
@@ -9662,14 +9274,7 @@ impl AppContext {
             if let crate::access_policy::AskRoute::Plugin { scope, .. } =
                 crate::access_policy::current_ask_route()
             {
-                let reason = match denial {
-                    AccessDenial::Floor => "denied_floor",
-                    AccessDenial::OutsideRoots => "outside_roots_denied",
-                    AccessDenial::ReadOnly => "access_read_only",
-                    AccessDenial::UnsafeTemp(_) => "unsafe_temp_path",
-                    AccessDenial::ScopeGrants(_) => "scope_grants_denied",
-                };
-                scope.log_retry_refusal(operation, &identity, reason);
+                scope.log_retry_refusal(operation, &identity, path_access::refusal_reason(denial));
             }
         }
         if decision == AccessDecision::Deny(AccessDenial::Floor)
@@ -9720,7 +9325,7 @@ impl AppContext {
                     path: resolved,
                     search_tool,
                 });
-                self.answer_ask(req_id, original, &identity, operation, read)?;
+                self.answer_ask(req_id, original, &identity, operation, read, &policy)?;
                 crate::bounded_io::probe_access(req_id, &identity).map(|()| identity)
             }
             AccessDecision::Deny(AccessDenial::ReadOnly) => Err(crate::protocol::Response::error(
@@ -9743,6 +9348,16 @@ impl AppContext {
                 "denied_floor",
                 policy.floor_denial_message(operation, &identity, original, owned_artifact),
             )),
+            AccessDecision::Deny(AccessDenial::ProjectControl) => {
+                Err(path_access::project_control_refusal(self, req_id, original))
+            }
+            AccessDecision::Deny(AccessDenial::ProjectControlUnverified(kind, raw)) => {
+                Err(crate::bounded_io::access_error(
+                    req_id,
+                    original,
+                    raw.map_or_else(|| kind.into(), std::io::Error::from_raw_os_error),
+                ))
+            }
             AccessDecision::Deny(AccessDenial::OutsideRoots | AccessDenial::ScopeGrants(_)) => {
                 let root = self
                     .config()
@@ -10667,7 +10282,9 @@ mod subc_lifecycle_admission_tests {
                 .status,
             "ready"
         );
-        let tier2_snapshot = ctx.tier2_refresh_snapshot().expect("tier2 snapshot");
+        let tier2_snapshot = ctx
+            .tier2_refresh_snapshot(ctx.config())
+            .expect("tier2 snapshot");
         assert!(!tier2_snapshot.callgraph_writer);
     }
 
@@ -11579,7 +11196,15 @@ mod callgraph_store_for_ops_tests {
     #[test]
     fn semantic_cold_seed_gate_is_per_context_for_tier2_scheduler() {
         let ctx_a = AppContext::new(Box::new(TreeSitterProvider::new()), Config::default());
-        let ctx_b = AppContext::new(Box::new(TreeSitterProvider::new()), Config::default());
+        let project = TempDir::new().unwrap();
+        let ctx_b = AppContext::new(
+            Box::new(TreeSitterProvider::new()),
+            Config {
+                project_root: Some(project.path().to_path_buf()),
+                ..Config::default()
+            },
+        );
+        ctx_b.set_harness(Harness::Opencode);
         let base = Instant::now();
         ctx_a.reset_tier2_refresh_scheduler_at(base);
         ctx_b.reset_tier2_refresh_scheduler_at(base);
@@ -11870,6 +11495,9 @@ mod callgraph_store_for_ops_tests {
 
 #[cfg(test)]
 mod status_emitter_tests {
+    use super::status_debounce::{
+        status_debounce_loop, status_debounce_loop_with_clock, STATUS_DEBOUNCE_MS,
+    };
     use super::*;
     use crate::parser::TreeSitterProvider;
 
@@ -12052,13 +11680,40 @@ mod status_emitter_tests {
 
     #[test]
     fn status_emitter_dropped_context_pushes_nothing() {
-        // A context dropped inside its open debounce window must not push.
-        let (ctx, rx) = ctx_with_frame_rx();
+        let (mut ctx, rx) = ctx_with_frame_rx();
+        let (notify, notifications) = mpsc::channel();
+        ctx.status_emitter.notify = notify;
+        let (opened_tx, opened) = mpsc::channel();
+        let (expire, expire_rx) = mpsc::channel();
+        let (done_tx, done) = mpsc::channel();
+        let hang_guard = Duration::from_secs(60);
+        let worker = std::thread::spawn(move || {
+            status_debounce_loop_with_clock(notifications, |deadline| {
+                let Some(deadline) = deadline else {
+                    return Instant::now();
+                };
+                // The worker has queued the window. Only allow it to observe
+                // the deadline once the test has dropped the context.
+                opened_tx.send(()).expect("report open debounce window");
+                expire_rx.recv().expect("release debounce deadline");
+                deadline
+            });
+            let _ = done_tx.send(());
+        });
         ctx.status_emitter().signal(ctx.build_status_snapshot());
+        opened
+            .recv_timeout(hang_guard)
+            .expect("open debounce window");
         drop(ctx);
-        assert!(rx
-            .recv_timeout(Duration::from_millis(STATUS_DEBOUNCE_MS + 300))
-            .is_err());
+        expire.send(()).expect("allow the debounce window to close");
+        // The loop processes the due window before seeing the disconnected
+        // input. A disconnected frame receiver has no queued push or live sender.
+        done.recv_timeout(hang_guard).expect("debounce loop exited");
+        worker.join().expect("status debounce worker");
+        assert!(
+            matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)),
+            "a context dropped inside its open debounce window must not push"
+        );
     }
 
     #[test]
@@ -12668,7 +12323,8 @@ mod configure_applicability_tests {
         ctx.refresh_project_applicability(Arc::new(config.clone()), false);
         assert!(ctx.wait_for_project_applicability(Duration::from_secs(10)));
         let spawns = ctx
-            .project_applicability_progress
+            .project_applicability
+            .progress
             .refresh_spawns
             .load(Ordering::SeqCst);
         let before = crate::lsp::manager::applicability_metrics(&root).full_walks;
@@ -12678,7 +12334,8 @@ mod configure_applicability_tests {
             crate::lsp::manager::walk_applicable_area(&root, None, &config, None).unwrap();
         }
         assert_eq!(
-            ctx.project_applicability_progress
+            ctx.project_applicability
+                .progress
                 .refresh_spawns
                 .load(Ordering::SeqCst),
             spawns
@@ -12711,7 +12368,7 @@ mod configure_applicability_tests {
             Box::new(crate::parser::TreeSitterProvider::new()),
             config.clone(),
         );
-        let progress = &ctx.project_applicability_progress;
+        let progress = &ctx.project_applicability.progress;
         progress.scans.lock().held = true;
         ctx.refresh_project_applicability(Arc::new(config), false);
         let deadline = Instant::now() + Duration::from_secs(10);

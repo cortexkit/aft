@@ -11,7 +11,128 @@ fn output_log(frame: &Frame) -> OperationLog {
         caller: "desktop",
         channel: frame.header.channel,
         started: Instant::now(),
+        startup: StartupTiming::default(),
+        first_frame_sent: false,
     }
+}
+
+#[test]
+fn shells_v1_person_stop_row_keeps_killed_and_lost_distinct() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, _, task) = captured(dir.path(), b"", false, true);
+    let mut metadata = crate::bash_background::persistence::read_task_at(&task).unwrap();
+    for (status, exit, reason) in [
+        (BgTaskStatus::Killed, Some(137), "killed"),
+        (BgTaskStatus::FateUnknown, None, "lost"),
+    ] {
+        metadata.mark_terminal(status, exit, Some(STOPPED_BY_PERSON_REASON.into()));
+        let row = project_row(
+            &crate::bash_background::registry::ShellSnapshot {
+                metadata: metadata.clone(),
+                stdout: 0,
+                stderr: 0,
+                last_output_at_ms: None,
+            },
+            None,
+        );
+        assert_eq!(row.state, "ended");
+        assert_eq!(row.end_reason.as_deref(), Some(reason));
+        assert_eq!(row.stopped_by.as_deref(), Some("person"));
+        assert_eq!(row.exit.and_then(|exit| exit.code), exit);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shells_v1_stop_ends_a_different_sessions_task_and_publishes_the_reply_row() {
+    use crate::bash_background::{BashShell, HardKill, TaskSlot};
+    use crate::subc::wire::WriterFrame;
+
+    let (dir, ctx, executor, app) = status_context();
+    let root = dir.path().canonicalize().unwrap();
+    let registry = ctx.bash_background();
+    let task_id = registry
+        .spawn_with_shell_in_slot(
+            crate::sandbox_spawn::SpawnPlan::Unsandboxed,
+            "printf ready; exec sleep 30",
+            BashShell::Bash,
+            aft_engine::test_bridge::bash_remote::resolve_posix_shell(),
+            "agent-session".into(),
+            root.clone(),
+            HashMap::new(),
+            HardKill::After(Duration::from_secs(30)),
+            None,
+            root.join("store"),
+            TaskSlot::Foreground,
+            false,
+            false,
+            Some(root),
+        )
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !registry
+            .shell_snapshots()
+            .iter()
+            .any(|snapshot| snapshot.metadata.task_id == task_id && snapshot.stdout >= 5)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let service = Service::new(app, executor);
+    let _stop = service.stop.clone().drop_guard();
+    service.refresh(true).await;
+    let initial = service.state.read().await.rows[&task_id].clone();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<WriterFrame>(4);
+    let metrics = Arc::new(DispatchPathMetrics::new());
+    let identity = ManagementIdentity {
+        principal: Some(subc_protocol::Principal::Direct),
+        operator_app: Some(subc_protocol::peer::OperatorApp::new("alfonso-desktop", 42)),
+        ..Default::default()
+    };
+    let frame = Frame::build(
+        FrameType::Request,
+        subc_protocol::Flags(0),
+        41,
+        1,
+        1,
+        Vec::new(),
+    )
+    .unwrap();
+    service
+        .dispatch(
+            &tx,
+            &metrics,
+            &frame,
+            &identity,
+            &json!({"op":"shells.stop","task_id":task_id}),
+        )
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.header.ty, FrameType::Response);
+    let reply: Value = serde_json::from_slice(reply.body()).unwrap();
+    let row: Row = serde_json::from_value(reply["result"]["row"].clone()).unwrap();
+    assert_eq!(reply["result"]["result"], "stopped");
+    assert_eq!(row.state, "ended");
+    assert_eq!(row.end_reason.as_deref(), Some("killed"));
+    assert_eq!(row.stopped_by.as_deref(), Some("person"));
+    assert_eq!(row.exit.as_ref().and_then(|exit| exit.code), Some(137));
+    assert!(row.revision > initial.revision);
+    assert_eq!(service.state.read().await.rows[&task_id], row);
+    assert_eq!(
+        service.stop_task(task_id).await,
+        StopReply::AlreadyFinished { row }
+    );
+    let absent = "bash-0123456789abcdef".to_owned();
+    assert_eq!(
+        service.stop_task(absent.clone()).await,
+        StopReply::NotFound { task_id: absent }
+    );
 }
 
 #[test]
@@ -84,6 +205,11 @@ fn shells_v1_operation_logs_are_once_per_event_and_content_free() {
             }
             service.dispatch(&tx, &metrics, &request(4), &identity, &json!({"method":"shells.output","params":{"task_id":"secret-command\nsecond-line","ansi":"invalid"}})).await.unwrap();
             assert_eq!(receive(&mut frames).await.unwrap().unwrap().header.ty, FrameType::Error);
+            let refresh = service.refresh_gate.lock().await;
+            service.dispatch(&tx, &metrics, &request(5), &identity, &json!({"method":"shells.watch"})).await.unwrap();
+            assert!(service.cancel(route_key(41, 1), 5).await);
+            assert_eq!(receive(&mut frames).await.unwrap().unwrap().header.ty, FrameType::StreamEnd);
+            drop(refresh);
             service.drain().await;
             service.stop();
             task_id
@@ -93,11 +219,12 @@ fn shells_v1_operation_logs_are_once_per_event_and_content_free() {
         .into_iter()
         .filter(|line| line.starts_with("INFO shells/v1 "))
         .collect();
-    assert_eq!(lines.len(), 6, "one line per event: {lines:?}");
+    assert_eq!(lines.len(), 7, "one line per event: {lines:?}");
     let normalized: Vec<_> = lines
         .iter()
         .map(|line| {
             line.split_whitespace()
+                .filter(|field| !field.starts_with("startup_ms="))
                 .map(|field| {
                     if let Some(value) = field.strip_prefix("elapsed_ms=") {
                         value.parse::<u128>().unwrap();
@@ -129,13 +256,14 @@ fn shells_v1_operation_logs_are_once_per_event_and_content_free() {
         normalized[1],
         "INFO shells/v1 open: op=shells.watch caller=phone channel=41 elapsed_ms=<ms>"
     );
-    assert_eq!(normalized[2], "INFO shells/v1 end: op=shells.watch caller=phone channel=41 reason=client_cancel elapsed_ms=<ms>");
+    assert_eq!(normalized[2], "INFO shells/v1 end: op=shells.watch caller=phone channel=41 reason=client_cancel elapsed_ms=<ms> first_frame_sent=true");
     assert_eq!(normalized[3], format!("INFO shells/v1 open: op=shells.output caller=phone channel=41 elapsed_ms=<ms> task_id={task_id:?}"));
-    assert_eq!(normalized[4], "INFO shells/v1 end: op=shells.output caller=phone channel=41 reason=task_finished elapsed_ms=<ms>");
+    assert_eq!(normalized[4], "INFO shells/v1 end: op=shells.output caller=phone channel=41 reason=task_finished elapsed_ms=<ms> first_frame_sent=true");
     assert_eq!(
         normalized[5],
         "INFO shells/v1 refusal: op=shells.output code=invalid_params"
     );
+    assert_eq!(normalized[6], "INFO shells/v1 end: op=shells.watch caller=phone channel=41 reason=client_cancel elapsed_ms=<ms> first_frame_sent=false");
     for line in &lines {
         assert!(
             !line.contains('\n') && !line.contains('\r'),
@@ -941,7 +1069,7 @@ async fn shells_v1_output_real_files_default_backfill_exact_resume_and_end_recor
             },
             &CancellationToken::new(),
             &CancellationToken::new(),
-            &output_log(&frame),
+            &mut output_log(&frame),
         )
         .await
         .unwrap()
@@ -1001,7 +1129,7 @@ async fn shells_v1_output_real_files_default_backfill_exact_resume_and_end_recor
             },
             &CancellationToken::new(),
             &CancellationToken::new(),
-            &output_log(&frame),
+            &mut output_log(&frame),
         )
         .await
         .unwrap();
@@ -1326,7 +1454,7 @@ async fn shells_v1_output_pty_screen_uses_masked_renderer_and_cursor() {
             },
             &CancellationToken::new(),
             &CancellationToken::new(),
-            &output_log(&frame),
+            &mut output_log(&frame),
         )
         .await
         .unwrap();

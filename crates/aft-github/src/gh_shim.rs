@@ -1968,7 +1968,7 @@ where
         }
         ManifestResolution::Regressed { manifest, problem } => {
             unavailable.push(format!(
-                "the installed routing manifest failed verification ({}), so governed writes are refused until a valid manifest is installed",
+                "Governed writes unavailable: the installed routing manifest failed verification ({}), so governed writes are refused until a valid manifest is installed",
                 problem.status_label()
             ));
             format!(
@@ -1979,7 +1979,7 @@ where
         }
         ManifestResolution::Invalid(problem) => {
             unavailable.push(format!(
-                "the installed routing manifest failed verification ({})",
+                "Governed writes unavailable: the installed routing manifest failed verification ({})",
                 problem.status_label()
             ));
             format!("failed verification: {}", problem.status_label())
@@ -1990,7 +1990,7 @@ where
     let identity_line = match (&manifest, repository.as_deref()) {
         (_, None) => {
             unavailable.push(
-                "no repository: this directory has no github.com origin remote and GH_REPO is unset, so no bot binding applies here (a write that names a bound repository with --repo uses that repository's bot)"
+                "Governed writes unavailable: no repository: this directory has no github.com origin remote and GH_REPO is unset, so no bot binding applies here (a write that names a bound repository with --repo uses that repository's bot)"
                     .to_string(),
             );
             "X Governed writes: none (no repository)".to_string()
@@ -2002,7 +2002,7 @@ where
                 ),
                 None => {
                     unavailable.push(format!(
-                        "{repository} is not bound to a bot in the signed routing manifest, so writes there are refused unless the operator approves them with GH_SHIM_BYPASS=operator"
+                        "Governed writes unavailable: {repository} is not bound to a bot in the signed routing manifest, so writes there are refused unless the operator approves them with GH_SHIM_BYPASS=operator"
                     ));
                     format!(
                         "X Governed writes: none ({repository} is unbound; writes are refused unless the operator bypass applies)"
@@ -2039,7 +2039,7 @@ where
         "  - Reads: run by the real gh under the operator's own gh login, not the bot identity\n",
     );
     for reason in &unavailable {
-        text.push_str(&format!("Governed writes unavailable: {reason}\n"));
+        text.push_str(&format!("{reason}\n"));
     }
     AuthStatusAnswer::Report {
         text,
@@ -2060,21 +2060,21 @@ fn auth_status_routing_problem(
     let Some(connection_file) = connection_file_from_config_doc(config_doc.unwrap_or("")) else {
         return Err((
             "no governance connection file is configured".to_string(),
-            "governed routing is not configured: the user aft.jsonc names no subc.connection_file"
+            "Governed GitHub writes are not set up. Ask the person to connect this session to the service that authorizes them."
                 .to_string(),
         ));
     };
     if !connection_file.is_file() {
         return Err((
             "the configured governance connection file is missing".to_string(),
-            "governed routing is unavailable: the configured governance connection file does not exist, so the governance daemon is not running"
+            "Governed writes unavailable: governed routing is unavailable: the configured governance connection file does not exist, so the governance daemon is not running"
                 .to_string(),
         ));
     }
     let Some(record) = load_rung_record(paths) else {
         return Err((
             "connection file present; no rung recorded yet".to_string(),
-            "governed routing has not been confirmed on this machine yet (no rung recorded); the next governed write probes the governance daemon"
+            "Governed writes unavailable: governed routing has not been confirmed on this machine yet (no rung recorded); the next governed write probes the governance daemon"
                 .to_string(),
         ));
     };
@@ -2105,7 +2105,7 @@ fn auth_status_routing_problem(
     Err((
         format!("last rung {rung}: {causes}, recorded {age}s ago; connection file present"),
         format!(
-            "governed routing is unavailable: the last rung recorded was {rung} ({causes}), not R3"
+            "Governed writes unavailable: governed routing is unavailable: the last rung recorded was {rung} ({causes}), not R3"
         ),
     ))
 }
@@ -3299,17 +3299,15 @@ struct RouteHolder {
 
 fn route_holder(entries: &[subc_client_rs::CatalogEntry]) -> RouteHolder {
     select_route_holder(entries.iter().filter_map(|entry| {
-        entry
-            .roles
-            .iter()
-            .any(|role| {
+        (entry.is_running()
+            && entry.roles.iter().any(|role| {
                 matches!(
                     role,
                     ProviderRole::ManagementSurface { operations, .. }
                         if operations.iter().any(|operation| operation.name == ROUTING_OPERATION)
                 )
-            })
-            .then(|| entry.module_id.clone())
+            }))
+        .then(|| entry.module_id.clone())
     }))
 }
 
@@ -13653,7 +13651,7 @@ INHERITED FLAGS
             || Some("cortexkit/aft".to_string()),
         ));
         assert_eq!(exit_code, 1);
-        assert!(text.ends_with("Governed writes unavailable: governed routing is not configured: the user aft.jsonc names no subc.connection_file\n"), "{text}");
+        assert!(text.ends_with("Governed GitHub writes are not set up. Ask the person to connect this session to the service that authorizes them.\n"), "{text}");
     }
 
     #[test]

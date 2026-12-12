@@ -15,15 +15,89 @@ pub(super) fn resolve_code_file(path: &Path, project: Option<&Path>) -> Option<P
     resolve_with(path, Some(project))
 }
 
+/// A link a command in the line creates: where it will be (a physical path)
+/// and the path it leads to, read from the link's folder when relative;
+/// `None` when the scan can't tell.
+pub(super) type CreatedLink = (PathBuf, Option<PathBuf>);
+
+/// A folder below which a command may create symlinks the scan can't see,
+/// and whether the folder itself may become one (a copied or moved symlink
+/// lands at that very path).
+pub(super) type Region = (PathBuf, bool);
+
+/// Whether the system looks file names up in any letter case: macOS (APFS
+/// and HFS+ by default) and Windows do.
+pub(super) const FOLD_CASE: bool = cfg!(any(target_os = "macos", windows));
+
+/// Whether `path` is `root` or below it, comparing names in any letter case
+/// when `fold_case` is set.
+pub(super) fn path_starts_with(path: &Path, root: &Path, fold_case: bool) -> bool {
+    if !fold_case {
+        return path.starts_with(root);
+    }
+    let fold = |path: &Path| -> Vec<String> {
+        path.components()
+            .map(|component| component.as_os_str().to_string_lossy().to_lowercase())
+            .collect()
+    };
+    fold(path).starts_with(&fold(root))
+}
+
+/// [`path_starts_with`] with the host's letter-case rule, both ways.
+pub(super) fn same_path(a: &Path, b: &Path) -> bool {
+    path_starts_with(a, b, FOLD_CASE) && path_starts_with(b, a, FOLD_CASE)
+}
+
+/// How a path resolves once the line's own links exist.
+pub(super) enum Created {
+    Resolved(PathBuf),
+    /// The path leads through a link whose target the scan can't tell.
+    Unknown,
+    /// The path can't be followed (a link loop or an unreadable folder).
+    Failed,
+}
+
+/// [`resolve`] with stream folders allowed, where the `created` links exist
+/// as well; one of them takes the place of anything at its location. A
+/// path that reaches anything below one of the `regions` folders (or the
+/// folder itself, when it may become a link), where links the scan can't
+/// see may appear, is unknown.
+pub(super) fn resolve_with_created(
+    path: &Path,
+    created: &[CreatedLink],
+    regions: &[Region],
+) -> Created {
+    let mut unknown = false;
+    match resolve_walk(path, None, created, regions, &mut unknown) {
+        Some(resolved) => Created::Resolved(resolved),
+        None if unknown => Created::Unknown,
+        None => Created::Failed,
+    }
+}
+
 /// `streams` is `None` when stream folders are allowed, and otherwise holds
 /// the project folder for [`stream_path_in`].
 fn resolve_with(path: &Path, streams: Option<Option<&Path>>) -> Option<PathBuf> {
-    fn walk(
-        path: &Path,
-        resolved: &mut PathBuf,
-        links: &mut usize,
-        streams: Option<Option<&Path>>,
-    ) -> Option<()> {
+    resolve_walk(path, streams, &[], &[], &mut false)
+}
+
+/// `unknown` is set when the walk stops at a created link with no known
+/// target or below a region.
+fn resolve_walk(
+    path: &Path,
+    streams: Option<Option<&Path>>,
+    created: &[CreatedLink],
+    regions: &[Region],
+    unknown: &mut bool,
+) -> Option<PathBuf> {
+    struct Walk<'a> {
+        links: usize,
+        streams: Option<Option<&'a Path>>,
+        created: &'a [CreatedLink],
+        regions: &'a [Region],
+        unknown: &'a mut bool,
+    }
+    fn walk(path: &Path, resolved: &mut PathBuf, state: &mut Walk<'_>) -> Option<()> {
         for component in path.components() {
             match component {
                 Component::CurDir => continue,
@@ -37,17 +111,43 @@ fn resolve_with(path: &Path, streams: Option<Option<&Path>>) -> Option<PathBuf> 
                 }
                 Component::Normal(name) => resolved.push(name),
             }
-            if let Some(project) = streams {
+            if let Some(project) = state.streams {
                 if is_stream(resolved, project) {
                     return None;
                 }
             }
+            if state.regions.iter().any(|(root, itself)| {
+                path_starts_with(resolved, root, FOLD_CASE)
+                    && (*itself || !same_path(resolved, root))
+            }) {
+                *state.unknown = true;
+                return None;
+            }
+            // Two different links made at one place: which one is there
+            // when a path runs through it depends on the order the line
+            // runs them in, and a later `rm` or `mv` may have taken either.
+            let mut created = state
+                .created
+                .iter()
+                .filter(|(location, _)| same_path(location, resolved));
+            let first = created.next();
+            if let Some((_, target)) = first {
+                let contested = created.any(|(_, other)| other != target);
+                let Some(target) = target.as_ref().filter(|_| !contested) else {
+                    *state.unknown = true;
+                    return None;
+                };
+                state.links = state.links.checked_sub(1)?;
+                resolved.pop();
+                walk(target, resolved, state)?;
+                continue;
+            }
             match std::fs::symlink_metadata(&resolved) {
                 Ok(metadata) if metadata.is_symlink() => {
-                    *links = links.checked_sub(1)?;
+                    state.links = state.links.checked_sub(1)?;
                     let target = std::fs::read_link(&resolved).ok()?;
                     resolved.pop();
-                    walk(&target, resolved, links, streams)?;
+                    walk(&target, resolved, state)?;
                 }
                 Ok(_) => {}
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -61,8 +161,14 @@ fn resolve_with(path: &Path, streams: Option<Option<&Path>>) -> Option<PathBuf> 
         return None;
     }
     let mut resolved = PathBuf::new();
-    let mut remaining_links = 40;
-    walk(path, &mut resolved, &mut remaining_links, streams)?;
+    let mut state = Walk {
+        links: 40,
+        streams,
+        created,
+        regions,
+        unknown,
+    };
+    walk(path, &mut resolved, &mut state)?;
     Some(resolved)
 }
 

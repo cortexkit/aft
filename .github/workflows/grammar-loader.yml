@@ -2,13 +2,28 @@ name: Grammar loader
 
 on:
   pull_request:
+    # Pull requests run this 6-platform workflow only when they touch
+    # downloaded-grammar code, its fixtures, the build inputs it depends on, or
+    # this workflow. The Rust PR advisory workflow builds and unit-tests the
+    # wasm-grammars feature on pull requests, the Tests workflow does on train
+    # branches, and every push to main runs this workflow in full, so a break
+    # elsewhere still shows on main.
     paths:
       - Cargo.toml
-      - crates/**
-      - crates/aft/**
       - Cargo.lock
+      - crates/*/Cargo.toml
+      - grammars/**
+      - crates/aft-parse/**
+      - crates/aft-base/src/lang_id.rs
+      - crates/**/grammar*
+      - crates/**/grammar*/**
+      - crates/**/luau*
+      - crates/**/luau*/**
       - scripts/stage-card.sh
       - scripts/ck-aft.entitlements.plist
+      - scripts/check-published-grammars.py
+      - grammars/*.pin.json
+      - scripts/check-cmake.sh
       - .github/workflows/grammar-loader.yml
       - .github/workflows/release.yml
       - .github/workflows/tests.yml
@@ -63,37 +78,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Check published grammar hashes and sizes against the manifest
-        run: |
-          python3 - <<'PY'
-          import hashlib, json, time, urllib.error, urllib.request
-          from pathlib import Path
-
-          def download(url, limit):
-              # GitHub's release CDN sometimes answers a redirect with a 5xx or
-              # with 618 "jwt:expired" for its own signed URL. Those are
-              # service errors, not a changed asset, so try again twice.
-              for attempt in range(3):
-                  try:
-                      with urllib.request.urlopen(url, timeout=60) as response:
-                          return response.read(limit)
-                  except urllib.error.HTTPError as error:
-                      if attempt == 2 or not (error.code >= 500 or error.code == 618):
-                          raise
-                  except urllib.error.URLError:
-                      if attempt == 2:
-                          raise
-                  time.sleep(10)
-
-          manifest = json.loads(Path('crates/aft-parse/src/grammar/manifest.json').read_text())
-          for entry in manifest['grammars']:
-              assert entry['url'].startswith('https://github.com/cortexkit/aft/releases/download/grammars-')
-              body = download(entry['url'], entry['size'] + 1)
-              assert len(body) == entry['size'], (len(body), entry['size'])
-              assert hashlib.sha256(body).hexdigest() == entry['sha256']
-              if entry['language'] == 'luau':
-                  assert body == Path('crates/aft/tests/fixtures/grammars', entry['sha256'] + '.wasm').read_bytes()
-              print(f"Published {entry['language']} grammar: SHA-256 and size match")
-          PY
+        run: python3 scripts/check-published-grammars.py
 
   loader:
     strategy:
@@ -184,6 +169,48 @@ jobs:
             [[ "$listing" == *"commands::grammar_tests::luau_s4_round4_non_luau_failures_preserve_main_search_contract: test"* ]] || { echo 'missing aft-tools grammar loader tests' >&2; exit 1; }
           fi
           cargo test "${args[@]}"
+      - name: HLSL outline and zoom with the published grammar
+        if: matrix.os != 'windows-11-arm'
+        run: |
+          export AFT_TEST_HLSL_WASM="$RUNNER_TEMP/aft-hlsl.wasm"
+          python_bin=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python_bin=python
+            AFT_TEST_HLSL_WASM="$(cygpath -m "$AFT_TEST_HLSL_WASM")"
+          fi
+          "$python_bin" - <<'PY'
+          import hashlib, json, os, time, urllib.error, urllib.request
+          from pathlib import Path
+
+          manifest = json.loads(Path('crates/aft-parse/src/grammar/manifest.json').read_text())
+          entry = next(entry for entry in manifest['grammars'] if entry['language'] == 'hlsl')
+          assert entry['url'].startswith('https://github.com/cortexkit/aft/releases/download/grammars-')
+          # Retry transient CDN errors, including 618 for an expired signed redirect.
+          for attempt in range(3):
+              try:
+                  with urllib.request.urlopen(entry['url'], timeout=60) as response:
+                      body = response.read(entry['size'] + 1)
+                  break
+              except urllib.error.HTTPError as error:
+                  if attempt == 2 or not (error.code >= 500 or error.code == 618):
+                      raise
+              except urllib.error.URLError:
+                  if attempt == 2:
+                      raise
+              time.sleep(10)
+
+          assert len(body) == entry['size'], (len(body), entry['size'])
+          assert hashlib.sha256(body).hexdigest() == entry['sha256'], 'HLSL grammar SHA-256 mismatch'
+          Path(os.environ['AFT_TEST_HLSL_WASM']).write_bytes(body)
+          print(f"Published HLSL grammar: SHA-256 and size ({len(body)} bytes) match")
+          PY
+
+          # Keep the loader test's package and feature set so Cargo reuses its build.
+          test_name=commands::grammar_tests::hlsl::hlsl_outline_and_zoom_with_a_staged_grammar
+          args=(--locked --features wasm-grammars,test-hooks -p agent-file-tools -p aft-engine -p aft-base -p aft-db -p aft-edit -p aft-index -p aft-tools --lib -- "$test_name" --exact --include-ignored)
+          listing="$(cargo test "${args[@]}" --list)"
+          [[ "$listing" == *"$test_name: test"* ]] || { echo 'missing aft-tools HLSL outline and zoom test' >&2; exit 1; }
+          cargo test "${args[@]}"
       - name: Process restart and concurrent publication
         run: |
           # The same package list as the step above gives the same feature
@@ -193,6 +220,10 @@ jobs:
           listing="$(cargo test "${args[@]}" --list)"
           [[ "$listing" == *"grammar_loader_two_processes_publish_without_storage_retry: test"* ]] || { echo 'missing grammar-loader concurrent publication test' >&2; exit 1; }
           cargo test "${args[@]}"
+      - name: SystemVerilog outline and zoom with the published grammar
+        run: python3 scripts/check-published-grammars.py --systemverilog-fixture
+      - name: Verify offline SystemVerilog reading and missing-grammar errors
+        run: cargo test --features wasm-grammars,test-hooks --locked -p agent-file-tools --test integration -- systemverilog_outline_test --include-ignored
       - name: Luau extraction tests
         if: matrix.os != 'windows-11-arm'
         run: |

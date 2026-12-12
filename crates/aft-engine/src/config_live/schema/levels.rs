@@ -36,7 +36,7 @@ fn annotate_children(node: &mut Value, path: &str) -> Option<Level> {
             } else {
                 format!("{path}.{name}")
             };
-            if PLUGIN_ONLY_KEYS.contains(&path.as_str()) {
+            if PLUGIN_ONLY_KEYS.contains(&path.as_str()) || child["x-ck-hidden"] == true {
                 return None;
             }
             let approved = approved_level(&path);
@@ -117,6 +117,7 @@ fn approved_level(path: &str) -> Level {
         | "search"
         | "search.rerank"
         | "search.rerank.api_key_env"
+        | "search.rerank.api_key"
         | "search.rerank.backend"
         | "search.rerank.endpoint"
         | "search.rerank.model"
@@ -124,6 +125,7 @@ fn approved_level(path: &str) -> Level {
         | "search.rerank.top_n"
         | "semantic"
         | "semantic.api_key_env"
+        | "semantic.api_key"
         | "semantic.backend"
         | "semantic.base_url"
         | "semantic.max_files"

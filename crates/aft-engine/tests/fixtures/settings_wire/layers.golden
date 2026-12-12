@@ -34,6 +34,8 @@
 /checker: all
 /checker/*: all
 /configure_warnings_delivery: all
+/dev: user
+/dev/text_overrides: user
 /disabled_tools: user
 /disabled_tools/*: user
 /durability: user
@@ -122,14 +124,15 @@
 /revision_reads: all
 /sandbox: all
 /sandbox/profile: all
-/sandbox/profile/head: raise_only ["off","relaxed","strict"]
-/sandbox/profile/worker: raise_only ["off","relaxed","strict"]
+/sandbox/profile/head: raise_only ["off","credentials","standard","strict"]
+/sandbox/profile/worker: raise_only ["off","credentials","standard","strict"]
 /sandbox/read_deny: user
 /sandbox/read_deny/*: user
 /sandbox/write_allow: user
 /sandbox/write_allow/*: user
 /search: all
 /search/rerank: all
+/search/rerank/api_key: user
 /search/rerank/api_key_env: user
 /search/rerank/backend: all
 /search/rerank/endpoint: user
@@ -137,6 +140,7 @@
 /search/rerank/timeout_ms: user
 /search/rerank/top_n: user
 /semantic: all
+/semantic/api_key: user
 /semantic/api_key_env: user
 /semantic/backend: user
 /semantic/base_url: user

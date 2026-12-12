@@ -69,6 +69,31 @@ fn stage2_skip_disclosure_is_sorted_bounded_deduplicated_and_non_failing() {
 }
 use std::sync::mpsc::{channel, Receiver, Sender};
 
+#[cfg(all(test, unix))]
+thread_local! {
+    pub(super) static NEXT_CALL_LIMITER: std::cell::Cell<Option<Arc<Limiter>>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, unix))]
+pub(super) struct ResultWaitClock {
+    time: Mutex<Instant>,
+    waiting: Sender<(Instant, Sender<()>)>,
+}
+
+#[cfg(all(test, unix))]
+impl ResultWaitClock {
+    pub(super) fn now(&self) -> Instant {
+        *self.time.lock().unwrap()
+    }
+
+    pub(super) fn before_result_wait(&self, deadline: Instant) {
+        let (resume, paused) = channel();
+        if self.waiting.send((deadline, resume)).is_ok() {
+            let _ = paused.recv();
+        }
+    }
+}
+
 struct HelperGate {
     reached: Sender<()>,
     release: Receiver<()>,
@@ -224,61 +249,122 @@ impl Drop for BlockDirectory {
     }
 }
 
+#[cfg(all(test, unix))]
+fn walk_response_with_blocked_directory(root: &Path, delay_directory_failure: bool) -> Response {
+    let keep = root.join("keep.rs");
+    let child = root.join("child");
+    std::fs::write(&keep, "fn keep() {}\n").unwrap();
+    std::fs::create_dir(&child).unwrap();
+    let blocked = BlockDirectory::new(&child);
+    let before_error_gate = delay_directory_failure.then(|| stall_running_helper(&child));
+    let after_error = root.join("after-directory-error");
+    let after_error_gate = stall_running_helper(&after_error);
+
+    let watchdog = Duration::from_secs(30);
+    let queued_at = Instant::now();
+    // Keep the walk deadline earlier than the access and request limits, but
+    // far enough in the future that only the injected clock reaches it.
+    let deadline = queued_at + Duration::from_secs(120);
+    let access_budget = Duration::from_secs(180);
+    let (waiting, waits) = channel();
+    let clock = Arc::new(ResultWaitClock {
+        time: Mutex::new(queued_at),
+        waiting,
+    });
+    let limiter = Limiter::new(1);
+    assert!(limiter.test_clock.set(Arc::clone(&clock)).is_ok());
+    let root = root.to_path_buf();
+    let (response_tx, response_rx) = channel();
+    let caller = std::thread::spawn(move || {
+        NEXT_CALL_LIMITER.set(Some(limiter));
+        let budget = Budget::after(Duration::from_secs(240)).with_access_budget(access_budget);
+        let response = with_budget(Some(budget), || {
+            let (files, completion) =
+                run_walk(&root, Some(deadline), Vec::new(), move |_, progress| {
+                    progress.update(|files| files.push(keep.clone()));
+                    let error = probe_directory(&child, None).unwrap_err();
+                    assert!(error.to_string().contains("read_blocked"), "{error}");
+                    // Keep the helper from delivering a result before the caller times out.
+                    after_helper_start(&after_error);
+                    Ok(vec![keep])
+                });
+            assert!(completion.incomplete);
+            assert!(completion.time_limit);
+            finish_response(Response::success(
+                "walk-gaps",
+                serde_json::json!({"complete": true, "files": files}),
+            ))
+        });
+        response_tx.send(response).unwrap();
+    });
+
+    let (wait_until, check_deadline) = waits.recv_timeout(watchdog).unwrap();
+    assert_eq!(wait_until, deadline);
+    before_error_gate
+        .as_ref()
+        .unwrap_or(&after_error_gate)
+        .reached
+        .recv_timeout(watchdog)
+        .expect("the helper must reach the requested side of the directory failure");
+    assert_eq!(
+        blocked.1.load(Ordering::Relaxed),
+        usize::from(!delay_directory_failure)
+    );
+
+    *clock.time.lock().unwrap() = deadline;
+    check_deadline.send(()).unwrap();
+    let response = response_rx.recv_timeout(watchdog).unwrap();
+    caller.join().unwrap();
+
+    if let Some(gate) = before_error_gate {
+        // Recreate a helper that finishes the probe only after the response.
+        drop(gate);
+        after_error_gate.reached.recv_timeout(watchdog).unwrap();
+    }
+    assert_eq!(blocked.1.load(Ordering::Relaxed), 1);
+    response
+}
+
+#[cfg(all(test, unix))]
+const EXPECTED_WALK_TIME_GAP: &str =
+    "Directory walk reached its time budget; only examined entries are reported.";
+
 #[cfg(unix)]
 #[test]
 fn walk_read_block_and_time_budget_report_both_gaps() {
     let dir = tempfile::tempdir().unwrap();
-    let keep = dir.path().join("keep.rs");
-    let child = dir.path().join("child");
-    std::fs::write(&keep, "fn keep() {}\n").unwrap();
-    std::fs::create_dir(&child).unwrap();
-    let blocked = BlockDirectory::new(&child);
-    let after_error = dir.path().join("after-directory-error");
-    let stall = stall_running_helper(&after_error);
-    let kept = keep.clone();
-    let blocked_child = child.clone();
-    let budget = Budget::after(Duration::from_secs(5)).with_access_budget(Duration::from_secs(2));
-    let response = with_budget(Some(budget), || {
-        let (files, completion) = run_walk(
-            dir.path(),
-            Some(Instant::now() + Duration::from_millis(300)),
-            Vec::<PathBuf>::new(),
-            move |_, progress| {
-                progress.update(|files| files.push(kept.clone()));
-                let error = probe_directory(&blocked_child, None).unwrap_err();
-                assert!(error.to_string().contains("read_blocked"));
-                // Keep the same walk alive after its injected directory failure
-                // until the caller's walk deadline expires.
-                after_helper_start(&after_error);
-                Ok(vec![kept])
-            },
-        );
-        assert!(completion.incomplete);
-        assert!(completion.time_limit);
-        finish_response(Response::success(
-            "walk-both-gaps",
-            serde_json::json!({
-                "complete": true, "files": files,
-            }),
-        ))
-    });
-    stall.reached.recv_timeout(Duration::from_secs(30)).unwrap();
-    assert_eq!(blocked.1.load(Ordering::Relaxed), 1);
+    let response = walk_response_with_blocked_directory(dir.path(), false);
     assert!(response.success, "{:?}", response.data);
     assert_eq!(response.data["complete"], false);
-    assert_eq!(response.data["files"], serde_json::json!([keep]));
-    let gaps = response.data["gaps"].as_array().unwrap();
-    assert_eq!(gaps.len(), 2);
     assert_eq!(
-        gaps[0],
-        "Directory walk reached its time budget; only examined entries are reported."
+        response.data["files"],
+        serde_json::json!([dir.path().join("keep.rs")])
     );
-    let named_gap = format!("read_blocked: {}:", child.display());
+    let gaps = response.data["gaps"].as_array().unwrap();
+    assert_eq!(gaps.len(), 2, "{gaps:?}");
+    assert_eq!(gaps[0], EXPECTED_WALK_TIME_GAP);
+    let named_gap = format!("read_blocked: {}:", dir.path().join("child").display());
     assert!(gaps[1].as_str().unwrap().starts_with(&named_gap));
     let text = response.data["text"].as_str().unwrap();
-    assert!(text.lines().any(|line| line
-        == "Directory walk reached its time budget; only examined entries are reported."));
+    assert!(text.lines().any(|line| line == EXPECTED_WALK_TIME_GAP));
     assert!(text.contains(&named_gap));
+}
+
+#[cfg(unix)]
+#[test]
+fn walk_time_budget_excludes_directory_failure_observed_after_response() {
+    let dir = tempfile::tempdir().unwrap();
+    let response = walk_response_with_blocked_directory(dir.path(), true);
+    assert!(response.success, "{:?}", response.data);
+    assert_eq!(response.data["complete"], false);
+    assert_eq!(
+        response.data["files"],
+        serde_json::json!([dir.path().join("keep.rs")])
+    );
+    assert_eq!(
+        response.data["gaps"],
+        serde_json::json!([EXPECTED_WALK_TIME_GAP])
+    );
 }
 
 #[test]
@@ -748,6 +834,15 @@ fn queued_time_without_request_budget_does_not_consume_running_access_budget() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("queued-without-request-budget");
     let gate = stall_helper(&path);
+    let (waiting, waits) = channel();
+    let queued_at = Instant::now();
+    let clock = Arc::new(ResultWaitClock {
+        time: Mutex::new(queued_at),
+        waiting,
+    });
+    let limiter = Limiter::new(1);
+    assert!(limiter.test_clock.set(Arc::clone(&clock)).is_ok());
+    let access_budget = Duration::from_secs(60);
     let (started_tx, started_rx) = channel();
     let (release_tx, release_rx) = channel();
     let (result_tx, result_rx) = channel();
@@ -757,8 +852,8 @@ fn queued_time_without_request_budget_does_not_consume_running_access_budget() {
             .send(run_with_timeout(
                 &path,
                 None,
-                Limiter::new(1),
-                Duration::from_secs(1),
+                limiter,
+                access_budget,
                 None,
                 move |_| {
                     started_tx.send(()).unwrap();
@@ -769,14 +864,29 @@ fn queued_time_without_request_budget_does_not_consume_running_access_budget() {
             .unwrap();
     });
     gate.reached.recv_timeout(IO_BUDGET).unwrap();
-    assert!(result_rx.recv_timeout(Duration::from_millis(750)).is_err());
+    let (queue_deadline, check_queue) = waits.recv_timeout(IO_BUDGET).unwrap();
+    assert_eq!(queue_deadline, queued_at + access_budget);
+
+    // Drive both deadlines ourselves so scheduling delays cannot use up the
+    // time between releasing the queued helper and checking its access budget.
+    let started_at = queued_at + Duration::from_secs(45);
+    *clock.time.lock().unwrap() = started_at;
     drop(gate);
-    let started = started_rx.recv_timeout(IO_BUDGET);
-    let early = result_rx.recv_timeout(Duration::from_millis(500));
-    let _ = release_tx.send(());
+    started_rx
+        .recv_timeout(IO_BUDGET)
+        .expect("the filesystem operation must actually start");
+
+    // Keep work blocked as the caller observes the expired queue deadline.
+    *clock.time.lock().unwrap() = queued_at + Duration::from_secs(75);
+    check_queue.send(()).unwrap();
+    let (running_deadline, check_running) = waits
+        .recv_timeout(IO_BUDGET)
+        .expect("the caller must wait past the queue deadline");
+    assert_eq!(running_deadline, started_at + access_budget);
+    release_tx.send(()).unwrap();
+    check_running.send(()).unwrap();
+    let result = result_rx.recv_timeout(IO_BUDGET).unwrap();
     caller.join().unwrap();
-    started.expect("the filesystem operation must actually start");
-    let result = early.unwrap_or_else(|_| result_rx.recv_timeout(IO_BUDGET).unwrap());
     assert_eq!(result.unwrap(), 42, "queueing is not a request deadline");
 }
 
@@ -861,6 +971,7 @@ fn shared_probe_waiter_keeps_shorter_request_deadline_after_owner_starts() {
 #[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
 #[test]
 fn shared_probe_waiters_preserve_owner_queue_and_access_timeout_codes() {
+    let watchdog = Duration::from_secs(30);
     for running in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_path_buf();
@@ -869,30 +980,52 @@ fn shared_probe_waiters_preserve_owner_queue_and_access_timeout_codes() {
         } else {
             stall_helper(&path)
         };
-        let budget =
-            Budget::after(Duration::from_secs(5)).with_access_budget(Duration::from_millis(200));
+        let queued_at = Instant::now();
+        let access_budget = Duration::from_millis(200);
+        let budget = Budget::after(Duration::from_secs(5)).with_access_budget(access_budget);
+        let (waiting, waits) = channel();
+        let clock = Arc::new(ResultWaitClock {
+            time: Mutex::new(queued_at),
+            waiting,
+        });
+        let limiter = Limiter::new(1);
+        assert!(limiter.test_clock.set(Arc::clone(&clock)).is_ok());
         let owner_path = path.clone();
         let owner_budget = budget.clone();
+        let owner_limiter = Arc::clone(&limiter);
         let (owner_tx, owner_rx) = channel();
         let owner = std::thread::spawn(move || {
-            let result = with_budget(Some(owner_budget), || probe_directory(&owner_path, None));
+            let result = with_budget(Some(owner_budget), || {
+                directory_with_limiter(&owner_path, None, || owner_limiter).map(|_| ())
+            });
             owner_tx.send(result).unwrap();
         });
-        gate.reached.recv_timeout(IO_BUDGET).unwrap();
+        gate.reached
+            .recv_timeout(watchdog)
+            .expect("the helper must reach the requested probe phase");
+        let (owner_deadline, check_owner) = waits
+            .recv_timeout(watchdog)
+            .expect("the owner must begin waiting for the helper result");
+        assert_eq!(owner_deadline, queued_at + access_budget);
+
+        // Expire the probe with the helper still gated. Keep the owner paused
+        // so the waiter classifies the pending probe, not the owner's error.
+        *clock.time.lock().unwrap() = queued_at + access_budget;
         let (result_tx, result_rx) = channel();
+        let waiter_budget = budget.clone();
         let waiter = std::thread::spawn(move || {
-            with_budget(Some(budget), || {
-                result_tx.send(probe_directory(&path, None)).unwrap();
+            with_budget(Some(waiter_budget), || {
+                result_tx
+                    .send(directory_with_limiter(&path, None, || limiter).map(|_| ()))
+                    .unwrap();
             });
         });
-        // A loaded runner can delay the test thread past an arbitrary short
-        // grace period while the timed-out helpers are still waiting at this gate.
-        // Observe both deadline results before releasing the helper.
         let result = result_rx
-            .recv_timeout(Duration::from_secs(30))
+            .recv_timeout(watchdog)
             .expect("the shared-probe waiter must observe its deadline");
+        check_owner.send(()).unwrap();
         let owner_result = owner_rx
-            .recv_timeout(Duration::from_secs(30))
+            .recv_timeout(watchdog)
             .expect("the shared-probe owner must observe its deadline");
         drop(gate);
         owner.join().unwrap();
@@ -906,6 +1039,10 @@ fn shared_probe_waiters_preserve_owner_queue_and_access_timeout_codes() {
         };
         assert_eq!(timeout_code(&owner_error), expected, "{owner_error}");
         assert_eq!(timeout_code(&waiter_error), expected, "{waiter_error}");
+        assert_eq!(
+            budget.measurements.directory_probes.load(Ordering::Relaxed),
+            1
+        );
     }
 }
 

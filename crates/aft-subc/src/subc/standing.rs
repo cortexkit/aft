@@ -4,7 +4,7 @@
 //! requests `tick` on a worker from its existing maintenance timer arm. Every
 //! root pass uses the existing executor's coalescable maintenance lane.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -24,6 +24,8 @@ use crate::standing_roots::{StandingRootEntry, StandingRoots};
 /// The standing cadence is intentionally the same arm cadence that already
 /// drives `due_maintenance_jobs`; no standing timer or scheduler is created.
 pub(super) const STANDING_MAINTENANCE_INTERVAL: std::time::Duration = super::DRAIN_TICK_PERIOD;
+// Standing roots have no watcher; this bounds the wait to discover edits without a session.
+const CURRENT_STANDING_RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub(super) struct StandingWorker {
     requests: Option<std::sync::mpsc::SyncSender<()>>,
@@ -162,6 +164,36 @@ fn probe_location(path: &std::path::Path) -> ProbeLocation {
     )
 }
 
+struct CacheProbeSchedule {
+    last_check: std::time::Instant,
+    deferred: HashSet<ProjectRootId>,
+}
+
+#[derive(Default)]
+struct StandingPassLog {
+    last: Mutex<HashMap<String, HashMap<&'static str, std::time::Instant>>>,
+}
+
+impl StandingPassLog {
+    fn outcome(&self, root: &str, outcome: &'static str, detail: std::fmt::Arguments<'_>) {
+        if self.should_log(root, outcome, std::time::Instant::now()) {
+            log::info!("standing maintenance pass: root={root:?} outcome={outcome}: {detail}");
+        }
+    }
+
+    fn should_log(&self, root: &str, outcome: &'static str, now: std::time::Instant) -> bool {
+        let mut last = self.last.lock();
+        let outcomes = last.entry(root.to_owned()).or_default();
+        if outcomes.get(outcome).is_some_and(|time| {
+            now.saturating_duration_since(*time) < std::time::Duration::from_secs(60)
+        }) {
+            return false;
+        }
+        outcomes.insert(outcome, now);
+        true
+    }
+}
+
 /// Whether a fresh volume check (`probed`) left the cache state of the running
 /// config unchanged: availability and its reason, root identity, cache epoch
 /// and the semantic model folder must all match. Only a change needs the
@@ -231,13 +263,15 @@ pub(super) struct StandingActor {
     /// The configuration startup reconciliation reads: defaults, plus the
     /// daemon's storage directory when one was given.
     startup_config: Config,
+    process_context: Option<Arc<AppContext>>,
     observed_config: Mutex<Config>,
     reconciliation_failures: Mutex<ReconciliationFailureLog>,
     reconciliation_backoff: Mutex<ReconciliationBackoff>,
+    pass_log: Arc<StandingPassLog>,
     /// Root ids registered solely to host unbound standing work. Session actors
     /// are never removed by this owner.
     owned_actors: Mutex<HashMap<String, (ProjectRootId, bool)>>,
-    cache_checks: Mutex<HashMap<(ProbeLocation, ProbeLocation), std::time::Instant>>,
+    cache_checks: Mutex<HashMap<(ProbeLocation, ProbeLocation), CacheProbeSchedule>>,
 }
 
 impl StandingActor {
@@ -268,9 +302,11 @@ impl StandingActor {
             handoff_required: AtomicBool::new(false),
             startup: std::sync::Once::new(),
             startup_config: config.clone(),
+            process_context: None,
             observed_config: Mutex::new(config),
             reconciliation_failures: Mutex::new(ReconciliationFailureLog::default()),
             reconciliation_backoff: Mutex::new(ReconciliationBackoff::default()),
+            pass_log: Arc::new(StandingPassLog::default()),
             owned_actors: Mutex::new(HashMap::new()),
             cache_checks: Mutex::new(HashMap::new()),
         }
@@ -286,6 +322,11 @@ impl StandingActor {
         #[cfg(test)]
         let config = self.app.isolate_test_config(config);
         self.startup_config = config;
+        self
+    }
+
+    pub(super) fn with_process_context(mut self, context: Option<Arc<AppContext>>) -> Self {
+        self.process_context = context;
         self
     }
 
@@ -305,27 +346,41 @@ impl StandingActor {
         });
     }
 
-    /// Observe the current configuration only at a subc boundary. Session actor
-    /// contexts provide validated user-tier snapshots; unbound contexts created
-    /// by this actor have no harness marker and cannot preserve a retired config.
-    pub(super) fn observe_config_snapshot(&self) {
+    /// Prefer the resolved snapshot from a bound session. Without one, use the
+    /// process context, which receives only user settings, never project tiers.
+    fn observe_config_snapshot(&self) {
         let owned = self.owned_actors.lock().clone();
         let snapshot = self
             .executor
             .actor_entries()
             .into_iter()
-            .filter(|(root_id, ctx)| {
+            .filter_map(|(root_id, ctx)| {
+                let config = ctx.config();
+                if self.process_context.is_some()
+                    && (config.harness.is_none() || ctx.try_subc_unbound_quiesced() == Some(true))
+                {
+                    // Pending binds and retained actors from ended sessions
+                    // must not mask newer process settings.
+                    return None;
+                }
                 // A root this actor created has no harness marker. If RouteBind
                 // later reuses it, configure restores the marker and its new
                 // snapshot participates instead of being hidden by old ownership.
-                !owned.values().any(|(owned_root, owned_here)| {
-                    *owned_here && owned_root == root_id && ctx.config().harness.is_none()
-                })
+                let unbound_standing_actor = config.harness.is_none()
+                    && owned
+                        .values()
+                        .any(|(owned_root, owned_here)| *owned_here && *owned_root == root_id);
+                (!unbound_standing_actor).then_some((root_id, config))
             })
             .min_by(|(left, _), (right, _)| left.as_path().cmp(right.as_path()))
-            .map(|(_, ctx)| ctx.config().as_ref().clone());
+            .map(|(_, config)| config)
+            .or_else(|| {
+                self.process_context
+                    .as_ref()
+                    .map(|ctx| ctx.config_unpinned())
+            });
         if let Some(snapshot) = snapshot {
-            *self.observed_config.lock() = snapshot;
+            *self.observed_config.lock() = snapshot.as_ref().clone();
         }
     }
 
@@ -427,29 +482,72 @@ impl StandingActor {
             .lock()
             .retain(|storage, _| groups.contains_key(storage));
         for (storage, entries) in groups {
-            {
+            let deferred = {
                 let mut checked = self.cache_checks.lock();
-                if checked.get(&storage).is_some_and(|last| {
-                    now.saturating_duration_since(*last) < std::time::Duration::from_secs(60)
-                }) {
-                    continue;
+                match checked.get_mut(&storage) {
+                    Some(schedule)
+                        if now.saturating_duration_since(schedule.last_check)
+                            < std::time::Duration::from_secs(60) =>
+                    {
+                        Some(std::mem::take(&mut schedule.deferred))
+                    }
+                    _ => {
+                        checked.insert(
+                            storage.clone(),
+                            CacheProbeSchedule {
+                                last_check: now,
+                                deferred: HashSet::new(),
+                            },
+                        );
+                        None
+                    }
                 }
-                checked.insert(storage, now);
+            };
+            if deferred.as_ref().is_some_and(HashSet::is_empty) {
+                continue;
             }
             for (root, ctx) in entries {
+                if deferred
+                    .as_ref()
+                    .is_some_and(|roots| !roots.contains(&root))
+                {
+                    continue;
+                }
                 // Verify this context's configuration rather than borrowing
                 // another context's cache lease or unavailable status.
                 let running = ctx.config();
+                let try_unbound = || {
+                    if ctx.config().harness.is_none() {
+                        Some(true)
+                    } else {
+                        ctx.try_subc_unbound_quiesced()
+                    }
+                };
+                let defer = |root| {
+                    // Retry just this context next tick, without waiting on its
+                    // lifecycle or probing the rest of the cache group again.
+                    if let Some(schedule) = self.cache_checks.lock().get_mut(&storage) {
+                        schedule.deferred.insert(root);
+                    }
+                };
+                if try_unbound().is_none() {
+                    defer(root);
+                    continue;
+                }
                 let basis = CacheProbeBasis::of(&running);
                 let mut prepared = running.as_ref().clone();
                 drop(running);
                 root_cache::prepare_cache_root(&mut prepared);
                 let prepared = Arc::new(prepared);
+                let Some(unbound) = try_unbound() else {
+                    defer(root);
+                    continue;
+                };
                 let id = format!(
                     "subc-bind-cache-recovery-{}",
                     crate::path_identity::project_scope_key(root.as_path())
                 );
-                if ctx.config().harness.is_none() || ctx.subc_unbound_quiesced() {
+                if unbound {
                     let prepared = Arc::clone(&prepared);
                     let response_id = id.clone();
                     self.executor.submit_async(
@@ -533,8 +631,14 @@ impl StandingActor {
         self.retire_removed_actors(&report.removed, None);
         let contended = self.resume_entries_without_bound_session(&report.active_entries);
         for entry in report.active_entries {
-            if !contended.iter().any(|claim| claim.covers(&entry)) {
-                let _ = self.submit_entry_pass(entry, &snapshot);
+            if contended.iter().any(|claim| claim.covers(&entry)) {
+                self.pass_log.outcome(
+                    &entry.literal_path,
+                    "session_busy",
+                    format_args!("session lifecycle admission busy"),
+                );
+            } else {
+                let _ = self.submit_entry_pass_at(entry, &snapshot, now);
             }
         }
     }
@@ -636,6 +740,12 @@ impl StandingActor {
     /// that session binds the folder of a removed root, it has taken over the
     /// actor standing maintenance created there, which then stays registered.
     fn retire_removed_actors(&self, removed: &[String], binding: Option<&AppContext>) {
+        if !removed.is_empty() {
+            self.pass_log
+                .last
+                .lock()
+                .retain(|root, _| !removed.contains(root));
+        }
         let mut owned = self.owned_actors.lock();
         for literal_path in removed {
             if let Some((root_id, owned_here)) = owned.remove(literal_path) {
@@ -656,31 +766,51 @@ impl StandingActor {
     }
 
     /// Queues one pass over `entry` and returns the receiver of its reply,
-    /// or `None` when the root cannot enter the executor.
-    fn submit_entry_pass(
+    /// or `None` when the root is not due or cannot enter the executor.
+    fn submit_entry_pass_at(
         &self,
         entry: StandingRootEntry,
         snapshot: &Config,
+        now: std::time::Instant,
     ) -> Option<tokio::sync::oneshot::Receiver<crate::protocol::Response>> {
+        if !self.roots.verification_due(&entry.literal_path, now) {
+            return None;
+        }
         let root_id = self.ensure_actor(&entry, snapshot)?;
         let roots = self.roots.clone();
+        let pass_log = Arc::clone(&self.pass_log);
         let literal_path = entry.literal_path.clone();
         let executor_request_id = format!("subc-standing-pass-{}", entry.literal_path);
         let response_request_id = executor_request_id.clone();
         let job = Box::new(move |ctx: &AppContext| {
+            // A previous pass may have finished while this job was queued.
+            if !roots.verification_due(&literal_path, now.max(std::time::Instant::now())) {
+                return crate::protocol::Response::success(
+                    response_request_id,
+                    serde_json::json!({"standing": true, "entry": literal_path, "admitted": false}),
+                );
+            }
             if let Some(reason) = ctx.cache_unavailable_reason() {
+                pass_log.outcome(&literal_path, "cache_unavailable", format_args!("{reason}"));
                 return crate::protocol::Response::error(
                     &response_request_id,
                     root_cache::CACHE_DIR_UNAVAILABLE,
                     reason,
                 );
             }
-            let Some(admission) = roots.admit_build(&literal_path) else {
+            let Some(admission) = roots.admit_build_for_entry(&entry) else {
+                pass_log.outcome(
+                    &literal_path,
+                    "not_admitted",
+                    format_args!("standing ownership is paused or the entry is no longer active"),
+                );
                 return crate::protocol::Response::success(
                     response_request_id,
                     serde_json::json!({"standing": true, "entry": literal_path, "admitted": false}),
                 );
             };
+            let cancelled =
+                || crate::executor::current_job_cancelled() || admission.cancellation_requested();
             let Some(permit) =
                 crate::cold_build_limiter::acquire_standing_while_cancellable_with_limiter(
                     &ctx.cold_build_limiter(),
@@ -688,12 +818,21 @@ impl StandingActor {
                     format!("standing:{}", literal_path),
                     admission.publication.admission_epoch,
                     || !admission.cancellation_requested(),
-                    || {
-                        crate::executor::current_job_cancelled()
-                            || admission.cancellation_requested()
-                    },
+                    cancelled,
                 )
             else {
+                let (outcome, reason) = if cancelled() {
+                    (
+                        "cancelled",
+                        "cancelled before acquiring the cold-build slot",
+                    )
+                } else {
+                    (
+                        "yielded",
+                        "higher-priority work is waiting for the cold-build slot",
+                    )
+                };
+                pass_log.outcome(&literal_path, outcome, format_args!("{reason}"));
                 return crate::protocol::Response::success(
                     response_request_id,
                     serde_json::json!({"standing": true, "entry": literal_path, "admitted": false, "yielded": true}),
@@ -709,6 +848,7 @@ impl StandingActor {
             let strict_revision = admission.strict_mark_revision();
             // One data-layer bind or build covers every kind it builds.
             let mut data_layer_verified = None;
+            let mut proof_recorded = true;
             for kind in IndexKind::ALL {
                 if !entry.indexes.contains(&kind) {
                     continue;
@@ -723,31 +863,33 @@ impl StandingActor {
                     // The data layer's own writer orders its publications, so
                     // no search cache is read or written and no writer lease
                     // is taken.
-                    *data_layer_verified.get_or_insert_with(|| {
-                        let verified = crate::data_layer::standing::verify_current(
-                            &entry.resolved_target,
-                            &ctx.storage_dir(),
-                            crate::data_layer::standing::planes(&entry.indexes),
-                            || {
-                                !admission.cancellation_requested()
-                                    && !crate::executor::current_job_cancelled()
-                            },
-                        );
-                        #[cfg(test)]
-                        after_verify_for_test(&literal_path);
-                        verified
-                    })
+                    data_layer_verified
+                        .get_or_insert_with(|| {
+                            let verified = crate::data_layer::standing::verify_current(
+                                &entry.resolved_target,
+                                &ctx.storage_dir(),
+                                crate::data_layer::standing::planes(&entry.indexes),
+                                || !cancelled(),
+                            );
+                            #[cfg(test)]
+                            after_verify_for_test(&literal_path);
+                            verified
+                        })
+                        .as_ref()
+                        .is_ok_and(Option::is_some)
                 } else {
                     // Meaning search is not verified by standing passes;
                     // leave its durable strict flag set.
                     false
                 };
                 if verified {
-                    match roots.record_strict_verification_unless_marked(
+                    let recorded = roots.record_strict_verification_unless_marked(
                         &literal_path,
                         kind,
                         strict_revision,
-                    ) {
+                    );
+                    proof_recorded &= matches!(recorded, Ok(true));
+                    match recorded {
                         Ok(true) => {}
                         Ok(false) => log::debug!(
                             "standing strict verification for {} {} predates a newer strict mark; flag kept",
@@ -762,6 +904,57 @@ impl StandingActor {
                         ),
                     }
                 }
+            }
+            match data_layer_verified {
+                Some(Ok(Some(result))) => {
+                    let planes = crate::data_layer::standing::planes(&entry.indexes);
+                    let outcome = if result.published {
+                        "published"
+                    } else {
+                        if proof_recorded && !cancelled() {
+                            admission.defer_current_verification(
+                                strict_revision,
+                                now.max(std::time::Instant::now())
+                                    + CURRENT_STANDING_RECHECK_INTERVAL,
+                            );
+                        }
+                        "current"
+                    };
+                    pass_log.outcome(
+                        &literal_path,
+                        outcome,
+                        format_args!(
+                            "text={} callgraph={} files={} semantic_requested={} (standing passes do not fill meaning)",
+                            planes.text,
+                            planes.callgraph,
+                            result.files,
+                            entry.indexes.contains(&IndexKind::Semantic),
+                        ),
+                    );
+                }
+                Some(Err(error)) => pass_log.outcome(
+                    &literal_path,
+                    "verification_failed",
+                    format_args!("indexes={:?}: {error}", entry.indexes),
+                ),
+                Some(Ok(None)) => pass_log.outcome(
+                    &literal_path,
+                    "cancelled",
+                    format_args!("verification was cancelled by handoff or job cancellation"),
+                ),
+                None if cancelled() => pass_log.outcome(
+                    &literal_path,
+                    "cancelled",
+                    format_args!("cancelled before verification"),
+                ),
+                None => pass_log.outcome(
+                    &literal_path,
+                    "nothing_to_verify",
+                    format_args!(
+                        "indexes={:?}; standing passes do not fill meaning",
+                        entry.indexes
+                    ),
+                ),
             }
             crate::protocol::Response::success(
                 response_request_id,
@@ -2057,6 +2250,159 @@ mod tests {
         );
     }
 
+    #[test]
+    fn standing_uses_bound_snapshot_until_the_last_session_unbinds() {
+        let mut fixture = OwnedActorFixture::new();
+        let process = Arc::new(AppContext::from_app(
+            fixture.session.app(),
+            Config {
+                storage_dir: Some(fixture.session.storage_dir()),
+                ..Config::default()
+            },
+        ));
+        fixture.actor = fixture.actor.with_process_context(Some(process));
+        fixture
+            .session
+            .update_config(|config| config.harness = Some(crate::harness::Harness::Opencode));
+        fixture.session.mark_subc_bound();
+
+        fixture.actor.tick();
+        assert!(
+            fixture.standing_actor_registered(),
+            "the bound user list takes precedence"
+        );
+
+        fixture.session.mark_subc_unbound();
+        fixture.actor.tick();
+        assert!(fixture.actor.roots.entries().is_empty());
+        assert!(!fixture.standing_actor_registered());
+    }
+
+    #[test]
+    fn standing_passes_rate_limit_repeated_outcomes_per_root() {
+        use std::time::{Duration, Instant};
+
+        let log = StandingPassLog::default();
+        let now = Instant::now();
+        assert!(log.should_log("one", "published", now));
+        assert!(log.should_log("one", "current", now));
+        assert!(log.should_log("two", "published", now));
+        assert!(!log.should_log("one", "published", now + Duration::from_secs(59)));
+        assert!(log.should_log("one", "published", now + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn standing_builds_unrelated_roots_while_a_bound_session_holds_its_lifecycle() {
+        use crate::config::{IndexConfig, IndexRootConfig};
+        use std::time::{Duration, Instant};
+
+        let temp = tempfile::tempdir().unwrap();
+        let storage = temp.path().join("storage");
+        let umbrella = temp.path().join("repos");
+        let mut paths = Vec::new();
+        for name in ["gin", "django", "okhttp", "tokio"] {
+            let root = umbrella.join("corpora").join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("lib.rs"), format!("pub fn {name}() {{}}\n")).unwrap();
+            for args in [
+                vec!["init", "-q"],
+                vec!["add", "lib.rs"],
+                vec![
+                    "-c",
+                    "user.name=Standing Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-qm",
+                    name,
+                ],
+            ] {
+                let output = crate::git_test_support::git_command()
+                    .current_dir(&root)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "git fixture: {output:?}");
+            }
+            paths.push(std::fs::canonicalize(root).unwrap());
+        }
+        let session_root = paths[0].clone();
+        paths.push(std::fs::canonicalize(umbrella).unwrap());
+        let cache_dir = temp.path().join("cache");
+        std::fs::create_dir(&cache_dir).unwrap();
+        let mut config = Config {
+            project_root: Some(session_root.clone()),
+            storage_dir: Some(storage.clone()),
+            cache_dir: Some(cache_dir),
+            harness: Some(crate::harness::Harness::Opencode),
+            index: IndexConfig {
+                roots: paths
+                    .iter()
+                    .map(|path| IndexRootConfig {
+                        path: path.to_str().unwrap().to_owned(),
+                        indexes: vec![IndexKind::Search],
+                    })
+                    .collect(),
+            },
+            ..Config::default()
+        };
+        aft_engine::test_bridge::display_data::reader_floor::prepare_cache_root_for_test(
+            &mut config,
+        );
+        let session = Arc::new(AppContext::from_app(crate::test_app(), config));
+        session.set_canonical_cache_root(session_root.clone());
+        session.mark_subc_bound();
+        let executor = Arc::new(Executor::new());
+        executor.register_actor(
+            ProjectRootId::from_path(&session_root).unwrap(),
+            Arc::clone(&session),
+        );
+        let actor = StandingActor::new(session.app(), executor).with_startup_storage_dir(&storage);
+        actor.begin_session_bind(&session);
+        let conn = crate::db::open(&storage.join("aft.db")).unwrap();
+        let strict = |path: &Path| {
+            crate::db::standing_roots::needs_strict_verify(
+                &conn,
+                path.to_str().unwrap(),
+                IndexKind::Search,
+            )
+            .unwrap()
+            .expect("a freshness row for every configured root")
+        };
+        assert!(paths.iter().all(|path| strict(path)));
+        let now = Instant::now();
+        // Keep the bound session's lifecycle busy until the other repositories
+        // are verified. The cache probe and session claim must not wait on it.
+        session
+            .run_if_subc_bound_generation(session.configure_generation(), || {
+                actor.tick_at(now);
+                let deadline = Instant::now() + Duration::from_secs(30);
+                for root in &paths[1..4] {
+                    while strict(root) {
+                        assert!(Instant::now() < deadline, "{} never built", root.display());
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                assert!(strict(&session_root), "the bound root was not handed off");
+            })
+            .expect("the session was bound");
+        let deferred_count = || {
+            actor
+                .cache_checks
+                .lock()
+                .values()
+                .map(|schedule| schedule.deferred.len())
+                .sum::<usize>()
+        };
+        assert_eq!(
+            deferred_count(),
+            1,
+            "the busy session's cache probe was deferred"
+        );
+        actor.refresh_cache_roots(now + Duration::from_secs(1));
+        assert_eq!(deferred_count(), 0, "the next tick retried the cache probe");
+    }
+
     /// A standing entry over a small Rust crate, reconciled but with no
     /// pass run yet: its first snapshot leaves every kind strict.
     struct StandingFixture {
@@ -2116,7 +2462,7 @@ mod tests {
         fn pass(&self) {
             let reply = self
                 .actor
-                .submit_entry_pass(self.entry.clone(), &self.config)
+                .submit_entry_pass_at(self.entry.clone(), &self.config, std::time::Instant::now())
                 .expect("the root enters the executor")
                 .blocking_recv()
                 .expect("the pass replies");
@@ -2240,6 +2586,55 @@ mod tests {
             !fixture.search_cache().exists(),
             "a failed data layer build fell back to today's search cache"
         );
+    }
+
+    #[test]
+    fn a_current_standing_root_waits_between_verifications() {
+        let fixture = StandingFixture::new(vec![IndexKind::Search]);
+        fixture.pass(); // Publish the initial checkout.
+        let start = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+
+        let schedule = |now| {
+            fixture
+                .actor
+                .submit_entry_pass_at(fixture.entry.clone(), &fixture.config, now)
+        };
+        let verify = |now| {
+            let reply = schedule(now)
+                .expect("a current root must be scheduled again when due")
+                .blocking_recv()
+                .unwrap();
+            assert!(reply.success);
+            assert_ne!(reply.data["admitted"], false);
+        };
+        let interval = std::time::Duration::from_secs(60);
+        for recheck in 0..2 {
+            let now = start + interval * recheck;
+            verify(now);
+            for tick in 1..240 {
+                assert!(schedule(now + STANDING_MAINTENANCE_INTERVAL * tick).is_none());
+            }
+        }
+
+        fixture
+            .actor
+            .roots
+            .mark_observation_gap(&fixture.entry.literal_path, &[IndexKind::Search])
+            .unwrap();
+        verify(start + interval + STANDING_MAINTENANCE_INTERVAL);
+        assert!(!fixture.strict(IndexKind::Search));
+
+        fixture
+            .actor
+            .roots
+            .begin_case_a_bind(&fixture.entry.literal_path)
+            .unwrap();
+        fixture
+            .actor
+            .roots
+            .resume_after_session(&fixture.entry.literal_path, &[IndexKind::Search])
+            .unwrap();
+        verify(start + interval + STANDING_MAINTENANCE_INTERVAL * 2);
     }
 
     /// A session bind that marks the root strict after the pass verified it,

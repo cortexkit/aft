@@ -26,6 +26,7 @@ impl std::fmt::Display for ConfigObservationError {
 #[derive(Clone, Debug)]
 pub struct PreparedBindConfig {
     snapshot_id: u64,
+    installer_read_sequence: u64,
     root: PathBuf,
     harness: Harness,
     user_path: Option<PathBuf>,
@@ -70,6 +71,7 @@ impl PreparedBindConfig {
         root_key: &Path,
         harness: &Harness,
     ) -> Result<Arc<Self>, ConfigObservationError> {
+        let installer_read_sequence = crate::lsp_install_state::installer_settings_read_sequence();
         let (user, migration) = if let Some(user) = approved_user {
             (Some(ObservedFile::approved(user.snapshot())), None)
         } else if let Some(path) = user_path {
@@ -108,6 +110,7 @@ impl PreparedBindConfig {
             resolution.config.user_formatting = crate::config::UserFormatting::resolve(
                 Some(&approved.user_snapshot()),
                 Some(harness),
+                ConfigMode::Subc(None),
             );
         }
         let tiers = files.map(|file| file.tier.clone()).collect();
@@ -119,6 +122,7 @@ impl PreparedBindConfig {
         }
         Ok(Arc::new(Self {
             snapshot_id: NEXT_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed),
+            installer_read_sequence,
             root: root.into(),
             harness: harness.clone(),
             user_path: user_path.map(Path::to_path_buf),
@@ -135,6 +139,10 @@ impl PreparedBindConfig {
     }
     pub fn id(&self) -> u64 {
         self.snapshot_id
+    }
+
+    pub fn installer_read_sequence(&self) -> u64 {
+        self.installer_read_sequence
     }
 
     pub fn tiers(&self) -> &[ConfigTier] {

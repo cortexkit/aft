@@ -271,8 +271,7 @@ impl AppContext {
         // `<cache_dir>/index/<key>/` and `<cache_dir>/semantic/<key>/`; from
         // 0.64 every index lives in the index store, whose size the data layer
         // adds as `data_store_bytes` (see `data_layer::surfaces::apply_to_status`).
-        // The old folders are never read and `aft cache prune-legacy` deletes
-        // them, so status no longer sizes them. The two byte fields stay, at 0,
+        // The old folders are never read, so status no longer sizes them. The two byte fields stay, at 0,
         // because plugins and the status push contract read them.
         let storage_dir = config.storage_dir.as_ref().map(|d| d.display().to_string());
         let cache_dir = config.cache_storage_dir();
@@ -630,10 +629,15 @@ impl AppContext {
         let Some(project_root) = self.config().project_root.clone() else {
             return compression;
         };
+        // A bind can publish its root before selecting a harness, while a
+        // different root has already opened the process-wide database.
+        let Some(harness) = self.harness_opt() else {
+            return compression;
+        };
         let Some(db) = self.db() else {
             return compression;
         };
-        let harness = self.harness().storage_segment();
+        let harness = harness.storage_segment();
         let project_key = crate::path_identity::project_scope_key(&project_root);
         let cache = self.compression_aggregate_cache();
         // Status is polled with a short client timeout and must answer from

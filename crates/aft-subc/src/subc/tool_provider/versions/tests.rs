@@ -117,6 +117,15 @@ fn bash_admission_accepts_old_pin_with_description() {
 }
 
 #[test]
+fn previous_bash_major_one_pins_call_current_bash_without_the_escape_argument() {
+    for digest in [BASH_V2_LOCAL, BASH_V2_REMOTE] {
+        let pin = format!("tp2:bash:{digest}:1");
+        let call = bash_call(Some(pin), json!({"command":"printf existing-session"}));
+        assert_eq!(admit(&call).unwrap(), CallerRole::Head);
+    }
+}
+
+#[test]
 fn bash_admission_accepts_legacy_pins_without_description() {
     for (digest, semantics) in [
         (BASH_V1_LOCAL, 2),
@@ -134,7 +143,7 @@ fn bash_admission_accepts_legacy_pins_without_description() {
 fn bash_admission_only_relaxes_the_advertised_description_requirement() {
     let served = head_tool("bash");
     for tool in [&served.catalog, served.with_runon.as_ref().unwrap()] {
-        assert_eq!(tool.version, Some(ToolVersion::new(1, 4, 0)));
+        assert_eq!(tool.version, Some(ToolVersion::new(1, 6, 0)));
         assert_eq!(
             tool.input_schema["required"],
             json!(["command", "description"])
@@ -161,9 +170,9 @@ fn bash_admission_only_relaxes_the_advertised_description_requirement() {
 
 #[test]
 fn bash_admission_refuses_the_briefly_served_major_two_pin() {
+    let current = head_tool("bash").catalog.schema_pin().encode().unwrap();
     for digest in [BASH_V2_LOCAL, BASH_V2_REMOTE] {
         let sent = format!("tp2:bash:{digest}:2");
-        let current = format!("tp2:bash:{digest}:1");
         let call = bash_call(Some(sent.clone()), json!({"command":"printf old-bash"}));
         let refusal = admit(&call).unwrap_err();
         assert_eq!(refusal.code, "tool_major_changed");
@@ -328,6 +337,9 @@ fn every_served_legacy_variant_and_permanent_view_is_in_the_history() {
     assert_eq!(names, VERSIONS.iter().map(|(name, _)| *name).collect());
     for pin in crate::subc::tool_views::SHIPPED.keys() {
         assert!(legacy_admission_major(pin).is_some(), "{pin}");
+    }
+    for digest in [BASH_V2_LOCAL, BASH_V2_REMOTE] {
+        assert_eq!(shipped_major(&format!("tp1:bash:{digest}:3")), Some(2));
     }
     for key in SHIPPED.keys() {
         let tool = SchemaPin::parse(key).unwrap().tool;

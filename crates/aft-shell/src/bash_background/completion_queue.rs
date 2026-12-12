@@ -19,7 +19,63 @@ use std::ops::{Deref, DerefMut};
 use super::*;
 use crate::protocol::BashLongRunningFrame;
 
+struct NormalCompletionPush<'a>(&'a BgTask);
+
+impl<'a> NormalCompletionPush<'a> {
+    fn claim(task: &'a BgTask) -> Option<Self> {
+        let mut notice = task.terminal_notification.lock().ok()?;
+        if notice.watch_took_over || notice.sending_normal_push {
+            return None;
+        }
+        notice.sending_normal_push = true;
+        Some(Self(task))
+    }
+}
+
+impl Drop for NormalCompletionPush<'_> {
+    fn drop(&mut self) {
+        self.0
+            .terminal_notification
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sending_normal_push = false;
+        self.0.terminal_notification_sent.notify_all();
+    }
+}
+
 impl BgTask {
+    /// Once the normal publisher claims the push, a late watch must wait for
+    /// that callback before sending its own frame. Call with no locks held.
+    pub(super) fn lock_terminal_notification_for_watch(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, TerminalNotification>, &'static str> {
+        const SEND_WAIT: Duration = Duration::from_secs(2);
+        const POISONED: &str = "terminal_notification_poisoned";
+        let notice = self.terminal_notification.lock().map_err(|_| POISONED)?;
+        if !notice.sending_normal_push {
+            return Ok(notice);
+        }
+        #[cfg(test)]
+        tests::WAITING_FOR_NORMAL_COMPLETION_PUSH.with(|hook| {
+            if let Some(hook) = hook.take() {
+                hook();
+            }
+        });
+        let (notice, _) = self
+            .terminal_notification_sent
+            .wait_timeout_while(notice, SEND_WAIT, |notice| notice.sending_normal_push)
+            .map_err(|_| POISONED)?;
+        if notice.sending_normal_push {
+            drop(notice);
+            crate::slog_warn!(
+                "bash watch for {} timed out waiting for the normal completion push; proceeding with registration",
+                self.task_id
+            );
+            return self.terminal_notification.lock().map_err(|_| POISONED);
+        }
+        Ok(notice)
+    }
+
     pub(super) fn set_completion_delivered(
         &self,
         delivered: bool,
@@ -168,9 +224,9 @@ impl BgTaskRegistry {
             }
         }
         if owner.as_ref().is_some_and(|task| {
-            task.terminal_notification_routed
+            task.terminal_notification
                 .lock()
-                .is_ok_and(|routed| *routed)
+                .is_ok_and(|notice| notice.routed)
         }) {
             return;
         }
@@ -210,7 +266,7 @@ impl BgTaskRegistry {
                 let (mut output_preview, output_truncated, blob_lines) = render
                     .map(|cache| self.completion_preview_for_notice(metadata, cache, paths))
                     .unwrap_or_else(|| (String::new(), false, None));
-                if let Some(note) = rendered_execution_note(metadata) {
+                if let Some(note) = completion_preview::completion_note(metadata) {
                     output_preview = format!("{note}\n{output_preview}");
                 }
                 append_remote_report(&mut output_preview, metadata);
@@ -219,7 +275,11 @@ impl BgTaskRegistry {
                 if metadata.status == BgTaskStatus::Failed
                     || metadata.status == BgTaskStatus::FateUnknown
                 {
-                    if let Some(reason) = metadata.status_reason.as_deref() {
+                    if let Some(reason) = metadata
+                        .status_reason
+                        .as_deref()
+                        .filter(|reason| *reason != STOPPED_BY_PERSON_REASON)
+                    {
                         output_preview = if output_preview.is_empty() {
                             reason.to_string()
                         } else {
@@ -248,20 +308,14 @@ impl BgTaskRegistry {
         // Rendering may call an external compressor, so do not hold the
         // publication mutex across it. Recheck afterwards: a concurrent kill
         // can publish while the original completion is being rendered.
-        let mut routed = owner
-            .as_ref()
-            .and_then(|task| task.terminal_notification_routed.lock().ok());
-        if owner
-            .as_ref()
-            .is_some_and(|task| self.awaited_opening(task))
-        {
-            return;
-        }
-        if let Some(routed) = routed.as_mut() {
-            if **routed {
+        if let Some(task) = owner.as_ref() {
+            let Ok(mut notice) = task.terminal_notification.lock() else {
+                return;
+            };
+            if notice.routed || self.awaited_opening(task) {
                 return;
             }
-            **routed = true;
+            notice.routed = true;
         }
         #[cfg(any(test, feature = "test-support"))]
         self.inner
@@ -315,15 +369,35 @@ impl BgTaskRegistry {
 
         // A session ack can arrive through another root actor. Reconcile with
         // the shared rows before task-local watch flags decide terminal routing.
-        self.sync_memory_watches_from_persistence(&metadata.task_id);
+        let persisted = owner
+            .as_ref()
+            .and_then(|task| self.read_persisted_watch_state(task));
+        #[cfg(test)]
+        tests::BEFORE_TERMINAL_NOTICE_ROUTE.with(|hook| {
+            if let Some(hook) = hook.take() {
+                hook();
+            }
+        });
+        // A terminal watch can take over while the publisher prepares the
+        // notice. Keep the publication mutex through the queue insertion
+        // (publication -> task state -> completions), as registration takes
+        // it before removing a queued notice. No DB reads or sends beneath it.
+        let notice = owner
+            .as_ref()
+            .and_then(|task| task.terminal_notification.lock().ok());
+        if notice.as_ref().is_some_and(|notice| notice.watch_took_over) {
+            return;
+        }
+        self.reconcile_watch_state(&metadata.task_id, persisted);
         let (watch_controlled, watch_matched) = self.task_watch_state(&metadata.task_id);
         if watch_controlled {
-            if !watch_matched && !metadata.completion_delivered {
-                self.record_bash_watch_exit(&completion, emit_frame);
-            }
             // Clear only in-memory control state. The saved match remains
             // available for delivery until it is acknowledged or expires.
             self.clear_task_watch_state(&metadata.task_id);
+            drop(notice);
+            if !watch_matched && !metadata.completion_delivered {
+                self.record_bash_watch_exit(&completion, emit_frame);
+            }
             return;
         }
 
@@ -374,8 +448,78 @@ impl BgTaskRegistry {
             .is_ok_and(|mut queue| queue.push(completion.clone()));
 
         drop(ack_state);
+        drop(notice);
         if pushed && emit_frame {
+            #[cfg(test)]
+            tests::BEFORE_NORMAL_COMPLETION_PUSH.with(|hook| {
+                if let Some(hook) = hook.take() {
+                    hook();
+                }
+            });
+            // Queue insertion is not a push claim: a watch can remove the
+            // notice before we get here. Claim just before sending, without
+            // holding the publication mutex across the callback.
+            let _push = if let Some(task) = owner.as_deref() {
+                let Some(claim) = NormalCompletionPush::claim(task) else {
+                    return;
+                };
+                Some(claim)
+            } else {
+                None
+            };
             self.emit_bash_completed(completion);
+        }
+    }
+
+    pub(super) fn take_over_terminal_notice(
+        &self,
+        task_id: &str,
+        notice: &mut TerminalNotification,
+    ) -> Option<BgCompletion> {
+        // The caller holds the publication mutex, then takes the queue mutex
+        // here. Watch state can be cleared before a publisher reaches the queue.
+        notice.watch_took_over = true;
+        self.remove_pending_completion(task_id)
+    }
+
+    pub(super) fn sync_memory_watches_from_persistence(&self, task_id: &str) {
+        let Some(task) = self.task(task_id) else {
+            return;
+        };
+        self.reconcile_watch_state(task_id, self.read_persisted_watch_state(&task));
+    }
+
+    fn read_persisted_watch_state(&self, task: &BgTask) -> Option<(HashSet<String>, bool)> {
+        let (harness, pool) = self.db_harness_and_pool_for_task(task)?;
+        let conn = pool.lock().ok()?;
+        let rows = crate::db::bash_watches::list_bash_pattern_watches_for_task(
+            &conn,
+            &harness,
+            &task.session_id,
+            &task.task_id,
+        )
+        .ok()?;
+        let has_pending_match = rows.iter().any(|row| {
+            row.pending_match
+                && row
+                    .match_batch
+                    .as_deref()
+                    .and_then(|value| {
+                        serde_json::from_str::<crate::task_watch_lines::LineBatch>(value).ok()
+                    })
+                    .is_none_or(|batch| batch.has_matches())
+        });
+        Some((
+            rows.into_iter().map(|row| row.watch_id).collect(),
+            has_pending_match,
+        ))
+    }
+
+    fn reconcile_watch_state(&self, task_id: &str, persisted: Option<(HashSet<String>, bool)>) {
+        if let Some((remaining, has_pending_match)) = persisted {
+            if let Ok(mut registry) = self.inner.watch_registry.lock() {
+                registry.reconcile_watch_ids(task_id, &remaining, has_pending_match);
+            }
         }
     }
 
@@ -659,8 +803,8 @@ impl BgTaskRegistry {
         before_promote: &PersistedTask,
     ) -> Result<(), String> {
         if !before_promote.notify_on_completion && before_promote.completion_delivered {
-            if let Ok(mut routed) = task.terminal_notification_routed.lock() {
-                *routed = false;
+            if let Ok(mut notice) = task.terminal_notification.lock() {
+                notice.routed = false;
             }
         }
         self.post_terminal_transition(task, true)
@@ -689,8 +833,8 @@ impl BgTaskRegistry {
             };
             // Its first routing found the queue full and queued nothing; let
             // this enqueue route it again.
-            if let Ok(mut routed) = task.terminal_notification_routed.lock() {
-                *routed = false;
+            if let Ok(mut notice) = task.terminal_notification.lock() {
+                notice.routed = false;
             }
             self.enqueue_completion_if_needed(&metadata, Some(&task.paths), true);
         }
@@ -698,8 +842,205 @@ impl BgTaskRegistry {
 }
 
 #[cfg(test)]
+pub(super) fn after_terminal_watch_install_for_test() {
+    tests::AFTER_TERMINAL_WATCH_INSTALL.with(|hook| {
+        if let Some(hook) = hook.take() {
+            hook();
+        }
+    });
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bash_background::persistence::{task_paths, write_task};
+
+    thread_local! {
+        pub(super) static BEFORE_TERMINAL_NOTICE_ROUTE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::Cell::new(None) };
+        pub(super) static AFTER_TERMINAL_WATCH_INSTALL: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::Cell::new(None) };
+        pub(super) static BEFORE_NORMAL_COMPLETION_PUSH: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::Cell::new(None) };
+        pub(super) static WAITING_FOR_NORMAL_COMPLETION_PUSH: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    fn terminal_watch_fixture(
+        storage: &Path,
+    ) -> (BgTaskRegistry, Arc<BgTask>, Arc<Mutex<Vec<PushFrame>>>) {
+        let (registry, _, frames) = test_support::registry_with_db_and_frames(storage);
+        // Drive publication and scanning ourselves so the scheduler cannot
+        // choose which one runs first.
+        registry
+            .inner
+            .watchdog_started
+            .store(true, Ordering::SeqCst);
+        registry
+            .inner
+            .persisted_gc_started
+            .store(true, Ordering::SeqCst);
+        let paths = task_paths(storage, "session", &random_slug()).unwrap();
+        let mut metadata = PersistedTask::starting(
+            paths.task_id.clone(),
+            "session".into(),
+            "printf output".into(),
+            storage.into(),
+            Some(storage.into()),
+            None,
+            true,
+            false,
+        );
+        let task_id = metadata.task_id.clone();
+        metadata.harness = Some("opencode".into());
+        metadata.status = BgTaskStatus::Completed;
+        metadata.exit_code = Some(0);
+        metadata.finished_at = Some(unix_millis());
+        metadata.completion_has_env_secrets = Some(false);
+        metadata.completion_has_non_ticket_env_secrets = Some(false);
+        write_task(&paths.json, &metadata).unwrap();
+        fs::write(&paths.stdout, "output\n").unwrap();
+        fs::write(&paths.stderr, "").unwrap();
+        registry
+            .insert_rehydrated_task(metadata, paths, true)
+            .unwrap();
+        let task = registry.task(&task_id).unwrap();
+        registry.record_live_delivery_session(&task.session_id);
+        (registry, task, frames)
+    }
+
+    fn publish_normal_completion(registry: &BgTaskRegistry, task: &BgTask) {
+        let metadata = task.lock_state().unwrap().metadata.clone();
+        registry.enqueue_completion_if_needed(&metadata, Some(&task.paths), true);
+    }
+
+    fn install_terminal_watch(registry: &BgTaskRegistry, task: &BgTask) {
+        registry
+            .register_watch(
+                task.task_id.clone(),
+                WatchPattern::Substring("output".to_string()),
+                true,
+            )
+            .unwrap();
+    }
+
+    fn assert_only_terminal_watch(
+        registry: &BgTaskRegistry,
+        task: &BgTask,
+        frames: &Mutex<Vec<PushFrame>>,
+    ) {
+        assert!(
+            registry.drain_completions().is_empty(),
+            "a watch took over the terminal notice, but a normal completion remains queued"
+        );
+        let frames: Vec<_> = frames
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|frame| serde_json::to_value(frame).unwrap())
+            .filter(|frame| frame["task_id"] == task.task_id)
+            .collect();
+        assert_eq!(frames.len(), 1, "unexpected terminal frames: {frames:?}");
+        assert_eq!(frames[0]["type"], "bash_pattern_match");
+        assert_eq!(frames[0]["reason"], "pattern_match");
+        assert_eq!(frames[0]["match_text"], "output");
+        assert!(!task.lock_state().unwrap().metadata.completion_delivered);
+    }
+
+    #[test]
+    fn terminal_watch_removes_queued_completion_when_watchdog_matches_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let (registry, task, frames) = terminal_watch_fixture(dir.path());
+        publish_normal_completion(&registry, &task);
+        assert_eq!(registry.drain_completions().len(), 1);
+        assert!(
+            matches!(frames.lock().unwrap().as_slice(), [PushFrame::BashCompleted(frame)] if frame.task_id == task.task_id)
+        );
+        frames.lock().unwrap().clear();
+
+        let scanner = registry.clone();
+        let scanned_task = Arc::clone(&task);
+        AFTER_TERMINAL_WATCH_INSTALL.set(Some(Box::new(move || {
+            assert!(scanner.scan_task_watch_output(&scanned_task));
+            assert!(scanner.task_watch_state(&scanned_task.task_id).1);
+        })));
+        install_terminal_watch(&registry, &task);
+        assert_only_terminal_watch(&registry, &task, &frames);
+    }
+
+    #[test]
+    fn terminal_watch_prevents_in_flight_publisher_from_queueing_normal_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let (registry, task, frames) = terminal_watch_fixture(dir.path());
+        let watcher = registry.clone();
+        let watched_task = Arc::clone(&task);
+        BEFORE_TERMINAL_NOTICE_ROUTE.set(Some(Box::new(move || {
+            install_terminal_watch(&watcher, &watched_task);
+            assert_eq!(
+                watcher.task_watch_state(&watched_task.task_id),
+                (false, false)
+            );
+        })));
+        publish_normal_completion(&registry, &task);
+        assert_only_terminal_watch(&registry, &task, &frames);
+    }
+
+    #[test]
+    fn terminal_watch_suppresses_unclaimed_push_of_already_queued_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let (registry, task, frames) = terminal_watch_fixture(dir.path());
+        let watcher = registry.clone();
+        let watched_task = Arc::clone(&task);
+        BEFORE_NORMAL_COMPLETION_PUSH.set(Some(Box::new(move || {
+            assert_eq!(watcher.drain_completions().len(), 1);
+            install_terminal_watch(&watcher, &watched_task);
+        })));
+        publish_normal_completion(&registry, &task);
+        assert_only_terminal_watch(&registry, &task, &frames);
+    }
+
+    #[test]
+    fn terminal_watch_waits_for_claimed_completion_push_to_finish() {
+        const WAIT: Duration = Duration::from_secs(10);
+        let dir = tempfile::tempdir().unwrap();
+        let (registry, task, frames) = terminal_watch_fixture(dir.path());
+        let (started, claimed) = std::sync::mpsc::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let paused = Mutex::new(paused);
+        let mut sender = registry.inner.progress_sender.lock().unwrap();
+        let capture = sender.take().unwrap();
+        *sender = Some(Arc::new(Box::new(move |frame| {
+            if matches!(frame, PushFrame::BashCompleted(_)) {
+                started.send(()).unwrap();
+                paused.lock().unwrap().recv_timeout(WAIT).unwrap();
+            }
+            capture(frame);
+        })));
+        drop(sender);
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| publish_normal_completion(&registry, &task));
+            claimed.recv_timeout(WAIT).unwrap();
+            let registry = &registry;
+            let task = &task;
+            scope.spawn(move || {
+                // Release the callback only when the watch reaches the wait.
+                WAITING_FOR_NORMAL_COMPLETION_PUSH.set(Some(Box::new(move || {
+                    resume.send(()).unwrap();
+                })));
+                install_terminal_watch(registry, task);
+            });
+        });
+
+        let frames = frames.lock().unwrap();
+        assert!(
+            matches!(frames.as_slice(), [PushFrame::BashCompleted(normal), PushFrame::BashPatternMatch(watch)]
+                if normal.task_id == task.task_id && watch.task_id == task.task_id && watch.match_text == "output"),
+            "expected the claimed normal push before the late watch: {frames:?}"
+        );
+        assert!(registry.drain_completions().is_empty());
+        assert!(!task.lock_state().unwrap().metadata.completion_delivered);
+    }
 
     #[cfg(unix)]
     thread_local! {

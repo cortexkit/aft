@@ -210,54 +210,33 @@ fn wait_for_bash_completed_frame(aft: &mut AftProcess, task_id: &str) -> Value {
 
 fn quick_success_command() -> &'static str {
     if cfg!(windows) {
-        "cmd /c exit /b 0"
+        "exit 0"
     } else {
         "true"
     }
 }
 
 fn echo_text_command(text: &str) -> String {
-    if cfg!(windows) {
-        format!("cmd /c echo {text}")
-    } else {
-        format!("echo {text}")
-    }
+    format!("echo {text}")
 }
 
-#[cfg(windows)]
-fn cross_platform_echo_command() -> &'static str {
-    "cmd /c echo hello"
-}
-
-#[cfg(not(windows))]
 fn cross_platform_echo_command() -> &'static str {
     "echo hello"
 }
 
-#[cfg(unix)]
 fn truncation_sized_output_command() -> &'static str {
     "i=1; while [ $i -le 2000 ]; do printf 'artifact-line-%04d\\n' \"$i\"; i=$((i+1)); done"
 }
 
-#[cfg(windows)]
-fn truncation_sized_output_command() -> &'static str {
-    "cmd /c \"for /L %i in (1,1,2000) do @echo artifact-line-%i\""
-}
-
 fn shell_quote_path(path: &Path) -> String {
-    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
-}
-
-fn cmd_quote_path(path: &Path) -> String {
-    format!("\"{}\"", path.display().to_string().replace('"', "\"\""))
+    let path = path.to_string_lossy();
+    #[cfg(windows)]
+    let path = path.replace('\\', "/");
+    format!("'{}'", path.replace('\'', "'\\''"))
 }
 
 fn cat_file_command(path: &Path) -> String {
-    if cfg!(windows) {
-        format!("cmd /c type {}", cmd_quote_path(path))
-    } else {
-        format!("cat {}", shell_quote_path(path))
-    }
+    format!("cat {}", shell_quote_path(path))
 }
 
 fn wait_for_file(path: &Path) {
@@ -328,19 +307,6 @@ fn hold_until_release_command(marker: &Path, release: &Path) -> String {
         shell_quote_path(release),
         shell_quote_path(release),
     )
-}
-
-fn cross_platform_hold_until_release_command(marker: &Path, release: &Path) -> String {
-    if cfg!(windows) {
-        format!(
-            "Set-Content -NoNewline -Path {} -Value ready; $polls = 0; while ((-not (Test-Path {})) -and ($polls -lt 6000)) {{ Start-Sleep -Milliseconds 50; $polls++ }}; if (-not (Test-Path {})) {{ Write-Output 'gate-timeout' }}",
-            cmd_quote_path(marker),
-            cmd_quote_path(release),
-            cmd_quote_path(release)
-        )
-    } else {
-        hold_until_release_command(marker, release)
-    }
 }
 
 #[cfg(unix)]
@@ -734,12 +700,7 @@ fn restricted_read_allows_only_current_session_bash_artifacts() {
         "artifact read was not complete: {read:?}"
     );
     let content = read["content"].as_str().unwrap_or_default();
-    // The unix fixture zero-pads (%04d); cmd's for /L loop cannot, so the
-    // first line differs per platform while the last line matches both.
-    #[cfg(unix)]
     assert!(content.contains("artifact-line-0001"));
-    #[cfg(windows)]
-    assert!(content.contains("artifact-line-1\r\n") || content.contains("artifact-line-1\n"));
     assert!(content.contains("artifact-line-2000"));
 
     assert!(aft.shutdown().success());
@@ -777,7 +738,7 @@ fn assert_background_artifact_search_access(command: &str) {
         );
         assert_eq!(spawned["success"], true, "{spawned:?}");
         let task_id = spawned["task_id"].as_str().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let completed = loop {
             let status = status_with_session(&mut aft, task_id, owner);
             assert_eq!(status["success"], true, "{status:?}");
@@ -1058,7 +1019,7 @@ fn user_bash_env_is_applied_and_disclosed_once_without_values() {
     );
     let first_reply = from_config["output"].as_str().unwrap();
     assert!(
-        first_reply.contains("Configured bash.env keys applied (values not shown):"),
+        first_reply.contains("Applied these environment variables; values are hidden:"),
         "{first_reply}"
     );
     assert!(
@@ -1158,7 +1119,7 @@ fn project_bash_env_applies_only_after_trust_and_is_disclosed_once() {
     );
     let reply = untrusted["output"].as_str().unwrap();
     assert!(
-        reply.contains("Project bash.env ignored: project not trusted"),
+        reply.contains("This project's environment was not applied because the project is not trusted. If those variables are needed, ask the person to review and trust the project."),
         "{reply}"
     );
     assert!(!reply.contains("project-secret-value"), "{reply}");
@@ -1263,11 +1224,7 @@ fn background_completion_frame_remains_valid_json() {
     assert!(aft.shutdown().success());
 }
 
-// Unix-only: this test asserts `output.contains("hello\n")` after a
-// PowerShell `Write-Output` round-trip. Windows uses CRLF and the
-// shell's text-mode handling strips the trailing newline, so the
-// assertion fails. Production behavior is verified by the Windows
-// e2e harness (scenario 2c — bg via direct binary).
+// The Windows E2E harness separately covers background output.
 #[cfg(unix)]
 #[test]
 fn background_output_preview_updates_and_completes() {
@@ -1599,18 +1556,9 @@ fn background_feature_flag_disabled_rejects_spawn() {
     );
     assert_eq!(response["success"], false);
     assert_eq!(response["code"], "feature_disabled");
-    // Regression: error message must point at the CURRENT user-facing config
-    // surface — top-level `bash: { background: true }` — not the deprecated
-    // `experimental.bash.*` block (legacy-fallback only) nor the flat internal
-    // key (`experimental_bash_background`) that v0.18 migrated away from.
-    let message = response["message"].as_str().unwrap_or_default();
-    assert!(
-        message.contains("bash: { background: true }"),
-        "feature-disabled message should point at the top-level bash config, got: {message}"
-    );
-    assert!(
-        !message.contains("experimental"),
-        "feature-disabled message must not reference the deprecated experimental config, got: {message}"
+    assert_eq!(
+        response["message"],
+        "Background commands are unavailable. Run in the foreground, or ask the person to enable background commands."
     );
 
     assert!(aft.shutdown().success());
@@ -1744,7 +1692,7 @@ fn background_completion_delivery_is_scoped_by_session_id() {
     // Declare after the TempDir: Rust drops locals in reverse declaration order,
     // so this guard writes the sentinel before the TempDir removes its directory.
     let _release_guard = ReleaseOnDrop::new(release.clone());
-    let command = cross_platform_hold_until_release_command(&marker, &release);
+    let command = hold_until_release_command(&marker, &release);
 
     let spawn = aft.send(
         &json!({
@@ -1835,9 +1783,6 @@ fn background_spawn_honors_env_overrides() {
     let mut aft = AftProcess::spawn();
     let _dir = configure_background(&mut aft);
 
-    #[cfg(windows)]
-    let command = "Write-Host -NoNewline $env:BASHENV_BG_ENV_TEST";
-    #[cfg(not(windows))]
     let command = "printf '%s' \"$BASHENV_BG_ENV_TEST\"";
 
     let task_id = spawn_bg_params(

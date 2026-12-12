@@ -137,6 +137,8 @@ pub struct Budget {
     id: u64,
     disclosure_only: bool,
     pub deadline: Instant,
+    // Default I/O budgets can give back grammar preparation time; caller deadlines cannot.
+    excludes_grammar_preparation: bool,
     failure: Arc<Mutex<Option<Failure>>>,
     failed: Arc<AtomicBool>,
     walk_partial: Arc<AtomicBool>,
@@ -180,6 +182,7 @@ impl Budget {
     pub fn capped(&self, deadline: Instant) -> Self {
         let mut budget = self.clone();
         budget.deadline = budget.deadline.min(deadline);
+        budget.excludes_grammar_preparation = false;
         budget
     }
     pub(crate) fn deadline_before_reply(&self, margin: Duration) -> Instant {
@@ -194,6 +197,7 @@ impl Budget {
             id: NEXT_BUDGET.fetch_add(1, Ordering::Relaxed),
             disclosure_only: false,
             deadline: Instant::now() + duration,
+            excludes_grammar_preparation: false,
             failure: Arc::new(Mutex::new(None)),
             failed: Arc::new(AtomicBool::new(false)),
             walk_partial: Arc::new(AtomicBool::new(false)),
@@ -908,8 +912,62 @@ pub(crate) fn exclude_secret_approval_wait(elapsed: Duration) {
     });
 }
 pub fn enter_if_absent(duration: Duration) -> Scope {
-    let budget = current().unwrap_or_else(|| Budget::after(duration));
+    let budget = current().unwrap_or_else(|| {
+        let mut budget = Budget::after(duration);
+        budget.excludes_grammar_preparation = true;
+        budget
+    });
     Scope(CURRENT.with(|current| current.replace(Some(budget))))
+}
+
+/// A source read should spend its default filesystem budget on the source, not
+/// on loading its parser. Explicit I/O and work deadlines still apply.
+pub fn with_grammar_preparation<T>(path: &Path, prepare: impl FnOnce() -> T) -> io::Result<T> {
+    let started = Instant::now();
+    check_grammar_preparation_deadline(path, started, started)?;
+    let result = prepare();
+    let finished = Instant::now();
+    #[cfg(any(test, feature = "test-support"))]
+    let simulated = SIMULATED_GRAMMAR_PREPARATION.with(|time| time.replace(Duration::ZERO));
+    #[cfg(not(any(test, feature = "test-support")))]
+    let simulated = Duration::ZERO;
+    let elapsed = finished.duration_since(started) + simulated;
+    CURRENT.with(|current| {
+        if let Some(budget) = current.borrow_mut().as_mut() {
+            if budget.excludes_grammar_preparation {
+                budget.deadline += elapsed;
+            }
+        }
+    });
+    check_grammar_preparation_deadline(path, finished, finished + simulated)?;
+    Ok(result)
+}
+
+fn check_grammar_preparation_deadline(
+    path: &Path,
+    now: Instant,
+    work_now: Instant,
+) -> io::Result<()> {
+    if crate::work_deadline::current().is_some_and(|deadline| work_now >= deadline) {
+        return Err(content_open_timed_out(path));
+    }
+    check_request_deadline(path, now)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static SIMULATED_GRAMMAR_PREPARATION: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
+
+/// Simulate time passing inside a grammar load without making the test sleep.
+#[cfg(any(test, feature = "test-support"))]
+pub fn advance_grammar_preparation_for_test(elapsed: Duration) {
+    SIMULATED_GRAMMAR_PREPARATION.with(|time| time.set(time.get() + elapsed));
+    CURRENT.with(|current| {
+        if let Some(budget) = current.borrow_mut().as_mut() {
+            budget.deadline -= elapsed;
+        }
+    });
 }
 /// Scope for the path checks of a mutation the user asked for (delete, edit,
 /// write, ...). A helper that has not started yet has touched nothing, and a
@@ -1071,6 +1129,28 @@ pub struct WalkCompletion {
     pub incomplete: bool,
     pub time_limit: bool,
 }
+
+#[derive(Debug)]
+struct WalkDeadlineElapsed;
+
+impl std::fmt::Display for WalkDeadlineElapsed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("walk deadline elapsed")
+    }
+}
+
+impl std::error::Error for WalkDeadlineElapsed {}
+
+fn walk_deadline_error() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, WalkDeadlineElapsed)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn walk_deadline_error_for_test() -> io::Error {
+    walk_deadline_error()
+}
+
 impl<T> WalkProgress<T> {
     pub fn stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
@@ -1172,7 +1252,12 @@ pub fn run_walk<T: Clone + Send + 'static>(
     });
     stopped.store(true, Ordering::Release);
     let failed = failure.is_some();
-    let time_limit = Instant::now() >= deadline;
+    let time_limit = Instant::now() >= deadline
+        || result.as_ref().is_err_and(|error| {
+            error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<WalkDeadlineElapsed>())
+        });
     let partial = result.is_err() || failed || time_limit;
     let named_gap = failure
         .as_ref()
@@ -1317,6 +1402,8 @@ struct Limiter {
     create: std::sync::mpsc::SyncSender<()>,
     #[cfg(any(test, feature = "test-support"))]
     test_scope: Option<fn() -> Box<dyn Any>>,
+    #[cfg(all(test, unix))]
+    test_clock: OnceLock<Arc<regression_tests::ResultWaitClock>>,
 }
 impl Limiter {
     fn new(max: usize) -> Arc<Self> {
@@ -1362,6 +1449,8 @@ impl Limiter {
                 create,
                 #[cfg(any(test, feature = "test-support"))]
                 test_scope,
+                #[cfg(all(test, unix))]
+                test_clock: OnceLock::new(),
             }
         })
     }
@@ -1413,11 +1502,25 @@ impl Limiter {
         }
         self.available.notify_all();
     }
+    fn clock(&self) -> impl Fn() -> Instant + Clone + use<> {
+        #[cfg(all(test, unix))]
+        {
+            let clock = self.test_clock.get().cloned();
+            move || {
+                clock
+                    .as_ref()
+                    .map_or_else(Instant::now, |clock| clock.now())
+            }
+        }
+        #[cfg(not(all(test, unix)))]
+        Instant::now
+    }
     fn acquire(self: &Arc<Self>, at: Instant) -> Option<Permit> {
+        let now = self.clock();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut counted_cap = false;
         loop {
-            let remaining = at.saturating_duration_since(Instant::now());
+            let remaining = at.saturating_duration_since(now());
             if remaining.is_zero() {
                 state.queue_timeouts += 1;
                 return None;
@@ -1719,11 +1822,16 @@ fn run_with_timeout<T: Send + 'static>(
     probe: Option<Arc<Probe>>,
     work: impl FnOnce(PathBuf) -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
+    #[cfg(all(test, unix))]
+    let limiter = regression_tests::NEXT_CALL_LIMITER
+        .take()
+        .unwrap_or(limiter);
     let _reading = reading_path(path);
     if let Some(error) = prior_failure() {
         return Err(error);
     }
-    let queued = Instant::now();
+    let now = limiter.clock();
+    let queued = now();
     let request_deadline = request_deadline(at);
     // Without a request deadline, queueing and access each get their own cap.
     // Inside a mutation, a helper may wait to be admitted and scheduled until
@@ -1761,7 +1869,7 @@ fn run_with_timeout<T: Send + 'static>(
         })
     }) {
         if let Some(probe) = &probe {
-            probe.set_deadline(outer, Some(Instant::now()));
+            probe.set_deadline(outer, Some(now()));
         }
         return work(path.to_path_buf());
     }
@@ -1779,6 +1887,7 @@ fn run_with_timeout<T: Send + 'static>(
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let probe = probe.unwrap_or_else(|| Arc::new(Probe::queued(queue_deadline)));
     let helper_probe = Arc::clone(&probe);
+    let helper_now = now.clone();
     #[cfg(any(test, feature = "test-support"))]
     if let Some(counts) = &measurements {
         counts.round_trips.fetch_add(1, Ordering::Relaxed);
@@ -1797,7 +1906,7 @@ fn run_with_timeout<T: Send + 'static>(
                 // shared waiters, so neither can mistake a started access for
                 // an expired queue while the helper is being scheduled.
                 let mut state = helper_probe.state.lock().unwrap_or_else(|e| e.into_inner());
-                let started = Instant::now();
+                let started = helper_now();
                 if started >= queue_deadline {
                     return Err(failure(&owned, "read_io_queue_timeout", "filesystem helper did not start before the deadline; this call did not start"));
                 }
@@ -1840,7 +1949,11 @@ fn run_with_timeout<T: Send + 'static>(
     }
     let mut wait_until = queue_deadline.min(queued + access_budget);
     loop {
-        match rx.recv_timeout(wait_until.saturating_duration_since(Instant::now())) {
+        #[cfg(all(test, unix))]
+        if let Some(clock) = limiter.test_clock.get() {
+            clock.before_result_wait(wait_until);
+        }
+        match rx.recv_timeout(wait_until.saturating_duration_since(now())) {
             Ok(result) => {
                 permit.reusable = true;
                 return result;
@@ -1852,9 +1965,9 @@ fn run_with_timeout<T: Send + 'static>(
                     // Look again at least once per cap, so a helper that
                     // starts late and then hangs still fails at its own
                     // access deadline instead of at the request deadline.
-                    let now = Instant::now();
-                    if now < queue_deadline {
-                        wait_until = queue_deadline.min(now + access_budget);
+                    let checked_at = now();
+                    if checked_at < queue_deadline {
+                        wait_until = queue_deadline.min(checked_at + access_budget);
                         continue;
                     }
                     return Err(failure(
@@ -1878,7 +1991,7 @@ fn run_with_timeout<T: Send + 'static>(
                 let blocked_path = activity.path.clone().unwrap_or_else(|| path.to_path_buf());
                 let walk_deadline = activity.walking
                     && request_deadline.is_some_and(|deadline| deadline <= stalled_at);
-                if Instant::now() < at {
+                if now() < at {
                     wait_until = at;
                     continue;
                 }
@@ -1891,10 +2004,7 @@ fn run_with_timeout<T: Send + 'static>(
                 }
                 drop(activity);
                 if walk_deadline {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "walk deadline elapsed",
-                    ));
+                    return Err(walk_deadline_error());
                 }
                 let hint = if cfg!(target_os = "macos") {
                     "; on macOS, check ck-aft access in Privacy & Security, then retry"
@@ -1917,6 +2027,15 @@ fn run_with_timeout<T: Send + 'static>(
     }
 }
 fn directory(path: &Path, at: Option<Instant>) -> io::Result<Access> {
+    directory_with_limiter(path, at, || {
+        Arc::clone(HELPERS.get_or_init(|| Limiter::new(IO_POOL_SIZE)))
+    })
+}
+fn directory_with_limiter(
+    path: &Path,
+    at: Option<Instant>,
+    limiter: impl FnOnce() -> Arc<Limiter>,
+) -> io::Result<Access> {
     let _reading = reading_path(path);
     if let Some(error) = prior_failure() {
         return Err(error);
@@ -1953,7 +2072,7 @@ fn directory(path: &Path, at: Option<Instant>) -> io::Result<Access> {
         let result = run_with_timeout(
             path,
             at,
-            Arc::clone(HELPERS.get_or_init(|| Limiter::new(IO_POOL_SIZE))),
+            limiter(),
             access_budget(path),
             Some(Arc::clone(&probe)),
             |path| {
@@ -1982,12 +2101,16 @@ fn directory(path: &Path, at: Option<Instant>) -> io::Result<Access> {
         result.map_err(|error| error.error())?
     } else {
         let request_deadline = request_deadline(at);
+        #[cfg(all(test, unix))]
+        let now = limiter().clock();
+        #[cfg(not(all(test, unix)))]
+        let now = Instant::now;
         let mut state = probe.state.lock().unwrap_or_else(|e| e.into_inner());
         while state.result.is_none() {
             // The owner may still be queued. Once it starts, all waiters follow
             // its new access deadline, without extending their own request.
             let at = request_deadline.map_or(state.deadline, |at| at.min(state.deadline));
-            let remaining = at.saturating_duration_since(Instant::now());
+            let remaining = at.saturating_duration_since(now());
             if remaining.is_zero() {
                 let blocked = state.started.is_some() && at == state.deadline;
                 return Err(failure(
@@ -2386,7 +2509,14 @@ impl Reader {
 /// Open project content without waiting for a FIFO writer. Judge the opened
 /// handle so replacing an admitted path cannot bypass the regular-file check.
 pub fn open_content_file(path: &Path) -> io::Result<std::fs::File> {
-    open_content_file_opened(path, false, false, None).map(|(file, _)| file)
+    open_content_file_with_observation(path, false, false)
+}
+
+/// Open content after a successful stat of a regular file. On Windows this
+/// lets the open wait out a POSIX replacement that briefly removes the name.
+#[doc(hidden)]
+pub fn open_observed_content_file(path: &Path) -> io::Result<std::fs::File> {
+    open_content_file_with_observation(path, false, true)
 }
 
 /// Read UTF-8 project content with the same opened-handle requirement.
@@ -2394,11 +2524,14 @@ pub fn read_content_to_string(path: impl AsRef<Path>) -> io::Result<String> {
     std::io::read_to_string(open_content_file(path.as_ref())?)
 }
 
-/// The same handle check without following a final symlink, for scratch and
-/// guarded temp reads. On Windows it opens a final reparse point itself, so
-/// the caller's opened-handle check sees and refuses it.
-pub(crate) fn open_content_file_no_follow(path: &Path) -> io::Result<std::fs::File> {
-    open_content_file_opened(path, true, true, None).map(|(file, _)| file)
+/// Checked scratch and temp reads ask to open the final reparse point itself,
+/// so the opened-handle check can refuse it instead of reading its target.
+pub(crate) fn open_content_file_with_observation(
+    path: &Path,
+    no_follow: bool,
+    observed_file: bool,
+) -> io::Result<std::fs::File> {
+    open_content_file_opened(path, no_follow, no_follow, observed_file, None).map(|(file, _)| file)
 }
 
 /// `reparse_point` is Windows-only: open a final reparse point itself rather
@@ -2408,6 +2541,7 @@ fn open_content_file_opened(
     path: &Path,
     _no_follow: bool,
     _reparse_point: bool,
+    _observed_file: bool,
     at: Option<Instant>,
 ) -> io::Result<(std::fs::File, u64)> {
     let mut options = std::fs::OpenOptions::new();
@@ -2422,6 +2556,12 @@ fn open_content_file_opened(
         use std::os::windows::fs::OpenOptionsExt;
         options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
     }
+    #[cfg(windows)]
+    let file =
+        crate::windows_open_retry::retry_read_open(_observed_file, request_deadline(at), || {
+            options.open(path)
+        })?;
+    #[cfg(not(windows))]
     let file = options.open(path)?;
     let metadata = file.metadata()?;
     // A checked read refuses a final link with its usual refusal, the same
@@ -2460,7 +2600,10 @@ fn regular_open_sized(
     crate::io_accounting::WORK
         .content_reads
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let (file, size) = open_content_file_opened(path, _no_follow, scratch_check.is_some(), at)?;
+    // The direct callers already checked symlink metadata; the other callers
+    // just checked the target with metadata above.
+    let (file, size) =
+        open_content_file_opened(path, _no_follow, scratch_check.is_some(), true, at)?;
     crate::task_temp_reads::check_opened(path, scratch_check.as_ref(), &file)?;
     Ok((file, size))
 }

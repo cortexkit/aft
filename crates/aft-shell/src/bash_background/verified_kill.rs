@@ -22,6 +22,9 @@ pub(super) const NOTHING_SENT_NOTE: &str = "AFT could not confirm the kill: the 
 /// still running.
 pub(super) const TASKKILL_FAILED_NOTE: &str = "AFT could not confirm the kill: taskkill did not succeed and the command's process is still running.";
 
+#[cfg(any(windows, test))]
+pub(super) const WINDOWS_KILL_UNCONFIRMED: &str = "killed; Windows did not confirm that every process the command started has stopped, so some may still be running";
+
 /// Reply note when SIGTERM was sent but nothing proved the group was still
 /// the command's by the time SIGKILL was due.
 #[cfg(unix)]
@@ -234,11 +237,11 @@ pub(super) fn terminate_piped_task(
         let pid = child.as_ref().map(|child| child.id()).or(child_pid)?;
         log_bash_kill(task_id, Some(pid), None, reason);
         before_first_signal();
-        let taskkill_succeeded = terminate_pid(pid);
-        taskkill_outcome_note(taskkill_succeeded, || match child {
+        let failure = taskkill_failure_note(terminate_pid(pid), || match child {
             Some(child) => child.try_wait().is_ok_and(|status| status.is_some()),
             None => !is_process_alive(pid),
-        })
+        });
+        Some(taskkill_without_job_note(failure))
     }
 }
 
@@ -263,19 +266,15 @@ pub(super) fn terminate_pty_task(
     {
         let _ = metadata;
         before_first_signal();
-        let taskkill_succeeded = terminate_pid(pid);
-        taskkill_outcome_note(taskkill_succeeded, || !is_process_alive(pid))
+        let failure = taskkill_failure_note(terminate_pid(pid), || !is_process_alive(pid));
+        Some(taskkill_without_job_note(failure))
     }
 }
 
-/// The note a Windows kill carries once `taskkill` has run on the command's
-/// process tree. A kill counts as confirmed when taskkill reported success, or
-/// when it failed but the process it was aimed at is gone anyway (it may have
-/// exited on its own); `process_gone` is checked only after a failure.
-/// Otherwise the command may still be running, so the kill is reported as
-/// unconfirmed rather than killed.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn taskkill_outcome_note(
+/// If taskkill fails and the root is still running, report that specific
+/// failure. A successful taskkill needs no separate check of the root.
+#[cfg(any(windows, test))]
+pub(super) fn taskkill_failure_note(
     taskkill_succeeded: bool,
     process_gone: impl FnOnce() -> bool,
 ) -> Option<String> {
@@ -284,6 +283,14 @@ fn taskkill_outcome_note(
     } else {
         Some(TASKKILL_FAILED_NOTE.to_string())
     }
+}
+
+/// Taskkill can miss descendants with a broken parent PID chain. Without a
+/// Job Object, neither success nor the root's exit confirms the whole command
+/// stopped.
+#[cfg(any(windows, test))]
+pub(super) fn taskkill_without_job_note(failure: Option<String>) -> String {
+    failure.unwrap_or_else(|| WINDOWS_KILL_UNCONFIRMED.to_string())
 }
 
 /// SIGTERM the processes in a task's scope and wait the grace period; the
@@ -304,9 +311,8 @@ fn terminate_scope_or_group(
     group()?.terminate_with(before_first_signal)
 }
 
-/// Why a live kill's outcome is unknown, when it is: its scope could not be
-/// ended, nothing could be sent while the command still had processes, or
-/// SIGKILL was withheld while survivors could not be confirmed.
+/// Give the reason a live kill is unconfirmed: either the scope could not be
+/// ended or the kill note says AFT could not confirm termination.
 pub(super) fn unconfirmed_kill_reason(
     scope_result: &Result<(), String>,
     note: Option<&str>,
@@ -321,6 +327,10 @@ pub(super) fn unconfirmed_kill_reason(
 
 /// Whether a kill note says the kill was not confirmed.
 fn note_is_unconfirmed(note: &str) -> bool {
+    #[cfg(any(windows, test))]
+    if note.starts_with(WINDOWS_KILL_UNCONFIRMED) {
+        return true;
+    }
     #[cfg(unix)]
     if note == KILL_WITHHELD_NOTE {
         return true;
@@ -365,6 +375,8 @@ fn undelivered_kill_reason(metadata: &PersistedTask, paths: &TaskPaths) -> Strin
 /// interrupted and that left no exit marker.
 #[derive(Debug)]
 pub(super) enum ReplayKill {
+    #[cfg(windows)]
+    WindowsJob,
     /// The task's own Linux scope, found under the name AFT gave it.
     #[cfg(target_os = "linux")]
     Scope(super::super::task_scope::ScopeHandle),
@@ -421,6 +433,10 @@ impl BgTaskRegistry {
 
     /// What a restart may signal for this task.
     pub(super) fn replay_kill(&self, metadata: &PersistedTask) -> ReplayKill {
+        #[cfg(windows)]
+        if metadata.windows_job {
+            return ReplayKill::WindowsJob;
+        }
         #[cfg(target_os = "linux")]
         match self.kill_scope_handle(metadata) {
             Ok(Some(scope)) => return ReplayKill::Scope(scope),
@@ -441,9 +457,9 @@ impl BgTaskRegistry {
         })
     }
 
-    /// Finish a kill that was in flight when AFT stopped, then record its
-    /// outcome on `metadata`: killed when a scope or exactly matched process
-    /// was signalled, otherwise fate unknown without any signal.
+    /// Finish a kill that was in flight when AFT stopped and record its
+    /// outcome on `metadata`. Record fate unknown when the kill could not be
+    /// confirmed, even if a signal was sent.
     pub(super) fn resume_replay_kill(
         &self,
         metadata: &mut PersistedTask,
@@ -452,6 +468,19 @@ impl BgTaskRegistry {
     ) {
         let reason = "resume_interrupted_kill";
         let note = match self.replay_kill(metadata) {
+            #[cfg(windows)]
+            ReplayKill::WindowsJob => {
+                let pid = super::windows_kill::verified_root(metadata);
+                super::windows_kill::terminate(
+                    metadata,
+                    None,
+                    pid,
+                    &mut || {
+                        log_bash_kill(&metadata.task_id, pid, None, reason);
+                    },
+                    |pid| !is_process_alive(pid),
+                )
+            }
             #[cfg(target_os = "linux")]
             ReplayKill::Scope(scope) => {
                 if !scope.has_members() {
@@ -543,8 +572,7 @@ impl BgTaskRegistry {
                 return;
             }
         };
-        // SIGKILL withheld while survivors could not be confirmed: the
-        // command may still be running, so its outcome is unknown.
+        // The command may still be running, so do not write a kill marker.
         if let Some(note) = note.as_deref().filter(|note| note_is_unconfirmed(note)) {
             metadata.mark_terminal(BgTaskStatus::FateUnknown, None, Some(note.to_string()));
             super::super::persistence::persist_terminal_exit(paths, metadata);
@@ -642,6 +670,22 @@ impl BgTaskRegistry {
             Ok(state) => state.metadata.clone(),
             Err(_) => return (Err("background task lock poisoned".into()), None),
         };
+        #[cfg(windows)]
+        if metadata.windows_job {
+            let pid = child
+                .as_ref()
+                .map(|child| child.id())
+                .or_else(|| super::windows_kill::verified_root(&metadata));
+            log_bash_kill(&metadata.task_id, pid, None, reason);
+            let note = super::windows_kill::terminate(
+                &metadata,
+                task.windows_job.as_deref(),
+                pid,
+                before_first_signal,
+                |pid| !is_process_alive(pid),
+            );
+            return (Ok(()), note);
+        }
         #[cfg(target_os = "linux")]
         if let Ok(Some(scope)) = self.kill_scope_handle(&metadata) {
             log_bash_kill(&task.task_id, child_pid, pgid, reason);
@@ -701,6 +745,16 @@ impl BgTaskRegistry {
             // signal sent even when no SIGTERM could be.
             commit();
             return note;
+        }
+        #[cfg(windows)]
+        if metadata.windows_job {
+            return super::windows_kill::terminate(
+                &metadata,
+                task.windows_job.as_deref(),
+                super::windows_kill::verified_root(&metadata),
+                &mut commit,
+                |pid| !is_process_alive(pid),
+            );
         }
         terminate_pty_task(&metadata, pid, evidence, &mut commit)
     }
@@ -1065,24 +1119,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn taskkill_success_confirms_the_kill() {
+    fn taskkill_success_without_job_does_not_confirm_the_tree() {
         let mut checked = false;
-        let note = taskkill_outcome_note(true, || {
+        let failure = taskkill_failure_note(true, || {
             checked = true;
             false
         });
-        assert_eq!(note, None);
-        assert!(!checked, "a successful taskkill needs no liveness check");
+        assert_eq!(failure, None);
+        assert!(!checked, "root liveness is only checked after a failure");
+        let note = taskkill_without_job_note(failure);
+        assert_eq!(note, WINDOWS_KILL_UNCONFIRMED);
+        assert!(note_is_unconfirmed(&note));
     }
 
     #[test]
-    fn failed_taskkill_with_process_gone_confirms_the_kill() {
-        assert_eq!(taskkill_outcome_note(false, || true), None);
+    fn failed_taskkill_without_job_does_not_confirm_the_tree_when_root_is_gone() {
+        let failure = taskkill_failure_note(false, || true);
+        assert_eq!(failure, None);
+        let note = taskkill_without_job_note(failure);
+        assert_eq!(note, WINDOWS_KILL_UNCONFIRMED);
+        assert!(note_is_unconfirmed(&note));
     }
 
     #[test]
     fn failed_taskkill_with_process_alive_is_unconfirmed() {
-        let note = taskkill_outcome_note(false, || false).expect("an unconfirmed note");
+        let note = taskkill_without_job_note(taskkill_failure_note(false, || false));
         assert_eq!(note, TASKKILL_FAILED_NOTE);
         assert!(note_is_unconfirmed(&note), "{note}");
         assert_eq!(
@@ -1411,6 +1472,61 @@ mod tests {
             .identities
             .iter()
             .any(|identity| identity.pid == pgid as u32 && identity.started_at_ms != 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn person_stop_waits_for_an_agent_kill_and_keeps_its_reason() {
+        use std::time::Duration;
+        let registry = BgTaskRegistry::default();
+        let dir = tempfile::tempdir().unwrap();
+        let id = registry
+            .spawn(
+                SpawnPlan::Unsandboxed,
+                "exec sleep 30",
+                "session".into(),
+                dir.path().into(),
+                HashMap::new(),
+                crate::bash_background::HardKill::After(Duration::from_secs(30)),
+                None,
+                dir.path().into(),
+                8,
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+        let (agent_started, release_agent) = install_kill_signal_gate_for_test(&id);
+        let (person_waiting, release_person) =
+            install_kill_signal_gate_for_test(&format!("{id}:awaiting-other-kill"));
+        let agent = {
+            let registry = registry.clone();
+            let id = id.clone();
+            std::thread::spawn(move || registry.kill_for_reply(&id, "session").unwrap())
+        };
+        agent_started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let reader = registry.shell_reader(&id).unwrap();
+        let person = std::thread::spawn(move || reader.stop_by_person());
+        person_waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        release_person.send(()).unwrap();
+        release_agent.send(()).unwrap();
+        assert_eq!(
+            person.join().unwrap(),
+            Some(super::super::ShellStop::Stopped)
+        );
+        let agent = agent.join().unwrap();
+        assert_eq!(agent.info.status, BgTaskStatus::Killed);
+        assert_eq!(agent.info.status_reason, None);
+        assert_eq!(
+            registry
+                .shell_reader(&id)
+                .unwrap()
+                .live_snapshot()
+                .unwrap()
+                .metadata
+                .status_reason,
+            None
+        );
     }
 
     /// A kill's claim on `kill_in_flight` is released even when the kill

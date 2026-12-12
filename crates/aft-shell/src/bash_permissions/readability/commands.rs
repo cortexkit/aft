@@ -2,12 +2,12 @@ use super::super::{
     executable_case::{basename, program_name},
     heredoc_args,
     indirect::{self, ShellSyntax},
-    indirect_word, locale,
+    indirect_word, locale, path_lookup, redirect_args,
 };
 use super::words::{name_operand, path_head};
 use super::{
-    checked_value, children, fields, fixed, name, protected_assignment, requires_checked_value,
-    text, Checker,
+    checked_value, children, fixed, name, protected_assignment, requires_checked_value, text,
+    Checker,
 };
 use std::path::Path;
 use tree_sitter::Node;
@@ -138,13 +138,25 @@ impl Checker<'_> {
     pub(super) fn command(&mut self, node: Node<'_>, local: bool) -> Option<()> {
         let head_node = node.child_by_field_name("name")?;
         let raw_head = text(head_node, self.source);
-        let head = fixed(head_node, self.source).or_else(|| path_head(raw_head))?;
+        // A whole `[` is literal; unlike a bracket pattern, it has no `]`.
+        let head = if raw_head == "[" {
+            raw_head.to_owned()
+        } else {
+            fixed(head_node, self.source).or_else(|| path_head(raw_head))?
+        };
         // The host may use zsh, whose modifiers and equals expansion can
         // select an executable that the Bash parse does not show. History can
         // also rewrite !-prefixed words, unlike the parsed `!` pipeline operator.
         if head.is_empty()
             || matches!(head.as_str(), "noglob" | "nocorrect" | "-")
             || head.starts_with(['=', '!'])
+        {
+            return None;
+        }
+        // A POSIX shell or Bun Shell can run external programs with these
+        // names. The directory stack model would skip asking about them.
+        if matches!(self.syntax, ShellSyntax::Posix | ShellSyntax::Bun)
+            && matches!(head.as_str(), "pushd" | "popd")
         {
             return None;
         }
@@ -160,12 +172,17 @@ impl Checker<'_> {
         if unknown_program && self.functions.contains(head.as_str()) {
             return None;
         }
-        let mut args = fields(node, "argument");
+        // Words after a file redirect's target are arguments too. Their
+        // expansions are checked with the redirect that holds them, and the
+        // program models below see them in their actual positions.
+        let mut args = redirect_args::arguments(node, self.source)?;
         let mut redirected = false;
+        let mut assigned = false;
         for child in children(node) {
             match child.kind() {
                 "command_name" if child == head_node => self.word(child, local)?,
                 "variable_assignment" if !args.contains(&child) => {
+                    assigned = true;
                     // The read builtin runs no external command, so it may
                     // use a temporary IFS.
                     let is_read_builtin = head == "read" && !self.functions.contains("read");
@@ -212,24 +229,52 @@ impl Checker<'_> {
             }
         }
         self.readable.heads.insert(node.id(), head.clone());
-        self.may_change_cwd |= self.functions.contains(head.as_str())
-            || matches!(
-                head.as_str(),
-                "cd" | "pushd" | "popd" | "source" | "." | "trap" | "command"
-            );
+        let shell_builtin = matches!(
+            head.as_str(),
+            "cd" | "pushd" | "popd" | "source" | "." | "trap" | "command"
+        );
+        self.readable.changes_cwd |= shell_builtin;
+        self.may_change_cwd |= self.functions.contains(head.as_str()) || shell_builtin;
 
         // An explicit path invokes a program, not the similarly named Bash builtin.
         match head.as_str() {
             "set" => set_options(&args, self.source)?,
             "exec" => {
-                if !args.is_empty()
-                    || !(redirected
-                        || node.parent().is_some_and(|p| {
-                            p.kind() == "redirected_statement"
-                                && p.child_by_field_name("body") == Some(node)
-                        }))
-                {
+                // Bun Shell has no exec builtin. Rewriting the command as
+                // its operand would miss the executable named exec.
+                if self.syntax == ShellSyntax::Bun {
                     return None;
+                }
+                let redirected = redirected
+                    || node.parent().is_some_and(|p| {
+                        p.kind() == "redirected_statement"
+                            && p.child_by_field_name("body") == Some(node)
+                    });
+                if args.is_empty() {
+                    if !redirected {
+                        return None;
+                    }
+                } else if redirected || self.functions.contains("exec") {
+                    // Keep the redirect-only builtin model separate from an
+                    // argv launch. A shadowing function is not the builtin.
+                    return None;
+                } else {
+                    // Exec can use a prefix PATH assignment for its program
+                    // lookup. The delegated scan does not receive that PATH
+                    // from the special builtin's prefix.
+                    if assigned {
+                        return None;
+                    }
+                    // Exec searches PATH even for names like echo. The
+                    // delegated scan treats those names as shell builtins
+                    // and would not check the local executable's path.
+                    if self.check_local_paths
+                        && fixed(args[0], self.source)
+                            .is_some_and(|target| path_lookup::bash_builtin_name(&target))
+                    {
+                        return None;
+                    }
+                    self.launcher(node, &head, &args, false)?;
                 }
             }
             "source" | "." => {
@@ -278,6 +323,7 @@ impl Checker<'_> {
                         input_tail: false,
                         syntax: None,
                         quoted_argv_time: false,
+                        runs_file: false,
                     }],
                 );
                 // A trap runs in this shell and may source a file between commands.
@@ -443,10 +489,12 @@ impl Checker<'_> {
         }
         if !result.scripts.is_empty() {
             self.may_change_cwd = true;
+            self.readable.changes_cwd = true;
             self.readable.delegated.insert(node.id(), result.scripts);
         }
         if !result.code_files.is_empty() {
             self.may_change_cwd = true;
+            self.readable.changes_cwd = true;
             self.readable
                 .code_files
                 .insert(node.id(), result.code_files);
@@ -476,14 +524,7 @@ impl Checker<'_> {
         } else {
             args
         };
-        let known = |arg: Node<'_>| {
-            if arg.is_named() {
-                fixed(arg, self.source)
-            } else {
-                // Operator tokens of a parsed `[ ... ]` expression.
-                Some(text(arg, self.source).to_owned())
-            }
-        };
+        let known = |arg: Node<'_>| fixed(arg, self.source);
         for (index, arg) in args.iter().enumerate() {
             let next = args.get(index + 1);
             if let Some(word) = known(*arg) {
@@ -520,24 +561,14 @@ impl Checker<'_> {
     }
 
     pub(super) fn test(&mut self, node: Node<'_>, local: bool) -> Option<()> {
-        let double = match node.child(0)?.kind() {
-            "[[" => true,
-            "[" => false,
-            _ => return None,
-        };
-        if !double {
-            // `[` is the test builtin, which sees the words only after
-            // expansion, whatever structure the grammar gives them.
-            let mut words = Vec::new();
-            test_leaves(node, &mut words);
-            self.test_words(&words, false)?;
-        }
-        self.test_expression(node, local, double)
+        // If the checked repair could not read `[` as a command, do not
+        // trust a conditional tree that can hide its redirects or words.
+        (node.child(0)?.kind() == "[[").then_some(())?;
+        self.test_expression(node, local)
     }
 
-    fn test_expression(&mut self, node: Node<'_>, local: bool, double: bool) -> Option<()> {
+    fn test_expression(&mut self, node: Node<'_>, local: bool) -> Option<()> {
         if node.kind() == "binary_expression"
-            && double
             && node.child_by_field_name("operator").is_some_and(|op| {
                 matches!(
                     text(op, self.source),
@@ -561,7 +592,7 @@ impl Checker<'_> {
                 "[" | "]" | "[[" | "]]" | "(" | ")" | "!" | "&&" | "||" | "=" | "==" | "!="
                 | "<" | ">" | "=~" | "test_operator" => {}
                 "binary_expression" | "unary_expression" | "parenthesized_expression" => {
-                    self.test_expression(child, local, double)?;
+                    self.test_expression(child, local)?;
                 }
                 _ if child.is_named() => self.word(child, local)?,
                 _ => return None,
@@ -630,18 +661,6 @@ fn time_operands_agree(args: &[Node<'_>], source: &str, syntax: ShellSyntax) -> 
         }
     }
     Some(())
-}
-
-fn test_leaves<'tree>(node: Node<'tree>, words: &mut Vec<Node<'tree>>) {
-    for child in children(node) {
-        match child.kind() {
-            "[" | "]" => {}
-            "binary_expression" | "unary_expression" | "parenthesized_expression" => {
-                test_leaves(child, words);
-            }
-            _ => words.push(child),
-        }
-    }
 }
 
 fn binary_test_operator(word: &str) -> bool {
