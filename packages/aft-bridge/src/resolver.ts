@@ -10,6 +10,7 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { log, warn } from "./active-logger.js";
+import { pruneBinaryCache } from "./binary-cache.js";
 import {
   binaryStampKey,
   isTrustedCachedBinary,
@@ -352,10 +353,22 @@ function npmPlatformPackage(ext: string): NpmPlatformPackage | null {
  * @returns Absolute path to a binary whose identity is established, or null.
  */
 export function findBinarySync(expectedVersion?: string): string | null {
-  const resolution = findTrustedBinarySync(expectedVersion, { ...process.env });
+  const env = { ...process.env };
+  const version = expectedVersion ?? ownPackageVersion() ?? undefined;
+  const resolution = findTrustedBinarySync(version, env);
   // Keep one durable, source-labeled line after every successful binary-resolution
   // path. Operators need to distinguish a stale cache hit from npm, PATH, cargo, or a download.
-  if (resolution) logBinaryResolution(resolution);
+  if (resolution) {
+    logBinaryResolution(resolution);
+    const cacheDir = getAftBinaryCacheDir(env);
+    if (resolution.pendingCopy) {
+      void resolution.pendingCopy.then((path) =>
+        pruneBinaryCache(cacheDir, path ?? resolution.path, version),
+      );
+    } else {
+      void pruneBinaryCache(cacheDir, resolution.path, version);
+    }
+  }
   return resolution?.path ?? null;
 }
 
@@ -499,6 +512,7 @@ export async function findBinary(expectedVersion?: string): Promise<string> {
       );
     }
     logBinaryResolution({ path: usable, source: "AFT_BINARY_PATH" });
+    await pruneBinaryCache(getAftBinaryCacheDir(env), usable, expectedVersion);
     return usable;
   }
 
@@ -510,6 +524,7 @@ export async function findBinary(expectedVersion?: string): Promise<string> {
     const copied = resolution.pendingCopy ? await resolution.pendingCopy : null;
     const path = copied ?? resolution.path;
     logBinaryResolution({ path, source: resolution.source });
+    await pruneBinaryCache(getAftBinaryCacheDir(env), path, expectedVersion);
     return path;
   }
 

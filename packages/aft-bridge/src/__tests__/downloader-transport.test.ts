@@ -139,6 +139,10 @@ describe("downloadBinary hardened transport", () => {
     const payload = Buffer.from("#!/bin/sh\necho aft 1.2.3\n");
     const sha256 = createHash("sha256").update(payload).digest("hex");
     let binaryFetches = 0;
+    const cacheDir = join(tmpDir, "aft", "bin");
+    for (const tag of ["v1.4.0", "v1.10.0", "v2.0.0", "v1.1.0"]) {
+      mkdirSync(join(cacheDir, tag), { recursive: true });
+    }
 
     globalThis.fetch = (async (url: string | URL | Request) => {
       const rawUrl = String(url);
@@ -159,6 +163,7 @@ describe("downloadBinary hardened transport", () => {
     expect(second).toBe(expectedPath);
     expect(binaryFetches).toBe(1);
     expect(existsSync(expectedPath)).toBe(true);
+    expect(readdirSync(cacheDir).sort()).toEqual(["v1.10.0", "v1.2.3", "v1.4.0", "v2.0.0"]);
     expect(
       readdirSync(join(tmpDir, "aft", "bin", "v1.2.3")).filter((name) => name.includes(".tmp")),
     ).toEqual([]);
