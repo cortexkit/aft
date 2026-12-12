@@ -158,11 +158,16 @@ mod tests {
         ctx
     }
 
-    fn bind_ready_callgraph(ctx: &AppContext) {
-        bind_for_test(ctx);
-        let deadline = Instant::now() + Duration::from_secs(30);
+    /// Wait until zoom can read the published call graph without waiting
+    /// for a writer, or fail at `deadline`. Callers that retry pass their
+    /// own deadline down so the stated total holds across attempts.
+    fn wait_ready_callgraph(ctx: &AppContext, deadline: Instant) {
         // The graph can be published while the build is still marked active.
         // Wait until zoom can read it without waiting for a writer.
+        // The fixture files are written just before binding, so on a slow
+        // filesystem a late watcher event can start a refresh after an
+        // earlier wait returns; each hint read waits anew so it never
+        // mistakes a locked checkout for a missing definition.
         while !matches!(ctx.probe_data_checkout(), Some(DataCheckoutProbe::Bound(checkout))
             if checkout.checkout().try_ready_callgraph_view().is_some())
         {
@@ -171,6 +176,36 @@ mod tests {
                 "the bound call graph never became available to the definition hint"
             );
             std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn bind_ready_callgraph(ctx: &AppContext) {
+        bind_for_test(ctx);
+        wait_ready_callgraph(ctx, Instant::now() + Duration::from_secs(30));
+    }
+
+    /// Read the hint, waiting out a refresh that holds the checkout lock.
+    /// `for_miss` answers `None` while the checkout is locked, so a single
+    /// call can mistake a refresh for absence. Repeat the wait-then-read
+    /// until the hint answers; the deadline bounds the total wait.
+    fn for_miss_ready(
+        req: &RawRequest,
+        ctx: &AppContext,
+        target: &Path,
+        name: &str,
+        content_files: &mut BTreeSet<PathBuf>,
+    ) -> String {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            wait_ready_callgraph(ctx, deadline);
+            if let Some(message) = for_miss(req, ctx, target, name, content_files) {
+                return message;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the definition hint never answered for symbol '{name}' in '{}'",
+                target.display()
+            );
         }
     }
 
@@ -199,7 +234,7 @@ mod tests {
         let mut req: RawRequest =
             serde_json::from_value(json!({"id":"miss","command":"zoom"})).unwrap();
         let mut sources = BTreeSet::new();
-        let message = for_miss(&req, &ctx, &target, "quasar", &mut sources).unwrap();
+        let message = for_miss_ready(&req, &ctx, &target, "quasar", &mut sources);
         assert_eq!(message, "symbol 'quasar' not found in this file. It is defined in 7 places: src/b.ts:1 (function), src/z.ts:2 (function), src/a.ts:1 (method), src/a.ts:2 (method), src/x.test.ts:1 (function). Change `target` to one of them.");
         assert_eq!(
             sources,
@@ -215,7 +250,7 @@ mod tests {
 
         req.params["_exclude_read_paths"] = json!([root.join("src/aa.test.ts")]);
         sources.clear();
-        let filtered = for_miss(&req, &ctx, &target, "quasar", &mut sources).unwrap();
+        let filtered = for_miss_ready(&req, &ctx, &target, "quasar", &mut sources);
         assert_eq!(filtered, message.replacen("7 places", "6 places", 1));
         assert_eq!(sources.len(), 5);
         assert!(!sources.contains(&root.join("src/aa.test.ts")));
@@ -224,7 +259,7 @@ mod tests {
         sources.clear();
         // Even when a published view still names the target as a definition,
         // a zoom that already missed there must not send the caller back to it.
-        let message = for_miss(&req, &ctx, &root.join("src/b.ts"), "quasar", &mut sources).unwrap();
+        let message = for_miss_ready(&req, &ctx, &root.join("src/b.ts"), "quasar", &mut sources);
         assert_eq!(message, "symbol 'quasar' not found in this file. It is defined in 5 places: src/a.ts:1 (method), src/a.ts:2 (method), src/x.test.ts:1 (function), src/y.test.ts:1 (function), src/aa.test.ts:1 (function). Change `target` to one of them.");
         assert_eq!(
             sources,
@@ -260,7 +295,28 @@ mod tests {
             .unwrap();
             super::super::handle_zoom(&req, &ctx).data
         };
-        assert_eq!(zoom("uniqueName")["message"], "symbol 'uniqueName' not found in this file. It is defined in src/single.ts:1 (function). Change `target` to that file.");
+        // A late watcher event can start a refresh after binding returns,
+        // and the hint steps aside while the checkout is locked. Retry the
+        // hinted zoom until the hint answers; the ordinary miss below
+        // expects no hint, so it reads once and answers the same with or
+        // without a refresh. The shared deadline bounds the total wait.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let unique = loop {
+            wait_ready_callgraph(&ctx, deadline);
+            let data = zoom("uniqueName");
+            if data["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("It is defined in")
+            {
+                break data;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the definition hint never answered for 'uniqueName'"
+            );
+        };
+        assert_eq!(unique["message"], "symbol 'uniqueName' not found in this file. It is defined in src/single.ts:1 (function). Change `target` to that file.");
         let miss = zoom("commonName");
         assert_eq!(miss["code"], "symbol_not_found");
         assert_eq!(miss["message"], "symbol 'commonName' not found. Retrying this exact zoom call will fail again. Read a symbol-less local file or choose a different `target` and `symbols` in the batch.");
@@ -290,7 +346,23 @@ mod tests {
         let fallback = "symbol 'lighthouse' not found. Retrying this exact zoom call will fail again. This file has 1 symbols; closest is `quasar` (lines 1-1). The requested symbol may be in another file, so change `target` or `symbols`.";
         assert_eq!(zoom("lighthouse")["message"], fallback);
         bind_ready_callgraph(&ctx);
-        assert_eq!(zoom("lighthouse")["message"], "symbol 'lighthouse' not found in this file. It is defined in src/other.ts:2 (function). Change `target` to that file.");
+        // A late watcher event can start a refresh after binding returns,
+        // and the hint steps aside while the checkout is locked. Read again
+        // while the answer is still the lock-induced fallback; the deadline
+        // bounds the total wait.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let hinted = loop {
+            wait_ready_callgraph(&ctx, deadline);
+            let message = zoom("lighthouse")["message"].clone();
+            if message.as_str().unwrap_or("").contains("It is defined in") {
+                break message;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the definition hint never answered for 'lighthouse' after binding"
+            );
+        };
+        assert_eq!(hinted, "symbol 'lighthouse' not found in this file. It is defined in src/other.ts:2 (function). Change `target` to that file.");
         let checkout = ctx.data_checkout().unwrap();
         checkout.checkout().with_live_write_lock_for_test(|| {
             assert_eq!(zoom("lighthouse")["message"], fallback);
