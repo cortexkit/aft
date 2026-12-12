@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::diagnostics_host::DiagnosticsHost;
-use super::job::{InspectSnapshot, JobOutcome, JobScope};
+use super::job::{language_name, InspectSnapshot, JobOutcome, JobScope};
 use super::scoped_diagnostics_sweep::{
     producer_keys_for_file, sweep_scoped_files, ScopedSweep, SCOPED_SWEEP_FILE_CAP,
     STILL_CHECKING_REASON,
@@ -18,7 +18,8 @@ use crate::lsp::client::RustCheckState;
 use crate::lsp::completed_rust_check::SavedCheck;
 use crate::lsp::diagnostics::{DiagnosticSeverity, StoredDiagnostic};
 use crate::lsp::manager::{
-    ApplicableServerFailure, LspManager, NotApplicableServer, ServerAttemptResult,
+    language_id_for_extension, ApplicableServerFailure, LspManager, NotApplicableServer,
+    ServerAttemptResult,
 };
 use crate::lsp::registry::{servers_for_file, ServerKind};
 use crate::lsp::roots::ServerKey;
@@ -52,6 +53,10 @@ const EXPLICIT_CHECK_RUNNING_REASON: &str = "cargo check running for aft_inspect
 #[doc(hidden)]
 pub const CURRENT_CONTENT_UNVERIFIED_REASON: &str =
     "no diagnostics for the current file content arrived in time; retry aft_inspect";
+
+const NO_DIAGNOSTICS_PRODUCER_REASON: &str = "no LSP producer is registered for this file type";
+#[doc(hidden)]
+pub const UNSUPPORTED_DIAGNOSTICS_REASON_CODE: &str = "language_unsupported";
 
 #[doc(hidden)]
 pub enum InspectProducerWaitGap {
@@ -1474,9 +1479,7 @@ impl DiagnosticsCollection {
             }
             let reason = match coverage {
                 ScopedFileCoverage::Covered => continue,
-                ScopedFileCoverage::NoProducer => {
-                    "no LSP producer is registered for this file type"
-                }
+                ScopedFileCoverage::NoProducer => NO_DIAGNOSTICS_PRODUCER_REASON,
                 ScopedFileCoverage::NoReport => NO_CURRENT_DIAGNOSTIC_REPORT,
                 ScopedFileCoverage::Warming => {
                     "the reporting LSP server has not reached quiescence yet"
@@ -1802,7 +1805,7 @@ impl DiagnosticsCollection {
                 }),
         );
         gaps.extend(self.scope_coverage_gaps.iter().map(|gap| {
-            serde_json::json!({
+            let mut row = serde_json::json!({
                 "kind": "uncovered_file",
                 "file": display_path(snapshot, &gap.file),
                 "reason": if gap.file.starts_with(&snapshot.project_root) {
@@ -1815,7 +1818,22 @@ impl DiagnosticsCollection {
                     "root": gap.cause.root.as_deref().map(|root| display_root(snapshot, root)),
                     "reason": gap.cause.reason,
                 },
-            })
+            });
+            if gap.reason == NO_DIAGNOSTICS_PRODUCER_REASON {
+                let language = aft_base::lang_id::language_by_extension(&gap.file)
+                    .map(language_name)
+                    .unwrap_or_else(|| {
+                        language_id_for_extension(
+                            gap.file
+                                .extension()
+                                .and_then(|ext| ext.to_str())
+                                .unwrap_or_default(),
+                        )
+                    });
+                row["cause"]["reason_code"] = UNSUPPORTED_DIAGNOSTICS_REASON_CODE.into();
+                row["cause"]["language"] = language.into();
+            }
+            row
         }));
         if self.scope_walk_truncated {
             gaps.push(scope_walk_gap());
@@ -2152,6 +2170,47 @@ mod payload_count_tests {
             }],
             server_ran: true,
             ..DiagnosticsCollection::default()
+        }
+    }
+
+    #[test]
+    fn scoped_coverage_marks_only_files_without_applicable_producers_unsupported() {
+        let ctx = crate::inspect::test_support::DiagnosticsFixture::default();
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::path_identity::canonicalize_normalized(temp.path());
+        let snapshot = InspectSnapshot::new(
+            root.clone(),
+            root.join(".aft"),
+            Arc::new(Config {
+                disabled_lsp: ["yaml".into()].into(),
+                ..Config::default()
+            }),
+            Arc::new(RwLock::new(SymbolCache::new())),
+        );
+        std::fs::create_dir(root.join(".git")).unwrap();
+        let fixtures = [
+            ("data.json", "{}", Some("json")),
+            ("data.yaml", "key: value", Some("yaml")),
+            ("notes.txt", "notes", Some("plaintext")),
+            ("main.py", "x = 1", None),
+        ];
+        let files = fixtures.map(|(file, text, _)| {
+            let path = root.join(file);
+            std::fs::write(&path, text).unwrap();
+            path
+        });
+        let mut collection = DiagnosticsCollection::default();
+        collection.record_scope_coverage_gaps(&ctx, &snapshot, &files, None);
+        let report = collection.into_payload(&snapshot);
+        let gaps = report["gaps"].as_array().expect("scoped gaps");
+        for (file, _, language) in fixtures {
+            let cause = &gaps.iter().find(|gap| gap["file"] == file).unwrap()["cause"];
+            assert_eq!(cause["language"].as_str(), language, "{report:#}");
+            assert_eq!(
+                cause["reason_code"].as_str(),
+                language.map(|_| "language_unsupported"),
+                "{report:#}"
+            );
         }
     }
 
