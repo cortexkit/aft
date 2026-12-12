@@ -81,9 +81,13 @@ fn dispatchers_stay_one_shot_at_every_unwrap_level() {
         ("timeout 5 @/bin/sh -c x", Dispatcher),
         ("@/bin/stdbuf -oL @/bin/sh -c x", Dispatcher),
         ("ordinary-symlink", Dispatcher),
+        // Every python* name is an interpreter family member.
+        ("python-tool", Dispatcher),
     ]);
-    f.programs("git foo; git -c core.pager=x log; cargo build; ssh -o ProxyCommand=x h; swift build; python-tool",
-        &["bin/git", "bin/cargo", "bin/ssh", "bin/swift", "bin/python-tool"]);
+    f.programs(
+        "git foo; git -c core.pager=x log; cargo build; ssh -o ProxyCommand=x h; swift build",
+        &["bin/git", "bin/cargo", "bin/ssh", "bin/swift"],
+    );
 }
 
 #[test]
@@ -203,4 +207,75 @@ fn refuses_unknown_options_wrapper_globs_and_identity_substitution() {
         ("open @/bin/prog", WrapperGrammar),
         ("open -a X", WrapperGrammar),
     ]);
+}
+
+#[test]
+fn dispatcher_families_and_wrappers_that_start_children_stay_one_shot() {
+    use NotProvable::Dispatcher;
+    let f = Fixture::new();
+    f.add_tools(&["timeout", "prog", "ssh"]);
+    for name in [
+        // Versioned and alternate interpreter spellings.
+        "perl5.40.1",
+        "perl5.40-x86_64-linux-gnu",
+        "nodejs",
+        "node22",
+        "ruby3.2",
+        "lua5.4",
+        "luajit",
+        "tclsh8.6",
+        "wish8.6",
+        "php8.3",
+        "pypy3",
+        "python3-dbg",
+        "Rscript",
+        "julia",
+        "jshell",
+        "expect",
+        "gawkbug",
+        // Shells, including versioned names and other letter case.
+        "ash",
+        "yash",
+        "bash5.2",
+        "Zsh",
+        "pwsh-preview",
+        // Multi-call binaries and dynamic loaders.
+        "busybox",
+        "toybox",
+        "coreutils",
+        "ld-linux-x86-64.so.2",
+        "ld.so",
+        "ld-musl-x86_64.so.1",
+        "dyld",
+        // Wrappers whose child program is not analyzed.
+        "sandbox-exec",
+        "chroot",
+        "taskset",
+        "ionice",
+        "unshare",
+        "systemd-run",
+        "strace",
+        "ltrace",
+        "runuser",
+        "su",
+        "nsenter",
+        "setpriv",
+        "prlimit",
+        "numactl",
+        "firejail",
+        "bwrap",
+    ] {
+        f.exe(format!("bin/{name}"));
+        f.refuses(&[
+            (&format!("{name} ignored"), Dispatcher),
+            (&format!("@/bin/{name} ignored"), Dispatcher),
+            (&format!("timeout 5 @/bin/{name} @/bin/prog"), Dispatcher),
+        ]);
+    }
+    // The canonical file name counts as well as the typed one.
+    f.exe("lib/perl5.40.1");
+    symlink(f.path("lib/perl5.40.1"), f.path("bin/plain")).unwrap();
+    f.refuses(&[("plain -e x", Dispatcher)]);
+    // A name ending in "sh" that is not a shell keeps its current treatment.
+    f.programs("ssh host", &["bin/ssh"]);
 }

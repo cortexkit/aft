@@ -39,11 +39,27 @@ pub(super) fn children<'a>(
     } = invocation;
     let typed = basename(Path::new(&program.text))?;
     let real = basename(canonical)?;
-    for name in [typed, real] {
+    // Name rules ignore letter case: a case-insensitive volume finds the same
+    // file under any spelling the agent types.
+    let (typed_name, real_name) = (typed.to_ascii_lowercase(), real.to_ascii_lowercase());
+    for name in [&typed_name, &real_name] {
         if dispatcher(name, args, find_action)? {
             return Err(Refusal::Dispatcher);
         }
     }
+    unwrap(invocation, &typed_name, &real_name)
+}
+
+fn unwrap<'a>(
+    invocation: Invocation<'a>,
+    typed: &str,
+    real: &str,
+) -> Result<Vec<Invocation<'a>>, Refusal> {
+    let Invocation {
+        program,
+        args,
+        find_action,
+    } = invocation;
     let wrapper = match (Wrapper::named(typed), Wrapper::named(real)) {
         (Some(a), Some(b)) if a != b => return Err(Refusal::ConflictingWrappers),
         (Some(wrapper), _) | (_, Some(wrapper)) => wrapper,
@@ -130,35 +146,52 @@ fn dispatcher(name: &str, args: &[Word], find_action: bool) -> Result<bool, Refu
         }
         return Ok(arg.glob || arg.text.starts_with('-') || arg.text == "run");
     }
-    let python = name.strip_prefix("python").is_some_and(|suffix| {
-        let version = suffix.strip_suffix('w').unwrap_or(suffix);
-        version
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || byte == b'.')
-    });
-    Ok(python
+    Ok(dispatcher_name(name))
+}
+
+/// Programs that run code or another program chosen by their arguments, by
+/// name family: the agent picks the spelling (`perl5.40.1`, `ruby3.2`,
+/// `pwsh-preview`), and versioned or alternate names are common installs.
+/// `name` is already in lowercase.
+fn dispatcher_name(name: &str) -> bool {
+    const FAMILIES: &[&str] = &[
+        // Interpreters, including versioned and alternate names.
+        "perl",
+        "ruby",
+        "node",
+        "lua",
+        "tclsh",
+        "wish",
+        "php",
+        "pypy",
+        "python",
+        "pwsh",
+        // Multi-call binaries, which run any of their applets.
+        "busybox",
+        "toybox",
+        "coreutils",
+        // Dynamic loaders, which run any program file given to them.
+        "ld-linux",
+        "ld.so",
+        "ld-musl",
+        "ld64.so",
+        "dyld",
+    ];
+    // A shell, possibly versioned (`bash5.2`, `zsh-5.9`). `ssh` ends the same
+    // way but is not a shell.
+    let stem = name.trim_end_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | '-' | '_'));
+    (stem.ends_with("sh") && stem != "ssh")
+        || FAMILIES.iter().any(|family| name.starts_with(family))
+        || name.contains("awk")
         || matches!(
             name,
-            "bash"
-                | "sh"
-                | "zsh"
-                | "dash"
-                | "fish"
-                | "ksh"
-                | "mksh"
-                | "csh"
-                | "tcsh"
-                | "pwsh"
-                | "docker"
+            "docker"
                 | "podman"
                 | "nix"
                 | "nix-shell"
                 | "nix-build"
-                | "awk"
-                | "gawk"
-                | "mawk"
-                | "nawk"
                 | "sed"
+                | "gsed"
                 | "xargs"
                 | "parallel"
                 | "watch"
@@ -169,14 +202,36 @@ fn dispatcher(name: &str, args: &[Word], find_action: bool) -> Result<bool, Refu
                 | "npx"
                 | "bunx"
                 | "uvx"
-                | "node"
                 | "bun"
                 | "deno"
-                | "ruby"
-                | "perl"
-                | "php"
                 | "osascript"
-        ))
+                | "r"
+                | "rscript"
+                | "irb"
+                | "julia"
+                | "jshell"
+                | "expect"
+                // Wrappers whose child program and its arguments are not
+                // analyzed here.
+                | "sandbox-exec"
+                | "chroot"
+                | "taskset"
+                | "ionice"
+                | "chrt"
+                | "unshare"
+                | "systemd-run"
+                | "strace"
+                | "ltrace"
+                | "runuser"
+                | "su"
+                | "pkexec"
+                | "nsenter"
+                | "setpriv"
+                | "prlimit"
+                | "numactl"
+                | "firejail"
+                | "bwrap"
+        )
 }
 
 struct Operands<'a> {
