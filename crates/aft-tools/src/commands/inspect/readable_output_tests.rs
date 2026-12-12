@@ -1,6 +1,145 @@
 use super::fresh_payload_tests::{fresh_payloads_for_all_categories, header_response};
 use super::*;
 
+#[test]
+fn external_rust_scope_pages_uncovered_gaps_in_text_and_reply_data() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    let external = temp.path().join("external");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::create_dir(&external).unwrap();
+    for index in 0..64 {
+        std::fs::write(
+            external.join(format!("external_{index:02}.rs")),
+            "fn main() {}\n",
+        )
+        .unwrap();
+    }
+    let ctx = scoped_fixture_context(&project);
+    assert_eq!(ctx.lsp().server_count(), 0);
+
+    let mut request = scoped_fixture_request(&external, "diagnostics");
+    for offset in [0, 1, 63] {
+        request.params["offset"] = offset.into();
+        let response = handle_inspect(&request, &ctx);
+        assert!(response.success, "{response:?}");
+        let text = crate::subc_format::format_inspect_for_test(&response);
+        let data = &response.data;
+        let diagnostics = &data["summary"]["diagnostics"];
+        let details = &data["details"];
+        let path = details["diagnostics_uncovered_files"][0].as_str().unwrap();
+        assert!(
+            path.ends_with(&format!("external_{offset:02}.rs")),
+            "{path}"
+        );
+        assert_eq!(
+            details["diagnostics_uncovered_files"],
+            serde_json::json!([path])
+        );
+        let envelope = &details["diagnostics_uncovered_files_list_envelope"];
+        assert_eq!(
+            envelope["total"],
+            serde_json::json!({"kind": "exact", "value": 64})
+        );
+        assert_eq!(envelope["shown"], 1);
+        assert_eq!(
+            envelope["next_offset"],
+            serde_json::json!((offset < 63).then_some(offset + 1))
+        );
+        assert_eq!(data["scope_files"], 64);
+        assert_eq!(data["complete"], false);
+        assert_eq!(diagnostics["complete"], false);
+        assert_eq!(diagnostics["uncovered_file_groups"][0]["files"], 64);
+        for gaps in [&data["gaps"], &diagnostics["gaps"]] {
+            let files: Vec<_> = gaps
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|gap| gap["kind"] == "uncovered_file")
+                .map(|gap| gap["file"].as_str().unwrap())
+                .collect();
+            assert_eq!(files, [path]);
+        }
+        assert!(text.contains("64 files;"), "{text}");
+        assert!(
+            text.contains(&format!("Affected files:\n  {path}")),
+            "{text}"
+        );
+        assert_eq!(
+            text.contains("shown 1 of 64 items (cap) · narrow: topK, scope, sections"),
+            offset < 63,
+            "{text}"
+        );
+        let wire = serde_json::to_string(&response).unwrap();
+        assert!(
+            !wire.contains("external_42.rs"),
+            "off-page path escaped into the reply"
+        );
+        assert!(wire.len() < 3 * 1024 * 1024);
+    }
+}
+
+#[test]
+fn large_scoped_todo_section_keeps_the_wire_reply_bounded() {
+    let project = tempfile::tempdir().unwrap();
+    let src = project.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    for index in 0..64 {
+        std::fs::write(
+            src.join(format!("item_{index:02}.rs")),
+            "// TODO: fixture\n",
+        )
+        .unwrap();
+    }
+    let ctx = scoped_fixture_context(project.path());
+    let response = handle_inspect(&scoped_fixture_request(&src, "todos"), &ctx);
+    assert!(response.success, "{response:?}");
+    assert_eq!(response.data["scope_files"], 64);
+    assert_eq!(
+        response.data["summary"]["diagnostics"]["status"],
+        "not_requested"
+    );
+    assert_eq!(response.data["summary"]["todos"]["count"], 64);
+    assert_eq!(
+        response.data["details"]["todos"].as_array().unwrap().len(),
+        1
+    );
+    let text = crate::subc_format::format_inspect_for_test(&response);
+    assert!(
+        text.contains("shown 1 of 64 items (cap) · narrow: topK, scope, sections"),
+        "{text}"
+    );
+    let wire = serde_json::to_string(&response).unwrap();
+    assert!(
+        !wire.contains("item_42.rs"),
+        "off-page path escaped into the reply"
+    );
+    assert!(wire.len() < 3 * 1024 * 1024);
+}
+
+fn scoped_fixture_context(project: &Path) -> AppContext {
+    let ctx = crate::test_context(
+        Box::new(crate::parser::TreeSitterProvider::new()),
+        Config {
+            project_root: Some(project.to_path_buf()),
+            ..Config::default()
+        },
+    );
+    ctx.set_harness(crate::harness::Harness::Opencode);
+    ctx
+}
+
+fn scoped_fixture_request(scope: &Path, sections: &str) -> RawRequest {
+    serde_json::from_value(serde_json::json!({
+        "id": "scoped-large-reply",
+        "command": "inspect",
+        "scope": scope,
+        "sections": sections,
+        "topK": 1,
+    }))
+    .unwrap()
+}
+
 fn failure(producer: &str, reason: &str, files: &[&str]) -> Value {
     serde_json::json!({"kind": "failed_producer", "producer": producer, "root": ".", "reason": reason, "affected_files": files})
 }
