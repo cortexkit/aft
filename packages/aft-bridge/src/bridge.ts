@@ -13,6 +13,7 @@ import {
 import type { Logger, LogMeta } from "./logger.js";
 import { withPathPrepended } from "./path-env.js";
 import { type BgCompletion, isTerminalBashStatus, type StatusCompression } from "./protocol.js";
+import { compareSemver } from "./semver.js";
 import type {
   AftProjectTransport,
   ToolCallArguments,
@@ -188,54 +189,7 @@ export function shouldSurfaceStderrLine(line: string): boolean {
   );
 }
 
-export function compareSemver(a: string, b: string): number {
-  const parse = (version: string): { core: string[]; pre: string[] } => {
-    const match =
-      /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(
-        version,
-      );
-    const pre = match?.[4]?.split(".") ?? [];
-    if (!match || pre.some((id) => /^\d+$/.test(id) && id.length > 1 && id[0] === "0")) {
-      throw new Error(`Invalid semantic version: ${version}`);
-    }
-    return { core: match.slice(1, 4), pre };
-  };
-  // Compare numeric identifiers as strings so even large valid identifiers
-  // retain their order without Number rounding or overflow.
-  const numeric = (a: string, b: string): number =>
-    a.length !== b.length ? a.length - b.length : a === b ? 0 : a < b ? -1 : 1;
-  const left = parse(a);
-  const right = parse(b);
-  for (let i = 0; i < 3; i++) {
-    const diff = numeric(left.core[i], right.core[i]);
-    if (diff !== 0) return diff;
-  }
-  if (left.pre.length === 0 || right.pre.length === 0) {
-    return left.pre.length === right.pre.length ? 0 : left.pre.length === 0 ? 1 : -1;
-  }
-  for (let i = 0; i < Math.max(left.pre.length, right.pre.length); i++) {
-    const ai = left.pre[i];
-    const bi = right.pre[i];
-    if (ai === undefined) return -1;
-    if (bi === undefined) return 1;
-    const aNum = /^\d+$/.test(ai);
-    const bNum = /^\d+$/.test(bi);
-    const diff =
-      aNum && bNum
-        ? numeric(ai, bi)
-        : aNum !== bNum
-          ? aNum
-            ? -1
-            : 1
-          : ai === bi
-            ? 0
-            : ai < bi
-              ? -1
-              : 1;
-    if (diff !== 0) return diff;
-  }
-  return 0;
-}
+export { compareSemver } from "./semver.js";
 
 /** Opaque handle returned by {@link BridgeClock.setTimeout}. */
 export type BridgeTimer = unknown;

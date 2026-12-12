@@ -32,6 +32,7 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { error, log, warn } from "./active-logger.js";
+import { DOWNLOAD_LOCK_NAME, pruneBinaryCache } from "./binary-cache.js";
 import {
   binaryStampKey,
   isTrustedCachedBinary,
@@ -135,6 +136,13 @@ export function getCachedBinaryPath(version?: string): string | null {
  * @returns Absolute path to the downloaded binary, or null on failure.
  */
 export async function downloadBinary(version?: string): Promise<string | null> {
+  const cacheDir = getAftBinaryCacheDir();
+  const binaryPath = await downloadBinaryIntoCache(cacheDir, version);
+  if (binaryPath) await pruneBinaryCache(cacheDir, binaryPath);
+  return binaryPath;
+}
+
+async function downloadBinaryIntoCache(cacheDir: string, version?: string): Promise<string | null> {
   // Resolve via the shared platform table rather than concatenating
   // process.platform + process.arch directly. This matters for Windows
   // ARM64, which the table maps to win32-x64 (Prism emulation) — a naive
@@ -162,7 +170,7 @@ export async function downloadBinary(version?: string): Promise<string | null> {
   const tag = rawTag.startsWith("v") ? rawTag : `v${rawTag}`;
 
   // Version-specific cache: ~/.cache/aft/bin/<tag>/aft
-  const versionedCacheDir = join(getAftBinaryCacheDir(), tag);
+  const versionedCacheDir = join(cacheDir, tag);
   const binaryName = getBinaryName();
   const binaryPath = join(versionedCacheDir, binaryName);
 
@@ -178,7 +186,7 @@ export async function downloadBinary(version?: string): Promise<string | null> {
 
   log(`Downloading AFT binary (${tag}) for ${platformKey}...`);
 
-  const lockPath = join(versionedCacheDir, ".download.lock");
+  const lockPath = join(versionedCacheDir, DOWNLOAD_LOCK_NAME);
   let releaseLock: (() => void) | null = null;
   let binaryController: AbortController | null = null;
   let checksumController: AbortController | null = null;
@@ -426,6 +434,7 @@ export async function ensureBinary(version?: string): Promise<string | null> {
       const versionCached = getCachedBinaryPath(tag);
       if (versionCached && (await isExpectedCachedBinary(versionCached, tag))) {
         log(`Found cached binary for ${tag}: ${versionCached}`);
+        await pruneBinaryCache(getAftBinaryCacheDir(), versionCached);
         return versionCached;
       }
       log(`No cached binary for ${tag}, downloading...`);
