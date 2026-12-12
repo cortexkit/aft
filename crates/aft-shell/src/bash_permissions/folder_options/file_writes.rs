@@ -73,6 +73,72 @@ pub(super) fn written_paths(head: &str, words: &[&str]) -> Vec<FolderWord> {
         "scp" => scp(words),
         "unzip" => unzip(words),
         "cpio" => cpio(words),
+        "gzip" | "gunzip" | "xz" | "unxz" | "lzma" | "unlzma" | "zstd" | "unzstd" | "bzip2"
+        | "bunzip2" => compressor(head, words),
+        "mktemp" | "gmktemp" => mktemp(words),
+        "awk" | "gawk" => gawk(words),
+        "iconv" => write_options(
+            &Spec {
+                short: "o",
+                long: &["output"],
+                values: "ft",
+                long_values: &["from-code", "to-code"],
+                bundles: true,
+                abbreviate: true,
+                ..Spec::default()
+            },
+            words,
+        ),
+        "openssl" => write_options(
+            &Spec {
+                long: &["out", "keyout"],
+                single_dash_long: true,
+                ..Spec::default()
+            },
+            words,
+        ),
+        // `uniq [INPUT [OUTPUT]]` and `xxd [INFILE [OUTFILE]]` write their
+        // second operand. xxd's long spellings (`-cols 8`) may shift the
+        // operands, so every operand after the first counts.
+        "uniq" | "guniq" | "xxd" => {
+            let spec = if head == "xxd" {
+                Spec {
+                    values: "cglosnR",
+                    ..Spec::default()
+                }
+            } else {
+                Spec {
+                    values: "fsw",
+                    long_values: &["skip-fields", "skip-chars", "check-chars"],
+                    bundles: true,
+                    abbreviate: true,
+                    ..Spec::default()
+                }
+            };
+            operands(&spec, words)
+                .get(1..)
+                .map(raw_words)
+                .unwrap_or_default()
+        }
+        // `csplit -f PREFIX` writes files whose names start with PREFIX.
+        "csplit" | "gcsplit" => write_options(
+            &Spec {
+                short: "f",
+                long: &["prefix"],
+                values: "bn",
+                long_values: &["suffix-format", "digits"],
+                bundles: true,
+                abbreviate: true,
+                ..Spec::default()
+            },
+            words,
+        )
+        .into_iter()
+        .map(|prefix| match prefix {
+            FolderWord::Raw(raw) => FolderWord::Parent(raw),
+            other => other,
+        })
+        .collect(),
         _ => Vec::new(),
     }
 }
@@ -591,4 +657,185 @@ fn cpio(words: &[&str]) -> Vec<FolderWord> {
         );
     }
     out
+}
+
+/// Compressors replace each file operand with one next to it (`gzip f`
+/// writes `f.gz` and removes `f`; `zstd` keeps `f` unless `--rm`), so the
+/// folder holding each operand is written. Writing to standard output
+/// (`-c`), testing (`-t`) and listing (`-l`) leave the files alone.
+/// `zstd -o FILE` and its output folder options name more outputs.
+fn compressor(head: &str, words: &[&str]) -> Vec<FolderWord> {
+    let zstd = head.ends_with("zstd");
+    let spec = Spec {
+        short: if zstd { "o" } else { "" },
+        long: if zstd {
+            &["output-dir-flat", "output-dir-mirror"]
+        } else {
+            &[]
+        },
+        values: match head {
+            "gzip" | "gunzip" => "S",
+            "xz" | "unxz" | "lzma" | "unlzma" => "SFCTM",
+            _ if zstd => "D",
+            _ => "",
+        },
+        long_values: match head {
+            "gzip" | "gunzip" => &["suffix"],
+            "xz" | "unxz" | "lzma" | "unlzma" => &[
+                "suffix",
+                "format",
+                "check",
+                "threads",
+                "memlimit",
+                "memory",
+                "memlimit-compress",
+                "memlimit-decompress",
+                "block-size",
+                "block-list",
+                "files",
+                "files0",
+            ],
+            _ if zstd => &["patch-from", "filelist"],
+            _ => &[],
+        },
+        bundles: true,
+        abbreviate: true,
+        ..Spec::default()
+    };
+    let leaves_files = words.iter().any(|raw| {
+        decode_literal_word(raw).is_some_and(|word| match word.strip_prefix("--") {
+            Some(long) => matches!(long, "stdout" | "to-stdout" | "test" | "list"),
+            None => word.strip_prefix('-').is_some_and(|letters| {
+                // Letters before one that takes a value.
+                letters
+                    .chars()
+                    .take_while(|letter| !spec.values.contains(*letter) && *letter != 'o')
+                    .any(|letter| matches!(letter, 'c' | 't' | 'l'))
+            }),
+        })
+    });
+    let mut out = write_options(&spec, words);
+    if !leaves_files {
+        out.extend(
+            operands(&spec, words)
+                .into_iter()
+                .filter(|raw| decode_literal_word(raw).as_deref() != Some("-"))
+                .map(|raw| FolderWord::Parent(raw.to_owned())),
+        );
+    }
+    out
+}
+
+/// `mktemp` creates a file or folder from its template: in the folder
+/// `-p`/`--tmpdir=DIR` names when there is one, in the temp folder with
+/// `-t` or without a template, and otherwise where the template says.
+fn mktemp(words: &[&str]) -> Vec<FolderWord> {
+    let spec = Spec {
+        short: "p",
+        long: &["tmpdir"],
+        long_values: &["suffix"],
+        bundles: true,
+        abbreviate: true,
+        ..Spec::default()
+    };
+    let folders = write_options(&spec, words);
+    if !folders.is_empty() {
+        return folders;
+    }
+    let temp = words.iter().any(|raw| {
+        decode_literal_word(raw).is_some_and(|word| {
+            word.strip_prefix('-')
+                .is_some_and(|letters| !letters.starts_with('-') && letters.contains('t'))
+        })
+    });
+    if temp {
+        return Vec::new();
+    }
+    operands(&spec, words)
+        .first()
+        .map(|template| vec![FolderWord::Parent((*template).to_owned())])
+        .unwrap_or_default()
+}
+
+/// The files `gawk -i inplace` (`--include=inplace`, or `inplace.awk`)
+/// edits: every operand after the program, which is the first operand
+/// unless `-f`, `-e` or `-E` gives it. gawk reads options only before the
+/// program. A word there that the scan can't spell out may be `-i`.
+fn gawk(words: &[&str]) -> Vec<FolderWord> {
+    const LONG_VALUES: &[&str] = &[
+        "include",
+        "file",
+        "source",
+        "exec",
+        "assign",
+        "field-separator",
+        "load",
+    ];
+    let mut in_place = false;
+    let mut program = false;
+    let mut index = 0;
+    let inplace = |value: Option<&str>| matches!(value, Some("inplace" | "inplace.awk"));
+    while let Some(raw) = words.get(index) {
+        let Some(word) = decode_literal_word(raw) else {
+            let start = literal_start(raw);
+            if (start.is_empty() && !raw.starts_with('~')) || start.starts_with('-') {
+                return vec![FolderWord::Unknown];
+            }
+            break;
+        };
+        if word == "-" || !word.starts_with('-') {
+            break;
+        }
+        index += 1;
+        if word == "--" {
+            break;
+        }
+        let next = |index: usize| words.get(index).and_then(|raw| decode_literal_word(raw));
+        if let Some(long) = word.strip_prefix("--") {
+            let (name, attached) = long
+                .split_once('=')
+                .map_or((long, None), |(name, value)| (name, Some(value.to_owned())));
+            let Some(option) = LONG_VALUES
+                .iter()
+                .find(|option| !name.is_empty() && option.starts_with(name))
+            else {
+                continue;
+            };
+            let value = match attached {
+                Some(value) => Some(value),
+                None => {
+                    index += 1;
+                    next(index - 1)
+                }
+            };
+            in_place |= *option == "include" && inplace(value.as_deref());
+            program |= matches!(*option, "file" | "source" | "exec");
+            continue;
+        }
+        for (at, letter) in word[1..].char_indices() {
+            if !"eEfFivl".contains(letter) {
+                continue;
+            }
+            let rest = &word[1 + at + letter.len_utf8()..];
+            let value = if rest.is_empty() {
+                index += 1;
+                next(index - 1)
+            } else {
+                Some(rest.to_owned())
+            };
+            in_place |= letter == 'i' && inplace(value.as_deref());
+            program |= matches!(letter, 'e' | 'E' | 'f');
+            break;
+        }
+    }
+    if !in_place {
+        return Vec::new();
+    }
+    let operands = &words[index.min(words.len())..];
+    let files = if program {
+        operands
+    } else {
+        operands.get(1..).unwrap_or_default()
+    };
+    raw_words(files)
 }

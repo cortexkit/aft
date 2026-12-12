@@ -276,3 +276,38 @@ fn bsd_sed_line_buffering_does_not_hide_in_place_editing() {
     ];
     assert_rows(&rows, &scan, writes_usr);
 }
+
+/// Tools that write files the scan didn't read before: compressors that
+/// replace their operands, `mktemp`, `gawk -i inplace`, `iconv -o`,
+/// `openssl -out`, `uniq` and `xxd` output operands, and `csplit -f`.
+#[test]
+fn more_tools_report_the_files_they_write() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let rows = [
+        ("gzip", "gzip /usr/x"),
+        ("gunzip", "gunzip -f /usr/x.gz"),
+        ("xz", "xz -T 2 /usr/x"),
+        ("zstd", "zstd --rm /usr/x"),
+        ("mktemp", "mktemp /usr/xXXXX"),
+        ("mktemp-p", "mktemp -p /usr"),
+        ("mktemp-tmpdir", "mktemp --tmpdir=/usr xXXXX"),
+        ("gawk", "gawk -i inplace '{print}' /usr/x"),
+        ("gawk-attached", "gawk -iinplace -e '{print}' /usr/x"),
+        ("iconv", "iconv -f latin1 -t utf8 -o /usr/x f"),
+        ("openssl", "openssl enc -in f -out /usr/x"),
+        ("uniq", "uniq f /usr/x"),
+        ("xxd", "xxd -r f /usr/x"),
+        ("csplit", "csplit -f /usr/x f 2"),
+    ];
+    assert_rows(&rows, &scan, writes_usr);
+    let inside = [
+        ("gzip-stdout", "gzip -c /usr/x"),
+        ("gzip", "gzip f"),
+        ("gawk", "gawk '{print}' /usr/x"),
+        ("uniq", "uniq /usr/x"),
+        ("xxd", "xxd /usr/x"),
+        ("mktemp", "mktemp"),
+    ];
+    assert_rows(&inside, &scan, reads_inside);
+}
