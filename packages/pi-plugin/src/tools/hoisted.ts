@@ -71,6 +71,12 @@ import {
   type RenderResultOptionsLike,
   renderNumberedDiff,
 } from "./render-helpers.js";
+import {
+  GREP_OUTPUT_SCHEMA,
+  grepStructuredContent,
+  READ_OUTPUT_SCHEMA,
+  withStructuredContent,
+} from "./structured-results.js";
 
 function isGithubResourcePath(value: string): boolean {
   return value.startsWith("issue://") || value.startsWith("pr://");
@@ -660,6 +666,7 @@ export function registerHoistedTools(
         get parameters() {
           return withRevisionRefParam(ReadParams, ctx.config);
         },
+        outputSchema: READ_OUTPUT_SCHEMA,
         async execute(
           _toolCallId: string,
           params: Static<typeof ReadParams>,
@@ -698,7 +705,14 @@ export function registerHoistedTools(
           if (ref !== undefined) rawArgs.ref = ref;
           const visionCapability = visionCapabilityForPiModel(extCtx);
           if (visionCapability !== undefined) rawArgs.vision_capability = visionCapability;
-          const response = await callToolCall(bridge, "read", rawArgs, extCtx);
+          // The selected lines as plain text, for the structured result.
+          rawArgs.raw_text = true;
+          const { raw_text: rawText, ...response } = await callToolCall(
+            bridge,
+            "read",
+            rawArgs,
+            extCtx,
+          );
           if (response.success === false) {
             throw new Error(response.text || response.message || "read failed");
           }
@@ -712,23 +726,35 @@ export function registerHoistedTools(
                 ? agentText
                 : formatReadAttachmentText(first);
             if (first.kind === "image" || mime.startsWith("image/")) {
+              const image = (text: string) =>
+                typeof first.data === "string"
+                  ? { type: "image", data: first.data, mimeType: mime, note: text }
+                  : text;
               if (typeof first.data === "string" && modelSupportsImages(extCtx)) {
-                return contentResult(
-                  [
-                    { type: "text", text: note },
-                    { type: "image", data: first.data, mimeType: mime },
-                  ],
-                  response,
+                return withStructuredContent(
+                  contentResult(
+                    [
+                      { type: "text", text: note },
+                      { type: "image", data: first.data, mimeType: mime },
+                    ],
+                    response,
+                  ),
+                  image(note),
                 );
               }
-              return textResult(`${note}\n${NON_VISION_IMAGE_NOTE}`, response);
+              const text = `${note}\n${NON_VISION_IMAGE_NOTE}`;
+              return withStructuredContent(textResult(text, response), image(text));
             }
             if (first.kind === "pdf" || mime === "application/pdf") {
-              return textResult(`${note}\nPDFs aren't supported on the Pi harness yet.`, response);
+              const text = `${note}\nPDFs aren't supported on the Pi harness yet.`;
+              return withStructuredContent(textResult(text, response), text);
             }
-            return textResult(note, response);
+            return withStructuredContent(textResult(note, response), note);
           }
-          return textResult(agentText, response);
+          return withStructuredContent(
+            textResult(agentText, response),
+            typeof rawText === "string" ? rawText : agentText,
+          );
         },
         renderCall(args, theme, context) {
           return renderReadCall(args, theme, context);
@@ -979,6 +1005,7 @@ export function registerHoistedTools(
         promptSnippet: "Fast regex search across files (trigram-indexed inside the project root)",
         promptGuidelines: [`Prefer ${grepName} over bash-invoked find/rg for in-project searches.`],
         parameters: GrepParams,
+        outputSchema: GREP_OUTPUT_SCHEMA,
         async execute(_toolCallId: string, params: GrepRuntimeParams, _signal, _onUpdate, extCtx) {
           const bridge = bridgeFor(ctx, extCtx.cwd);
           const req: Record<string, unknown> = { pattern: params.pattern };
@@ -1006,7 +1033,10 @@ export function registerHoistedTools(
           if (response.success === false) {
             throw new Error(response.text || response.message || "grep failed");
           }
-          return textResult((response.text as string | undefined) ?? "", response);
+          return withStructuredContent(
+            textResult((response.text as string | undefined) ?? "", response),
+            grepStructuredContent(response),
+          );
         },
       }),
     );
