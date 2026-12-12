@@ -135,9 +135,11 @@ fi
 # debug map. Entries here mean the toolchain's debug-info pass failed and the
 # build carried on silently (a compiler wrapper that dropped the linker's
 # library path did exactly that across the fleet on 2026-10-02), and the card
-# would embed this machine's build paths.
+# would embed this machine's build paths. Apple's strip leaves one N_OPT
+# entry named radr://5614542 to mark the binary as stripped (release assets
+# carry it); that entry names no file, so it is not counted.
 if [ "$(uname -s)" = "Darwin" ]; then
-  DEBUG_MAP_ENTRIES="$(nm -a "$BIN" 2>/dev/null | awk '$2 == "-"' | wc -l | tr -d ' ')"
+  DEBUG_MAP_ENTRIES="$(nm -a "$BIN" 2>/dev/null | awk '$2 == "-" && !($5 == "OPT" && $6 == "radr://5614542")' | wc -l | tr -d ' ')"
   if [ "${DEBUG_MAP_ENTRIES:-0}" -ne 0 ]; then
     echo "stage-card: $BIN carries $DEBUG_MAP_ENTRIES debug-map entries; refusing to stage an unstripped card" >&2
     exit 2
