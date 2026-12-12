@@ -239,6 +239,8 @@ fn configured_context_with_diagnostics_timeout_and_callgraph(
     ctx
 }
 
+#[path = "inspect_command_test/coverage.rs"]
+mod coverage;
 #[path = "inspect_command_test/phase_timings.rs"]
 mod phase_timings;
 

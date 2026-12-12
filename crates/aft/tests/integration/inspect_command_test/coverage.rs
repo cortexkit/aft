@@ -1,0 +1,92 @@
+use super::*;
+
+#[test]
+fn scoped_missing_project_check_is_partial_only_if_requested() {
+    let (_temp, root) = fixture_project();
+    write_file(&root, "README.md", "# Fixture\n");
+    let ctx = configured_context(&root);
+    ctx.inspect_manager()
+        .set_automatic_tier2_refresh_allowed(false);
+
+    let summary = inspect_tool_call(
+        &ctx,
+        json!({"id": "scope-summary", "command": "inspect", "scope": "README.md"}),
+    );
+    assert_eq!(summary["inspect_terminal"], "fresh", "{summary:#}");
+    assert_eq!(summary["complete"], true, "{summary:#}");
+
+    let requested = inspect_tool_call(
+        &ctx,
+        json!({"id": "scope-duplicates", "command": "inspect", "scope": "README.md", "sections": "duplicates"}),
+    );
+    assert_eq!(requested["inspect_terminal"], "partial", "{requested:#}");
+    assert_eq!(requested["complete"], false, "{requested:#}");
+    assert_eq!(requested["summary"]["duplicates"]["complete"], false);
+    assert_eq!(requested["summary"]["duplicates"]["not_computed"], true);
+    assert_eq!(requested["gaps"][0]["categories"], json!(["duplicates"]));
+    let text = requested["text"].as_str().unwrap();
+    assert!(text.starts_with("PARTIAL:"), "{text}");
+    assert!(
+        text.lines().any(|line| {
+            line == "- Duplicates: not checked for this scope; run aft_inspect without scope."
+        }),
+        "{text}"
+    );
+}
+
+fn assert_graph_headlines(response: &Value, suffix: bool, nonzero: bool) {
+    const NOTE: &str = " (JavaScript and TypeScript only)";
+    assert_eq!(response["success"], true, "{response:#}");
+    let text = response["text"].as_str().unwrap();
+    for (name, label) in [
+        ("cycles", "Import cycles"),
+        ("unused_exports", "Unused exports"),
+    ] {
+        let count = response["summary"][name]["count"].as_u64().unwrap();
+        assert_eq!(count > 0, nonzero, "{text}");
+        let prefix = format!("{label}: {count}");
+        let line = text
+            .lines()
+            .find(|line| line.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("missing {prefix}: {text}"));
+        assert_eq!(line.ends_with(NOTE), suffix, "{line}");
+    }
+}
+
+#[test]
+fn graph_count_coverage_for_rust_typescript_and_mixed_corpora() {
+    for (rust, typescript) in [(true, false), (false, true), (true, true)] {
+        let (_temp, root) = fixture_project();
+        write_file(&root, "README.md", "# Fixture\n");
+        write_file(&root, "data.json", "{}\n");
+        if rust {
+            write_file(&root, "src/lib.rs", "pub fn greeting() {}\n");
+        }
+        if typescript {
+            write_file(
+                &root,
+                "src/a.ts",
+                "import './b';\nexport const unused = 1;\n",
+            );
+            write_file(&root, "src/b.ts", "import './a';\n");
+        }
+        let ctx = configured_context(&root);
+        let sections = json!(["cycles", "unused_exports"]);
+        let project = inspect(
+            &ctx,
+            json!({"id": "graph-coverage", "command": "inspect", "sections": sections}),
+        );
+        assert_graph_headlines(&project, rust, typescript);
+
+        if rust && typescript {
+            let scoped = inspect_tool_call(
+                &ctx,
+                json!({
+                    "id": "graph-coverage-scoped", "command": "inspect", "sections": sections,
+                    "scope": ["src/a.ts", "src/b.ts"],
+                }),
+            );
+            assert_graph_headlines(&scoped, false, true);
+        }
+    }
+}
