@@ -91,6 +91,9 @@ pub(super) fn begin(
     {
         Ok(Some(SearchPath::Root(root))) if root != project_root => (Some(root), None),
         Ok(Some(SearchPath::ProjectFolder(folder))) => (None, Some(Scope::Folder(folder.into()))),
+        Ok(Some(SearchPath::ExternalFolder { path, root })) => {
+            (Some(root), Some(Scope::Folder(path.into())))
+        }
         Ok(Some(SearchPath::File { path, root })) => (
             (root != project_root).then_some(root),
             Some(Scope::File(path.into())),
@@ -104,8 +107,6 @@ pub(super) fn begin(
     );
     let restore = enter(scope.clone(), requested_path.is_some());
     if let Some(root) = external_root.as_deref() {
-        // The external search re-resolves the file relative to its own root.
-        // Pass an absolute path because the caller's relative path used a different root.
         // A held checkout that did not pass the read check must not get
         // another chance through the published-only lookup of that folder.
         let published = (!held_root
@@ -124,15 +125,12 @@ pub(super) fn begin(
             )
             .then_some((external, view))
         }) {
-            let mut scoped;
-            let request = if let Some(Scope::File(file)) = &scope {
-                scoped = req.clone();
-                scoped.params["path"] = serde_json::json!(file.as_ref());
-                &scoped
-            } else {
-                req
-            };
-            let response = external_data_layer_search(request, ctx, root, &external);
+            // The borrowed index resolves paths relative to its own checkout,
+            // not the caller's. Forward the canonical scope (or checkout root).
+            let mut request = req.clone();
+            let folder = folder();
+            request.params["path"] = serde_json::json!(folder.as_deref().unwrap_or(root));
+            let response = external_data_layer_search(&request, ctx, root, &external);
             // A newer text generation can contain members we did not check.
             if external.same_text_view(&checked_view) {
                 return ControlFlow::Break(response);
@@ -222,14 +220,20 @@ fn resolve(
         return Err(response);
     }
     match git_root_resolution::resolve_search_path(project_root, raw, is_protected, true) {
-        Ok(path @ SearchPath::Root(_) | path @ SearchPath::File { .. }) => {
-            let (root, file) = match &path {
+        Ok(
+            path @ (SearchPath::Root(_)
+            | SearchPath::ExternalFolder { .. }
+            | SearchPath::File { .. }),
+        ) => {
+            let (root, member) = match &path {
                 SearchPath::Root(root) => (root, None),
-                SearchPath::File { root, path } => (root, Some(path)),
+                SearchPath::ExternalFolder { root, path } | SearchPath::File { root, path } => {
+                    (root, Some(path))
+                }
                 _ => unreachable!(),
             };
-            if let Some(file) = file {
-                validate(file)?;
+            if let Some(member) = member {
+                validate(member)?;
             }
             if root == project_root {
                 return Ok(path);

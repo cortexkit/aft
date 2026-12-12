@@ -55,6 +55,7 @@ impl IndexedGlobMatcher {
 pub fn checked_project_walk_builder(
     root: &Path,
     coverage: crate::grep_executor::WalkCoverage,
+    filters: PathFilters,
 ) -> WalkBuilder {
     crate::io_accounting::WORK
         .full_walks
@@ -63,8 +64,9 @@ pub fn checked_project_walk_builder(
         .inspect_err(|error| coverage.record_error(root, error))
         .ok();
     project_walk_builder_pruned(root, checked_project_content_excludes, move |entry| {
-        !entry.file_type().is_some_and(|kind| kind.is_dir())
-            || coverage.allows_device(entry.path(), boundary.as_ref())
+        let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
+        filters.admits_walk_entry(entry.path(), is_dir)
+            && (!is_dir || coverage.allows_device(entry.path(), boundary.as_ref()))
     })
 }
 

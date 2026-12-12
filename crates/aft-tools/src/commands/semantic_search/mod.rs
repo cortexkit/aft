@@ -2156,19 +2156,10 @@ fn handle_external_unindexed_fallback(
     shape: &QueryShape,
     external_root: &Path,
 ) -> Response {
-    handle_external_bounded_lexical_fallback(req, ctx, params, top_k, shape, external_root)
-}
-
-fn handle_external_bounded_lexical_fallback(
-    req: &RawRequest,
-    ctx: &AppContext,
-    params: &SemanticSearchParams,
-    top_k: usize,
-    shape: &QueryShape,
-    external_root: &Path,
-) -> Response {
     let borrow_metadata = ExternalBorrowMetadata::default();
     let display_root = absolute_display_root(external_root);
+    let folder = folder_scope::folder();
+    let searched = folder.as_deref().unwrap_or(external_root);
     // For an identifier query, list every line that contains the identifier,
     // reading source files before docs and data, instead of the generic
     // substring scan below, which reads files newest first.
@@ -2187,7 +2178,7 @@ fn handle_external_bounded_lexical_fallback(
         let reply = external_exact::reply(
             &outcome,
             &terms,
-            external_root,
+            searched,
             &display_root,
             params.offset,
             top_k,
@@ -2259,7 +2250,7 @@ fn handle_external_bounded_lexical_fallback(
         path_exclusion: grep_path_exclusion(params.include_tests),
     };
     let result = waits::timed(waits::SearchWait::Grep, || {
-        grep_executor::execute(ctx, &compiled, &scope, &grep_params)
+        folder_scope::grep(ctx, &compiled, &scope, &grep_params)
     });
     if search_cancellation_requested() {
         return cancelled_search_response(req);
@@ -2275,7 +2266,7 @@ fn handle_external_bounded_lexical_fallback(
         result.walk_truncated || result.truncated || result.total_matches > result.matches.len();
     // No index exists, so nothing could rank this query; say so plainly,
     // with how much of the project the scan for its literal text covered.
-    let text = unindexed_scan_text(&result, &display_root, external_root, &params.query);
+    let text = unindexed_scan_text(&result, &display_root, searched, &params.query);
     let envelope = fallback_search_envelope(
         result_values.len(),
         more_available,
@@ -2327,7 +2318,7 @@ fn external_fallback_response(
 
     let mut warnings = vec![format!(
         "No AFT index exists for {} — returning a bounded lexical scan (no semantic ranking). Open a session in that project for full indexed search.",
-        external_root.display()
+        folder_scope::folder().as_deref().unwrap_or(external_root).display()
     )];
     if body.walk_truncated {
         warnings.push(
@@ -8779,7 +8770,7 @@ fn format_grep_search_text(
 fn unindexed_scan_text(
     result: &GrepResult,
     display_root: &Path,
-    external_root: &Path,
+    searched: &Path,
     query: &str,
 ) -> String {
     fn count(count: usize, noun: &str) -> String {
@@ -8789,7 +8780,7 @@ fn unindexed_scan_text(
             format!("{count} {noun}s")
         }
     }
-    let root = external_root.display();
+    let root = searched.display();
     let found = if result.total_matches == 0 {
         "found no line containing it".to_string()
     } else {
@@ -12474,6 +12465,42 @@ mod tests {
             }),
         );
         assert_eq!(reply["code"], "file_scope_unavailable", "{reply}");
+    }
+
+    #[test]
+    fn subfolder_scope_applies_to_published_external_index() {
+        let projects = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let external = projects.path().join("external");
+        let session = projects.path().join("caller/project");
+        std::fs::create_dir(&external).unwrap();
+        std::fs::create_dir_all(&session).unwrap();
+        let root = subfolder_scope_fixture(&external, true);
+        let indexed = external_context(&root, storage.path(), false);
+        aft_engine::test_bridge::display_data::surfaces::serve_text_index_for_test(&indexed);
+        let ctx = external_context(&session, storage.path(), false);
+        let folder = crate::path_identity::normalize_path(&root.join("scope"));
+
+        for mut params in [
+            serde_json::json!({"pattern": "scope_marker"}),
+            serde_json::json!({"query": "scope_marker"}),
+            serde_json::json!({"query": "scope_marker", "pattern": "scope_marker"}),
+        ] {
+            params["path"] = serde_json::json!("../../external/scope");
+            params["topK"] = serde_json::json!(3);
+            let reply = subfolder_scope_search(&ctx, params);
+            assert!(reply.get("unindexed_scan").is_none(), "{reply}");
+            assert_ne!(reply["semantic_status"], "external_unindexed", "{reply}");
+            assert_eq!(reply["external_root"], serde_json::json!(root), "{reply}");
+            let files = subfolder_scope_paths(&reply);
+            assert_eq!(files.len(), 3, "{reply}");
+            assert!(
+                files
+                    .iter()
+                    .all(|file| crate::path_identity::normalize_path(file).starts_with(&folder)),
+                "{reply}"
+            );
+        }
     }
 
     #[test]
