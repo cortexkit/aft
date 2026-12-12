@@ -371,6 +371,17 @@
     },
     {
       "path": "crates/aft-edit/src/hashline/integration/mod.rs",
+      "line": 496,
+      "column": 18,
+      "token": "filePath",
+      "text": "\"filePath\": path, \"relativePath\": path, \"type\": \"update\", \"patch\": patch,",
+      "location": "line 496, column 18",
+      "ordinal": 1,
+      "class": "rust-compatibility",
+      "reason": "Pins the existing host-only key in a byte-for-byte metadata comparison."
+    },
+    {
+      "path": "crates/aft-edit/src/hashline/integration/mod.rs",
       "line": 655,
       "column": 33,
       "token": "filePath",

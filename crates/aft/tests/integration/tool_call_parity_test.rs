@@ -891,7 +891,7 @@ fn hashline_tool_call_partial_edit_displays_only_confirmed_diff() {
                 "command": "tool_call",
                 "session_id": SESSION_ID,
                 "name": "read",
-                "arguments": { "filePath": root.join(path) }
+                "arguments": { "path": root.join(path) }
             }),
         );
         assert_eq!(read["success"], true, "{read:#}");

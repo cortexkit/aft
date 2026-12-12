@@ -320,41 +320,33 @@ pub fn build_display_metadata(
     let mut files = Vec::with_capacity(display_files.len());
     let mut budget = DiffBudget::new(2);
     for file in display_files {
-        if let Some((classification, mutation_state)) = file.unconfirmed {
-            files.push(json!({
-                "filePath": absolutize(project_root, &file.requested_path),
-                "relativePath": relativize(project_root, &file.requested_path),
-                "type": "update",
-                "patch": "",
-                "additions": 0,
-                "deletions": 0,
-                "classification": classification.as_str(),
-                "mutation_state": mutation_state.as_str(),
-            }));
-            continue;
-        }
-        let before = String::from_utf8_lossy(&file.before);
-        let after = if file.remove_file {
-            String::new()
+        let (entry_type, patch, additions, deletions) = if file.unconfirmed.is_some() {
+            ("update", Some(String::new()), 0, 0)
         } else {
-            file.after
-                .as_ref()
-                .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
-                .unwrap_or_default()
+            let before = String::from_utf8_lossy(&file.before);
+            let after = if file.remove_file {
+                String::new()
+            } else {
+                file.after
+                    .as_ref()
+                    .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                    .unwrap_or_default()
+            };
+            let entry_type = if file.move_from.is_some() {
+                "move"
+            } else if file.remove_file
+                || (file.after.as_ref().is_some_and(|a| a.is_empty()) && !file.before.is_empty())
+            {
+                "delete"
+            } else if file.before.is_empty() && file.after.as_ref().is_some_and(|a| !a.is_empty()) {
+                "add"
+            } else {
+                "update"
+            };
+            let patch = budget.render(&file.requested_path, &before, &after);
+            let (additions, deletions) = line_diff_counts(&before, &after);
+            (entry_type, patch, additions, deletions)
         };
-        let entry_type = if file.move_from.is_some() {
-            "move"
-        } else if file.remove_file
-            || (file.after.as_ref().is_some_and(|a| a.is_empty()) && !file.before.is_empty())
-        {
-            "delete"
-        } else if file.before.is_empty() && file.after.as_ref().is_some_and(|a| !a.is_empty()) {
-            "add"
-        } else {
-            "update"
-        };
-        let patch = budget.render(&file.requested_path, &before, &after);
-        let (additions, deletions) = line_diff_counts(&before, &after);
         let mut entry = json!({
             "filePath": absolutize(project_root, &file.requested_path),
             "relativePath": relativize(project_root, &file.requested_path),
@@ -363,7 +355,10 @@ pub fn build_display_metadata(
             "additions": additions,
             "deletions": deletions,
         });
-        if let Some(src) = &file.move_from {
+        if let Some((classification, mutation_state)) = file.unconfirmed {
+            entry["classification"] = json!(classification.as_str());
+            entry["mutation_state"] = json!(mutation_state.as_str());
+        } else if let Some(src) = &file.move_from {
             entry["movePath"] = json!(src);
             // Spec: MV displays the destination diff and names the source.
             entry["sourcePath"] = json!(src);

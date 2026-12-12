@@ -491,14 +491,15 @@ After navigation, call `read` on every file and range the patch addresses."
         assert_eq!(payload["filePath"], json!("a.rs"));
         let a = "Index: a.rs\n===================================================================\n--- a.rs\n+++ a.rs\n@@ -1 +1 @@\n-A\n+a\n";
         let b = "Index: b.rs\n===================================================================\n--- b.rs\n+++ b.rs\n@@ -1 +1 @@\n-B\n+b\n";
+        let expected_row = |path: &str, patch: &str| {
+            json!({
+                "filePath": path, "relativePath": path, "type": "update", "patch": patch,
+                "additions": 1, "deletions": 1,
+            })
+        };
         let expected = json!({
             "diff": format!("{a}\n{b}"),
-            "files": [
-                {"filePath": "a.rs", "relativePath": "a.rs", "type": "update", "patch": a,
-                 "additions": 1, "deletions": 1},
-                {"filePath": "b.rs", "relativePath": "b.rs", "type": "update", "patch": b,
-                 "additions": 1, "deletions": 1},
-            ],
+            "files": [expected_row("a.rs", a), expected_row("b.rs", b)],
         });
         assert_eq!(
             serde_json::to_vec(&payload["metadata"]).unwrap(),
