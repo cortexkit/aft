@@ -1568,8 +1568,7 @@ mod tests {
                 .expect_err("invalid MV destination");
             assert_eq!(rejection.stage, RejectionStage::Parse, "{argument}");
             assert_eq!(
-                rejection.message,
-                "MV at line 2 requires exactly one destination path",
+                rejection.message, "MV at line 2 requires exactly one destination path",
                 "{argument}"
             );
         }
