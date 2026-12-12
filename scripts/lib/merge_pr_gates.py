@@ -219,37 +219,54 @@ def findings_check(repo, pr, head, name, already_reran, timeout, poll):
         return 0
     # Several runs of the check can exist for the same head: each pull_request
     # event (such as opened and ready_for_review) runs the check again on the
-    # same head. Decide by the newest run (highest check-run id).
+    # same head, and a head shared by several PRs can carry a run from each of
+    # them. Decide by the newest run (highest check-run id) that belongs to
+    # this PR.
     for candidate in matches:
         if type(candidate.get("id")) is not int:
             raise ValueError(f"could not identify the newest '{name}' check on PR #{pr} at {head}")
-    check = max(matches, key=lambda candidate: candidate["id"])
+    ordered = sorted(matches, key=lambda candidate: candidate["id"], reverse=True)
+    # Match the check suite, not a workflow with a similar name. A single head
+    # can be shared by multiple PRs, and a pull_request_target run can have a
+    # base SHA even though its check is reported on the PR head.
+    selected = None
+    selected_run = None
+    newest_run_id = None
+    for candidate in ordered:
+        suite = (candidate.get("check_suite") or {}).get("id")
+        if type(suite) is not int or suite <= 0:
+            continue
+        runs = [run for page in api(f"repos/{repo}/actions/runs?check_suite_id={suite}&per_page=100",
+                                    "--paginate", "--slurp") for run in page["workflow_runs"]
+                if run.get("check_suite_id") == suite]
+        if len(runs) != 1:
+            continue
+        run = runs[0]
+        if newest_run_id is None and type(run.get("id")) is int:
+            newest_run_id = run["id"]
+        if (type(run.get("id")) is not int or run["id"] <= 0
+                or run.get("event") not in ("pull_request", "pull_request_target")
+                or not any(link.get("number") == int(pr)
+                           and (link.get("head") or {}).get("sha") == head
+                           for link in run.get("pull_requests") or [])):
+            continue
+        selected = candidate
+        selected_run = run
+        break
+    if selected is None:
+        if newest_run_id is not None:
+            raise ValueError(f"cannot prove '{name}' run {newest_run_id} belongs to PR #{pr} at {head}; inspect and rerun it by hand")
+        raise ValueError(f"could not identify the newest '{name}' check on PR #{pr} at {head}")
+    check = selected
     if check["status"] != "completed":
         return 8  # Pending, not a result the admission gates can rely on.
     if check["conclusion"] in ("success", "neutral", "skipped"):
         return 0
     if already_reran == "1":
         raise ValueError(f"'{name}' check on PR #{pr} is still red after the rerun")
-
-    # Match the check suite, not a workflow with a similar name. A single head
-    # can be shared by multiple PRs, and a pull_request_target run can have a
-    # base SHA even though its check is reported on the PR head.
-    suite = check["check_suite"]["id"]
-    if type(suite) is not int or suite <= 0:
-        raise ValueError(f"could not identify the check suite for '{name}' on PR #{pr}")
-    runs = [run for page in api(f"repos/{repo}/actions/runs?check_suite_id={suite}&per_page=100",
-                                "--paginate", "--slurp") for run in page["workflow_runs"]
-            if run["check_suite_id"] == suite]
-    if len(runs) != 1:
-        ids = ", ".join(str(run["id"]) for run in runs) or "none"
-        raise ValueError(f"could not identify one '{name}' run in check suite {suite} (run IDs: {ids})")
-    run = runs[0]
+    suite = selected["check_suite"]["id"]
+    run = selected_run
     run_id = run["id"]
-    if (type(run_id) is not int or run_id <= 0 or run["event"] not in ("pull_request", "pull_request_target")
-            or not any(link.get("number") == int(pr)
-                       and (link.get("head") or {}).get("sha") == head
-                       for link in run.get("pull_requests") or [])):
-        raise ValueError(f"cannot prove '{name}' run {run_id} belongs to PR #{pr} at {head}; inspect and rerun it by hand")
     pull(repo, pr, head)
     run_url = f"repos/{repo}/actions/runs/{run_id}"
     attempt = run["run_attempt"]
