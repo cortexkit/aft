@@ -705,6 +705,15 @@ class FleetMergeTests(PRFixture):
         self.assertFalse(any(call[:2] == ["api", "repos/example/repo/actions/runs/87/rerun"] for call in args))
         self.assertEqual(sum(call[:2] == ["api", "repos/example/repo/actions/runs/88"] for call in args), 3)
 
+    def test_duplicate_findings_checks_unresolvable_newer_run_refuses(self):
+        self.set_findings(findings_check_runs=[
+            {"id": 11, "suite": 74, "conclusion": "success"},
+            {"id": 12, "suite": "bad", "conclusion": "success"}])
+        result = self.merge()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could not identify the check suite for 'review-findings' on PR #7", result.stderr)
+        self.assertEqual(self.merges(), [])
+
     def test_duplicate_findings_checks_other_pr_newer_red_ignored(self):
         self.set_findings(findings_check_runs=[
             {"id": 11, "suite": 74, "conclusion": "success"},

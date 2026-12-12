@@ -228,35 +228,38 @@ def findings_check(repo, pr, head, name, already_reran, timeout, poll):
     ordered = sorted(matches, key=lambda candidate: candidate["id"], reverse=True)
     # Match the check suite, not a workflow with a similar name. A single head
     # can be shared by multiple PRs, and a pull_request_target run can have a
-    # base SHA even though its check is reported on the PR head.
+    # base SHA even though its check is reported on the PR head. Only a run
+    # that provably belongs to another PR is skipped; a newer run that cannot
+    # be resolved refuses instead of falling back to an older run.
     selected = None
     selected_run = None
-    newest_run_id = None
+    skipped_run_id = None
     for candidate in ordered:
         suite = (candidate.get("check_suite") or {}).get("id")
         if type(suite) is not int or suite <= 0:
-            continue
+            raise ValueError(f"could not identify the check suite for '{name}' on PR #{pr}")
         runs = [run for page in api(f"repos/{repo}/actions/runs?check_suite_id={suite}&per_page=100",
                                     "--paginate", "--slurp") for run in page["workflow_runs"]
                 if run.get("check_suite_id") == suite]
         if len(runs) != 1:
-            continue
+            ids = ", ".join(str(run.get("id")) for run in runs) or "none"
+            raise ValueError(f"could not identify one '{name}' run in check suite {suite} (run IDs: {ids})")
         run = runs[0]
-        if newest_run_id is None and type(run.get("id")) is int:
-            newest_run_id = run["id"]
-        if (type(run.get("id")) is not int or run["id"] <= 0
-                or run.get("event") not in ("pull_request", "pull_request_target")
-                or not any(link.get("number") == int(pr)
-                           and (link.get("head") or {}).get("sha") == head
-                           for link in run.get("pull_requests") or [])):
+        run_id = run.get("id")
+        if (type(run_id) is not int or run_id <= 0
+                or run.get("event") not in ("pull_request", "pull_request_target")):
+            raise ValueError(f"cannot prove '{name}' run {run_id} belongs to PR #{pr} at {head}; inspect and rerun it by hand")
+        if not any(link.get("number") == int(pr)
+                   and (link.get("head") or {}).get("sha") == head
+                   for link in run.get("pull_requests") or []):
+            if skipped_run_id is None:
+                skipped_run_id = run_id
             continue
         selected = candidate
         selected_run = run
         break
     if selected is None:
-        if newest_run_id is not None:
-            raise ValueError(f"cannot prove '{name}' run {newest_run_id} belongs to PR #{pr} at {head}; inspect and rerun it by hand")
-        raise ValueError(f"could not identify the newest '{name}' check on PR #{pr} at {head}")
+        raise ValueError(f"cannot prove '{name}' run {skipped_run_id} belongs to PR #{pr} at {head}; inspect and rerun it by hand")
     check = selected
     if check["status"] != "completed":
         return 8  # Pending, not a result the admission gates can rely on.
