@@ -332,20 +332,63 @@ fn dd(words: &[&str]) -> Vec<FolderWord> {
 }
 
 /// `patch`'s output, reject file, backup prefix and folder options, and
-/// the file it changes when the first operand names one.
+/// the file it changes when the first operand names one. A long option's
+/// separate value is never that file (`patch --input p f` changes `f`).
 fn patch(words: &[&str]) -> Vec<FolderWord> {
+    const WRITTEN: &[&str] = &[
+        "output",
+        "directory",
+        "reject-file",
+        "prefix",
+        "basename-prefix",
+    ];
+    const VALUES: &[&str] = &[
+        "strip",
+        "fuzz",
+        "input",
+        "suffix",
+        "ifdef",
+        "get",
+        "version-control",
+        "quoting-style",
+        "reject-format",
+        "read-only",
+        "debug",
+    ];
+    // Every long option with a value, for finding the operands.
+    const ALL_VALUES: &[&str] = &[
+        "output",
+        "directory",
+        "reject-file",
+        "prefix",
+        "basename-prefix",
+        "strip",
+        "fuzz",
+        "input",
+        "suffix",
+        "ifdef",
+        "get",
+        "version-control",
+        "quoting-style",
+        "reject-format",
+        "read-only",
+        "debug",
+    ];
     let spec = Spec {
-        short: "odrB",
-        long: &["output", "directory", "reject-file", "prefix"],
-        values: "pFDiVYzgx",
+        short: "odrBY",
+        long: WRITTEN,
+        values: "pFDiVzgx",
+        long_values: VALUES,
         bundles: true,
         abbreviate: true,
         ..Spec::default()
     };
     let mut out = write_options(&spec, words);
     let values = Spec {
-        values: "odrBpFDiVYzgx",
+        values: "odrBYpFDiVzgx",
+        long_values: ALL_VALUES,
         bundles: true,
+        abbreviate: true,
         ..Spec::default()
     };
     out.extend(

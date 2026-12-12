@@ -154,3 +154,27 @@ fn split_reads_long_options_and_filter_commands() {
     assert_rows(&commands, &scan, unreadable);
     assert_rows(&[("inside", "split --lines 10 f out")], &scan, reads_inside);
 }
+
+/// `patch`'s long options with a separate value are consumed with it, so
+/// the file it changes is the first real operand, and an `--input` patch
+/// file is never taken as written.
+#[test]
+fn patch_reads_long_options_with_values() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let rows = [
+        ("strip", "patch --strip 1 /usr/x p"),
+        ("fuzz", "patch --fuzz 3 /usr/x p"),
+        ("suffix", "patch --backup --suffix .orig /usr/x p"),
+        ("abbreviated", "patch --str 1 /usr/x p"),
+    ];
+    assert_rows(&rows, &scan, writes_usr);
+    for line in ["patch --input /usr/p f", "patch --inp /usr/p f"] {
+        let asks = scan(line);
+        assert!(
+            !targets(&asks).any(|target| target.path == Path::new("/usr/p")
+                && target.operation == AccessOperation::Write),
+            "{line}: {asks:?}"
+        );
+    }
+}
