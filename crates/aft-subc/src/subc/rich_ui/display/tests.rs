@@ -5,6 +5,16 @@ use crate::edit::report_file as file;
 mod file_page_samples;
 
 #[test]
+fn display_read_with_no_discovered_server_returns_module_warming() {
+    let reader = Principal::Reserved {
+        module_id: "reader".into(),
+    };
+    let error = check_reader(Some(&reader), None).unwrap_err();
+    assert_eq!(error.code, "module_warming");
+    assert_eq!(error, cortexkit_role_tool_display::not_ready());
+}
+
+#[test]
 fn display_read_authorizes_only_the_single_attested_display_module() {
     let display = Principal::Reserved {
         module_id: "reader".into(),
