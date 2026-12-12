@@ -13,7 +13,12 @@ import type {
 import { Type } from "typebox";
 import type { AftConfig } from "../config.js";
 import { resetRecordedExtensionApi, setHarnessOverrideForTesting } from "../harness.js";
-import { OMP_TOOL_TIERS, type OmpToolTier, ompCallTier } from "../omp-approval.js";
+import {
+  hashlinePatchPaths,
+  OMP_TOOL_TIERS,
+  type OmpToolTier,
+  ompCallTier,
+} from "../omp-approval.js";
 import {
   bindToolRegistrationFunnel,
   registerPiToolSurface,
@@ -280,6 +285,13 @@ describe("OMP tiers for patch targets", () => {
     expect(tier("[/elsewhere/a.ts#CAFE]\nPUT 1:\n+x\n")).toBe("exec");
     // The outside file is the second section, after an in-project one.
     expect(tier("[src/a.ts#CAFE]\nREM\n[~/notes.md#BEEF]\nCUT 2\n")).toBe("exec");
+  });
+
+  test("extracts complete Hashline paths with hashes before the tag", () => {
+    expect(hashlinePatchPaths("[имя #1 file.txt#CAFE]\nPUT 1:\n+x\n[a#1234#BEEF]\nREM\n")).toEqual([
+      "имя #1 file.txt",
+      "a#1234",
+    ]);
   });
 
   test("an unparseable patch is exec", () => {
