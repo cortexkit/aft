@@ -70,6 +70,7 @@ pub(super) struct Param {
     pub ty: Ty,
     pub slots: &'static [Slot],
     /// Present only on Windows or in Windows PowerShell 5.1.
+    #[cfg(test)]
     pub extra: bool,
 }
 
@@ -93,6 +94,7 @@ pub(super) const fn p(
         kind,
         ty,
         slots,
+        #[cfg(test)]
         extra: false,
     }
 }
@@ -109,6 +111,7 @@ pub(super) const fn x(
         kind,
         ty,
         slots: &[(ALL, -1, 0)],
+        #[cfg(test)]
         extra: true,
     }
 }
