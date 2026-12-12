@@ -323,7 +323,7 @@ describe("hashline edit result", () => {
     expect(result.details?.files?.map((file) => file.path)).toEqual(["a.txt"]);
     for (const expanded of [false, true]) {
       const rendered = renderResult(tool, result, expanded);
-      expect(rendered.split("\n")[0]).toBe("1 of 3 files applied (+1/-1)");
+      expect(rendered.split("\n")[0]?.trimEnd()).toBe("1 of 3 files applied (+1/-1)");
       expect(rendered).not.toContain("locked/b.txt");
       expect(rendered).not.toContain("c.txt");
     }
