@@ -17,6 +17,7 @@ use super::redirect_args_tests::unreadable;
 use super::review_twenty_four_tests::{reads_inside, unknown_cwd};
 use super::scanner_review_one_tests::{assert_rows, project, targets, writes_usr};
 use super::PermissionAsk;
+use crate::access_policy::AccessOperation;
 
 fn scanner(project: &Path) -> impl Fn(&str) -> Vec<PermissionAsk> + '_ {
     move |line: &str| super::scan::scan_with_project_root(line, project, project)
@@ -393,4 +394,40 @@ fn common_writers_report_the_files_they_write() {
         ("shuf", "shuf -n 1 /usr/x"),
     ];
     assert_rows(&inside, &scan, reads_inside);
+}
+
+/// The line reads `/usr/x` and writes nothing outside.
+fn reads_usr_x_only(asks: &[PermissionAsk]) -> bool {
+    targets(asks).any(|target| target.path == Path::new("/usr/x"))
+        && targets(asks).all(|target| target.operation == AccessOperation::Read)
+        && !unknown_cwd(asks)
+        && !unreadable(asks)
+}
+
+/// Writing a descriptor alias reopens the file behind that descriptor
+/// only, so an input redirect on another descriptor stays a read. When the
+/// line can move descriptors around (duplication, `exec`, a descriptor in
+/// a variable, code it runs), every input redirect still counts.
+#[test]
+fn a_descriptor_alias_writes_only_the_input_on_its_own_descriptor() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let reads = [
+        ("stderr", "grep k < /usr/x > /dev/stderr"),
+        ("stderr-redirect", "cat < /usr/x 2> /dev/stderr"),
+        ("stdout", "python3 x.py < /usr/x > /dev/stdout"),
+        ("other-number", "cat 3< /usr/x > /dev/fd/4"),
+    ];
+    assert_rows(&reads, &scan, reads_usr_x_only);
+    let writes = [
+        ("same", "echo pwned < /usr/x > /dev/stdin"),
+        ("same-number", "cat 3</usr/x > /dev/fd/3"),
+        ("leading-zero", "cat 3</usr/x > /dev/fd/03"),
+        ("duplicate", "cat < /usr/x 2>&1 > /dev/stderr"),
+        ("duplicate-input", "cat 3< /usr/x 0<&3 > /dev/stdin"),
+        ("exec", "exec 3<&0; cat < /usr/x > /dev/fd/3"),
+        ("variable-alias", "cat < /usr/x > /dev/fd/$fd"),
+        ("nested", "bash -c 'echo pwned > /dev/stderr' < /usr/x"),
+    ];
+    assert_rows(&writes, &scan, writes_usr);
 }

@@ -401,9 +401,6 @@ fn scan_at_depth(
     let source = repaired.as_deref().unwrap_or(command);
 
     let root = tree.root_node();
-    // Input redirects of a line that writes through `/dev/stdin` and its kin
-    // may be written (see `descriptor_aliases`).
-    let _aliases = super::descriptor_aliases::enter(root, source);
     let Some((command_nodes, heredoc_args)) = super::heredoc_args::permission_commands(root) else {
         return vec![parse_failed_ask(true)];
     };
@@ -418,6 +415,14 @@ fn scan_at_depth(
     ) else {
         return vec![parse_failed_ask(true)];
     };
+    // Input redirects of a line that writes through `/dev/stdin` and its kin
+    // may be written (see `descriptor_aliases`).
+    let runs_code = command_nodes.iter().any(|node| {
+        !readable.delegated(*node).is_empty()
+            || !readable.code_files(*node).is_empty()
+            || runs_unseen_code(&readable, source, *node)
+    });
+    let _aliases = super::descriptor_aliases::enter(root, source, runs_code);
     let mut asks = Vec::new();
     let mut seen = HashSet::new();
     // Unknown parts require exact approval; they must not hide targets that
@@ -2597,15 +2602,19 @@ fn node_text<'source>(source: &'source str, node: Node<'_>) -> &'source str {
 
 enum RedirectTarget {
     /// A resolved redirect target. `input_only` is true only for a plain `<`
-    /// redirect, which reads the file and never writes it.
+    /// redirect, which reads the file and never writes it. `descriptor` is
+    /// the descriptor that redirect opens, when the scan can tell.
     Path {
         path: PathBuf,
         input_only: bool,
+        descriptor: Option<u32>,
     },
     RelativeToUnknown,
-    /// A target the scan can't spell out; `input_only` as for `Path`.
+    /// A target the scan can't spell out; `input_only` and `descriptor` as
+    /// for `Path`.
     Dynamic {
         input_only: bool,
+        descriptor: Option<u32>,
     },
 }
 
@@ -2630,15 +2639,21 @@ fn push_redirect_target(
 ) {
     // An input file the line may write through a descriptor alias counts as
     // written (see `descriptor_aliases`).
-    let reads_only = |input_only: bool| input_only && !super::descriptor_aliases::reopens();
+    let reads_only = |input_only: bool, descriptor: Option<u32>| {
+        input_only && !super::descriptor_aliases::reopens(descriptor)
+    };
     match target {
-        RedirectTarget::Path { path, input_only } => {
+        RedirectTarget::Path {
+            path,
+            input_only,
+            descriptor,
+        } => {
             push_external_path(
                 asks,
                 seen,
                 project_root,
                 &path,
-                redirect_operation(reads_only(input_only)),
+                redirect_operation(reads_only(input_only, descriptor)),
                 read_exemption,
             );
         }
@@ -2647,7 +2662,10 @@ fn push_redirect_target(
         // anywhere, so a write to it asks for the exact command. Reading
         // one asks nothing more, unless the line may write its input files
         // through a descriptor alias.
-        RedirectTarget::Dynamic { input_only } if !reads_only(input_only) => *unknown_cwd = true,
+        RedirectTarget::Dynamic {
+            input_only,
+            descriptor,
+        } if !reads_only(input_only, descriptor) => *unknown_cwd = true,
         RedirectTarget::Dynamic { .. } => {}
     }
 }
@@ -2789,6 +2807,12 @@ fn collect_redirection_targets_from_node(
         let arguments = super::redirect_args::trailing(node);
         let input_only =
             file_redirect && node.children(&mut cursor).any(|child| child.kind() == "<");
+        // `N<` opens descriptor N, a bare `<` descriptor 0. A descriptor
+        // named some other way (`{fd}<`) can't be told.
+        let descriptor = match node.child_by_field_name("descriptor") {
+            Some(number) => node_text(source, number).parse::<u32>().ok(),
+            None => Some(0),
+        };
         let number_is_path = file_redirect
             && !node
                 .children(&mut cursor)
@@ -2801,7 +2825,10 @@ fn collect_redirection_targets_from_node(
                 // Only a file redirect opens its target; a here-string's
                 // text is input.
                 if file_redirect {
-                    on_target(RedirectTarget::Dynamic { input_only });
+                    on_target(RedirectTarget::Dynamic {
+                        input_only,
+                        descriptor,
+                    });
                 }
                 continue;
             }
@@ -2812,20 +2839,27 @@ fn collect_redirection_targets_from_node(
             {
                 let text = node_text(source, child);
                 match path_arg_target(text, cwd) {
-                    PathArgTarget::Path(path) => {
-                        on_target(RedirectTarget::Path { path, input_only })
-                    }
+                    PathArgTarget::Path(path) => on_target(RedirectTarget::Path {
+                        path,
+                        input_only,
+                        descriptor,
+                    }),
                     PathArgTarget::Paths(paths) => {
                         for path in paths {
-                            on_target(RedirectTarget::Path { path, input_only })
+                            on_target(RedirectTarget::Path {
+                                path,
+                                input_only,
+                                descriptor,
+                            })
                         }
                     }
                     PathArgTarget::RelativeToUnknown => {
                         on_target(RedirectTarget::RelativeToUnknown);
                     }
-                    PathArgTarget::Dynamic if file_redirect => {
-                        on_target(RedirectTarget::Dynamic { input_only })
-                    }
+                    PathArgTarget::Dynamic if file_redirect => on_target(RedirectTarget::Dynamic {
+                        input_only,
+                        descriptor,
+                    }),
                     PathArgTarget::Dynamic | PathArgTarget::None => {}
                 }
             }
