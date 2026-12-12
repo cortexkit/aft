@@ -3042,20 +3042,38 @@ pub fn replace_artifact_with_tail(
     Ok(removed)
 }
 
-/// Create (or recreate) the task's combined-output artifact for writing.
-/// Legacy flat-layout tasks get none, and `Ok(None)` says so.
-pub(crate) fn create_combined_artifact(paths: &TaskPaths) -> io::Result<Option<File>> {
+/// The task's combined-output artifact, written once. An existing file of
+/// `expected_len` bytes is reused: a finished task's captures no longer
+/// change. Otherwise `fill` writes a temporary file in the task's I/O folder,
+/// which is renamed into place only after the copy succeeds, so a reader never
+/// sees the artifact missing or partly written. Legacy flat-layout tasks get
+/// none, and `Ok(None)` says so.
+pub(crate) fn ensure_combined_artifact(
+    paths: &TaskPaths,
+    expected_len: u64,
+    fill: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<Option<PathBuf>> {
     validate_task_id(&paths.task_id)?;
     if paths.layout != TaskLayout::Directory {
         return Ok(None);
     }
     let resolved = resolve_task_layout(&paths.session_dir, &paths.task_id)?;
+    let io = &resolved.dirs.io;
     let name = resolved.paths.artifact_name(TaskArtifact::Combined);
-    match resolved.dirs.io.remove_file(&name) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => {}
+    if let Ok(existing) = io.open_file(&name, false) {
+        if existing.metadata()?.len() == expected_len {
+            return Ok(Some(paths.combined.clone()));
+        }
     }
-    resolved.dirs.io.open_new_file(&name).map(Some)
+    let temporary = random_temp_name()?;
+    let mut file = io.open_new_file(&temporary)?;
+    let written = fill(&mut file);
+    drop(file);
+    if let Err(error) = written.and_then(|()| io.rename(&temporary, &name)) {
+        let _ = io.remove_file(&temporary);
+        return Err(error);
+    }
+    Ok(Some(paths.combined.clone()))
 }
 
 #[derive(Debug)]
@@ -3784,6 +3802,61 @@ mod tests {
         );
         write_task_at(&task, &metadata).unwrap();
         (task, metadata)
+    }
+
+    #[test]
+    fn combined_artifact_is_written_once_and_never_seen_partial() {
+        let storage = tempfile::tempdir().unwrap();
+        let (task, _) = counted_task(storage.path());
+        let combined = task.paths.combined.clone();
+        let first = ensure_combined_artifact(&task.paths, 6, |file| {
+            // Until the copy succeeds the artifact's own name is absent.
+            assert!(!combined.exists());
+            file.write_all(b"abc")?;
+            assert!(!combined.exists());
+            file.write_all(b"def")
+        })
+        .unwrap();
+        assert_eq!(first.as_deref(), Some(combined.as_path()));
+        let held = File::open(&combined).unwrap();
+
+        // A complete artifact is reused, not written again.
+        let again = ensure_combined_artifact(&task.paths, 6, |_| {
+            panic!("a complete combined artifact was written again")
+        })
+        .unwrap();
+        assert_eq!(again, first);
+        assert_eq!(fs::read(&combined).unwrap(), b"abcdef");
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&combined).unwrap().ino(),
+            held.metadata().unwrap().ino()
+        );
+
+        // A stale file is replaced only once the new copy is whole; readers
+        // keep seeing the old file until then, and a failed copy leaves it.
+        let failed = ensure_combined_artifact(&task.paths, 7, |file| {
+            file.write_all(b"partial")?;
+            assert_eq!(fs::read(&combined)?, b"abcdef");
+            Err(io::Error::other("copy failed"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(fs::read(&combined).unwrap(), b"abcdef");
+        ensure_combined_artifact(&task.paths, 7, |file| {
+            assert_eq!(fs::read(&combined)?, b"abcdef");
+            file.write_all(b"abcdefg")
+        })
+        .unwrap();
+        assert_eq!(fs::read(&combined).unwrap(), b"abcdefg");
+        // No temporary file is left behind in the task's I/O folder.
+        let names = fs::read_dir(&task.paths.io_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert!(names
+            .iter()
+            .all(|name| !name.to_string_lossy().starts_with(".aft-tmp")));
+        drop(held);
     }
 
     #[test]

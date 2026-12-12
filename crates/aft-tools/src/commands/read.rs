@@ -2834,7 +2834,12 @@ fn handle_streaming_range_read(
     if scan_gap {
         read_output_tail.get_or_insert(output.len());
         if missing_lines || clipped_lines.is_empty() {
-            output.push_str(&format!("\nshown {lines_read} of at least {observed_lines} examined lines (line or response scan budget) · narrow: startLine/endLine; {scanned_bytes} bytes scanned\n"));
+            output.push('\n');
+            output.push_str(&scan_budget_note(
+                lines_read as usize,
+                observed_lines as usize,
+                scanned_bytes,
+            ));
         } else {
             output.push_str(&format!(
                 "Examined at least {observed_lines} lines; {scanned_bytes} bytes scanned.\n"
@@ -2861,6 +2866,12 @@ fn handle_streaming_range_read(
     }
 
     Response::success(&req.id, data)
+}
+
+/// The line a ranged read ends with when its scan or response budget stopped
+/// it before the requested range ended.
+fn scan_budget_note(shown: usize, examined: usize, scanned_bytes: usize) -> String {
+    format!("shown {shown} of at least {examined} examined lines (line or response scan budget) · narrow: startLine/endLine; {scanned_bytes} bytes scanned\n")
 }
 
 fn append_clipped_line_notice(

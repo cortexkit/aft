@@ -28,10 +28,13 @@ impl BgTaskRegistry {
             .map_or(0, |recovery| recovery.disk_truncated_prefix_bytes);
         let paths = task.paths.clone();
         buffer
-            .structured_output(STRUCTURED_OUTPUT_MAX_BYTES, dropped_prefix_bytes, || {
-                Ok(super::super::persistence::create_combined_artifact(&paths)?
-                    .map(|file| (file, paths.combined.clone())))
-            })
+            .structured_output(
+                STRUCTURED_OUTPUT_MAX_BYTES,
+                dropped_prefix_bytes,
+                |expected_len, copy| {
+                    super::super::persistence::ensure_combined_artifact(&paths, expected_len, copy)
+                },
+            )
             .ok()
     }
 }
