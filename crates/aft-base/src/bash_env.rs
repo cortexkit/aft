@@ -116,9 +116,16 @@ const BLOCKED_ENV_VARS: &[&str] = &[
     "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
     "CARGO_BUILD_RUSTDOC",
     "CARGO_REGISTRY_CREDENTIAL_PROVIDER",
+    // Settings that name a program, library, or startup script to run.
+    "GOFLAGS",
+    "OPENSSL_CONF",
+    "OPENSSL_MODULES",
+    "VIMINIT",
+    "EXINIT",
+    "CCACHE_PREFIX",
 ];
 
-const BLOCKED_ENV_PREFIXES: &[&str] = &["GIT_CONFIG", "GIT_SSH"];
+const BLOCKED_ENV_PREFIXES: &[&str] = &["GIT_CONFIG", "GIT_SSH", "LUA_INIT"];
 
 // Shell text can set these without selecting a program, script, library or
 // configuration file. This is separate from the policy for environment maps.
@@ -377,7 +384,7 @@ pub(crate) fn first_refused_env_key(
 /// Whether `key` is refused on a per-call `env` map. This is the config rule
 /// minus the module-control prefixes: those names never reach a child (AFT
 /// strips them), and a call that passes one explicitly is asking for it.
-pub(crate) fn is_blocked_request_env_key(key: &str) -> bool {
+pub fn is_blocked_request_env_key(key: &str) -> bool {
     preexec_hijack_name(key, false)
         || matches_any_env_name(key, BLOCKED_ENV_VARS, BLOCKED_ENV_PREFIXES, false)
         || blocked_tool_env_map_key(key)
@@ -390,6 +397,9 @@ fn blocked_tool_env_map_key(key: &str) -> bool {
         return tail.rsplit_once('_').is_some_and(|(target, kind)| {
             !target.is_empty() && matches!(kind, "RUNNER" | "LINKER" | "RUSTFLAGS")
         });
+    }
+    if let Some(tail) = key.strip_prefix("CMAKE_") {
+        return tail.ends_with("_COMPILER_LAUNCHER") || tail.ends_with("_LINKER_LAUNCHER");
     }
     if key
         .strip_suffix("_CREDENTIAL_PROVIDER")
@@ -444,6 +454,35 @@ mod tests {
             assert!(is_blocked_env_key(key), "{key}");
         }
         assert!(!is_blocked_env_key("TZ"));
+    }
+
+    #[test]
+    fn request_environment_rejects_names_that_name_code_to_run() {
+        for key in [
+            "GOFLAGS",
+            "OPENSSL_CONF",
+            "OPENSSL_MODULES",
+            "LUA_INIT",
+            "LUA_INIT_5_4",
+            "VIMINIT",
+            "EXINIT",
+            "CMAKE_C_COMPILER_LAUNCHER",
+            "CMAKE_CXX_COMPILER_LAUNCHER",
+            "cmake_cuda_linker_launcher",
+            "CCACHE_PREFIX",
+            "GIT_CONFIG_COUNT",
+            "GIT_SSH_COMMAND",
+            "RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "MAKEFLAGS",
+            "CC",
+            "CXX",
+        ] {
+            assert!(is_blocked_request_env_key(key), "{key}");
+        }
+        for key in ["CMAKE_BUILD_TYPE", "CMAKE_LAUNCHER", "GOOS"] {
+            assert!(!is_blocked_request_env_key(key), "{key}");
+        }
     }
 
     #[test]

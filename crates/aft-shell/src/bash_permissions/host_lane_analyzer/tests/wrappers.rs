@@ -308,3 +308,46 @@ fn a_program_typed_under_another_name_never_gets_always() {
     symlink(f.path("real/tool"), f.path("bin/tool")).unwrap();
     f.programs("tool", &["real/tool"]);
 }
+
+#[test]
+fn wrapper_assignments_follow_the_per_call_environment_rules() {
+    use NotProvable::WrapperAssignment;
+    let f = Fixture::new();
+    f.add_tools(&["env", "arch", "git", "cargo", "go"]);
+    for assignment in [
+        "GIT_CONFIG_COUNT=1",
+        "GIT_CONFIG_KEY_0=core.pager",
+        "GIT_CONFIG_VALUE_0=./evil",
+        "GIT_SSH_COMMAND=./evil",
+        "RUSTC_WRAPPER=./evil",
+        "RUSTC_WORKSPACE_WRAPPER=./evil",
+        "MAKEFLAGS=x",
+        "CC=./evil",
+        "CXX=./evil",
+        "GOFLAGS=-toolexec=./evil",
+        "OPENSSL_CONF=./evil.cnf",
+        "OPENSSL_MODULES=./evil",
+        "LUA_INIT=@./evil.lua",
+        "LUA_INIT_5_4=@./evil.lua",
+        "VIMINIT=x",
+        "CMAKE_C_COMPILER_LAUNCHER=./evil",
+        "CMAKE_CXX_COMPILER_LAUNCHER=./evil",
+        "CCACHE_PREFIX=./evil",
+        "HOME=/elsewhere",
+    ] {
+        f.refuses(&[
+            (
+                &format!("env {assignment} @/bin/git log"),
+                WrapperAssignment,
+            ),
+            (
+                &format!("arch -e {assignment} @/bin/cargo build"),
+                WrapperAssignment,
+            ),
+        ]);
+    }
+    f.programs(
+        "env CMAKE_BUILD_TYPE=Release NO_COLOR=1 @/bin/cargo build",
+        &["bin/env", "bin/cargo"],
+    );
+}
