@@ -2356,7 +2356,7 @@ mod payload_count_tests {
             path
         });
         let mut collection = DiagnosticsCollection::default();
-        collection.record_scope_coverage_gaps(&ctx, &snapshot, &files, None);
+        collection.record_scope_coverage_gaps(&ctx, &snapshot, &files, None, None);
         let report = collection.into_payload(&snapshot);
         let gaps = report["gaps"].as_array().expect("scoped gaps");
         for (file, _, language) in fixtures {
