@@ -51,7 +51,6 @@ import {
 } from "@cortexkit/aft-bridge";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
-  appendToolResultBgCompletions,
   getActiveSessionId,
   handlePushedBgCompletion,
   handlePushedBgLongRunning,
@@ -88,6 +87,12 @@ import { recordActiveExtensionApi } from "./harness.js";
 import { loadOmpInternalUrlRouter } from "./omp-internal-urls.js";
 import { MAGIC_CONTEXT_SUBAGENT_ENV, skipsEagerStartup } from "./session-kind.js";
 import { registerShutdownCleanup } from "./shutdown-hooks.js";
+import {
+  handleToolCall,
+  handleToolResult,
+  type ToolCallEventLike,
+  type ToolResultEventLike,
+} from "./tool-hooks.js";
 import {
   piHashlineDowngrade,
   piHashlineEffective,
@@ -842,33 +847,24 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   // Slash command: /aft-status
   registerStatusCommand(pi, ctx);
 
+  // Code-mode scripts call tools through Pi; those nested calls carry
+  // `parentToolCallId` on this event (see nested-calls.ts).
+  (
+    pi.on as (
+      event: "tool_call",
+      handler: (event: ToolCallEventLike | undefined) => undefined,
+    ) => void
+  )("tool_call", handleToolCall);
+
   (
     pi.on as (
       event: "tool_result",
       handler: (
-        event: {
-          content: Array<
-            { type: "text"; text: string } | { type: "image"; data: string; mimeType: string }
-          >;
-          details: unknown;
-          isError: boolean;
-        },
+        event: ToolResultEventLike,
         ctx: Parameters<typeof resolveSessionId>[0] & { cwd: string },
       ) => unknown,
     ) => void
-  )("tool_result", async (event, extCtx) => {
-    const sessionID = resolveSessionId(extCtx);
-    setActiveSessionId(sessionID);
-    const bgContent = await appendToolResultBgCompletions(
-      { ctx, directory: extCtx.cwd, sessionID },
-      event.content,
-    );
-    // Start from the bg-completion-augmented content if present, else original.
-    const content = bgContent ?? event.content;
-    // Nothing to add → leave the tool result untouched.
-    if (content === event.content) return undefined;
-    return { content, details: event.details, isError: event.isError };
-  });
+  )("tool_result", (event, extCtx) => handleToolResult(ctx, event, extCtx));
 
   (
     pi.on as (

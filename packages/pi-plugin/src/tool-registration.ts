@@ -5,6 +5,7 @@ import type { TSchema } from "typebox";
 import type { AftConfig } from "./config.js";
 import { resolveBashConfig, resolvedDisabledTools } from "./config.js";
 import { detectPiHarness, type PiHarness } from "./harness.js";
+import { forgetToolCall } from "./nested-calls.js";
 import { withOmpInternalUrls } from "./omp-internal-urls.js";
 import {
   outsideAccessPolicyFor,
@@ -283,7 +284,7 @@ export function bindToolRegistrationFunnel(
           signal,
           // Read per call: a live config reload replaces `ctx.config`.
           outsideAccessPolicyFor(ctx, effectiveHarness),
-        );
+        ).finally(() => forgetToolCall(toolCallId));
       },
     } as ToolDefinition<TParams, TDetails, TState>);
   };
