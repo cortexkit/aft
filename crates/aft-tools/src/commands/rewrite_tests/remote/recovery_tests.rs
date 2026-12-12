@@ -912,9 +912,10 @@ async fn runon_transport_failure_still_reports_remote_unavailable() {
 
 #[tokio::test]
 async fn runon_non_git_workdir_is_refused_by_name_before_dispatch() {
-    let daemon = daemon(Script::Plain, "exec-remote/v1").await;
+    let background_daemon = daemon(Script::Plain, "exec-remote/v1").await;
     let project = tempfile::tempdir().unwrap();
-    let ctx = restarted_context(project.path());
+    let ctx = Arc::new(restarted_context(project.path()));
+    ctx.update_config(|config| config.experimental_bash_background = true);
     // The runner may place TMPDIR inside a checkout. Use the system's other
     // Unix temporary root so this workdir cannot inherit that repository.
     let workdir = tempfile::Builder::new()
@@ -927,22 +928,21 @@ async fn runon_non_git_workdir_is_refused_by_name_before_dispatch() {
             .is_none()
     );
     let marker = workdir.path().join("must-not-run-locally");
+    let params = serde_json::json!({
+        "command": format!("printf local-proof > '{}'", marker.display()),
+        "runon": "macos",
+        "workdir": workdir.path(),
+        "background": true,
+        "compressed": false,
+    });
     let response = handle_with_policy(
         &ctx,
-        Some(launch(daemon.connection().clone())),
-        serde_json::json!({
-            "command": format!("printf local-proof > '{}'", marker.display()),
-            "runon": "linux",
-            "workdir": workdir.path(),
-            "compressed": false,
-        }),
+        Some(launch(background_daemon.connection().clone())),
+        params.clone(),
     );
     assert!(response.success, "{response:?}");
-    let done = terminal(
-        ctx.bash_background(),
-        response.data["task_id"].as_str().unwrap(),
-    )
-    .await;
+    let task_id = response.data["task_id"].as_str().unwrap();
+    let done = terminal(ctx.bash_background(), task_id).await;
     assert_eq!(done.info.status, BgTaskStatus::Failed, "{done:?}");
     for expected in [
         "runon refused before remote dispatch; command did not run",
@@ -956,11 +956,178 @@ async fn runon_non_git_workdir_is_refused_by_name_before_dispatch() {
         workdir.path().canonicalize().unwrap().display()
     );
     assert!(done.output_preview.contains(&named), "{done:?}");
+
+    let refusal = done.info.status_reason.as_deref().unwrap();
+    let assert_one_refusal = |surface, text: &str| {
+        assert_eq!(text.matches(refusal).count(), 1, "{surface}: {text}");
+    };
+    let pending_completion = |registry: &BgTaskRegistry| {
+        registry
+            .pending_completions_for_session("session")
+            .into_iter()
+            .find(|completion| completion.task_id == task_id)
+    };
+    let completion = wait_for("the background task must queue its refusal", || {
+        pending_completion(ctx.bash_background())
+    })
+    .await;
+
+    let request = |command: &str| crate::protocol::RawRequest {
+        id: command.into(),
+        command: command.into(),
+        session_id: Some("session".into()),
+        lsp_hints: None,
+        params: serde_json::json!({"task_id": task_id, "worker_session": true}),
+    };
+    use crate::response_finalize::DispatchOutcome;
+    let status = crate::commands::bash_status::handle(&request("bash_status"), &ctx);
+    let watch = match crate::commands::bash_watch::handle_deferred(&request("bash_watch"), ctx.clone())
+    {
+        DispatchOutcome::Immediate(response) => response,
+        DispatchOutcome::Deferred(mut watch) => {
+            wait_for("watch must return the terminal refusal", || {
+                (watch.poll)(&ctx)
+            })
+            .await
+        }
+    };
+    let mut foreground_params = params;
+    foreground_params["background"] = false.into();
+    foreground_params["wait"] = true.into();
+    foreground_params["foreground_orchestrate"] = true.into();
+    let foreground_daemon = daemon(Script::Plain, "exec-remote/v1").await;
+    let (foreground, _) = orchestrated_reply(&ctx, &foreground_daemon, foreground_params).await;
+
+    for (command, reply) in [
+        ("bash_status", &status),
+        ("bash_watch", &watch),
+        ("bash", &foreground),
+    ] {
+        let text = crate::subc_format::format_response(command, reply, false);
+        assert_one_refusal(command, &text);
+        assert_eq!(reply.data["exit_code"], serde_json::json!(done.exit_code), "{reply:?}");
+    }
+    assert_eq!(status.data["task_id"], task_id);
+    assert_eq!(watch.data["task_id"], task_id);
+
+    let assert_completion = |completion: crate::bash_background::registry::BgCompletion| {
+        let frame = serde_json::to_value(completion.into_push_frame()).unwrap();
+        let notice = crate::bash_background::notice_text::completion(&frame);
+        assert!(notice.contains(task_id), "{notice}");
+        assert_one_refusal("completion notice", &notice);
+        // The plugin reminders also format the reason and preview separately.
+        assert_one_refusal("completion preview", frame["output_preview"].as_str().unwrap());
+        assert!(frame["status_reason"].is_null(), "{frame}");
+        assert_eq!(frame["exit_code"], serde_json::json!(done.exit_code));
+        assert!(notice.contains("runon refused before remote dispatch; command did not run"), "{notice}");
+    };
+    assert_completion(completion);
+
+    let storage = crate::bash_background::task_storage_dir(&ctx);
+    remote_worker_exited(task_id).await;
+    let restarted = registry();
+    restarted.replay_session(&storage, "session").unwrap();
+    let replayed = wait_for("the restarted registry must queue the refusal", || {
+        pending_completion(&restarted)
+    })
+    .await;
+    assert_completion(replayed);
     assert!(!marker.exists(), "a refused runon must never spawn locally");
     assert!(
-        exec_runs(&daemon).is_empty(),
+        exec_runs(&background_daemon).is_empty() && exec_runs(&foreground_daemon).is_empty(),
         "a non-git cwd must never dispatch"
     );
+}
+
+#[tokio::test]
+async fn runon_completion_masks_and_deduplicates_a_refusal_naming_a_credential() {
+    const SECRET: &str = "fixture-query-token";
+    const MASKED_QUERY: &str = "?token=<REDACTED_SECRET>";
+    const REFUSAL: &str = "cwd resolves outside the workspace key:";
+    let daemon = daemon(Script::Plain, "exec-remote/v1").await;
+    let project = tempfile::tempdir().unwrap();
+    let ctx = restarted_context(project.path());
+    ctx.update_config(|config| config.experimental_bash_background = true);
+    let outside = tempfile::tempdir_in("/var/tmp").unwrap();
+    let workdir = outside.path().join(format!("workdir?token={SECRET}"));
+    fs::create_dir(&workdir).unwrap();
+    let response = handle_with_policy(
+        &ctx,
+        Some(launch(daemon.connection().clone())),
+        serde_json::json!({
+            "command": "printf must-not-run",
+            "runon": "macos",
+            "workdir": workdir,
+            "background": true,
+            "compressed": false,
+        }),
+    );
+    assert!(response.success, "{response:?}");
+    let task_id = response.data["task_id"].as_str().unwrap();
+    let done = terminal(ctx.bash_background(), task_id).await;
+    assert_eq!(done.info.status, BgTaskStatus::Failed);
+    assert!(done.info.status_reason.as_deref().unwrap().contains(SECRET));
+    assert!(exec_runs(&daemon).is_empty());
+
+    let frame = |registry: &BgTaskRegistry| {
+        registry
+            .pending_completions_for_session("session")
+            .into_iter()
+            .find(|completion| completion.task_id == task_id)
+            .map(|completion| serde_json::to_value(completion.into_push_frame()).unwrap())
+    };
+    let assert_notice = |surface, frame: &serde_json::Value| {
+        let notice = crate::bash_background::notice_text::completion(frame);
+        assert_eq!(notice.matches(REFUSAL).count(), 1, "{surface}: {notice}");
+        assert!(notice.contains(MASKED_QUERY), "{surface}: {notice}");
+        assert!(!notice.contains(SECRET), "{surface}: {notice}");
+        assert!(!frame.to_string().contains(SECRET), "{surface}: {frame}");
+    };
+    let live = wait_for("the live registry must queue the refusal", || {
+        frame(ctx.bash_background())
+    })
+    .await;
+    assert_notice("live", &live);
+    assert!(live["status_reason"].is_null(), "{live}");
+
+    let storage = crate::bash_background::task_storage_dir(&ctx);
+    remote_worker_exited(task_id).await;
+    let task = ctx.bash_background().test_task(task_id).unwrap();
+    let mut metadata = read_task(&task.paths().json).unwrap();
+    let saved = metadata.completion_preview.as_mut().unwrap();
+    assert!(saved.output_preview.contains(MASKED_QUERY));
+    let restarted = registry();
+    restarted.replay_session(&storage, "session").unwrap();
+    let replayed = wait_for("the restarted registry must queue the saved refusal", || {
+        frame(&restarted)
+    })
+    .await;
+    assert_notice("replayed", &replayed);
+    assert!(replayed["status_reason"].is_null(), "{replayed}");
+
+    // A saved preview can lack the refusal. In that case the status reason
+    // still carries the diagnostic, but it must be masked before publication.
+    drop(restarted);
+    saved.output_preview = "Saved output without a refusal\n".into();
+    // The fallback record has no environment secrets. The fixture credential
+    // is in the path and can be recognized by the query-parameter masker.
+    metadata.completion_has_env_secrets = Some(false);
+    metadata.completion_has_non_ticket_env_secrets = Some(false);
+    metadata.completion_has_secret_placeholders = Some(false);
+    metadata.completion_ticket_digest = None;
+    write_task(&task.paths().json, &metadata).unwrap();
+    let restarted = registry();
+    restarted.replay_session(&storage, "session").unwrap();
+    let fallback = wait_for("the restarted registry must queue the fallback reason", || {
+        frame(&restarted)
+    })
+    .await;
+    assert_notice("fallback", &fallback);
+    assert!(
+        fallback["status_reason"].as_str().unwrap().contains(MASKED_QUERY),
+        "{fallback}"
+    );
+    assert_eq!(fallback["output_preview"], "Saved output without a refusal\n");
 }
 
 #[tokio::test]
