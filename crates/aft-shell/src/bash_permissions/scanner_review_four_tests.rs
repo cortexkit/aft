@@ -204,3 +204,63 @@ fn gawk_indirect_calls_ask_for_the_exact_command() {
         reads_inside,
     );
 }
+
+/// Writers whose output sits next to an operand or in an option the tables
+/// skipped: ar's extraction folder, ssh-keygen's certificates, signatures
+/// and known_hosts, lz4's legacy-format `-l`, gpg without `-o`, hdiutil's
+/// other image verbs, `plutil -create`, sips without `--out` and openssl's
+/// `-msgfile`.
+#[test]
+fn writers_report_outputs_next_to_operands_and_in_skipped_options() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let rows = [
+        ("ar-output", "ar x --output=/usr/d lib.a"),
+        ("ar-output-first", "ar --output /usr/d x lib.a"),
+        ("ar-output-dash", "ar -x --output=/usr/d lib.a"),
+        ("ar-output-prefix", "ar x --out=/usr/d lib.a"),
+        (
+            "ssh-keygen-certificate",
+            "ssh-keygen -s key -I id /usr/x.pub",
+        ),
+        (
+            "ssh-keygen-sign",
+            "ssh-keygen -Y sign -f key -n file /usr/x",
+        ),
+        ("lz4-legacy", "lz4 -l /usr/x"),
+        ("lz4-legacy-output", "lz4 -l f /usr/x"),
+        ("gpg-symmetric", "gpg -c /usr/x"),
+        ("gpg-detach", "gpg --detach-sign /usr/x"),
+        ("gpg-default", "gpg /usr/x.gpg"),
+        ("gpg-recipient", "gpg --homedir h -e -r a /usr/x"),
+        ("hdiutil-makehybrid", "hdiutil makehybrid -o /usr/x.iso d"),
+        ("hdiutil-compact", "hdiutil compact /usr/x.dmg"),
+        ("hdiutil-resize", "hdiutil resize -size 10g /usr/x.dmg"),
+        ("plutil-create", "plutil -create xml1 /usr/x.plist"),
+        ("sips-in-place", "sips -Z 100 /usr/x.png"),
+        (
+            "openssl-msgfile",
+            "openssl s_client -connect h:443 -msgfile /usr/x",
+        ),
+    ];
+    assert_rows(&rows, &scan, writes_usr);
+    let unknown = [
+        ("ssh-keygen-remove", "ssh-keygen -R host"),
+        ("ssh-keygen-hash", "ssh-keygen -H"),
+    ];
+    assert_rows(&unknown, &scan, unknown_cwd);
+    let inside = [
+        ("ar-extract", "ar x lib.a"),
+        (
+            "ssh-keygen-verify",
+            "ssh-keygen -Y verify -f a -I i -n file -s /usr/x.sig",
+        ),
+        ("lz4-list", "lz4 --list /usr/x"),
+        ("gpg-verify", "gpg --verify /usr/x.sig"),
+        ("gpg-decrypt", "gpg -d /usr/x.gpg"),
+        ("gpg-list", "gpg --list-keys"),
+        ("sips-get", "sips -g pixelWidth /usr/x.png"),
+        ("hdiutil-inside", "hdiutil compact x.dmg"),
+    ];
+    assert_rows(&inside, &scan, reads_inside);
+}

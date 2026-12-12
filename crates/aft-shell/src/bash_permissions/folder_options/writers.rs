@@ -1,10 +1,11 @@
 //! Files that common writers outside the other tables write through an
-//! operand or an output option: `shuf -o`, `ssh-keygen -f`, `gpg -o`,
-//! BSD `base64 -o`, `plutil`, `ditto`, `sqlite3`'s database, `fallocate`,
-//! `mknod`, `ar`'s archive, `ld -o`, `strip`, `objcopy`, `rename`,
-//! `setfacl`, `xattr -w`, `codesign`, `textutil`, `sips --out`, `say -o`,
-//! `hdiutil create`, `install_name_tool` and `screencapture`. (`chgrp` is a
-//! file command in `scan`, like `chown`.)
+//! operand or an output option: `shuf -o`, `ssh-keygen`'s keys,
+//! certificates and signatures, `gpg`'s outputs, BSD `base64 -o`,
+//! `plutil`, `ditto`, `sqlite3`'s database, `fallocate`, `mknod`, `ar`'s
+//! archive and extraction folder, `ld -o`, `strip`, `objcopy`, `rename`,
+//! `setfacl`, `xattr -w`, `codesign`, `textutil`, `sips`, `say -o`,
+//! `hdiutil`'s images, `install_name_tool` and `screencapture`. (`chgrp`
+//! is a file command in `scan`, like `chown`.)
 
 use super::file_writes::operands;
 use super::{write_options, FolderWord, Spec};
@@ -26,16 +27,7 @@ pub(super) fn written_paths(head: &str, words: &[&str]) -> Vec<FolderWord> {
             words,
         ),
         "ssh-keygen" => ssh_keygen(words),
-        "gpg" | "gpg2" => write_options(
-            &Spec {
-                short: "o",
-                long: &["output"],
-                values: "urRfFNz",
-                bundles: true,
-                ..Spec::default()
-            },
-            words,
-        ),
+        "gpg" | "gpg2" => gpg(words),
         // BSD base64 writes `-o FILE`; GNU base64 has no such option.
         "base64" | "gbase64" => write_options(
             &Spec {
@@ -96,14 +88,7 @@ pub(super) fn written_paths(head: &str, words: &[&str]) -> Vec<FolderWord> {
         "xattr" => xattr(words),
         "codesign" => codesign(words),
         "textutil" => textutil(words),
-        "sips" => write_options(
-            &Spec {
-                short: "o",
-                long: &["out"],
-                ..Spec::default()
-            },
-            words,
-        ),
+        "sips" => sips(words),
         "say" => write_options(
             &Spec {
                 short: "o",
@@ -181,33 +166,71 @@ fn cluster<'w>(letters: &'w str, values: &str) -> (&'w str, bool) {
 }
 
 /// `ssh-keygen -f FILE` writes the key FILE and FILE.pub, or rewrites the
-/// known_hosts FILE (`-R`, `-H`). The modes that only print (fingerprints,
-/// the public key, a digest, a certificate, a known_hosts search, a key
-/// revocation list query, keys from a token) leave FILE alone.
+/// known_hosts FILE (`-R`, `-H`). Without `-f`, `-R` and `-H` rewrite the
+/// user's own known_hosts, which the scan can't place. Signing a
+/// certificate (`-s CA_KEY`) writes `NAME-cert.pub` next to each operand,
+/// and `-Y sign` writes `NAME.sig` next to each; the other `-Y` modes
+/// verify. A KRL (`-k`) is written to FILE. The modes that only print
+/// (fingerprints, the public key, a digest, a certificate, a known_hosts
+/// search, a key revocation list query, keys from a token) leave FILE
+/// alone.
 fn ssh_keygen(words: &[&str]) -> Vec<FolderWord> {
     const VALUES: &str = "abCDEFfIJjKMmNnOPrRsStVwWYZz";
     const PRINTS: &str = "lyBLFQD";
+    let mut letters = String::new();
+    // The `-Y` mode, `None` inside when it has an expansion.
+    let mut mode: Option<Option<String>> = None;
+    let mut operands = Vec::new();
+    let mut options = true;
     let mut index = 0;
-    let mut prints = false;
     while let Some(raw) = words.get(index) {
         index += 1;
-        let Some(word) = decode_literal_word(raw) else {
+        let Some(word) = decode_literal_word(raw).filter(|_| options) else {
+            operands.push(*raw);
             continue;
         };
         if word == "--" {
-            break;
+            options = false;
+            continue;
         }
-        let Some(letters) = word.strip_prefix('-').filter(|letters| !letters.is_empty()) else {
+        let Some(cluster_letters) = word.strip_prefix('-').filter(|letters| !letters.is_empty())
+        else {
+            operands.push(*raw);
             continue;
         };
-        let (flags, next) = cluster(letters, VALUES);
-        prints |= flags.contains(|letter| PRINTS.contains(letter));
-        if next {
+        let (flags, next) = cluster(cluster_letters, VALUES);
+        letters.push_str(flags);
+        let value = if next {
             index += 1;
+            words.get(index - 1).map(|raw| decode_literal_word(raw))
+        } else {
+            Some(Some(cluster_letters[flags.len()..].to_owned()))
+        };
+        if flags.ends_with('Y') {
+            mode = value;
         }
     }
-    if prints {
+    let has = |letter: char| letters.contains(letter);
+    let parents = |operands: &[&str]| {
+        operands
+            .iter()
+            .map(|raw| FolderWord::Parent((*raw).to_owned()))
+            .collect::<Vec<_>>()
+    };
+    match mode {
+        Some(Some(mode)) if mode == "sign" => return parents(&operands),
+        Some(None) => return vec![FolderWord::Unknown],
+        Some(Some(_)) => return Vec::new(),
+        None => {}
+    }
+    if has('s') && !has('k') {
+        return parents(&operands);
+    }
+    if letters.contains(|letter| PRINTS.contains(letter)) {
         return Vec::new();
+    }
+    if (has('R') || has('H')) && !has('f') {
+        return vec![FolderWord::Unknown];
     }
     write_options(
         &Spec {
@@ -221,7 +244,8 @@ fn ssh_keygen(words: &[&str]) -> Vec<FolderWord> {
 }
 
 /// `plutil -o FILE` writes FILE. Without it, `-convert`, `-replace`,
-/// `-insert` and `-remove` rewrite each file operand in place.
+/// `-insert` and `-remove` rewrite each file operand in place, and
+/// `-create` writes it.
 fn plutil(words: &[&str]) -> Vec<FolderWord> {
     let mut out = Vec::new();
     let mut files = Vec::new();
@@ -247,7 +271,8 @@ fn plutil(words: &[&str]) -> Vec<FolderWord> {
             }
             "-e" | "-type" => index += 1,
             "-extract" => index += 2,
-            "-convert" | "-remove" => {
+            // `-create FORMAT FILE` writes a new, empty FILE.
+            "-convert" | "-remove" | "-create" => {
                 edits = true;
                 index += 1;
             }
@@ -338,32 +363,61 @@ fn sqlite(words: &[&str]) -> Vec<FolderWord> {
 
 /// `ar KEY [POSITION] [COUNT] ARCHIVE [MEMBER…]` writes ARCHIVE when KEY
 /// deletes, moves, appends, replaces or indexes members. The key's letters
-/// may follow a dash.
+/// may follow a dash. GNU ar's `--output DIR` (`--output=DIR`, or any
+/// prefix of the name) is the folder it extracts into, whatever the key.
 fn ar(words: &[&str]) -> Vec<FolderWord> {
+    const LONG_VALUES: &[&str] = &["plugin", "target", "output", "record-libdeps"];
+    let mut out = Vec::new();
+    // The words that aren't long options or their values.
+    let mut plain = Vec::new();
     let mut index = 0;
-    let key = loop {
-        let Some(raw) = words.get(index) else {
-            return Vec::new();
-        };
+    while let Some(raw) = words.get(index) {
         index += 1;
-        let Some(word) = decode_literal_word(raw) else {
-            return vec![FolderWord::Unknown];
+        let long = decode_literal_word(raw)
+            .and_then(|word| word.strip_prefix("--").map(str::to_owned))
+            .filter(|long| !long.is_empty());
+        let Some(long) = long else {
+            plain.push(*raw);
+            continue;
         };
-        match word.as_str() {
-            "--plugin" | "--target" | "--output" => index += 1,
-            _ if word.starts_with("--") => {}
-            _ => break word.trim_start_matches('-').to_owned(),
+        let (name, attached) = match long.split_once('=') {
+            Some((name, value)) => (name, Some(super::super::indirect::quote(value))),
+            None => (long.as_str(), None),
+        };
+        if name.is_empty() {
+            continue;
         }
+        let value = match attached {
+            Some(value) => Some(value),
+            None if LONG_VALUES.iter().any(|option| option.starts_with(name)) => {
+                index += 1;
+                words.get(index - 1).map(|raw| (*raw).to_owned())
+            }
+            None => None,
+        };
+        if "output".starts_with(name) {
+            out.extend(value.map(FolderWord::Raw));
+        }
+    }
+    let Some(key) = plain.first() else {
+        return out;
     };
+    let Some(key) = decode_literal_word(key) else {
+        out.push(FolderWord::Unknown);
+        return out;
+    };
+    let key = key.trim_start_matches('-');
     if !key.contains(['d', 'm', 'q', 'r', 's']) {
-        return Vec::new();
+        return out;
     }
     // A position member for `a`, `b` and `i`, and a count for `N`.
-    index += usize::from(key.contains(['a', 'b', 'i'])) + usize::from(key.contains('N'));
-    words
-        .get(index)
-        .map(|archive| vec![FolderWord::Raw((*archive).to_owned())])
-        .unwrap_or_default()
+    let archive = 1 + usize::from(key.contains(['a', 'b', 'i'])) + usize::from(key.contains('N'));
+    out.extend(
+        plain
+            .get(archive)
+            .map(|archive| FolderWord::Raw((*archive).to_owned())),
+    );
+    out
 }
 
 /// `strip -o FILE` writes FILE; without it strip rewrites each operand.
@@ -645,8 +699,8 @@ fn textutil(words: &[&str]) -> Vec<FolderWord> {
 }
 
 /// `hdiutil create … IMAGE` writes IMAGE, and `-o FILE` names an output for
-/// `create` and `convert`. Most hdiutil options take a value; the ones
-/// listed here don't, so a word after one of them is an operand.
+/// `create`, `convert` and `makehybrid`. Most hdiutil options take a value;
+/// the ones listed here don't, so a word after one of them is an operand.
 fn hdiutil(words: &[&str]) -> Vec<FolderWord> {
     const FLAGS: &[&str] = &[
         "ov",
@@ -671,11 +725,24 @@ fn hdiutil(words: &[&str]) -> Vec<FolderWord> {
     let Some((verb, rest)) = words.split_first() else {
         return Vec::new();
     };
-    let creates = match decode_literal_word(verb).as_deref() {
-        Some("create") => true,
-        Some("convert") => false,
-        Some(_) => return Vec::new(),
+    let verb = match decode_literal_word(verb) {
+        Some(verb) => verb,
         None => return vec![FolderWord::Unknown],
+    };
+    // `compact IMAGE` and `resize -size SIZE IMAGE` change IMAGE in place.
+    // Their options' values are short words, so every word that isn't an
+    // option counts rather than a guess at which one is the image.
+    if matches!(verb.as_str(), "compact" | "resize") {
+        return rest
+            .iter()
+            .filter(|raw| decode_literal_word(raw).is_none_or(|word| !word.starts_with('-')))
+            .map(|raw| FolderWord::Raw((*raw).to_owned()))
+            .collect();
+    }
+    let creates = match verb.as_str() {
+        "create" => true,
+        "convert" | "makehybrid" => false,
+        _ => return Vec::new(),
     };
     let mut out = Vec::new();
     let mut value_next = false;
@@ -702,4 +769,160 @@ fn hdiutil(words: &[&str]) -> Vec<FolderWord> {
         }
     }
     out
+}
+
+/// `gpg -o FILE` writes FILE. Without it, gpg writes its output next to
+/// each operand (`FILE.gpg`, `FILE.sig`, `FILE.asc`, or the operand without
+/// its `.gpg` when the default action decrypts), except for the commands
+/// that print to standard output, verify, import or list.
+fn gpg(words: &[&str]) -> Vec<FolderWord> {
+    const VALUES: &str = "urRfFNz";
+    const LONG_VALUES: &[&str] = &[
+        "recipient",
+        "hidden-recipient",
+        "recipient-file",
+        "hidden-recipient-file",
+        "encrypt-to",
+        "hidden-encrypt-to",
+        "default-recipient",
+        "local-user",
+        "default-key",
+        "homedir",
+        "keyring",
+        "secret-keyring",
+        "primary-keyring",
+        "trustdb-name",
+        "keyserver",
+        "keyserver-options",
+        "cipher-algo",
+        "digest-algo",
+        "compress-algo",
+        "cert-digest-algo",
+        "s2k-cipher-algo",
+        "s2k-digest-algo",
+        "s2k-mode",
+        "s2k-count",
+        "compress-level",
+        "passphrase",
+        "passphrase-file",
+        "passphrase-fd",
+        "pinentry-mode",
+        "status-fd",
+        "status-file",
+        "logger-fd",
+        "logger-file",
+        "attribute-fd",
+        "attribute-file",
+        "command-fd",
+        "command-file",
+        "comment",
+        "set-filename",
+        "trust-model",
+        "trusted-key",
+        "sig-notation",
+        "cert-notation",
+        "set-notation",
+        "options",
+        "group",
+        "auto-key-locate",
+        "import-options",
+        "export-options",
+        "list-options",
+        "verify-options",
+        "keyid-format",
+        "compliance",
+        "faked-system-time",
+    ];
+    /// Commands whose operands gpg only reads.
+    const READS: &[&str] = &[
+        "verify",
+        "verify-files",
+        "decrypt",
+        "import",
+        "list-packets",
+        "print-md",
+        "print-mds",
+        "show-keys",
+        "import-ownertrust",
+        "fingerprint",
+        "check-sigs",
+        "check-signatures",
+    ];
+    let spec = Spec {
+        short: "o",
+        long: &["output"],
+        values: VALUES,
+        long_values: LONG_VALUES,
+        bundles: true,
+        ..Spec::default()
+    };
+    let outputs = write_options(&spec, words);
+    if !outputs.is_empty() {
+        return outputs;
+    }
+    let reads = words.iter().any(|raw| {
+        decode_literal_word(raw).is_some_and(|word| match word.strip_prefix("--") {
+            Some(long) => {
+                let name = long.split('=').next().unwrap_or_default();
+                READS.contains(&name) || name.starts_with("list-") || name.starts_with("export")
+            }
+            // `-d` decrypts to standard output; `-k` and `-K` list keys.
+            None => word
+                .strip_prefix('-')
+                .is_some_and(|letters| cluster(letters, VALUES).0.contains(['d', 'k', 'K'])),
+        })
+    });
+    if reads {
+        return Vec::new();
+    }
+    operands(&spec, words)
+        .into_iter()
+        .map(|file| FolderWord::Parent(file.to_owned()))
+        .collect()
+}
+
+/// `sips --out FILE` (or `-o FILE`) writes FILE. Without it, an option that
+/// changes the image (resampling, rotating, setting a property) edits each
+/// operand in place; only `-g`, `-1` and the help and listing options just
+/// read. Option values are short words, so every word that isn't an option
+/// counts rather than a guess at which ones are images.
+fn sips(words: &[&str]) -> Vec<FolderWord> {
+    const READS: &[&str] = &[
+        "-g",
+        "--getProperty",
+        "-1",
+        "--oneLine",
+        "-h",
+        "--help",
+        "-H",
+        "--helpProperties",
+        "--formats",
+        "--debug",
+    ];
+    let outputs = write_options(
+        &Spec {
+            short: "o",
+            long: &["out"],
+            ..Spec::default()
+        },
+        words,
+    );
+    if !outputs.is_empty() {
+        return outputs;
+    }
+    let mut edits = false;
+    let mut files = Vec::new();
+    for raw in words {
+        match decode_literal_word(raw) {
+            Some(word) if word.starts_with('-') && word != "-" => {
+                edits |= !READS.contains(&word.as_str());
+            }
+            _ => files.push(*raw),
+        }
+    }
+    if edits {
+        raw_words(&files)
+    } else {
+        Vec::new()
+    }
 }

@@ -712,7 +712,7 @@ fn cpio(words: &[&str]) -> Vec<FolderWord> {
 /// Compressors normally write an output next to each input. When zstd names
 /// an output explicitly, count the input's folder separately only if zstd
 /// may remove the input. Writing to standard output (`-c`), testing (`-t`),
-/// and listing (`-l`) leave the inputs alone; those options are read in the
+/// and listing (`-l`, except for lz4) leave the inputs alone; those options are read in the
 /// same walk that finds the operands, so an option's value (`-S -c` sets
 /// the suffix `-c`) and a file named after `--` don't count. A list of
 /// files to compress (`xz --files`, `zstd --filelist`) decides which files
@@ -720,6 +720,8 @@ fn cpio(words: &[&str]) -> Vec<FolderWord> {
 fn compressor(head: &str, words: &[&str]) -> Vec<FolderWord> {
     let zstd = head.ends_with("zstd") || head == "zstdmt";
     let xz = matches!(head, "xz" | "unxz" | "lzma" | "unlzma");
+    // lz4's `-l` compresses in the legacy format; only `--list` lists.
+    let lists_with_l = !matches!(head, "lz4" | "unlz4");
     let spec = Spec {
         short: if zstd { "o" } else { "" },
         long: if zstd {
@@ -794,7 +796,7 @@ fn compressor(head: &str, words: &[&str]) -> Vec<FolderWord> {
                     .take_while(|letter| {
                         !spec.values.contains(*letter) && !spec.short.contains(*letter)
                     })
-                    .any(|letter| matches!(letter, 'c' | 't' | 'l'));
+                    .any(|letter| matches!(letter, 'c' | 't') || (letter == 'l' && lists_with_l));
             }
         }
         match read_word(&spec, raw) {
@@ -964,7 +966,8 @@ fn flock(words: &[&str]) -> Vec<FolderWord> {
 /// The files `openssl` writes: `-out` and its kin, the random seed file,
 /// a CA's serial file (`-CAserial`, or the `.srl` file `-CAcreateserial`
 /// makes next to the `-CA` certificate), a TLS session or key log file,
-/// `ca -outdir` and the `ocsp` request and response files.
+/// `ca -outdir` and the `ocsp` request and response files, and a TLS
+/// client's or server's `-msgfile` trace.
 fn openssl(words: &[&str]) -> Vec<FolderWord> {
     let mut out = write_options(
         &Spec {
@@ -978,6 +981,8 @@ fn openssl(words: &[&str]) -> Vec<FolderWord> {
                 "outdir",
                 "respout",
                 "reqout",
+                // s_client and s_server write the protocol trace here.
+                "msgfile",
             ],
             single_dash_long: true,
             ..Spec::default()
