@@ -14,8 +14,9 @@
 use std::path::Path;
 
 use super::review_twenty_four_tests::{reads_inside, unknown_cwd};
-use super::scanner_review_one_tests::{assert_rows, project};
+use super::scanner_review_one_tests::{assert_rows, project, targets, writes_usr};
 use super::PermissionAsk;
+use crate::access_policy::AccessOperation;
 
 fn scanner(project: &Path) -> impl Fn(&str) -> Vec<PermissionAsk> + '_ {
     move |line: &str| super::scan::scan_with_project_root(line, project, project)
@@ -85,4 +86,43 @@ fn awk_programs_are_read_the_way_awk_reads_them() {
         ("if-print", "awk '{ if ($1 > 0) print }' f"),
     ];
     assert_rows(&inside, &scan, reads_inside);
+}
+
+/// The line reads `/usr/x` and writes nothing outside.
+fn reads_usr_x_only(asks: &[PermissionAsk]) -> bool {
+    targets(asks).any(|target| target.path == Path::new("/usr/x"))
+        && targets(asks).all(|target| target.operation == AccessOperation::Read)
+}
+
+/// Code a line runs is text inside one of its words, so quotes and
+/// backslashes inside that code hide a descriptor alias from the words the
+/// line decodes. A line that runs code counts every input redirect as
+/// written when its text names anything under `/dev/` without its quotes.
+#[test]
+fn an_alias_quoted_inside_code_the_line_runs_still_counts() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let rows = [
+        (
+            "double-quotes",
+            "bash -c 'echo x > /dev/std\"in\"' < /usr/x",
+        ),
+        ("single-quotes", "sh -c \"echo x > /dev/std'in'\" < /usr/x"),
+        ("backslash", "bash -c 'echo x > /dev/st\\din' < /usr/x"),
+        ("env", "env bash -c 'echo x > /dev/std\"in\"' < /usr/x"),
+        (
+            "xargs",
+            "xargs -a list sh -c 'echo x > /dev/std\"in\"' < /usr/x",
+        ),
+        (
+            "find-exec",
+            "find f -exec sh -c 'echo x > /dev/std\"in\"' \\; < /usr/x",
+        ),
+    ];
+    assert_rows(&rows, &scan, writes_usr);
+    assert_rows(
+        &[("no-alias", "bash -c 'echo x' < /usr/x")],
+        &scan,
+        reads_usr_x_only,
+    );
 }

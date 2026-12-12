@@ -45,8 +45,9 @@ impl Drop for Scope {
 /// write through an alias, for as long as the returned scope lives.
 /// `runs_code` is whether the line runs code of its own (`bash -c`,
 /// `xargs`, `source`). Code the line runs counts every input redirect when
-/// the line around it names an alias, since that code may move descriptors
-/// the scan can't follow.
+/// the line around it names an alias, or names anything under `/dev/` or
+/// `/proc/` once its quotes are removed, since that code may move
+/// descriptors the scan can't follow.
 pub(super) fn enter(root: Node<'_>, source: &str, runs_code: bool) -> Scope {
     let enclosing = REOPENS.with(Cell::get);
     let here = if enclosing == Reopens::Nothing {
@@ -72,6 +73,9 @@ pub(super) fn reopens(descriptor: Option<u32>) -> bool {
 /// The aliases the line names, in the text as written and in each word
 /// after quote removal (so `/dev/'std'in` counts as well).
 fn line_aliases(root: Node<'_>, source: &str, runs_code: bool) -> Reopens {
+    if runs_code && names_device_folder(source) {
+        return Reopens::All;
+    }
     let mut found = Found::default();
     found.text(source);
     let mut moves = false;
@@ -149,6 +153,19 @@ impl Found {
             }
         }
     }
+}
+
+/// Whether `source`, with every quote and backslash removed, names a path
+/// under `/dev/` or `/proc/`. Code a line runs is shell text inside one of
+/// its words, so quoting inside that code (`bash -c 'echo x >
+/// /dev/std"in"'`) hides an alias from the words as the line decodes them;
+/// without its quotes the code shows the folder the alias lives in.
+fn names_device_folder(source: &str) -> bool {
+    let bare: String = source
+        .chars()
+        .filter(|ch| !matches!(ch, '"' | '\'' | '\\'))
+        .collect();
+    bare.contains("/dev/") || bare.contains("/proc/")
 }
 
 /// Whether the line opens a descriptor whose number bash stores in a
