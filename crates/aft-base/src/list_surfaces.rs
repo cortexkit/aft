@@ -464,6 +464,12 @@ pub struct ExclusionEntry {
 /// Exclusions from the registry-free discovery scan with non-empty written reasons.
 pub static EXCLUSIONS: &[ExclusionEntry] = &[
     ExclusionEntry {
+        file: "inspect/scoped_diagnostics_sweep.rs",
+        enclosing_item: "sweep_scoped_files_in_pass",
+        location_or_primitive: ".take(SCOPED_SWEEP_FILE_CAP)",
+        reason: "The sweep limits which files it opens, not which results it returns. Unexamined files remain named coverage gaps.",
+    },
+    ExclusionEntry {
         file: "commands/inspect.rs",
         enclosing_item: "assert_timeout, walk_with_expired_phase_deadline_reports_real_truncation",
         location_or_primitive: "walk_truncated",

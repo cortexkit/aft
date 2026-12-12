@@ -126,7 +126,7 @@ impl ScopedSweep {
     /// open retain their synchronized versions, so the next request can resync
     /// changes rather than treating the server's old text as current.
     pub(crate) fn close_opened(&mut self, ctx: &dyn DiagnosticsHost) {
-        drop(self.push_reports.take());
+        self.push_reports = None;
         let opened = std::mem::take(&mut self.opened);
         if opened.is_empty() {
             return;
@@ -208,6 +208,28 @@ pub(crate) fn sweep_scoped_files(
     covered_by_saved_check: impl Fn(&ServerKey, &Path) -> bool,
     deadline: Instant,
 ) -> ScopedSweep {
+    sweep_scoped_files_in_pass(
+        ctx,
+        config,
+        project_root,
+        candidates,
+        producers,
+        covered_by_saved_check,
+        deadline,
+        None,
+    )
+}
+
+pub(crate) fn sweep_scoped_files_in_pass(
+    ctx: &dyn DiagnosticsHost,
+    config: &Config,
+    project_root: &Path,
+    candidates: &[PathBuf],
+    producers: &[ServerKey],
+    covered_by_saved_check: impl Fn(&ServerKey, &Path) -> bool,
+    deadline: Instant,
+    mut pass_files: Option<&mut HashSet<PathBuf>>,
+) -> ScopedSweep {
     let manager = ctx.lsp_manager();
     let mut sweep = ScopedSweep {
         deadline: Some(deadline),
@@ -243,8 +265,19 @@ pub(crate) fn sweep_scoped_files(
             .collect::<Vec<_>>();
         (!keys.is_empty()).then(|| (file.clone(), keys))
     });
+    let mut over_pass_cap = Vec::new();
     let selected = eligible
         .by_ref()
+        .filter(|(file, keys)| {
+            if let Some(files) = &mut pass_files {
+                if files.len() == SCOPED_SWEEP_FILE_CAP && !files.contains(file) {
+                    over_pass_cap.push((file.clone(), keys[0].clone()));
+                    return false;
+                }
+                files.insert(file.clone());
+            }
+            true
+        })
         .take(SCOPED_SWEEP_FILE_CAP)
         .collect::<Vec<_>>();
     let rust_needing_compiler = selected
@@ -263,6 +296,8 @@ pub(crate) fn sweep_scoped_files(
         involved.extend(keys.iter().cloned());
         sweep.not_examined.insert(file, keys[0].clone());
     }
+    involved.extend(over_pass_cap.iter().map(|(_, key)| key.clone()));
+    sweep.not_examined.extend(over_pass_cap);
     sweep.eligible_files = selected
         .iter()
         .map(|(file, _)| file.clone())

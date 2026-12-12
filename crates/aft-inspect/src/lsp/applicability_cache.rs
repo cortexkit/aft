@@ -769,10 +769,10 @@ impl ApplicabilityCache {
             {
                 return false;
             }
-            drop(check);
-            absorbed.push((added, capture.finish()));
+            absorbed.push((added, check.finish(), capture.finish()));
         }
-        for (basis, (added, (dependencies, inputs, input_identities))) in bases.iter().zip(absorbed)
+        for (basis, (added, walk, (dependencies, inputs, input_identities))) in
+            bases.iter().zip(absorbed)
         {
             let new_dirs: Vec<_> = input_directories(&basis.root, &inputs)
                 .into_iter()
@@ -781,6 +781,7 @@ impl ApplicabilityCache {
             let mut state = basis.flight.state.lock();
             // A newer generation was invalidated or walked after these events.
             if state.generation == basis.generation {
+                state.result = Some(walk);
                 state.absorbed_entries += added;
                 // Keep a state recorded earlier: if it differs from the one
                 // read now, the next lookup's validation walks again.

@@ -3,6 +3,38 @@ use super::*;
 const VERSIONLESS_PUSH_SETTLE: Duration = Duration::from_millis(300);
 
 impl LspManager {
+    /// Limit a per-file verdict to the language servers being collected now.
+    pub(crate) fn has_authoritative_report_for_file_matching(
+        &self,
+        file: &Path,
+        accepts: impl Fn(&ServerKey) -> bool,
+    ) -> bool {
+        let normalized = normalize_lookup_path(file);
+        self.diagnostics
+            .entries_for_file(&normalized)
+            .into_iter()
+            .any(|(key, entry)| {
+                accepts(key)
+                    && !entry.stale
+                    && !entry.provisional
+                    && self.report_matches_current_content(key, &normalized, entry)
+                    && self.clients.get(key).is_none_or(|client| {
+                        !client.uses_analysis_progress()
+                            || ((if client.uses_document_pull(Some(&normalized)) {
+                                entry.from_document_pull
+                            } else {
+                                !self.server_is_warming(key)
+                            }) && self
+                                .documents
+                                .get(key)
+                                .and_then(|documents| documents.version(&normalized))
+                                .is_none_or(|version| {
+                                    entry.version.is_none_or(|reported| reported == version)
+                                }))
+                    })
+            })
+    }
+
     pub(super) fn report_matches_current_content(
         &self,
         key: &ServerKey,

@@ -19,6 +19,15 @@ impl IdleLspFixture {
         server_binary: impl FnOnce() -> PathBuf,
         manager_for_config: impl FnOnce(&Config) -> Arc<Mutex<LspManager>>,
     ) -> Self {
+        let fixture = Self::with_manager_without_hover(server_binary, manager_for_config);
+        fixture.hover(&fixture.busy);
+        fixture
+    }
+
+    pub(crate) fn with_manager_without_hover(
+        server_binary: impl FnOnce() -> PathBuf,
+        manager_for_config: impl FnOnce(&Config) -> Arc<Mutex<LspManager>>,
+    ) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let config = Config {
             project_root: Some(tmp.path().to_path_buf()),
@@ -62,15 +71,13 @@ impl IdleLspFixture {
                 .unwrap()
                 .set_last_used_at_for_test(Instant::now() - Duration::from_secs(301));
         }
-        let fixture = Self {
+        Self {
             manager,
             config,
             busy,
             idle,
             _tmp: tmp,
-        };
-        fixture.hover(&fixture.busy);
-        fixture
+        }
     }
 
     pub fn hover(&self, file: &Path) {
