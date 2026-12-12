@@ -596,6 +596,72 @@ fn external_absent_cache_degrades_to_lexical_fallback_scan() {
 }
 
 #[test]
+fn external_unindexed_git_subfolder_limits_every_search_route() {
+    let _git_env = crate::test_helpers::hermetic_git_env_guard();
+    let external = tempfile::tempdir().unwrap();
+    let root = external.path();
+    init_git(root);
+    let folder = root.join("tooling");
+    fs::create_dir_all(folder.join("nested")).unwrap();
+    fs::create_dir(root.join("tooling-other")).unwrap();
+    let inside = folder.join("nested/inside.rs");
+    for path in [
+        inside.clone(),
+        root.join("outside.rs"),
+        root.join("tooling-other/sibling.rs"),
+        folder.join("ignored.rs"),
+    ] {
+        fs::write(path, "pub fn needle_symbol() {}\n").unwrap();
+    }
+    fs::write(root.join(".aftignore"), "/tooling/ignored.rs\n").unwrap();
+    let session = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let ctx = test_context_with_storage(session.path(), storage.path());
+
+    for (query, pattern) in [
+        (None, Some("needle_symbol")),
+        (Some("needle_symbol"), None),
+        (Some("fn needle_symbol"), None),
+        (Some("find the needle definition"), Some("needle_symbol")),
+    ] {
+        let req = serde_json::from_value(serde_json::json!({
+            "id": "external-subfolder",
+            "command": "semantic_search",
+            "path": folder,
+            "query": query,
+            "pattern": pattern,
+            "top_k": 6,
+        }))
+        .unwrap();
+        let response = response_value(handle_semantic_search(&req, &ctx));
+        assert_eq!(response["success"], true, "{response}");
+        let results = response["results"].as_array().unwrap();
+        assert_eq!(
+            results.len(),
+            1,
+            "query={query:?}, pattern={pattern:?}: {response}"
+        );
+        let file = root.join(results[0]["file"].as_str().unwrap());
+        assert_eq!(
+            fs::canonicalize(file).unwrap(),
+            fs::canonicalize(&inside).unwrap()
+        );
+        let folder = aft::path_identity::canonicalize_normalized(&folder);
+        let text = response["text"].as_str().unwrap();
+        assert!(text.contains(&folder.display().to_string()), "{text}");
+        if pattern.is_some() {
+            assert!(
+                text.contains(&format!(
+                    "No AFT index is available for {}.",
+                    folder.display()
+                )),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
 fn same_root_path_param_is_byte_identical_to_default_search() {
     let _git_env = crate::test_helpers::hermetic_git_env_guard();
     let (project, _source_file, _source) = git_project_with_needle();
