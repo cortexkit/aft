@@ -122,6 +122,46 @@ fn review_regression_native_embedded_quotes_are_unreadable() {
 }
 
 #[test]
+fn review_five_native_trailing_backslashes_are_unreadable() {
+    assert_unreadable(&[
+        r"rg 'a b\' 'c --pre=calc.exe'",
+        r"git log --grep 'a b\' 'c --output=../x'",
+        "fixture.exe 'a\tb\\'",
+    ]);
+
+    // Without whitespace, Windows PowerShell 5.1 does not add a closing quote for the slash to escape.
+    let root = tempfile::tempdir().unwrap();
+    for shell in [WindowsShell::Pwsh, WindowsShell::Powershell] {
+        let actual = asks(r"fixture.exe 'plain\'", root.path(), shell);
+        assert!(
+            matches!(actual.as_slice(), [ask] if !ask.unreadable),
+            "{actual:?}"
+        );
+    }
+}
+
+#[test]
+fn review_five_native_parameter_token_splits_are_unreadable() {
+    assert_unreadable(&[
+        "fixture -a[0]",
+        "git log -S[x]",
+        "fixture -a,b",
+        "rg -e,x .",
+    ]);
+
+    let root = tempfile::tempdir().unwrap();
+    for source in ["fixture '-a[0]'", "fixture '-a,b'", "fixture -x:a[0]"] {
+        for shell in [WindowsShell::Pwsh, WindowsShell::Powershell] {
+            let actual = asks(source, root.path(), shell);
+            assert!(
+                matches!(actual.as_slice(), [ask] if !ask.unreadable),
+                "{source}: {actual:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn native_empty_arguments_and_argument_mode_changes_are_unreadable() {
     assert_unreadable(&[
         "git '' status --short",

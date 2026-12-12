@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use super::{paths, scan};
+use super::{aliases, paths, scan};
 mod external_paths;
 mod review_three;
 mod review_two;
@@ -176,6 +176,71 @@ fn powershell_dynamic_execution_is_unreadable_at_the_policy_boundary() {
 }
 
 #[test]
+fn review_five_shipped_module_commands_are_unreadable() {
+    let root = tempfile::tempdir().unwrap();
+    for (alias, cmdlet) in [
+        ("gcim", "Get-CimInstance"),
+        ("scim", "Set-CimInstance"),
+        ("ncim", "New-CimInstance"),
+        ("rcim", "Remove-CimInstance"),
+        ("icim", "Invoke-CimMethod"),
+        ("gcai", "Get-CimAssociatedInstance"),
+        ("rcie", "Register-CimIndicationEvent"),
+        ("ncms", "New-CimSession"),
+        ("rcms", "Remove-CimSession"),
+        ("gcms", "Get-CimSession"),
+        ("ncso", "New-CimSessionOption"),
+        ("gcls", "Get-CimClass"),
+        ("gcb", "Get-Clipboard"),
+        ("gin", "Get-ComputerInfo"),
+        ("gtz", "Get-TimeZone"),
+        ("scb", "Set-Clipboard"),
+        ("stz", "Set-TimeZone"),
+        ("fhx", "Format-Hex"),
+        ("inmo", "Install-Module"),
+        ("fimo", "Find-Module"),
+        ("upmo", "Update-Module"),
+        ("pumo", "Publish-Module"),
+        ("fdres", "Find-PSResource"),
+        ("gres", "Get-PSResource"),
+        ("isres", "Install-PSResource"),
+        ("pbres", "Publish-PSResource"),
+        ("svres", "Save-PSResource"),
+        ("udres", "Update-PSResource"),
+        ("usres", "Uninstall-PSResource"),
+        ("Apply-WindowsUnattend", "Apply-WindowsUnattend"),
+    ] {
+        let source = format!("{alias} fixture");
+        for (shell, legacy) in [
+            (WindowsShell::Pwsh, false),
+            (WindowsShell::Powershell, true),
+        ] {
+            assert_eq!(aliases::canonical(alias, legacy), cmdlet);
+            let actual = asks(&source, root.path(), shell);
+            assert!(
+                matches!(actual.as_slice(), [ask] if ask.unreadable && ask.patterns == ["*"]),
+                "{source}: {actual:?}"
+            );
+        }
+    }
+
+    // Hyphenated native program names must not become cmdlets by shape alone.
+    for source in [
+        "docker-compose --version",
+        "clang-format --version",
+        "git-lfs version",
+    ] {
+        for shell in [WindowsShell::Pwsh, WindowsShell::Powershell] {
+            let actual = asks(source, root.path(), shell);
+            assert!(
+                matches!(actual.as_slice(), [ask] if !ask.unreadable),
+                "{source}: {actual:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn powershell_transfers_require_a_standalone_command() {
     let root = tempfile::tempdir().unwrap();
     for transfer in [
@@ -327,6 +392,14 @@ fn powershell_foreach_object_only_reads_literal_script_blocks() {
             "{source}: {actual:?}"
         );
     }
+}
+
+#[test]
+fn review_five_configuration_definitions_are_unreadable() {
+    assert_unreadable(&[
+        "configuration git {}; git status",
+        "Configuration git { }; git status",
+    ]);
 }
 
 #[test]
