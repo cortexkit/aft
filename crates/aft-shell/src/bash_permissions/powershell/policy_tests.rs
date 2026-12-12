@@ -202,6 +202,52 @@ fn powershell_transfers_require_a_standalone_command() {
 }
 
 #[test]
+fn review_regression_child_shells_require_no_profile() {
+    let root = tempfile::tempdir().unwrap();
+    for (source, shell) in [
+        (
+            "pwsh -Command { Set-Content victim.txt x }",
+            WindowsShell::Pwsh,
+        ),
+        (
+            "pwsh -NoLogo -NonInteractive -Command { Set-Content victim.txt x }",
+            WindowsShell::Pwsh,
+        ),
+        (
+            "pwsh.com -c { Set-Content victim.txt x }",
+            WindowsShell::Pwsh,
+        ),
+        (
+            "powershell -Command { Set-Content victim.txt x }",
+            WindowsShell::Powershell,
+        ),
+        (
+            "powershell.exe -NoLogo -Command { Set-Content victim.txt x }",
+            WindowsShell::Powershell,
+        ),
+    ] {
+        let actual = asks(source, root.path(), shell);
+        assert!(
+            matches!(actual.as_slice(), [ask] if ask.unreadable && ask.patterns == ["*"]),
+            "{source}: {actual:?}"
+        );
+    }
+
+    // Other launch forms and child shells stay unreadable even with NoProfile.
+    assert_unreadable(&[
+        "pwsh -NoProfile -File fixture.ps1",
+        "pwsh -NoProfile -EncodedCommand Zg==",
+        "pwsh -NoProfile -Command $script",
+        "pwsh -NoProfile -Command { Write-Output fixture } extra",
+        "pwsh-preview -NoProfile -Command { Write-Output fixture }",
+        "powershell_ise -NoProfile -Command { Write-Output fixture }",
+        "cmd.exe /c Write-Output fixture",
+        "bash.exe -c 'Write-Output fixture'",
+        "wsl.exe -e sh -c 'Write-Output fixture'",
+    ]);
+}
+
+#[test]
 fn powershell_child_command_blocks_require_the_same_edition() {
     let root = tempfile::tempdir().unwrap();
     for (name, same_edition, other_edition) in [

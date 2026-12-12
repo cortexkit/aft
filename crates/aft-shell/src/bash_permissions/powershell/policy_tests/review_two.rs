@@ -101,11 +101,34 @@ fn literal_block_invocation_does_not_discard_arguments() {
 }
 
 #[test]
+fn review_regression_native_embedded_quotes_are_unreadable() {
+    assert_unreadable(&[
+        r#"rg.exe '"--pre=x.exe"' pattern"#,
+        r#"rg.com '"--pre=x.exe"' pattern"#,
+        r#"& '.\rg.exe' '"--pre=x.exe"' pattern"#,
+        r#"fixture.exe 'say "hi"'"#,
+        r#"fixture.exe 'backslash\"--pre=x.exe"'"#,
+    ]);
+
+    // The surrounding quotes are PowerShell syntax, not embedded argv quotes.
+    let root = tempfile::tempdir().unwrap();
+    for shell in [WindowsShell::Pwsh, WindowsShell::Powershell] {
+        let actual = asks(r#"fixture.exe "plain value""#, root.path(), shell);
+        assert!(
+            matches!(actual.as_slice(), [ask] if !ask.unreadable),
+            "{actual:?}"
+        );
+    }
+}
+
+#[test]
 fn native_empty_arguments_and_argument_mode_changes_are_unreadable() {
     assert_unreadable(&[
         "git '' status --short",
+        "git.exe '' status --short",
         "argvcmd '' first second",
         "npm.cmd \"\" --version",
+        "git.exe --% status --short",
         "$PSNativeCommandArgumentPassing = 'Legacy'; git status",
         "$PSNativeCommandArgumentPassing = 'Legacy'; git '' status --short",
     ]);
