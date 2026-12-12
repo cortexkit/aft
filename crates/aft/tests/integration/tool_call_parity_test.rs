@@ -899,12 +899,25 @@ fn hashline_tool_call_partial_edit_displays_only_confirmed_diff() {
         writeln!(patch, "[{path}#{tag}]\nPUT 1:\n+new").unwrap();
     }
 
-    let permissions = fs::metadata(&locked).unwrap().permissions();
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
-    // Privileged runs can bypass directory mode bits and cannot exercise this failure.
-    if fs::File::create(locked.join("write-probe")).is_ok() {
-        fs::set_permissions(&locked, permissions).unwrap();
-        eprintln!("skipping read-only directory case: the process can still write to it");
+    let locked_file = locked.join("b.txt");
+    // A read-only directory blocks atomic replacement, but a writable file can
+    // still be rewritten in place. Block both paths to force a failed write.
+    let original_permissions = [(&locked_file, 0o444), (&locked, 0o555)].map(|(path, mode)| {
+        let permissions = fs::metadata(path).unwrap().permissions();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        (path, permissions)
+    });
+    // A privileged process can bypass mode bits and cannot exercise this failure.
+    if fs::File::create(locked.join("write-probe")).is_ok()
+        || fs::OpenOptions::new()
+            .write(true)
+            .open(&locked_file)
+            .is_ok()
+    {
+        for (path, permissions) in original_permissions {
+            fs::set_permissions(path, permissions).unwrap();
+        }
+        eprintln!("skipping read-only fixture: the process can still write to it");
         assert!(aft.shutdown().success());
         return;
     }
@@ -918,7 +931,9 @@ fn hashline_tool_call_partial_edit_displays_only_confirmed_diff() {
             "arguments": { "patch": patch }
         }),
     );
-    fs::set_permissions(&locked, permissions).unwrap();
+    for (path, permissions) in original_permissions {
+        fs::set_permissions(path, permissions).unwrap();
+    }
 
     assert_eq!(edit["success"], true, "{edit:#}");
     assert_eq!(edit["complete"], false, "{edit:#}");
