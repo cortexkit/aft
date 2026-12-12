@@ -858,8 +858,8 @@ class LightPREventGateTests(unittest.TestCase):
                     self.assertEqual(work[1], WINDOWS_UNIT_NATIVE_STATE_SETUP if platform == "windows" else NATIVE_STATE_SETUP)
                     self.assertEqual(work[2]["uses"], "./.github/actions/setup-bun")
                     self.assertEqual(work[3]["uses"], "actions/setup-node@v5")
-                    self.assertEqual(work[4], step)
-                    self.assertEqual(work[-1], step)
+                    setup = [{"uses": WINDOWS_PAGEFILE_ACTION}] if platform == "windows" else []
+                    self.assertEqual(work[4:], [*setup, step])
         action = workflow_gates.parse_workflow(str(root / ".github/actions/integration-shard/action.yml"))
         self.assertEqual(action["runs"]["using"], "composite")
         steps = action["runs"]["steps"]
@@ -1433,7 +1433,71 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
         self.assertEqual(gate["env"]["AFT_GATE_PHASES"], "watcher,conformance")
 
 
+WINDOWS_PAGEFILE_ACTION = "./.github/actions/windows-ci-pagefile"
+HOSTED_WINDOWS_LABEL = re.compile(r"\bwindows-(?:latest|\d+)(?:-[\w-]+)?\b")
+
+
+def uses_hosted_windows(job: dict) -> bool:
+    runner = job.get("runs-on", "")
+    if isinstance(runner, dict):
+        runner = runner.get("labels", "")
+    if "self-hosted" in runner:
+        return False
+    if HOSTED_WINDOWS_LABEL.search(str(runner)):
+        return True
+    matrix = (job.get("strategy") or {}).get("matrix") or {}
+    if not isinstance(matrix, dict):
+        return False
+    for axis in re.findall(r"\bmatrix\.(\w+)", str(runner)):
+        labels = [matrix.get(axis, []), *(row.get(axis, "") for row in matrix.get("include", []))]
+        if HOSTED_WINDOWS_LABEL.search(str(labels)):
+            return True
+    return False
+
+
+def step_uses_hosted_cargo(step: dict) -> bool:
+    for nested in expanded_steps([step]):
+        condition = nested.get("if") or ""
+        if "runner.environment == 'self-hosted'" in condition and "||" not in condition:
+            continue
+        if CARGO_STEP.search(nested.get("run") or ""):
+            return True
+        if (nested.get("uses") or "").startswith("Swatinem/rust-cache@"):
+            return True
+    return False
+
+
 class WindowsUnitWorkflowTests(unittest.TestCase):
+    def test_windows_pagefile_setup_precedes_cargo_in_every_hosted_workflow(self) -> None:
+        # Reusable workflows own their runner and steps; scanning them directly also
+        # covers jobs reached through Tests, the advisory workflow, and the nightly soak.
+        for path in sorted((REPO_ROOT / ".github/workflows").glob("*.y*ml")):
+            workflow = workflow_gates.parse_workflow(str(path))
+            for name, job in workflow["jobs"].items():
+                if not uses_hosted_windows(job):
+                    continue
+                steps = job.get("steps") or []
+                first_cargo = next((i for i, step in enumerate(steps) if step_uses_hosted_cargo(step)), None)
+                if first_cargo is None:
+                    continue
+                with self.subTest(workflow=path.name, job=name):
+                    calls = [i for i, step in enumerate(steps) if step.get("uses") == WINDOWS_PAGEFILE_ACTION]
+                    self.assertEqual(len(calls), 1, "expected one shared Windows pagefile setup step")
+                    pagefile = calls[0]
+                    self.assertLess(pagefile, first_cargo, "configure the pagefile before Cargo")
+                    self.assertIn(steps[pagefile].get("if"), (None, "runner.os == 'Windows'"))
+                    self.assertNotIn("continue-on-error", steps[pagefile])
+
+    def test_windows_pagefile_setup_is_restricted_to_disposable_windows_runners(self) -> None:
+        path = REPO_ROOT / WINDOWS_PAGEFILE_ACTION.removeprefix("./") / "action.yml"
+        runs = workflow_gates.parse_workflow(str(path))["runs"]
+        self.assertEqual(runs["using"], "composite")
+        steps = runs["steps"]
+        self.assertEqual(len(steps), 1)
+        self.assertEqual(steps[0]["if"], "runner.os == 'Windows' && runner.environment == 'github-hosted'")
+        self.assertEqual(steps[0]["shell"], "pwsh")
+        self.assertNotIn("continue-on-error", steps[0])
+
     def test_windows_defender_tuning_is_shared_and_hosted_only(self) -> None:
         root = Path(__file__).resolve().parents[2]
         path = root / ".github/actions/windows-ci-defender/action.yml"
