@@ -65,6 +65,7 @@ pub(super) fn written_paths(head: &str, words: &[&str]) -> Vec<FolderWord> {
         "gzip" | "gunzip" | "xz" | "unxz" | "lzma" | "unlzma" | "zstd" | "unzstd" | "bzip2"
         | "bunzip2" => compressor(head, words),
         "mktemp" | "gmktemp" => mktemp(words),
+        "flock" => flock(words),
         "awk" | "gawk" | "mawk" | "nawk" => super::awk::written_paths(words),
         "iconv" => write_options(
             &Spec {
@@ -798,3 +799,52 @@ fn mktemp(words: &[&str]) -> Vec<FolderWord> {
         .unwrap_or_default()
 }
 
+/// `flock FILE COMMAND…` opens FILE, creating it when it is missing, and
+/// leaves it open for the command, which can write it through
+/// `/dev/fd/N`. flock reads options only before FILE. `flock N` locks a
+/// descriptor the shell already opened.
+fn flock(words: &[&str]) -> Vec<FolderWord> {
+    let spec = Spec {
+        values: "wEc",
+        long_values: &[
+            "timeout",
+            "wait",
+            "conflict-exit-code",
+            "command",
+            "start",
+            "length",
+        ],
+        bundles: true,
+        abbreviate: true,
+        ..Spec::default()
+    };
+    let mut index = 0;
+    let file = loop {
+        let Some(raw) = words.get(index) else {
+            return Vec::new();
+        };
+        index += 1;
+        match read_word(&spec, raw) {
+            Found::End => match words.get(index) {
+                Some(file) => break *file,
+                None => return Vec::new(),
+            },
+            Found::SkipNext | Found::Next => index += 1,
+            Found::Attached(_) => {}
+            Found::Nothing => {
+                let option = decode_literal_word(raw)
+                    .is_some_and(|word| word.starts_with('-') && word != "-");
+                if !option {
+                    break *raw;
+                }
+            }
+        }
+    };
+    let descriptor = decode_literal_word(file)
+        .is_some_and(|text| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()));
+    if descriptor {
+        Vec::new()
+    } else {
+        vec![FolderWord::Raw(file.to_owned())]
+    }
+}

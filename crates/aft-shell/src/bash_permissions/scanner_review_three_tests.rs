@@ -122,3 +122,26 @@ fn gawk_in_place_editing_is_found_in_every_spelling() {
     assert_rows(&unknown, &scan, unknown_cwd);
 }
 
+/// flock creates its lock file when it is missing and hands it to the
+/// command, which can write it through `/dev/fd/N`. A descriptor number
+/// locks a file the shell already opened.
+#[test]
+fn flock_reports_its_lock_file_as_written() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let rows = [
+        ("command", "flock /usr/x -c 'echo pwned > /dev/fd/3'"),
+        ("argv", "flock /usr/x sh -c 'echo pwned > /dev/fd/3'"),
+        ("create", "flock /usr/newfile true"),
+        ("options", "flock -n -w 5 /usr/x true"),
+        ("long-value", "flock --timeout 5 /usr/x true"),
+        ("dashes", "flock -- /usr/x true"),
+    ];
+    assert_rows(&rows, &scan, writes_usr);
+    let inside = [
+        ("descriptor", "flock 9"),
+        ("descriptor-option", "flock -n 9"),
+        ("inside", "flock lock make"),
+    ];
+    assert_rows(&inside, &scan, reads_inside);
+}
