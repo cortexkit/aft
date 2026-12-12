@@ -135,6 +135,7 @@ const LEGACY_ALIASES: &[(&str, &[&str])] = &[
 // Microsoft.PowerShell.PSResourceGet.psd1 (pwsh 7.4+). `icim` is already in
 // WIN7_ALIASES. DISM.psd1 also exports Apply-WindowsUnattend, whose verb is not
 // in PowerShell's approved-verb list and therefore needs an explicit entry.
+// Keep bare names unreadable: a shipped alias may shadow a same-named native program.
 const SHIPPED_MODULE_COMMANDS: &[(&str, &[&str])] = &[
     ("Get-CimInstance", &["gcim"]),
     ("Set-CimInstance", &["scim"]),
@@ -153,12 +154,13 @@ const SHIPPED_MODULE_COMMANDS: &[(&str, &[&str])] = &[
     ("Set-Clipboard", &["scb"]),
     ("Set-TimeZone", &["stz"]),
     ("Format-Hex", &["fhx"]),
+    ("ConvertFrom-String", &["cfs"]),
     ("Install-Module", &["inmo"]),
     ("Find-Module", &["fimo"]),
     ("Update-Module", &["upmo"]),
     ("Publish-Module", &["pumo"]),
     ("Find-PSResource", &["fdres"]),
-    ("Get-PSResource", &["gres"]),
+    ("Get-InstalledPSResource", &["Get-PSResource", "gres"]),
     ("Install-PSResource", &["isres"]),
     ("Publish-PSResource", &["pbres"]),
     ("Save-PSResource", &["svres"]),

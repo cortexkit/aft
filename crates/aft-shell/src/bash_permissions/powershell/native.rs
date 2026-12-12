@@ -48,12 +48,16 @@ pub(super) fn unreadable(command: &Command) -> bool {
 /// PowerShell ends an unquoted `-name.rest`, `-name[0]` or `-name,value`
 /// native parameter after `-name` (pwsh 7.5.2 passes `-Dmaven.test=true` as
 /// `-Dmaven` and `.test=true`), so the argv in the pattern would be wrong.
+/// En dash, em dash and horizontal bar are parameter prefixes too, and the
+/// character after any prefix can be a Unicode letter.
 fn splits_parameter_token(raw: &str) -> bool {
     let mut chars = raw.chars();
-    chars.next() == Some('-')
+    chars
+        .next()
+        .is_some_and(|dash| matches!(dash, '-' | '\u{2013}' | '\u{2014}' | '\u{2015}'))
         && chars
             .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, '_' | '?'))
+            .is_some_and(|c| c.is_alphabetic() || matches!(c, '_' | '?'))
         && raw
             .split(':')
             .next()
