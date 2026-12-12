@@ -1679,6 +1679,7 @@ pub enum WorkerSearchTool {
 #[derive(Clone, Copy)]
 enum ReadPathPurpose {
     File,
+    OutlineFile,
     Search(WorkerSearchTool),
     IndexMember(WorkerSearchTool),
     Revision,
@@ -8513,21 +8514,6 @@ impl AppContext {
         Ok((resolved, identity))
     }
 
-    /// Validate a read path. Saved tool results, registered bash output and a task's
-    /// recorded scratch directory may live outside the project root; their owning
-    /// session may read them without an additional permission request. Mutating
-    /// tools deliberately use
-    /// [`AppContext::validate_path`] or [`AppContext::validate_write_location`]
-    /// and never receive this exception.
-    pub fn validate_read_path(
-        &self,
-        req_id: &str,
-        session_id: &str,
-        path: &Path,
-    ) -> Result<std::path::PathBuf, crate::protocol::Response> {
-        self.validate_read_path_with_approval(req_id, session_id, path, ReadPathPurpose::File, true)
-    }
-
     /// Keep the live path policy check when reading at a Git ref, without requiring
     /// the file to exist in today's checkout.
     pub fn validate_revision_read_path(
@@ -8666,6 +8652,11 @@ impl AppContext {
             // is what gets checked, and the handler must read the same one
             // rather than resolve the spelling against the daemon's cwd.
             let rooted = self.resolve_relative_path(path);
+            if let Some(session) = artifact_session_id {
+                if matches!(purpose, ReadPathPurpose::OutlineFile) {
+                    return self.validate_unrestricted_outline_path(req_id, path, rooted, session);
+                }
+            }
             // Scratch readers use the canonical spelling checked by policy so
             // aliases such as /tmp on macOS cannot evade the opened-handle fence.
             if let Some(session) = artifact_session_id {
@@ -9147,7 +9138,11 @@ impl AppContext {
         if operation == AccessOperation::Read {
             policy_load_probe::read_path(req_id);
         }
-        let (identity, links) = path_access::checked_access_paths(
+        let path_access::CheckedAccessPaths {
+            identity,
+            links,
+            canonical_read,
+        } = path_access::checked_access_paths(
             req_id,
             original,
             resolved,
@@ -9178,15 +9173,12 @@ impl AppContext {
         }
         let owned_artifact = artifact_session.is_some_and(|session| {
             owned_tool_output
-                || self
-                    .bash_background
-                    .is_session_owned_artifact_path(session, &identity)
-                || self
-                    .bash_background
-                    .is_session_owned_scratch_path(session, &identity)
-                || self
-                    .bash_background
-                    .is_readable_task_path(session, &identity)
+                || self.owns_checked_read_artifact(
+                    session,
+                    &identity,
+                    canonical_read.as_deref(),
+                    purpose,
+                )
         });
         if self.output_files.result_path_for_policy(self, &identity)
             && (operation != AccessOperation::Read || !owned_tool_output)

@@ -18,6 +18,16 @@ impl BgTaskRegistry {
         let Ok(requested) = fs::canonicalize(path) else {
             return false;
         };
+        self.is_session_owned_artifact_at_resolved_path(session_id, &requested)
+    }
+
+    /// Check an already canonical path. Recheck a positive match before using it to grant access.
+    #[doc(hidden)]
+    pub fn is_session_owned_artifact_at_resolved_path(
+        &self,
+        session_id: &str,
+        requested: &Path,
+    ) -> bool {
         let registered = self.inner.tasks.lock().is_ok_and(|tasks| {
             tasks.values().any(|task| {
                 task.session_id == session_id
@@ -35,7 +45,7 @@ impl BgTaskRegistry {
         if registered {
             return requested.is_file();
         }
-        self.persisted_artifact_owner(session_id, &requested)
+        self.persisted_artifact_owner(session_id, requested)
             .is_some()
     }
 
