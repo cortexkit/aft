@@ -96,3 +96,45 @@ fn long_structured_output_keeps_head_and_tail_and_names_a_readable_full_file() {
 
     assert!(aft.shutdown().success());
 }
+
+#[test]
+fn structured_status_reuses_the_combined_file_instead_of_rewriting_it() {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut aft = AftProcess::spawn();
+    let response = run(
+        &mut aft,
+        "first",
+        "head -c 1100000 /dev/zero | tr '\\0' a; printf E >&2",
+        true,
+    );
+    assert_eq!(response["success"], true, "{response:?}");
+    let path = response["structured_output"]["full_output_path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Keep the first file open: a file written again could not reuse its inode.
+    let held = std::fs::File::open(&path).unwrap();
+    let task_id = response["task_id"].as_str().unwrap();
+
+    for attempt in 0..2 {
+        let status = aft.send(
+            &serde_json::json!({
+                "id": format!("again-{attempt}"),
+                "method": "bash_status",
+                "params": {"task_id": task_id, "structured_output": true}
+            })
+            .to_string(),
+        );
+        assert_eq!(
+            status["structured_output"]["full_output_path"],
+            path.as_str(),
+            "{status:?}"
+        );
+        let current = std::fs::metadata(&path).unwrap();
+        assert_eq!(current.ino(), held.metadata().unwrap().ino());
+        assert_eq!(current.len(), 1_100_000 + 1 + 1);
+    }
+
+    assert!(aft.shutdown().success());
+}

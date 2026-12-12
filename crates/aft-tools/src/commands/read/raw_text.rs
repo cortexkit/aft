@@ -7,7 +7,9 @@
 
 use serde_json::Value;
 
-use super::{read_window, Path, RawRequest, Response, MAX_BYTES};
+use super::{
+    read_window, scan_budget_note, Path, RawRequest, Response, MAX_BYTES, MAX_FILE_READ_BYTES,
+};
 
 const CHUNK_BYTES: usize = 16 * 1024;
 /// Existing read wording, used when the first selected line alone is larger
@@ -19,13 +21,12 @@ const SIZE_CUT_NOTE: &str =
 /// Directory listings, binary files, media and failed reads are left as they
 /// are, and so is any read whose file cannot be read again.
 pub(super) fn attach(req: &RawRequest, path: &Path, response: &mut Response) {
-    attach_with(req, response, |start, last_requested, count_all| {
+    attach_with(req, response, |start, last_requested| {
         let mut reader = crate::bounded_io::reader(path, None)?;
         select_lines(
             |buffer| reader.chunk(buffer, CHUNK_BYTES),
             start,
             last_requested,
-            count_all,
         )
     });
 }
@@ -33,7 +34,7 @@ pub(super) fn attach(req: &RawRequest, path: &Path, response: &mut Response) {
 /// [`attach`] for a read answered from bytes already in memory, such as a
 /// task's output file.
 pub(super) fn attach_bytes(req: &RawRequest, bytes: &[u8], response: &mut Response) {
-    attach_with(req, response, |start, last_requested, count_all| {
+    attach_with(req, response, |start, last_requested| {
         let mut chunks = bytes.chunks(CHUNK_BYTES);
         select_lines(
             |mut buffer| {
@@ -43,7 +44,6 @@ pub(super) fn attach_bytes(req: &RawRequest, bytes: &[u8], response: &mut Respon
             },
             start,
             last_requested,
-            count_all,
         )
     });
 }
@@ -51,7 +51,7 @@ pub(super) fn attach_bytes(req: &RawRequest, bytes: &[u8], response: &mut Respon
 fn attach_with(
     req: &RawRequest,
     response: &mut Response,
-    select: impl FnOnce(usize, usize, bool) -> std::io::Result<Selection>,
+    select: impl FnOnce(usize, usize) -> std::io::Result<Selection>,
 ) {
     if req.params.get("raw_text").and_then(Value::as_bool) != Some(true)
         || req.params.get("_hashline_bash_read_kind").is_some()
@@ -64,6 +64,8 @@ fn attach_with(
         || data.get("binary").and_then(Value::as_bool) == Some(true)
         || data.get("attachments").is_some()
         || data.get("entries").is_some()
+        // The read already hit its scan ceiling; scanning again would too.
+        || data.get("scan_gap").is_some_and(|gap| !gap.is_null())
     {
         return;
     }
@@ -83,7 +85,7 @@ fn attach_with(
             .saturating_add(window.limit as usize)
             .saturating_sub(1)
     });
-    let Ok(selection) = select(start, last_requested, known_total.is_none()) else {
+    let Ok(selection) = select(start, last_requested) else {
         return;
     };
     let text = render(
@@ -105,31 +107,35 @@ struct Selection {
     last_line: usize,
     /// The first selected line alone exceeded the budget and was cut.
     cut_line: bool,
-    /// Lines the file holds, when the scan reached its end.
+    /// Lines the file holds, when the scan reached its end inside the window.
     total_lines: Option<usize>,
+    /// The last line the scan looked at.
+    examined_lines: usize,
+    /// Bytes read from the start of the file to where the scan stopped.
+    scanned_bytes: usize,
 }
 
 /// Read whole lines `start..=last_requested` within the byte budget from the
-/// chunks `next_chunk` returns (an empty chunk ends the input). When
-/// `count_all` is set, keep counting lines to the end after the selection
-/// stops, so the continuation note can name the file's length.
+/// chunks `next_chunk` returns (an empty chunk ends the input). The scan stops
+/// at the end of the window or of the budget, never later, and gives up past
+/// the reader's input ceiling.
 fn select_lines(
     mut next_chunk: impl FnMut(Vec<u8>) -> std::io::Result<Vec<u8>>,
     start: usize,
     last_requested: usize,
-    count_all: bool,
 ) -> std::io::Result<Selection> {
     let mut selection = Selection {
         bytes: Vec::new(),
         last_line: start.saturating_sub(1),
         cut_line: false,
         total_lines: None,
+        examined_lines: 0,
+        scanned_bytes: 0,
     };
     // 1-based number of the line the next byte belongs to.
     let mut line = 1usize;
     let mut line_bytes: Vec<u8> = Vec::new();
     let mut line_has_bytes = false;
-    let mut collecting = true;
     let mut buffer = Vec::new();
     loop {
         buffer = next_chunk(buffer)?;
@@ -143,31 +149,37 @@ fn select_lines(
             let (part, tail) = rest.split_at(end);
             rest = tail;
             line_has_bytes = true;
-            if collecting && line >= start && line <= last_requested {
-                // Hold at most one byte past the budget: enough to know the
-                // line does not fit without buffering an arbitrarily long one.
-                let room = (MAX_BYTES + 1).saturating_sub(line_bytes.len());
-                line_bytes.extend_from_slice(&part[..part.len().min(room)]);
+            selection.scanned_bytes += part.len();
+            if selection.scanned_bytes as u64 > MAX_FILE_READ_BYTES {
+                return Err(std::io::Error::other(
+                    "raw text scan passed the read ceiling",
+                ));
+            }
+            if line >= start {
+                line_bytes.extend_from_slice(part);
+                // A line longer than the whole budget cannot fit; decide now
+                // rather than read the rest of it.
+                if newline.is_some() || line_bytes.len() > MAX_BYTES {
+                    selection.examined_lines = line;
+                    if !take_line(&mut selection, &mut line_bytes, line) {
+                        return Ok(selection);
+                    }
+                }
             }
             if newline.is_none() {
                 continue;
             }
-            if collecting && line >= start && line <= last_requested {
-                collecting = take_line(&mut selection, &mut line_bytes, line);
-            }
             line += 1;
             line_has_bytes = false;
-            if collecting && line > last_requested {
-                collecting = false;
-            }
-            if !collecting && !count_all {
+            if line > last_requested {
                 return Ok(selection);
             }
         }
     }
     // A final line without a newline still counts as a line.
     if line_has_bytes {
-        if collecting && line >= start && line <= last_requested {
+        if line >= start {
+            selection.examined_lines = line;
             take_line(&mut selection, &mut line_bytes, line);
         }
         line += 1;
@@ -211,10 +223,21 @@ fn render(
         text.push_str(SIZE_CUT_NOTE);
         return text;
     }
+    let last = selection.last_line;
     let Some(total) = known_total.or(selection.total_lines) else {
+        // More lines follow the window and were not counted. When the budget
+        // stopped the selection inside the window, end with the note the
+        // ranged reader writes when its own budget stops it.
+        if last < last_requested && last >= start {
+            text.push('\n');
+            text.push_str(&scan_budget_note(
+                last + 1 - start,
+                selection.examined_lines,
+                selection.scanned_bytes,
+            ));
+        }
         return text;
     };
-    let last = selection.last_line;
     let stopped_early = last < last_requested.min(total);
     let file_continues = !has_explicit_range && last < total;
     if (stopped_early || file_continues) && last >= start {
@@ -243,11 +266,101 @@ mod tests {
         }
     }
 
+    /// Raw text for a read whose reply names the file's length, as the
+    /// whole-file and default-window readers' replies do.
     fn rendered(path: &Path, extra: Value) -> Option<String> {
         let req = request(extra);
-        let mut response = Response::success("raw", serde_json::json!({"content": "1: x\n"}));
+        let total = super::super::unranged::count_lines(&std::fs::read(path).unwrap());
+        let mut response = Response::success(
+            "raw",
+            serde_json::json!({"content": "1: x\n", "total_lines": total}),
+        );
         attach(&req, path, &mut response);
         response.data["raw_text"].as_str().map(str::to_owned)
+    }
+
+    fn read_command(file: &Path, extra: Value) -> Response {
+        let ctx = crate::test_context(
+            crate::context::default_language_provider_factory(),
+            crate::config::Config {
+                project_root: Some(file.parent().unwrap().to_path_buf()),
+                ..Default::default()
+            },
+        );
+        let mut req = request(extra);
+        req.params["file"] = Value::String(file.to_string_lossy().into_owned());
+        super::super::handle_read(&req, &ctx)
+    }
+
+    #[test]
+    fn ranged_raw_text_with_an_unknown_total_ends_with_the_model_reads_budget_note() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("log.txt");
+        let line = "y".repeat(99);
+        std::fs::write(&file, format!("{line}\n").repeat(3_000)).unwrap();
+        let response = read_command(
+            &file,
+            serde_json::json!({"start_line": 1, "end_line": 2000}),
+        );
+        assert!(response.success, "{response:?}");
+        // More lines follow the range, so the reply does not count them.
+        assert!(response.data.get("total_lines").is_none(), "{response:?}");
+        let content = response.data["content"].as_str().unwrap();
+        let raw = response.data["raw_text"].as_str().unwrap();
+        assert!(raw.starts_with(&format!("{line}\n")));
+        // Both texts end with a line from the same template, each with its own counts.
+        let shown = MAX_BYTES / 100;
+        let note = scan_budget_note(shown, shown + 1, (shown + 1) * 100);
+        assert!(
+            raw.ends_with(&format!("{line}\n\n{note}")),
+            "{}",
+            &raw[raw.len() - 300..]
+        );
+        let model_note = content.lines().last().unwrap();
+        let template = |text: &str| {
+            text.split(|c: char| c.is_ascii_digit())
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(template(model_note), template(note.trim_end()));
+    }
+
+    #[test]
+    fn raw_text_never_reads_past_the_selected_window() {
+        // An endless source: reading it to the end would never finish.
+        let mut chunks = 0usize;
+        let selection = select_lines(
+            |mut buffer| {
+                chunks += 1;
+                assert!(chunks < 64, "the scan kept reading past the window");
+                buffer.clear();
+                buffer.extend_from_slice(&b"0123456789\n".repeat(CHUNK_BYTES / 11));
+                Ok(buffer)
+            },
+            1,
+            1,
+        )
+        .unwrap();
+        assert_eq!(selection.bytes, b"0123456789\n");
+        assert_eq!(chunks, 1);
+        assert_eq!(selection.total_lines, None);
+
+        // A budget stop inside a long window stops just as early.
+        let mut chunks = 0usize;
+        let selection = select_lines(
+            |mut buffer| {
+                chunks += 1;
+                assert!(chunks < 64, "the scan kept reading past the budget");
+                buffer.clear();
+                buffer.extend_from_slice(&b"0123456789\n".repeat(CHUNK_BYTES / 11));
+                Ok(buffer)
+            },
+            1,
+            usize::MAX,
+        )
+        .unwrap();
+        assert!(selection.bytes.len() <= MAX_BYTES);
+        assert!(chunks <= MAX_BYTES / CHUNK_BYTES + 2, "{chunks} chunks");
     }
 
     #[test]

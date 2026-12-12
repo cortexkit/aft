@@ -57,14 +57,19 @@ impl BgBuffer {
     ///
     /// `dropped_prefix_bytes` is how much of the saved output the disk cap has
     /// already removed; a cut output then names that instead of a file, since
-    /// no file still holds all of it. `create_combined` opens the file that
-    /// joins both streams when each of them has output; it returns `None`
-    /// when the task has nowhere to keep one.
+    /// no file still holds all of it. `combined` provides the file that joins
+    /// both streams when each of them has output: it is called with the
+    /// joined length and a writer that copies the joined bytes into a file,
+    /// and returns the file's path, or `None` when the task has nowhere to
+    /// keep one.
     pub(crate) fn structured_output(
         &self,
         max_bytes: usize,
         dropped_prefix_bytes: u64,
-        create_combined: impl FnOnce() -> io::Result<Option<(File, PathBuf)>>,
+        combined: impl FnOnce(
+            u64,
+            &mut dyn FnMut(&mut File) -> io::Result<()>,
+        ) -> io::Result<Option<PathBuf>>,
     ) -> io::Result<StructuredOutput> {
         let mut segments = self.output_segments()?;
         let total: u64 = segments.iter().map(Segment::len).sum();
@@ -111,11 +116,8 @@ impl BgBuffer {
             result.full_output_path = Some(only.path().display().to_string());
             return Ok(result);
         }
-        match create_combined().and_then(|created| {
-            created
-                .map(|(file, path)| write_combined(&mut segments, file).map(|()| path))
-                .transpose()
-        }) {
+        let mut copy = |file: &mut File| write_combined(&mut segments, file);
+        match combined(total, &mut copy) {
             Ok(Some(path)) => result.full_output_path = Some(path.display().to_string()),
             Ok(None) => {}
             Err(error) => result.full_output_error = Some(error.to_string()),
@@ -169,7 +171,7 @@ fn read_logical(segments: &mut [Segment<'_>], start: u64, len: u64) -> io::Resul
     Ok(bytes)
 }
 
-fn write_combined(segments: &mut [Segment<'_>], mut file: File) -> io::Result<()> {
+fn write_combined(segments: &mut [Segment<'_>], file: &mut File) -> io::Result<()> {
     for segment in segments.iter_mut() {
         let len = segment.len();
         let mut at = 0;
@@ -228,7 +230,10 @@ mod tests {
         BgBuffer::new(out, err)
     }
 
-    fn no_combined() -> io::Result<Option<(File, PathBuf)>> {
+    fn no_combined(
+        _: u64,
+        _: &mut dyn FnMut(&mut File) -> io::Result<()>,
+    ) -> io::Result<Option<PathBuf>> {
         panic!("a combined file is only needed when both streams fill a cut output")
     }
 
@@ -280,8 +285,10 @@ mod tests {
             "o".repeat(80).as_bytes(),
             "e".repeat(80).as_bytes(),
         )
-        .structured_output(100, 0, move || {
-            Ok(Some((File::create(&target)?, target.clone())))
+        .structured_output(100, 0, move |expected_len, copy| {
+            assert_eq!(expected_len, 161);
+            copy(&mut File::create(&target)?)?;
+            Ok(Some(target.clone()))
         })
         .unwrap();
         assert!(result.truncated);
@@ -307,7 +314,7 @@ mod tests {
             "e".repeat(80).as_bytes(),
         );
         let result = both
-            .structured_output(100, 0, || Err(io::Error::other("disk full")))
+            .structured_output(100, 0, |_, _| Err(io::Error::other("disk full")))
             .unwrap();
         assert_eq!(result.full_output_error.as_deref(), Some("disk full"));
         assert_eq!(result.full_output_path, None);
