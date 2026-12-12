@@ -1349,26 +1349,66 @@ pub fn capture_taggable_source_with_options(
         });
     }
 
+    Ok(capture_text_bytes(
+        store,
+        canonical_path,
+        requested_path,
+        selection,
+        options,
+        bytes,
+        write_eligible,
+    ))
+}
+
+/// Publish Hashline tags for text obtained from a GitHub read, without opening a file.
+pub fn capture_github_comment(
+    store: &mut SnapshotStore,
+    comment_key: &Path,
+    requested_path: &str,
+    selection: ReadSelection,
+    options: RenderOptions,
+    body: &str,
+) -> ReadPublication {
+    capture_text_bytes(
+        store,
+        comment_key,
+        requested_path.to_owned(),
+        selection,
+        options,
+        body.as_bytes(),
+        true,
+    )
+}
+
+fn capture_text_bytes(
+    store: &mut SnapshotStore,
+    canonical_path: &Path,
+    requested_path: String,
+    selection: ReadSelection,
+    options: RenderOptions,
+    bytes: &[u8],
+    write_eligible: bool,
+) -> ReadPublication {
     let source_snapshot = scan_bytes_with_request(bytes, selection.scan_request())
         .snapshot
         .expect("in-memory scans always observe EOF");
     let selected = selection.selected_lines(source_snapshot.total_lines);
     if !write_eligible {
         let tagless_snapshot = snapshot_for_lines(&source_snapshot, &selected);
-        return Ok(ReadPublication::Tagless {
+        return ReadPublication::Tagless {
             rendering: render_tagless_snapshot_with_options(
                 &tagless_snapshot,
                 requested_path,
                 options,
             ),
             reason: UntaggableReason::ReadOnly,
-        });
+        };
     }
     if selection.is_explicitly_empty()
         || (selected.is_empty() && !matches!(selection, ReadSelection::WholeFile))
     {
         let tagless_snapshot = snapshot_for_lines(&source_snapshot, &selected);
-        return Ok(ReadPublication::Tagless {
+        return ReadPublication::Tagless {
             rendering: render_tagless_snapshot_with_options(
                 &tagless_snapshot,
                 requested_path.clone(),
@@ -1379,7 +1419,7 @@ pub fn capture_taggable_source_with_options(
             } else {
                 UntaggableReason::BeyondEof
             },
-        });
+        };
     }
 
     let selected_snapshot = snapshot_for_lines(&source_snapshot, &selected);
@@ -1393,7 +1433,7 @@ pub fn capture_taggable_source_with_options(
         limit,
     } = outcome.status
     {
-        return Ok(ReadPublication::Tagless {
+        return ReadPublication::Tagless {
             rendering: render_tagless_snapshot_with_options(
                 &selected_snapshot,
                 requested_path,
@@ -1403,7 +1443,7 @@ pub fn capture_taggable_source_with_options(
                 bytes: retained_bytes as u64,
                 limit: limit as u64,
             },
-        });
+        };
     }
     // Keep the elision notice from the pre-publication render.  The published
     // snapshot intentionally contains only rendered rows, so rendering it a
@@ -1412,10 +1452,10 @@ pub fn capture_taggable_source_with_options(
     let published_snapshot = outcome
         .snapshot
         .expect("a non-oversize publication exposes its accepted snapshot");
-    Ok(ReadPublication::Tagged {
+    ReadPublication::Tagged {
         snapshot: published_snapshot,
         rendering: candidate_rendering,
-    })
+    }
 }
 
 /// Apply the same capture rules to an accepted cat/head/tail rewrite. The
@@ -1671,6 +1711,13 @@ where
 }
 
 fn canonical_key(path: &Path) -> PathBuf {
+    // Comment keys identify a remote object, even if a matching spelling exists on disk.
+    if path
+        .to_str()
+        .is_some_and(aft_base::github_address::is_github_resource_path)
+    {
+        return path.to_path_buf();
+    }
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 

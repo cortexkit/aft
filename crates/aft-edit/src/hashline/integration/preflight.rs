@@ -169,6 +169,9 @@ fn summarize_patch(
 }
 
 fn absolutize(project_root: Option<&Path>, requested: &str) -> String {
+    if aft_base::github_address::is_github_resource_path(requested) {
+        return requested.to_owned();
+    }
     let path = PathBuf::from(requested);
     if path.is_absolute() {
         return path.to_string_lossy().into_owned();
@@ -180,6 +183,9 @@ fn absolutize(project_root: Option<&Path>, requested: &str) -> String {
 }
 
 fn relativize(project_root: Option<&Path>, requested: &str) -> String {
+    if aft_base::github_address::is_github_resource_path(requested) {
+        return requested.to_owned();
+    }
     let path = PathBuf::from(requested);
     if let Some(root) = project_root {
         if path.is_absolute() {

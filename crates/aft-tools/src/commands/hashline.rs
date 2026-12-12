@@ -6,18 +6,24 @@ use serde_json::Value;
 
 use crate::context::AppContext;
 use crate::harness::Harness;
+use crate::hashline::apply::{plan_apply, SectionPlanInput};
 use crate::hashline::integration::{
     display_files_from_envelope, effective_for_capture, hashline_preflight_from_args,
-    render_mutation_response, render_rejection_response, MutationRenderInput, TransportKind,
+    render_mutation_response, render_rejection_response, BindingGuard, MutationRenderInput,
+    TransportKind,
 };
 use crate::hashline::syntax::{
     parse_hashline_patch, resolve_patch_sections_with_error as resolve_patch_sections, Baseline,
-    HashlineRejection, Operation,
+    HashlineRejection, Operation, Patch,
 };
 use crate::hashline::transaction::{
     run_transaction, ExecuteContext, MvDestinationInput, TransactionSectionInput,
 };
 use crate::protocol::{RawRequest, Response};
+
+use super::github_comments::{is_github_resource_path, load_comment_edit_target};
+
+const COMMENT_PATCH_SCOPE: &str = "edit: A patch on a GitHub comment can change only that one comment, and only with PUT and CUT. Put other files in a separate edit.";
 
 struct OwnedMvDestination {
     canonical_path: PathBuf,
@@ -95,6 +101,15 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
             return rejection_response(req, &rejection, ctx);
         }
     };
+
+    if let Some(address) = patch
+        .sections
+        .iter()
+        .map(|section| section.header.requested_path.as_str())
+        .find(|path| is_github_resource_path(path))
+    {
+        return handle_comment_patch(req, ctx, &guard, &patch, address);
+    }
 
     let result = guard.with_binding_mut(|binding| -> Result<_, EditFailure> {
         let resolved = resolve_patch_sections(binding.snapshots_mut(), &patch, |requested| {
@@ -239,7 +254,71 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
     }
 }
 
-fn effective_binding(
+fn handle_comment_patch(
+    req: &RawRequest,
+    ctx: &AppContext,
+    guard: &BindingGuard,
+    patch: &Patch,
+    address: &str,
+) -> Response {
+    if patch.sections.iter().any(|section| {
+        section.header.requested_path != address
+            || section
+                .operations
+                .iter()
+                .any(|op| !matches!(op, Operation::Put(_) | Operation::Cut(_)))
+    }) {
+        return Response::error(&req.id, "invalid_request", COMMENT_PATCH_SCOPE);
+    }
+    let target = match load_comment_edit_target(req, ctx, address) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let key = target.snapshot_key();
+    let baseline = Baseline::from_bytes(target.body.as_bytes());
+    let replacements = patch
+        .sections
+        .iter()
+        .map(|section| section.operations.len())
+        .sum();
+    guard.with_binding_mut(|binding| {
+        let plan = (|| -> Result<_, HashlineRejection> {
+            let resolved =
+                resolve_patch_sections(binding.snapshots_mut(), patch, |_| Ok(key.clone()))?;
+            let inputs = resolved
+                .iter()
+                .zip(&patch.sections)
+                .map(|(resolved, section)| SectionPlanInput {
+                    canonical_path: &key,
+                    requested_path: address,
+                    baseline: &baseline,
+                    snapshot: &resolved.snapshot,
+                    operations: &section.operations,
+                    resolved: &resolved.operations,
+                })
+                .collect::<Vec<_>>();
+            plan_apply(&inputs, binding.registers())
+        })();
+        let mut plan = match plan {
+            Ok(plan) => plan,
+            Err(error) => return rejection_response(req, &error, ctx),
+        };
+        let bytes = plan
+            .files
+            .pop()
+            .expect("one comment was planned")
+            .final_bytes;
+        let body = String::from_utf8(bytes).expect("GitHub body and patch text are UTF-8");
+        let applied = !crate::edit::wants_preview(&req.params) && target.body != body;
+        let response = target.send(req, ctx, address, body, replacements);
+        if response.success && applied {
+            binding.registers_mut().commit(plan.staged_registers);
+        }
+        response
+    })
+}
+
+pub(super) fn effective_binding(
     req: &RawRequest,
     ctx: &AppContext,
 ) -> Option<(crate::hashline::integration::BindingGuard, PathBuf)> {
