@@ -13,7 +13,12 @@ import type {
 import { Type } from "typebox";
 import type { AftConfig } from "../config.js";
 import { resetRecordedExtensionApi, setHarnessOverrideForTesting } from "../harness.js";
-import { OMP_TOOL_TIERS, type OmpToolTier, hashlinePatchPaths, ompCallTier } from "../omp-approval.js";
+import {
+  OMP_TOOL_TIERS,
+  type OmpToolTier,
+  hashlinePatchPaths,
+  ompCallTier,
+} from "../omp-approval.js";
 import {
   bindToolRegistrationFunnel,
   registerPiToolSurface,

@@ -85,10 +85,11 @@ with another operation in that section.
 MV destination/path
 ```
 
-`MV` moves the complete section file. The destination is one whitespace-free
-path; matching single or double quotes are optional. It may appear once per
-section and must come after any `PUT` or `CUT` operations. It also requires a
-whole-file tagged read of the source.
+`MV` moves the complete section file. The destination is one path; put a path
+with spaces in matching single or double quotes, for example
+`MV "Meeting notes.md"`. `MV` may appear once per section and must come after any
+`PUT` or `CUT` operations. It also requires a whole-file tagged read of the
+source.
 
 ## Example
 

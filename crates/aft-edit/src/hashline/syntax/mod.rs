@@ -772,14 +772,20 @@ fn parse_rem(remainder: &str, line: usize) -> Result<Operation, HashlineRejectio
 }
 
 fn parse_mv(remainder: &str, line: usize) -> Result<Operation, HashlineRejection> {
-    let destination = remainder.trim();
-    if destination.is_empty() || destination.split_whitespace().count() != 1 {
+    let destination = if let Some(quote @ ('"' | '\'')) = remainder.chars().next() {
+        remainder[1..].strip_suffix(quote)
+    } else {
+        (!remainder.contains(char::is_whitespace)).then_some(remainder)
+    };
+    let Some(destination) =
+        destination.filter(|path| !path.is_empty() && !path.contains(['"', '\'']))
+    else {
         return Err(HashlineRejection::parse(format!(
             "MV at line {line} requires exactly one destination path"
         )));
-    }
+    };
     Ok(Operation::Mv(MvOperation {
-        destination: unquote(destination).to_string(),
+        destination: destination.to_string(),
         line,
     }))
 }
@@ -861,18 +867,6 @@ fn parse_positive_usize(input: &str) -> Result<usize, HashlineRejection> {
         ));
     }
     Ok(value)
-}
-
-fn unquote(value: &str) -> &str {
-    value
-        .strip_prefix('"')
-        .and_then(|value| value.strip_suffix('"'))
-        .or_else(|| {
-            value
-                .strip_prefix('\'')
-                .and_then(|value| value.strip_suffix('\''))
-        })
-        .unwrap_or(value)
 }
 
 fn normalize_tag(tag: &str) -> Result<String, HashlineRejection> {
