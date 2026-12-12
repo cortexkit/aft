@@ -110,6 +110,7 @@ impl InspectDiagnosticBatches {
         sweep_deadline: Instant,
         rust_checks: Vec<InspectRustCheck>,
         include_unmatched: bool,
+        include_tests: bool,
     ) -> Result<(), JobOutcome> {
         let keys = expected_producers
             .iter()
@@ -129,6 +130,7 @@ impl InspectDiagnosticBatches {
             producer_wait_gaps,
             Some(sweep_deadline),
             rust_checks,
+            include_tests,
             Some(BatchFilter {
                 keys: &keys,
                 include_unmatched,

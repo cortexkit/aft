@@ -101,6 +101,10 @@ use document_change::reused_content_matches;
 pub use document_change::PostEditNotification;
 mod capacity;
 pub use capacity::InspectCapacity;
+mod file_admission;
+pub use file_admission::{
+    ensure_diagnostic_servers_for_file_unlocked, ensure_server_for_file_detailed_unlocked,
+};
 mod inspect_applicability;
 pub(super) use capacity::ServerCapacitySlot;
 pub use inspect_applicability::walk_inspect_area;
@@ -7972,54 +7976,6 @@ enum FileServerStart {
     Spawn(Box<PreparedSpawn>),
 }
 
-/// Start or join matching servers, releasing the manager mutex while waiting
-/// for the shared startup completion. Cold locked callers use the same worker.
-pub fn ensure_server_for_file_detailed_unlocked<G>(
-    lock: impl Fn() -> G,
-    file_path: &Path,
-    config: &Config,
-) -> EnsureServerOutcomes
-where
-    G: std::ops::DerefMut<Target = LspManager>,
-{
-    let mut outcomes = EnsureServerOutcomes::default();
-    for def in servers_for_file(file_path, config) {
-        let result = if let Some(key) = server_key_for_definition(&def, file_path, config) {
-            let (initial, signal) = {
-                let mut manager = lock();
-                let result = manager.start_server(&def, &key, file_path, config);
-                let signal = manager.starting.get(&key).map(|r| Arc::clone(&r.signal));
-                (result, signal)
-            };
-            if let (ServerAttemptResult::InProgress { .. }, Some(signal)) = (&initial, signal) {
-                wait_for_startup_outcome(
-                    &lock,
-                    &signal,
-                    Instant::now()
-                        + super::client::HANDSHAKE_REQUEST_TIMEOUT
-                        + INITIALIZE_EXIT_WAIT,
-                )
-                .unwrap_or(initial)
-            } else {
-                initial
-            }
-        } else {
-            ServerAttemptResult::NoRootMarker {
-                looked_for: def.root_markers.iter().map(|s| s.to_string()).collect(),
-            }
-        };
-        if let ServerAttemptResult::Ok { server_key } = &result {
-            outcomes.successful.push(server_key.clone());
-        }
-        outcomes.attempts.push(ServerAttempt {
-            server_id: def.kind.id_str().to_string(),
-            server_name: def.name.to_string(),
-            result,
-        });
-    }
-    outcomes
-}
-
 /// Start the servers for `file_path` without the manager lock (see
 /// [`ensure_server_for_file_detailed_unlocked`]), for a caller that then
 /// notifies or pulls under the lock. The path is canonicalized first, as the
@@ -8681,8 +8637,7 @@ fn walk_applicable_area_uncached(
     )
     .filter_entry(move |entry| {
         let name = entry.file_name().to_string_lossy();
-        !crate::lsp::roots::skip_in_server_walk(&name, entry.depth())
-            || (include_tests && crate::file_kind::is_test_support_dir_name(&name))
+        !crate::lsp::roots::skip_in_server_walk_with_tests(&name, entry.depth(), include_tests)
     })
     .build();
 

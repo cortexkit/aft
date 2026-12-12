@@ -292,6 +292,7 @@ pub fn run_diagnostics_category(
     producer_wait_gaps: &[(ServerKey, InspectProducerWaitGap)],
     sweep_deadline: Option<Instant>,
     rust_checks: Vec<InspectRustCheck>,
+    include_tests: bool,
 ) -> JobOutcome {
     match collect_diagnostics_category(
         ctx,
@@ -306,6 +307,7 @@ pub fn run_diagnostics_category(
         producer_wait_gaps,
         sweep_deadline,
         rust_checks,
+        include_tests,
         None,
     ) {
         Ok(batch) => batch.into_outcome(snapshot),
@@ -330,6 +332,7 @@ fn collect_diagnostics_category(
     producer_wait_gaps: &[(ServerKey, InspectProducerWaitGap)],
     sweep_deadline: Option<Instant>,
     rust_checks: Vec<InspectRustCheck>,
+    include_tests: bool,
     batch: Option<BatchFilter<'_>>,
 ) -> Result<CollectedBatch, JobOutcome> {
     let manager = ctx.lsp_manager();
@@ -347,7 +350,15 @@ fn collect_diagnostics_category(
     // notes or failures to this answer.
     let scoped = scope_was_provided.then(|| {
         let mut candidates = scope_candidates.map_or_else(
-            || scoped_coverage_candidates(snapshot, scope, &snapshot.config, sweep_deadline),
+            || {
+                scoped_coverage_candidates(
+                    snapshot,
+                    scope,
+                    &snapshot.config,
+                    sweep_deadline,
+                    include_tests,
+                )
+            },
             Clone::clone,
         );
         let scope_files = candidates.files.len();
@@ -586,7 +597,7 @@ fn collect_diagnostics_category(
         );
     }
     if scoped.is_none() && !collection.producer_failures_by_key.is_empty() {
-        collection.record_unscoped_failure_files(snapshot, scope, sweep_deadline);
+        collection.record_unscoped_failure_files(snapshot, scope, sweep_deadline, include_tests);
     }
     collection.not_applicable = not_applicable
         .iter()
@@ -720,7 +731,7 @@ fn collect_diagnostics_category(
         let scope_producers = scoped
             .as_ref()
             .map(|(_, keys, _)| keys.clone())
-            .unwrap_or_else(|| scope_producer_keys(snapshot, scope));
+            .unwrap_or_else(|| scope_producer_keys(snapshot, scope, include_tests));
         for key in expected_producers
             .iter()
             .chain(producer_failures.iter().map(|failure| &failure.server_key))
@@ -1244,8 +1255,15 @@ pub fn scoped_coverage_candidates(
     scope: &JobScope,
     config: &Config,
     deadline: Option<Instant>,
+    include_tests: bool,
 ) -> ScopedCoverageCandidates {
-    scoped_coverage_candidates_with_budget(snapshot, scope, config, ScopeWalkBudget::new(deadline))
+    scoped_coverage_candidates_with_budget(
+        snapshot,
+        scope,
+        config,
+        ScopeWalkBudget::new(deadline),
+        include_tests,
+    )
 }
 
 fn scoped_coverage_candidates_with_budget(
@@ -1253,6 +1271,7 @@ fn scoped_coverage_candidates_with_budget(
     scope: &JobScope,
     config: &Config,
     budget: ScopeWalkBudget,
+    include_tests: bool,
 ) -> ScopedCoverageCandidates {
     let roots = if scope.roots().is_empty() {
         vec![snapshot.project_root.clone()]
@@ -1290,9 +1309,10 @@ fn scoped_coverage_candidates_with_budget(
                 let depth = path
                     .strip_prefix(&walk_root)
                     .map_or(0, |path| path.components().count());
-                !crate::lsp::roots::skip_in_server_walk(
+                !crate::lsp::roots::skip_in_server_walk_with_tests(
                     &path.file_name().unwrap_or_default().to_string_lossy(),
                     depth,
+                    include_tests,
                 )
             },
             move || walk_budget.keep_walking(),
@@ -1314,8 +1334,12 @@ fn scoped_coverage_candidates_with_budget(
 
 /// The language servers that would analyze the files of a request scope.
 #[doc(hidden)]
-pub fn scope_producer_keys(snapshot: &InspectSnapshot, scope: &JobScope) -> HashSet<ServerKey> {
-    scoped_coverage_candidates(snapshot, scope, &snapshot.config, None)
+pub fn scope_producer_keys(
+    snapshot: &InspectSnapshot,
+    scope: &JobScope,
+    include_tests: bool,
+) -> HashSet<ServerKey> {
+    scoped_coverage_candidates(snapshot, scope, &snapshot.config, None, include_tests)
         .files
         .iter()
         .flat_map(|file| producer_keys_for_file(file, &snapshot.config, &snapshot.project_root))
@@ -1415,8 +1439,10 @@ impl DiagnosticsCollection {
         snapshot: &InspectSnapshot,
         scope: &JobScope,
         deadline: Option<Instant>,
+        include_tests: bool,
     ) {
-        let candidates = scoped_coverage_candidates(snapshot, scope, &snapshot.config, deadline);
+        let candidates =
+            scoped_coverage_candidates(snapshot, scope, &snapshot.config, deadline, include_tests);
         self.scope_walk_truncated |= !candidates.walk_complete;
         for file in candidates.files {
             for key in producer_keys_for_file(&file, &snapshot.config, &snapshot.project_root) {
@@ -2718,6 +2744,7 @@ mod payload_count_tests {
             &[],
             Some(Instant::now() + Duration::from_secs(10)),
             Vec::new(),
+            false,
         ) else {
             panic!("scoped diagnostics must return a payload")
         };
@@ -3332,6 +3359,7 @@ mod payload_count_tests {
                 &[],
                 None,
                 Vec::new(),
+                false,
             ) else {
                 panic!("missing producer must return a named gap")
             };
@@ -3538,6 +3566,7 @@ mod ignore_rule_candidate_tests {
             &JobScope::for_project(root.clone()),
             &snapshot.config,
             None,
+            false,
         );
         assert!(files.walk_complete);
         fixture::relative_set(&root, &files.files)
@@ -3574,6 +3603,7 @@ mod ignore_rule_candidate_tests {
             &scope,
             &snapshot.config,
             super::ScopeWalkBudget::with_entry_limit(None, 4),
+            false,
         );
         assert!(files.files.is_empty());
         let ctx = crate::inspect::test_support::DiagnosticsFixture::default();
@@ -3590,6 +3620,7 @@ mod ignore_rule_candidate_tests {
             &[],
             None,
             Vec::new(),
+            false,
         );
         let crate::inspect::job::JobOutcome::Fresh { payload } = outcome else {
             panic!("expected diagnostics payload");
@@ -3619,6 +3650,7 @@ mod ignore_rule_candidate_tests {
             &snapshot,
             &JobScope::for_project(root),
             Some(std::time::Instant::now()),
+            false,
         );
         assert!(collection.scope_walk_truncated);
         assert!(collection.producer_failure_files.is_empty());
@@ -3640,6 +3672,7 @@ mod ignore_rule_candidate_tests {
             &JobScope::for_project(root),
             &snapshot.config,
             Some(std::time::Instant::now()),
+            false,
         );
         assert!(files.files.is_empty());
         assert!(!files.walk_complete);
@@ -3671,6 +3704,7 @@ mod ignore_rule_candidate_tests {
                 &JobScope::from_roots(project_root.to_path_buf(), vec![root.clone()]),
                 &snapshot.config,
                 None,
+                false,
             );
             assert!(candidates.walk_complete);
             fixture::relative_set(&root, &candidates.files)

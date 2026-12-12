@@ -587,10 +587,17 @@ fn handle_inspect_payload(
     let scope_was_provided = scope_was_provided && !parsed_scope.roots.is_empty();
     let scope_roots = scope_was_provided.then_some(parsed_scope.roots.as_slice());
     let scope = parsed_scope.job;
+    let include_tests = include_inspect_tests(req);
     let scope_walk_deadline =
         request_deadline.map(|deadline| deadline.phase_deadline(INSPECT_PHASE_WAIT_CAP));
     let scope_candidates = scope_roots.map(|_| {
-        scoped_coverage_candidates(&snapshot, &scope, &snapshot.config, scope_walk_deadline)
+        scoped_coverage_candidates(
+            &snapshot,
+            &scope,
+            &snapshot.config,
+            scope_walk_deadline,
+            include_tests,
+        )
     });
     // File accounting describes the selected corpus, not a scanner's progress.
     // Blocking requests already captured this inventory for stat verification.
@@ -816,6 +823,7 @@ fn handle_inspect_payload(
                     producer_wait_gaps,
                     request_deadline.map(InspectRequestDeadline::diagnostics_deadline),
                     rust_checks.take().unwrap_or_default(),
+                    include_tests,
                 )
             })
         } else if category.is_tier2() {
@@ -983,7 +991,13 @@ fn handle_inspect_payload(
     // belong in an answer about Rust files.
     let runtime_notes = if scope_was_provided {
         scoped_runtime_notes(ctx, || {
-            scope_producer_keys(&snapshot, &scope, expected_producers, producer_failures)
+            scope_producer_keys(
+                &snapshot,
+                &scope,
+                expected_producers,
+                producer_failures,
+                include_tests,
+            )
         })
     } else {
         ctx.lsp().runtime_notes()
@@ -1129,9 +1143,14 @@ fn scope_producer_keys(
     scope: &JobScope,
     expected_producers: &[ServerKey],
     producer_failures: &[ApplicableServerFailure],
+    include_tests: bool,
 ) -> std::collections::HashSet<ServerKey> {
     if expected_producers.is_empty() && producer_failures.is_empty() {
-        return crate::inspect::diagnostics_category::scope_producer_keys(snapshot, scope);
+        return crate::inspect::diagnostics_category::scope_producer_keys(
+            snapshot,
+            scope,
+            include_tests,
+        );
     }
     expected_producers
         .iter()

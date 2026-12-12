@@ -27,6 +27,7 @@ pub(super) fn collect_inspect_lsp(
         })?;
     let scope_roots = scope.roots.as_slice();
     let diagnostics_requested = scope_roots.is_empty() || diagnostics_selected(req);
+    let include_tests = include_inspect_tests(req);
     let mut pending = applicability.server_keys.clone();
     let mut protected = pending.iter().cloned().collect();
     let mut previous_outcomes = ApplicableServerStartOutcomes::default();
@@ -84,6 +85,7 @@ pub(super) fn collect_inspect_lsp(
                     &scope.job,
                     &snapshot.config,
                     Some(deadline.work_at()),
+                    include_tests,
                 )
             });
             retained = Some((snapshot, candidates, InspectDiagnosticBatches::default()));
@@ -106,6 +108,7 @@ pub(super) fn collect_inspect_lsp(
             deadline.diagnostics_deadline(),
             std::mem::take(&mut prepared.rust_checks),
             !again,
+            include_tests,
         ) {
             return Ok((prepared, Some(outcome)));
         }

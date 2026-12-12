@@ -62,13 +62,28 @@ pub fn walk_inspect_area(
     )?;
     if !include_tests {
         let project_root = crate::path_identity::canonicalize_normalized(project_root);
-        let mut examples = HashMap::new();
-        for (path, keys) in &*walk.inspect_files.0 {
+        let is_test_tree = |path: &Path| {
             let relative = path
                 .strip_prefix(&project_root)
                 .unwrap_or(path)
                 .to_string_lossy();
-            if crate::inspect::job::is_test_tree_file(&relative) {
+            crate::inspect::job::is_test_tree_file(&relative)
+        };
+        // A scope naming a fixture file or a directory inside the fixture
+        // tree requests that code explicitly, even without includeTests.
+        let explicit_test_scopes = scope_roots
+            .into_iter()
+            .flatten()
+            .map(|path| crate::path_identity::canonicalize_normalized(path))
+            .filter(|path| is_test_tree(path))
+            .collect::<Vec<_>>();
+        let mut examples = HashMap::new();
+        for (path, keys) in &*walk.inspect_files.0 {
+            if is_test_tree(path)
+                && !explicit_test_scopes
+                    .iter()
+                    .any(|scope| path.starts_with(scope))
+            {
                 continue;
             }
             for key in keys {

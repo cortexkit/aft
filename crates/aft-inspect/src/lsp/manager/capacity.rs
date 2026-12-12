@@ -58,6 +58,15 @@ pub struct InspectCapacity<'a> {
     pub protected: &'a HashSet<ServerKey>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum AdmissionRequest<'a> {
+    Inspect(&'a InspectCapacity<'a>),
+    FileDiagnostics {
+        activity: &'a DiagnosticsActivityGuard,
+        protected: &'a HashSet<ServerKey>,
+    },
+}
+
 impl ServerCapacity {
     fn should_warn(&mut self, key: &ServerKey, now: Instant) -> bool {
         let recent = |at| now.saturating_duration_since(at) < CAPACITY_WARN_INTERVAL;
@@ -109,7 +118,7 @@ impl LspManager {
         file_path: &Path,
         config: &Config,
         wait_for_retiring: bool,
-        inspect: Option<&InspectCapacity<'_>>,
+        request: Option<AdmissionRequest<'_>>,
     ) -> FileServerStart {
         self.finish_rust_analyzer_promotion();
         self.publish_completed_starts();
@@ -134,7 +143,7 @@ impl LspManager {
                 .lsp_user_max_servers
                 .unwrap_or(config.lsp_max_servers),
             wait_for_retiring,
-            inspect,
+            request,
         ) {
             Ok(slot) => slot,
             Err(refusal) => {
@@ -183,28 +192,42 @@ impl LspManager {
 
     fn idle_client_for_admission(
         &self,
-        inspect: Option<&InspectCapacity<'_>>,
+        request: Option<AdmissionRequest<'_>>,
         same_manager: bool,
         active: usize,
     ) -> Option<(usize, Instant, ServerKey)> {
-        // The inspect requesting a slot owns one activity guard in this manager.
-        // Another active inspect or diagnostic request can be between LSP
-        // requests and still need the client, even with no pending response.
-        if active > usize::from(same_manager && inspect.is_some()) {
+        // Exclude only the requesting diagnostic activity in this manager.
+        // A different request can still need its server between LSP requests.
+        let owns_activity = same_manager
+            && request.is_some_and(|request| match request {
+                AdmissionRequest::Inspect(_) => true,
+                AdmissionRequest::FileDiagnostics { activity, .. } => {
+                    activity.belongs_to(&self.diagnostics_activity)
+                }
+            });
+        if active > usize::from(owns_activity) {
             return None;
         }
+        let protected = same_manager
+            .then(|| match request {
+                Some(AdmissionRequest::Inspect(pass)) => Some(pass.protected),
+                Some(AdmissionRequest::FileDiagnostics { protected, .. }) => Some(protected),
+                None => None,
+            })
+            .flatten();
+        let files = match request {
+            Some(AdmissionRequest::Inspect(pass)) => Some(pass.files),
+            _ => None,
+        };
         self.clients
             .iter()
             .filter(|(key, client)| {
                 !self.starting.contains_key(*key)
                     && !client.has_pending_requests()
-                    && inspect.is_none_or(|pass| !same_manager || !pass.protected.contains(*key))
+                    && protected.is_none_or(|keys| !keys.contains(*key))
             })
             .map(|(key, client)| {
-                let files = inspect
-                    .and_then(|pass| pass.files.get(key))
-                    .copied()
-                    .unwrap_or(0);
+                let files = files.and_then(|files| files.get(key)).copied().unwrap_or(0);
                 (files, client.last_used_at(), key.clone())
             })
             .min_by(retirement_order)
@@ -241,7 +264,7 @@ impl LspManager {
         max_servers: usize,
         process_limit: usize,
         wait_for_retiring: bool,
-        inspect: Option<&InspectCapacity<'_>>,
+        request: Option<AdmissionRequest<'_>>,
     ) -> Result<Arc<ServerCapacitySlot>, CapacityRefusal> {
         // A project's stricter budget applies only to that root, not its peers.
         self.retiring_capacity_slots
@@ -276,7 +299,7 @@ impl LspManager {
                 })
                 .flatten();
             if retiring.is_none() {
-                self.retire_client_for_admission(&capacity, local_full, inspect);
+                self.retire_client_for_admission(&capacity, local_full, request);
                 if wait_for_retiring {
                     retiring = self.retiring_capacity(
                         &capacity,
@@ -368,7 +391,7 @@ impl LspManager {
         &mut self,
         capacity: &ServerCapacity,
         local_full: bool,
-        inspect: Option<&InspectCapacity<'_>>,
+        request: Option<AdmissionRequest<'_>>,
     ) {
         // Don't start another shutdown while a language server is already shutting down.
         if capacity.slots.iter().any(|slot| {
@@ -380,7 +403,7 @@ impl LspManager {
         let activity = Arc::clone(&self.diagnostics_activity);
         let active = activity.lock();
         let mut oldest = self
-            .idle_client_for_admission(inspect, true, active.active)
+            .idle_client_for_admission(request, true, active.active)
             .map(|candidate| (candidate, None));
         if !local_full {
             // Never wait for another root while holding this root's lock. Two
@@ -393,7 +416,7 @@ impl LspManager {
                     continue;
                 };
                 let active = manager.diagnostics_activity.lock().active;
-                if let Some(candidate) = manager.idle_client_for_admission(inspect, false, active) {
+                if let Some(candidate) = manager.idle_client_for_admission(request, false, active) {
                     let earlier = oldest
                         .as_ref()
                         .is_none_or(|(best, _)| retirement_order(&candidate, best).is_lt());
@@ -414,7 +437,7 @@ impl LspManager {
             let activity = Arc::clone(&manager.diagnostics_activity);
             let active = activity.lock();
             if manager
-                .idle_client_for_admission(inspect, false, active.active)
+                .idle_client_for_admission(request, false, active.active)
                 .as_ref()
                 != Some(&candidate)
             {
@@ -495,7 +518,13 @@ mod tests {
             kind: ServerKind::Yaml,
             root: idle.root.clone(),
         };
-        let Err(refusal) = manager.reserve_server_capacity(&next, 2, 2, true, Some(&pass)) else {
+        let Err(refusal) = manager.reserve_server_capacity(
+            &next,
+            2,
+            2,
+            true,
+            Some(AdmissionRequest::Inspect(&pass)),
+        ) else {
             panic!("retirement must count against the cap until the child exits");
         };
         assert!(refusal.retiring.is_some());
@@ -543,7 +572,9 @@ mod tests {
             kind: ServerKind::Yaml,
             root: "head-root".into(),
         };
-        let Err(refusal) = head.reserve_server_capacity(&next, 2, 2, true, Some(&pass)) else {
+        let Err(refusal) =
+            head.reserve_server_capacity(&next, 2, 2, true, Some(AdmissionRequest::Inspect(&pass)))
+        else {
             panic!("the worker already uses both process slots");
         };
         assert!(
@@ -552,7 +583,9 @@ mod tests {
         );
         assert_eq!(worker.lsp().server_count(), 2);
         drop(guard);
-        let Err(refusal) = head.reserve_server_capacity(&next, 2, 2, true, Some(&pass)) else {
+        let Err(refusal) =
+            head.reserve_server_capacity(&next, 2, 2, true, Some(AdmissionRequest::Inspect(&pass)))
+        else {
             panic!("the old child still counts until it exits");
         };
         assert!(

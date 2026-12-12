@@ -8,8 +8,8 @@ use crate::context::AppContext;
 use crate::lsp::client::RustCheckState;
 use crate::lsp::diagnostics::{DiagnosticSeverity, StoredDiagnostic};
 use crate::lsp::manager::{
-    EnsureServerOutcomes, LspManager, PreEditSnapshot, PullFileOutcome, PullFileResult,
-    ServerAttemptResult,
+    DiagnosticsActivityGuard, EnsureServerOutcomes, LspManager, PreEditSnapshot, PullFileOutcome,
+    PullFileResult, ServerAttemptResult,
 };
 use crate::lsp::registry::ServerKind;
 use crate::lsp::roots::ServerKey;
@@ -63,7 +63,7 @@ struct LspDiagnosticsParams {
 /// }
 /// ```
 pub fn handle_lsp_diagnostics(req: &RawRequest, ctx: &AppContext) -> Response {
-    let _activity = ctx.lsp_diagnostics_activity();
+    let activity = ctx.lsp_diagnostics_activity();
     let params = match serde_json::from_value::<LspDiagnosticsParams>(req.params.clone()) {
         Ok(params) => params,
         Err(err) => {
@@ -104,7 +104,7 @@ pub fn handle_lsp_diagnostics(req: &RawRequest, ctx: &AppContext) -> Response {
     ctx.lsp_forward_queued_watcher_changes();
 
     match (&params.file, &params.directory) {
-        (Some(file), None) => handle_file_mode(req, ctx, file, severity_filter, wait_ms),
+        (Some(file), None) => handle_file_mode(req, ctx, file, severity_filter, wait_ms, &activity),
         (None, Some(directory)) => {
             handle_directory_mode(req, ctx, directory, severity_filter, wait_ms)
         }
@@ -120,6 +120,7 @@ fn handle_file_mode(
     file: &str,
     severity_filter: SeverityFilter,
     wait_ms: u64,
+    activity: &DiagnosticsActivityGuard,
 ) -> Response {
     let canonical = match ctx.validate_read_path(&req.id, req.session(), Path::new(file)) {
         Ok(path) => normalize_query_path(&path),
@@ -130,10 +131,11 @@ fn handle_file_mode(
     // to spawn them. The structured outcomes let us tell the agent honestly
     // which servers couldn't be brought up.
     let outcomes: EnsureServerOutcomes =
-        crate::lsp::manager::ensure_server_for_file_detailed_unlocked(
+        crate::lsp::manager::ensure_diagnostic_servers_for_file_unlocked(
             || ctx.lsp(),
             &canonical,
             &ctx.config(),
+            activity,
         );
 
     let mut server_status: Vec<ServerStatusEntry> = outcomes

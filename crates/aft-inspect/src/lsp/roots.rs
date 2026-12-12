@@ -333,13 +333,23 @@ pub(crate) fn outermost_marker_root_with_mode(
 /// still gets its servers. Ignore files (`.gitignore`, `.aftignore`) are
 /// applied by the walker itself.
 pub fn skip_in_server_walk(name: &str, depth: usize) -> bool {
+    skip_in_server_walk_with_tests(name, depth, false)
+}
+
+pub(crate) fn skip_in_server_walk_with_tests(
+    name: &str,
+    depth: usize,
+    include_tests: bool,
+) -> bool {
     if matches!(
         name,
         ".git" | "node_modules" | "target" | "dist" | "build" | ".next" | ".turbo"
     ) {
         return true;
     }
-    depth > 0 && (name == "spikes" || crate::file_kind::is_test_support_dir_name(name))
+    depth > 0
+        && (name == "spikes"
+            || (!include_tests && crate::file_kind::is_test_support_dir_name(name)))
 }
 
 /// Composite key for caching server instances.

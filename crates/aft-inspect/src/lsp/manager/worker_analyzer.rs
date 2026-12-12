@@ -74,6 +74,13 @@ impl DiagnosticsActivityGuard {
         activity.lock().active += 1;
         Self(Arc::clone(activity))
     }
+
+    pub(super) fn belongs_to(
+        &self,
+        activity: &Arc<parking_lot::Mutex<DiagnosticsActivity>>,
+    ) -> bool {
+        Arc::ptr_eq(&self.0, activity)
+    }
 }
 
 impl Drop for DiagnosticsActivityGuard {
@@ -366,7 +373,7 @@ fn begin_inspect_start(
                 &candidate.source_file,
                 config,
                 true,
-                inspect,
+                inspect.map(capacity::AdmissionRequest::Inspect),
             );
             let signal = lsp.starting.get(server).map(|r| Arc::clone(&r.signal));
             match start {
