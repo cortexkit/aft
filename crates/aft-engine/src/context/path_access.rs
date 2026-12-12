@@ -11,6 +11,235 @@ use crate::protocol::Response;
 
 const PROJECT_CONTROL_CODE: &str = "access_project_control";
 
+impl super::AppContext {
+    /// Apply the file-access setting to named targets of a shell scan.
+    /// The scanner's command asks and the sandbox's own rules still apply.
+    /// `local_shell` is false for `runon` calls and principals that need the
+    /// strict sandbox: they keep their asks under `allow`, but `refuse` still
+    /// refuses every outside target no saved grant covers. An untrusted call
+    /// (one whose route forces restriction) keeps its asks for the host under
+    /// `ask` and `allow`, and is refused the same way under `refuse`.
+    pub fn filter_bash_outside_asks(
+        &self,
+        req_id: &str,
+        asks: &mut Vec<crate::bash_permissions::PermissionAsk>,
+        local_shell: bool,
+    ) -> Result<(), Response> {
+        use crate::access_policy::AskRoute;
+        use crate::bash_permissions::PermissionKind::ExternalDirectory;
+
+        let has_targets = asks
+            .iter()
+            .any(|ask| ask.kind == ExternalDirectory && !ask.targets.is_empty());
+        if !has_targets {
+            return Ok(());
+        }
+        let config = self.config();
+        let Some(root) = &config.project_root else {
+            return Ok(());
+        };
+        let rule = OutsideRoots::from_config(&config);
+        if self.request_force_restrict(req_id) && rule != OutsideRoots::Deny {
+            return Ok(());
+        }
+        if rule == OutsideRoots::Ask || (!local_shell && rule != OutsideRoots::Deny) {
+            return Ok(());
+        }
+        if rule == OutsideRoots::Deny && !has_targets {
+            return Ok(());
+        }
+        if rule == OutsideRoots::Allow
+            && matches!(
+                access_policy::current_ask_route(),
+                AskRoute::Plugin { .. }
+                    | AskRoute::Unavailable
+                    | AskRoute::Fork { .. }
+                    | AskRoute::Deny
+            )
+        {
+            // Plugin hosts must still see the external paths to apply their own rules.
+            return Ok(());
+        }
+        let policy = self.access_policy(req_id)?;
+        if rule == OutsideRoots::Allow && policy.scope_grants_denial.is_some() {
+            return Ok(());
+        }
+        if rule == OutsideRoots::Deny {
+            for target in asks
+                .iter()
+                .filter(|ask| ask.kind == ExternalDirectory)
+                .flat_map(|ask| &ask.targets)
+            {
+                if policy.decide_capability(target.operation, target.kind, &target.path)
+                    != AccessDecision::Allow
+                {
+                    return Err(super::path_error_response(req_id, &target.path, root));
+                }
+            }
+            asks.retain(|ask| ask.kind != ExternalDirectory || ask.targets.is_empty());
+        } else {
+            // Only outside targets the policy allows are dropped. Every
+            // other ask stays, including the unreadable copy-budget ask: the
+            // links past the budget were never compared with the floors
+            // (credentials, `sandbox.read_deny`, AFT's data folder), which
+            // refuse even under `allow`, and the built-in floors always exist.
+            asks.retain_mut(|ask| {
+                if ask.kind != ExternalDirectory || ask.targets.is_empty() {
+                    return true;
+                }
+                ask.targets.retain(|target| {
+                    policy.decide_resolved(target.operation, &target.path, false)
+                        != AccessDecision::Allow
+                });
+                !ask.targets.is_empty()
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn build_access_policy(
+        &self,
+        req_id: &str,
+    ) -> Result<crate::access_policy::AccessPolicy, crate::protocol::Response> {
+        #[cfg(any(test, feature = "test-support"))]
+        super::policy_load_probe::policy(req_id);
+        let config = self.config();
+        let standalone = matches!(
+            crate::access_policy::current_ask_route(),
+            crate::access_policy::AskRoute::Plugin { .. }
+        );
+        let roots = config
+            .project_root
+            .as_ref()
+            .map(|root| vec![self.resolved_path_restriction_root(root)])
+            .unwrap_or_default();
+        let force_restrict = self.request_force_restrict(req_id);
+        // The main checkout and temp scratch exemptions apply under Ask or
+        // Allow, but not when outside paths are refused.
+        let outside_exemptions =
+            OutsideRoots::for_request(&config, force_restrict) != OutsideRoots::Deny;
+        let mut main_roots = Vec::new();
+        if standalone && outside_exemptions {
+            // Frozen when the cache role was set, after the linkage between
+            // this worktree and its main checkout was verified. It is never
+            // resolved again here, so a later symlink or junction swap of the
+            // main checkout's path cannot move it.
+            if let Some(main) = self.linked_main_root.lock().clone() {
+                if !roots
+                    .iter()
+                    .any(|root| crate::path_identity::normalize_path(root) == main)
+                {
+                    main_roots.push(main);
+                }
+            }
+        }
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let storage = self.storage_dir();
+        let (grants, mode, worker) = if let Some(scope) = crate::access_policy::current_scope() {
+            #[cfg(any(test, feature = "test-support"))]
+            super::policy_load_probe::grants(req_id);
+            match self.db() {
+                Some(db) => {
+                    let conn = db.lock().map_err(|_| {
+                        crate::protocol::Response::error(
+                            req_id,
+                            "grants_unavailable",
+                            "grant database lock poisoned",
+                        )
+                    })?;
+                    let grants =
+                        crate::db::access_grants::list(&conn, &scope).map_err(|error| {
+                            crate::protocol::Response::error(
+                                req_id,
+                                "grants_unavailable",
+                                error.to_string(),
+                            )
+                        })?;
+                    let mode = crate::db::access_grants::mode(&conn, &scope).map_err(|error| {
+                        crate::protocol::Response::error(
+                            req_id,
+                            "grants_unavailable",
+                            error.to_string(),
+                        )
+                    })?;
+                    let worker =
+                        crate::db::access_grants::is_worker(&conn, &scope).map_err(|error| {
+                            crate::protocol::Response::error(
+                                req_id,
+                                "grants_unavailable",
+                                error.to_string(),
+                            )
+                        })?;
+                    (grants, mode, worker)
+                }
+                None => (Vec::new(), Default::default(), false),
+            }
+        } else {
+            (Vec::new(), Default::default(), false)
+        };
+        let elicitation = matches!(
+            crate::access_policy::current_ask_route(),
+            crate::access_policy::AskRoute::Elicitation { .. }
+        );
+        // A known plugin host whose thread lost its route keeps the temp
+        // guards too. Without them an in-root path under a system temp
+        // directory would skip the database, hard-link and foreign-scratch
+        // refusals that the admitted route applies.
+        let guarded = standalone || self.missing_plugin_route();
+        let temp_override = crate::access_policy::temp::roots_override();
+        let worker_control_mode = worker_control_mode(self, worker);
+        let scope_grants_denial = crate::access_policy::scope_grants_denial();
+        let linked_worktrees =
+            if outside_exemptions && access_policy::linked_worktree::in_head_scope() {
+                roots
+                    .first()
+                    .map(|root| self.linked_worktree_projects.for_root(root, &home))
+            } else {
+                None
+            };
+        let build = move || {
+            let _grants = crate::access_policy::scope_grants_guard(scope_grants_denial);
+            let mut policy = AccessPolicy::from_config(&config, &storage, roots, &home);
+            policy.standalone_main_roots = main_roots;
+            policy.set_linked_worktrees(linked_worktrees);
+            if guarded {
+                policy.standalone_temp_guard_roots =
+                    crate::access_policy::temp::guard_roots(temp_override.as_deref());
+                policy.standalone_managed_temp_roots = crate::access_policy::temp::managed_roots();
+            }
+            policy.install_scope_grants(grants, worker);
+            policy.set_worker_project_control_mode(worker_control_mode);
+            policy.mode = mode;
+            if standalone && outside_exemptions {
+                policy.standalone_temp_roots =
+                    crate::access_policy::temp::allowed_roots(temp_override.as_deref());
+            }
+            if force_restrict {
+                if !elicitation {
+                    policy.outside = AccessDecision::Deny(AccessDenial::OutsideRoots);
+                } else if policy.outside == AccessDecision::Allow {
+                    policy.outside = AccessDecision::Ask;
+                }
+            }
+            policy
+        };
+        if crate::bounded_io::current().is_some() {
+            crate::bounded_io::run(Path::new("."), None, move |_| Ok(build())).map_err(|error| {
+                crate::protocol::Response::error(
+                    req_id,
+                    crate::bounded_io::timeout_code(&error),
+                    error.to_string(),
+                )
+            })
+        } else {
+            Ok(build())
+        }
+    }
+}
+
 pub(super) fn refusal_reason(denial: &AccessDenial) -> &'static str {
     match denial {
         AccessDenial::Floor => "denied_floor",
@@ -287,6 +516,76 @@ pub(super) fn floor_outside_root(
     Some(super::path_error_response(req_id, original, &root))
 }
 
+#[cfg(test)]
+#[test]
+fn outside_project_keeps_restriction_readers_and_standalone_exemptions() {
+    use crate::config::{Config, OutsideProject};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    let temp = dir.path().join("scratch");
+    for folder in [&root, &temp] {
+        std::fs::create_dir(folder).unwrap();
+    }
+    let blocked = dir.path().join("outside.txt");
+    std::fs::write(&blocked, "protected").unwrap();
+    let identity = crate::policy_path::policy_path(&blocked);
+    let ctx = super::AppContext::new(
+        Box::new(crate::language::StubProvider),
+        Config {
+            project_root: Some(root),
+            storage_dir: Some(dir.path().join("store")),
+            ..Config::default()
+        },
+    );
+    ctx.update_config(|config| config.sandbox.read_deny.push(blocked.clone()));
+    let owner = Arc::new(());
+    let _route = super::force_restrict_tests::plugin_route(&owner);
+    let _temp = access_policy::temp::override_roots_for_test(vec![temp.clone()]);
+
+    for (setting, rule) in [
+        (OutsideProject::Ask, OutsideRoots::Ask),
+        (OutsideProject::Allow, OutsideRoots::Allow),
+        (OutsideProject::Refuse, OutsideRoots::Deny),
+    ] {
+        ctx.update_config(|config| config.file_access.outside_project = setting);
+        assert_eq!(ctx.request_outside_roots("reader"), rule);
+        let restricted = rule == OutsideRoots::Deny;
+        assert_eq!(
+            ctx.path_restriction_context("reader", &blocked)
+                .unwrap()
+                .is_some(),
+            restricted
+        );
+        let policy = ctx.access_policy("reader").unwrap();
+        assert_eq!(
+            policy.decide(AccessOperation::Read, &identity, false),
+            AccessDecision::Deny(AccessDenial::Floor)
+        );
+        let floor = floor_outside_root(&ctx, "reader", &blocked, &identity, &policy);
+        assert_eq!(
+            floor.map(|response| response.data["code"].clone()),
+            restricted.then(|| serde_json::json!("path_outside_root"))
+        );
+        assert_eq!(
+            policy.standalone_temp_roots,
+            if restricted {
+                Vec::new()
+            } else {
+                vec![crate::policy_path::policy_path(&temp)]
+            }
+        );
+        let _forced = ctx.force_restrict_guard("reader");
+        assert_eq!(ctx.request_outside_roots("reader"), OutsideRoots::Deny);
+        assert!(ctx
+            .access_policy("reader")
+            .unwrap()
+            .standalone_temp_roots
+            .is_empty());
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::fs::symlink;
@@ -315,7 +614,13 @@ mod tests {
         );
         ctx.update_config(|config| config.sandbox.read_deny.push(secret));
         for restricted in [false, true] {
-            ctx.update_config(|config| config.restrict_to_project_root = restricted);
+            ctx.update_config(|config| {
+                config.file_access.outside_project = if restricted {
+                    aft_base::config::OutsideProject::Refuse
+                } else {
+                    aft_base::config::OutsideProject::Ask
+                }
+            });
             for path in [
                 Path::new("src/public.rs").to_path_buf(),
                 linked.join("src/secret/../public.rs"),

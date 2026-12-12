@@ -1,4 +1,6 @@
-use crate::config::{persisted_sandbox, Config, SandboxConfig, SandboxMode, SandboxRoles};
+use crate::config::{
+    persisted_sandbox, Config, OutsideProject, SandboxConfig, SandboxMode, SandboxRoles,
+};
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, value::RawValue};
 
@@ -11,6 +13,9 @@ pub(super) fn encode(config: &Config) -> serde_json::Result<String> {
     });
     let levels = std::mem::replace(&mut sandbox["profile"], profile);
     sandbox["levels"] = levels;
+    // Older readers can represent refusal and asking, but not unconditional access.
+    snapshot["restrict_to_project_root"] =
+        json!(config.file_access.outside_project == OutsideProject::Refuse);
     // Keep the older snapshot's installer fields. The current installer keeps
     // its state separately, so a rollback starts with those collections empty.
     snapshot["lsp_paths_extra"] = json!([]);
@@ -33,7 +38,24 @@ pub(super) fn decode(json: &str) -> serde_json::Result<Config> {
     let Snapshot {
         sandbox,
         mut config,
+        file_access,
+        restrict_to_project_root,
     } = serde_json::from_str(json)?;
+    // A stored scope must carry its own policy; the default for an omitted
+    // user setting must not replace missing or invalid saved authority.
+    let restricted = restrict_to_project_root
+        .as_ref()
+        .and_then(serde_json::Value::as_bool);
+    config.file_access.outside_project = match (file_access, restricted) {
+        (Some(access), _) => access.outside_project,
+        (None, Some(true)) => OutsideProject::Refuse,
+        (None, Some(false)) => OutsideProject::Ask,
+        (None, None) => {
+            return Err(serde::de::Error::custom(
+                "missing stored outside-project policy",
+            ))
+        }
+    };
     config.sandbox = sandbox.config;
     config.sandbox.profile = match (sandbox.levels, sandbox.profile) {
         (Some(levels), _) => SandboxRoles {
@@ -52,8 +74,16 @@ pub(super) fn decode(json: &str) -> serde_json::Result<Config> {
 struct Snapshot {
     #[serde(default)]
     sandbox: SnapshotSandbox,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    file_access: Option<SnapshotFileAccess>,
+    restrict_to_project_root: Option<serde_json::Value>,
     #[serde(flatten)]
     config: Config,
+}
+
+#[derive(Deserialize)]
+struct SnapshotFileAccess {
+    outside_project: OutsideProject,
 }
 
 #[derive(Default, Deserialize)]

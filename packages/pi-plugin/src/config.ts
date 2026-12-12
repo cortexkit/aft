@@ -4,14 +4,21 @@ import { isAbsolute, resolve } from "node:path";
 import {
   type AftConfigFileMigrationResult,
   CALLGRAPH_CHUNK_KEY,
+  CARD_CHECK_VALUES,
   type CacheDirChoice,
+  type CardCheck,
   ConfigRejectedError,
   type ConfigTier,
+  cardCheckDropReason,
   DATA_LAYER_RETIRED_PATHS,
   DEFAULT_DISABLED_TOOLS,
+  DEFAULT_OUTSIDE_PROJECT,
+  DEFAULT_PROJECT_FILTERS,
   DEFAULT_SANDBOX_PROFILES,
   DEFAULT_WORKER_WAIT_MAX_MS,
   deliverMigrationNoticeOnce,
+  dropProjectFiltersOverride,
+  dropSandboxEscapeOverride,
   hasMalformedCacheDirChoice,
   hasPendingWindowsUserConfigMove,
   IDLE_CHECKOUT_HOURS_MAX,
@@ -23,12 +30,17 @@ import {
   legacyProjectConfigLocationNotice,
   MIN_WORKER_WAIT_MAX_MS,
   malformedSecurityConfigErrors,
+  mergeHarnessFileAccess,
   mergeIndexes,
   migrateAftConfigFile as migrateLegacyAftConfigFile,
   noticeDigest,
   noticeProjection,
   nullSettingPath,
   OPENCODE_ONLY_KEYS,
+  OUTSIDE_PROJECT_VALUES,
+  type OutsideProject,
+  PROJECT_FILTERS_VALUES,
+  type ProjectFilters,
   partitionProjectDisables,
   type RawIndexesConfig,
   REMOVED_DATA_LAYER_PATHS,
@@ -40,7 +52,9 @@ import {
   resolveIndexes,
   resolveLegacyAftConfigSources,
   resolveProjectConfigReadPath,
+  SANDBOX_ESCAPE_VALUES,
   SANDBOX_MODES,
+  type SandboxEscape,
   type SandboxMode,
   semanticCostNotice,
   sortedUnique,
@@ -48,6 +62,7 @@ import {
   stripJsoncSymbols,
   suppliesSemanticIndexInput,
   translateConfigDocument,
+  USER_ONLY_CONFIG_REASON,
   unionDisabledTools,
   validateResolvedConfig,
 } from "@cortexkit/aft-bridge";
@@ -176,7 +191,7 @@ export interface PiConfig {
    * Default true. On, Pi's own terminal UI asks; print, JSON and RPC sessions
    * are never asked (no answer is waited for) and allow it without asking. Off, outside
    * access is allowed without asking everywhere. Credentials, AFT's data
-   * folder, `sandbox.read_deny` and `restrict_to_project_root: true` refuse
+   * folder, `sandbox.read_deny` and `file_access.outside_project: refuse` refuse
    * either way. Does not apply on OMP, where OMP's approval mode decides.
    * A project config may turn it on, never off.
    */
@@ -351,6 +366,8 @@ export interface ConfigureExperimentalOverrides {
 
 /** Sandbox settings for first-party Pi processes. */
 export interface SandboxConfig {
+  /** Escape approval policy. Only the top level of the user config can set it. */
+  escape?: SandboxEscape;
   /** Defaults to standard for sessions authenticated as Alfonso workers; other sessions use off. */
   profile?: { worker?: SandboxMode; head?: SandboxMode };
   /** Additional absolute directories where sandboxed commands may write. User config only. */
@@ -368,6 +385,7 @@ export interface BashConfig {
   enabled?: boolean;
   rewrite?: boolean;
   compress?: boolean;
+  project_filters?: ProjectFilters;
   background?: boolean;
   /** Permit per-command host fallback after AFT transport failure. Default false. */
   host_fallback?: boolean;
@@ -499,7 +517,8 @@ export interface AftConfig {
    * names and cannot disable aft_safety or a host tool slot.
    */
   disabled_tools?: string[];
-  restrict_to_project_root?: boolean;
+  file_access?: { outside_project?: OutsideProject };
+  approvals?: { card_check?: CardCheck };
   /** Background indexes. Each defaults on; a project config can only turn one off. */
   indexes?: RawIndexesConfig;
   /** User-tier standing roots; project config cannot configure this machine state. */
@@ -564,6 +583,7 @@ export interface ResolvedBashConfig {
   enabled: boolean;
   rewrite: boolean;
   compress: boolean;
+  project_filters: ProjectFilters;
   background: boolean;
   /** Emergency local execution gate. Default false, including for `bash: true`. */
   host_fallback: boolean;
@@ -654,6 +674,9 @@ export function resolveBashConfig(config: AftConfig): ResolvedBashConfig {
     enabled: false,
     rewrite: false,
     compress: false,
+    project_filters:
+      (typeof top === "object" && top !== null ? top.project_filters : undefined) ??
+      DEFAULT_PROJECT_FILTERS,
     background: false,
     host_fallback: false,
     subagent_background: true,
@@ -897,6 +920,7 @@ const BashFeaturesSchema = z.object({
   enabled: z.boolean().optional(),
   rewrite: z.boolean().optional(),
   compress: z.boolean().optional(),
+  project_filters: z.enum(PROJECT_FILTERS_VALUES).optional(),
   background: z.boolean().optional(),
   host_fallback: z.boolean().optional(),
   /** When false, subagent background requests block up to the hard cap. Default true for multi-turn workers using bash_watch. */
@@ -974,6 +998,7 @@ const ShellEnvProviderSchema = z
 const ShellConfigSchema = z.object({ env_provider: ShellEnvProviderSchema.optional() }).strict();
 
 const SandboxConfigSchema = z.object({
+  escape: z.enum(SANDBOX_ESCAPE_VALUES).optional(),
   profile: z
     .object({
       worker: z.enum(SANDBOX_MODES).optional(),
@@ -1161,7 +1186,14 @@ const AftConfigFieldsSchema = z.object({
   checker: z.record(z.string(), CheckerEnum).optional(),
   configure_warnings_delivery: ConfigureWarningsDeliveryEnum.optional(),
   disabled_tools: z.array(z.string()).optional(),
-  restrict_to_project_root: z.boolean().optional(),
+  file_access: z
+    .object({ outside_project: z.enum(OUTSIDE_PROJECT_VALUES).optional() })
+    .strict()
+    .optional(),
+  approvals: z
+    .object({ card_check: z.enum(CARD_CHECK_VALUES).optional() })
+    .strict()
+    .optional(),
   indexes: IndexesConfigSchema.optional(),
   /** User-configured filesystem roots for indexed search; project config cannot change them. */
   index: IndexConfigSchema.optional(),
@@ -1220,7 +1252,23 @@ function applyActiveHarnessOverride(config: AftConfig, trusted: boolean): AftCon
   const { harnesses: _harnesses, ...base } = config;
   const override = config.harnesses?.[ACTIVE_HARNESS];
   if (override === undefined) return base as AftConfigFields;
-  const merged = { ...base, ...override } as AftConfigFields;
+  const { approvals, ...harnessSettings } = override;
+  const merged = { ...base, ...harnessSettings } as AftConfigFields;
+  const cardCheckReason = cardCheckDropReason(approvals, trusted ? "user_harness" : "project");
+  if (cardCheckReason) {
+    warn(`Ignoring harnesses.${ACTIVE_HARNESS}.approvals.card_check (${cardCheckReason})`);
+  }
+  if (!trusted && override.file_access?.outside_project !== undefined) {
+    warn(
+      `Ignoring harnesses.${ACTIVE_HARNESS}.file_access.outside_project (${USER_ONLY_CONFIG_REASON})`,
+    );
+  }
+  const fileAccess = mergeHarnessFileAccess(
+    base.file_access,
+    trusted ? override.file_access : undefined,
+  );
+  if (fileAccess === undefined) delete merged.file_access;
+  else merged.file_access = fileAccess;
   if (base.storage) merged.storage = base.storage;
   else delete merged.storage;
   if (base.memory !== undefined) merged.memory = base.memory;
@@ -1236,7 +1284,11 @@ function applyActiveHarnessOverride(config: AftConfig, trusted: boolean): AftCon
   // instead of replacing it, so adding one name under `harnesses.<name>`
   // cannot silently drop every base name.
   if (override.bash !== undefined) {
-    merged.bash = mergeBashConfig(base.bash, override.bash);
+    merged.bash = mergeBashConfig(
+      base.bash,
+      override.bash,
+      trusted ? "user_harness" : "project_harness",
+    );
   }
   const disabled = unionDisabledTools(base.disabled_tools, override.disabled_tools);
   if (disabled === undefined) delete merged.disabled_tools;
@@ -1249,7 +1301,15 @@ function applyActiveHarnessOverride(config: AftConfig, trusted: boolean): AftCon
   else merged.idle = idle;
   // Apply harness values over this file's base values. Project-versus-user
   // hardening happens later in mergeConfigs, after both files' harnesses are applied.
-  merged.sandbox = mergeSandboxConfig(base.sandbox, override.sandbox, true);
+  const sandboxOverride = override.sandbox && { ...override.sandbox };
+  const escapeReason = dropSandboxEscapeOverride(
+    sandboxOverride,
+    trusted ? "user_harness" : "project",
+  );
+  if (escapeReason) {
+    warn(`Ignoring harnesses.${ACTIVE_HARNESS}.sandbox.escape (${escapeReason})`);
+  }
+  merged.sandbox = mergeSandboxConfig(base.sandbox, sandboxOverride, true);
   if (!trusted && override.sandbox?.write_allow !== undefined) {
     // Retain the attempted grant until the project-tier warning names it.
     merged.sandbox = { ...merged.sandbox, write_allow: override.sandbox.write_allow };
@@ -1348,7 +1408,9 @@ export function resolveProjectOverridesForConfigure(config: AftConfig): Record<s
   if (config.checker !== undefined) overrides.checker = config.checker;
   if (config.shell !== undefined) overrides.shell = config.shell;
 
-  overrides.restrict_to_project_root = config.restrict_to_project_root ?? false;
+  overrides.file_access = {
+    outside_project: config.file_access?.outside_project ?? DEFAULT_OUTSIDE_PROJECT,
+  };
 
   overrides.indexes = resolvedIndexes(config);
   if (config.index !== undefined) overrides.index = config.index;
@@ -2148,10 +2210,8 @@ function mergeSandboxConfig(
 function mergeBashConfig(
   baseBash: AftConfig["bash"],
   overrideBash: AftConfig["bash"],
-  // `"tier"` is a harness block over the same file's base: it overrides, as
-  // before. `"project"` is the project tier over the user tier: the memory cap
-  // may only tighten, so the lower value wins.
-  mode: "tier" | "project" = "tier",
+  // When merging project over user config, the memory cap may only tighten.
+  mode: "user_harness" | "project_harness" | "project",
 ): Exclude<AftConfig["bash"], boolean> {
   if (baseBash === undefined && overrideBash === undefined) return undefined;
 
@@ -2163,6 +2223,11 @@ function mergeBashConfig(
 
   const base = expand(baseBash);
   const override = expand(overrideBash);
+  const reason = dropProjectFiltersOverride(override, mode === "user_harness" ? "user" : "project");
+  if (reason !== undefined) {
+    const prefix = mode === "project" ? "" : `harnesses.${ACTIVE_HARNESS}.`;
+    warn(`Ignoring ${prefix}bash.project_filters (${reason})`);
+  }
   const merged = { ...base, ...override };
   if (
     mode === "project" &&
@@ -2208,10 +2273,6 @@ function getProjectLspStrippedKeys(lsp?: LspConfig): string[] {
  * strict-allowlist trust boundary — adding a new field requires explicit
  * security review of whether a hostile repo could weaponize it.
  *
- * Previously `restrict_to_project_root` and `url_fetch_allow_private` flowed
- * through the implicit `...safeOverride` spread, allowing project config to
- * weaken security boundaries.
- *
  * (Note: `storage_dir` is not a config-schema field — the plugin always sets
  * it at configure time. It cannot be set from any aft.jsonc file.)
  */
@@ -2241,7 +2302,7 @@ const PROJECT_SAFE_TOP_LEVEL_FIELDS = new Set<keyof AftConfig>([
   // "inspect" is handled separately — deep-merged.
   // "backup" — USER ONLY (project config cannot disable or shrink undo backups).
   // "index" — USER ONLY (a repository must not mint machine standing roots).
-  // "restrict_to_project_root" — USER ONLY (security boundary).
+  // "file_access.outside_project" — USER ONLY (security boundary).
   // "url_fetch_allow_private" — USER ONLY (SSRF surface).
   // "bridge" — USER ONLY (governs bridge safety/restart + per-machine transport budget).
   // "github" and its deprecated aliases are USER ONLY because they change
@@ -2281,7 +2342,8 @@ function mergePiConfig(base?: PiConfig, override?: PiConfig): PiConfig | undefin
 
 function getStrippedTopLevelKeys(override: AftConfig, base: AftConfig): string[] {
   const stripped: string[] = [];
-  if (override.restrict_to_project_root !== undefined) stripped.push("restrict_to_project_root");
+  if (override.file_access?.outside_project !== undefined)
+    stripped.push("file_access.outside_project");
   if (override.url_fetch_allow_private !== undefined) stripped.push("url_fetch_allow_private");
   if (override.bridge !== undefined) stripped.push("bridge");
   if (override.shell?.env_provider !== undefined) stripped.push("shell.env_provider");
@@ -2566,6 +2628,16 @@ export function loadAftConfig(projectDirectory: string): AftConfig {
 
   const projectConfig = loadConfigFromPath(projectConfigPath, "project");
   if (projectConfig) {
+    const escapeReason = dropSandboxEscapeOverride(projectConfig.sandbox, "project");
+    if (escapeReason) {
+      warn(`Ignoring sandbox.escape from project config ${projectConfigPath} (${escapeReason})`);
+    }
+    const cardCheckReason = cardCheckDropReason(projectConfig.approvals, "project");
+    if (cardCheckReason) {
+      warn(
+        `Ignoring approvals.card_check from project config ${projectConfigPath} (${cardCheckReason})`,
+      );
+    }
     if (
       projectConfig.semantic?.backend !== undefined ||
       projectConfig.semantic?.base_url !== undefined ||
@@ -2599,6 +2671,7 @@ export function loadAftConfig(projectDirectory: string): AftConfig {
     disabled_tools: sortedUnique(config.disabled_tools),
     indexes: resolveIndexes(config.indexes),
   };
+  if (resolved.approvals?.card_check === undefined) delete resolved.approvals;
   const invalid = validateResolvedConfig(resolved);
   if (invalid.length > 0) throw new ConfigRejectedError(invalid);
   // Queued with the migration notices, which the adapters deliver before any

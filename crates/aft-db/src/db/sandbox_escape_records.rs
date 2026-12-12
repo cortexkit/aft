@@ -127,7 +127,7 @@ pub fn finish(
     conn.execute(
         "WITH terminal AS MATERIALIZED (
             SELECT status, exit_code FROM bash_tasks
-            WHERE task_id=?5 AND ?2='run_once'
+            WHERE task_id=?5 AND ?2 IN ('run_once', 'allowed_by_setting')
               AND status IN ('completed', 'failed', 'killed', 'timed_out', 'fate_unknown')
             LIMIT 1
          )

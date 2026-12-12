@@ -1730,7 +1730,9 @@ mod tests {
             Box::new(StubProvider),
             Config {
                 project_root: Some(project.path().to_path_buf()),
-                restrict_to_project_root: true,
+                file_access: aft_base::config::FileAccessConfig {
+                    outside_project: aft_base::config::OutsideProject::Refuse,
+                },
                 ..Config::default()
             },
         );

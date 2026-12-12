@@ -51,6 +51,7 @@ fn scope_config_written_by_main_is_readable_on_rollback() {
     #[serde(default)]
     struct LegacyConfig {
         sandbox: LegacySandbox,
+        restrict_to_project_root: bool,
         lsp_paths_extra: Vec<PathBuf>,
         lsp_auto_install_binaries: std::collections::HashSet<String>,
         lsp_inflight_installs: std::collections::HashSet<String>,
@@ -93,9 +94,9 @@ fn scope_config_written_by_main_is_readable_on_rollback() {
     let scope = key("head", 7);
     let mut config = Config {
         project_root: Some(dir.path().join("project")),
-        restrict_to_project_root: true,
         ..Config::default()
     };
+    config.file_access.outside_project = crate::config::OutsideProject::Refuse;
     config.sandbox.write_allow = vec![dir.path().join("work")];
     config.sandbox.read_deny = vec![dir.path().join("secrets")];
     for (worker, head, old_worker, old_head) in [
@@ -134,6 +135,7 @@ fn scope_config_written_by_main_is_readable_on_rollback() {
         assert_eq!(legacy.sandbox.profile.head, old_head);
         assert_eq!(legacy.sandbox.write_allow, config.sandbox.write_allow);
         assert_eq!(legacy.sandbox.read_deny, config.sandbox.read_deny);
+        assert!(legacy.restrict_to_project_root);
         assert!(legacy.lsp_paths_extra.is_empty());
         assert!(legacy.lsp_auto_install_binaries.is_empty());
         assert!(legacy.lsp_inflight_installs.is_empty());
@@ -150,7 +152,10 @@ fn scope_config_written_by_main_is_readable_on_rollback() {
         let restored = store::scope_config(&conn, &scope).unwrap().unwrap();
         assert_eq!(restored.sandbox, config.sandbox);
         assert_eq!(restored.project_root, config.project_root);
-        assert!(restored.restrict_to_project_root);
+        assert_eq!(
+            restored.file_access.outside_project,
+            config.file_access.outside_project
+        );
     }
 }
 
@@ -189,10 +194,13 @@ fn scope_config_reopens_snapshots_without_exact_levels() {
             SandboxMode::Credentials,
         ),
     ] {
-        let snapshot = serde_json::json!({"sandbox": {
-            "profile": {"worker": worker, "head": head},
-            "write_allow": config.sandbox.write_allow,
-        }})
+        let snapshot = serde_json::json!({
+            "restrict_to_project_root": false,
+            "sandbox": {
+                "profile": {"worker": worker, "head": head},
+                "write_allow": config.sandbox.write_allow,
+            },
+        })
         .to_string();
         reopened
             .execute("UPDATE access_scopes SET config=?1", [&snapshot])
@@ -213,7 +221,8 @@ fn scope_config_only_falls_back_when_exact_levels_are_absent() {
     let (_dir, conn) = fixture();
     let scope = key("head", 7);
     let set_sandbox = |sandbox: serde_json::Value| {
-        let snapshot = serde_json::json!({"sandbox": sandbox}).to_string();
+        let snapshot =
+            serde_json::json!({"restrict_to_project_root": false, "sandbox": sandbox}).to_string();
         conn.execute(
             "UPDATE access_scopes SET config=?1 WHERE scope_ref='head'",
             [&snapshot],
@@ -242,6 +251,51 @@ fn scope_config_only_falls_back_when_exact_levels_are_absent() {
             store::scope_config(&conn, &scope),
             Err(rusqlite::Error::FromSqlConversionFailure(..))
         ));
+    }
+}
+
+#[test]
+fn scope_config_reopens_outside_project_policy_without_defaulting() {
+    use crate::config::OutsideProject;
+
+    let (_dir, conn) = fixture();
+    let scope = key("head", 7);
+    for (doc, expected) in [
+        (
+            r#"{"restrict_to_project_root":true}"#,
+            OutsideProject::Refuse,
+        ),
+        (r#"{"restrict_to_project_root":false}"#, OutsideProject::Ask),
+        (
+            r#"{"file_access":{"outside_project":"allow"},"restrict_to_project_root":true}"#,
+            OutsideProject::Allow,
+        ),
+    ] {
+        conn.execute("UPDATE access_scopes SET config=?1", [doc])
+            .unwrap();
+        assert_eq!(
+            store::scope_config(&conn, &scope)
+                .unwrap()
+                .unwrap()
+                .file_access
+                .outside_project,
+            expected
+        );
+    }
+    for doc in [
+        "not JSON",
+        "{}",
+        r#"{"restrict_to_project_root":"true"}"#,
+        r#"{"file_access":{}}"#,
+        r#"{"file_access":{"outside_project":"typo"}}"#,
+        r#"{"file_access":null,"restrict_to_project_root":false}"#,
+    ] {
+        conn.execute("UPDATE access_scopes SET config=?1", [doc])
+            .unwrap();
+        assert!(
+            store::scope_config(&conn, &scope).is_err(),
+            "accepted {doc}"
+        );
     }
 }
 

@@ -7,6 +7,7 @@ mod defaults;
 mod harness;
 mod layers;
 mod levels;
+mod safety;
 mod titles;
 
 #[doc(hidden)]
@@ -256,6 +257,9 @@ fn declare(
         }
     }
     layers::set(node, path);
+    if !harness {
+        safety::set(node, path);
+    }
     node.insert(
         "x-ck-apply".into(),
         json!(if settings_restart_required(path) {

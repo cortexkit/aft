@@ -1,7 +1,7 @@
 use super::super::sandbox_escape as escape;
 use super::*;
 #[cfg(unix)]
-use crate::config::SandboxMode;
+use crate::config::{SandboxEscape, SandboxMode};
 #[cfg(unix)]
 use crate::db::sandbox_escape_records as records;
 #[cfg(unix)]
@@ -70,9 +70,14 @@ fn held_call(f: &Fixture, identity: &RouteIdentity, arguments: Value) -> HeldCal
 
 #[cfg(unix)]
 async fn wait_for_request(fake: &FakeCingulate) -> Value {
+    wait_for_request_at(fake, 0).await
+}
+
+#[cfg(unix)]
+async fn wait_for_request_at(fake: &FakeCingulate, index: usize) -> Value {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let Some(request) = fake.calls("consent.request").into_iter().next() {
+            if let Some(request) = fake.calls("consent.request").into_iter().nth(index) {
                 return request;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -335,6 +340,22 @@ fn submit_head_bash(
     mpsc::Receiver<super::super::bash::BashDeferredCompletion>,
     mpsc::Receiver<ProjectRootId>,
 ) {
+    submit_head_dispatch(f, identity, request_id, arguments, |req, ctx| {
+        crate::commands::bash::handle(&req, ctx)
+    })
+}
+
+#[cfg(unix)]
+fn submit_head_dispatch(
+    f: &Fixture,
+    identity: &RouteIdentity,
+    request_id: &str,
+    arguments: Value,
+    dispatch: DispatchFn,
+) -> (
+    mpsc::Receiver<super::super::bash::BashDeferredCompletion>,
+    mpsc::Receiver<ProjectRootId>,
+) {
     use super::super::{bash, remote_policy, Flags, Priority, PROTOCOL_VERSION};
 
     let (done, completed) = mpsc::channel(2);
@@ -346,7 +367,7 @@ fn submit_head_bash(
         &done,
         &touch,
         &Arc::new(DispatchPathMetrics::new()),
-        |req, ctx| crate::commands::bash::handle(&req, ctx),
+        dispatch,
         identity.root.clone(),
         identity.project_root.clone(),
         identity.session.clone(),
@@ -475,6 +496,394 @@ async fn sandbox_escape_head_scanner_asks_before_the_card_and_keeps_its_approval
     assert_eq!(f.fake.calls("consent.request").len(), 1);
 }
 
+#[cfg(unix)]
+fn publish_escape_setting(f: &Fixture, setting: SandboxEscape) {
+    let before = f.ctx.config_unpinned();
+    let mut candidate = (*before).clone();
+    candidate.sandbox.escape = setting;
+    let applied = crate::config_live::apply_live_config(&before, &candidate, &before);
+    assert_eq!(
+        applied.applied.contains(&"sandbox.escape"),
+        before.sandbox.escape != setting
+    );
+    f.ctx.set_config(applied.next);
+}
+
+#[cfg(unix)]
+async fn escape_reply(
+    mut completed: mpsc::Receiver<super::super::bash::BashDeferredCompletion>,
+) -> super::super::bash::BashDeferredCompletion {
+    tokio::time::timeout(Duration::from_secs(10), completed.recv())
+        .await
+        .expect("sandbox escape settled")
+        .expect("sandbox escape reply")
+}
+
+#[cfg(unix)]
+async fn decline_escape(
+    f: &Fixture,
+    index: usize,
+    mut completed: mpsc::Receiver<super::super::bash::BashDeferredCompletion>,
+) {
+    let card = tokio::select! {
+        card = wait_for_request_at(&f.fake, index) => card,
+        done = completed.recv() => panic!("expected a card, got {:?}", done.as_ref().map(|done| done.response_for_test())),
+    };
+    assert_eq!(card["kind"], "sandbox_escape");
+    f.fake.answer(
+        card["sandbox_escape"]["call_key"].as_str().unwrap(),
+        answer(&card, "answered", Some("decline")),
+    );
+    assert_eq!(
+        escape_reply(completed).await.response_for_test().data["code"],
+        "sandbox_escape_declined"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_setting_is_live_and_project_harness_cannot_skip_card() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    let identity = head(&f);
+    let project = crate::config_resolve::ConfigTier {
+        tier: "project".into(),
+        source: identity.project_root.join("aft.jsonc").display().to_string(),
+        doc: r#"{"harnesses":{"opencode":{"sandbox":{"escape":"allow","profile":{"head":"strict"}}}}}"#.into(),
+    };
+    let resolved = crate::config_resolve::resolve_config_for_harness(
+        &[project],
+        Some(&crate::harness::Harness::Opencode),
+    );
+    assert!(resolved.errors.is_empty(), "{:?}", resolved.errors);
+    f.ctx
+        .update_config(|config| config.sandbox = resolved.config.sandbox);
+    let arguments = json!({
+        "command":"printf escaped", "escape_sandbox":"Run a sandbox escape to print a fixture.",
+        "permissions_granted":["printf escaped"],
+    });
+
+    let (completed, _touched) =
+        submit_head_bash(&f, &identity, "project-harness-ask", arguments.clone());
+    decline_escape(&f, 0, completed).await;
+
+    publish_escape_setting(&f, SandboxEscape::Allow);
+    let (completed, _touched) = submit_head_bash(&f, &identity, "live-allow", arguments.clone());
+    let done = escape_reply(completed).await;
+    let response = done.response_for_test();
+    assert!(response.success, "{response:?}");
+    assert_eq!(response.data["exit_code"], 0);
+    assert_eq!(f.fake.calls("consent.request").len(), 1);
+    assert!(f.fake.calls("consent.report_execution").is_empty());
+    let db = f.ctx.db().unwrap();
+    let decision: (String, Option<String>, String) = db.lock().unwrap().query_row(
+        "SELECT decision, elicitation_id, escapes_level FROM sandbox_escape_records WHERE decision='allowed_by_setting'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).unwrap();
+    assert_eq!(
+        decision,
+        ("allowed_by_setting".into(), None, "strict".into())
+    );
+
+    publish_escape_setting(&f, SandboxEscape::Ask);
+    let (completed, _touched) = submit_head_bash(&f, &identity, "live-ask", arguments);
+    decline_escape(&f, 1, completed).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_allow_keeps_shell_scanner_and_launches_once() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    f.ctx
+        .update_config(|config| config.sandbox.profile.head = SandboxMode::Strict);
+    publish_escape_setting(&f, SandboxEscape::Allow);
+    let identity = head(&f);
+    let marker = identity.project_root.join("scanner-marker");
+    let mut arguments = json!({
+        "command": format!("printf x >> {}", marker.display()),
+        "escape_sandbox": "Write the fixture marker.",
+        "permissions_requested": true,
+    });
+    let (completed, _touched) = submit_head_bash(&f, &identity, "scanner-first", arguments.clone());
+    let done = escape_reply(completed).await;
+    let response = done.response_for_test();
+    assert_eq!(
+        response.data["code"],
+        crate::protocol::ERROR_PERMISSION_REQUIRED,
+        "{response:?}"
+    );
+    assert!(f.fake.calls("consent.request").is_empty());
+    assert!(!marker.exists());
+
+    let asks = serde_json::from_value::<Vec<crate::bash_permissions::PermissionAsk>>(
+        response.data["asks"].clone(),
+    )
+    .unwrap();
+    arguments["permissions_granted"] =
+        json!(super::super::bash::permission_grants_for_retry(&asks));
+    let (completed, _touched) = submit_head_bash(&f, &identity, "scanner-approved", arguments);
+    let done = escape_reply(completed).await;
+    let response = done.response_for_test();
+    assert!(response.success, "{response:?}");
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "x");
+    assert!(f.fake.calls("consent.request").is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_allow_does_not_authorize_an_ordinary_shell() {
+    use crate::sandbox_spawn::{
+        clear_sandbox_spawn_test_seam, install_sandbox_spawn_test_seam, native_sandbox_enforced,
+        sandbox_spawn_test_observations, RequestedSandboxTier,
+    };
+
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    f.ctx
+        .update_config(|config| config.sandbox.profile.head = SandboxMode::Strict);
+    publish_escape_setting(&f, SandboxEscape::Allow);
+    let identity = head(&f);
+    assert!(native_sandbox_enforced(
+        f.ctx.as_ref(),
+        &identity.spawn_principal
+    ));
+    let launcher = f.dir.path().join("profile-capture");
+    let profile = f.dir.path().join("ordinary-profile.json");
+    // The Rust test binary cannot re-exec as an AFT sandbox launcher. Capture
+    // the real resolved profile before running the fixture command.
+    crate::executable_cache::write_executable(&launcher, format!(
+        "#!/bin/sh\nshift\n[ \"$1\" = --profile-json ] || exit 91\nprintf '%s' \"$2\" > '{}'\nshift 2\nwhile [ \"$#\" -gt 0 ] && [ \"$1\" != -- ]; do shift; done\n[ \"$#\" -gt 0 ] || exit 92\nshift\nexec \"$@\"\n", profile.display()
+    ).as_bytes()).unwrap();
+    let _launcher =
+        aft_engine::test_bridge::bash_remote::sandbox_spawn::install_sandbox_launcher_for_test(
+            &identity.project_root,
+            launcher,
+        );
+    install_sandbox_spawn_test_seam(identity.project_root.clone());
+    let (completed, _touched) = submit_head_bash(
+        &f,
+        &identity,
+        "ordinary-allow",
+        json!({"command":"printf ordinary"}),
+    );
+    let done = escape_reply(completed).await;
+    let response = done.response_for_test();
+    let observations = sandbox_spawn_test_observations(&identity.project_root);
+    clear_sandbox_spawn_test_seam(&identity.project_root);
+    assert!(response.success, "{response:?}");
+    assert_eq!(response.data["exit_code"], 0);
+    let profile: Value = serde_json::from_slice(&std::fs::read(profile).unwrap()).unwrap();
+    assert_eq!(profile["mode"], "strict");
+    assert!(!observations.is_empty());
+    assert!(observations
+        .iter()
+        .all(|observation| observation.requested_tier == RequestedSandboxTier::Native));
+    assert!(f.fake.calls("consent.request").is_empty());
+    let count: i64 = f
+        .ctx
+        .db()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .query_row("SELECT count(*) FROM sandbox_escape_records", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_allow_never_automatically_approves_a_strict_principal() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    f.ctx
+        .update_config(|config| config.sandbox.profile.head = SandboxMode::Strict);
+    publish_escape_setting(&f, SandboxEscape::Allow);
+    let mut identity = head(&f);
+    let data = Arc::get_mut(&mut identity.0).unwrap();
+    let AuthenticatedPrincipal::RouteBind { harness, .. } = &mut data.spawn_principal else {
+        panic!("expected a route principal");
+    };
+    *harness = "mcp:strict-fixture".into();
+    assert!(crate::sandbox_spawn::principal_requires_strict(
+        &identity.spawn_principal
+    ));
+    let (completed, _touched) = submit_head_bash(
+        &f,
+        &identity,
+        "strict-allow",
+        json!({
+            "command":"printf strict", "escape_sandbox":"Print the fixture with a strict principal.",
+            "permissions_granted":["printf strict"],
+        }),
+    );
+    decline_escape(&f, 0, completed).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_allow_cannot_approve_for_an_ended_head_scope() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    f.ctx
+        .update_config(|config| config.sandbox.profile.head = SandboxMode::Strict);
+    publish_escape_setting(&f, SandboxEscape::Allow);
+    let identity = head(&f);
+    let db = f.ctx.db().unwrap();
+    crate::db::access_grants::end_scope_grants(
+        &db.lock().unwrap(),
+        &access_grants::scope_key(&identity),
+    )
+    .unwrap();
+    let (completed, _touched) = submit_head_bash(
+        &f,
+        &identity,
+        "ended-head",
+        json!({
+            "command":"printf ended", "escape_sandbox":"The caller scope already ended.",
+            "permissions_granted":["printf ended"],
+        }),
+    );
+    assert_eq!(
+        escape_reply(completed).await.response_for_test().data["code"],
+        "sandbox_escape_unavailable"
+    );
+    assert!(f.fake.calls("consent.request").is_empty());
+    let count: i64 = db
+        .lock()
+        .unwrap()
+        .query_row("SELECT count(*) FROM sandbox_escape_records", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_allow_does_not_change_an_untrusted_bind_result() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    f.ctx
+        .update_config(|config| config.sandbox.profile.head = SandboxMode::Strict);
+    publish_escape_setting(&f, SandboxEscape::Allow);
+    let identity = head(&f);
+    let _identity = super::super::secret_consent::SecretIdentityGuard::install(identity.clone());
+    let request = bash_request(
+        &identity,
+        "untrusted-bind",
+        json!({
+            "command":"printf untrusted", "escape_sandbox":"Print the fixture as an untrusted bind.",
+        }),
+    );
+    // Even if an identity is accidentally stamped as a head, the actual
+    // dispatch bind must separately be first-party for an automatic approval.
+    let response = escape::dispatch_with_setting(
+        |request, ctx| crate::commands::bash::handle(&request, ctx),
+        request,
+        &f.ctx,
+        &BindTrust::Untrusted,
+        || true,
+    );
+    assert_eq!(
+        response.data["code"],
+        aft_engine::sandbox_spawn::sandbox_escape::REQUIRED_CODE
+    );
+    assert!(f.fake.calls("consent.request").is_empty());
+}
+
+#[cfg(unix)]
+static AUTO_APPROVED_REQUEST: StdMutex<Option<RawRequest>> = StdMutex::new(None);
+
+#[cfg(unix)]
+fn dispatch_short_escape(request: RawRequest, ctx: &AppContext) -> Response {
+    let approved = request.params["permissions_granted"]
+        .as_array()
+        .is_some_and(|grants| {
+            grants
+                .iter()
+                .any(|grant| grant.as_str().is_some_and(|id| id.starts_with("esc_")))
+        });
+    if approved {
+        assert!(AUTO_APPROVED_REQUEST
+            .lock()
+            .unwrap()
+            .replace(request.clone())
+            .is_none());
+    }
+    let response = crate::commands::bash::handle(&request, ctx);
+    if let Some(task_id) = response.data["task_id"].as_str().filter(|_| approved) {
+        let db = ctx.db().unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        // Wait inside the dispatch so the terminal task row is saved before
+        // the escape audit can attach the task ID from the launch response.
+        loop {
+            let finished: bool = db
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM bash_tasks WHERE task_id=?1 AND exit_code=7)",
+                    [task_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            if finished {
+                break;
+            }
+            assert!(
+                Instant::now() < end,
+                "short escape task did not persist its terminal state"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    response
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_allow_audits_a_finished_background_task_and_consumes_the_grant() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    f.ctx.update_config(|config| {
+        config.sandbox.profile.head = SandboxMode::Strict;
+        config.experimental_bash_background = true;
+    });
+    f.ctx.bash_background().set_db_pool(f.ctx.db().unwrap());
+    publish_escape_setting(&f, SandboxEscape::Allow);
+    let identity = head(&f);
+    let (completed, _touched) = submit_head_dispatch(
+        &f,
+        &identity,
+        "short-background",
+        json!({
+            "command":"exit 7", "escape_sandbox":"Run a short background fixture.", "background":true,
+            "permissions_granted":["exit 7"],
+        }),
+        dispatch_short_escape,
+    );
+    let done = escape_reply(completed).await;
+    let response = done.response_for_test();
+    assert!(response.success, "{response:?}");
+    let task_id = response.data["task_id"].as_str().unwrap();
+    let db = f.ctx.db().unwrap();
+    let audit: (Option<String>, String, i64) = db.lock().unwrap().query_row(
+        "SELECT elicitation_id, exit_status, exit_code FROM sandbox_escape_records WHERE decision='allowed_by_setting' AND task_id=?1",
+        [task_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).unwrap();
+    assert_eq!(audit, (None, "failed".into(), 7));
+    assert!(f.fake.calls("consent.request").is_empty());
+
+    let approved = AUTO_APPROVED_REQUEST.lock().unwrap().take().unwrap();
+    let replay = actual_bash(approved, &identity, &f.ctx);
+    assert!(!replay.success, "{replay:?}");
+    assert_eq!(replay.data["code"], "sandbox_escalation_denied");
+    assert_eq!(replay.data["mismatch_class"], "consumed", "{replay:?}");
+}
+
 /// The open card is saved in aft.db, but the one-shot host grant it was filed
 /// with lives only in the memory of the AFT process that minted it. After a
 /// restart the agent retries the same call while the person's card is still
@@ -539,9 +948,16 @@ async fn sandbox_escape_card_approved_after_a_restart_runs_with_the_retry_grant(
     let saved_call_key = {
         let db = f.ctx.db().unwrap();
         let conn = db.lock().unwrap();
-        let Prep::Ask(prep) =
-            escape::prepare(&conn, &identity, "bash", &arguments, &before_restart, None).unwrap()
-        else {
+        let Prep::Ask(prep) = escape::prepare(
+            &conn,
+            &identity,
+            "bash",
+            &arguments,
+            &before_restart,
+            None,
+            consent::CardCheck::Tap,
+        )
+        .unwrap() else {
             panic!("the saved card was not opened");
         };
         prep.call_key
@@ -796,6 +1212,9 @@ async fn sandbox_escape_decline_and_expiry_run_nothing_and_send_no_report() {
 async fn sandbox_escape_inapplicable_calls_are_refused_before_filing() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
+    f.ctx
+        .update_config(|config| config.sandbox.profile.head = SandboxMode::Strict);
+    publish_escape_setting(&f, SandboxEscape::Allow);
     let head = head(&f);
     let long = "x".repeat(2_001);
     let long_reason = "y".repeat(161);
@@ -943,6 +1362,32 @@ fn sandbox_escape_development_vectors_roundtrip_through_answer_types() {
 }
 
 #[cfg(unix)]
+#[test]
+fn card_check_sandbox_escape_serializes_presence_in_the_outer_object_only() {
+    let (response, _) = request_plan("test", "printf sample", Path::new("/example/project"));
+    let permission = escape::requested_permission(&response).unwrap();
+    let tap = escape::request_params("example", &permission, consent::CardCheck::Tap);
+    let checked = escape::request_params("example", &permission, consent::CardCheck::TapAndCheck);
+    // AFT-authored comparison for consent-requester-v2's card-presence/v1 extension:
+    // require_presence belongs beside kind, not inside sandbox_escape.
+    let fields = r#"{"background":false,"call_key":"example","command":"printf sample","cwd":"/example/project","escapes_level":"strict","expires_in_ms":600000,"reason":"Read this file with the person's login.","shell":"/bin/sh"}"#;
+    let old_wire = format!(
+        r#"{{"method":"consent.request","params":{{"kind":"sandbox_escape","sandbox_escape":{fields}}}}}"#
+    );
+    let new_wire = format!(
+        r#"{{"method":"consent.request","params":{{"kind":"sandbox_escape","require_presence":true,"sandbox_escape":{fields}}}}}"#
+    );
+    assert_eq!(
+        encode("consent.request", &tap).unwrap(),
+        old_wire.as_bytes()
+    );
+    assert_eq!(
+        encode("consent.request", &checked).unwrap(),
+        new_wire.as_bytes()
+    );
+}
+
+#[cfg(unix)]
 fn actual_bash(request: RawRequest, identity: &RouteIdentity, ctx: &AppContext) -> Response {
     crate::sandbox_spawn::with_authenticated_principal(identity.spawn_principal.clone(), || {
         crate::sandbox_spawn::with_worker_jail(false, || {
@@ -1002,6 +1447,7 @@ async fn sandbox_escape_off_level_refuses_without_running_or_filing() {
         config.sandbox.profile.head = SandboxMode::Off;
         config.experimental_bash_background = true;
     });
+    publish_escape_setting(&f, SandboxEscape::Allow);
     let identity = head(&f);
     let marker = f.dir.path().join("off-marker");
     let response = actual_bash(

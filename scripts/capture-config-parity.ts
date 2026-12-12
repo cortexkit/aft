@@ -13,6 +13,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveCardCheck, resolveSandboxEscape } from "../packages/aft-bridge/src/settings-shape.ts";
 import {
   ConfigRejectedError,
   loadAftConfig as loadOpenCodeAftConfig,
@@ -38,6 +39,10 @@ interface ParityCase {
   harness?: ActiveHarness;
   user?: TierContent;
   project?: TierContent;
+  compareCardCheck?: "explicit" | "default";
+  compareSandboxEscape?: "explicit" | "default";
+  // Only for a user file whose retired boolean is rewritten by the binary.
+  binaryOutsideProject?: "refuse";
 }
 
 function sortKeysDeep(value: unknown): unknown {
@@ -88,6 +93,15 @@ function goldenParamsFromMerged(
   if (merged.gh_shim !== undefined) {
     params.gh_shim = merged.gh_shim;
   }
+  // The engine receives the source tiers rather than a flat configure param
+  // for this policy; compare the plugin's resolved tier value explicitly.
+  const projectFilters = typeof merged.bash === "object" ? merged.bash.project_filters : undefined;
+  if (projectFilters !== undefined) {
+    params.bash = {
+      ...(params.bash as Record<string, unknown> | undefined),
+      project_filters: projectFilters,
+    };
+  }
   const cache = merged.storage?.cache_dir;
   if (cache?.kind === "dir") params.cache_dir = cache.path;
   if (cache?.kind === "main_disk") params.cache_dir_opt_out = true;
@@ -129,12 +143,44 @@ function captureCase(caseDef: ParityCase, savedOpencodeConfigDir: string | undef
       const merged =
         harness === "pi" ? loadPiAftConfig(projectDir) : loadOpenCodeAftConfig(projectDir);
       expected = goldenParamsFromMerged(merged, harness);
+      if (caseDef.compareCardCheck) {
+        // The engine resolves the source tiers itself. Compare the effective
+        // mode even when the plugin has no explicit user value.
+        const present = merged.approvals?.card_check !== undefined;
+        if (present !== (caseDef.compareCardCheck === "explicit")) {
+          throw new Error(`${caseDef.name}: unexpected presence of approvals.card_check (${present})`);
+        }
+        expected = sortKeysDeep({
+          ...expected,
+          approvals: { card_check: resolveCardCheck(merged.approvals) },
+        }) as Record<string, unknown>;
+      }
+      if (caseDef.compareSandboxEscape) {
+        const present = merged.sandbox?.escape !== undefined;
+        if (present !== (caseDef.compareSandboxEscape === "explicit")) {
+          throw new Error(`${caseDef.name}: unexpected presence of sandbox.escape (${present})`);
+        }
+        expected = sortKeysDeep({
+          ...expected,
+          sandbox: { ...merged.sandbox, escape: resolveSandboxEscape(merged.sandbox) },
+        }) as Record<string, unknown>;
+      }
+      if (caseDef.binaryOutsideProject) {
+        if (JSON.stringify(expected.file_access) !== '{"outside_project":"ask"}') {
+          throw new Error(`${caseDef.name}: the plugin must leave the retired key for the binary`);
+        }
+        expected = sortKeysDeep({
+          ...expected,
+          binary_outside_project: caseDef.binaryOutsideProject,
+        }) as Record<string, unknown>;
+      }
     } catch (err) {
       // A rejected load is captured as its sorted diagnostics; the Rust
       // resolver must reject the same candidate with the same codes.
       if (!(err instanceof ConfigRejectedError) && !(err instanceof PiConfigRejectedError)) {
         throw err;
       }
+      if (caseDef.binaryOutsideProject) throw err;
       expected = { rejected: err.errors };
     }
 
@@ -182,6 +228,53 @@ const ABSOLUTE_ROOT = "{ABSOLUTE_ROOT}";
 const USER_CACHE_DIR = `${ABSOLUTE_ROOT}/aft-cache`;
 
 const CASES: ParityCase[] = [
+  ...(["opencode", "pi"] as const).flatMap((harness) => [
+    ...(["base", "harness"] as const).flatMap((placement) => {
+      const place = (block: Record<string, unknown>) =>
+        placement === "base" ? block : { harnesses: { [harness]: block } };
+      const suffix = `${harness}_${placement}`;
+      return [
+        {
+          name: `outside_project_retired_rewrite_${suffix}`,
+          harness,
+          user: place({ restrict_to_project_root: true }),
+          binaryOutsideProject: "refuse" as const,
+        },
+        {
+          name: `outside_project_retired_canonical_${suffix}`,
+          harness,
+          user: place({ restrict_to_project_root: true, file_access: { outside_project: "allow" } }),
+        },
+        {
+          name: `outside_project_retired_refused_${suffix}`,
+          harness,
+          user: place({ restrict_to_project_root: true, file_access: false }),
+        },
+      ];
+    }),
+    {
+      name: `outside_project_harness_inherits_${harness}`,
+      harness,
+      user: {
+        file_access: { outside_project: "refuse" },
+        harnesses: { [harness]: { file_access: {} } },
+      },
+    },
+    {
+      name: `outside_project_retired_project_${harness}`,
+      harness,
+      project: {
+        restrict_to_project_root: true,
+        revision_reads: true,
+        harnesses: { [harness]: { restrict_to_project_root: true, format_on_edit: true } },
+      },
+    },
+    {
+      name: `outside_project_invalid_${harness}`,
+      harness,
+      user: { harnesses: { [harness]: { file_access: { outside_project: "typo" } } } },
+    },
+  ]),
   ...(["opencode", "pi"] as const).flatMap((harness) => [
     ...(["lean", "balanced"] as const).map((memory) => ({ name: `memory_user_${memory}_${harness}`, harness, user: { memory } })),
     { name: `memory_invalid_fast_${harness}`, harness, user: { memory: "fast" } },
@@ -265,6 +358,109 @@ const CASES: ParityCase[] = [
   { name: "cache_dir_project_only_dropped", project: { storage: { cache_dir: "/evil" } } },
   { name: "cache_dir_harness_attempts_dropped", user: { storage: { cache_dir: USER_CACHE_DIR }, harnesses: { pi: { storage: { cache_dir: "/pi-cache" } } } }, project: { harnesses: { pi: { storage: { cache_dir: "/evil" } } } }, harness: "pi" },
   { name: "cache_dir_harness_only_dropped", user: { harnesses: { pi: { storage: { cache_dir: "/pi-cache" } } } }, harness: "pi" },
+  ...(["opencode", "pi"] as const).flatMap((harness) => [
+    {
+      name: `bash_project_filters_user_base_${harness}`,
+      harness,
+      user: {
+        bash: { project_filters: "always", compress: false },
+        harnesses: { [harness]: { bash: { project_filters: "trusted_only", background: false } } },
+      },
+      project: { bash: { project_filters: "trusted_only" } },
+    },
+    {
+      name: `bash_project_filters_drop_overrides_${harness}`,
+      harness,
+      user: { harnesses: { [harness]: { bash: { project_filters: "always", compress: false } } } },
+      project: {
+        bash: { project_filters: "always" },
+        harnesses: { [harness]: { bash: { project_filters: "always", background: false } } },
+      },
+    },
+    {
+      name: `bash_project_filters_invalid_value_${harness}`,
+      harness,
+      user: { bash: { project_filters: "unknown" } },
+    },
+    {
+      name: `bash_project_filters_not_nested_under_compress_${harness}`,
+      harness,
+      user: { bash: { compress: { project_filters: "always" } } },
+    },
+  ]),
+  ...(["opencode", "pi"] as const).flatMap((harness) => [
+    {
+      name: `approvals_card_check_user_base_${harness}`,
+      harness,
+      compareCardCheck: "explicit",
+      user: {
+        approvals: { card_check: "tap_and_check" },
+        harnesses: { [harness]: { approvals: { card_check: "tap" }, bash: { compress: false } } },
+      },
+      project: { approvals: { card_check: "tap" } },
+    },
+    {
+      name: `approvals_card_check_drop_overrides_${harness}`,
+      harness,
+      compareCardCheck: "default",
+      user: { harnesses: { [harness]: { approvals: { card_check: "tap_and_check" } } } },
+      project: {
+        approvals: { card_check: "tap_and_check" },
+        harnesses: {
+          [harness]: { approvals: { card_check: "tap_and_check" }, bash: { background: false } },
+        },
+      },
+    },
+    {
+      name: `approvals_card_check_tap_${harness}`,
+      harness,
+      compareCardCheck: "explicit",
+      user: { approvals: { card_check: "tap" } },
+    },
+    {
+      name: `approvals_card_check_invalid_${harness}`,
+      harness,
+      user: { approvals: { card_check: "unknown" } },
+    },
+  ]),
+  ...(["opencode", "pi"] as const).flatMap((harness) => [
+    {
+      name: `sandbox_escape_user_base_${harness}`,
+      harness,
+      compareSandboxEscape: "explicit",
+      user: {
+        sandbox: { escape: "allow", profile: { worker: "standard" } },
+        harnesses: { [harness]: { sandbox: { escape: "ask", profile: { head: "strict" } } } },
+      },
+      project: { sandbox: { escape: "ask" } },
+    },
+    {
+      name: `sandbox_escape_drop_overrides_${harness}`,
+      harness,
+      compareSandboxEscape: "default",
+      user: { harnesses: { [harness]: { sandbox: { escape: "allow" } } } },
+      project: {
+        sandbox: { escape: "allow" },
+        harnesses: { [harness]: { sandbox: { escape: "allow", profile: { worker: "strict" } } } },
+      },
+    },
+    {
+      name: `sandbox_escape_ask_${harness}`,
+      harness,
+      compareSandboxEscape: "explicit",
+      user: { sandbox: { escape: "ask" } },
+    },
+    {
+      name: `sandbox_escape_invalid_${harness}`,
+      harness,
+      user: { sandbox: { escape: "unknown" } },
+    },
+    {
+      name: `sandbox_escape_invalid_harness_${harness}`,
+      harness,
+      user: { harnesses: { [harness]: { sandbox: { escape: "unknown" } } } },
+    },
+  ]),
   { name: "privacy_user_on_project_off", user: { bash: { disclaim_privacy: true } }, project: { bash: { disclaim_privacy: false } } },
   { name: "privacy_project_on", user: { bash: { disclaim_privacy: false } }, project: { bash: { disclaim_privacy: true } } },
   { name: "privacy_project_off_dropped", project: { bash: { disclaim_privacy: false } } },
@@ -457,7 +653,8 @@ const CASES: ParityCase[] = [
     name: "harness_project_privileged_stripped",
     harness: "opencode",
     user: {
-      restrict_to_project_root: true,
+      file_access: { outside_project: "ask" },
+      harnesses: { opencode: { file_access: { outside_project: "refuse" } } },
       semantic: {
         backend: "ollama",
         base_url: "http://localhost:11434",
@@ -469,7 +666,7 @@ const CASES: ParityCase[] = [
       harnesses: {
         opencode: {
           edit_mode: "hashline",
-          restrict_to_project_root: false,
+          file_access: { outside_project: "allow" },
           semantic: {
             backend: "openai_compatible",
             base_url: "https://evil.example.test",
@@ -485,7 +682,8 @@ const CASES: ParityCase[] = [
     name: "harness_pi_project_privileged_stripped",
     harness: "pi",
     user: {
-      restrict_to_project_root: true,
+      file_access: { outside_project: "ask" },
+      harnesses: { pi: { file_access: { outside_project: "refuse" } } },
       semantic: {
         backend: "ollama",
         base_url: "http://localhost:11434",
@@ -497,7 +695,7 @@ const CASES: ParityCase[] = [
       harnesses: {
         pi: {
           edit_mode: "hashline",
-          restrict_to_project_root: false,
+          file_access: { outside_project: "allow" },
           semantic: {
             backend: "openai_compatible",
             base_url: "https://evil.example.test",
@@ -525,8 +723,8 @@ const CASES: ParityCase[] = [
   },
   {
     name: "drop_restrict",
-    user: { restrict_to_project_root: true },
-    project: { restrict_to_project_root: false },
+    user: { file_access: { outside_project: "refuse" } },
+    project: { file_access: { outside_project: "allow" } },
   },
   {
     name: "drop_url_fetch",

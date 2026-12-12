@@ -75,6 +75,41 @@ pub(super) fn resolve_with_created(
     }
 }
 
+/// Whether `path`, followed through the links on disk now, reaches a folder
+/// the kernel gives each process for itself: `/proc/self`,
+/// `/proc/thread-self`, `/proc/<pid>` or `/dev/fd`. The shell that runs the
+/// command sees its own working folder, root and descriptors there, while
+/// resolving the path here would read the scanner's, so such a path has no
+/// place the scan can name.
+pub(super) fn reaches_own_process(path: &Path) -> bool {
+    let mut stopped = false;
+    resolve_walk(path, None, &[], &[], &mut stopped).is_none() && stopped
+}
+
+/// Whether the physical path `path` is one of the per-process folders
+/// [`reaches_own_process`] lists, or below one.
+fn own_process_folder(path: &Path) -> bool {
+    let mut names = path.components().filter_map(|component| match component {
+        Component::Normal(name) => Some(name),
+        _ => None,
+    });
+    let Some(first) = names.next() else {
+        return false;
+    };
+    let Some(second) = names.next().and_then(OsStr::to_str) else {
+        return false;
+    };
+    if !path.has_root() {
+        return false;
+    }
+    if first == "proc" {
+        matches!(second, "self" | "thread-self")
+            || (!second.is_empty() && second.bytes().all(|byte| byte.is_ascii_digit()))
+    } else {
+        first == "dev" && second == "fd"
+    }
+}
+
 /// `streams` is `None` when stream folders are allowed, and otherwise holds
 /// the project folder for [`stream_path_in`].
 fn resolve_with(path: &Path, streams: Option<Option<&Path>>) -> Option<PathBuf> {
@@ -82,7 +117,8 @@ fn resolve_with(path: &Path, streams: Option<Option<&Path>>) -> Option<PathBuf> 
 }
 
 /// `unknown` is set when the walk stops at a created link with no known
-/// target or below a region.
+/// target, below a region, or at a per-process folder (see
+/// [`reaches_own_process`]), which it never follows.
 fn resolve_walk(
     path: &Path,
     streams: Option<Option<&Path>>,
@@ -110,6 +146,10 @@ fn resolve_walk(
                     continue;
                 }
                 Component::Normal(name) => resolved.push(name),
+            }
+            if own_process_folder(resolved) {
+                *state.unknown = true;
+                return None;
             }
             if let Some(project) = state.streams {
                 if is_stream(resolved, project) {

@@ -1,0 +1,72 @@
+{
+  "/properties/sandbox/properties/profile/properties/worker": {
+    "x-ck-bound": "raise_only",
+    "x-ck-ordering": ["off", "credentials", "standard", "strict"],
+    "x-ck-safety": {
+      "open": { "value": "credentials", "line": "Workers' commands can't read passwords or keys" },
+      "balanced": { "value": "standard", "line": "Workers' commands also can't touch CortexKit's data or start-up files" },
+      "careful": { "value": "standard", "line": "Workers' commands also can't touch CortexKit's data or start-up files" },
+      "locked": { "value": "strict", "line": "Workers' commands write only inside the project" }
+    }
+  },
+  "/properties/sandbox/properties/profile/properties/head": {
+    "x-ck-bound": "raise_only",
+    "x-ck-ordering": ["off", "credentials", "standard", "strict"],
+    "x-ck-safety": {
+      "open": { "value": "off", "line": "Main agents' commands run without a sandbox" },
+      "balanced": { "value": "credentials", "line": "Main agents' commands can't read passwords or keys" },
+      "careful": { "value": "credentials", "line": "Main agents' commands can't read passwords or keys" },
+      "locked": { "value": "strict", "line": "Main agents' commands write only inside the project" }
+    }
+  },
+  "/properties/sandbox/properties/escape": {
+    "x-ck-bound": "raise_only",
+    "x-ck-ordering": ["allow", "ask"],
+    "x-ck-safety": {
+      "open": { "value": "allow", "line": "Commands leave the sandbox without asking" },
+      "balanced": { "value": "ask", "line": "A command that leaves the sandbox asks you" },
+      "careful": { "value": "ask", "line": "A command that leaves the sandbox asks you" },
+      "locked": { "value": "ask", "line": "A command that leaves the sandbox asks you" }
+    }
+  },
+  "/properties/file_access/properties/outside_project": {
+    "x-ck-bound": "raise_only",
+    "x-ck-ordering": ["allow", "ask", "refuse"],
+    "x-ck-safety": {
+      "open": { "value": "allow", "line": "File tools reach any folder without asking" },
+      "balanced": { "value": "ask", "line": "File tools ask before leaving the project" },
+      "careful": { "value": "ask", "line": "File tools ask before leaving the project" },
+      "locked": { "value": "refuse", "line": "File tools stay inside the project" }
+    }
+  },
+  "/properties/approvals/properties/card_check": {
+    "x-ck-bound": "raise_only",
+    "x-ck-ordering": ["tap", "tap_and_check"],
+    "x-ck-safety": {
+      "open": { "value": "tap", "line": "AFT's approval cards need a tap" },
+      "balanced": { "value": "tap", "line": "AFT's approval cards need a tap" },
+      "careful": { "value": "tap_and_check", "line": "Cards need a tap and a check that it's you" },
+      "locked": { "value": "tap_and_check", "line": "Cards need a tap and a check that it's you" }
+    }
+  },
+  "/properties/github/properties/shim": {
+    "x-ck-bound": "raise_only",
+    "x-ck-ordering": [false, true],
+    "x-ck-safety": {
+      "open": { "value": false, "line": "Agents use GitHub with your own sign-in" },
+      "balanced": { "value": true, "line": "Agents post on GitHub as their own bot" },
+      "careful": { "value": true, "line": "Agents post on GitHub as their own bot" },
+      "locked": { "value": true, "line": "Agents post on GitHub as their own bot" }
+    }
+  },
+  "/properties/bash/properties/project_filters": {
+    "x-ck-bound": "raise_only",
+    "x-ck-ordering": ["always", "trusted_only"],
+    "x-ck-safety": {
+      "open": { "value": "always", "line": "A project's output filters run without asking" },
+      "balanced": { "value": "trusted_only", "line": "A project's output filters run after you trust it" },
+      "careful": { "value": "trusted_only", "line": "A project's output filters run after you trust it" },
+      "locked": { "value": "trusted_only", "line": "A project's output filters run after you trust it" }
+    }
+  }
+}

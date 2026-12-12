@@ -1,5 +1,76 @@
 type ConfigObject = Record<string, unknown>;
 
+export const OUTSIDE_PROJECT_VALUES = ["allow", "ask", "refuse"] as const;
+export type OutsideProject = (typeof OUTSIDE_PROJECT_VALUES)[number];
+export const DEFAULT_OUTSIDE_PROJECT: OutsideProject = "ask";
+export const USER_ONLY_CONFIG_REASON =
+  "security: this setting only honors user-level config and project values are ignored";
+const TOP_LEVEL_ONLY_CONFIG_REASON =
+  "This setting must be at the top level of the user settings file.";
+
+export const CARD_CHECK_VALUES = ["tap", "tap_and_check"] as const;
+export type CardCheck = (typeof CARD_CHECK_VALUES)[number];
+export const DEFAULT_CARD_CHECK: CardCheck = "tap";
+
+export function resolveCardCheck(approvals?: { card_check?: CardCheck }): CardCheck {
+  return approvals?.card_check ?? DEFAULT_CARD_CHECK;
+}
+
+export function cardCheckDropReason(
+  approvals: { card_check?: CardCheck } | undefined,
+  tier: "project" | "user_harness",
+): string | undefined {
+  if (approvals?.card_check === undefined) return undefined;
+  return tier === "user_harness" ? TOP_LEVEL_ONLY_CONFIG_REASON : USER_ONLY_CONFIG_REASON;
+}
+
+export const SANDBOX_ESCAPE_VALUES = ["allow", "ask"] as const;
+export type SandboxEscape = (typeof SANDBOX_ESCAPE_VALUES)[number];
+export const DEFAULT_SANDBOX_ESCAPE: SandboxEscape = "ask";
+
+export function resolveSandboxEscape(sandbox?: { escape?: SandboxEscape }): SandboxEscape {
+  return sandbox?.escape ?? DEFAULT_SANDBOX_ESCAPE;
+}
+
+/** Strip the escape setting without dropping the sandbox override's other fields. */
+export function dropSandboxEscapeOverride(
+  sandbox: { escape?: SandboxEscape } | undefined,
+  tier: "project" | "user_harness",
+): string | undefined {
+  if (sandbox?.escape === undefined) return undefined;
+  delete sandbox.escape;
+  return tier === "user_harness" ? TOP_LEVEL_ONLY_CONFIG_REASON : USER_ONLY_CONFIG_REASON;
+}
+
+export const PROJECT_FILTERS_VALUES = ["always", "trusted_only"] as const;
+export type ProjectFilters = (typeof PROJECT_FILTERS_VALUES)[number];
+export const DEFAULT_PROJECT_FILTERS: ProjectFilters = "trusted_only";
+
+/** Strip the filter policy from a copied override before merging its other bash fields. */
+export function dropProjectFiltersOverride(
+  bash: { project_filters?: ProjectFilters },
+  tier: "user" | "project",
+): string | undefined {
+  if (bash.project_filters === undefined) return undefined;
+  delete bash.project_filters;
+  return tier === "user" ? TOP_LEVEL_ONLY_CONFIG_REASON : USER_ONLY_CONFIG_REASON;
+}
+
+export function isOutsideProject(value: unknown): value is OutsideProject {
+  return OUTSIDE_PROJECT_VALUES.some((mode) => mode === value);
+}
+
+export function outsideProjectRank(value: unknown): number {
+  return OUTSIDE_PROJECT_VALUES.indexOf(isOutsideProject(value) ? value : DEFAULT_OUTSIDE_PROJECT);
+}
+
+export function mergeHarnessFileAccess(
+  base: { outside_project?: OutsideProject } | undefined,
+  override: { outside_project?: OutsideProject } | undefined,
+): { outside_project?: OutsideProject } | undefined {
+  return override?.outside_project !== undefined ? override : base;
+}
+
 function object(value: unknown): ConfigObject | undefined {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as ConfigObject)

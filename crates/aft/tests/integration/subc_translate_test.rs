@@ -361,7 +361,9 @@ fn file_urls_decode_to_local_paths_in_translate() {
         Box::new(aft::parser::TreeSitterProvider::new()),
         aft::config::Config {
             project_root: Some(root.into()),
-            restrict_to_project_root: true,
+            file_access: aft_base::config::FileAccessConfig {
+                outside_project: aft_base::config::OutsideProject::Refuse,
+            },
             storage_dir: Some(temp.path().join("storage")),
             ..Default::default()
         },

@@ -679,7 +679,9 @@ fn restricted_paths_keep_same_root_local_and_refuse_external_root() {
         Box::new(TreeSitterProvider::new()),
         crate::context_storage::isolate(Config {
             project_root: Some(session_project.path().to_path_buf()),
-            restrict_to_project_root: true,
+            file_access: aft_base::config::FileAccessConfig {
+                outside_project: aft_base::config::OutsideProject::Refuse,
+            },
             ..Config::default()
         }),
     )
@@ -784,7 +786,13 @@ fn external_plain_folder_respects_configured_and_force_restriction() {
     let (external_project, _, _) = project_with_needle();
     let ctx = test_context(session_project.path());
     for configured in [true, false] {
-        ctx.update_config(|config| config.restrict_to_project_root = configured);
+        ctx.update_config(|config| {
+            config.file_access.outside_project = if configured {
+                aft_base::config::OutsideProject::Refuse
+            } else {
+                aft_base::config::OutsideProject::Ask
+            }
+        });
         let _guard = (!configured).then(|| ctx.force_restrict_guard("aft-search-contract"));
         let response = response_value(handle_semantic_search(
             &request_with_path("needle_symbol", Some("literal"), external_project.path()),

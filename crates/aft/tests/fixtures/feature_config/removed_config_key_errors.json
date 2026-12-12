@@ -1,6 +1,37 @@
 {
   "cases": [
     {
+      "name": "retired outside-project setting in user base and harness are refused before migration",
+      "release": "0.71.0",
+      "tier": "user",
+      "doc": {
+        "restrict_to_project_root": true,
+        "harnesses": {
+          "pi": { "restrict_to_project_root": true, "file_access": { "outside_project": "allow" } }
+        }
+      },
+      "errors": [
+        "removed_config_key:restrict_to_project_root; The setting `restrict_to_project_root` is retired. In your user settings, use `file_access.outside_project` instead. Use `refuse` in place of `true`, and `ask` in place of `false`.",
+        "removed_config_key:harnesses.pi.restrict_to_project_root; The setting `restrict_to_project_root` is retired. In your user settings, use `file_access.outside_project` instead. Use `refuse` in place of `true`, and `ask` in place of `false`."
+      ]
+    },
+    {
+      "name": "retired outside-project setting is dropped from project base and harness",
+      "release": "0.71.0",
+      "tier": "project",
+      "doc": {
+        "restrict_to_project_root": true,
+        "revision_reads": true,
+        "harnesses": { "opencode": { "restrict_to_project_root": false, "format_on_edit": true } }
+      },
+      "errors": [],
+      "translated": {
+        "revision_reads": true,
+        "harnesses": { "opencode": { "format_on_edit": true } }
+      },
+      "notice": "The setting `restrict_to_project_root` is retired. In your user settings, use `file_access.outside_project` instead. Use `refuse` in place of `true`, and `ask` in place of `false`."
+    },
+    {
       "name": "base config",
       "release": "0.65.0",
       "tier": "user",

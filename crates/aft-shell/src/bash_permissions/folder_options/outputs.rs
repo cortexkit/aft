@@ -342,8 +342,10 @@ fn cmake_definition(raw: &str, skip: usize) -> Option<FolderWord> {
 }
 
 /// The files `curl` writes (`-o`, `--dump-header`, `--cookie-jar`, trace
-/// and log files) and the `--output-dir` folder, which it puts in front of
-/// each output name.
+/// and log files, the HSTS, Alt-Svc and TLS session caches it rewrites)
+/// and the `--output-dir` folder, which it puts in front of each output
+/// name. A config file (`-K`) may set any output, and so may a `-w`
+/// format that uses `%output{FILE}`, so those are unknown.
 fn curl(words: &[&str]) -> Vec<FolderWord> {
     const VALUES: &str = "AbCdEeFHKmPQrTtUuwXxYyz";
     let files = Spec {
@@ -357,6 +359,9 @@ fn curl(words: &[&str]) -> Vec<FolderWord> {
             "stderr",
             "libcurl",
             "etag-save",
+            "hsts",
+            "alt-svc",
+            "ssl-sessions",
         ],
         values: VALUES,
         bundles: true,
@@ -380,6 +385,36 @@ fn curl(words: &[&str]) -> Vec<FolderWord> {
     }
     out.extend(files);
     out.extend(folders);
+    let config = Spec {
+        short: "K",
+        long: &["config"],
+        values: "AbCdEeFHmPQrTtUuwXxYyzoDc",
+        bundles: true,
+        abbreviate: true,
+        ..Spec::default()
+    };
+    if !write_options(&config, words).is_empty() {
+        out.push(FolderWord::Unknown);
+    }
+    let formats = Spec {
+        short: "w",
+        long: &["write-out"],
+        values: "AbCdEeFHKmPQrTtUuXxYyzoDc",
+        bundles: true,
+        abbreviate: true,
+        ..Spec::default()
+    };
+    for format in write_options(&formats, words) {
+        // `@FILE` reads the format from a file.
+        let names_file = match &format {
+            FolderWord::Raw(raw) => decode_literal_word(raw)
+                .is_none_or(|text| text.starts_with('@') || text.contains("%output{")),
+            _ => true,
+        };
+        if names_file {
+            out.push(FolderWord::Unknown);
+        }
+    }
     out
 }
 
@@ -468,6 +503,7 @@ mod tests {
                 FolderWord::Raw(raw) => raw,
                 FolderWord::Chain(words) => words.join(" | "),
                 FolderWord::Unknown => "?".to_owned(),
+                FolderWord::Parent(raw) => format!("{raw}/.."),
             })
             .collect()
     }

@@ -1,5 +1,8 @@
 use super::*;
 use aft_engine::test_bridge::search_misc::{CountsTestExt as _, DaemonTestExt as _};
+#[cfg(unix)]
+#[path = "card_check_tests.rs"]
+mod card_check_tests;
 #[path = "consent_expiry_tests.rs"]
 mod expiry_tests;
 #[path = "consent_label_tests.rs"]
@@ -17,7 +20,160 @@ mod program_approvals {
     include!("consent_held_update_tests.rs");
     include!("consent_security_audit_tests.rs");
     include!("consent_speech_end_tests.rs");
+    #[cfg(test)]
+    mod outside_project_bash {
+        use super::*;
+        use aft_base::config::OutsideProject;
 
+        async fn receive(replies: &mut mpsc::Receiver<WriterFrame>) -> Value {
+            let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            serde_json::from_slice(&reply.body).unwrap()
+        }
+
+        #[tokio::test]
+        async fn outside_project_shell_exec_card_only_for_the_outside_ask() {
+            let _lock = CONSENT_TEST_LOCK.lock().await;
+            // Remote wire tests also install a process-wide consent transport.
+            let _transport = crate::subc::consent::TestTransportGuard::lock().await;
+            let f = fixture(FakeCingulate::up());
+            f.ctx.update_config(|config| {
+                config.sandbox.profile.head = crate::config::SandboxMode::Off;
+                config.bash_permissions = true;
+            });
+            let controlled = Controlled::install(f.fake.clone());
+            let run = program(&f, false, "run:outside-bash");
+            let outside = f.dir.path().join("output.txt");
+            std::fs::write(&outside, "not yet written").unwrap();
+            // An input redirect on a directory builtin asks only for the outside file.
+            let command = format!("cd . < '{}'", outside.display());
+            let arguments = json!({"command": command});
+            let dispatch =
+                |req: RawRequest, ctx: &AppContext| crate::commands::bash::handle(&req, ctx);
+
+            let mut replies = f
+                .send_tool(&run, "bash", arguments.clone(), 9050, dispatch)
+                .await;
+            held(&mut replies).await;
+            let card = controlled.request(0).await;
+            assert_eq!(card["operation"], "exec");
+            assert_eq!(card["command"], command);
+            assert_eq!(
+                std::fs::read_to_string(&outside).unwrap(),
+                "not yet written"
+            );
+            controlled.answer(&card, "deny");
+            assert_eq!(late(&f, &run, 9050).await["isError"], true);
+
+            f.ctx.update_config(|config| {
+                config.file_access.outside_project = OutsideProject::Refuse
+            });
+            let mut replies = f
+                .send_tool(&run, "bash", arguments.clone(), 9051, dispatch)
+                .await;
+            let refused = receive(&mut replies).await;
+            assert!(
+                refused.to_string().contains("path_outside_root"),
+                "{refused}"
+            );
+            assert_eq!(f.fake.calls("consent.request").len(), 1);
+            assert_eq!(
+                std::fs::read_to_string(&outside).unwrap(),
+                "not yet written"
+            );
+
+            use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
+            let write_command = format!("cd . > '{}'", outside.display());
+            for (operation, corr) in [
+                (AccessOperation::Read, 9055),
+                (AccessOperation::Write, 9056),
+            ] {
+                crate::db::access_grants::insert(
+                    &f.ctx.db().unwrap().lock().unwrap(),
+                    &access_grants::policy_scope_key(&run),
+                    &AccessGrant {
+                        path: crate::policy_path::policy_path(&outside),
+                        kind: GrantKind::File,
+                        operation,
+                    },
+                )
+                .unwrap();
+                let mut replies = f
+                    .send_tool(
+                        &run,
+                        "bash",
+                        json!({"command":write_command}),
+                        corr,
+                        dispatch,
+                    )
+                    .await;
+                let command_card = if operation == AccessOperation::Read {
+                    let result = receive(&mut replies).await;
+                    assert!(result.to_string().contains("path_outside_root"), "{result}");
+                    None
+                } else {
+                    // The write grant clears the outside-file check, not the
+                    // Bash command ask that lets rules match output redirects.
+                    held(&mut replies).await;
+                    let card = controlled.request(1).await;
+                    assert_eq!(card["operation"], "exec");
+                    assert_eq!(card["command"], write_command);
+                    Some(card)
+                };
+                assert_eq!(
+                    std::fs::read_to_string(&outside).unwrap(),
+                    "not yet written"
+                );
+                if let Some(card) = command_card {
+                    controlled.answer(&card, "allow_once");
+                    let result = late(&f, &run, corr).await;
+                    assert_ne!(result["isError"], true, "{result}");
+                    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "");
+                }
+            }
+            let fresh = f.dir.path().join("ungranted-input.txt");
+            std::fs::write(&fresh, "input").unwrap();
+            let arguments = json!({"command":format!("cd . < '{}'", fresh.display())});
+            f.ctx
+                .update_config(|config| config.file_access.outside_project = OutsideProject::Allow);
+            let mut replies = f.send_tool(&run, "bash", arguments, 9052, dispatch).await;
+            let allowed = receive(&mut replies).await;
+            assert_ne!(allowed["isError"], true, "{allowed}");
+            assert!(allowed.get("held").is_none(), "{allowed}");
+            assert_eq!(f.fake.calls("consent.request").len(), 2);
+
+            let other = "printf still-requires-exec-approval";
+            let mut replies = f
+                .send_tool(&run, "bash", json!({"command": other}), 9053, dispatch)
+                .await;
+            held(&mut replies).await;
+            let card = controlled.request(2).await;
+            assert_eq!(card["operation"], "exec");
+            assert_eq!(card["command"], other);
+            controlled.answer(&card, "deny");
+            assert_eq!(late(&f, &run, 9053).await["isError"], true);
+
+            let invalid =
+                json!({"command":"printf should-not-run", "wait":true, "background":true});
+            for (setting, corr) in [(OutsideProject::Allow, 9054), (OutsideProject::Ask, 9057)] {
+                f.ctx
+                    .update_config(|config| config.file_access.outside_project = setting);
+                let mut replies = f
+                    .send_tool(&run, "bash", invalid.clone(), corr, dispatch)
+                    .await;
+                let refused = receive(&mut replies).await;
+                assert!(
+                    refused
+                        .to_string()
+                        .contains("wait:true cannot be used with background:true"),
+                    "{refused}"
+                );
+            }
+            assert_eq!(f.fake.calls("consent.request").len(), 3);
+        }
+    }
     struct Controlled {
         fake: Arc<FakeCingulate>,
         filed: Notify,
@@ -149,7 +305,7 @@ mod program_approvals {
         })).unwrap()
     }
 
-    async fn held(replies: &mut mpsc::Receiver<WriterFrame>) {
+    pub(super) async fn held(replies: &mut mpsc::Receiver<WriterFrame>) {
         let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
             .await
             .unwrap()
@@ -165,7 +321,7 @@ mod program_approvals {
         );
     }
 
-    async fn late(f: &Fixture, identity: &RouteIdentity, corr: u64) -> Value {
+    pub(super) async fn late(f: &Fixture, identity: &RouteIdentity, corr: u64) -> Value {
         let key = tool_provider::LedgerEdge::key(identity, &format!("program-{corr}"));
         let entry = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -1044,7 +1200,6 @@ fn fixture_with_worker_directory(
         deadlines: StdMutex::default(),
     }
 }
-
 impl Drop for Fixture {
     fn drop(&mut self) {
         install_test_transport(None);
@@ -1052,7 +1207,6 @@ impl Drop for Fixture {
         SETTLED_WAIT_OVERRIDE_MS.store(0, Ordering::SeqCst);
     }
 }
-
 fn read_dispatch(request: RawRequest, ctx: &AppContext) -> Response {
     crate::commands::read::handle_read(&request, ctx)
 }

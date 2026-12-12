@@ -710,6 +710,9 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
             if !user_only_diagnostics.errors.is_empty() {
                 floor = published.as_ref().clone();
             }
+            // Only the user tier can set this policy. Don't apply a concurrent
+            // user loosening until the project text is unchanged again.
+            floor.file_access.outside_project = published.file_access.outside_project;
             // While a hold is active the published values carry hardening
             // from project texts that were never recorded; keep all of it.
             if holding {
@@ -837,9 +840,9 @@ fn hold_project_loosening(candidate: &mut Config, floor: &Config) -> Vec<&'stati
     keep_off!(duplicates, "inspect.categories.duplicates");
     keep_off!(cycles, "inspect.categories.cycles");
     keep_off!(complexity, "inspect.categories.complexity");
-    if floor.restrict_to_project_root && !candidate.restrict_to_project_root {
-        candidate.restrict_to_project_root = true;
-        held.push("restrict_to_project_root");
+    if candidate.file_access.outside_project < floor.file_access.outside_project {
+        candidate.file_access.outside_project = floor.file_access.outside_project;
+        held.push("file_access.outside_project");
     }
     if !floor.url_fetch_allow_private && candidate.url_fetch_allow_private {
         candidate.url_fetch_allow_private = false;
@@ -1103,7 +1106,7 @@ pub fn apply_live_config(published: &Config, candidate: &Config, connected: &Con
     live!("checker", checker);
     // Tool surface and path restriction.
     live!("dev.text_overrides", text_overrides);
-    live!("restrict_to_project_root", restrict_to_project_root);
+    live!("file_access.outside_project", file_access.outside_project);
     live!("url_fetch_allow_private", url_fetch_allow_private);
     // Indexes, views, callgraph, standing roots.
     live!("memory", memory);
@@ -1134,6 +1137,8 @@ pub fn apply_live_config(published: &Config, candidate: &Config, connected: &Con
     live!("sandbox.profile.head", sandbox.profile.head);
     live!("sandbox.write_allow", sandbox.write_allow);
     live!("sandbox.read_deny", sandbox.read_deny);
+    live!("sandbox.escape", sandbox.escape);
+    live!("approvals.card_check", approvals.card_check);
     // Bash runtime.
     live!("bash.enabled", bash.enabled);
     live!("bash.rewrite", experimental_bash_rewrite);
@@ -1150,6 +1155,7 @@ pub fn apply_live_config(published: &Config, candidate: &Config, connected: &Con
     live!("bash.worker_wait_max_ms", bash.worker_wait_max_ms);
     live!("bash.db_schema_hints", bash.db_schema_hints);
     live!("bash.changed_files", bash.changed_files);
+    live!("bash.project_filters", bash.project_filters);
     live!("bash.env", bash.env);
     live!("shell.env_provider", shell.env_provider);
     // A project's `bash.env` values and the user's runon allowlist apply to
@@ -1247,7 +1253,7 @@ fn classification_is_exhaustive(config: &Config) {
         validate_on_edit: _,
         formatter: _,
         checker: _,
-        restrict_to_project_root: _,
+        file_access: _,
         indexes,
         index: _,
         memory: _,
@@ -1260,6 +1266,7 @@ fn classification_is_exhaustive(config: &Config) {
         bash,
         shell,
         sandbox,
+        approvals,
         semantic,
         search: _,
         inspect,
@@ -1295,6 +1302,7 @@ fn classification_is_exhaustive(config: &Config) {
     } = indexes;
     let crate::config::BashConfig {
         changed_files: _,
+        project_filters: _,
         enabled: _,
         host_fallback: _,
         detach_on_user_message: _,
@@ -1320,7 +1328,9 @@ fn classification_is_exhaustive(config: &Config) {
         profile: _,
         write_allow: _,
         read_deny: _,
+        escape: _,
     } = sandbox;
+    let crate::config::ApprovalsConfig { card_check: _ } = approvals;
     let crate::config::SemanticBackendConfig {
         backend: _,
         model: _,

@@ -1,22 +1,34 @@
 /**
  * E2E: how Pi answers the real engine's outside-access asks in each session
  * mode. Print, JSON and RPC sessions read an outside file without an AFT
- * prompt (only Pi's own terminal UI is ever asked); floors (`sandbox.read_deny`) and a configured
- * `restrict_to_project_root: true` refuse in every mode, with no prompt.
+ * prompt (only Pi's own terminal UI is ever asked). Floors (`sandbox.read_deny`)
+ * and `file_access.outside_project: refuse` deny access in every mode.
  */
 
 /// <reference path="../../bun-test.d.ts" />
 
 import { describe, expect, mock, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { withEnv } from "../../../../aft-bridge/src/__tests__/test-utils/env-guard.js";
+import { isolatedAftEnvironment } from "../../../../aft-bridge/src/test-child-environment.js";
+import { loadAftConfig } from "../../config.js";
+import { registerPiToolSurface, resolvePiToolSurface } from "../../tool-registration.js";
 import {
   callToolCall,
   type OutsideAccessPolicy,
   withOutsidePermissionOperation,
 } from "../../tools/_shared.js";
+import {
+  executeTool,
+  makeExtContext,
+  makeMockApi,
+  makeMockBridge,
+  makePluginContext,
+} from "../tool-test-utils.js";
 import { createHarness, prepareBinary } from "./helpers.js";
 
 const binary = await prepareBinary();
@@ -86,7 +98,7 @@ describe.skipIf(!binary.binaryPath)("outside access by session mode (real engine
 
   for (const [label, config] of [
     ["sandbox.read_deny", (outside: string) => ({ sandbox: { read_deny: [outside] } })],
-    ["restrict_to_project_root: true", () => ({ restrict_to_project_root: true })],
+    ["file_access.outside_project: refuse", () => ({ file_access: { outside_project: "refuse" } })],
   ] as const) {
     test(`${label} refuses in every mode and setting, without a prompt`, async () => {
       const outside = await outsideFolder();
@@ -114,4 +126,54 @@ describe.skipIf(!binary.binaryPath)("outside access by session mode (real engine
       }
     }, 60_000);
   }
+
+  test("a migrated user file still hard-blocks an outside path before dispatch", async () => {
+    const root = await outsideFolder();
+    try {
+      const project = join(root, "project");
+      await mkdir(project);
+      const outside = join(await realpath(root), "outside.txt");
+      await writeFile(outside, BODY);
+      const env = isolatedAftEnvironment(join(root, ".aft-env"));
+      const configDir = join(env.XDG_CONFIG_HOME!, "cortexkit");
+      await mkdir(configDir);
+      const userPath = join(configDir, "aft.jsonc");
+      await writeFile(userPath, '{ "restrict_to_project_root": true }');
+
+      // Run the native rewrite used by `aft doctor --fix`.
+      const fixed = spawnSync(binary.binaryPath!, ["fix-config"], {
+        cwd: project,
+        env,
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      expect(fixed.status, `${fixed.error ?? ""}\n${fixed.stdout}\n${fixed.stderr}`).toBe(0);
+      expect(await readFile(userPath, "utf8")).not.toContain("restrict_to_project_root");
+      const config = await withEnv(
+        { HOME: env.HOME, USERPROFILE: env.USERPROFILE, XDG_CONFIG_HOME: env.XDG_CONFIG_HOME },
+        () => loadAftConfig(project),
+      );
+      expect(config.file_access?.outside_project).toBe("refuse");
+
+      const { api, tools } = makeMockApi();
+      const { bridge, calls } = makeMockBridge(() => ({ success: true, text: "ok" }));
+      registerPiToolSurface(
+        api,
+        makePluginContext(bridge, { config }),
+        resolvePiToolSurface(config),
+      );
+      const confirm = mock(async () => true);
+      const extCtx = Object.assign(makeExtContext(project), { hasUI: true, ui: { confirm } });
+      await expect(
+        executeTool(tools.get("write")!, { path: outside, content: "new body" }, extCtx),
+      ).rejects.toThrow(
+        `Blocked: '${outside}' is outside the project. This call cannot ask for access.`,
+      );
+      expect(calls).toEqual([]);
+      expect(confirm).not.toHaveBeenCalled();
+      expect(await readFile(outside, "utf8")).toBe(BODY);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

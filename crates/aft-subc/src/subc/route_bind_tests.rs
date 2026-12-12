@@ -2809,7 +2809,7 @@ fn rebind_never_leaves_a_root_initializing_indefinitely() {
     let mut same = fixture.bind_request(1, "opencode");
     same.params["config"][0]["doc"] = json!(json!({
         "indexes": { "semantic": false },
-        "restrict_to_project_root": true,
+        "file_access": {"outside_project": "refuse"},
     })
     .to_string());
     let same = fixture.submit_bind(&executor, same);

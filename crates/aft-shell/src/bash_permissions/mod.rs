@@ -19,11 +19,14 @@ mod bracket_command_tests;
 mod comparison_word;
 #[cfg(test)]
 mod comparison_word_tests;
+mod copied_links;
 mod copy_options;
 mod created_links;
+mod descriptor_aliases;
 mod executable_case;
 mod folder_options;
 mod function_scope;
+mod git_repository;
 mod glob_matches;
 mod heredoc;
 mod heredoc_args;
@@ -42,6 +45,8 @@ mod link_regions;
 pub(crate) mod locale;
 mod msys_path;
 mod option_paths;
+#[cfg(all(test, unix))]
+mod outside_access_tests;
 mod parse_coverage;
 mod path_lookup;
 mod path_resolution;
@@ -95,11 +100,20 @@ mod review_twenty_tests;
 mod review_twenty_three_tests;
 #[cfg(test)]
 mod review_twenty_two_tests;
+#[cfg(all(test, unix))]
+mod scanner_review_four_tests;
+#[cfg(all(test, unix))]
+mod scanner_review_one_tests;
+#[cfg(all(test, unix))]
+mod scanner_review_three_tests;
+#[cfg(all(test, unix))]
+mod scanner_review_two_tests;
 #[cfg(test)]
 mod token_boundaries_tests;
 #[cfg(test)]
 mod tool_review_tests;
 mod tracked_cwd;
+mod working_directory;
 pub use host::PermissionScanHost;
 use serde::{Deserialize, Serialize};
 
@@ -114,6 +128,10 @@ pub struct PermissionAsk {
     /// unknown commands, not a match against each shell permission rule.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unreadable: bool,
+    /// The only reason for this unreadable ask is the copy-tree scan budget.
+    /// Local shells allowed to leave the project can omit budget-only asks.
+    #[serde(skip)]
+    pub copy_budget_only: bool,
     /// Actual command targets, before an optional parent-folder scope is
     /// offered. Retry coverage must not depend on whether that probe succeeded.
     #[serde(skip)]

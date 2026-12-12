@@ -3,13 +3,19 @@ use std::path::{Path, PathBuf};
 
 use tree_sitter::{Node, Tree};
 
+use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
+
 use super::executable_case::{basename, host_patterns, program_name, ExecutableNames};
 use super::{indirect::ShellSyntax, PermissionScanHost};
 
 use super::{arity, PermissionAsk, PermissionKind};
 
+mod operands;
+use operands::{copy_path, copy_tar_reader, file_operands, symbolic_link_path};
+
 const FILE_COMMANDS: &[&str] = &[
-    "rm", "cp", "mv", "mkdir", "touch", "chmod", "chown", "cat", "cd", "source", ".", "install",
+    "rm", "cp", "mv", "mkdir", "touch", "chmod", "chown", "chgrp", "cat", "cd", "source", ".",
+    "install", "rmdir", "unlink", "shred", "truncate", "mkfifo",
 ];
 /// Commands that make links, whose folder check reads where each link goes
 /// (see `created_links::link_paths`) rather than every word as a path.
@@ -17,10 +23,6 @@ const LINK_MAKERS: &[&str] = &["ln", "link"];
 const CWD_COMMANDS: &[&str] = &["cd", "pushd", "popd"];
 pub const UNKNOWN_CWD_PERMISSION_REASON: &str =
     "Working directory is unknown; approve this exact command.";
-/// File commands whose path arguments are only read. Only these (and `<`
-/// input redirects) may use a read exemption; a command that can modify,
-/// move or delete its arguments always gets the normal external-directory ask.
-const READ_ONLY_FILE_COMMANDS: &[&str] = &["cat"];
 
 /// Decides whether reading one resolved out-of-root path needs no
 /// external-directory ask. The hoisted bash tool passes the background-task
@@ -340,6 +342,7 @@ fn scan_with_cdpath(
                     0,
                     false,
                     false,
+                    false,
                     syntax,
                     syntax,
                     names,
@@ -371,6 +374,7 @@ fn scan_at_depth(
     read_exemption: Option<ReadExemption<'_>>,
     depth: usize,
     input_tail: bool,
+    input_paths: bool,
     quoted_argv_time: bool,
     syntax: ShellSyntax,
     path_syntax: ShellSyntax,
@@ -411,6 +415,36 @@ fn scan_at_depth(
     ) else {
         return vec![parse_failed_ask(true)];
     };
+    // Input redirects of a line that writes through `/dev/stdin` and its kin
+    // may be written (see `descriptor_aliases`).
+    let runs_code = command_nodes.iter().any(|node| {
+        !readable.delegated(*node).is_empty()
+            || !readable.code_files(*node).is_empty()
+            || runs_unseen_code(&readable, source, *node)
+    });
+    let _aliases = super::descriptor_aliases::enter(root, source, runs_code);
+    let mut asks = Vec::new();
+    let mut seen = HashSet::new();
+    // Unknown parts require exact approval; they must not hide targets that
+    // outside-project policy or a command deny rule can still check.
+    let mut unreadable = false;
+    let mut copy_budget_exhausted = false;
+    // An outside working folder is a read only when every command in the
+    // line just reads; see `working_directory::operation`.
+    let cwd_operation = super::working_directory::operation(
+        root,
+        source,
+        command_nodes.iter().map(|&node| {
+            let extra = heredoc_args.get(&node).map_or(&[][..], Vec::as_slice);
+            (node, readable.head(node), extra)
+        }),
+        names,
+    );
+    if let (Some(project_root), Some(cwd)) = (local_project, scan_cwd.as_deref()) {
+        // The starting folder is never an exempt read of a task artifact.
+        push_external_path(&mut asks, &mut seen, project_root, cwd, cwd_operation, None);
+    }
+
     // A signal trap's handler may `cd` between any two commands, so no
     // relative path in the line has a known base. Any path that needs one
     // makes the line unreadable below.
@@ -450,8 +484,6 @@ fn scan_at_depth(
         );
     }
 
-    let mut asks = Vec::new();
-    let mut seen = HashSet::new();
     for (path, at) in readable.write_dirs() {
         let path = Path::new(path);
         let absolute = if path.is_absolute() {
@@ -462,15 +494,24 @@ fn scan_at_depth(
                 None => scan_cwd.as_deref(),
             };
             let Some(cwd) = cwd else {
-                return vec![parse_failed_ask(true)];
+                unreadable = true;
+                continue;
             };
             cwd.join(path)
         };
         let Some(resolved) = super::path_resolution::resolve(&absolute, false) else {
-            return vec![parse_failed_ask(true)];
+            unreadable = true;
+            continue;
         };
         if let Some(project_root) = local_project {
-            push_external_path(&mut asks, &mut seen, project_root, &resolved, None);
+            push_external_path(
+                &mut asks,
+                &mut seen,
+                project_root,
+                &resolved,
+                AccessOperation::Write,
+                None,
+            );
         }
     }
 
@@ -484,16 +525,12 @@ fn scan_at_depth(
     // `if !permission_asks.is_empty()` skips the permission check
     // entirely and the user's `bash: { "*": deny }` rule is bypassed.
     //
-    // Pure `cd` does NOT trigger this branch because tree-sitter still
-    // produces a `command` node for it; the cd handling above just
-    // chooses not to push an ask for that node, which matches OpenCode
-    // and is intentional (cd has no externally visible effect beyond
-    // updating scan_cwd, already handled).
+    // Pure `cd` does not trigger this branch because tree-sitter still
+    // produces a `command` node for it.
     if command_nodes.is_empty() && builtins.is_empty() && !command.trim().is_empty() {
         // Bash still opens the line's redirects (`> w`, `(( 1 )) > w`), so
         // their targets are checked like any command's. A target the scan
         // can't place makes the line unreadable.
-        let mut unknown = false;
         if let Some(project_root) = local_project {
             for (statement, _) in super::redirect_args::compound_statements(root) {
                 collect_statement_redirects(source, statement, scan_cwd.as_deref(), |target| {
@@ -502,13 +539,13 @@ fn scan_at_depth(
                         &mut seen,
                         project_root,
                         read_exemption,
-                        &mut unknown,
+                        &mut unreadable,
                         target,
                     )
                 });
             }
         }
-        asks.push(parse_failed_ask(unknown));
+        asks.push(parse_failed_ask(unreadable));
         return asks;
     }
 
@@ -545,6 +582,13 @@ fn scan_at_depth(
             && (super::path_lookup::skips_path_lookup(decoded, path_syntax)
                 || !path_changes.lookup(node).changed())
     };
+    let may_change_names = |node: Node<'_>, program: &str| {
+        let extra = heredoc_args.get(&node).map_or(&[][..], Vec::as_slice);
+        super::working_directory::reads_command(node, source, extra, program).map_or_else(
+            || super::line_order::may_change_names(program),
+            |reads| !reads,
+        )
+    };
     // Which commands may run before which: a command that removes, renames
     // or creates names changes where a later `cd` through `..` or `ln` goes.
     let all_commands = command_nodes.clone();
@@ -557,7 +601,7 @@ fn scan_at_depth(
                     let program = program_name(basename(head), names);
                     functions.contains(head)
                         || !known_program(node, head)
-                        || super::line_order::may_change_names(program.as_ref())
+                        || may_change_names(node, program.as_ref())
                         || runs_unseen_code(&readable, source, node)
                         || !readable.delegated(node).is_empty()
                         || !readable.code_files(node).is_empty()
@@ -585,7 +629,7 @@ fn scan_at_depth(
             && unseen_code.is_none_or(|at| at > node.start_byte())
     };
     let mut unknown_cwd = false;
-    let mut unreadable_head = false;
+    let mut copy_budget = super::copied_links::Budget::new();
     // Bash opens a compound command's redirects just before the command
     // runs, so check each one in the directory of that moment: before the
     // first simple command at or after the start of what it redirects.
@@ -666,18 +710,18 @@ fn scan_at_depth(
         }
 
         let Some(decoded) = readable.head(node) else {
-            return vec![parse_failed_ask(true)];
+            unreadable = true;
+            tracked.forget();
+            continue;
         };
         let code_cwd = code_cwds
             .get(&node.byte_range())
             .and_then(|cwd| cwd.as_deref());
-        if readable
+        let unreadable_code_file = readable
             .code_files(node)
             .iter()
-            .any(|file| !file.is_ordinary(code_cwd, local_project))
-        {
-            return vec![parse_failed_ask(true)];
-        }
+            .any(|file| !file.is_ordinary(code_cwd, local_project));
+        unreadable |= unreadable_code_file;
         let head = program_name(basename(decoded), names);
         let head = head.as_ref();
         parts[0].text = head.to_owned();
@@ -692,7 +736,7 @@ fn scan_at_depth(
         let known = known_program(node, decoded);
         if function_call
             || !known
-            || super::line_order::may_change_names(head)
+            || may_change_names(node, head)
             || runs_unseen_code(&readable, source, node)
             || !readable.delegated(node).is_empty()
             || !readable.code_files(node).is_empty()
@@ -730,13 +774,27 @@ fn scan_at_depth(
                             &settled,
                             cwd,
                             stack,
-                        )
+                        );
+                        if let Some(path) = cwd.as_deref().and_then(resolve_physical) {
+                            push_external_path(
+                                &mut asks,
+                                &mut seen,
+                                project_root,
+                                &path,
+                                cwd_operation,
+                                None,
+                            );
+                        } else {
+                            // A folder the scan can't place, such as one
+                            // through `/proc/self/cwd`, is unknown.
+                            *cwd = None;
+                        }
                     });
                 }
             }
-            // Alone, these change only the directory the scan follows, so
-            // like OpenCode they get no ask. A redirect that creates or
-            // truncates a file makes the command a write that rules must see.
+            // A plain directory builtin needs no Bash command ask. Its
+            // folder is checked above; redirects that write also need the
+            // command ask so Bash rules can match them.
             if !redirect_writes(source, node) {
                 continue;
             }
@@ -749,9 +807,46 @@ fn scan_at_depth(
         // command's redirects and the line's other commands keep their own
         // asks, so folder and deny rules still match them.
         let non_ascii_head = names.fold_case && !basename(decoded).is_ascii();
-        unreadable_head |= non_ascii_head;
+        unreadable |= non_ascii_head;
         if let Some(project_root) = local_project.filter(|_| !cwd_builtin) {
+            // The words a launcher such as `xargs` adds from its input are
+            // paths the scan can't see; a command that writes them asks for
+            // the exact command (see `indirect::Script::input_paths`).
+            let path_parts: Vec<Part> = parts
+                .iter()
+                .cloned()
+                .chain(omitted.clone().filter(|_| input_paths))
+                .collect();
+            let parts = &path_parts;
             let words: Vec<&str> = parts[1..].iter().map(|part| part.text.as_str()).collect();
+            // A program the command runs from a file (`bash x.sh`,
+            // `make -f f`) is read from it, as `source` reads its file.
+            for file in readable.code_files(node) {
+                if let Some(path) = file.location(code_cwd, local_project) {
+                    push_external_path(
+                        &mut asks,
+                        &mut seen,
+                        project_root,
+                        &path,
+                        AccessOperation::Read,
+                        None,
+                    );
+                }
+            }
+            if head == "git" && !function_call {
+                for cwd in tracked.bases() {
+                    unknown_cwd |= super::git_repository::targets(&words, cwd, |path| {
+                        push_external_path(
+                            &mut asks,
+                            &mut seen,
+                            project_root,
+                            path,
+                            AccessOperation::Write,
+                            None,
+                        );
+                    });
+                }
+            }
             // A link maker's folder check: where each link goes, and the
             // files a hard link reads. Words it can't read are checked like
             // any file command's.
@@ -766,20 +861,30 @@ fn scan_at_depth(
                                     &mut seen,
                                     project_root,
                                     &location,
+                                    AccessOperation::Write,
                                     None,
                                 );
                             }
                             for read in reads {
-                                match literal_path_target(&read, cwd) {
-                                    PathArgTarget::Path(path) => push_external_path(
+                                let mut report = |path: &Path| {
+                                    push_external_path(
                                         &mut asks,
                                         &mut seen,
                                         project_root,
-                                        &path,
+                                        path,
+                                        AccessOperation::Write,
                                         None,
-                                    ),
-                                    PathArgTarget::RelativeToUnknown => unknown_cwd = true,
-                                    _ => {}
+                                    )
+                                };
+                                match literal_path_target(&read, cwd) {
+                                    PathArgTarget::Path(path) => report(&path),
+                                    PathArgTarget::Paths(paths) => {
+                                        paths.iter().for_each(|path| report(path))
+                                    }
+                                    PathArgTarget::RelativeToUnknown | PathArgTarget::Dynamic => {
+                                        unknown_cwd = true
+                                    }
+                                    PathArgTarget::None => {}
                                 }
                             }
                         }
@@ -787,100 +892,104 @@ fn scan_at_depth(
                     }
                 }
             }
-            if FILE_COMMANDS.contains(&head) || link_maker {
-                let exemption = if READ_ONLY_FILE_COMMANDS.contains(&head) {
-                    read_exemption
-                } else {
-                    None
-                };
-                // Paths inside option words (`cp -t../other`) as well.
-                let option_paths = super::option_paths::option_paths(head, &words)
-                    .into_iter()
-                    .map(|path| match path {
-                        super::option_paths::OptionPath::Raw(raw) => PathWord::Raw(raw),
-                        super::option_paths::OptionPath::Literal(text) => PathWord::Literal(text),
-                        super::option_paths::OptionPath::Unknown => PathWord::Unknown,
-                    });
-                let path_words: Vec<PathWord<'_>> = path_args(&parts)
-                    .map(PathWord::Raw)
-                    .chain(option_paths)
-                    .collect();
-                for (word, cwd) in path_words
-                    .iter()
-                    .flat_map(|word| tracked.bases().into_iter().map(move |cwd| (word, cwd)))
-                {
-                    let target = match word {
-                        PathWord::Raw(raw) => path_arg_target(raw, cwd),
-                        PathWord::Literal(text) => literal_path_target(text, cwd),
-                        PathWord::Unknown => PathArgTarget::RelativeToUnknown,
-                    };
-                    match target {
-                        PathArgTarget::Path(path) => {
+            if (FILE_COMMANDS.contains(&head) || link_maker) && !unreadable_code_file {
+                for cwd in tracked.bases() {
+                    for (word, operation) in file_operands(head, &parts, &words, cwd) {
+                        let exemption = if head == "cat" { read_exemption } else { None };
+                        let mut report = |path: &Path| {
                             push_external_path(
                                 &mut asks,
                                 &mut seen,
                                 project_root,
-                                &path,
+                                path,
+                                operation,
                                 exemption,
                             );
-                        }
-                        PathArgTarget::Paths(paths) => {
-                            for path in paths {
-                                push_external_path(
-                                    &mut asks,
-                                    &mut seen,
-                                    project_root,
-                                    &path,
-                                    exemption,
-                                );
+                        };
+                        match word.target(cwd) {
+                            PathArgTarget::Path(path) => report(&path),
+                            PathArgTarget::Paths(paths) => {
+                                paths.iter().for_each(|path| report(path))
                             }
+                            PathArgTarget::RelativeToUnknown => unknown_cwd = true,
+                            // A path the scan can't spell out may be
+                            // anywhere: a write there asks for the exact
+                            // command, a read asks nothing more.
+                            PathArgTarget::Dynamic => {
+                                unknown_cwd |= operation == AccessOperation::Write
+                            }
+                            PathArgTarget::None => {}
                         }
-                        PathArgTarget::RelativeToUnknown => {
-                            unknown_cwd = true;
-                        }
-                        // A dynamic target (e.g. `rm "$DEST/file"`) can't be
-                        // resolved to a concrete directory. Matching native
-                        // OpenCode — which skips dynamic path args entirely — we
-                        // emit NO external_directory ask: the bash command approval
-                        // below already gates the command, and the old wildcard ask
-                        // (`patterns/always: ["*"]`) both rendered as a confusing
-                        // "Access external directory ." and, if "always"-approved,
-                        // granted blanket external-directory access.
-                        PathArgTarget::Dynamic | PathArgTarget::None => {}
                     }
                 }
             }
-            // Folders a tool writes into, named by an option (`tar -C`,
-            // `git --work-tree`) or a `git clone` operand, and the files and
-            // folders a tool writes through an operand or output option
-            // (`rsync`'s destination, `tar -cf`, `curl -o`). A value the scan
-            // can't place leaves the directory unknown.
-            let folders = if function_call {
-                Vec::new()
-            } else {
-                super::folder_options::write_folders(head, &words)
-            };
-            for (folder, cwd) in folders
-                .iter()
-                .flat_map(|folder| tracked.bases().into_iter().map(move |cwd| (folder, cwd)))
-            {
-                let target = super::folder_options::target(folder, cwd);
-                match target {
-                    PathArgTarget::Path(path) => {
-                        push_external_path(&mut asks, &mut seen, project_root, &path, None)
-                    }
-                    PathArgTarget::Paths(paths) => {
-                        for path in paths {
-                            push_external_path(&mut asks, &mut seen, project_root, &path, None);
+            // These options and outputs are write targets. The typed file
+            // operands above cover different commands; the Git selectors
+            // checked by both readers already require write access.
+            if !function_call {
+                for folder in super::folder_options::write_folders(head, &words) {
+                    for cwd in tracked.bases() {
+                        let mut report = |path: &Path| {
+                            push_external_path(
+                                &mut asks,
+                                &mut seen,
+                                project_root,
+                                path,
+                                AccessOperation::Write,
+                                None,
+                            );
+                        };
+                        match super::folder_options::target(&folder, cwd) {
+                            PathArgTarget::Path(path) => report(&path),
+                            PathArgTarget::Paths(paths) => {
+                                paths.iter().for_each(|path| report(path));
+                            }
+                            PathArgTarget::RelativeToUnknown | PathArgTarget::Dynamic => {
+                                unknown_cwd = true;
+                            }
+                            PathArgTarget::None => {}
                         }
                     }
-                    PathArgTarget::RelativeToUnknown | PathArgTarget::Dynamic => {
-                        unknown_cwd = true;
-                    }
-                    PathArgTarget::None => {}
                 }
             }
 
+            if !function_call && super::copied_links::is_copy(head) {
+                let tar_reader = copy_tar_reader(head, node, source, &readable, names);
+                for cwd in tracked.bases() {
+                    let mut links = Vec::new();
+                    let result = super::copied_links::link_targets(
+                        super::copied_links::Command {
+                            head,
+                            args: &tokens[1..],
+                            tar_reader: tar_reader.as_deref(),
+                        },
+                        cwd,
+                        &mut copy_budget,
+                        &mut links,
+                        unquote,
+                        &super::copied_links::Paths {
+                            resolve: &copy_path,
+                            link_path: &symbolic_link_path,
+                        },
+                    );
+                    for link in links {
+                        push_external_path(
+                            &mut asks,
+                            &mut seen,
+                            project_root,
+                            &link,
+                            AccessOperation::Write,
+                            None,
+                        );
+                    }
+                    match result {
+                        Ok(()) => {}
+                        Err(super::copied_links::Unknown::Folder) => unknown_cwd = true,
+                        Err(super::copied_links::Unknown::Budget) => copy_budget_exhausted = true,
+                        Err(super::copied_links::Unknown::Tree) => unreadable = true,
+                    }
+                }
+            }
             for cwd in tracked.bases() {
                 collect_redirection_targets(source, node, cwd, |target| {
                     push_redirect_target(
@@ -937,17 +1046,37 @@ fn scan_at_depth(
         // never a function of that name, so follow them as if written bare.
         // Only the bare spelling names the builtin; a path such as
         // `/usr/bin/command` runs a program in a child process.
-        if decoded == "command" && !function_call && !signal_trap && local_project.is_some() {
+        if let Some(project_root) =
+            local_project.filter(|_| decoded == "command" && !function_call && !signal_trap)
+        {
             let home = std::env::var_os("HOME").map(PathBuf::from);
             let outcome = super::tracked_cwd::outcome(node, &exits);
             tracked.change(outcome, |cwd, stack| {
-                track_command_cwd_change(&parts, home.as_deref(), cdpath, &settled, cwd, stack)
+                track_command_cwd_change(&parts, home.as_deref(), cdpath, &settled, cwd, stack);
+                if let Some(path) = cwd.as_deref().and_then(resolve_physical) {
+                    push_external_path(
+                        &mut asks,
+                        &mut seen,
+                        project_root,
+                        &path,
+                        cwd_operation,
+                        None,
+                    );
+                } else {
+                    *cwd = None;
+                }
             });
+        }
+        if unreadable_code_file
+            && (matches!(decoded, "source" | "." | "builtin") || readable.unknown_cwd_effect(node))
+        {
+            // Sourced code may change directory. Keep the command's redirects,
+            // which were resolved before it ran, but not that base for later commands.
+            tracked.forget();
         }
 
         // Mirror OpenCode's `packages/opencode/src/tool/bash.ts`: only
-        // skip `cd`/`pushd`/`popd` (they have no externally visible effect
-        // beyond updating scan_cwd, already handled above). Every other
+        // skip `cd`/`pushd`/`popd` (their path checks are handled above). Every other
         // command — including `echo` — must produce a bash ask so the
         // user's permission rules (`bash: { "*": deny, ... }`) actually
         // apply. Previous code excluded `echo` here, which let any
@@ -1059,9 +1188,30 @@ fn scan_at_depth(
 
         for script in readable.delegated(node) {
             let local_project = local_project.filter(|_| !script.remote);
-            let cwd = code_cwd
-                .filter(|_| script.same_directory)
-                .map(Path::to_owned);
+            // A launcher that moves to a folder (`env -C`, `sudo -D`) runs
+            // the code there, so the nested scan starts in it and checks it
+            // like any starting folder. One the scan can't place asks for
+            // the exact command, even when the code names no path.
+            let cwd = match &script.folder {
+                None => code_cwd
+                    .filter(|_| script.same_directory)
+                    .map(Path::to_owned),
+                Some(folder) => {
+                    let place = match folder {
+                        super::indirect::Folder::Literal(text) => {
+                            match literal_path_target(text, code_cwd) {
+                                PathArgTarget::Path(path) => Some(path),
+                                _ => None,
+                            }
+                        }
+                        super::indirect::Folder::Unknown => None,
+                    };
+                    if place.is_none() && local_project.is_some() {
+                        unknown_cwd = true;
+                    }
+                    place
+                }
+            };
             let nested_syntax = script.syntax.unwrap_or(syntax);
             // A launcher that runs a program file finds it through `PATH`
             // whatever builtins Bun Shell has, so its target gets the Bash
@@ -1082,6 +1232,10 @@ fn scan_at_depth(
                     read_exemption,
                     depth + 1,
                     script.input_tail,
+                    // A script that keeps the input tail (a launcher such as
+                    // `env`, `nice` or `timeout` running the command `xargs`
+                    // gave it) keeps the paths `xargs` adds to that tail.
+                    script.input_paths || (input_paths && script.input_tail),
                     script.quoted_argv_time,
                     nested_syntax,
                     nested_path_syntax,
@@ -1092,10 +1246,13 @@ fn scan_at_depth(
                 )
             });
             for ask in nested {
-                if ask.unreadable {
-                    return vec![parse_failed_ask(true)];
+                if ask.copy_budget_only {
+                    copy_budget_exhausted = true;
+                } else if ask.unreadable {
+                    unreadable = true;
+                } else {
+                    push_ask(&mut asks, &mut seen, ask);
                 }
-                push_ask(&mut asks, &mut seen, ask);
             }
         }
     }
@@ -1142,12 +1299,8 @@ fn scan_at_depth(
     }
 
     if signal_trap && (unknown_cwd || asks.iter().any(|ask| ask.reason.is_some())) {
-        return vec![parse_failed_ask(true)];
-    }
-    if unreadable_head {
-        asks.push(parse_failed_ask(true));
-    }
-    if unknown_cwd {
+        unreadable = true;
+    } else if unknown_cwd {
         // Even an exact approval must omit the word added for launcher analysis.
         let visible_command = if input_tail {
             super::indirect::without_input_word(command)
@@ -1164,8 +1317,14 @@ fn scan_at_depth(
             always: Vec::new(),
             reason: Some(UNKNOWN_CWD_PERMISSION_REASON.into()),
             unreadable: false,
+            copy_budget_only: false,
             targets: Vec::new(),
         });
+    }
+    if unreadable || copy_budget_exhausted {
+        let mut ask = parse_failed_ask(true);
+        ask.copy_budget_only = !unreadable;
+        asks.push(ask);
     }
     asks
 }
@@ -1180,6 +1339,7 @@ fn parse_failed_ask(unreadable: bool) -> PermissionAsk {
         always: Vec::new(),
         reason: None,
         unreadable,
+        copy_budget_only: false,
         targets: Vec::new(),
     }
 }
@@ -2445,13 +2605,21 @@ fn node_text<'source>(source: &'source str, node: Node<'_>) -> &'source str {
 
 enum RedirectTarget {
     /// A resolved redirect target. `input_only` is true only for a plain `<`
-    /// redirect, which reads the file and never writes it.
+    /// redirect, which reads the file and never writes it. For such a
+    /// redirect, `descriptor` is the descriptor it opens, when the scan can
+    /// tell; other redirects don't use it.
     Path {
         path: PathBuf,
         input_only: bool,
+        descriptor: Option<u32>,
     },
     RelativeToUnknown,
-    Dynamic,
+    /// A target the scan can't spell out; `input_only` and `descriptor` as
+    /// for `Path`.
+    Dynamic {
+        input_only: bool,
+        descriptor: Option<u32>,
+    },
 }
 
 pub(super) enum PathArgTarget {
@@ -2473,18 +2641,36 @@ fn push_redirect_target(
     unknown_cwd: &mut bool,
     target: RedirectTarget,
 ) {
+    // An input file the line may write through a descriptor alias counts as
+    // written (see `descriptor_aliases`).
+    let reads_only = |input_only: bool, descriptor: Option<u32>| {
+        input_only && !super::descriptor_aliases::reopens(descriptor)
+    };
     match target {
-        RedirectTarget::Path { path, input_only } => {
-            // Only a plain `<` input redirect reads its target; `>`, `>>`,
-            // `&>`, `<>` and friends can create or truncate it.
-            let exemption = if input_only { read_exemption } else { None };
-            push_external_path(asks, seen, project_root, &path, exemption);
+        RedirectTarget::Path {
+            path,
+            input_only,
+            descriptor,
+        } => {
+            push_external_path(
+                asks,
+                seen,
+                project_root,
+                &path,
+                redirect_operation(reads_only(input_only, descriptor)),
+                read_exemption,
+            );
         }
         RedirectTarget::RelativeToUnknown => *unknown_cwd = true,
-        // Dynamic redirect target (e.g. `echo hi > "$FOO/bar"`): no
-        // external_directory ask, same rationale as dynamic path args — match
-        // native OpenCode and rely on the bash approval.
-        RedirectTarget::Dynamic => {}
+        // A target the scan can't spell out (`echo hi > "$FOO/bar"`) may be
+        // anywhere, so a write to it asks for the exact command. Reading
+        // one asks nothing more, unless the line may write its input files
+        // through a descriptor alias.
+        RedirectTarget::Dynamic {
+            input_only,
+            descriptor,
+        } if !reads_only(input_only, descriptor) => *unknown_cwd = true,
+        RedirectTarget::Dynamic { .. } => {}
     }
 }
 
@@ -2500,7 +2686,7 @@ fn redirect_writes(source: &str, command: Node<'_>) -> bool {
         .any(|redirect| writes_file(source, redirect))
 }
 
-fn writes_file(source: &str, redirect: Node<'_>) -> bool {
+pub(super) fn writes_file(source: &str, redirect: Node<'_>) -> bool {
     let mut cursor = redirect.walk();
     if redirect.kind() == "heredoc_redirect" {
         let redirects: Vec<_> = redirect
@@ -2625,6 +2811,12 @@ fn collect_redirection_targets_from_node(
         let arguments = super::redirect_args::trailing(node);
         let input_only =
             file_redirect && node.children(&mut cursor).any(|child| child.kind() == "<");
+        // `N<` opens descriptor N, a bare `<` descriptor 0. A descriptor
+        // named some other way (`{fd}<`) can't be told.
+        let descriptor = match node.child_by_field_name("descriptor") {
+            Some(number) => node_text(source, number).parse::<u32>().ok(),
+            None => Some(0),
+        };
         let number_is_path = file_redirect
             && !node
                 .children(&mut cursor)
@@ -2634,7 +2826,14 @@ fn collect_redirection_targets_from_node(
                 continue;
             }
             if is_dynamic_node(child) {
-                on_target(RedirectTarget::Dynamic);
+                // Only a file redirect opens its target; a here-string's
+                // text is input.
+                if file_redirect {
+                    on_target(RedirectTarget::Dynamic {
+                        input_only,
+                        descriptor,
+                    });
+                }
                 continue;
             }
             if matches!(
@@ -2644,19 +2843,28 @@ fn collect_redirection_targets_from_node(
             {
                 let text = node_text(source, child);
                 match path_arg_target(text, cwd) {
-                    PathArgTarget::Path(path) => {
-                        on_target(RedirectTarget::Path { path, input_only })
-                    }
+                    PathArgTarget::Path(path) => on_target(RedirectTarget::Path {
+                        path,
+                        input_only,
+                        descriptor,
+                    }),
                     PathArgTarget::Paths(paths) => {
                         for path in paths {
-                            on_target(RedirectTarget::Path { path, input_only })
+                            on_target(RedirectTarget::Path {
+                                path,
+                                input_only,
+                                descriptor,
+                            })
                         }
                     }
                     PathArgTarget::RelativeToUnknown => {
                         on_target(RedirectTarget::RelativeToUnknown);
                     }
-                    PathArgTarget::Dynamic => on_target(RedirectTarget::Dynamic),
-                    PathArgTarget::None => {}
+                    PathArgTarget::Dynamic if file_redirect => on_target(RedirectTarget::Dynamic {
+                        input_only,
+                        descriptor,
+                    }),
+                    PathArgTarget::Dynamic | PathArgTarget::None => {}
                 }
             }
         }
@@ -3091,16 +3299,6 @@ fn changed_names(
     out
 }
 
-/// A word a file command reads as a path.
-enum PathWord<'a> {
-    /// A word as written.
-    Raw(&'a str),
-    /// A path after quote removal, taken from an option word.
-    Literal(String),
-    /// A path in an option word the scan can't separate.
-    Unknown,
-}
-
 /// The words bash's commands may read as paths: every word not spelled as
 /// an option (after quote removal), every word after `--`, and every word
 /// after the first operand. The BSD tools on macOS, and GNU ones under
@@ -3231,14 +3429,54 @@ pub(super) fn expanded_text(arg: &str, cwd: Option<&Path>) -> Result<String, Pat
     };
     let text = home(&text, cwd);
     if dynamic(&text) {
+        if per_process_prefix(&text) {
+            return Err(PathArgTarget::RelativeToUnknown);
+        }
         return Err(PathArgTarget::Dynamic);
     }
     Ok(text)
 }
 
+/// Whether the fixed text before the first expansion in `text` may lead
+/// into one of the folders the kernel gives each process for itself,
+/// `/proc` or `/dev/fd`. Such a path leads through the shell's own folders,
+/// which the scan can't place, whatever the expansion gives:
+/// `/proc/$$/cwd/..` climbs out of the shell's working folder. The names
+/// are read in turn, folding `.`, `..` and repeated slashes, and the path
+/// counts once any prefix of it names one of those folders, so a later
+/// `..` can't fold it away (`/dev/fd/../cwd` is `/proc/self/cwd`). The
+/// last name, which the expansion may continue, counts when it starts
+/// like one (`/proc$x`).
+fn per_process_prefix(text: &str) -> bool {
+    let fixed = &text[..text.find(['$', '`']).unwrap_or(text.len())];
+    let Some(rest) = fixed.strip_prefix('/') else {
+        return false;
+    };
+    let reaches = |names: &[&str]| matches!(names, ["proc", ..] | ["dev", "fd", ..]);
+    let (complete, partial) = rest.rsplit_once('/').unwrap_or(("", rest));
+    let mut names = Vec::new();
+    for name in complete.split('/') {
+        match name {
+            "" | "." => {}
+            ".." => {
+                names.pop();
+            }
+            name => names.push(name),
+        }
+        if reaches(&names) {
+            return true;
+        }
+    }
+    match names.as_slice() {
+        [] => partial.starts_with("proc"),
+        ["dev"] => partial.starts_with("fd"),
+        _ => false,
+    }
+}
+
 /// The target of a word bash passes as exactly `text`, with no expansion
 /// and no glob left in it.
-fn literal_path_target(text: &str, cwd: Option<&Path>) -> PathArgTarget {
+pub(super) fn literal_path_target(text: &str, cwd: Option<&Path>) -> PathArgTarget {
     path_text_target(text, cwd, false)
 }
 
@@ -3540,10 +3778,23 @@ fn dynamic(text: &str) -> bool {
 /// with `lnk -> ../other` is the `w` next to `other`. A part that doesn't
 /// exist yet is appended as written.
 fn resolve_existing(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| {
+    // A per-process folder would resolve to the scanner's own; keep such a
+    // path as written (see `resolve_physical`).
+    on_disk(path).unwrap_or_else(|| super::normalize_path(path))
+}
+
+/// [`resolve_existing`], or `None` for a path through `/proc/self/cwd` or
+/// one of its kin (see `path_resolution::reaches_own_process`): the shell
+/// that runs the command finds its own folders there, not the scanner's,
+/// which resolving here would give.
+fn on_disk(path: &Path) -> Option<PathBuf> {
+    if super::path_resolution::reaches_own_process(path) {
+        return None;
+    }
+    Some(std::fs::canonicalize(path).unwrap_or_else(|_| {
         let resolved = super::path_resolution::resolve(path, false);
         super::normalize_path(resolved.as_deref().unwrap_or(path))
-    })
+    }))
 }
 
 /// [`resolve_existing`]: `path` as the folders on disk lead now, without
@@ -3555,13 +3806,13 @@ pub(super) fn resolve_on_disk(path: &Path) -> PathBuf {
 /// [`resolve_existing`] for a path the line uses, which also follows the
 /// symlinks and hard links that commands earlier in the line create (see
 /// `created_links`). `None` when it leads through one whose target the
-/// scan can't tell.
+/// scan can't tell, or through a per-process folder (see [`on_disk`]).
 pub(super) fn resolve_physical(path: &Path) -> Option<PathBuf> {
     if super::msys_path::readings_differ(path) {
         return None;
     }
     match super::created_links::resolve(path) {
-        super::created_links::Resolved::Unaffected => Some(resolve_existing(path)),
+        super::created_links::Resolved::Unaffected => on_disk(path),
         super::created_links::Resolved::Through(path) => Some(super::normalize_path(&path)),
         super::created_links::Resolved::Unknown => None,
     }
@@ -3590,6 +3841,7 @@ fn push_bash_ask(
             always: vec![format!("{stable} *")],
             reason: None,
             unreadable: false,
+            copy_budget_only: false,
             targets: Vec::new(),
         },
     );
@@ -3615,20 +3867,31 @@ fn is_device_file(s: &str) -> bool {
         .is_some_and(|fd| !fd.is_empty() && fd.bytes().all(|b| b.is_ascii_digit()))
 }
 
+fn redirect_operation(input_only: bool) -> AccessOperation {
+    // Only a plain `<` input redirect reads its target; `>`, `>>`,
+    // `&>`, `<>` and friends can create or truncate it.
+    if input_only {
+        AccessOperation::Read
+    } else {
+        AccessOperation::Write
+    }
+}
+
 fn push_external_path(
     asks: &mut Vec<PermissionAsk>,
     seen: &mut HashSet<String>,
     project_root: &Path,
     path: &Path,
+    operation: AccessOperation,
     read_exemption: Option<ReadExemption<'_>>,
 ) {
     if within(path, project_root) || super::is_system_temp_path(path) {
         return;
     }
-    if read_exemption.is_some_and(|is_exempt| is_exempt(path)) {
+    if operation == AccessOperation::Read && read_exemption.is_some_and(|is_exempt| is_exempt(path))
+    {
         return;
     }
-    use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
     let grant = AccessGrant {
         path: path.to_path_buf(),
         kind: if path.is_dir() {
@@ -3636,8 +3899,7 @@ fn push_external_path(
         } else {
             GrantKind::File
         },
-        // Folder eligibility is identical for read and write approvals.
-        operation: AccessOperation::Read,
+        operation,
     };
     let scope = crate::access_policy::directory_scope(&grant);
     let pattern = match scope.kind {
@@ -3653,6 +3915,7 @@ fn push_external_path(
             always: vec![pattern],
             reason: None,
             unreadable: false,
+            copy_budget_only: false,
             targets: vec![grant],
         },
     );
@@ -3682,14 +3945,20 @@ fn push_ask(asks: &mut Vec<PermissionAsk>, seen: &mut HashSet<String>, ask: Perm
             && existing.patterns == ask.patterns
             && existing.always == ask.always
     }) {
+        existing.unreadable |= ask.unreadable;
+        existing.copy_budget_only &= ask.copy_budget_only;
         // A single displayed folder ask may represent several files. Keep all
         // of them so approving one file cannot authorize its unapproved sibling.
         for target in ask.targets {
-            if !existing
+            if let Some(prior) = existing
                 .targets
-                .iter()
-                .any(|prior| same_external_target(prior, &target))
+                .iter_mut()
+                .find(|prior| same_external_target(prior, &target))
             {
+                if target.operation == AccessOperation::Write {
+                    prior.operation = AccessOperation::Write;
+                }
+            } else {
                 existing.targets.push(target);
             }
         }
@@ -3705,7 +3974,7 @@ fn same_external_target(
         == crate::windows_path::normalize_windows_path(&right.path);
     #[cfg(not(windows))]
     let same_path = left.path == right.path;
-    same_path && left.kind == right.kind && left.operation == right.operation
+    same_path && left.kind == right.kind
 }
 
 #[cfg(test)]
@@ -4187,12 +4456,20 @@ mod tests {
         let asks = scan_with_project_root(&command, &project, &outside);
         assert_eq!(
             asks.len(),
-            1,
-            "only the outer cat command may ask: {asks:?}"
+            2,
+            "only the working directory and outer cat command may ask: {asks:?}"
         );
-        assert_eq!(asks[0].kind, PermissionKind::Bash);
-        assert_eq!(asks[0].always, ["cat *"]);
-        assert!(asks[0].patterns[0].starts_with("cat > "));
+        assert_eq!(
+            asks[0].targets,
+            [AccessGrant {
+                path: outside.canonicalize().unwrap(),
+                kind: GrantKind::Subtree,
+                operation: AccessOperation::Read,
+            }]
+        );
+        assert_eq!(asks[1].kind, PermissionKind::Bash);
+        assert_eq!(asks[1].always, ["cat *"]);
+        assert!(asks[1].patterns[0].starts_with("cat > "));
     }
 
     #[test]
@@ -4728,7 +5005,10 @@ mod tests {
                 "cd \"$TARGET\" && cd /usr && rm aft-scan-probe",
                 project.path()
             ),
-            usr
+            [
+                (vec!["/usr/*".to_string()], vec!["/usr/*".to_string()]),
+                usr[0].clone()
+            ]
         );
         assert_eq!(
             external_ask_shapes("cd \"$TARGET\" && rm /usr/aft-scan-probe", project.path()),
@@ -4754,19 +5034,26 @@ mod tests {
             ),
             ("echo hi | cat > /usr/aft-scan-probe", "/usr/aft-scan-probe"),
         ] {
+            let mut expected = Vec::new();
+            if command.starts_with("cd ") {
+                expected.push((vec!["/usr/*".to_string()], vec!["/usr/*".to_string()]));
+            }
+            expected.push((vec![target.to_string()], vec![target.to_string()]));
             assert_eq!(
                 external_ask_shapes(command, project.path()),
-                vec![(vec![target.to_string()], vec![target.to_string()])],
+                expected,
                 "{command}"
             );
         }
-        assert!(external_ask_shapes("echo hi > out.txt && cd /usr", project.path()).is_empty());
+        assert_eq!(
+            external_ask_shapes("echo hi > out.txt && cd /usr", project.path()),
+            [(vec!["/usr/*".to_string()], vec!["/usr/*".to_string()])]
+        );
     }
 
     #[cfg(windows)]
     #[test]
     fn external_target_dedup_normalizes_windows_path_spellings() {
-        use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
         for (plain, verbatim) in [
             (r"D:/a/aft/file.txt", r"\\?\d:\a\aft\file.txt"),
             (
@@ -4774,69 +5061,81 @@ mod tests {
                 r"\\?\UNC\server\share\folder\file.txt",
             ),
         ] {
-            let original = AccessGrant {
-                path: PathBuf::from(verbatim),
-                kind: GrantKind::File,
-                operation: AccessOperation::Read,
-            };
-            let pattern = "unchanged-host-pattern/*";
-            let ask = |target| PermissionAsk {
-                kind: PermissionKind::ExternalDirectory,
-                patterns: vec![pattern.into()],
-                always: vec![pattern.into()],
-                reason: None,
-                unreadable: false,
-                targets: vec![target],
-            };
-            let mut asks = Vec::new();
-            let mut seen = HashSet::new();
-            push_ask(&mut asks, &mut seen, ask(original.clone()));
-            push_ask(
-                &mut asks,
-                &mut seen,
-                ask(AccessGrant {
-                    path: PathBuf::from(plain),
-                    ..original.clone()
-                }),
-            );
-            assert_eq!(asks.len(), 1);
-            assert_eq!(
-                asks[0].targets,
-                [original.clone()],
-                "equivalent targets should merge without rewriting the first spelling"
-            );
-            push_ask(
-                &mut asks,
-                &mut seen,
-                ask(AccessGrant {
-                    kind: GrantKind::Subtree,
-                    ..original.clone()
-                }),
-            );
-            push_ask(
-                &mut asks,
-                &mut seen,
-                ask(AccessGrant {
-                    operation: AccessOperation::Write,
-                    ..original.clone()
-                }),
-            );
-            push_ask(
-                &mut asks,
-                &mut seen,
-                ask(AccessGrant {
-                    path: original.path.with_file_name("other.txt"),
-                    ..original
-                }),
-            );
-            assert_eq!(
-                asks[0].targets.len(),
-                4,
-                "different kind, mode or path must remain distinct"
-            );
-            assert_eq!(asks[0].patterns, [pattern]);
-            assert_eq!(asks[0].always, [pattern]);
+            assert_external_target_dedup(plain, verbatim);
         }
+    }
+
+    #[test]
+    fn external_target_dedup_preserves_distinct_paths_and_kinds() {
+        assert_external_target_dedup("dir/file.txt", "dir/file.txt");
+    }
+
+    fn assert_external_target_dedup(alias: &str, first: &str) {
+        use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
+        let original = AccessGrant {
+            path: PathBuf::from(first),
+            kind: GrantKind::File,
+            operation: AccessOperation::Read,
+        };
+        let pattern = "unchanged-host-pattern/*";
+        let ask = |target| PermissionAsk {
+            kind: PermissionKind::ExternalDirectory,
+            patterns: vec![pattern.into()],
+            always: vec![pattern.into()],
+            reason: None,
+            unreadable: false,
+            copy_budget_only: false,
+            targets: vec![target],
+        };
+        let mut asks = Vec::new();
+        let mut seen = HashSet::new();
+        let alias = AccessGrant {
+            path: PathBuf::from(alias),
+            ..original.clone()
+        };
+        push_ask(&mut asks, &mut seen, ask(original.clone()));
+        push_ask(&mut asks, &mut seen, ask(alias.clone()));
+        assert_eq!(asks.len(), 1);
+        assert_eq!(
+            asks[0].targets,
+            [original.clone()],
+            "equivalent targets should merge without rewriting the first spelling"
+        );
+
+        let subtree = AccessGrant {
+            kind: GrantKind::Subtree,
+            ..original.clone()
+        };
+        let sibling = AccessGrant {
+            path: original.path.with_file_name("other.txt"),
+            ..original.clone()
+        };
+        push_ask(&mut asks, &mut seen, ask(subtree.clone()));
+        push_ask(
+            &mut asks,
+            &mut seen,
+            ask(AccessGrant {
+                operation: AccessOperation::Write,
+                ..alias.clone()
+            }),
+        );
+        push_ask(&mut asks, &mut seen, ask(alias));
+        push_ask(&mut asks, &mut seen, ask(sibling.clone()));
+        // A write grant already covers reads of the same path and kind. It
+        // must not widen to the subtree or a sibling, or lose write on a later read.
+        assert_eq!(
+            asks[0].targets,
+            [
+                AccessGrant {
+                    operation: AccessOperation::Write,
+                    ..original
+                },
+                subtree,
+                sibling,
+            ]
+        );
+        assert_eq!(asks[0].patterns, [pattern]);
+        assert_eq!(asks[0].always, [pattern]);
     }
 
     fn expected_new_file(scan_cwd: &Path, file: &str) -> PathBuf {
@@ -4889,13 +5188,16 @@ mod tests {
                 "expected {arg} to be skipped as a device path"
             );
         }
+        // Every other path below `/dev/fd` leads through this process's own
+        // descriptors, which the shell running the command does not share,
+        // so the scan can't place it and asks for the exact command.
         for arg in ["/dev/fd/../sda", "/dev/fd/", "/dev/fd/2x", "/dev/fd/2/x"] {
             assert!(
                 matches!(
                     path_arg_target(arg, Some(Path::new("/tmp"))),
-                    PathArgTarget::Path(_)
+                    PathArgTarget::RelativeToUnknown
                 ),
-                "expected {arg} to be treated as a regular path (fail closed)"
+                "expected {arg} to be unknown (fail closed)"
             );
         }
     }
@@ -5016,12 +5318,119 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn outside_workdir_reads_do_not_use_the_artifact_exemption() {
+        let project = tempfile::tempdir().unwrap();
+        let outside = Path::new("/usr").canonicalize().unwrap();
+        for (command, cwd) in [("cd /usr && ls", project.path()), ("ls", outside.as_path())] {
+            let asks = scan_with_syntax(
+                command,
+                project.path(),
+                cwd,
+                Some(&|_| true),
+                ShellSyntax::Bash,
+            );
+            let targets: Vec<_> = asks.into_iter().flat_map(|ask| ask.targets).collect();
+            assert_eq!(
+                targets,
+                [AccessGrant {
+                    path: outside.clone(),
+                    kind: GrantKind::Subtree,
+                    operation: AccessOperation::Read,
+                }],
+                "{command}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_move_and_install_scan_each_operand_with_its_own_access() {
+        use AccessOperation::{Read, Write};
+
+        let project = tempfile::tempdir().unwrap();
+        for (command, source, destination) in [
+            ("cp -R /usr/aft-in /usr/aft-out", Read, Some(Write)),
+            ("cp -- /usr/aft-in /usr/aft-out", Read, Some(Write)),
+            ("cp -t /usr/aft-out /usr/aft-in", Read, Some(Write)),
+            (
+                "cp --target-directory='/usr/aft-out' /usr/aft-in",
+                Read,
+                Some(Write),
+            ),
+            ("cp /usr/aft-in \"$TARGET\"", Read, None),
+            ("mv /usr/aft-in /usr/aft-out", Write, Some(Write)),
+            (
+                "mv --target-directory /usr/aft-out /usr/aft-in",
+                Write,
+                Some(Write),
+            ),
+            ("install -m 755 /usr/aft-in /usr/aft-out", Read, Some(Write)),
+            ("install -d /usr/aft-in /usr/aft-out", Write, Some(Write)),
+        ] {
+            let asks = scan_with_syntax(
+                command,
+                project.path(),
+                project.path(),
+                Some(&|_| true),
+                ShellSyntax::Bash,
+            );
+            let targets = asks
+                .into_iter()
+                .flat_map(|ask| ask.targets)
+                .map(|target| (target.path, target.operation))
+                .collect::<Vec<_>>();
+            let expected = [(PathBuf::from("/usr/aft-in"), source)]
+                .into_iter()
+                .chain(destination.map(|mode| (PathBuf::from("/usr/aft-out"), mode)))
+                .collect::<Vec<_>>();
+            assert_eq!(targets, expected, "{command}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symbolic_links_scan_their_outside_locations_not_the_stored_text() {
+        let project = tempfile::tempdir().unwrap();
+        for (command, expected) in [
+            (
+                "ln -s /usr/aft-in /usr/aft-out",
+                &["/usr/aft-out", "/usr/aft-out/aft-in"][..],
+            ),
+            (
+                "ln -st/usr/aft-out /usr/aft-in",
+                &["/usr/aft-out/aft-in"][..],
+            ),
+        ] {
+            let asks = scan_with_syntax(
+                command,
+                project.path(),
+                project.path(),
+                Some(&|_| true),
+                ShellSyntax::Bash,
+            );
+            let targets = asks
+                .into_iter()
+                .flat_map(|ask| ask.targets)
+                .collect::<Vec<_>>();
+            assert_eq!(targets.len(), expected.len(), "{command}: {targets:?}");
+            for path in expected {
+                assert!(
+                    targets.iter().any(|target| target.path == Path::new(path)
+                        && target.operation == AccessOperation::Write),
+                    "{command}: {targets:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn pushd_and_popd_move_the_scan_directory() {
         let project = tempfile::tempdir().unwrap();
         let asks = external_asks("pushd /usr && rm aft-scan-probe", project.path());
-        assert_eq!(asks, vec!["/usr/aft-scan-probe".to_string()]);
+        assert_eq!(asks, ["/usr/*", "/usr/aft-scan-probe"]);
         let asks = external_asks("pushd /usr && popd && rm aft-scan-probe", project.path());
-        assert!(asks.is_empty(), "{asks:?}");
+        assert_eq!(asks, ["/usr/*"]);
     }
 
     #[test]
@@ -5196,6 +5605,8 @@ mod tests {
 
     #[test]
     fn variable_directory_change_in_worktree_command_keeps_paths_unknown() {
+        use crate::access_policy::AccessOperation;
+
         let project = tempfile::tempdir().unwrap();
         let command = concat!(
             "cd ~/Work/Projects/CortexKit/aft || exit 1; ",
@@ -5207,10 +5618,16 @@ mod tests {
             "benchmarks/aft-search/slice-descriptors/b.json"
         );
         assert_unknown_cwd_ask(command, project.path());
+        // The copy's relative operands follow an unknown `cd`, so they must
+        // not resolve to a target against the folder before it. The only
+        // target left is the first `cd` destination, written by git.
         let asks = scan_with_project_root(command, project.path(), project.path());
+        let targets: Vec<_> = asks.iter().flat_map(|ask| &ask.targets).collect();
         assert!(
-            asks.iter()
-                .all(|ask| ask.kind != PermissionKind::ExternalDirectory),
+            targets.iter().all(|target| {
+                target.path.ends_with("Work/Projects/CortexKit/aft")
+                    && target.operation == AccessOperation::Write
+            }),
             "{asks:?}"
         );
     }

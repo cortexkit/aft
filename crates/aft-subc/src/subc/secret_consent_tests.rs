@@ -1891,10 +1891,13 @@ async fn lost_or_garbled_secret_filing_is_refiled_identically_once_then_withdraw
                 assert_eq!(calls.len(), if fail_recovery { 2 } else { 3 });
                 assert_eq!(calls[0].method, "consent.request");
                 assert_eq!(calls[1].method, "consent.request");
-                assert_eq!(
-                    calls[0].params, calls[1].params,
-                    "the complete request body, including expiry, is replayed byte for byte"
-                );
+                let expected = br#"{"method":"consent.request","params":{"kind":"secret_use","secret_use":{"items":[{"request_id":"01HF7YAT000000000000000001","statement_b64url":"c3RhdGVtZW50"}]}}}"#;
+                for call in &calls[..2] {
+                    assert_eq!(
+                        super::super::consent::encode(call.method, &call.params).unwrap(),
+                        expected.as_slice()
+                    );
+                }
                 assert!(calls.iter().all(|call| call.scope == calls[0].scope
                     && call.project_root == calls[0].project_root
                     && call.session == calls[0].session));

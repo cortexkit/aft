@@ -213,6 +213,14 @@ fn assert_case(dir: &Path) -> Option<String> {
 
     // Expected = Config::default() with the captured TS configure params overlaid.
     let mut golden = golden;
+    // The plugin omits the retired value; the binary rewrites the user file
+    // before resolving it. Compare that handoff to the expected binary value.
+    if let Some(binary_value) = golden
+        .as_object_mut()
+        .and_then(|object| object.remove("binary_outside_project"))
+    {
+        golden["file_access"]["outside_project"] = binary_value;
+    }
     // A project's `bash.env` is carried as `project_env` on the TypeScript side;
     // the Rust resolver reads the same values from the project tier itself.
     golden

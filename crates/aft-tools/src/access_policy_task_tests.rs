@@ -82,7 +82,7 @@ fn fixture() -> Fixture {
         Config {
             project_root: Some(root),
             storage_dir: Some(storage.clone()),
-            restrict_to_project_root: false,
+            file_access: Default::default(),
             ..Config::default()
         },
     );

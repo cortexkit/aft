@@ -244,6 +244,15 @@ describe("OpenCode 2: a command the scanner could not read", () => {
     expect(exit._tag).toBe("Success");
   });
 
+  test("a session allow cannot clear an agent shell deny for unreadable commands", async () => {
+    const { calls, prompts } = await runShell(UNREADABLE, unreadable, ALLOW_ALL_BUT_STASH, {
+      version: "2.4.4",
+      sessionRules: [{ action: "shell", resource: "*", effect: "allow" }],
+    });
+    expect(prompts).toHaveLength(1);
+    expect(calls[0]?.metadata).toEqual({ input: { command: UNREADABLE } });
+  });
+
   test("a wildcard session ask and a legacy action deny still force a prompt", async () => {
     for (const action of ["s?ell", "b*sh", "*"]) {
       for (const effect of ["ask", "deny"] as const) {

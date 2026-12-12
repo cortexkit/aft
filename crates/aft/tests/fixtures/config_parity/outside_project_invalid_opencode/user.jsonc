@@ -1,0 +1,9 @@
+{
+  "harnesses": {
+    "opencode": {
+      "file_access": {
+        "outside_project": "typo"
+      }
+    }
+  }
+}

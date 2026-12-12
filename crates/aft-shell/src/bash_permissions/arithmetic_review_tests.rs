@@ -8,9 +8,12 @@ fn readable_but_should_ask(commands: &[&str]) -> Vec<String> {
         .iter()
         .filter(|command| {
             let asks = scan_with_project_root(command, cwd, cwd);
-            !matches!(asks.as_slice(), [ask] if ask.unreadable
-                && ask.kind == PermissionKind::Bash
-                && ask.patterns == ["*"])
+            !asks.iter().any(|ask| {
+                ask.unreadable
+                    && ask.kind == PermissionKind::Bash
+                    && ask.patterns == ["*"]
+                    && ask.always.is_empty()
+            })
         })
         .map(|command| (*command).to_string())
         .collect()

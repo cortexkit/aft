@@ -11438,7 +11438,7 @@ pub(in crate::subc) mod route_tests {
             crate::config::Config {
                 project_root: Some(root.clone()),
                 storage_dir: Some(storage.path().into()),
-                restrict_to_project_root: false,
+                file_access: Default::default(),
                 ..Default::default()
             },
         ));

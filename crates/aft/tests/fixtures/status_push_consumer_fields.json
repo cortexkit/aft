@@ -1,6 +1,6 @@
 [
   "/version", "/project_root", "/canonical_root", "/cache_role", "/degraded", "/degraded_reasons", "/message", "/config_error", "/lsp_servers", "/storage_dir", "/checkpoints_total",
-  "/features/format_on_edit", "/features/validate_on_edit", "/features/restrict_to_project_root", "/features/search_index", "/features/experimental_search_index", "/features/semantic_search", "/features/experimental_semantic_search", "/features/callgraph_store",
+  "/features/format_on_edit", "/features/validate_on_edit", "/features/file_access/outside_project", "/features/search_index", "/features/experimental_search_index", "/features/semantic_search", "/features/experimental_semantic_search", "/features/callgraph_store",
   "/search_index/status", "/search_index/files", "/search_index/trigrams",
   "/semantic_index/status", "/semantic_index/backend", "/semantic_index/model", "/semantic_index/stage", "/semantic_index/files", "/semantic_index/entries_done", "/semantic_index/entries_total", "/semantic_index/refreshing_count", "/semantic_index/entries", "/semantic_index/dimension", "/semantic_index/error", "/semantic_index/reason", "/semantic_index/backend_url",
   "/semantic/backend", "/semantic/model", "/semantic_config/backend", "/semantic_config/model",

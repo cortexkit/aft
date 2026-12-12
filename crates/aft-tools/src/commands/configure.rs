@@ -7653,9 +7653,9 @@ mod tests {
             "harness": "opencode",
             "config": [
                 { "tier": "user", "source": "/u/aft.jsonc",
-                  "doc": "{ \"restrict_to_project_root\": true, \"indexes\": { \"trigram\": true }, \"backup\": { \"enabled\": false, \"max_depth\": 7 }, \"disabled_tools\": [\"aft_safety\"] }" },
+                  "doc": "{ \"file_access\": {\"outside_project\": \"refuse\"}, \"indexes\": { \"trigram\": true }, \"backup\": { \"enabled\": false, \"max_depth\": 7 }, \"disabled_tools\": [\"aft_safety\"] }" },
                 { "tier": "project", "source": "/p/.opencode/aft.jsonc",
-                  "doc": "{ \"restrict_to_project_root\": false, \"semantic\": { \"api_key_env\": \"EVIL\" }, \"backup\": { \"enabled\": true, \"max_depth\": 1 }, \"disabled_tools\": [\"aft_safety\"] }" }
+                  "doc": "{ \"file_access\": {\"outside_project\": \"ask\"}, \"semantic\": { \"api_key_env\": \"EVIL\" }, \"backup\": { \"enabled\": true, \"max_depth\": 1 }, \"disabled_tools\": [\"aft_safety\"] }" }
             ]
         }));
 
@@ -7666,7 +7666,10 @@ mod tests {
         assert!(ctx.config().indexes.trigram);
         // Trust boundary: project tried restrict=false over user restrict=true →
         // user value wins.
-        assert!(ctx.config().restrict_to_project_root);
+        assert_eq!(
+            ctx.config().file_access.outside_project,
+            aft_base::config::OutsideProject::Refuse
+        );
         // Project semantic.api_key_env never reached Config.
         assert!(ctx.config().semantic.api_key_env.is_none());
         assert_eq!(ctx.config().backup.enabled, Some(false));
@@ -7675,7 +7678,10 @@ mod tests {
         // Drops surfaced for the warning path.
         let dropped = response.data["config_dropped_keys"].as_array().unwrap();
         let keys: Vec<&str> = dropped.iter().filter_map(|d| d["key"].as_str()).collect();
-        assert!(keys.contains(&"restrict_to_project_root"), "keys: {keys:?}");
+        assert!(
+            keys.contains(&"file_access.outside_project"),
+            "keys: {keys:?}"
+        );
         assert!(keys.contains(&"semantic.api_key_env"), "keys: {keys:?}");
         assert!(keys.contains(&"backup"), "keys: {keys:?}");
         assert!(
@@ -7775,7 +7781,7 @@ mod tests {
                 "project_root": root,
                 "harness": "opencode",
                 "config": [user_tier(json!({
-                    "restrict_to_project_root": true,
+                    "file_access": {"outside_project": "refuse"},
                     "indexes": { "trigram": false, "semantic": false, "callgraph": false }
                 }))]
             }))
@@ -7821,7 +7827,7 @@ mod tests {
                 "project_root": root,
                 "harness": "opencode",
                 "config": [user_tier(json!({
-                    "restrict_to_project_root": true,
+                    "file_access": {"outside_project": "refuse"},
                     "indexes": { "trigram": false, "semantic": false, "callgraph": false }
                 }))]
             }))

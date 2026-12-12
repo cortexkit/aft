@@ -27,7 +27,7 @@ const GROUP_B_CORE_KEYS = [
   "validate_on_edit",
   "formatter",
   "checker",
-  "restrict_to_project_root",
+  "file_access",
   "search_index",
   "semantic_search",
   "callgraph_store",
@@ -125,7 +125,7 @@ describe("Pi configure config tiers cutover", () => {
         validate_on_edit: "syntax",
         formatter: { typescript: "biome" },
         checker: { typescript: "tsc" },
-        restrict_to_project_root: true,
+        file_access: { outside_project: "refuse" },
         indexes: { trigram: true, semantic: true, callgraph: false },
         callgraph_chunk_size: 3,
         experimental: {

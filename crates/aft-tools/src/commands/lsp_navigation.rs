@@ -50,7 +50,7 @@ pub fn install_deferred_navigation_gate_for_test() -> (mpsc::Receiver<()>, mpsc:
 #[cfg(any(test, feature = "test-support"))]
 static DEFERRED_NAVIGATION_SEEN_RESTRICT: Mutex<Option<bool>> = Mutex::new(None);
 
-/// What `restrict_to_project_root` the last deferred navigation worker saw
+/// Whether the deferred navigation worker saw the configured outside-root refusal
 /// once past its test gate.
 #[cfg(any(test, feature = "test-support"))]
 pub fn take_deferred_navigation_seen_restrict_for_test() -> Option<bool> {
@@ -62,10 +62,11 @@ pub fn take_deferred_navigation_seen_restrict_for_test() -> Option<bool> {
 
 #[cfg(any(test, feature = "test-support"))]
 fn record_deferred_navigation_config_for_test(ctx: &AppContext) {
+    use crate::access_policy::OutsideRoots;
     *DEFERRED_NAVIGATION_SEEN_RESTRICT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) =
-        Some(ctx.config().restrict_to_project_root);
+        Some(OutsideRoots::from_config(&ctx.config()) == OutsideRoots::Deny);
 }
 
 #[cfg(any(test, feature = "test-support"))]

@@ -197,3 +197,24 @@ fn outside(req_id: &str, path: &Path, project_root: &Path) -> Response {
         ),
     )
 }
+
+#[cfg(test)]
+#[test]
+fn outside_project_callgraph_scope_matches_ask() {
+    use crate::commands::callgraph_side_copies_tests::{request, Fixture, SOURCE};
+    use crate::config::OutsideProject;
+
+    let f = Fixture::new();
+    let ctx = f.context();
+    let req = request("callers", serde_json::json!({}));
+    let path = f.side.join(SOURCE);
+    for setting in [OutsideProject::Ask, OutsideProject::Allow] {
+        ctx.update_config(|config| config.file_access.outside_project = setting);
+        let target = resolve(&req, &ctx, &path).unwrap();
+        assert_eq!(target.path, path);
+        assert_eq!(target.side.unwrap().root(), f.side);
+    }
+    ctx.update_config(|config| config.file_access.outside_project = OutsideProject::Refuse);
+    let refusal = resolve(&req, &ctx, &path).err().unwrap();
+    assert_eq!(refusal.data["code"], "path_outside_root");
+}

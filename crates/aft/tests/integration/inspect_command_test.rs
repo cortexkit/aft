@@ -191,7 +191,7 @@ fn configured_restricted_context(root: &Path) -> AppContext {
         "storage_dir": storage_dir.to_string_lossy(),
         "config": crate::helpers::user_config(serde_json::json!({
             "indexes": { "trigram": false, "semantic": false },
-            "restrict_to_project_root": true
+            "file_access": {"outside_project": "refuse"}
         })),
     }));
     let response = serde_json::to_value(handle_configure(&configure, &ctx))

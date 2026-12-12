@@ -20,7 +20,9 @@ fn call(root: &Path, name: &str, args: Value) -> ToolCallResult {
         Box::new(crate::parser::TreeSitterProvider::new()),
         crate::config::Config {
             project_root: Some(root.to_owned()),
-            restrict_to_project_root: true,
+            file_access: aft_base::config::FileAccessConfig {
+                outside_project: aft_base::config::OutsideProject::Refuse,
+            },
             storage_dir: Some(root.join("storage")),
             ..Default::default()
         },

@@ -218,9 +218,11 @@ fn number_as_a_file_redirect_resolves_against_the_current_directory() {
 fn number_as_a_descriptor_is_not_a_file_redirect() {
     for command in ["cd /etc && echo hi >&2", "cd /etc && cat <&2"] {
         let asks = asks(command);
-        assert_eq!(asks.len(), 1, "{asks:?}");
-        assert_eq!(asks[0].kind, PermissionKind::Bash);
-        assert!(!asks[0].unreadable, "{asks:?}");
+        assert_eq!(asks.len(), 2, "{asks:?}");
+        assert_external_target(&asks, "/etc");
+        assert_eq!(asks[0].targets.len(), 1, "{asks:?}");
+        assert_eq!(asks[1].kind, PermissionKind::Bash);
+        assert!(!asks[1].unreadable, "{asks:?}");
     }
 }
 

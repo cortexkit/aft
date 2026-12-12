@@ -1395,6 +1395,7 @@ pub(super) fn prepare_bash_elicitation_plan(
             always: Vec::new(),
             reason: None,
             unreadable: false,
+            copy_budget_only: false,
             targets: Vec::new(),
         }]
     } else {
@@ -2487,6 +2488,9 @@ fn submit_admitted_bash(
         );
     }
     let submit_cancel = spawn_cancel.clone();
+    let escape_cancel = super::consent::sandbox_escape::argument(&arguments)
+        .is_some()
+        .then(|| cancel.clone());
     let submit_request_id = request_id.clone();
     let awaited_for_spawn = awaited.clone();
     let identity_for_reply = task_identity.clone();
@@ -2690,7 +2694,19 @@ fn submit_admitted_bash(
                                                                       crate::bash_rewrite::with_rewrites_off(run_scoped, || {
                                                                            crate::bash_background::with_call_requester(task_requester, || {
                                                                                match ctx.unrestored_launch_grants(&raw_req.id) {
-                                                                                   Ok(grants) => { *notice_snapshot.lock() = grants; dispatch(raw_req, ctx) }
+                                                                                    Ok(grants) => {
+                                                                                        *notice_snapshot.lock() = grants;
+                                                                                        if let Some(cancel) = &escape_cancel {
+                                                                                            super::consent::sandbox_escape::dispatch_with_setting(dispatch, raw_req, ctx, &bind_trust, || {
+                                                                                                !receipt_for_spawn.refused()
+                                                                                                    && !cancel.connection.is_cancelled()
+                                                                                                    && !cancel.route.is_cancelled()
+                                                                                                    && !cancel.drain.is_active()
+                                                                                            })
+                                                                                        } else {
+                                                                                            dispatch(raw_req, ctx)
+                                                                                        }
+                                                                                    }
                                                                                    Err(response) => response,
                                                                                }
                                                                            })

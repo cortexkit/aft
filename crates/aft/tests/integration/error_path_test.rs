@@ -107,7 +107,7 @@ fn write_rejects_paths_outside_the_configured_project_root() {
             "command": "configure",
             "harness": "opencode",
             "project_root": root.display().to_string(),
-            "config": user_config(serde_json::json!({ "restrict_to_project_root": true })),
+            "config": user_config(serde_json::json!({ "file_access": {"outside_project": "refuse"} })),
         }))
         .unwrap(),
     );
@@ -280,7 +280,7 @@ fn delete_file_rejects_paths_outside_the_configured_project_root() {
             "command": "configure",
             "harness": "opencode",
             "project_root": root.display().to_string(),
-            "config": user_config(serde_json::json!({ "restrict_to_project_root": true })),
+            "config": user_config(serde_json::json!({ "file_access": {"outside_project": "refuse"} })),
         }))
         .unwrap(),
     );

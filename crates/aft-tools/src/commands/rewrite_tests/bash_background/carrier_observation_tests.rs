@@ -94,7 +94,7 @@ fn carrier_status_skips_head_worker_and_unscoped_project_fallbacks() {
         crate::config::Config {
             project_root: Some(root.clone()),
             storage_dir: Some(root.clone()),
-            restrict_to_project_root: false,
+            file_access: Default::default(),
             ..Default::default()
         },
     );

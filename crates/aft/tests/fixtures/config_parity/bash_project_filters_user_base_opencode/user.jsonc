@@ -1,0 +1,14 @@
+{
+  "bash": {
+    "project_filters": "always",
+    "compress": false
+  },
+  "harnesses": {
+    "opencode": {
+      "bash": {
+        "project_filters": "trusted_only",
+        "background": false
+      }
+    }
+  }
+}

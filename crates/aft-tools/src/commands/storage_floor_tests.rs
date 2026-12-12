@@ -26,7 +26,7 @@ impl Fixture {
             Config {
                 project_root: Some(root.path().to_path_buf()),
                 storage_dir: Some(storage),
-                restrict_to_project_root: false,
+                file_access: Default::default(),
                 ..Config::default()
             },
         );

@@ -1,0 +1,537 @@
+use super::{
+    force_restrict_tests::{link_worktree, plugin_route},
+    AppContext,
+};
+use crate::access_policy::{self, AccessDecision, ApprovalMode, AskRoute};
+use crate::config::{Config, OutsideProject};
+use crate::db::access_grants::{self, ScopeKey};
+use crate::language::StubProvider;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    ctx: AppContext,
+    target: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir_in(crate::test_support::manifest_dir()).unwrap();
+        let root = dir.path().join("project");
+        let store = dir.path().join("store");
+        for path in [&root, &store] {
+            std::fs::create_dir(path).unwrap();
+        }
+        // Give the project its own Git directory so the head's linked-worktree
+        // exemption does not treat the sibling file as part of this checkout.
+        std::fs::create_dir(root.join(".git")).unwrap();
+        let target = dir.path().join("outside.txt");
+        std::fs::write(&target, "outside the project").unwrap();
+        let ctx = AppContext::new(
+            Box::new(StubProvider),
+            Config {
+                project_root: Some(root),
+                storage_dir: Some(store),
+                ..Config::default()
+            },
+        );
+        Self {
+            _dir: dir,
+            ctx,
+            target,
+        }
+    }
+
+    fn set(&self, outside: OutsideProject) {
+        self.ctx
+            .update_config(|config| config.file_access.outside_project = outside);
+    }
+
+    fn read(&self) -> Result<PathBuf, crate::protocol::Response> {
+        self.ctx
+            .validate_read_path("outside", "session", &self.target)
+    }
+
+    fn write(&self) -> Result<PathBuf, crate::protocol::Response> {
+        self.ctx.validate_write_location("outside", &self.target)
+    }
+}
+
+fn consent() -> AskRoute {
+    AskRoute::Consent {
+        once: Vec::new(),
+        launch: None,
+    }
+}
+
+#[test]
+fn outside_project_read_and_write_matrix() {
+    let f = Fixture::new();
+    let owner = Arc::new(());
+    let _temp = access_policy::temp::override_roots_for_test(Vec::new());
+    let db = Arc::new(Mutex::new(
+        crate::db::open(&f.ctx.storage_dir().join("aft.db")).unwrap(),
+    ));
+    f.ctx.set_db(db.clone());
+    for role in ["head", "worker", "run", "plugin"] {
+        let key = ScopeKey {
+            owner: "test-owner".into(),
+            scope_ref: role.into(),
+            epoch: 1,
+        };
+        {
+            let conn = db.lock().unwrap();
+            access_grants::register_scope(&conn, &key, None, &f.ctx.config()).unwrap();
+            match role {
+                "head" | "run" => {
+                    access_grants::register_agent(&conn, &key, "agent", role == "head").unwrap()
+                }
+                "worker" => access_grants::register_worker(&conn, &key).unwrap(),
+                _ => {}
+            }
+            access_grants::set_mode(&conn, &key, ApprovalMode::Ask).unwrap();
+        }
+        let _scope = access_policy::scope_guard(Some(key.clone()));
+        let _head = access_policy::linked_worktree::head_scope_guard(role == "head");
+        let _route = if role == "plugin" {
+            plugin_route(&owner)
+        } else {
+            access_policy::ask_route_guard(Some(consent()))
+        };
+        let ask_code = if role == "plugin" {
+            "permission_required"
+        } else {
+            access_policy::ACCESS_ASK_REQUIRED
+        };
+        for (setting, code) in [
+            (OutsideProject::Allow, None),
+            (OutsideProject::Ask, Some(ask_code)),
+            (OutsideProject::Refuse, Some("path_outside_root")),
+        ] {
+            f.set(setting);
+            assert_eq!(
+                f.ctx.access_policy("outside").unwrap().mode,
+                ApprovalMode::Ask
+            );
+            for result in [f.read(), f.write()] {
+                if let Some(code) = code {
+                    let response = result.unwrap_err();
+                    assert_eq!(
+                        response.data["code"], code,
+                        "{role} {setting:?}: {response:?}"
+                    );
+                    if setting == OutsideProject::Ask {
+                        assert!(access_policy::is_access_request(&response));
+                    }
+                } else {
+                    assert!(result.is_ok(), "{role} {setting:?}: {result:?}");
+                }
+            }
+        }
+        if role == "head" {
+            access_grants::set_mode(&db.lock().unwrap(), &key, ApprovalMode::FullAccess).unwrap();
+            f.set(OutsideProject::Ask);
+            assert_eq!(
+                f.ctx.access_policy("outside").unwrap().mode,
+                ApprovalMode::FullAccess
+            );
+            assert!(f.read().is_ok());
+            assert!(f.write().is_ok());
+        }
+    }
+}
+
+#[test]
+fn outside_project_keeps_routes_that_cannot_ask() {
+    let f = Fixture::new();
+    for (route, code) in [
+        (AskRoute::Unavailable, "permission_ask_unavailable"),
+        (
+            AskRoute::Fork {
+                tool: "aft_read".into(),
+            },
+            "fork_call_refused",
+        ),
+        (AskRoute::Deny, "path_outside_root"),
+    ] {
+        let _route = access_policy::ask_route_guard(Some(route));
+        f.set(OutsideProject::Ask);
+        let expected = [f.read(), f.write()].map(|result| result.unwrap_err().data);
+        assert!(expected.iter().all(|data| data["code"] == code));
+        f.set(OutsideProject::Allow);
+        assert_eq!(
+            [f.read(), f.write()].map(|result| result.unwrap_err().data),
+            expected
+        );
+    }
+
+    let _route = access_policy::ask_route_guard(Some(AskRoute::Lowered));
+    for setting in [OutsideProject::Ask, OutsideProject::Allow] {
+        f.set(setting);
+        assert!(f.read().is_ok());
+        assert!(f.write().is_ok());
+        let response = f
+            .ctx
+            .validate_read_path_without_approval("member", "session", &f.target)
+            .unwrap_err();
+        assert_eq!(response.data["code"], "path_outside_root");
+    }
+}
+
+#[test]
+fn outside_project_static_index_members_still_need_a_grant() {
+    use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
+    use crate::data_layer::host::IndexHost;
+
+    let f = Fixture::new();
+    let identity = crate::policy_path::policy_path(&f.target);
+    let owner = Arc::new(());
+    let _temp = access_policy::temp::override_roots_for_test(Vec::new());
+    let _route = plugin_route(&owner);
+    for setting in [OutsideProject::Ask, OutsideProject::Allow] {
+        f.set(setting);
+        let policy = f.ctx.access_policy("members").unwrap();
+        assert_eq!(
+            f.ctx.static_read_decision("members", &policy, &identity),
+            None
+        );
+        let check = f
+            .ctx
+            .external_grep_member_check("members", "session", identity.parent());
+        assert!(!check(&identity, true), "static read under {setting:?}");
+        assert!(!check(&identity, false), "live read under {setting:?}");
+    }
+    let _approved = access_policy::ask_route_guard(Some(AskRoute::Plugin {
+        scope: access_policy::plugin::Scope::new(&owner, "session"),
+        once: vec![AccessGrant {
+            path: identity.clone(),
+            kind: GrantKind::File,
+            operation: AccessOperation::Read,
+        }],
+    }));
+    let check = f
+        .ctx
+        .external_grep_member_check("members", "session", identity.parent());
+    assert!(check(&identity, true));
+    assert!(check(&identity, false));
+}
+
+#[test]
+fn outside_project_rootless_and_forced_decisions() {
+    let f = Fixture::new();
+    for has_root in [true, false] {
+        if !has_root {
+            f.ctx.update_config(|config| config.project_root = None);
+        }
+        for (setting, expected) in [
+            (OutsideProject::Allow, AccessDecision::Allow),
+            (OutsideProject::Ask, AccessDecision::Ask),
+            (
+                OutsideProject::Refuse,
+                if has_root {
+                    AccessDecision::Deny(access_policy::AccessDenial::OutsideRoots)
+                } else {
+                    AccessDecision::Ask
+                },
+            ),
+        ] {
+            f.set(setting);
+            assert_eq!(f.ctx.access_policy("outside").unwrap().outside, expected);
+        }
+        for route in [consent(), AskRoute::Elicitation { once: Vec::new() }] {
+            let elicitation = matches!(route, AskRoute::Elicitation { .. });
+            let _route = access_policy::ask_route_guard(Some(route));
+            let _forced = f.ctx.force_restrict_guard("outside");
+            let expected = if elicitation {
+                AccessDecision::Ask
+            } else {
+                AccessDecision::Deny(access_policy::AccessDenial::OutsideRoots)
+            };
+            for setting in [OutsideProject::Ask, OutsideProject::Allow] {
+                f.set(setting);
+                assert_eq!(f.ctx.access_policy("outside").unwrap().outside, expected);
+                let context = f.ctx.path_restriction_context("outside", &f.target);
+                if has_root {
+                    assert!(matches!(context, Ok(Some(_))));
+                } else {
+                    assert!(
+                        matches!(context, Err(response) if response.data["code"] == "path_outside_root")
+                    );
+                }
+                let code = if has_root && elicitation {
+                    access_policy::ACCESS_ASK_REQUIRED
+                } else {
+                    "path_outside_root"
+                };
+                assert_eq!(f.read().unwrap_err().data["code"], code);
+            }
+        }
+    }
+}
+
+#[test]
+fn outside_project_linked_main_checkout_exemption() {
+    let f = Fixture::new();
+    let main = f._dir.path().join("main");
+    let linked = f._dir.path().join("linked");
+    link_worktree(&main, &linked);
+    let target = main.join("source.rs");
+    std::fs::write(&target, "fn main_checkout() {}\n").unwrap();
+    f.ctx
+        .update_config(|config| config.project_root = Some(linked.clone()));
+    f.ctx.set_cache_role(true, Some(main.join(".git")));
+    let owner = Arc::new(());
+    let _route = plugin_route(&owner);
+    let _temp = access_policy::temp::override_roots_for_test(Vec::new());
+    let task_temp = f._dir.path().join("task-temp");
+    std::fs::create_dir(&task_temp).unwrap();
+    let main_identity = crate::policy_path::policy_path(&main);
+
+    for setting in [OutsideProject::Ask, OutsideProject::Allow] {
+        f.set(setting);
+        // A scope-grants denial leaves this exemption intact but still requires
+        // an ask for an unrelated path under either setting.
+        let _denial =
+            access_policy::scope_grants_guard(Some(access_policy::ScopeGrantsDenial::Flow));
+        assert!(f.ctx.validate_read_path("main", "session", &target).is_ok());
+        assert_eq!(f.read().unwrap_err().data["code"], "permission_required");
+        let shell = f
+            .ctx
+            .access_policy("shell")
+            .unwrap()
+            .compile_shell(task_temp.clone(), Vec::new(), Vec::new())
+            .unwrap();
+        assert!(!shell
+            .write_allow_roots()
+            .iter()
+            .any(|root| main_identity.starts_with(root)));
+        assert!(!shell
+            .data_policy
+            .write_allow
+            .iter()
+            .any(|root| main_identity.starts_with(root)));
+    }
+    let forced = f.ctx.with_force_restrict("forced", || {
+        f.ctx.validate_read_path("forced", "session", &target)
+    });
+    assert_eq!(forced.unwrap_err().data["code"], "path_outside_root");
+
+    f.set(OutsideProject::Refuse);
+    assert_eq!(
+        f.ctx
+            .validate_read_path("restricted", "session", &target)
+            .unwrap_err()
+            .data["code"],
+        "path_outside_root"
+    );
+}
+
+#[test]
+fn refuse_applies_to_shells_that_keep_their_outside_asks() {
+    use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
+    use crate::bash_permissions::{PermissionAsk, PermissionKind};
+
+    let f = Fixture::new();
+    let _temp = access_policy::temp::override_roots_for_test(Vec::new());
+    let _route = access_policy::ask_route_guard(Some(consent()));
+    let pattern = f.target.display().to_string();
+    let ask = PermissionAsk {
+        kind: PermissionKind::ExternalDirectory,
+        patterns: vec![pattern.clone()],
+        always: vec![pattern],
+        reason: None,
+        unreadable: false,
+        copy_budget_only: false,
+        targets: vec![AccessGrant {
+            path: f.target.clone(),
+            kind: GrantKind::File,
+            operation: AccessOperation::Write,
+        }],
+    };
+    // A `runon` call or a principal that needs the strict sandbox is not a
+    // local shell. Under `refuse` its outside target is refused all the same;
+    // under `ask` and `allow` it keeps the ask, and only a local shell drops
+    // it under `allow`.
+    for local_shell in [true, false] {
+        for (setting, kept) in [
+            (OutsideProject::Refuse, None),
+            (OutsideProject::Ask, Some(1)),
+            (OutsideProject::Allow, Some(usize::from(!local_shell))),
+        ] {
+            f.set(setting);
+            let mut asks = vec![ask.clone()];
+            let result = f
+                .ctx
+                .filter_bash_outside_asks("outside", &mut asks, local_shell);
+            match kept {
+                None => assert_eq!(
+                    result.unwrap_err().data["code"],
+                    "path_outside_root",
+                    "local {local_shell}"
+                ),
+                Some(kept) => {
+                    assert!(result.is_ok(), "{setting:?} local {local_shell}");
+                    assert_eq!(asks.len(), kept, "{setting:?} local {local_shell}");
+                }
+            }
+        }
+    }
+
+    // An untrusted call (its route forces restriction) keeps its outside asks
+    // for the host under `ask` and `allow`, and is refused under `refuse`
+    // like any other shell rather than asking the host.
+    let _forced = f.ctx.force_restrict_guard("outside");
+    for local_shell in [true, false] {
+        for setting in [
+            OutsideProject::Refuse,
+            OutsideProject::Ask,
+            OutsideProject::Allow,
+        ] {
+            f.set(setting);
+            let mut asks = vec![ask.clone()];
+            let result = f
+                .ctx
+                .filter_bash_outside_asks("outside", &mut asks, local_shell);
+            if setting == OutsideProject::Refuse {
+                assert_eq!(
+                    result.unwrap_err().data["code"],
+                    "path_outside_root",
+                    "forced, local {local_shell}"
+                );
+            } else {
+                assert!(result.is_ok(), "forced {setting:?} local {local_shell}");
+                assert_eq!(asks.len(), 1, "forced {setting:?} local {local_shell}");
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn outside_project_still_checks_known_writes_on_an_unreadable_shell_line() {
+    let f = Fixture::new();
+    let _temp = access_policy::temp::override_roots_for_test(Vec::new());
+    let _route = access_policy::ask_route_guard(Some(consent()));
+    let root = f.target.with_file_name("project");
+    std::fs::create_dir(root.join("bad")).unwrap();
+    std::os::unix::fs::symlink("loop", root.join("bad/loop")).unwrap();
+
+    let command = format!("touch '{}'; cp -a bad copy", f.target.display());
+    let scan = || aft_shell::bash_permissions::scan::scan_with_project_root(&command, &root, &root);
+
+    f.set(OutsideProject::Refuse);
+    let err = f
+        .ctx
+        .filter_bash_outside_asks("outside", &mut scan(), true)
+        .unwrap_err();
+    assert_eq!(err.data["code"], "path_outside_root");
+
+    f.set(OutsideProject::Ask);
+    let mut asks = scan();
+    f.ctx
+        .filter_bash_outside_asks("outside", &mut asks, true)
+        .unwrap();
+    assert!(asks.iter().any(|ask| ask.unreadable));
+    let target = f.target.canonicalize().unwrap();
+    assert!(asks.iter().flat_map(|ask| &ask.targets).any(|grant| {
+        grant.path == target && grant.operation == access_policy::AccessOperation::Write
+    }));
+}
+
+#[cfg(unix)]
+#[test]
+fn outside_project_keeps_copy_budget_asks_under_every_setting() {
+    let f = Fixture::new();
+    let _temp = access_policy::temp::override_roots_for_test(Vec::new());
+    let _route = access_policy::ask_route_guard(Some(consent()));
+    let root = f.target.with_file_name("project");
+    let tree = root.join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    for index in 0..10_000 {
+        std::fs::write(tree.join(index.to_string()), "").unwrap();
+    }
+    let scan = |line| aft_shell::bash_permissions::scan::scan_with_project_root(line, &root, &root);
+    // Links past the copy budget were never compared with the floors, which
+    // refuse even under `allow`, so the unreadable ask stays for a local
+    // shell under `allow` too.
+    for (setting, local_shell, keep) in [
+        (OutsideProject::Allow, true, true),
+        (OutsideProject::Allow, false, true),
+        (OutsideProject::Ask, true, true),
+        (OutsideProject::Refuse, true, true),
+    ] {
+        f.set(setting);
+        let line = "cp -a tree copy";
+        let mut asks = scan(line);
+        f.ctx
+            .filter_bash_outside_asks("outside", &mut asks, local_shell)
+            .unwrap();
+        assert_eq!(
+            asks.iter().any(|ask| ask.unreadable),
+            keep,
+            "{setting:?} {local_shell}: {asks:?}"
+        );
+        assert!(asks.iter().any(|ask| ask.patterns == [line]));
+    }
+
+    std::os::unix::fs::symlink("loop", root.join("loop")).unwrap();
+    f.set(OutsideProject::Allow);
+    let mut asks = scan("cp -a loop tree copy");
+    f.ctx
+        .filter_bash_outside_asks("outside", &mut asks, true)
+        .unwrap();
+    assert!(asks.iter().any(|ask| ask.unreadable));
+}
+
+#[cfg(unix)]
+#[test]
+fn outside_project_read_grant_does_not_cover_working_directory_writes() {
+    use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
+
+    let f = Fixture::new();
+    let _temp = access_policy::temp::override_roots_for_test(Vec::new());
+    let _route = access_policy::ask_route_guard(Some(consent()));
+    let root = f.target.with_file_name("project");
+    let other = f.target.with_file_name("other");
+    std::fs::create_dir(&other).unwrap();
+    let db = crate::db::open(&f.ctx.storage_dir().join("aft.db")).unwrap();
+    let key = ScopeKey {
+        owner: "test-owner".into(),
+        scope_ref: "head".into(),
+        epoch: 1,
+    };
+    access_grants::register_scope(&db, &key, None, &f.ctx.config()).unwrap();
+    access_grants::insert(
+        &db,
+        &key,
+        &AccessGrant {
+            path: other.canonicalize().unwrap(),
+            kind: GrantKind::Subtree,
+            operation: AccessOperation::Read,
+        },
+    )
+    .unwrap();
+    f.ctx.set_db(Arc::new(Mutex::new(db)));
+    let _scope = access_policy::scope_guard(Some(key));
+    f.set(OutsideProject::Refuse);
+    let check = |line| {
+        let mut asks =
+            aft_shell::bash_permissions::scan::scan_with_project_root(line, &root, &root);
+        f.ctx.filter_bash_outside_asks("outside", &mut asks, true)
+    };
+    check("cd ../other && cat f").unwrap();
+    for line in [
+        "cd ../other && cat f && > w",
+        "cd ../other && git diff",
+        "git -C ../other log -1",
+        "git --git-dir=../other status",
+        "git --work-tree ../other status",
+    ] {
+        assert_eq!(
+            check(line).unwrap_err().data["code"],
+            "path_outside_root",
+            "{line}"
+        );
+    }
+}

@@ -422,3 +422,33 @@ pub(super) fn grep(
     )
     .0
 }
+
+#[cfg(test)]
+#[test]
+fn outside_project_folder_scope_matches_ask() {
+    use crate::commands::callgraph_side_copies_tests::{request, Fixture};
+    use crate::config::OutsideProject;
+
+    let f = Fixture::new();
+    let ctx = f.context();
+    let req = request("aft_search", serde_json::json!({"path": f.side}));
+    let path = f.side.to_str().unwrap();
+    // Git root resolution can return a Windows verbatim path, unlike the fixture.
+    let expected_root = f.side.canonicalize().unwrap();
+    for setting in [OutsideProject::Ask, OutsideProject::Allow] {
+        ctx.update_config(|config| config.file_access.outside_project = setting);
+        let root = match resolve(&req, &ctx, &f.main, path) {
+            Ok(SearchPath::Root(root)) => root,
+            Ok(_) => panic!("{setting:?} did not resolve to a search root"),
+            Err(response) => panic!("{setting:?} resolution failed: {:?}", response.data),
+        };
+        assert_eq!(
+            root.canonicalize().unwrap(),
+            expected_root,
+            "{setting:?} returned the wrong search root: {root:?}"
+        );
+    }
+    ctx.update_config(|config| config.file_access.outside_project = OutsideProject::Refuse);
+    let refusal = resolve(&req, &ctx, &f.main, path).err().unwrap();
+    assert_eq!(refusal.data["code"], "path_outside_root");
+}
