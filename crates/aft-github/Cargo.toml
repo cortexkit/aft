@@ -1,6 +1,6 @@
 [package]
 name = "aft-github"
-version = "0.73.0"
+version = "0.73.1"
 edition = "2021"
 description = "GitHub reads and governed GitHub shim for Agent Foundational Toolkit"
 license = "MIT"
@@ -17,10 +17,10 @@ test-support = ["aft-base/test-support", "aft-db/test-support", "dep:tempfile"]
 test-hooks = []
 
 [dependencies]
-aft-base = { path = "../aft-base", version = "0.73.0" }
-aft-db = { path = "../aft-db", version = "0.73.0" }
-aft-edit = { path = "../aft-edit", version = "0.73.0" }
-aft-store = { path = "../aft-store", version = "0.73.0" }
+aft-base = { path = "../aft-base", version = "0.73.1" }
+aft-db = { path = "../aft-db", version = "0.73.1" }
+aft-edit = { path = "../aft-edit", version = "0.73.1" }
+aft-store = { path = "../aft-store", version = "0.73.1" }
 apollo-parser = "0.8.6"
 base64 = "0.22"
 blake3 = "1"
@@ -48,8 +48,8 @@ url = "2"
 which = "7"
 
 [dev-dependencies]
-aft-base = { path = "../aft-base", version = "0.73.0", features = ["test-support"] }
-aft-db = { path = "../aft-db", version = "0.73.0", features = ["test-support"] }
+aft-base = { path = "../aft-base", version = "0.73.1", features = ["test-support"] }
+aft-db = { path = "../aft-db", version = "0.73.1", features = ["test-support"] }
 graphql-parser = "0.4.1"
 serde_json = { version = "1", features = ["preserve_order"] }
 tempfile = "3"
