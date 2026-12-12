@@ -727,13 +727,22 @@ fn hashline_comment_refuses_file_operations_and_unread_lines_before_writing() {
 }
 
 #[test]
-fn hashline_comment_keeps_read_and_bot_ownership_refusals() {
-    let fixture = Fixture::new(json!({ "write": true, "read": false }));
+fn hashline_comment_keeps_github_gates_and_bot_ownership_refusal() {
+    let fixture = Fixture::new(json!({ "write": false, "read": false }));
     let mut aft = fixture.spawn_mode(false, true);
+    let read = hashline_comment_call(
+        &mut aft,
+        "comment-read-off",
+        "read",
+        json!({ "path": COMMENT_ADDRESS }),
+        false,
+    );
+    assert_eq!(read["success"], false, "{read:#}");
+    assert_eq!(read["code"], "gh_read_disabled", "{read:#}");
     let args = json!({ "patch": format!("[{COMMENT_ADDRESS}#ABCD]\nPUT 2:\n+refused") });
-    let response = hashline_comment_call(&mut aft, "comment-read-off", "edit", args, false);
+    let response = hashline_comment_call(&mut aft, "comment-write-off", "edit", args, false);
     assert_eq!(response["success"], false, "{response:#}");
-    assert_eq!(response["code"], "gh_read_disabled", "{response:#}");
+    assert_eq!(response["code"], "github_write_disabled", "{response:#}");
     assert!(!fixture.edit_argv.exists());
     assert!(aft.shutdown().success());
 
