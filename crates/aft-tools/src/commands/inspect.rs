@@ -37,6 +37,8 @@ const MAX_TOP_K: usize = 100;
 // The remaining reasons stay in the body and structured gaps. This is a
 // presentation limit, not a limit on analysis or completion accounting.
 const MAX_INSPECT_HEADER_PARTS: usize = 3;
+const OUTSIDE_PROJECT_REASON_CODE: &str = "outside_project_folders";
+const OUTSIDE_PROJECT_REASON: &str = "outside this session's project folder";
 // Early waits use at most half the remaining work time so a slow producer
 // leaves room for other categories. Concurrent compiler checks and diagnostics
 // collected last can use the remaining request work budget.
@@ -2297,6 +2299,7 @@ fn diagnostics_unknown_causes(diagnostics: &Value) -> Option<Vec<InspectIncomple
                 Some(
                     "cargo_check_disabled_for_worker"
                         | crate::inspect::diagnostics_category::UNSUPPORTED_DIAGNOSTICS_REASON_CODE
+                        | OUTSIDE_PROJECT_REASON_CODE
                 )
             );
             let files = if uncovered {
@@ -2911,11 +2914,11 @@ fn scope_root_display(project_root: &Path, root: &Path) -> String {
     if relative.as_os_str().is_empty() {
         return ".".to_string();
     }
-    relative
-        .components()
-        .map(|component| component.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/")
+    let display = relative.to_string_lossy();
+    #[cfg(windows)]
+    return display.replace('\\', "/");
+    #[cfg(not(windows))]
+    display.into_owned()
 }
 
 #[cfg(test)]
@@ -7132,6 +7135,22 @@ mod deferred_terminal_tests {
             (root, ctx, req)
         }
 
+        fn outside_rust_checkout(req: &mut RawRequest) -> (tempfile::TempDir, PathBuf) {
+            let checkout = tempfile::tempdir().unwrap();
+            std::fs::write(
+                checkout.path().join("Cargo.toml"),
+                "[package]\nname = \"sibling\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+            let src = checkout.path().join("src");
+            std::fs::create_dir(&src).unwrap();
+            let file = src.join("lib.rs");
+            std::fs::write(&file, "pub fn sibling() {}\n").unwrap();
+            let file = crate::path_identity::canonicalize_normalized(&file);
+            req.params["scope"] = serde_json::json!(file);
+            (checkout, file)
+        }
+
         fn cutoff(ctx: Arc<AppContext>, req: &RawRequest, wait_at_diagnostics: bool) -> Value {
             let _serial = deferred_inspect_test_lock();
             let gate_id = if wait_at_diagnostics {
@@ -7204,6 +7223,98 @@ mod deferred_terminal_tests {
                 details["diagnostics_uncovered_files_list_envelope"]["total"]["value"],
                 uncovered.len(),
                 "{data:#}"
+            );
+        }
+
+        #[test]
+        fn outside_rust_checkout_at_cutoff_does_not_suggest_retry() {
+            let (_root, ctx, mut req) = fixture(true);
+            let (_checkout, _file) = outside_rust_checkout(&mut req);
+            for after_inventory in [false, true] {
+                let data = cutoff(Arc::clone(&ctx), &req, after_inventory);
+                assert_eq!(data["inspect_terminal"], "partial", "{data:#}");
+                let text = data["text"].as_str().unwrap();
+                assert_eq!(
+                    text.lines().next(),
+                    Some("PARTIAL: Rust wasn't checked for errors (outside this session's project folder; AFT runs language servers only inside it)."),
+                    "{data:#}"
+                );
+                assert!(
+                    text.lines().any(|line| line
+                        == "- Rust errors: 1 file; outside this session's project folder."),
+                    "{data:#}"
+                );
+                assert!(!text.contains("Retry"), "{text}");
+                let reason = data["partial_reason"].as_str().unwrap();
+                assert!(
+                    reason.contains("outside this session's project folder"),
+                    "{reason}"
+                );
+                assert!(!reason.contains("retry"), "{reason}");
+            }
+        }
+
+        #[test]
+        fn cutoff_only_suppresses_diagnostics_timeout_for_a_complete_outside_inventory() {
+            let (_root, ctx, mut req) = fixture(true);
+            let (_checkout, file) = outside_rust_checkout(&mut req);
+            let has_timeout_gap = |data: &Value| {
+                data["summary"]["diagnostics"]["gaps"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|gap| gap["kind"] == "analysis_incomplete")
+            };
+            let outside = cutoff(Arc::clone(&ctx), &req, true);
+            assert!(!has_timeout_gap(&outside), "{outside:#}");
+
+            req.params["scope"] = serde_json::json!(["document", file]);
+            req.params["topK"] = 20.into();
+            for after_inventory in [false, true] {
+                let mixed = cutoff(Arc::clone(&ctx), &req, after_inventory);
+                assert!(has_timeout_gap(&mixed), "{mixed:#}");
+                let text = mixed["text"].as_str().unwrap();
+                assert!(text.contains("didn't finish this time. Retry."), "{text}");
+                assert!(
+                    text.contains("outside this session's project folder."),
+                    "{text}"
+                );
+                if after_inventory {
+                    assert!(
+                        text.contains("couldn't confirm the files are current. Retry."),
+                        "{text}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn outside_rust_checkout_at_cutoff_prints_absolute_affected_file_path() {
+            let (_root, ctx, mut req) = fixture(true);
+            let (_checkout, file) = outside_rust_checkout(&mut req);
+            let data = cutoff(ctx, &req, true);
+            let gap = data["summary"]["diagnostics"]["gaps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|gap| gap["kind"] == "uncovered_file")
+                .unwrap();
+            let expected = file.to_string_lossy().replace('\\', "/");
+            assert_eq!(gap["file"], expected);
+            assert_eq!(data["scope_roots"], serde_json::json!([expected]));
+            assert_eq!(
+                data["details"]["diagnostics_uncovered_files"],
+                serde_json::json!([expected])
+            );
+            let text = crate::subc_format::format_inspect_for_test(&Response {
+                id: req.id,
+                success: true,
+                data,
+                notices: Default::default(),
+            });
+            assert!(
+                text.contains(&format!("Affected files:\n  {expected}")),
+                "{text}"
             );
         }
 

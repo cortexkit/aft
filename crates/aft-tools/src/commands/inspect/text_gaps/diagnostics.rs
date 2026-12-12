@@ -1,8 +1,6 @@
 use super::*;
 use crate::inspect::diagnostics_category::UNSUPPORTED_DIAGNOSTICS_REASON_CODE;
 
-const OUTSIDE_PROJECT_REASON: &str = "outside this session's project folder";
-
 pub(in super::super) fn language(id: &str) -> String {
     match id {
         "rust" | "rust-analyzer" => "Rust",
@@ -74,6 +72,7 @@ fn classify<'a>(kind: &str, code: &str, reason: &'a str) -> Cause<'a> {
             return Cause::Worker
         }
         ("applicability_pending", _) => return Cause::FindingLanguages,
+        ("uncovered_file", OUTSIDE_PROJECT_REASON_CODE) => return Cause::OutsideProject,
         _ => {}
     }
     if code == "rust_analyzer_capacity_exhausted" || has("rust_analyzer_capacity_exhausted:") {
