@@ -291,13 +291,15 @@ fn runs_unreadable_code(command: &Command, canonical: &str, legacy: bool) -> boo
 
 fn literal_child_shell(words: &[String], raw: &[String]) -> bool {
     let mut index = 0;
+    let mut no_profile = false;
     while let Some(word) = words.get(index) {
         let option = word.trim_start_matches(['-', '/']).to_ascii_lowercase();
         if option.is_empty() || option.len() == word.len() || !is_static_word(&raw[index]) {
             return false;
         }
         match option.as_str() {
-            "nologo" | "noprofile" | "nop" | "noninteractive" | "noni" => {}
+            "nologo" | "noninteractive" | "noni" => {}
+            "noprofile" | "nop" => no_profile = true,
             "executionpolicy" | "ep"
                 if raw
                     .get(index + 1)
@@ -306,7 +308,9 @@ fn literal_child_shell(words: &[String], raw: &[String]) -> bool {
                 index += 1
             }
             _ if "command".starts_with(&option) => {
-                return index + 2 == raw.len() && is_block(&raw[index + 1])
+                // A profile can change the child's directory or command lookup,
+                // invalidating the reader's model of the literal block.
+                return no_profile && index + 2 == raw.len() && is_block(&raw[index + 1]);
             }
             // Reject other forms, including every spelling of -EncodedCommand
             // and -File, rather than trying to reimplement the host's binder.

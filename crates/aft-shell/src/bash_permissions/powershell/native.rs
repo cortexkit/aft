@@ -16,8 +16,15 @@ pub(super) fn unreadable(command: &Command) -> bool {
     let args = &command.words[1..];
     // Expansions can change argv, and legacy argument passing can remove an
     // empty argument even on modern PowerShell when it launches a batch file.
+    // Embedded quotes also survive lexical parsing but not Windows PowerShell
+    // 5.1's native command-line reconstruction; pwsh's behavior depends on its
+    // argument-passing mode, which this reader does not model.
     if args.iter().zip(&command.raw_words[1..]).any(|(arg, raw)| {
-        arg.is_empty() || !is_static_word(raw) || raw.starts_with('@') || splits_at_dot(raw)
+        arg.is_empty()
+            || arg.contains('"')
+            || !is_static_word(raw)
+            || raw.starts_with('@')
+            || splits_at_dot(raw)
     }) {
         return true;
     }
