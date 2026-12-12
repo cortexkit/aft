@@ -312,6 +312,34 @@ fn more_tools_report_the_files_they_write() {
     assert_rows(&inside, &scan, reads_inside);
 }
 
+#[test]
+fn zstd_explicit_outputs_keep_inputs_unless_removed() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let outside_writes = [
+        ("default output", "zstd /usr/x"),
+        ("remove input", "zstd --rm -o local.zst /usr/x"),
+        ("abbreviated remove", "zstd --r -o local.zst /usr/x"),
+        ("possible remove", "zstd -o local.zst \"$flags\" /usr/x"),
+        ("outside file output", "zstd -o /usr/x.zst f"),
+        ("outside folder output", "zstd --output-dir-flat /usr f"),
+    ];
+    assert_rows(&outside_writes, &scan, writes_usr);
+    let inside_writes = [
+        ("file output", "zstd -o local.zst /usr/x"),
+        ("bundled output", "zstd -qo local.zst /usr/x"),
+        ("flat output", "zstd --output-dir-flat out /usr/x"),
+        ("mirror output", "zstd --output-dir-mirror out /usr/x"),
+        ("abbreviated output", "zstd --output-dir-f out /usr/x"),
+        ("remove after --", "zstd -o local.zst -- --rm /usr/x"),
+    ];
+    assert_rows(&inside_writes, &scan, |asks| {
+        !unknown_cwd(asks)
+            && !unreadable(asks)
+            && targets(asks).all(|target| target.operation == AccessOperation::Read)
+    });
+}
+
 /// A write target the scan can't spell out asks for the exact command,
 /// whichever program names it; reads of such a target ask nothing more.
 #[test]

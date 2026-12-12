@@ -648,11 +648,10 @@ fn cpio(words: &[&str]) -> Vec<FolderWord> {
     out
 }
 
-/// Compressors replace each file operand with one next to it (`gzip f`
-/// writes `f.gz` and removes `f`; `zstd` keeps `f` unless `--rm`), so the
-/// folder holding each operand is written. Writing to standard output
-/// (`-c`), testing (`-t`) and listing (`-l`) leave the files alone.
-/// `zstd -o FILE` and its output folder options name more outputs.
+/// Compressors normally write an output next to each input. When zstd names
+/// an output explicitly, count the input's folder separately only if zstd
+/// may remove the input. Writing to standard output (`-c`), testing (`-t`),
+/// and listing (`-l`) leave the inputs alone.
 fn compressor(head: &str, words: &[&str]) -> Vec<FolderWord> {
     let zstd = head.ends_with("zstd");
     let spec = Spec {
@@ -704,7 +703,8 @@ fn compressor(head: &str, words: &[&str]) -> Vec<FolderWord> {
         })
     });
     let mut out = write_options(&spec, words);
-    if !leaves_files {
+    let keeps_input_with_output = zstd && !out.is_empty() && !zstd_may_remove_inputs(&spec, words);
+    if !leaves_files && !keeps_input_with_output {
         out.extend(
             operands(&spec, words)
                 .into_iter()
@@ -713,6 +713,34 @@ fn compressor(head: &str, words: &[&str]) -> Vec<FolderWord> {
         );
     }
     out
+}
+
+fn zstd_may_remove_inputs(spec: &Spec, words: &[&str]) -> bool {
+    let mut args = words.iter();
+    while let Some(raw) = args.next() {
+        // An expansion can supply `--rm` or change which words are options.
+        let Some(word) = decode_literal_word(raw) else {
+            return true;
+        };
+        if word.strip_prefix("--").is_some_and(|name| {
+            name == "rm" || (spec.abbreviate && !name.is_empty() && "rm".starts_with(name))
+        }) {
+            return true;
+        }
+        match read_word(spec, raw) {
+            Found::End => break,
+            Found::SkipNext | Found::Next => {
+                if args
+                    .next()
+                    .is_some_and(|value| decode_literal_word(value).is_none())
+                {
+                    return true;
+                }
+            }
+            Found::Attached(_) | Found::Nothing => {}
+        }
+    }
+    false
 }
 
 /// `mktemp` creates a file or folder from its template: in the folder
