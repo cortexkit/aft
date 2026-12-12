@@ -1141,13 +1141,13 @@ describe("GitHub resource mutation permissions", () => {
     const patch = `[${address}#ABCD]\nPUT 1:\n+after`;
     const body = "after\nsecond line";
     const sequence: string[] = [];
-    const { bridge, calls } = makeMockBridge((command, params) => {
+    const { bridge, calls } = makeMockBridge((command) => {
       if (command === "hashline_preflight") {
         sequence.push("preflight");
         return { success: true, affected_paths: [address], mv_destinations: [] };
       }
       expect(command).toBe("edit");
-      if (params.preview) {
+      if (calls.at(-1)?.params.preview === true) {
         sequence.push("preview");
         return { success: true, preview_diff: body, text: "preview" };
       }
