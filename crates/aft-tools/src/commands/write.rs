@@ -236,7 +236,11 @@ pub fn handle_write(req: &RawRequest, ctx: &AppContext) -> Response {
         result["syntax_valid"] = serde_json::json!(valid);
     }
     write_result.append_rollback_skipped_to(&mut result);
-    write_result.append_created_syntax_error_to(&mut result);
+    if !existed {
+        write_result.append_created_syntax_error_to(&mut result);
+    } else if let Some(reason) = write_result.syntax_skipped_reason {
+        result["syntax_skipped_reason"] = serde_json::json!(reason);
+    }
 
     if let Some(ref reason) = write_result.format_skipped_reason {
         result["format_skipped_reason"] = serde_json::json!(reason);

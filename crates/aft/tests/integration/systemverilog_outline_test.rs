@@ -6,7 +6,13 @@ use serde_json::{json, Value};
 
 use super::helpers::AftProcess;
 
+mod syntax;
+
 fn offline_aft(root: &Path, storage: &Path) -> AftProcess {
+    offline_aft_with_callgraph(root, storage, true)
+}
+
+fn offline_aft_with_callgraph(root: &Path, storage: &Path, callgraph: bool) -> AftProcess {
     let transport = storage.join("missing-downloads");
     let mut aft = AftProcess::spawn_with_env(&[
         ("AFT_TEST_GRAMMAR_STORAGE", storage.as_os_str()),
@@ -16,7 +22,7 @@ fn offline_aft(root: &Path, storage: &Path) -> AftProcess {
         "id":"configure", "command":"configure", "harness":"opencode",
         "project_root":root, "storage_dir":storage,
         "config":[{"tier":"user","source":storage.join("aft.jsonc"),
-            "doc":json!({"storage":{"cache_dir":null},"indexes":{"semantic":false}}).to_string()}],
+            "doc":json!({"storage":{"cache_dir":null},"indexes":{"semantic":false,"callgraph":callgraph}}).to_string()}],
     }).to_string());
     assert_eq!(config["success"], true, "{config:#}");
     aft
@@ -408,6 +414,16 @@ fn systemverilog_detection_reuses_the_index_tree_and_names_actual_timeouts() {
     let metrics_root = tempfile::tempdir().unwrap();
     let metrics = systemverilog_metrics_scan(metrics_root.path());
     assert!(registry.stored().is_err());
+    let attempts = registry.request_count();
+    let check =
+        aft::edit::check_edited_source_syntax(Path::new("missing.sv"), "module m; endmodule");
+    assert_eq!(check.valid, None);
+    assert_eq!(check.skipped_reason, Some("grammar_unavailable"));
+    assert_eq!(
+        registry.request_count(),
+        attempts,
+        "an edit must not request the grammar"
+    );
     let before = metrics();
     assert_eq!(
         before["by_language"]["unknown"]["file_count"], 3,
@@ -536,6 +552,11 @@ fn systemverilog_detection_reuses_the_index_tree_and_names_actual_timeouts() {
         "{error}"
     );
     assert!(!error.to_string().contains("Luau"));
+    let check = downloaded::with_hdl_parse_deadline_for_test(Duration::ZERO, || {
+        aft::edit::check_edited_source_syntax(Path::new("edit-deadline.sv"), "module m; endmodule")
+    });
+    assert_eq!(check.valid, None);
+    assert_eq!(check.skipped_reason, Some("grammar_parse_timeout"));
     let recovered = aft::parser::parse_source_with_cached_parser(
         Path::new("retry.sv"),
         "module retry; endmodule",
