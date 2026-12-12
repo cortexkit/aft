@@ -253,6 +253,15 @@ fn lsp_inspect_slang_server_push_diagnostics_reach_inspect_and_edits() {
         "{inspect:#}"
     );
 
+    // Scoped inspect need not leave the document open. Navigation opens it
+    // interactively so the edit exercises didChange rather than didOpen.
+    let definition = aft.send(&json!({"id":"definition-slang", "command":"lsp_goto_definition", "file":file, "line":3, "character":10}).to_string());
+    assert_eq!(definition["success"], true, "{definition:#}");
+    assert_eq!(definition["definitions"][0]["line"], 1, "{definition:#}");
+    let references = aft.send(&json!({"id":"references-slang", "command":"lsp_find_references", "file":file, "line":2, "character":10, "include_declaration":false}).to_string());
+    assert_eq!(references["success"], true, "{references:#}");
+    assert_eq!(references["references"][0]["line"], 3, "{references:#}");
+
     let edit = aft.send(&json!({"id":"edit-slang", "command":"edit_match", "file":file, "match":"wire before_edit;", "replacement":"wire after_edit;", "diagnostics":true, "wait_ms":2000}).to_string());
     assert_eq!(edit["success"], true, "{edit:#}");
     assert_eq!(edit["lsp_complete"], true, "{edit:#}");
