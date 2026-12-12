@@ -162,6 +162,18 @@ fn review_five_native_parameter_token_splits_are_unreadable() {
 }
 
 #[test]
+fn review_six_unicode_native_parameters_are_unreadable() {
+    assert_unreadable(&[
+        "fixture -é[0]",
+        "fixture -É,rest",
+        "fixture -λ.value",
+        "fixture –p[0]",
+        "fixture —p,rest",
+        "fixture ―p.value",
+    ]);
+}
+
+#[test]
 fn native_empty_arguments_and_argument_mode_changes_are_unreadable() {
     assert_unreadable(&[
         "git '' status --short",

@@ -202,7 +202,7 @@ fn review_five_shipped_module_commands_are_unreadable() {
         ("upmo", "Update-Module"),
         ("pumo", "Publish-Module"),
         ("fdres", "Find-PSResource"),
-        ("gres", "Get-PSResource"),
+        ("gres", "Get-InstalledPSResource"),
         ("isres", "Install-PSResource"),
         ("pbres", "Publish-PSResource"),
         ("svres", "Save-PSResource"),
@@ -235,6 +235,40 @@ fn review_five_shipped_module_commands_are_unreadable() {
             assert!(
                 matches!(actual.as_slice(), [ask] if !ask.unreadable),
                 "{source}: {actual:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn review_six_legacy_utility_alias_is_unreadable() {
+    let root = tempfile::tempdir().unwrap();
+    for (shell, legacy) in [
+        (WindowsShell::Pwsh, false),
+        (WindowsShell::Powershell, true),
+    ] {
+        assert_eq!(aliases::canonical("CFS", legacy), "ConvertFrom-String");
+        let actual = asks("CFS fixture", root.path(), shell);
+        assert!(
+            matches!(actual.as_slice(), [ask] if ask.unreadable && ask.patterns == ["*"]),
+            "{actual:?}"
+        );
+    }
+}
+
+#[test]
+fn review_six_gres_targets_installed_psresource() {
+    let root = tempfile::tempdir().unwrap();
+    for (shell, legacy) in [
+        (WindowsShell::Pwsh, false),
+        (WindowsShell::Powershell, true),
+    ] {
+        for alias in ["gres", "Get-PSResource"] {
+            assert_eq!(aliases::canonical(alias, legacy), "Get-InstalledPSResource");
+            let actual = asks(&format!("{alias} fixture"), root.path(), shell.clone());
+            assert!(
+                matches!(actual.as_slice(), [ask] if ask.unreadable && ask.patterns == ["*"]),
+                "{alias}: {actual:?}"
             );
         }
     }

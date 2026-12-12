@@ -82,6 +82,19 @@ fn batch_file_risk(head: &str, args: &[String]) -> bool {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn review_six_unicode_parameter_prefixes_split() {
+        for raw in ["-é[0]", "-λ,value", "–p[0]", "—p,rest", "―p.value"] {
+            assert!(super::splits_parameter_token(raw), "{raw:?}");
+        }
+        for raw in ["-1[0]", "-p:[0]", "'-p[0]'", "–1[0]"] {
+            assert!(!super::splits_parameter_token(raw), "{raw:?}");
+        }
+    }
+}
+
 /// Windows programs that start another program named in their arguments,
 /// schedule one, or run script code. `name` is the lowercase program name
 /// without its extension.
