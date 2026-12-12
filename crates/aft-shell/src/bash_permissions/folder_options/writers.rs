@@ -273,7 +273,8 @@ fn plutil(words: &[&str]) -> Vec<FolderWord> {
 }
 
 /// `sqlite3 [OPTIONS] DATABASE [SQL…]` creates or changes DATABASE unless
-/// it is opened read-only.
+/// it is opened read-only (`-readonly`, or a `file:` URI that asks for it).
+/// `:memory:` is no file.
 fn sqlite(words: &[&str]) -> Vec<FolderWord> {
     let read_only = words.iter().any(|raw| {
         decode_literal_word(raw)
@@ -282,7 +283,7 @@ fn sqlite(words: &[&str]) -> Vec<FolderWord> {
     if read_only {
         return Vec::new();
     }
-    first(operands(
+    let database = first(operands(
         &Spec {
             long_values: &[
                 "cmd",
@@ -303,7 +304,36 @@ fn sqlite(words: &[&str]) -> Vec<FolderWord> {
             ..Spec::default()
         },
         words,
-    ))
+    ));
+    database
+        .into_iter()
+        .filter_map(|database| {
+            let FolderWord::Raw(raw) = &database else {
+                return Some(database);
+            };
+            let Some(text) = decode_literal_word(raw) else {
+                return Some(database);
+            };
+            if text.is_empty() || text == ":memory:" {
+                return None;
+            }
+            // A `file:` URI names its path before `?`; `mode=ro` and
+            // `immutable=1` open it read-only.
+            let Some(uri) = text.strip_prefix("file:") else {
+                return Some(database);
+            };
+            let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
+            let read_only = query
+                .split('&')
+                .any(|pair| matches!(pair, "mode=ro" | "immutable=1"));
+            let path = path
+                .strip_prefix("//localhost")
+                .or_else(|| path.strip_prefix("//"))
+                .unwrap_or(path);
+            (!read_only && !path.is_empty())
+                .then(|| FolderWord::Raw(super::super::indirect::quote(path)))
+        })
+        .collect()
 }
 
 /// `ar KEY [RELPOS] [COUNT] ARCHIVE [MEMBER…]` writes ARCHIVE when KEY

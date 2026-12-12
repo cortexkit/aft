@@ -352,6 +352,7 @@ fn common_writers_report_the_files_they_write() {
         ("ditto", "ditto f /usr/x"),
         ("sqlite3", "sqlite3 /usr/db 'select 1'"),
         ("sqlite3-option", "sqlite3 -cmd '.mode csv' /usr/db"),
+        ("sqlite3-uri", "sqlite3 'file:/usr/db?cache=shared' .tables"),
         ("fallocate", "fallocate -l 1M /usr/x"),
         ("mknod", "mknod /usr/x p"),
         ("ar", "ar rcs /usr/lib.a f"),
@@ -387,6 +388,10 @@ fn common_writers_report_the_files_they_write() {
         ("plutil-print", "plutil -p /usr/x"),
         ("plutil-extract", "plutil -extract k raw /usr/x"),
         ("sqlite3-read-only", "sqlite3 -readonly /usr/db 'select 1'"),
+        (
+            "sqlite3-read-only-uri",
+            "sqlite3 'file:/usr/db?mode=ro' .tables",
+        ),
         ("ar-list", "ar t /usr/lib.a"),
         ("xattr-print", "xattr -p k /usr/x"),
         ("codesign-verify", "codesign -v /usr/x"),
