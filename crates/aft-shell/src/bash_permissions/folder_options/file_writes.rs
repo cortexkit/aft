@@ -242,8 +242,18 @@ fn perl(words: &[&str]) -> Vec<FolderWord> {
 }
 
 /// The starting points of a `find` that deletes or runs a command on what
-/// it finds: the words before its expression.
+/// it finds (the words before its expression), and the files its
+/// `-fprint`, `-fprint0`, `-fprintf` and `-fls` actions write.
 fn find(words: &[&str]) -> Vec<FolderWord> {
+    let mut out: Vec<FolderWord> = words
+        .windows(2)
+        .filter(|pair| {
+            decode_literal_word(pair[0]).is_some_and(|word| {
+                matches!(word.as_str(), "-fprint" | "-fprint0" | "-fprintf" | "-fls")
+            })
+        })
+        .map(|pair| FolderWord::Raw(pair[1].to_owned()))
+        .collect();
     let acts = words.iter().any(|raw| {
         decode_literal_word(raw).is_some_and(|word| {
             matches!(
@@ -253,29 +263,36 @@ fn find(words: &[&str]) -> Vec<FolderWord> {
         })
     });
     if !acts {
-        return Vec::new();
+        return out;
     }
     let mut index = 0;
-    // Skip the options that come before the starting points.
+    // Skip the options that come before the starting points, and the `--`
+    // that may end them.
     while let Some(word) = words.get(index).and_then(|raw| decode_literal_word(raw)) {
         match word.as_str() {
             "-H" | "-L" | "-P" => index += 1,
             "-D" => index += 2,
+            "--" => {
+                index += 1;
+                break;
+            }
             _ if word.starts_with("-O") => index += 1,
             _ => break,
         }
     }
-    words
-        .get(index..)
-        .unwrap_or_default()
-        .iter()
-        .take_while(|raw| {
-            let word = decode_literal_word(raw);
-            let start = word.as_deref().unwrap_or_else(|| literal_start(raw));
-            !start.starts_with(['-', '(', '!', ')'])
-        })
-        .map(|raw| FolderWord::Raw((*raw).to_owned()))
-        .collect()
+    out.extend(
+        words
+            .get(index..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|raw| {
+                let word = decode_literal_word(raw);
+                let start = word.as_deref().unwrap_or_else(|| literal_start(raw));
+                !start.starts_with(['-', '(', '!', ')'])
+            })
+            .map(|raw| FolderWord::Raw((*raw).to_owned())),
+    );
+    out
 }
 
 /// `dd of=FILE`. A word the scan can't spell out may name it.

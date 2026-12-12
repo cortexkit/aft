@@ -100,3 +100,30 @@ fn a_per_process_path_with_an_expansion_asks_for_the_exact_command() {
     ];
     assert_rows(&rows, &scan, unknown_cwd);
 }
+
+/// `find` reads its starting points after `--`, and `-fprint`, `-fprint0`,
+/// `-fprintf` and `-fls` write the file their value names.
+#[test]
+fn find_reports_starting_points_after_dashes_and_the_files_it_prints_to() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let rows = [
+        ("dashes", "find -- /usr -delete"),
+        ("options-dashes", "find -H -- /usr -delete"),
+        ("fprint", "find /usr -fprint /usr/x"),
+        ("fls", "find /usr -fls /usr/y"),
+        ("fprint0", "find /usr -fprint0 /usr/x"),
+        ("fprintf", "find . -fprintf /usr/x %p"),
+    ];
+    assert_rows(&rows, &scan, writes_usr);
+    assert_rows(
+        &[("dynamic", "find . -fprint \"$out\"")],
+        &scan,
+        unknown_cwd,
+    );
+    let inside = [
+        ("fprint", "find . -fprint out"),
+        ("dashes", "find -- . -delete"),
+    ];
+    assert_rows(&inside, &scan, reads_inside);
+}
