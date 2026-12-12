@@ -215,11 +215,15 @@ def findings_check(repo, pr, head, name, already_reran, timeout, poll):
     matches = [check for page in api(endpoint, "--paginate", "--slurp") for check in page["check_runs"]
                if check["name"] == name and check["head_sha"] == head
                and check["app"]["slug"] == "github-actions"]
-    if len(matches) > 1:
-        raise ValueError(f"ambiguous '{name}' check on PR #{pr} at {head}")
     if not matches:
         return 0
-    check = matches[0]
+    # Several runs of the check can exist for the same head: each pull_request
+    # event (such as opened and ready_for_review) runs the check again on the
+    # same head. Decide by the newest run (highest check-run id).
+    for candidate in matches:
+        if type(candidate.get("id")) is not int:
+            raise ValueError(f"could not identify the newest '{name}' check on PR #{pr} at {head}")
+    check = max(matches, key=lambda candidate: candidate["id"])
     if check["status"] != "completed":
         return 8  # Pending, not a result the admission gates can rely on.
     if check["conclusion"] in ("success", "neutral", "skipped"):
