@@ -2,7 +2,7 @@
 use super::access_grant_rows::{self, GrantHolder, Revoke};
 use super::access_grants::ScopeKey;
 use super::grant_ids;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -223,25 +223,19 @@ pub fn revoke(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
     ))
 }
 
+/// Revokes always delete. Unlike folder grants, a program grant row is never
+/// updated: every approval inserts a new id. A revoke of this id therefore
+/// always refers to this approval, and a request time earlier than the save
+/// time only means the two clocks disagree, so `requested_at_ms` is ignored.
 pub fn revoke_through(
     conn: &Connection,
     id: &str,
-    requested_at_ms: Option<i64>,
+    _requested_at_ms: Option<i64>,
 ) -> rusqlite::Result<Revoke<()>> {
     if !id.starts_with("aftg_") || !present(conn)? {
         return Ok(Revoke::NotFound);
     }
-    let timestamp = if requested_at_ms.is_some() {
-        conn.query_row(
-            "SELECT granted_at_ms FROM program_grants WHERE id=?1",
-            [id],
-            |r| r.get(0),
-        )
-        .optional()?
-    } else {
-        None
-    };
-    access_grant_rows::revoke_through(timestamp, requested_at_ms, || {
+    access_grant_rows::revoke_through(None, None, || {
         conn.execute("DELETE FROM program_grants WHERE id=?1", [id])
             .map(|count| count != 0)
     })

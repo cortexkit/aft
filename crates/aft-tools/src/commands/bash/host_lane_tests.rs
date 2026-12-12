@@ -125,8 +125,9 @@ fn sandbox_escape_list_uses_live_coverage_and_never_replaces_a_spent_token() {
     let mut other_session = req.clone();
     other_session.session_id = Some("other-session".into());
     assert_header(&output(&ctx, &other_session, &handle(&other_session, &ctx)));
-    assert_eq!(program_grants::revoke_through(&db.lock().unwrap(), &duplicate, Some(0)).unwrap(), Revoke::KeptRegranted);
-    assert_header(&output(&ctx, &other_session, &handle(&other_session, &ctx)));
+    // Program grant rows are never updated, so a revoke always deletes its
+    // row; a request time before the save time only means the clocks differ.
+    assert_eq!(program_grants::revoke_through(&db.lock().unwrap(), &duplicate, Some(0)).unwrap(), Revoke::Revoked(()));
     assert_eq!(program_grants::revoke_through(&db.lock().unwrap(), &second, Some(i64::MAX)).unwrap(), Revoke::Revoked(()));
     card(&handle(&other_session, &ctx));
 }

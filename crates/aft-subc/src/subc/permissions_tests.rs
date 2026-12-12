@@ -125,6 +125,19 @@ fn grant_revoke_bus_obeys_timestamps_and_replays_for_every_store() {
         let id = row["id"].as_str().unwrap();
         let scope = row["scope"].as_str().unwrap();
         let no_stop = |_: RevokedGrant<'_>| panic!("a kept or absent row never stops work");
+        if scope == PROGRAM_SCOPE {
+            // Program grant rows are never updated, so a revoke always refers
+            // to this approval and deletes it whatever its request time says.
+            assert_eq!(
+                apply_revoke(&db, id, Some(1999), no_stop).unwrap(),
+                (Outcome::Revoked, 0)
+            );
+            assert_eq!(
+                apply_revoke(&db, id, Some(1999), no_stop).unwrap(),
+                (Outcome::NotFound, 0)
+            );
+            continue;
+        }
         assert_eq!(
             apply_revoke(&db, id, Some(1999), no_stop).unwrap(),
             (Outcome::KeptRegranted, 0)
@@ -149,13 +162,12 @@ fn grant_revoke_bus_obeys_timestamps_and_replays_for_every_store() {
             assert_ne!(scope, PROGRAM_SCOPE, "a program grant stops nothing");
             1
         };
-        let at = if scope == PROGRAM_SCOPE { 2001 } else { 2000 };
         assert_eq!(
-            apply_revoke(&db, id, Some(at), stop).unwrap(),
-            (Outcome::Revoked, usize::from(scope != PROGRAM_SCOPE))
+            apply_revoke(&db, id, Some(2000), stop).unwrap(),
+            (Outcome::Revoked, 1)
         );
         assert_eq!(
-            apply_revoke(&db, id, Some(at), no_stop).unwrap(),
+            apply_revoke(&db, id, Some(2000), no_stop).unwrap(),
             (Outcome::NotFound, 0)
         );
     }

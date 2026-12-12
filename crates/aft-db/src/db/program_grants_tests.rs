@@ -364,3 +364,27 @@ fn program_grants_keep_their_ids_when_legacy_local_rows_are_backfilled() {
     assert_ne!(id, local_id);
     assert_eq!(list(&conn, None).unwrap()[0].id, id);
 }
+
+#[test]
+fn program_grant_revokes_delete_whatever_time_the_request_carries() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = db::open(&dir.path().join("aft.db")).unwrap();
+    let root = dir.path().join("project");
+    let programs = [root.join("tool")];
+    // Each approval inserts its own row and no row is ever updated, so a
+    // revoke of this id can never refer to an older approval. A request time
+    // before the row's save time only means the two clocks disagree.
+    for requested_at_ms in [Some(0), Some(i64::MAX), None] {
+        let id = save(&conn, &root, &[], &programs, "head", "el_1");
+        assert_eq!(
+            revoke_through(&conn, &id, requested_at_ms).unwrap(),
+            Revoke::Revoked(()),
+            "{requested_at_ms:?}"
+        );
+        assert!(!covers(&conn, &root, &programs, |_| unreachable!()).unwrap());
+        assert_eq!(
+            revoke_through(&conn, &id, requested_at_ms).unwrap(),
+            Revoke::NotFound
+        );
+    }
+}
