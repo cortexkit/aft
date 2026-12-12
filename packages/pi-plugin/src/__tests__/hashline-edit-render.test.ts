@@ -150,7 +150,10 @@ function renderResult(tool: MockToolDef, result: unknown, expanded: boolean): st
       mockTheme,
       makeContext({ patch: "unused" }),
     ) as Component,
-  );
+  )
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .join("\n");
 }
 
 describe("hashline edit call row", () => {
@@ -252,6 +255,31 @@ describe("hashline edit result", () => {
     expect(renderResult(tool, result, false)).toBe("edited src/a.ts and 1 more (+2/-1)");
   });
 
+  test("numbers hunk rows whose content starts with ++ or --", async () => {
+    const reply = hashlineReply([
+      {
+        ...EDIT_A,
+        hunks:
+          "@@ -4,3 +4,3 @@\n---old\n--- old2\n-old3\n+++new\n+++ new2\n+new3\n\\ No newline at end of file\n",
+        additions: 3,
+        deletions: 3,
+      },
+    ]);
+    const { tool, extCtx } = await hashlineEditTool(reply);
+    const result = (await executeTool(
+      tool,
+      { patch: "[src/a.ts#1A2B]\nPUT 4.=6:\n+++new\n+++ new2\n+new3\n" },
+      extCtx,
+    )) as AgentToolResult<{ diff?: string; firstChangedLine?: number }>;
+
+    expect(result.content).toEqual([{ type: "text", text: reply.text as string }]);
+    expect(result.details.diff).toBe(
+      "-4 --old\n-5 -- old2\n-6 old3\n+4 ++new\n+5 ++ new2\n+6 new3",
+    );
+    expect(result.details.firstChangedLine).toBe(4);
+    expect(renderResult(tool, result, true)).toContain("+6 new3");
+  });
+
   test("shows only applied changes and preserves every outcome of a partial edit", async () => {
     const patch = unifiedPatch("a.txt", "@@ -1 +1 @@\n-old\n+new\n");
     const classifications = [
@@ -341,5 +369,73 @@ describe("hashline edit result", () => {
     expect(result.details?.firstChangedLine).toBe(1);
     expect(result.details?.files?.[0]?.sourcePath).toBe("old.ts");
     expect(renderResult(tool, result, true)).toContain("+1 keep");
+  });
+
+  test("lists only confirmed no-hunk moves in the expanded view", async () => {
+    const output = "2 of 3 files applied\nstop_reason: failed_write";
+    const reply = {
+      success: true,
+      complete: false,
+      partial: true,
+      output,
+      text: output,
+      metadata: {
+        files: [
+          { type: "move", sourcePath: "a.txt", relativePath: "x.txt", additions: 0, deletions: 0 },
+          { type: "move", sourcePath: "b.txt", relativePath: "y.txt", additions: 0, deletions: 0 },
+          {
+            type: "update",
+            relativePath: "z.txt",
+            mutation_state: "unmutated",
+            additions: 0,
+            deletions: 0,
+          },
+        ],
+      },
+    };
+    const { tool, extCtx } = await hashlineEditTool(reply);
+    const result = (await executeTool(
+      tool,
+      { patch: "[a.txt#1A2B]\nMV x.txt\n[b.txt#1A2B]\nMV y.txt\n[c.txt#1A2B]\nMV z.txt\n" },
+      extCtx,
+    )) as AgentToolResult<{ diff?: string }>;
+
+    expect(result.content).toEqual([{ type: "text", text: output }]);
+    expect(result.details.diff).toBeUndefined();
+    expect(renderResult(tool, result, false)).toBe("2 of 3 files applied (+0/-0)");
+    expect(renderResult(tool, result, true)).toBe(
+      "2 of 3 files applied (+0/-0)\na.txt → x.txt (+0/-0)\nb.txt → y.txt (+0/-0)",
+    );
+  });
+
+  test("reports deliberate diff preview omission without default-edit truncation", async () => {
+    const notice = "Diff preview omitted: exceeds the response budget.";
+    const base = hashlineReply([EDIT_A, EDIT_B]);
+    const reply = {
+      ...base,
+      text: `${base.output}\n${notice}`,
+      diff_preview_omitted: true,
+      metadata: {
+        files: [EDIT_A, EDIT_B].map(({ path, type, additions, deletions }) => ({
+          relativePath: path,
+          type,
+          additions,
+          deletions,
+        })),
+      },
+    };
+    const { tool, extCtx } = await hashlineEditTool(reply);
+    const result = (await executeTool(
+      tool,
+      { patch: "[src/a.ts#1A2B]\nPUT 2:\n+TWO\n[src/b.ts#3C4D]\nPUT >1:\n+y\n" },
+      extCtx,
+    )) as AgentToolResult<{ diffPreviewOmitted?: boolean; truncated?: boolean }>;
+
+    expect(result.content).toEqual([{ type: "text", text: reply.text }]);
+    expect(result.details.diffPreviewOmitted).toBe(true);
+    expect(result.details.truncated).toBeUndefined();
+    for (const expanded of [false, true]) {
+      expect(renderResult(tool, result, expanded)).toBe(`+2/-1\n${notice}`);
+    }
   });
 });

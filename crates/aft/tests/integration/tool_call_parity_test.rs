@@ -842,6 +842,77 @@ fn hashline_tool_call_activates_read_edit_undo_and_seamless_default_rebind() {
     assert!(aft.shutdown().success());
 }
 
+#[test]
+fn hashline_display_distinguishes_empty_files_from_removed_paths() {
+    let project = parity_project();
+    let root = fs::canonicalize(project.path()).expect("canonical project");
+    let mut aft = AftProcess::spawn();
+    let configured = configure_edit_mode(&mut aft, &root, "hashline-display-configure", "hashline");
+    assert_eq!(configured["success"], true, "{configured:#}");
+
+    let cases = [
+        ("cut.txt", "old\n", "CUT 1", Some(""), "update"),
+        ("remove.txt", "old\n", "REM", None, "delete"),
+        ("fill.txt", "", "PUT 0:\n+new", Some("new\n"), "update"),
+    ];
+    for (name, before, directive, after, operation) in cases {
+        let file = root.join(name);
+        fs::write(&file, before).unwrap();
+        let read = send_json(
+            &mut aft,
+            json!({
+                "id": format!("read-{name}"), "command": "tool_call", "session_id": SESSION_ID,
+                "name": "read", "arguments": { "path": file }
+            }),
+        );
+        assert_eq!(read["success"], true, "{read:#}");
+        let tag = read["hashline_tag"].as_str().expect("hashline read tag");
+        let edit = send_json(
+            &mut aft,
+            json!({
+                "id": format!("edit-{name}"), "command": "tool_call", "session_id": SESSION_ID,
+                "name": "edit", "arguments": { "patch": format!("[{name}#{tag}]\n{directive}\n") }
+            }),
+        );
+        assert_eq!(edit["complete"], true, "{edit:#}");
+        let final_tag_line = if let Some(after) = after {
+            assert_eq!(fs::read_to_string(&file).unwrap(), after);
+            let tag = aft::hashline::scan::scan_bytes(after.as_bytes()).tag;
+            format!("[{name}#{tag}]")
+        } else {
+            assert_eq!(
+                fs::read(&file).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+            "source path removed; no final tag".to_string()
+        };
+        let rows = edit["metadata"]["files"].as_array().expect("display files");
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        let (hunk, additions, deletions) = if before.is_empty() {
+            ("@@ -0,0 +1 @@\n+new\n", 1, 0)
+        } else {
+            ("@@ -1 +0,0 @@\n-old\n", 0, 1)
+        };
+        assert_eq!(row["relativePath"], name);
+        assert_eq!(row["type"], operation, "{name}");
+        assert_eq!(row["additions"], additions);
+        assert_eq!(row["deletions"], deletions);
+        let patch = format!(
+            "Index: {name}\n{}\n--- {name}\n+++ {name}\n{hunk}",
+            "=".repeat(67)
+        );
+        assert_eq!(row["patch"], patch);
+        assert_eq!(edit["metadata"]["diff"], patch);
+        let op_id = edit["op_id"].as_str().expect("applied edit op id");
+        assert_eq!(
+            edit["text"],
+            format!("1 of 1 files applied\nprimary {name}: applied (applied)\n{final_tag_line}\nop_id: {op_id}")
+        );
+    }
+    assert!(aft.shutdown().success());
+}
+
 fn configure_edit_mode(aft: &mut AftProcess, root: &Path, id: &str, edit_mode: &str) -> Value {
     send_json(
         aft,
