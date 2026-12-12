@@ -257,3 +257,21 @@ fn patch_without_a_file_operand_asks_on_macos() {
     }
     assert_rows(&[("file", "patch f fix.diff")], &scan, reads_inside);
 }
+
+/// cpio takes any unique abbreviation of its mode options.
+#[test]
+fn cpio_modes_are_read_from_abbreviations() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let rows = [
+        ("pass", "cpio --pass /usr < l"),
+        ("create", "cpio --cre -F /usr/x < l"),
+    ];
+    assert_rows(&rows, &scan, writes_usr);
+    assert_rows(&[("extract", "cpio --extr < a.cpio")], &scan, unknown_cwd);
+    assert_rows(
+        &[("relative", "cpio --extr --no-abs < a.cpio")],
+        &scan,
+        reads_inside,
+    );
+}

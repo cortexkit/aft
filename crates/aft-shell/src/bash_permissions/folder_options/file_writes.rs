@@ -616,12 +616,18 @@ fn cpio(words: &[&str]) -> Vec<FolderWord> {
             continue;
         };
         match word.as_str() {
-            "--extract" => extract = true,
-            "--list" => list = true,
-            "--pass-through" => pass = true,
-            "--create" => create = true,
-            "--no-absolute-filenames" => relative = true,
-            _ if word.starts_with("--") => {}
+            // GNU cpio takes any unique abbreviation of a long option
+            // (`--pass`, `--cre`, `--extr`). An ambiguous one is refused,
+            // so a prefix of a mode's name counts as that mode.
+            _ if word.starts_with("--") => {
+                let name = word[2..].split('=').next().unwrap_or_default();
+                let names = |option: &str| !name.is_empty() && option.starts_with(name);
+                extract |= names("extract");
+                list |= names("list");
+                pass |= names("pass-through");
+                create |= names("create");
+                relative |= names("no-absolute-filenames");
+            }
             _ if word.starts_with('-') => {
                 for letter in word[1..].chars() {
                     match letter {
