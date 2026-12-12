@@ -1814,7 +1814,11 @@ impl WalkCoverage {
 /// glob and their scope probes use [`fallback_target_walk_builder`], which
 /// does.
 #[doc(hidden)]
-pub fn fallback_project_walk_builder(search_root: &Path, coverage: WalkCoverage) -> WalkBuilder {
+pub fn fallback_project_walk_builder(
+    search_root: &Path,
+    coverage: WalkCoverage,
+    filters: &PathFilters,
+) -> WalkBuilder {
     target_walk_builder(
         search_root,
         coverage,
@@ -1822,7 +1826,7 @@ pub fn fallback_project_walk_builder(search_root: &Path, coverage: WalkCoverage)
         false,
         Some(search_root),
         None,
-        &PathFilters::default(),
+        filters,
     )
 }
 
@@ -4772,10 +4776,11 @@ mod tests {
             .build()
             .map(|entry| entry.unwrap().into_path())
             .collect::<Vec<_>>();
-        let actual = fallback_project_walk_builder(root, WalkCoverage::default())
-            .build()
-            .map(|entry| entry.unwrap().into_path())
-            .collect::<Vec<_>>();
+        let actual =
+            fallback_project_walk_builder(root, WalkCoverage::default(), &PathFilters::default())
+                .build()
+                .map(|entry| entry.unwrap().into_path())
+                .collect::<Vec<_>>();
         assert_eq!(actual, expected);
         assert!(actual.contains(&root.join("src/main.rs")));
         assert!(!actual.contains(&root.join("vendor/generated.rs")));
@@ -4784,10 +4789,11 @@ mod tests {
         // walk exposes exactly the file set the repository walk did (#403).
         let in_repository = actual;
         std::fs::remove_dir(root.join(".git")).unwrap();
-        let mut actual = fallback_project_walk_builder(root, WalkCoverage::default())
-            .build()
-            .map(|entry| entry.unwrap().into_path())
-            .collect::<Vec<_>>();
+        let mut actual =
+            fallback_project_walk_builder(root, WalkCoverage::default(), &PathFilters::default())
+                .build()
+                .map(|entry| entry.unwrap().into_path())
+                .collect::<Vec<_>>();
         actual.sort();
         let mut without_git_dir = in_repository;
         without_git_dir.sort();
