@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Only shell watch registry tests change: they wait for the intended watch state and clean up their child tasks. No search ranking or routing changes."
+}
