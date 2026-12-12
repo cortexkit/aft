@@ -41,6 +41,7 @@ pub use transport::{
 
 #[cfg(test)]
 mod tests {
+    use super::transport::build_display_metadata;
     use super::*;
     use crate::hashline::apply::FileClassification;
     use crate::hashline::scan::scan_bytes;
@@ -433,13 +434,8 @@ After navigation, call `read` on every file and range the patch addresses."
         let tag = scan_bytes(after).tag;
         let file = synthetic_applied_file("src/a.rs", b"old\n", after, &tag);
         let envelope = synthetic_envelope(true, true, vec![file], Some("op-1".into()), false);
-        let display = vec![DisplayFileBytes {
-            requested_path: "src/a.rs".into(),
-            before: b"old\n".to_vec(),
-            after: Some(after.to_vec()),
-            remove_file: false,
-            move_from: None,
-        }];
+        let display =
+            display_files_from_envelope(&envelope, &[("src/a.rs".into(), b"old\n".to_vec())]);
         let payload = render_mutation_response(MutationRenderInput {
             envelope: &envelope,
             display_files: &display,
@@ -474,22 +470,13 @@ After navigation, call `read` on every file and range the patch addresses."
             synthetic_applied_file("b.rs", b"B\n", b_after, &scan_bytes(b_after).tag),
         ];
         let envelope = synthetic_envelope(true, true, files, Some("op-m".into()), false);
-        let display = vec![
-            DisplayFileBytes {
-                requested_path: "a.rs".into(),
-                before: b"A\n".to_vec(),
-                after: Some(a_after.to_vec()),
-                remove_file: false,
-                move_from: None,
-            },
-            DisplayFileBytes {
-                requested_path: "b.rs".into(),
-                before: b"B\n".to_vec(),
-                after: Some(b_after.to_vec()),
-                remove_file: false,
-                move_from: None,
-            },
-        ];
+        let display = display_files_from_envelope(
+            &envelope,
+            &[
+                ("a.rs".into(), b"A\n".to_vec()),
+                ("b.rs".into(), b"B\n".to_vec()),
+            ],
+        );
         let payload = render_mutation_response(MutationRenderInput {
             envelope: &envelope,
             display_files: &display,
@@ -502,6 +489,76 @@ After navigation, call `read` on every file and range the patch addresses."
         assert_eq!(meta_files[1]["relativePath"], json!("b.rs"));
         // First-file filePath contract.
         assert_eq!(payload["filePath"], json!("a.rs"));
+        let a = "Index: a.rs\n===================================================================\n--- a.rs\n+++ a.rs\n@@ -1 +1 @@\n-A\n+a\n";
+        let b = "Index: b.rs\n===================================================================\n--- b.rs\n+++ b.rs\n@@ -1 +1 @@\n-B\n+b\n";
+        let expected = json!({
+            "diff": format!("{a}\n{b}"),
+            "files": [
+                {"filePath": "a.rs", "relativePath": "a.rs", "type": "update", "patch": a,
+                 "additions": 1, "deletions": 1},
+                {"filePath": "b.rs", "relativePath": "b.rs", "type": "update", "patch": b,
+                 "additions": 1, "deletions": 1},
+            ],
+        });
+        assert_eq!(
+            serde_json::to_vec(&payload["metadata"]).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+    }
+
+    #[test]
+    fn hashline_partial_display_diffs_only_applied_files() {
+        let files = vec![
+            synthetic_applied_file("a.txt", b"old\n", b"new\n", "ABCD"),
+            synthetic_failed_file("locked/b.txt", FileClassification::FailedWrite),
+            synthetic_failed_file("c.txt", FileClassification::NotAttempted),
+        ];
+        let envelope = synthetic_envelope(true, false, files, Some("op-partial".into()), false);
+        let baselines =
+            ["a.txt", "locked/b.txt", "c.txt"].map(|path| (path.into(), b"old\n".to_vec()));
+        let display = display_files_from_envelope(&envelope, &baselines);
+        let (diff, files, _) = build_display_metadata(&display, None);
+
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0]["relativePath"], "a.txt");
+        assert_eq!(files[0]["additions"], 1);
+        assert_eq!(files[0]["deletions"], 1);
+        assert!(diff.contains("@@ -1 +1 @@\n-old\n+new\n"));
+        assert_eq!(diff, files[0]["patch"].as_str().unwrap());
+        for (row, path, classification, state) in [
+            (
+                &files[1],
+                "locked/b.txt",
+                "failed_write",
+                "unknown_possibly_mutated",
+            ),
+            (&files[2], "c.txt", "not_attempted", "unmutated"),
+        ] {
+            assert_eq!(row["relativePath"], path);
+            assert_eq!(row["classification"], classification);
+            assert_eq!(row["mutation_state"], state);
+            assert_eq!(row["patch"], "");
+            assert_eq!(row["additions"], 0);
+            assert_eq!(row["deletions"], 0);
+        }
+    }
+
+    #[test]
+    fn hashline_confirmed_rem_still_displays_deletion() {
+        let mut file = synthetic_applied_file("removed.txt", b"old\n", b"", "ABCD");
+        file.remove_file = true;
+        file.final_bytes = None;
+        file.final_tag = None;
+        let envelope = synthetic_envelope(true, true, vec![file], None, false);
+        let display =
+            display_files_from_envelope(&envelope, &[("removed.txt".into(), b"old\n".to_vec())]);
+        let (diff, rows, _) = build_display_metadata(&display, None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["type"], "delete");
+        assert_eq!(rows[0]["additions"], 0);
+        assert_eq!(rows[0]["deletions"], 1);
+        assert!(diff.contains("@@ -1 +0,0 @@\n-old\n"));
+        assert_eq!(diff, rows[0]["patch"].as_str().unwrap());
     }
 
     #[test]
@@ -538,13 +595,8 @@ After navigation, call `read` on every file and range the patch addresses."
         };
         let envelope =
             synthetic_envelope(true, true, vec![dest, source], Some("op-mv".into()), false);
-        let display = vec![DisplayFileBytes {
-            requested_path: "dest.rs".into(),
-            before: vec![],
-            after: Some(b"moved\n".to_vec()),
-            remove_file: false,
-            move_from: Some("src.rs".into()),
-        }];
+        let display =
+            display_files_from_envelope(&envelope, &[("src.rs".into(), b"moved\n".to_vec())]);
         let payload = render_mutation_response(MutationRenderInput {
             envelope: &envelope,
             display_files: &display,
@@ -552,8 +604,16 @@ After navigation, call `read` on every file and range the patch addresses."
             transport: TransportKind::OpenCode,
         });
         let entry = &payload["metadata"]["files"][0];
+        assert_eq!(payload["metadata"]["files"].as_array().unwrap().len(), 1);
         assert_eq!(entry["type"], json!("move"));
         assert_eq!(entry["sourcePath"], json!("src.rs"));
+        assert_eq!(entry["movePath"], json!("src.rs"));
+        assert_eq!(entry["additions"], 1);
+        assert_eq!(entry["deletions"], 0);
+        assert!(entry["patch"]
+            .as_str()
+            .unwrap()
+            .contains("@@ -0,0 +1 @@\n+moved\n"));
         assert!(payload["output"]
             .as_str()
             .unwrap()
@@ -561,26 +621,39 @@ After navigation, call `read` on every file and range the patch addresses."
     }
 
     #[test]
+    fn hashline_partial_move_does_not_display_failed_source_removal() {
+        let mut dest = synthetic_applied_file("dest.rs", b"", b"moved\n", "ABCD");
+        dest.role = FileRole::MvDestination;
+        let mut source = synthetic_failed_file("src.rs", FileClassification::FailedSourceUnlink);
+        source.role = FileRole::MvSource;
+        source.final_bytes = Some(b"moved\n".to_vec());
+        let envelope = synthetic_envelope(true, false, vec![dest, source], None, false);
+        let display =
+            display_files_from_envelope(&envelope, &[("src.rs".into(), b"moved\n".to_vec())]);
+        let (diff, rows, _) = build_display_metadata(&display, None);
+
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["type"], "add");
+        assert!(rows[0].get("sourcePath").is_none());
+        assert_eq!(diff, rows[0]["patch"].as_str().unwrap());
+        assert_eq!(rows[1]["relativePath"], "src.rs");
+        assert_eq!(rows[1]["mutation_state"], "partial_mv");
+        assert_eq!(rows[1]["patch"], "");
+        assert_eq!(rows[1]["deletions"], 0);
+    }
+
+    #[test]
     fn a14_stripped_envelope_remains_renderable_including_all_failed() {
         let failed = synthetic_failed_file("a.rs", FileClassification::FailedBaselineDrift);
         let skipped = synthetic_failed_file("b.rs", FileClassification::NotAttempted);
         let envelope = synthetic_envelope(false, false, vec![failed, skipped], None, false);
-        let display = vec![
-            DisplayFileBytes {
-                requested_path: "a.rs".into(),
-                before: b"a\n".to_vec(),
-                after: None,
-                remove_file: false,
-                move_from: None,
-            },
-            DisplayFileBytes {
-                requested_path: "b.rs".into(),
-                before: b"b\n".to_vec(),
-                after: None,
-                remove_file: false,
-                move_from: None,
-            },
-        ];
+        let display = display_files_from_envelope(
+            &envelope,
+            &[
+                ("a.rs".into(), b"a\n".to_vec()),
+                ("b.rs".into(), b"b\n".to_vec()),
+            ],
+        );
 
         for transport in TransportKind::ALL {
             let payload = render_mutation_response(MutationRenderInput {
@@ -598,6 +671,7 @@ After navigation, call `read` on every file and range the patch addresses."
             assert!(shipped_envelope_is_renderable(&stripped));
             assert!(stripped.get("hashline").is_none());
             assert!(stripped.get("classifications").is_none());
+            assert_eq!(stripped["metadata"]["diff"], "");
             let output = stripped["output"].as_str().unwrap();
             assert!(
                 output.starts_with("0 of 2 files applied"),
@@ -616,13 +690,8 @@ After navigation, call `read` on every file and range the patch addresses."
         let tag = scan_bytes(after).tag;
         let file = synthetic_applied_file("lib.rs", b"old\n", after, &tag);
         let envelope = synthetic_envelope(true, true, vec![file], Some("op".into()), false);
-        let display = vec![DisplayFileBytes {
-            requested_path: "lib.rs".into(),
-            before: b"old\n".to_vec(),
-            after: Some(after.to_vec()),
-            remove_file: false,
-            move_from: None,
-        }];
+        let display =
+            display_files_from_envelope(&envelope, &[("lib.rs".into(), b"old\n".to_vec())]);
 
         let mut payloads = Vec::new();
         for transport in TransportKind::ALL {
@@ -681,22 +750,13 @@ After navigation, call `read` on every file and range the patch addresses."
             Some("op-partial-journal".into()),
             false,
         );
-        let display = vec![
-            DisplayFileBytes {
-                requested_path: "one.rs".into(),
-                before: b"1\n".to_vec(),
-                after: None,
-                remove_file: false,
-                move_from: None,
-            },
-            DisplayFileBytes {
-                requested_path: "two.rs".into(),
-                before: b"2\n".to_vec(),
-                after: None,
-                remove_file: false,
-                move_from: None,
-            },
-        ];
+        let display = display_files_from_envelope(
+            &envelope,
+            &[
+                ("one.rs".into(), b"1\n".to_vec()),
+                ("two.rs".into(), b"2\n".to_vec()),
+            ],
+        );
 
         for transport in TransportKind::ALL {
             let payload = render_mutation_response(MutationRenderInput {
@@ -716,15 +776,10 @@ After navigation, call `read` on every file and range the patch addresses."
 
     #[test]
     fn a15_preview_has_no_op_id_or_final_tags() {
-        let file = synthetic_applied_file("p.rs", b"a\n", b"b\n", "ABCD");
+        let mut file = synthetic_applied_file("p.rs", b"a\n", b"b\n", "ABCD");
+        file.mutation_state = crate::hashline::apply::MutationState::Unmutated;
         let envelope = synthetic_envelope(true, true, vec![file], None, true);
-        let display = vec![DisplayFileBytes {
-            requested_path: "p.rs".into(),
-            before: b"a\n".to_vec(),
-            after: Some(b"b\n".to_vec()),
-            remove_file: false,
-            move_from: None,
-        }];
+        let display = display_files_from_envelope(&envelope, &[("p.rs".into(), b"a\n".to_vec())]);
         let payload = render_mutation_response(MutationRenderInput {
             envelope: &envelope,
             display_files: &display,
@@ -733,6 +788,7 @@ After navigation, call `read` on every file and range the patch addresses."
         });
         assert_eq!(payload["preview"], json!(true));
         assert!(payload.get("op_id").is_none());
+        assert_eq!(payload["metadata"]["files"][0]["additions"], 1);
         assert!(payload["output"]
             .as_str()
             .unwrap()
