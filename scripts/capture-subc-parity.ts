@@ -684,6 +684,24 @@ const FORMAT_CASES: FormatCase[] = [
   { name: "inspect_text_diagnostics", tool_name: "inspect", agent_args: {}, native_response_json: { id: "1", success: true, text: "todos: 2", summary: { diagnostics: { errors: 1, warnings: 2, info: 0, hints: 0 } }, details: { diagnostics: [{ file: "src/main.ts", line: 1, column: 2, severity: "error", message: "boom", source: "tsserver" }] } } },
   { name: "inspect_no_text_fallback", tool_name: "inspect", agent_args: {}, native_response_json: { id: "1", success: true, summary: { diagnostics: { errors: 0, warnings: 1, info: 0, hints: 0 } } } },
   { name: "inspect_duplicate_guard", tool_name: "inspect", agent_args: {}, native_response_json: { id: "1", success: true, text: "summary\nDiagnostics: already rendered", summary: { diagnostics: { errors: 1, warnings: 0, info: 0, hints: 0 } } } },
+  {
+    name: "inspect_scoped_project_check_partial",
+    tool_name: "inspect",
+    agent_args: { scope: "src", sections: "duplicates" },
+    native_response_json: {
+      id: "1", success: true, complete: false, inspect_terminal: "partial",
+      text: "PARTIAL: Duplicates: not checked for this scope; run aft_inspect without scope.\n\nscope: 1 root, 1 file\n\nNot checked:\n- Duplicates: not checked for this scope; run aft_inspect without scope.",
+    },
+  },
+  {
+    name: "inspect_graph_language_coverage",
+    tool_name: "inspect",
+    agent_args: { sections: ["cycles", "unused_exports"] },
+    native_response_json: {
+      id: "1", success: true, complete: true, inspect_terminal: "fresh",
+      text: "FRESH\n\nImport cycles: 0 (JavaScript and TypeScript only)\nUnused exports: 0 (JavaScript and TypeScript only)",
+    },
+  },
   { name: "edit_error_message_only", tool_name: "edit", agent_args: { filePath: "src/main.ts", oldString: "x", newString: "y" }, native_response_json: { id: "1", success: false, code: "invalid_request", message: "edit failed clearly" } },
   { name: "zoom_url_format", tool_name: "zoom", agent_args: { url: "https://example.com/doc", symbols: "Features" }, content_files: [], native_response_json: { id: "1", success: true, text: `https://example.com/doc:5-7 [heading Features]\n\n3: Intro paragraph for the document.\n4: \n5: ## Features\n6: \n7: Feature details live here.\n8: ### Fast Path`, name: "Features", kind: "heading", range: { start_line: 5, end_line: 7 }, content: "## Features\n\nFeature details live here.", context_before: ["Intro paragraph for the document.", ""], context_after: ["### Fast Path"], annotations: { calls_out: [], called_by: [] } } },
   { name: "zoom_single_symbol_callgraph_format", tool_name: "zoom", agent_args: { path: "src/main.ts", symbols: "run", callgraph: true }, content_files: [`${PROJECT_ROOT}/src/main.ts`], native_response_json: { id: "1", success: true, name: "run", kind: "function", range: { start_line: 10, end_line: 12 }, text: `src/main.ts:10-12 [function run]\n\n 9: const value = 1;\n10: function run() {\n11:   helper();\n12: }\n13: run();\n\n──── calls_out\n  helper (line 11) +2\n\n──── called_by (this file)\n  main (line 20)`, content: "function run() {\n  helper();\n}", context_before: ["const value = 1;"], context_after: ["run();"], annotations: { calls_out: [{ name: "helper", line: 11, extra_count: 2 }], called_by: [{ name: "main", line: 20 }] } } },

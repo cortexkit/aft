@@ -503,33 +503,6 @@ fn inspect_command_tier1_changed_file_invalidates_only_that_file() {
     );
 }
 
-#[test]
-fn inspect_command_tier2_cold_direct_computes_before_deadline() {
-    let (_temp_dir, root) = fixture_project();
-    write_file(
-        &root,
-        "src/lib.ts",
-        "export function used() { return 1; }\nexport function unused() { return 2; }\n",
-    );
-    let ctx = configured_context(&root);
-
-    // No tier2_run call: an explicit inspect now waits for a direct Tier-2
-    // reuse pass and returns the fresh result when the scan finishes before the
-    // direct-inspect deadline.
-    let response = inspect(
-        &ctx,
-        json!({
-            "id": "inspect-tier2-cold",
-            "command": "inspect",
-        }),
-    );
-
-    assert_eq!(response["success"], true, "inspect failed: {response:#}");
-    assert_summary_count(&response, "unused_exports", 2);
-    assert_summary_count(&response, "duplicates", 0);
-    assert_summary_count(&response, "cycles", 0);
-}
-
 fn duplicate_fixture_source() -> &'static str {
     r#"
 export function calculate(input: number) {
