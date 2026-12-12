@@ -147,7 +147,7 @@ tests use the `.test.ts` suffix.
 - **Hashline apply or repair rule:** `crates/aft-edit/src/hashline/apply/`. Reference input/output fixtures live in `crates/aft-edit/src/hashline/oracle/`.
 - **Sandbox rules:** `crates/aft-db/src/sandbox_profile.rs` (profile), `crates/aft-shell/src/sandbox_spawn.rs` (spawn policy), `crates/aft-tools/src/cli/sandbox_launch/` (Seatbelt, bubblewrap, and Landlock backends).
 - **Access policy and grants:** `crates/aft-db/src/access_policy.rs`; per-call route policy in `crates/aft-subc/src/subc/call_policy.rs`; remote folder grants and consent in `crates/aft-subc/src/subc/remote_consent.rs` and `crates/aft-db/src/db/remote_grant_rows.rs`.
-- **Session trust for a new runner or reserved module:** the exact (module, harness) pair in `HARNESS_SCOPED_FIRST_PARTY_MODULES` (`crates/aft-subc/src/subc/mod.rs`).
+- **Session trust for a new runner or reserved module:** the exact (module, harness) pair in `HARNESS_SCOPED_FIRST_PARTY_MODULES` (`crates/aft-subc/src/subc/route_trust.rs`).
 - **Agent child environment, git hooks:** `crates/aft-shell/src/agent_child_env.rs`.
 - **`gh` shim routing:** `crates/aft-github/src/gh_shim.rs`. GitHub read rendering: `crates/aft-github/src/github_read/`.
 - **Alerts:** `crates/aft-base/src/alert_records.rs` (SQLite records); accepted diagnostic snapshots in `crates/aft-inspect/src/alert_state.rs`.
