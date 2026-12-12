@@ -277,7 +277,7 @@ impl LspManager {
                 .flatten();
             if retiring.is_none() {
                 self.retire_client_for_admission(&capacity, local_full, inspect);
-                if inspect.is_some() && wait_for_retiring {
+                if wait_for_retiring {
                     retiring = self.retiring_capacity(
                         &capacity,
                         max_servers,
@@ -370,8 +370,13 @@ impl LspManager {
         local_full: bool,
         inspect: Option<&InspectCapacity<'_>>,
     ) {
-        // Both limits check for a shutdown already in flight, even across roots.
-        if capacity.slots.iter().any(|slot| {
+        // A shutdown elsewhere can free process capacity, but not a local slot.
+        let relevant_slots = if local_full {
+            &self.retiring_capacity_slots
+        } else {
+            &capacity.slots
+        };
+        if relevant_slots.iter().any(|slot| {
             slot.upgrade()
                 .is_some_and(|slot| slot.retiring.load(Ordering::Acquire))
         }) {

@@ -37,19 +37,7 @@ fn server_capacity_inspect_is_partial_with_producer_and_file_gaps_then_retries()
 
 #[test]
 fn head_inspect_keeps_results_across_lsp_slot_reuse() {
-    let (_temp, root) = fixture_project();
-    fs::create_dir(root.join(".git")).unwrap();
-    write_file(&root, "settings.yaml", "color: blue\nother: red\n");
-    write_file(&root, "options.yml", "color: green\nother: blue\n");
-    write_file(&root, "setup.sh", "#!/bin/bash\necho hello\n");
-    let ctx = configured_context_with_diagnostics_timeout(&root, 10_000);
-    ctx.update_config(|config| config.lsp_max_servers = 1);
-    {
-        let mut lsp = ctx.lsp();
-        for kind in [ServerKind::Bash, ServerKind::Yaml] {
-            lsp.override_binary(kind, fake_server_path());
-        }
-    }
+    let (_temp, root, ctx) = two_languages_one_slot();
     let response = inspect_tool_call(
         &ctx,
         json!({
@@ -65,8 +53,42 @@ fn head_inspect_keeps_results_across_lsp_slot_reuse() {
     assert_eq!(results["by_producer"]["yaml"]["errors"], 2, "{response:#}");
     assert_eq!(results["by_producer"]["bash"]["errors"], 1, "{response:#}");
     assert_eq!(results["errors"], 3, "{response:#}");
+    assert_yaml_was_replaced_by_bash(&ctx, &root, "head-inspect-slot-reuse");
+}
 
-    let phases = inspect_phase_log_for_request("head-inspect-slot-reuse").unwrap();
+#[test]
+fn whole_project_head_inspect_checks_more_languages_than_the_slot_limit() {
+    let (_temp, root, ctx) = two_languages_one_slot();
+    let response = inspect_tool_call(
+        &ctx,
+        json!({"id":"whole-project-slot-reuse", "command":"inspect", "sections":"diagnostics"}),
+    );
+    let results = &response["summary"]["diagnostics"];
+    assert_eq!(results["by_producer"]["yaml"]["errors"], 0, "{response:#}");
+    assert_eq!(results["by_producer"]["bash"]["errors"], 0, "{response:#}");
+    assert_eq!(results["errors"], 0, "{response:#}");
+    assert_yaml_was_replaced_by_bash(&ctx, &root, "whole-project-slot-reuse");
+}
+
+fn two_languages_one_slot() -> (tempfile::TempDir, PathBuf, AppContext) {
+    let (temp, root) = fixture_project();
+    fs::create_dir(root.join(".git")).unwrap();
+    write_file(&root, "settings.yaml", "color: blue\nother: red\n");
+    write_file(&root, "options.yml", "color: green\nother: blue\n");
+    write_file(&root, "setup.sh", "#!/bin/bash\necho hello\n");
+    let ctx = configured_context_with_diagnostics_timeout(&root, 10_000);
+    ctx.update_config(|config| config.lsp_max_servers = 1);
+    {
+        let mut lsp = ctx.lsp();
+        for kind in [ServerKind::Bash, ServerKind::Yaml] {
+            lsp.override_binary(kind, fake_server_path());
+        }
+    }
+    (temp, root, ctx)
+}
+
+fn assert_yaml_was_replaced_by_bash(ctx: &AppContext, root: &Path, id: &str) {
+    let phases = inspect_phase_log_for_request(id).unwrap();
     let started: Vec<_> = phases
         .records
         .iter()
@@ -78,7 +100,7 @@ fn head_inspect_keeps_results_across_lsp_slot_reuse() {
         ["yaml", "bash"],
         "largest producer should start first"
     );
-    let root = crate::helpers::canonicalize_like_product(&root);
+    let root = crate::helpers::canonicalize_like_product(root);
     let lsp = ctx.lsp();
     assert_eq!(lsp.server_count(), 1);
     assert!(!lsp.has_client(&ServerKey {

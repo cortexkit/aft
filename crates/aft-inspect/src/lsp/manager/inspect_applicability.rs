@@ -30,8 +30,11 @@ impl ApplicableServerSnapshot {
     pub fn prioritize_for_inspect(&mut self) {
         let counts = &self.file_counts;
         self.server_keys.sort_by(|left, right| {
-            counts[right]
-                .cmp(&counts[left])
+            counts
+                .get(right)
+                .copied()
+                .unwrap_or(0)
+                .cmp(&counts.get(left).copied().unwrap_or(0))
                 .then_with(|| server_key_sort(left, right))
         });
     }
@@ -180,6 +183,7 @@ mod tests {
         for crate_dir in [
             root.clone(),
             root.join("tests/corpus/fixture"),
+            root.join("tests/fixtures/fixture"),
             root.join("tools/helper"),
         ] {
             std::fs::create_dir_all(crate_dir.join("src")).unwrap();
@@ -223,13 +227,16 @@ mod tests {
             .server_keys
             .iter()
             .any(|key| key.root == root.join("tools/helper")));
-        assert!(!default
-            .server_keys
-            .iter()
-            .any(|key| key.root == root.join("tests/corpus/fixture")));
-        assert!(plan(true)
-            .server_keys
-            .iter()
-            .any(|key| key.root == root.join("tests/corpus/fixture")));
+        let included = plan(true);
+        for excluded in ["tests/corpus/fixture", "tests/fixtures/fixture"] {
+            assert!(!default
+                .server_keys
+                .iter()
+                .any(|key| key.root == root.join(excluded)));
+            assert!(included
+                .server_keys
+                .iter()
+                .any(|key| key.root == root.join(excluded)));
+        }
     }
 }

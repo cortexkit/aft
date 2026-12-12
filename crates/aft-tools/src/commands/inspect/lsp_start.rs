@@ -19,10 +19,13 @@ pub(super) fn collect_inspect_lsp(
     phase_log: &InspectPhaseLog,
     deadline: InspectRequestDeadline,
 ) -> Result<(PreparedInspectLsp, Option<JobOutcome>), InspectTerminal> {
-    let parsed = parse_scope(req, ctx, project_root).ok();
-    let scope_roots = parsed
-        .as_ref()
-        .map_or(&[][..], |scope| scope.roots.as_slice());
+    let scope =
+        parse_scope(req, ctx, project_root).map_err(|response| InspectTerminal::PhaseFailed {
+            failed_phase: None,
+            failure_reason: "inspect_not_fresh",
+            failure_detail: response.data["message"].as_str().map(str::to_owned),
+        })?;
+    let scope_roots = scope.roots.as_slice();
     let diagnostics_requested = scope_roots.is_empty() || diagnostics_selected(req);
     let mut pending = applicability.server_keys.clone();
     let mut protected = pending.iter().cloned().collect();
@@ -68,7 +71,6 @@ pub(super) fn collect_inspect_lsp(
                 .failures
                 .retain(|failure| !capacity_failure(failure));
         }
-        let scope = parsed.as_ref().expect("scope already validated");
         if retained.is_none() {
             let snapshot =
                 build_snapshot(ctx).map_err(|response| InspectTerminal::PhaseFailed {

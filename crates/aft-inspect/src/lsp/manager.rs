@@ -5333,29 +5333,7 @@ impl LspManager {
     /// report. Needed for per-file diagnostic authority: a global "some server
     /// reported" bit cannot prove that a specific file was analyzed.
     pub fn has_authoritative_report_for_file(&self, file: &Path) -> bool {
-        let normalized = normalize_lookup_path(file);
-        self.diagnostics
-            .entries_for_file(&normalized)
-            .into_iter()
-            .any(|(key, entry)| {
-                !entry.stale
-                    && !entry.provisional
-                    && self.report_matches_current_content(key, &normalized, entry)
-                    && self.clients.get(key).is_none_or(|client| {
-                        !client.uses_analysis_progress()
-                            || ((if client.uses_document_pull(Some(&normalized)) {
-                                entry.from_document_pull
-                            } else {
-                                !self.server_is_warming(key)
-                            }) && self
-                                .documents
-                                .get(key)
-                                .and_then(|documents| documents.version(&normalized))
-                                .is_none_or(|version| {
-                                    entry.version.is_none_or(|reported| reported == version)
-                                }))
-                    })
-            })
+        self.has_authoritative_report_for_file_matching(file, |_| true)
     }
 
     /// True if this server instance holds any authoritative report: an entry
