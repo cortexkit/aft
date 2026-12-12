@@ -45,6 +45,8 @@ mod option_paths;
 mod parse_coverage;
 mod path_lookup;
 mod path_resolution;
+#[cfg(any(windows, test))]
+mod powershell;
 mod readability;
 #[cfg(test)]
 mod readability_tests;

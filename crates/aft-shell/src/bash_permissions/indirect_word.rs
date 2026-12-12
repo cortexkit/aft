@@ -10,6 +10,16 @@ pub(super) struct Word {
 }
 
 impl Word {
+    #[cfg(any(windows, test))]
+    pub fn from_literal(value: &str) -> Self {
+        Self {
+            raw: value.to_owned(),
+            literal: Some(value.to_owned()),
+            scalar: true,
+            input_placeholder: false,
+        }
+    }
+
     pub fn from_raw(raw: &str, scalar: bool) -> Self {
         let literal = if matches!(raw, "{}" | "-I{}" | "-J{}" | "--replace={}") {
             // Bash leaves an empty brace pair literal. Replacement launchers
