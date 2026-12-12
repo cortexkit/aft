@@ -23,6 +23,21 @@ const LONG_VALUES: &[&str] = &[
     "load",
 ];
 
+/// gawk's long options that write the file named by their optional value,
+/// which only comes attached (`--profile=FILE`). Without one, gawk writes a
+/// default name in the working folder.
+const LONG_OUTPUTS: &[&str] = &["dump-variables", "profile", "pretty-print"];
+
+/// The file the long option `name=value` (without its dashes, any prefix of
+/// the name) writes, when it is one of [`LONG_OUTPUTS`].
+fn long_output(option: &str) -> Option<FolderWord> {
+    let (name, value) = option.split_once('=')?;
+    let writes = !name.is_empty()
+        && !value.is_empty()
+        && LONG_OUTPUTS.iter().any(|output| output.starts_with(name));
+    writes.then(|| FolderWord::Raw(super::super::indirect::quote(value)))
+}
+
 /// What part of an awk program does to the files around it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Effect {
@@ -39,6 +54,8 @@ enum Effect {
 /// [`FolderWord::Unknown`] when its program may write anywhere.
 pub(super) fn written_paths(words: &[&str]) -> Vec<FolderWord> {
     let mut effect = Effect::Reads;
+    // The files gawk's dump, profile and pretty-print options name.
+    let mut outputs = Vec::new();
     // Whether an option gave the program, so the first operand is a file.
     let mut program = false;
     let mut index = 0;
@@ -64,6 +81,10 @@ pub(super) fn written_paths(words: &[&str]) -> Vec<FolderWord> {
             words.get(*index - 1).copied()
         };
         if let Some(long) = word.strip_prefix("--") {
+            if let Some(output) = long_output(long) {
+                outputs.push(output);
+                continue;
+            }
             let (name, attached) = long
                 .split_once('=')
                 .map_or((long, None), |(name, value)| (name, Some(value)));
@@ -92,7 +113,15 @@ pub(super) fn written_paths(words: &[&str]) -> Vec<FolderWord> {
                 // mawk's `-W exec FILE` and kin read a program from a file.
                 'W' => "mawk",
                 // gawk's optional values, attached: the rest of the word.
-                'd' | 'D' | 'o' | 'p' | 'L' => break,
+                // `-d`, `-p` and `-o` write the file it names.
+                'd' | 'o' | 'p' => {
+                    let rest = &word[1 + at + 1..];
+                    if !rest.is_empty() {
+                        outputs.push(FolderWord::Raw(super::super::indirect::quote(rest)));
+                    }
+                    break;
+                }
+                'D' | 'L' => break,
                 _ => continue,
             };
             let rest = &word[1 + at + letter.len_utf8()..];
@@ -101,6 +130,10 @@ pub(super) fn written_paths(words: &[&str]) -> Vec<FolderWord> {
             } else {
                 Value::Text(rest.to_owned())
             };
+            // gawk reads `-W NAME=VALUE` as the long option `--NAME=VALUE`.
+            if let ("mawk", Value::Text(text)) = (option, &value) {
+                outputs.extend(long_output(text));
+            }
             program |= matches!(letter, 'e' | 'E' | 'f');
             effect = effect.max(option_effect(option, &value));
             break;
@@ -111,12 +144,14 @@ pub(super) fn written_paths(words: &[&str]) -> Vec<FolderWord> {
         operands
     } else {
         let Some((text, files)) = operands.split_first() else {
-            return finish(effect, &[]);
+            outputs.extend(finish(effect, &[]));
+            return outputs;
         };
         effect = effect.max(program_effect(&Value::of(Some(text))));
         files
     };
-    finish(effect, files)
+    outputs.extend(finish(effect, files));
+    outputs
 }
 
 fn finish(effect: Effect, files: &[&str]) -> Vec<FolderWord> {

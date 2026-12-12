@@ -154,3 +154,31 @@ fn paths_from_input_reach_a_writer_behind_a_launcher() {
     ];
     assert_rows(&inside, &scan, reads_inside);
 }
+
+/// gawk's `-d`, `-p` and `-o` with an attached value, and their long
+/// forms with `=` (any prefix of the name, or after `-W`), write the file
+/// they name. Without a value gawk writes a default name in the working
+/// folder.
+#[test]
+fn gawk_dump_profile_and_pretty_print_files_are_written() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let rows = [
+        ("dump", "gawk -d/usr/x 'BEGIN{}'"),
+        ("dump-long", "gawk --dump-variables=/usr/x 'BEGIN{}'"),
+        ("dump-prefix", "gawk --dump=/usr/x 'BEGIN{}'"),
+        ("profile", "gawk -p/usr/x 'BEGIN{}'"),
+        ("profile-long", "gawk --profile=/usr/x 'BEGIN{}'"),
+        ("pretty", "gawk -o/usr/x 'BEGIN{}'"),
+        ("pretty-long", "gawk --pretty-print=/usr/x 'BEGIN{}'"),
+        ("cluster", "gawk -nd/usr/x 'BEGIN{}'"),
+        ("w-option", "gawk -W profile=/usr/x 'BEGIN{}'"),
+    ];
+    assert_rows(&rows, &scan, writes_usr);
+    let inside = [
+        ("default-dump", "gawk -d 'BEGIN{}'"),
+        ("default-profile", "gawk --profile 'BEGIN{}' f"),
+        ("inside", "gawk -o./pretty.awk 'BEGIN{}'"),
+    ];
+    assert_rows(&inside, &scan, reads_inside);
+}
