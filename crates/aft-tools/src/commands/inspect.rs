@@ -2075,6 +2075,7 @@ fn partial_terminal_reason(payload: &Map<String, Value>, sections: &Sections) ->
     partial_reason_from_parts(&incomplete_result_parts(payload, sections))
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct InspectIncompleteReason {
     requested: bool,
     diagnostic: bool,
@@ -2194,6 +2195,7 @@ fn compact_inspect_reason(reason: &str) -> String {
         .join(" ")
 }
 
+mod coverage_page;
 mod gap_render;
 #[cfg(test)]
 mod readable_output_tests;
@@ -2343,6 +2345,11 @@ fn partial_reason_from_parts(parts: &[InspectIncompleteReason]) -> Option<String
 fn diagnostics_unknown_causes(diagnostics: &Value) -> Option<Vec<InspectIncompleteReason>> {
     if diagnostics.get("complete").and_then(Value::as_bool) != Some(false) {
         return None;
+    }
+    if let Some(causes) = diagnostics.pointer("/gap_summary/causes") {
+        if let Ok(causes) = serde_json::from_value(causes.clone()) {
+            return Some(causes);
+        }
     }
     let gaps = diagnostics
         .get("gaps")
@@ -3115,7 +3122,18 @@ fn build_inspect_payload_with_offset(
             || (*category == InspectCategory::Metrics && payload["symbols_complete"] == false)
         {
             category_summary["complete"] = Value::Bool(false);
-            let category_gaps = incomplete_category_gaps(*category, payload);
+            let category_gaps = if *category == InspectCategory::Diagnostics {
+                coverage_page::attach_diagnostic_coverage_page(
+                    payload,
+                    &mut category_summary,
+                    &mut details,
+                    top_k,
+                    offset,
+                )
+            } else {
+                None
+            }
+            .unwrap_or_else(|| incomplete_category_gaps(*category, payload));
             category_summary["gaps"] = Value::Array(category_gaps.clone());
             gaps.extend(category_gaps.into_iter().map(|mut gap| {
                 gap["categories"] = serde_json::json!([category.as_str()]);
@@ -3133,13 +3151,6 @@ fn build_inspect_payload_with_offset(
             }
         }
         if *category == InspectCategory::Diagnostics {
-            attach_uncovered_file_rollup(
-                &mut category_summary,
-                &mut details,
-                payload,
-                top_k,
-                offset,
-            );
             reply::attach_diagnostics_page(
                 payload,
                 &mut category_summary,
@@ -3482,7 +3493,7 @@ fn render_scoped_diagnostics_coverage(lines: &mut Vec<String>, summary: &Map<Str
 }
 
 /// List at most `topK` affected paths, without repeating the header's causes
-/// and file counts. Full per-file authority gaps stay in structured data.
+/// and file counts. The structured gaps use the same page.
 fn render_uncovered_file_groups(
     lines: &mut Vec<String>,
     category: &str,
@@ -4351,136 +4362,6 @@ fn diagnostics_summary_for(payload: &Value) -> Value {
         summary["coverage"] = coverage.clone();
     }
     summary
-}
-
-/// Scoped files sharing one cause for their missing diagnostics: the
-/// producer that should have analyzed them, that producer's workspace root,
-/// and why it has no report. Both `producer` and `root` are absent when no
-/// producer applies to the files at all.
-struct UncoveredFileGroup<'a> {
-    producer: Option<&'a str>,
-    root: Option<&'a str>,
-    reason: &'a str,
-    files: Vec<&'a str>,
-}
-
-/// Group `uncovered_file` gaps by (root, producer, reason). Largest group
-/// first so a cut path list shows the dominant cause; ties and files within a
-/// group are ordered by name so the output is stable.
-fn uncovered_file_groups(gaps: &[Value]) -> Vec<UncoveredFileGroup<'_>> {
-    let mut groups: BTreeMap<(Option<&str>, Option<&str>, &str), Vec<&str>> = BTreeMap::new();
-    for gap in gaps {
-        // Unscoped failures carry the applicable paths as display metadata,
-        // without introducing scoped per-file authority claims.
-        if let Some(files) = gap.get("affected_files").and_then(Value::as_array) {
-            groups
-                .entry((
-                    gap["root"].as_str(),
-                    gap["producer"].as_str(),
-                    gap["reason"].as_str().unwrap_or("unavailable"),
-                ))
-                .or_default()
-                .extend(files.iter().filter_map(Value::as_str));
-        }
-        if gap.get("kind").and_then(Value::as_str) != Some("uncovered_file") {
-            continue;
-        }
-        let Some(file) = gap.get("file").and_then(Value::as_str) else {
-            continue;
-        };
-        // Gaps without a `cause` still group, under their generic reason.
-        let cause = gap.get("cause");
-        let producer = cause
-            .and_then(|cause| cause.get("producer"))
-            .and_then(Value::as_str);
-        let root = cause
-            .and_then(|cause| cause.get("root"))
-            .and_then(Value::as_str);
-        let reason = cause
-            .and_then(|cause| cause.get("reason"))
-            .or_else(|| gap.get("reason"))
-            .and_then(Value::as_str)
-            .unwrap_or("unavailable");
-        groups
-            .entry((root, producer, reason))
-            .or_default()
-            .push(file);
-    }
-    let mut groups = groups
-        .into_iter()
-        .map(|((root, producer, reason), mut files)| {
-            files.sort_unstable();
-            UncoveredFileGroup {
-                producer,
-                root,
-                reason,
-                files,
-            }
-        })
-        .collect::<Vec<_>>();
-    // The map yields groups in (root, producer, reason) order; the stable
-    // size sort keeps that order when group sizes tie.
-    groups.sort_by(|left, right| right.files.len().cmp(&left.files.len()));
-    groups
-}
-
-/// Add the per-cause rollup of uncovered files to the diagnostics summary and
-/// the first `top_k` affected paths to `details`, with a list envelope when
-/// the path list is cut. The full per-file gap rows stay in `gaps` for
-/// machine consumers; only the rendered path list is bounded.
-fn attach_uncovered_file_rollup(
-    category_summary: &mut Value,
-    details: &mut Map<String, Value>,
-    payload: &Value,
-    top_k: usize,
-    offset: usize,
-) {
-    let Some(gaps) = payload.get("gaps").and_then(Value::as_array) else {
-        return;
-    };
-    let groups = uncovered_file_groups(gaps);
-    if groups.is_empty() {
-        return;
-    }
-    category_summary["uncovered_file_groups"] = Value::Array(
-        groups
-            .iter()
-            .map(|group| {
-                serde_json::json!({
-                    "producer": group.producer,
-                    "root": group.root,
-                    "reason": group.reason,
-                    "files": group.files.len(),
-                })
-            })
-            .collect(),
-    );
-    let (listed, total) = uncovered_files_details_for(&groups, top_k, offset);
-    let shown = listed.len();
-    let key = format!("{}_uncovered_files", InspectCategory::Diagnostics.as_str());
-    details.insert(
-        key.clone(),
-        Value::Array(listed.into_iter().map(Value::from).collect()),
-    );
-    crate::list_surfaces::inspect::attach_inspect_page_envelope(
-        details, &key, shown, total, offset,
-    );
-}
-
-/// The first `top_k` uncovered paths in group order, and the total count.
-fn uncovered_files_details_for<'a>(
-    groups: &[UncoveredFileGroup<'a>],
-    top_k: usize,
-    offset: usize,
-) -> (Vec<&'a str>, usize) {
-    let total = groups.iter().map(|group| group.files.len()).sum();
-    let listed = groups
-        .iter()
-        .flat_map(|group| group.files.iter().copied())
-        .skip(offset)
-        .take(top_k)
-        .collect();
-    (listed, total)
 }
 
 fn attach_findings_page(
@@ -6835,15 +6716,25 @@ mod fresh_payload_tests {
             "{text}"
         );
 
-        // The payload keeps every structured gap row; the path list in
-        // `details` is the bounded one, with its truncation envelope.
-        let uncovered = payload["gaps"]
-            .as_array()
-            .expect("gaps")
-            .iter()
-            .filter(|gap| gap["kind"] == "uncovered_file")
-            .count();
-        assert_eq!(uncovered, 12);
+        // The structured gaps share the affected-file page. Counts and causes
+        // still describe all files, including those outside the page.
+        for reply in [&payload, &detailed] {
+            for gaps in [&reply["gaps"], &reply["summary"]["diagnostics"]["gaps"]] {
+                let uncovered: Vec<_> = gaps
+                    .as_array()
+                    .expect("gaps")
+                    .iter()
+                    .filter(|gap| gap["kind"] == "uncovered_file")
+                    .map(|gap| &gap["file"])
+                    .collect();
+                let paths: Vec<_> = reply["details"]["diagnostics_uncovered_files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .collect();
+                assert_eq!(uncovered, paths);
+            }
+        }
         assert_eq!(payload["complete"], false);
         assert_eq!(payload["summary"]["diagnostics"]["complete"], false);
         assert_eq!(

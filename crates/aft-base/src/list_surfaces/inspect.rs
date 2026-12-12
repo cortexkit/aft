@@ -10,7 +10,8 @@
 //! - `payload.details.diagnostics` (auto-emitted or selected; macro coverage hints
 //!   are counted separately before applying the page limit)
 //! - `payload.details.diagnostics_uncovered_files` (auto-emitted when scoped files have no
-//!   authoritative diagnostics; the per-file rows in `gaps` stay complete)
+//!   authoritative diagnostics; `payload.gaps` and `payload.summary.diagnostics.gaps`
+//!   use the same page for per-file rows and `affected_files` paths)
 //! - `payload.details.complexity_skipped_files` (auto-emitted under the skipped-file
 //!   cap, with bounded line counts only for the displayed size-skipped paths)
 //! - Summary previews `top`, `test_only_top`, and `generated_top` use

@@ -206,7 +206,10 @@ fn render_default_diagnostics(lines: &mut Vec<String>, summary: &Value, items: &
         }
         // A saved compiler result can be clean while the language server has
         // not checked some files. Do not turn that narrower result into an all-clear.
-        for gap in summary["gaps"].as_array().into_iter().flatten() {
+        for gap in ["gaps", "uncovered_file_groups"]
+            .into_iter()
+            .flat_map(|key| summary[key].as_array().into_iter().flatten())
+        {
             let producer = gap["producer"]
                 .as_str()
                 .or_else(|| gap.pointer("/cause/producer").and_then(Value::as_str));
