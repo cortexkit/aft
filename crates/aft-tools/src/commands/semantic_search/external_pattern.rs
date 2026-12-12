@@ -1,6 +1,6 @@
 //! Explicit patterns against another Git project with no checkout in the index
 //! store use the same collectors and ranking engines as the current project,
-//! over an in-memory index of the files a bounded walk of that project read.
+//! over an in-memory index of the files a bounded walk of the requested scope read.
 
 use super::*;
 
@@ -108,6 +108,8 @@ impl Corpus<'_> {
 
     fn disclose(&self, response: &mut Response, semantic_served: bool) {
         let _ = semantic_served;
+        let folder = folder_scope::folder();
+        let searched = folder.as_deref().unwrap_or(self.root).display();
         if response.success {
             let Some(data) = response.data.as_object_mut() else {
                 return;
@@ -130,8 +132,7 @@ impl Corpus<'_> {
                 )
             };
             append_reply_paragraph(data, &format!(
-                "No AFT index is available for {}. The bounded lexical scan {coverage}; the pattern and query were searched over the text files admitted by that scan. Use grep with path {} for an exhaustive check.",
-                self.root.display(), self.root.display(),
+                "No AFT index is available for {searched}. The bounded lexical scan {coverage}; the pattern and query were searched over the text files admitted by that scan. Use grep with path {searched} for an exhaustive check.",
             ));
             data.insert("unindexed_scan".to_string(), self.check.to_json());
             if !self.check.verified() {
@@ -146,8 +147,7 @@ impl Corpus<'_> {
                 == Some(true)
             {
                 append_reply_paragraph(data, &format!(
-                    "The pattern examination was bounded; use grep with path {} for an exhaustive check.",
-                    self.root.display(),
+                    "The pattern examination was bounded; use grep with path {searched} for an exhaustive check.",
                 ));
             }
         }

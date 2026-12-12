@@ -650,6 +650,10 @@ fn external_unindexed_git_subfolder_limits_every_search_route() {
         let text = response["text"].as_str().unwrap();
         assert!(text.contains(&folder.display().to_string()), "{text}");
         if pattern.is_some() {
+            assert_eq!(
+                response["unindexed_scan"]["files_examined"], 1,
+                "{response}"
+            );
             assert!(
                 text.contains(&format!(
                     "No AFT index is available for {}.",
@@ -657,6 +661,8 @@ fn external_unindexed_git_subfolder_limits_every_search_route() {
                 )),
                 "{text}"
             );
+        } else if query == Some("needle_symbol") {
+            assert_eq!(response["exact_sweep"]["files_discovered"], 1, "{response}");
         }
     }
 }
