@@ -9,6 +9,8 @@ use crate::protocol::Response;
 
 /// Registered runner notice ID for repeated calls with identical output.
 pub const IDENTICAL: &str = "aft.repeat_call.identical";
+/// Shared diagnosis for identical calls, without per-call values that would defeat loop detection.
+pub const IDENTICAL_OBSERVATION: &str = "This call has returned the same output several times in a row; it is not returning anything new.";
 /// Registered runner notice ID for repeated calls whose output drifts.
 pub const DRIFTING: &str = "aft.repeat_call.drifting";
 
@@ -57,8 +59,6 @@ pub fn append_repeat_breaker_reminder(
     bash_watch_available: bool,
 ) {
     let count = intervention.count;
-    let span_seconds = intervention.span.as_secs();
-    let ordinal = ordinal(count);
     // The output signal controls only the diagnosis: stable output says the
     // call returns nothing new, while changing output names common timestamp
     // drift. Both variants point legitimate waiting toward a background watch
@@ -69,16 +69,15 @@ pub fn append_repeat_breaker_reminder(
     // awaited task finishes. It is told to wait on the task instead.
     let escalated = repeat_breaker::escalation_starts_at(count);
     let instruction = repeat_instruction(worker_session, bash_watch_available, escalated);
-    let observation = if intervention.outputs_identical {
-        format!(
-            "This is the {ordinal} identical call (same command, same output) in {span_seconds}s. This call is not returning anything new."
-        )
+    let reminder = if intervention.outputs_identical {
+        format!("<system-reminder>\n{IDENTICAL_OBSERVATION} {instruction}\n</system-reminder>")
     } else {
+        let ordinal = ordinal(count);
+        let span_seconds = intervention.span.as_secs();
         format!(
-            "This is the {ordinal} call with the same arguments in {span_seconds}s. The call is being repeated with the same arguments while its output is drifting (for example, because it includes a timestamp)."
+            "<system-reminder>\nThis is the {ordinal} call with the same arguments in {span_seconds}s. The call is being repeated with the same arguments while its output is drifting (for example, because it includes a timestamp). {instruction}\n</system-reminder>"
         )
     };
-    let reminder = format!("<system-reminder>\n{observation} {instruction}\n</system-reminder>");
     notices::append_text(text, &reminder);
     log::info!(
         "repeat_breaker fired session={} tool={} count={} span_ms={}",
@@ -802,6 +801,38 @@ mod tests {
     use crate::harness::Harness;
     use crate::parser::TreeSitterProvider;
     use crate::protocol::Response;
+
+    #[test]
+    fn identical_replies_stay_byte_identical_after_escalation() {
+        use crate::run_tool_call::RepeatObservation;
+        use serde_json::json;
+        use std::time::{Duration, Instant};
+
+        let ctx = standalone_ctx();
+        let args = json!({"path":"fixture"});
+        let start = Instant::now();
+        let reply = |index| {
+            let mut text = "unchanged file contents".to_owned();
+            let mut response = Response::success("read", json!({"text": text}));
+            RepeatObservation::for_agent_call("repeat", "read", &args, false, true, true)
+                .unwrap()
+                .observe_at(
+                    &ctx,
+                    &mut response,
+                    &mut text,
+                    start + Duration::from_secs(index * 16),
+                );
+            text
+        };
+
+        let replies: Vec<_> = (0..8).map(reply).collect();
+        assert_eq!(replies[1], "unchanged file contents");
+        assert!(!replies[4].contains("Stop now"));
+        assert!(replies[5].contains("Stop now: make no further call with these arguments."));
+        assert_eq!(replies[6], replies[7]);
+        assert_eq!(replies[5], replies[6]);
+        assert!(replies[2].contains("This call has returned the same output several times in a row; it is not returning anything new."));
+    }
 
     #[test]
     fn powershell_terminal_reply_is_acknowledged_only_with_inline_output() {

@@ -218,7 +218,7 @@ fn runner_notices_shared_send_samples_have_pinned_bytes() {
 }
 
 #[test]
-fn notice_templates_repeat_observations_send_typed_counts_without_appending() {
+fn notice_templates_repeat_observations_send_only_the_slots_each_template_needs() {
     install(PathBuf::from("unused-test-notice-connection"));
     for identical in [true, false] {
         let session = format!("notice-repeat-{identical}");
@@ -265,11 +265,14 @@ fn notice_templates_repeat_observations_send_typed_counts_without_appending() {
                 "aft.repeat_call.drifting"
             }
         );
-        assert_eq!(sent["params"]["template"]["slots"]["count"], 3);
-        assert_eq!(sent["params"]["template"]["slots"]["span"], 40);
+        let instruction = crate::response_finalize::repeat_instruction(true, true, false);
         assert_eq!(
-            sent["params"]["template"]["slots"]["instruction"],
-            crate::response_finalize::repeat_instruction(true, true, false)
+            sent["params"]["template"]["slots"],
+            if identical {
+                json!({"instruction":instruction})
+            } else {
+                json!({"count":3, "span":40, "instruction":instruction})
+            }
         );
         assert_eq!(
             sent["params"]["delivery"],
@@ -293,12 +296,12 @@ fn notice_templates_refusal_falls_back_once_at_user_authority() {
         let capture = test_endpoint::capture(&session, false);
         capture.delivery_order(Some(true));
         capture.refuse("invalid_params", Some("template"));
+        let instruction = crate::response_finalize::repeat_instruction(true, true, false);
         let slots = match id {
             notices::CODE_SEARCH => notices::code_search_slots(Some("search"), "bash"),
             notices::PREFER_TOOL => json!({"tool":"read", "shell":"bash"}),
-            _ => {
-                json!({"count":3, "span":42, "instruction":crate::response_finalize::repeat_instruction(true, true, false)})
-            }
+            notices::IDENTICAL => json!({"instruction":instruction}),
+            _ => json!({"count":3, "span":42, "instruction":instruction}),
         };
         let mut response = Response::success("notice-call", json!({"text":"body"}));
         response.notices.route = Some(Arc::new(notice_route(&session)));
@@ -4012,7 +4015,7 @@ fn nudge_outcome_log_names_real_kind_for_non_code_search_nudges() {
     capture.refuse("delivery_unsupported", None);
     let notice = Notice::template(
         notices::IDENTICAL,
-        json!({"count":3, "span":42, "instruction":crate::response_finalize::repeat_instruction(true, true, false)}),
+        json!({"instruction":crate::response_finalize::repeat_instruction(true, true, false)}),
         "standalone-only text".into(),
         Target::Text,
     );
@@ -4068,7 +4071,8 @@ fn nudge_outcome_log_names_real_kind_for_non_code_search_nudges() {
 fn nudge_outcome_log_covers_pending_and_template_fallback() {
     use crate::subc::runner_notices::notice_templates::{self as notices, Notice, Target};
     install(PathBuf::from("unused-test-notice-connection"));
-    let slots = || json!({"count":3, "span":42, "instruction":crate::response_finalize::repeat_instruction(true, true, false)});
+    let slots =
+        || json!({"instruction":crate::response_finalize::repeat_instruction(true, true, false)});
     // A nudge whose reply stays pending logs the real kind with the
     // awaiting-delivery outcome.
     let session = "nudge-kind-pending";
