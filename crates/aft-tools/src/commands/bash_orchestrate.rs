@@ -38,6 +38,8 @@ struct BashOrchestrateParams {
     background: bool,
     pty: bool,
     timeout: Option<u64>,
+    /// The caller also wants the finished task's structured result.
+    structured_output: bool,
 }
 
 /// Foreground output and terminal diagnostics, including a status fallback when
@@ -638,6 +640,7 @@ pub fn build_bash_outcome_with_wake(
     let command_for_hint = params.command.clone();
     let workdir_for_hint = params.workdir.clone();
     let shell_tool_for_hint = req.host_tool_names().shell().to_string();
+    let structured_output = params.structured_output;
     let mut progress = ctx.request_handles_progress(&req.id).then(|| {
         crate::bash_background::progress::BashProgressPump::new(
             ctx,
@@ -751,6 +754,14 @@ pub fn build_bash_outcome_with_wake(
                     &shell_tool_for_hint,
                 ) {
                     crate::bash_rewrite::bash_hints::append_nudge(&mut response, &hint);
+                }
+                if structured_output && response.success {
+                    attach_structured_output(
+                        ctx,
+                        &mut response,
+                        &task_id_for_poll,
+                        &session_id_for_poll,
+                    );
                 }
             }
             append_bash_reply_notices(
@@ -1269,6 +1280,32 @@ pub fn foreground_result_response(request_id: &str, snapshot: BgTaskSnapshot) ->
 /// caller can still find the task with bash_status. It follows the bracketed
 /// diagnostics `format_foreground_result` adds, and comes before any
 /// list-envelope trailer, which must stay last.
+/// Add `structured_output` to a finished task's reply for callers that consume
+/// the result as data: the combined output up to 1 MiB, whether it was cut, and
+/// the file holding all of it (or why none can be named). Left out when the
+/// task's captures cannot be read.
+pub fn attach_structured_output(
+    ctx: &AppContext,
+    response: &mut Response,
+    task_id: &str,
+    session_id: &str,
+) {
+    let Some(structured) = ctx.bash_background().structured_output(task_id, session_id) else {
+        return;
+    };
+    let mut value = json!({
+        "output": structured.output,
+        "truncated": structured.truncated,
+    });
+    if let Some(path) = structured.full_output_path {
+        value["full_output_path"] = json!(path);
+    }
+    if let Some(error) = structured.full_output_error {
+        value["full_output_error"] = json!(error);
+    }
+    response.data["structured_output"] = value;
+}
+
 pub(crate) fn foreground_task_line(snapshot: &BgTaskSnapshot) -> String {
     match &snapshot.remote_job_id {
         Some(job_id) => format!("[task {} (job {job_id})]", snapshot.info.task_id),

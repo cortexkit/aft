@@ -123,6 +123,9 @@ impl DiskTruncation {
 #[path = "buffer_types.rs"]
 pub(crate) mod buffer_types;
 pub(crate) use buffer_types::{ArtifactSource, BgBuffer};
+#[path = "buffer_structured.rs"]
+mod structured;
+pub use structured::StructuredOutput;
 impl ArtifactSource {
     fn open(&self) -> io::Result<ValidatedArtifact> {
         retry_artifact_read(|| self.open_once())

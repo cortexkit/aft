@@ -269,7 +269,12 @@ describe("hoisted tool adapters", () => {
 
     expect(calls[0].command).toBe("tool_call");
     expect(calls[0].params.name).toBe("read");
-    expect(toolArgs(calls[0])).toEqual({ filePath: "src/app.ts", offset: 5, limit: 3 });
+    expect(toolArgs(calls[0])).toEqual({
+      filePath: "src/app.ts",
+      offset: 5,
+      limit: 3,
+      raw_text: true,
+    });
     expect(ranged.content[0].text).not.toContain("Use offset/limit");
 
     const unbounded = (await executeTool(tools.get("read")!, { path: "src/app.ts" })) as {
@@ -306,7 +311,7 @@ describe("hoisted tool adapters", () => {
     expect(result.content[0].text).toContain("full bash output");
     expect(calls).toHaveLength(2);
     expect(calls[0].command).toBe("bash_artifact_owned");
-    expect(toolArgs(calls[1])).toEqual({ filePath: artifactPath });
+    expect(toolArgs(calls[1])).toEqual({ filePath: artifactPath, raw_text: true });
   });
 
   test("read accepts filePath as a compatibility alias and rejects unequal dual spelling", async () => {
@@ -325,7 +330,7 @@ describe("hoisted tool adapters", () => {
     // prepareArguments hook still accepts filePath before execution.
     expect(schemaAccepts(readTool.parameters, { filePath: "alias.ts" })).toBe(false);
     await executeTool(readTool, { filePath: "alias.ts" });
-    expect(toolArgs(calls[0])).toEqual({ filePath: "alias.ts" });
+    expect(toolArgs(calls[0])).toEqual({ filePath: "alias.ts", raw_text: true });
 
     expect(schemaAccepts(readTool.parameters, { path: "canonical.ts" })).toBe(true);
     expect(schemaHasProperty(readTool.parameters, "filePath")).toBe(false);

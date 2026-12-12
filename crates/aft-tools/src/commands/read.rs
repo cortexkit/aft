@@ -30,6 +30,7 @@ use crate::response_finalize::{DispatchOutcome, PendingResponse};
 mod opened_checks;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use opened_checks::after_authorization_for_test;
+mod raw_text;
 mod unranged;
 
 const DEFAULT_LIMIT: u32 = 2000;
@@ -1169,7 +1170,7 @@ fn handle_registered_artifact_read(req: &RawRequest, bytes: Vec<u8>) -> Response
         (!missing_lines).then_some(lines_read),
     );
     let truncated = missing_lines || !clipped_lines.is_empty();
-    Response::success(
+    let mut response = Response::success(
         &req.id,
         serde_json::json!({
             "content": output,
@@ -1182,7 +1183,9 @@ fn handle_registered_artifact_read(req: &RawRequest, bytes: Vec<u8>) -> Response
             "read_output_tail": read_output_tail,
             "byte_size": byte_size,
         }),
-    )
+    );
+    raw_text::attach_bytes(req, content.as_bytes(), &mut response);
+    response
 }
 
 pub(crate) fn is_github_read_target(file: &str) -> bool {
@@ -2170,8 +2173,11 @@ fn handle_read_local(
         IMAGE_PROCESSING_DELAY.with(|value| value.set(image_delay));
         let mut captured = None;
         let mut size = None;
-        let response =
+        let mut response =
             handle_read_path(&owned_req, &path, capture_source, &mut captured, &mut size);
+        if let PreparedPathRead::Response(response) = &mut response {
+            raw_text::attach(&owned_req, &path, response);
+        }
         #[cfg(test)]
         let observations = (
             crate::hashline::snapshot::SOURCE_READS.with(|reads| reads.get()),
@@ -2828,7 +2834,12 @@ fn handle_streaming_range_read(
     if scan_gap {
         read_output_tail.get_or_insert(output.len());
         if missing_lines || clipped_lines.is_empty() {
-            output.push_str(&format!("\nshown {lines_read} of at least {observed_lines} examined lines (line or response scan budget) · narrow: startLine/endLine; {scanned_bytes} bytes scanned\n"));
+            output.push('\n');
+            output.push_str(&scan_budget_note(
+                lines_read as usize,
+                observed_lines as usize,
+                scanned_bytes,
+            ));
         } else {
             output.push_str(&format!(
                 "Examined at least {observed_lines} lines; {scanned_bytes} bytes scanned.\n"
@@ -2855,6 +2866,12 @@ fn handle_streaming_range_read(
     }
 
     Response::success(&req.id, data)
+}
+
+/// The line a ranged read ends with when its scan or response budget stopped
+/// it before the requested range ended.
+fn scan_budget_note(shown: usize, examined: usize, scanned_bytes: usize) -> String {
+    format!("shown {shown} of at least {examined} examined lines (line or response scan budget) · narrow: startLine/endLine; {scanned_bytes} bytes scanned\n")
 }
 
 fn append_clipped_line_notice(

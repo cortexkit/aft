@@ -1586,6 +1586,12 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "retains only the text prefix needed to render the output window; the read response discloses content truncation and reports the exact line count",
     },
     ExclusionEntry {
+        file: "commands/read/raw_text.rs",
+        enclosing_item: "take_line",
+        location_or_primitive: "single-line byte budget cut",
+        reason: "cuts the bytes of one selected line that alone exceeds the raw text budget and appends the read's existing size note; no files or result records are removed from a list",
+    },
+    ExclusionEntry {
         file: "commands/lsp_diagnostics.rs",
         enclosing_item: "build_response, compute_unchecked_files, handle_directory_mode",
         location_or_primitive: "commands::lsp_diagnostics::DIRECTORY_FILE_CAP",

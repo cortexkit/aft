@@ -26,6 +26,7 @@ impl BgTaskRegistry {
                         &task.paths.stderr,
                         &task.paths.exit,
                         &task.paths.pty,
+                        &task.paths.combined,
                     ]
                     .into_iter()
                     .filter_map(|known| known.file_name())
@@ -93,6 +94,7 @@ impl BgTaskRegistry {
             TaskArtifact::Stderr,
             TaskArtifact::Exit,
             TaskArtifact::Pty,
+            TaskArtifact::Combined,
         ]
         .into_iter()
         .any(|artifact| resolved.paths.artifact_path(artifact) == requested);
