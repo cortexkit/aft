@@ -2079,6 +2079,8 @@ struct InspectIncompleteReason {
     requested: bool,
     diagnostic: bool,
     text: String,
+    /// Whether another inspect could resolve this gap without a change to
+    /// checker configuration or policy.
     retryable: bool,
 }
 
@@ -2331,8 +2333,6 @@ fn partial_reason_from_parts(parts: &[InspectIncompleteReason]) -> Option<String
     if parts.len() > shown.len() {
         shown.push(format!("+{} more", parts.len() - shown.len()));
     }
-    // Retrying can fill an unfinished report, but cannot enable compiler
-    // checks forbidden by the session policy. Keep advice for other gaps.
     Some(if parts.iter().any(|part| part.retryable) {
         format!("{}; retry aft_inspect.", shown.join("; "))
     } else {
@@ -2375,8 +2375,13 @@ fn diagnostics_unknown_causes(diagnostics: &Value) -> Option<Vec<InspectIncomple
             let reason = cause["reason"]
                 .as_str()
                 .unwrap_or("no authoritative report");
-            let retryable =
-                cause["reason_code"].as_str() != Some("cargo_check_disabled_for_worker");
+            let retryable = !matches!(
+                cause["reason_code"].as_str(),
+                Some(
+                    "cargo_check_disabled_for_worker"
+                        | crate::inspect::diagnostics_category::UNSUPPORTED_DIAGNOSTICS_REASON_CODE
+                )
+            );
             let files = if uncovered {
                 1
             } else {

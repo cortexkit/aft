@@ -5895,41 +5895,8 @@ fn inspect_command_diagnostics_missing_server_is_a_named_partial_gap() {
         .is_some_and(|reason| !reason.is_empty()));
 }
 
-#[test]
-fn inspect_command_diagnostics_unsupported_file_is_not_returned_as_a_zero_result() {
-    let (_temp_dir, root) = fixture_project();
-    write_file(
-        &root,
-        "Cargo.toml",
-        "[package]\nname = \"diag-no-server\"\n",
-    );
-    write_file(&root, "docs/readme.md", "# Title\n\nsome prose\n");
-    let ctx = configured_context(&root);
-
-    let response = inspect_warm_event_driven(
-        &ctx,
-        json!({
-            "id": "inspect-diagnostics-no-server",
-            "command": "inspect",
-            "sections": ["diagnostics"],
-            "scope": "docs/readme.md",
-        }),
-    );
-
-    // A file no producer applies to is a named coverage gap: incomplete,
-    // never a confident zero result.
-    assert_eq!(response["success"], true, "response: {response:#}");
-    assert_eq!(response["complete"], false);
-    assert!(response["summary"]["diagnostics"]["errors"].is_null());
-    let gap = response["gaps"]
-        .as_array()
-        .and_then(|gaps| gaps.iter().find(|gap| gap["kind"] == "uncovered_file"))
-        .unwrap_or_else(|| panic!("uncovered_file gap missing: {response:#}"));
-    assert_eq!(gap["file"], "docs/readme.md");
-    assert!(gap["reason"]
-        .as_str()
-        .is_some_and(|reason| reason.contains("no LSP producer")));
-}
+#[path = "inspect_command_test/unsupported_diagnostics.rs"]
+mod unsupported_diagnostics;
 
 #[test]
 fn inspect_command_inapplicable_server_is_not_returned_as_a_zero_result() {

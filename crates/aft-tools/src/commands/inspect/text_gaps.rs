@@ -461,10 +461,18 @@ impl Oversized<'_> {
 }
 
 fn unsupported_languages(value: &Value, category: &str, gaps: &mut Vec<Gap>) -> bool {
-    let mut languages = rows(value, "gaps")
+    let languages = rows(value, "gaps")
         .filter(|gap| gap["kind"] == "language_unsupported")
         .filter_map(|gap| Some((gap["language"].as_str()?, gap["files"].as_u64()? as usize)))
-        .collect::<Vec<_>>();
+        .collect();
+    push_unsupported_languages(languages, category, gaps)
+}
+
+fn push_unsupported_languages(
+    mut languages: Vec<(&str, usize)>,
+    category: &str,
+    gaps: &mut Vec<Gap>,
+) -> bool {
     if languages.is_empty() {
         return false;
     }

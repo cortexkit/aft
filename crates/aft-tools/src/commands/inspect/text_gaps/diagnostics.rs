@@ -1,8 +1,11 @@
 use super::*;
+use crate::inspect::diagnostics_category::UNSUPPORTED_DIAGNOSTICS_REASON_CODE;
 
 pub(in super::super) fn language(id: &str) -> String {
     match id {
         "rust" | "rust-analyzer" => "Rust",
+        "json" => "JSON",
+        "plaintext" => "Plain text",
         "typescript" | "typescript-native" => "TypeScript",
         "javascript" => "JavaScript",
         "biome" => "JavaScript/JSON lint",
@@ -146,6 +149,7 @@ struct DiagnosticGapGroup<'a> {
 
 pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {
     let mut groups = BTreeMap::<Cause<'_>, DiagnosticGapGroup<'_>>::new();
+    let mut unsupported = BTreeMap::<&str, BTreeSet<&str>>::new();
     for gap in rows(value, "gaps") {
         let kind = gap["kind"].as_str().unwrap_or_default();
         let source = if kind == "uncovered_file" {
@@ -158,6 +162,13 @@ pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {
             .or_else(|| gap["reason"].as_str())
             .unwrap_or_default();
         let code = source["reason_code"].as_str().unwrap_or_default();
+        if code == UNSUPPORTED_DIAGNOSTICS_REASON_CODE {
+            unsupported
+                .entry(source["language"].as_str().unwrap_or("unknown"))
+                .or_default()
+                .extend(gap["file"].as_str());
+            continue;
+        }
         let cause = classify(kind, code, reason);
         let starting = cause == Cause::Starting;
         let group = groups.entry(cause).or_default();
@@ -173,7 +184,15 @@ pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {
             files.extend(gap["file"].as_str());
         }
     }
-    if groups.is_empty() {
+    let has_unsupported = push_unsupported_languages(
+        unsupported
+            .into_iter()
+            .map(|(language, files)| (language, files.len()))
+            .collect(),
+        "Diagnostics",
+        out,
+    );
+    if groups.is_empty() && !has_unsupported {
         groups
             .entry(Cause::NoAnswer)
             .or_default()
