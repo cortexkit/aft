@@ -1054,27 +1054,20 @@ test_stack_chain() {
   expect_no_out "round 2" "stacked child spends its original green without requeue"
   join_stack_train "$dir" "$p3" grandchild; expect_rc 0 "three-deep grandchild lands"
   expect_out "detected parent child at $s2" "auto-detection chooses the nearest pending train in a three-deep chain"
-  # The three landings settle through separate processes and the remote hooks:
-  # the joins above wait for those processes, but the origin state they leave
-  # behind (the landings record, the default ref, the run files) is read here.
-  # Poll those real conditions with a bound instead of reading once, so a slow
-  # hook flush or a still-settling ref cannot flake this final assertion.
-  chain_ok=0
-  for _ in $(seq 1 1500); do
-    if [ "$(cat "$dir/ci-state/landings" 2>/dev/null || true)" = "$(printf '%s\n' "$s1" "$s2" "$s3")" ] &&
-      [ "$(origin_ref "$dir" "refs/heads/$DEFAULT_BRANCH")" = "$s3" ] &&
-      [ "$(python3 - "$dir/ci-state/runs" <<'PY'
+  # All three trains have been joined above, so no process remains that can
+  # write the landings record, the run files, the rerun marker, or the origin
+  # default ref: remote hooks run synchronously under git push, watcher sleeps
+  # are waited on and killed on exit, and the harness subshells were joined.
+  # Read the final state once; on failure print each value so the next
+  # failure names the wrong condition instead of guessing.
+  if [ "$(cat "$dir/ci-state/landings" 2>/dev/null || true)" = "$(printf '%s\n' "$s1" "$s2" "$s3")" ] &&
+    [ "$(origin_ref "$dir" "refs/heads/$DEFAULT_BRANCH")" = "$s3" ] &&
+    [ "$(python3 - "$dir/ci-state/runs" <<'PY'
 import pathlib, sys
 print(len(list(pathlib.Path(sys.argv[1]).glob('*.json'))))
 PY
 )" = 3 ] &&
-      [ ! -s "$dir/ci-state/reruns" ]; then
-      chain_ok=1
-      break
-    fi
-    sleep 0.02
-  done
-  if [ "$chain_ok" = 1 ]; then
+    [ ! -s "$dir/ci-state/reruns" ]; then
     ok "three-deep chain lands in order at the exact tested shas with one CI run each"
   else
     {
