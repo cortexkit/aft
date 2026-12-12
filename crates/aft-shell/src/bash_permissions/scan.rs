@@ -850,17 +850,25 @@ fn scan_at_depth(
                                 );
                             }
                             for read in reads {
-                                match literal_path_target(&read, cwd) {
-                                    PathArgTarget::Path(path) => push_external_path(
+                                let mut report = |path: &Path| {
+                                    push_external_path(
                                         &mut asks,
                                         &mut seen,
                                         project_root,
-                                        &path,
+                                        path,
                                         AccessOperation::Write,
                                         None,
-                                    ),
-                                    PathArgTarget::RelativeToUnknown => unknown_cwd = true,
-                                    _ => {}
+                                    )
+                                };
+                                match literal_path_target(&read, cwd) {
+                                    PathArgTarget::Path(path) => report(&path),
+                                    PathArgTarget::Paths(paths) => {
+                                        paths.iter().for_each(|path| report(path))
+                                    }
+                                    PathArgTarget::RelativeToUnknown | PathArgTarget::Dynamic => {
+                                        unknown_cwd = true
+                                    }
+                                    PathArgTarget::None => {}
                                 }
                             }
                         }
@@ -888,8 +896,13 @@ fn scan_at_depth(
                                 paths.iter().for_each(|path| report(path))
                             }
                             PathArgTarget::RelativeToUnknown => unknown_cwd = true,
-                            // Dynamic paths have no concrete directory to ask for.
-                            PathArgTarget::Dynamic | PathArgTarget::None => {}
+                            // A path the scan can't spell out may be
+                            // anywhere: a write there asks for the exact
+                            // command, a read asks nothing more.
+                            PathArgTarget::Dynamic => {
+                                unknown_cwd |= operation == AccessOperation::Write
+                            }
+                            PathArgTarget::None => {}
                         }
                     }
                 }
@@ -2618,13 +2631,11 @@ fn push_redirect_target(
             );
         }
         RedirectTarget::RelativeToUnknown => *unknown_cwd = true,
-        // An input file the scan can't spell out that the line may write.
-        RedirectTarget::Dynamic { input_only: true } if super::descriptor_aliases::reopens() => {
-            *unknown_cwd = true
-        }
-        // Other dynamic redirect targets (e.g. `echo hi > "$FOO/bar"`): no
-        // external_directory ask, same rationale as dynamic path args — match
-        // native OpenCode and rely on the bash approval.
+        // A target the scan can't spell out (`echo hi > "$FOO/bar"`) may be
+        // anywhere, so a write to it asks for the exact command. Reading
+        // one asks nothing more, unless the line may write its input files
+        // through a descriptor alias.
+        RedirectTarget::Dynamic { input_only } if !reads_only(input_only) => *unknown_cwd = true,
         RedirectTarget::Dynamic { .. } => {}
     }
 }
@@ -2775,7 +2786,11 @@ fn collect_redirection_targets_from_node(
                 continue;
             }
             if is_dynamic_node(child) {
-                on_target(RedirectTarget::Dynamic { input_only });
+                // Only a file redirect opens its target; a here-string's
+                // text is input.
+                if file_redirect {
+                    on_target(RedirectTarget::Dynamic { input_only });
+                }
                 continue;
             }
             if matches!(
@@ -2796,8 +2811,10 @@ fn collect_redirection_targets_from_node(
                     PathArgTarget::RelativeToUnknown => {
                         on_target(RedirectTarget::RelativeToUnknown);
                     }
-                    PathArgTarget::Dynamic => on_target(RedirectTarget::Dynamic { input_only }),
-                    PathArgTarget::None => {}
+                    PathArgTarget::Dynamic if file_redirect => {
+                        on_target(RedirectTarget::Dynamic { input_only })
+                    }
+                    PathArgTarget::Dynamic | PathArgTarget::None => {}
                 }
             }
         }

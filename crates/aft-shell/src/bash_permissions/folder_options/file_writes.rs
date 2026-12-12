@@ -30,18 +30,7 @@ pub(super) fn written_paths(head: &str, words: &[&str]) -> Vec<FolderWord> {
                 ..Spec::default()
             },
             words,
-        )
-        .into_iter()
-        // An output named by an expansion such as `"$out"` gets only the
-        // command ask, as a file command's operand does.
-        .filter(|value| match value {
-            FolderWord::Raw(raw) => !matches!(
-                super::super::scan::expanded_text(raw, Some(std::path::Path::new("/"))),
-                Err(super::super::scan::PathArgTarget::Dynamic)
-            ),
-            _ => true,
-        })
-        .collect(),
+        ),
         "patch" => patch(words),
         "wget" => wget(words),
         "split" | "gsplit" => {

@@ -311,3 +311,34 @@ fn more_tools_report_the_files_they_write() {
     ];
     assert_rows(&inside, &scan, reads_inside);
 }
+
+/// A write target the scan can't spell out asks for the exact command,
+/// whichever program names it; reads of such a target ask nothing more.
+#[test]
+fn a_write_target_with_an_expansion_asks_for_the_exact_command() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let rows = [
+        ("sort-o", "sort -o \"$out\" f"),
+        ("sort-output", "sort --output \"$out\" f"),
+        ("sort-T", "sort -T \"$d\" f"),
+        ("sort-assigned", "out=/usr/x; sort -o \"$out\" f"),
+        ("sort-prefix", "sort -o \"/usr/$n\" f"),
+        ("sort-split", "sort -o /usr/\"$n\" f"),
+        ("rm", "rm \"$x\""),
+        ("truncate", "truncate -s0 \"$x\""),
+        ("cp", "cp f \"$x\""),
+        ("redirect", "echo x > \"$x\""),
+        ("redirect-bare", "echo x >> $x"),
+        ("touch", "touch \"/usr/$n\""),
+        ("rm-split", "rm /usr/\"$n\""),
+        ("mkdir", "mkdir -p \"$d\""),
+    ];
+    assert_rows(&rows, &scan, unknown_cwd);
+    let reads = [
+        ("cat", "cat \"$x\""),
+        ("input", "cat < \"$x\""),
+        ("argument", "echo \"$x\" > out"),
+    ];
+    assert_rows(&reads, &scan, reads_inside);
+}
