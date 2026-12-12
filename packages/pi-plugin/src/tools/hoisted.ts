@@ -87,6 +87,29 @@ function githubWriteDisabledError(): Error {
   );
 }
 
+async function executeGithubCommentEdit(
+  ctx: PluginContext,
+  extCtx: ExtensionContext,
+  bridge: ReturnType<typeof bridgeFor>,
+  rawArgs: Record<string, unknown>,
+  sessionId: string | undefined,
+): Promise<AgentToolResult<FileMutationDetails>> {
+  if (!resolveGithubConfig(ctx.config).write) throw githubWriteDisabledError();
+  const preview = await callToolCallForSession(bridge, "edit", rawArgs, sessionId, extCtx, {
+    preview: true,
+  });
+  if (preview.success === false) throw toolErrorFromResponse("edit", preview);
+  const body = typeof preview.preview_diff === "string" ? preview.preview_diff : preview.text;
+  if (!extCtx.hasUI || typeof extCtx.ui?.confirm !== "function") {
+    throw new Error("Permission denied: editing a GitHub comment requires an interactive UI.");
+  }
+  const approved = await extCtx.ui.confirm("Edit GitHub comment?", body, { signal: extCtx.signal });
+  if (!approved) throw new Error("Permission denied: GitHub comment was not edited.");
+  const response = await callToolCallForSession(bridge, "edit", rawArgs, sessionId, extCtx);
+  if (response.success === false) throw toolErrorFromResponse("edit", response);
+  return buildMutationResult(response);
+}
+
 type ReadAttachment = {
   kind?: unknown;
   mime?: unknown;
@@ -843,10 +866,14 @@ export function registerHoistedTools(
           extCtx,
         );
         if (preflight.success === false) throw toolErrorFromResponse("edit", preflight);
-        for (const target of [
+        const targets = [
           ...stringList(preflight.affected_paths),
           ...stringList(preflight.mv_destinations),
-        ]) {
+        ];
+        if (targets.some(isGithubResourcePath)) {
+          return executeGithubCommentEdit(ctx, extCtx, bridge, rawArgs, sessionId);
+        }
+        for (const target of targets) {
           await assertExternalDirectoryPermission(
             extCtx,
             await resolvePathArg(extCtx.cwd, target),
@@ -917,27 +944,13 @@ export function registerHoistedTools(
                 "edit: GitHub resources support only edits[] find/replace entries with oldString and optional newString",
               );
             }
-            const bridge = bridgeFor(ctx, extCtx.cwd);
-            const rawArgs: Record<string, unknown> = { path: filePathArg, edits };
-            if (!resolveGithubConfig(ctx.config).write) {
-              throw githubWriteDisabledError();
-            }
-            const preview = await callToolCall(bridge, "edit", rawArgs, extCtx, { preview: true });
-            if (preview.success === false) throw toolErrorFromResponse("edit", preview);
-            const body =
-              typeof preview.preview_diff === "string" ? preview.preview_diff : preview.text;
-            if (!extCtx.hasUI || typeof extCtx.ui?.confirm !== "function") {
-              throw new Error(
-                "Permission denied: editing a GitHub comment requires an interactive UI.",
-              );
-            }
-            const approved = await extCtx.ui.confirm("Edit GitHub comment?", body, {
-              signal: extCtx.signal,
-            });
-            if (!approved) throw new Error("Permission denied: GitHub comment was not edited.");
-            const response = await callToolCall(bridge, "edit", rawArgs, extCtx);
-            if (response.success === false) throw toolErrorFromResponse("edit", response);
-            return buildMutationResult(response);
+            return executeGithubCommentEdit(
+              ctx,
+              extCtx,
+              bridgeFor(ctx, extCtx.cwd),
+              { path: filePathArg, edits },
+              resolveSessionId(extCtx),
+            );
           }
           if (params.edits !== undefined) validateBatchEdits(params.edits);
           // Resolve ~ and relative paths before the permission check. Pass the
