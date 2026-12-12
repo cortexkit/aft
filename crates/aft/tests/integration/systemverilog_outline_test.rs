@@ -545,6 +545,57 @@ fn systemverilog_detection_reuses_the_index_tree_and_names_actual_timeouts() {
     assert!(!recovered.root_node().has_error());
 }
 
+/// SystemVerilog keywords are reserved words: in a lex state that expects an
+/// identifier, Tree-sitter re-lexes `begin` as a keyword because the state's
+/// reserved-word set (set id 1 or higher) lists it, and the declaration fails
+/// to parse. Tree-sitter 0.26.7 copied only the first reserved-word set out of
+/// a Wasm grammar's memory and then read the others past the end of that
+/// allocation. The read usually found no match, so `begin` parsed as a
+/// variable name, and on Windows ARM64 it sometimes reached unmapped memory
+/// and ended the process with an access violation.
+#[test]
+#[ignore = "requires AFT_TEST_SYSTEMVERILOG_WASM pointing to the published artifact"]
+fn systemverilog_reserved_keywords_are_not_identifiers() {
+    use aft::parser::{parse_source_with_cached_parser, LangId};
+    let artifact = std::env::var_os("AFT_TEST_SYSTEMVERILOG_WASM").unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let entry = aft::grammar::manifest("systemverilog").unwrap();
+    fs::create_dir(storage.path().join("grammars")).unwrap();
+    fs::copy(
+        artifact,
+        storage
+            .path()
+            .join("grammars")
+            .join(format!("{}.wasm", entry.sha256)),
+    )
+    .unwrap();
+    let registry = aft::grammar::registry("systemverilog").unwrap();
+    registry.set_storage_root(storage.path().into());
+    registry.stored().unwrap();
+    let parse = |source: &str| {
+        parse_source_with_cached_parser(Path::new("reserved.sv"), source, LangId::SystemVerilog)
+            .unwrap()
+    };
+    for name in ["data_in", "value"] {
+        let source = format!("module m; logic {name}; endmodule\n");
+        let tree = parse(&source);
+        assert!(
+            !tree.root_node().has_error(),
+            "{source}{}",
+            tree.root_node().to_sexp()
+        );
+    }
+    for keyword in ["begin", "end", "module", "assign", "always", "wire"] {
+        let source = format!("module m; logic {keyword}; endmodule\n");
+        let tree = parse(&source);
+        assert!(
+            tree.root_node().has_error(),
+            "reserved word `{keyword}` parsed as an identifier: {}",
+            tree.root_node().to_sexp()
+        );
+    }
+}
+
 fn systemverilog_metrics_scan(root: &Path) -> impl Fn() -> Value {
     use aft::inspect::scanners::metrics::run_metrics_scan;
     use aft::inspect::{InspectCategory, InspectJob, JobKey, JobScope};
