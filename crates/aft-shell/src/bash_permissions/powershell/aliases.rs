@@ -129,10 +129,49 @@ const LEGACY_ALIASES: &[(&str, &[&str])] = &[
     ("Trace-Command", &["trcm"]),
 ];
 
+// Aliases exported by module manifests shipped with Windows PowerShell 5.1 and
+// pwsh: CimCmdlets.psd1 (both editions), Microsoft.PowerShell.Management.psd1,
+// Microsoft.PowerShell.Utility.psd1, PowerShellGet.psd1 2.x and
+// Microsoft.PowerShell.PSResourceGet.psd1 (pwsh 7.4+). `icim` is already in
+// WIN7_ALIASES. DISM.psd1 also exports Apply-WindowsUnattend, whose verb is not
+// in PowerShell's approved-verb list and therefore needs an explicit entry.
+const SHIPPED_MODULE_COMMANDS: &[(&str, &[&str])] = &[
+    ("Get-CimInstance", &["gcim"]),
+    ("Set-CimInstance", &["scim"]),
+    ("New-CimInstance", &["ncim"]),
+    ("Remove-CimInstance", &["rcim"]),
+    ("Get-CimAssociatedInstance", &["gcai"]),
+    ("Register-CimIndicationEvent", &["rcie"]),
+    ("New-CimSession", &["ncms"]),
+    ("Remove-CimSession", &["rcms"]),
+    ("Get-CimSession", &["gcms"]),
+    ("New-CimSessionOption", &["ncso"]),
+    ("Get-CimClass", &["gcls"]),
+    ("Get-Clipboard", &["gcb"]),
+    ("Get-ComputerInfo", &["gin"]),
+    ("Get-TimeZone", &["gtz"]),
+    ("Set-Clipboard", &["scb"]),
+    ("Set-TimeZone", &["stz"]),
+    ("Format-Hex", &["fhx"]),
+    ("Install-Module", &["inmo"]),
+    ("Find-Module", &["fimo"]),
+    ("Update-Module", &["upmo"]),
+    ("Publish-Module", &["pumo"]),
+    ("Find-PSResource", &["fdres"]),
+    ("Get-PSResource", &["gres"]),
+    ("Install-PSResource", &["isres"]),
+    ("Publish-PSResource", &["pbres"]),
+    ("Save-PSResource", &["svres"]),
+    ("Update-PSResource", &["udres"]),
+    ("Uninstall-PSResource", &["usres"]),
+    ("Apply-WindowsUnattend", &[]),
+];
+
 fn groups(legacy: bool) -> impl Iterator<Item = &'static (&'static str, &'static [&'static str])> {
     WIN7_ALIASES
         .iter()
         .chain(legacy.then_some(LEGACY_ALIASES).into_iter().flatten())
+        .chain(SHIPPED_MODULE_COMMANDS)
 }
 
 pub(super) fn canonical(head: &str, legacy: bool) -> &str {

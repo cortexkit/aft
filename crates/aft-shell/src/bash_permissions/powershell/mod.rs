@@ -651,7 +651,7 @@ fn scan_list(
                 if reserved {
                     context.unreadable_effects |= match keyword {
                         // Definitions can replace the command that a later name resolves to.
-                        "function" | "filter" | "workflow" => true,
+                        "function" | "filter" | "workflow" | "configuration" => true,
                         "using" => !effects::using_namespace(input, end),
                         _ => false,
                     };

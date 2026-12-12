@@ -18,13 +18,17 @@ pub(super) fn unreadable(command: &Command) -> bool {
     // empty argument even on modern PowerShell when it launches a batch file.
     // Embedded quotes also survive lexical parsing but not Windows PowerShell
     // 5.1's native command-line reconstruction; pwsh's behavior depends on its
-    // argument-passing mode, which this reader does not model.
+    // argument-passing mode, which this reader does not model. In 5.1, whitespace
+    // makes PowerShell quote an argument, and a trailing backslash then escapes
+    // that closing quote. Check both editions because pwsh still uses legacy
+    // argument passing for batch files.
     if args.iter().zip(&command.raw_words[1..]).any(|(arg, raw)| {
         arg.is_empty()
             || arg.contains('"')
+            || (arg.ends_with('\\') && arg.chars().any(char::is_whitespace))
             || !is_static_word(raw)
             || raw.starts_with('@')
-            || splits_at_dot(raw)
+            || splits_parameter_token(raw)
     }) {
         return true;
     }
@@ -41,16 +45,19 @@ pub(super) fn unreadable(command: &Command) -> bool {
         || !delegation.write_dirs.is_empty()
 }
 
-/// PowerShell passes an unquoted `-name.rest` word to a native program as two
-/// arguments, `-name` and `.rest` (pwsh 7.5.2 passes `-Dmaven.test=true` as
+/// PowerShell ends an unquoted `-name.rest`, `-name[0]` or `-name,value`
+/// native parameter after `-name` (pwsh 7.5.2 passes `-Dmaven.test=true` as
 /// `-Dmaven` and `.test=true`), so the argv in the pattern would be wrong.
-fn splits_at_dot(raw: &str) -> bool {
+fn splits_parameter_token(raw: &str) -> bool {
     let mut chars = raw.chars();
     chars.next() == Some('-')
         && chars
             .next()
             .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, '_' | '?'))
-        && raw.split(':').next().is_some_and(|name| name.contains('.'))
+        && raw
+            .split(':')
+            .next()
+            .is_some_and(|name| name.contains(['.', '[', ',']))
 }
 
 /// Windows runs a `.bat` or `.cmd` file through cmd.exe, which parses the
