@@ -309,9 +309,8 @@ fn handle_comment_patch(
             .expect("one comment was planned")
             .final_bytes;
         let body = String::from_utf8(bytes).expect("GitHub body and patch text are UTF-8");
-        let applied = !crate::edit::wants_preview(&req.params) && target.body != body;
         let response = target.send(req, ctx, address, body, replacements);
-        if response.success && applied {
+        if response.success && !crate::edit::wants_preview(&req.params) {
             binding.registers_mut().commit(plan.staged_registers);
         }
         response
