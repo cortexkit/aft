@@ -7277,7 +7277,18 @@ mod deferred_terminal_tests {
                 .filter(|gap| gap["kind"] == "uncovered_file")
                 .map(|gap| gap["file"].as_str().unwrap())
                 .collect::<Vec<_>>();
-            assert_eq!(paths, uncovered, "{data:#}");
+            let details = &data["details"];
+            let expected = &uncovered[..uncovered.len().min(2)];
+            assert_eq!(paths, expected, "{data:#}");
+            assert_eq!(
+                details["diagnostics_uncovered_files"],
+                serde_json::json!(expected)
+            );
+            assert_eq!(
+                details["diagnostics_uncovered_files_list_envelope"]["total"]["value"],
+                uncovered.len(),
+                "{data:#}"
+            );
         }
 
         #[test]
@@ -7309,11 +7320,15 @@ mod deferred_terminal_tests {
         }
 
         #[test]
-        fn cutoff_after_walk_reports_inventory_and_named_diagnostics_gaps() {
+        fn cutoff_after_walk_reports_inventory_and_pages_named_diagnostics_gaps() {
             let (_root, ctx, req) = fixture(true);
             let data = cutoff(ctx, &req, true);
             assert_eq!(data["scope_files"], 3, "{data:#}");
             assert_timeout(&data, &FILES);
+            assert!(data["text"]
+                .as_str()
+                .unwrap()
+                .contains("shown 2 of 3 items (cap)"));
             assert_ne!(data["scope_files_complete"], false, "{data:#}");
             assert!(
                 !data["gaps"]
