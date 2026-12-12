@@ -2191,6 +2191,11 @@ mod payload_count_tests {
         let fixtures = [
             ("data.json", "{}", Some("json")),
             ("data.yaml", "key: value", Some("yaml")),
+            (
+                "index.html",
+                "<!doctype html><title>Example</title>",
+                Some("html"),
+            ),
             ("notes.txt", "notes", Some("plaintext")),
             ("main.py", "x = 1", None),
         ];

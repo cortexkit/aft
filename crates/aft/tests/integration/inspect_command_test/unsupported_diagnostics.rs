@@ -3,6 +3,7 @@ use super::{
     scoped_diagnostics_inspect, write_file,
 };
 use serde_json::{json, Value};
+use std::process::Command;
 
 fn assert_no_analysis(response: &Value, file: &str, language: &str, scope_files: u64) {
     assert_eq!(response["success"], true, "{response:#}");
@@ -49,6 +50,32 @@ fn scoped_ignored_markdown_without_a_checker_is_not_retryable() {
     let ctx = configured_context(&root);
     let response = scoped_diagnostics_inspect(&ctx, "inspect-ignored-markdown-no-checker", file);
     assert_no_analysis(&response, file, "Markdown", 0);
+}
+
+#[test]
+fn scoped_tracked_and_ignored_html_without_a_checker_is_not_retryable() {
+    let (_temp, root) = fixture_project();
+    let tracked = "index.html";
+    let ignored = "generated/index.html";
+    write_file(&root, ".gitignore", "/generated/\n");
+    for file in [tracked, ignored] {
+        write_file(&root, file, "<!doctype html><title>Example</title>\n");
+    }
+    for args in [["init", "--quiet"].as_slice(), &["add", "--", tracked]] {
+        let output =
+            crate::test_helpers::apply_hermetic_git_env(Command::new("git").current_dir(&root))
+                .args(args)
+                .output()
+                .expect("git fixture");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    }
+
+    let ctx = configured_context(&root);
+    for (file, scope_files) in [(tracked, 1), (ignored, 0)] {
+        let response =
+            scoped_diagnostics_inspect(&ctx, &format!("inspect-html-{scope_files}"), file);
+        assert_no_analysis(&response, file, "Html", scope_files);
+    }
 }
 
 #[test]
