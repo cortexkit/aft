@@ -185,16 +185,19 @@ fn sed(words: &[&str]) -> Vec<FolderWord> {
 }
 
 /// The files `perl -i` edits: every operand after the program file, or
-/// every operand when `-e` or `-E` gives the program. An option word the
-/// scan can't spell out may be `-i`, so the files are unknown then; a word
-/// that is only an expansion is read as the first operand.
+/// every operand when `-e` or `-E` gives the program. A word in switch
+/// position that the scan can't spell out and that may start with a dash
+/// (one that is only an expansion, or starts with `-`) may be `-i`, so the
+/// files are unknown then.
 fn perl(words: &[&str]) -> Vec<FolderWord> {
     let mut in_place = false;
     let mut program = false;
     let mut index = 0;
     while let Some(raw) = words.get(index) {
         let Some(word) = decode_literal_word(raw) else {
-            if literal_start(raw).starts_with('-') {
+            let start = literal_start(raw);
+            // A tilde prefix expands to a folder, never to a switch.
+            if (start.is_empty() && !raw.starts_with('~')) || start.starts_with('-') {
                 return vec![FolderWord::Unknown];
             }
             break;

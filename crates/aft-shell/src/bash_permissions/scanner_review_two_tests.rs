@@ -251,3 +251,16 @@ fn curl_caches_config_files_and_write_out_files_are_read() {
     ];
     assert_rows(&inside, &scan, reads_inside);
 }
+
+/// A `perl` word that is only an expansion may be `-i` (or any switch), so
+/// the files perl edits are unknown.
+#[test]
+fn perl_with_an_expansion_in_switch_position_is_unknown() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let rows = [
+        ("bare", "perl $o -pe s/a/b/ /usr/x"),
+        ("quoted", "perl \"$o\" -pe s/a/b/ /usr/x"),
+    ];
+    assert_rows(&rows, &scan, unknown_cwd);
+}
