@@ -210,3 +210,91 @@ async fn losing_the_bus_after_a_drain_withholds_programs_until_a_fresh_drain() {
     drain(&mut reader, &bus, &gate).await;
     assert!(gate.programs_ready());
 }
+
+/// One reader session over a connection, as `read` runs it: the guard lives
+/// for the whole session, and the probe drains the durable once.
+async fn drained_session(gate: &Gate, bus: &FakeBus, drained: &Notify) {
+    let _session = gate.session();
+    let mut reader = FakeReader {
+        bus: Arc::new(FakeBus::default()),
+        redeliver: Arc::new(Notify::new()),
+        delivered: true,
+    };
+    let pull = next(&mut reader, bus, gate);
+    tokio::pin!(pull);
+    tokio::select! {
+        biased;
+        _ = &mut pull => panic!("no revoke is waiting"),
+        _ = bus.polled.notified() => {},
+    }
+    drained.notify_one();
+    // The pull never returns during an outage: it waits for the replacement.
+    pull.await.unwrap();
+    unreachable!("no revoke is waiting");
+}
+
+#[tokio::test]
+async fn a_bus_outage_or_replaced_connection_withholds_programs_until_a_fresh_drain() {
+    let gate = Arc::new(Gate::default());
+    let _running = gate.begin().unwrap();
+    let bus = FakeBus::default();
+    bus.acked.store(true, Ordering::Release);
+    let (state_tx, mut state) = watch::channel(ConnectionState::Connected);
+    let (changes_tx, mut changes) = watch::channel(0_u64);
+    let drained = Notify::new();
+
+    let lost = until_connection_lost(
+        &mut state,
+        &mut changes,
+        drained_session(&gate, &bus, &drained),
+    );
+    tokio::pin!(lost);
+    tokio::select! {
+        _ = &mut lost => panic!("the connection is still up"),
+        _ = drained.notified() => {},
+    }
+    assert!(gate.programs_ready());
+    state_tx.send_replace(ConnectionState::Reconnecting { since_unix_ms: 1 });
+    assert_eq!(lost.await, Lost::Changed);
+    assert!(
+        !gate.programs_ready(),
+        "a reconnecting bus cannot deliver revokes"
+    );
+
+    // Starting while the client still reconnects does not drain at all.
+    let lost = until_connection_lost(
+        &mut state,
+        &mut changes,
+        drained_session(&gate, &bus, &drained),
+    )
+    .await;
+    assert_eq!(lost, Lost::Changed);
+    assert!(!gate.programs_ready());
+
+    state_tx.send_replace(ConnectionState::Connected);
+    let lost = until_connection_lost(
+        &mut state,
+        &mut changes,
+        drained_session(&gate, &bus, &drained),
+    );
+    tokio::pin!(lost);
+    tokio::select! {
+        _ = &mut lost => panic!("the connection is still up"),
+        _ = drained.notified() => {},
+    }
+    assert!(gate.programs_ready());
+    // A replacement connection without an observed outage also needs a drain.
+    changes_tx.send_replace(1);
+    assert_eq!(lost.await, Lost::Changed);
+    assert!(!gate.programs_ready());
+
+    drop(changes_tx);
+    let lost = until_connection_lost(
+        &mut state,
+        &mut changes,
+        drained_session(&gate, &bus, &drained),
+    )
+    .await;
+    assert_eq!(lost, Lost::Stopped, "maintenance stopped for good");
+    assert!(!gate.programs_ready());
+}

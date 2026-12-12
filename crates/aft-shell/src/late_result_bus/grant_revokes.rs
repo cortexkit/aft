@@ -1,7 +1,9 @@
 //! Durable revocation transport. The module supplies the owning database and
 //! the same task-stop behavior used by its direct revoke endpoint.
 use super::{backoff, IO_TIMEOUT};
-use cortexkit_bus_client::{BusClient, BusClientOptions, EventDelivery, EventItem, EventReader};
+use cortexkit_bus_client::{
+    BusClient, BusClientOptions, ConnectionState, EventDelivery, EventItem, EventReader,
+};
 use cortexkit_bus_naming::{AccountNames, EventConsumer, EventSubject, EVENT_CONSUMERS};
 use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
@@ -10,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use subc_client_rs::ConsumerOptions;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 pub const CAPABILITY: &str = "grant-revoke/v1";
 const MODULE: &str = "aft";
@@ -276,11 +278,22 @@ async fn run(path: &std::path::Path, gate: &Gate, apply: Arc<Apply>) {
             Ok(Ok(client)) => {
                 let names = AccountNames::derive(client.acct()).expect("validated bus account");
                 let subjects = Subjects::new(&names);
+                let mut state = client.connection_state();
                 let mut changes = client.connection_changes();
-                let disconnected = async { while changes.changed().await.is_ok() {} };
-                tokio::select! {
-                    _ = disconnected => {},
-                    _ = read(&client, &subjects, gate, &apply) => {},
+                // Each pass reads over one connection. A pass that ends drops
+                // its `Session`, so saved programs wait for a fresh drain on
+                // the next connection.
+                loop {
+                    let session = read(&client, &subjects, gate, &apply);
+                    if until_connection_lost(&mut state, &mut changes, session).await
+                        == Lost::Stopped
+                        || state
+                            .wait_for(|state| *state == ConnectionState::Connected)
+                            .await
+                            .is_err()
+                    {
+                        break;
+                    }
                 }
                 delay = POLL;
             }
@@ -288,6 +301,40 @@ async fn run(path: &std::path::Path, gate: &Gate, apply: Arc<Apply>) {
         }
         tokio::time::sleep(delay).await;
         delay = backoff(delay);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Lost {
+    /// The client is reconnecting, or installed a replacement connection.
+    Changed,
+    /// The client stopped maintaining its connection for good.
+    Stopped,
+}
+
+/// Runs `session` until the connection it reads over is lost. While the client
+/// reconnects, a pending pull neither returns nor fails, so the session would
+/// otherwise outlive the outage and keep saved programs usable. Any change of
+/// the connection state ends it: the client reports only real changes, and a
+/// return to `Connected` means an outage happened since the last look.
+async fn until_connection_lost(
+    state: &mut watch::Receiver<ConnectionState>,
+    changes: &mut watch::Receiver<u64>,
+    session: impl Future<Output = ()>,
+) -> Lost {
+    // Changes before this point happened before the session started.
+    changes.borrow_and_update();
+    if *state.borrow_and_update() != ConnectionState::Connected {
+        return Lost::Changed;
+    }
+    tokio::select! {
+        changed = state.changed() => {
+            if changed.is_ok() { Lost::Changed } else { Lost::Stopped }
+        }
+        changed = changes.changed() => {
+            if changed.is_ok() { Lost::Changed } else { Lost::Stopped }
+        }
+        () = session => Lost::Changed,
     }
 }
 
