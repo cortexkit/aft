@@ -10,6 +10,7 @@ def without_volatile_footers(text):
     patterns = (
         r"\n\n\[AFT E[^\n]*\]$",
         r"\n\n<system-reminder>\nThis is the \d+(?:st|nd|rd|th) identical call \(same command, same output\) in \d+s\.[^\n]*\n</system-reminder>$",
+        r"\n\n<system-reminder>\nThis call has returned the same output several times in a row; it is not returning anything new\.[^\n]*\n</system-reminder>$",
     )
     while True:
         original = text

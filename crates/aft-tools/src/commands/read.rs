@@ -3544,7 +3544,9 @@ mod tests {
         let mut unchanged = read();
         observe(&mut unchanged, 80);
         assert!(
-            unchanged.text.contains("3rd identical call"),
+            unchanged
+                .text
+                .contains("This call has returned the same output"),
             "{}",
             unchanged.text
         );
