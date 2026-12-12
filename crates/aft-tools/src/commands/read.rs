@@ -1315,12 +1315,6 @@ struct GithubCommentRead {
     ordinal: usize,
 }
 
-enum GithubCommentPublication {
-    Tagged(usize, crate::hashline::snapshot::TaggedRendering),
-    Empty,
-    PastEnd(u32),
-}
-
 impl GithubCommentRead {
     fn capture(req: &RawRequest, ctx: &AppContext, file: &str) -> Option<Self> {
         let ordinal = parse_resource(file)
@@ -1335,11 +1329,11 @@ impl GithubCommentRead {
         &self,
         req: &RawRequest,
         completion: &GithubReadCompletion,
-    ) -> Option<GithubCommentPublication> {
+    ) -> Option<Result<(usize, crate::hashline::snapshot::TaggedRendering), Response>> {
         use super::github_comments::{comment_snapshot_key, issue_comment_id};
         use crate::github_read::{discussion_target_at_ordinal, GithubDiscussionTarget};
         use crate::hashline::snapshot::{
-            capture_github_comment, ReadPublication, ReadSelection, RenderOptions,
+            capture_github_comment, ReadPublication, ReadSelection, RenderOptions, UntaggableReason,
         };
 
         // Cached pages contain rendered Markdown, not stable IDs and raw bodies.
@@ -1386,22 +1380,23 @@ impl GithubCommentRead {
             ReadPublication::Tagged {
                 snapshot,
                 rendering,
-            } => Some(GithubCommentPublication::Tagged(
-                snapshot.total_lines,
-                rendering,
-            )),
-            ReadPublication::Tagless { .. } => {
+            } => Some(Ok((snapshot.total_lines, rendering))),
+            ReadPublication::Tagless {
+                reason: UntaggableReason::BeyondEof,
+                ..
+            } => {
                 // Check the raw body before falling back to the rendered page,
                 // whose headings use a different line numbering.
                 let total = comment.body.lines().count();
-                if total == 0 {
-                    Some(GithubCommentPublication::Empty)
-                } else if start_line > total {
-                    Some(GithubCommentPublication::PastEnd(total as u32))
-                } else {
-                    None
-                }
+                (start_line > total).then(|| {
+                    Err(start_past_end_error(
+                        &req.id,
+                        start_line as u64,
+                        total as u32,
+                    ))
+                })
             }
+            ReadPublication::Tagless { .. } => None,
         }
     }
 }
@@ -1412,13 +1407,17 @@ fn github_read_response(
     start_line: usize,
     comment_read: Option<&GithubCommentRead>,
 ) -> Response {
-    let publication = comment_read.and_then(|read| read.publish(req, &completion));
-    let mut tagged = None;
-    let (start_line, lines_read, actual_end, truncated) = if let Some(
-        GithubCommentPublication::Tagged(total, mut rendering),
-    ) = publication
+    let mut tagged = match comment_read
+        .and_then(|read| read.publish(req, &completion))
+        .transpose()
     {
-        completion.total_lines = total;
+        Ok(tagged) => tagged,
+        Err(response) => return response,
+    };
+    let (start_line, lines_read, actual_end, truncated) = if let Some((total, rendering)) =
+        &mut tagged
+    {
+        completion.total_lines = *total;
         completion.content = std::mem::take(&mut rendering.text);
         let first = rendering
             .rendered_lines
@@ -1427,18 +1426,10 @@ fn github_read_response(
             .unwrap_or(start_line);
         let last = rendering.rendered_lines.last().copied().unwrap_or(first);
         let truncated = first > 1
-            || last < total
+            || last < *total
             || rendering.elided_range.is_some()
             || !rendering.display_truncated_lines.is_empty();
-        let lines_read = rendering.rendered_lines.len();
-        tagged = Some(rendering);
-        (first, lines_read, last, truncated)
-    } else if let Some(GithubCommentPublication::PastEnd(total)) = publication {
-        return start_past_end_error(&req.id, start_line as u64, total);
-    } else if matches!(publication, Some(GithubCommentPublication::Empty)) {
-        completion.content.clear();
-        completion.total_lines = 0;
-        (start_line, 0, start_line, false)
+        (first, rendering.rendered_lines.len(), last, truncated)
     } else if let Some(page) = &completion.diff_page {
         (
             page.start_line,
@@ -1509,7 +1500,7 @@ fn github_read_response(
         "end_line": actual_end,
         "truncated": truncated,
     });
-    if let Some(rendering) = tagged {
+    if let Some((_, rendering)) = tagged {
         data["requested_path"] = Value::String(rendering.requested_path);
         data["hashline_tag"] = Value::String(rendering.tag);
         if rendering.elided_range.is_some() {
