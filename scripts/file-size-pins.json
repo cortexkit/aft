@@ -28,7 +28,7 @@
     "reason": "Split semantic indexing by area pending; AFT crate split lane."
   },
   "crates/aft-parse/src/parser.rs": {
-    "lines": 8858,
+    "lines": 8850,
     "reason": "Split parser support by language pending; AFT crate split lane."
   },
   "crates/aft-github/src/gh_shim.rs": {
