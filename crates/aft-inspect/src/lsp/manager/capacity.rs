@@ -370,13 +370,8 @@ impl LspManager {
         local_full: bool,
         inspect: Option<&InspectCapacity<'_>>,
     ) {
-        // A shutdown elsewhere can free process capacity, but not a local slot.
-        let relevant_slots = if local_full {
-            &self.retiring_capacity_slots
-        } else {
-            &capacity.slots
-        };
-        if relevant_slots.iter().any(|slot| {
+        // Don't start another shutdown while a language server is already shutting down.
+        if capacity.slots.iter().any(|slot| {
             slot.upgrade()
                 .is_some_and(|slot| slot.retiring.load(Ordering::Acquire))
         }) {
@@ -464,22 +459,30 @@ fn retirement_order(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lsp::test_support::idle_fixture::IdleLspFixture;
+    use crate::lsp::test_support::idle_fixture::{idle_hover_params, IdleLspFixture};
 
     #[test]
     fn inspect_admission_preserves_in_flight_requests() {
-        let fixture =
-            IdleLspFixture::with_manager(crate::fake_lsp_test_helper::fake_server_binary, |_| {
+        let fixture = IdleLspFixture::with_manager_without_hover(
+            crate::fake_lsp_test_helper::fake_server_binary,
+            |_| {
                 let mut manager = LspManager::new();
                 manager.set_extra_env("AFT_FAKE_LSP_HOLD_HOVER", "1");
                 Arc::new(parking_lot::Mutex::new(manager))
-            });
+            },
+        );
         let mut manager = fixture.lsp();
         let busy = manager
             .server_key_for_file(&fixture.busy, &fixture.config)
             .unwrap();
         let idle = manager
             .server_key_for_file(&fixture.idle, &fixture.config)
+            .unwrap();
+        let _hover = manager
+            .clients
+            .get_mut(&busy)
+            .unwrap()
+            .start_request::<lsp_types::request::HoverRequest>(idle_hover_params(&fixture.busy))
             .unwrap();
         assert!(manager.clients[&busy].has_pending_requests());
         let files = HashMap::from([(busy.clone(), 1), (idle.clone(), 20)]);
