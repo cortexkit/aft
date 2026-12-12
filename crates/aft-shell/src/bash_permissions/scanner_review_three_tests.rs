@@ -104,8 +104,14 @@ fn gawk_in_place_editing_is_found_in_every_spelling() {
             "library-path",
             "gawk -i /usr/share/awk/inplace.awk '{sub(/a/,\"b\")} 1' /usr/x",
         ),
-        ("path", "gawk -i /usr/share/awk/inplace '{sub(/a/,\"b\")} 1' /usr/x"),
-        ("include", "awk '@include \"inplace\"; {sub(/a/,\"b\")} 1' /usr/x"),
+        (
+            "path",
+            "gawk -i /usr/share/awk/inplace '{sub(/a/,\"b\")} 1' /usr/x",
+        ),
+        (
+            "include",
+            "awk '@include \"inplace\"; {sub(/a/,\"b\")} 1' /usr/x",
+        ),
         (
             "include-source",
             "gawk -e '@include \"inplace\"' -e '{sub(/a/,\"b\")} 1' /usr/x",
@@ -297,11 +303,17 @@ fn more_tool_outputs_are_reported() {
             "openssl-createserial",
             "openssl x509 -req -in r -CA /usr/ca.pem -CAkey k -CAcreateserial -out c",
         ),
-        ("openssl-serial", "openssl x509 -req -in r -CAserial /usr/x -out c"),
+        (
+            "openssl-serial",
+            "openssl x509 -req -in r -CAserial /usr/x -out c",
+        ),
         ("openssl-session", "openssl s_client -sess_out /usr/x"),
         ("openssl-keylog", "openssl s_client -keylogfile /usr/x"),
         ("openssl-outdir", "openssl ca -outdir /usr -in r"),
-        ("openssl-ocsp", "openssl ocsp -respout /usr/x -reqout /usr/y"),
+        (
+            "openssl-ocsp",
+            "openssl ocsp -respout /usr/x -reqout /usr/y",
+        ),
         ("curl-sessions", "curl --ssl-sessions /usr/x u"),
         ("zstdmt", "zstdmt /usr/x"),
         ("compress", "compress /usr/x"),
@@ -311,7 +323,10 @@ fn more_tool_outputs_are_reported() {
     ];
     assert_rows(&rows, &scan, writes_usr);
     let inside = [
-        ("openssl-ca", "openssl x509 -req -in r -CA /usr/ca.pem -out c"),
+        (
+            "openssl-ca",
+            "openssl x509 -req -in r -CA /usr/ca.pem -out c",
+        ),
         ("pigz-stdout", "pigz -c /usr/x"),
         ("lz4-inside", "lz4 f out.lz4"),
     ];

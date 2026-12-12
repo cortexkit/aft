@@ -63,8 +63,9 @@ pub(super) fn written_paths(head: &str, words: &[&str]) -> Vec<FolderWord> {
         "unzip" => unzip(words),
         "cpio" => cpio(words),
         "gzip" | "gunzip" | "xz" | "unxz" | "lzma" | "unlzma" | "zstd" | "unzstd" | "zstdmt"
-        | "bzip2" | "bunzip2" | "pigz" | "unpigz" | "compress" | "uncompress" | "lz4"
-        | "unlz4" => compressor(head, words),
+        | "bzip2" | "bunzip2" | "pigz" | "unpigz" | "compress" | "uncompress" | "lz4" | "unlz4" => {
+            compressor(head, words)
+        }
         "mktemp" | "gmktemp" => mktemp(words),
         "flock" => flock(words),
         "awk" | "gawk" | "mawk" | "nawk" => super::awk::written_paths(words),
@@ -129,7 +130,7 @@ pub(super) fn written_paths(head: &str, words: &[&str]) -> Vec<FolderWord> {
 
 /// The operands of a tool whose options `spec` reads, GNU style: options
 /// anywhere before `--`. A word with an expansion counts as an operand.
-fn operands<'w>(spec: &Spec, words: &[&'w str]) -> Vec<&'w str> {
+pub(super) fn operands<'w>(spec: &Spec, words: &[&'w str]) -> Vec<&'w str> {
     let mut out = Vec::new();
     let mut index = 0;
     while let Some(raw) = words.get(index) {
@@ -956,7 +957,6 @@ fn flock(words: &[&str]) -> Vec<FolderWord> {
         vec![FolderWord::Raw(file.to_owned())]
     }
 }
-
 
 /// The files `openssl` writes: `-out` and its kin, the random seed file,
 /// a CA's serial file (`-CAserial`, or the `.srl` file `-CAcreateserial`
