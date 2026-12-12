@@ -10,7 +10,7 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { log, warn } from "./active-logger.js";
-import { pruneBinaryCache } from "./binary-cache.js";
+import { maintainBinaryCache, touchBinaryCacheEntry } from "./binary-cache.js";
 import {
   binaryStampKey,
   isTrustedCachedBinary,
@@ -19,6 +19,7 @@ import {
   writeBinaryIdentitySidecar,
 } from "./binary-identity.js";
 import { getAftBinaryCacheDir } from "./cache-paths.js";
+import { acquireDownloadLock, DOWNLOAD_LOCK_NAME } from "./download-lock.js";
 import { ensureBinary, readBinaryVersion } from "./downloader.js";
 import { PLATFORM_ARCH_MAP } from "./platform.js";
 import { probeBinaryVersionWithStamp } from "./version-probe.js";
@@ -90,17 +91,20 @@ async function copyIntoCache(
   cachedPath: string,
 ): Promise<string | null> {
   const tmpPath = `${cachedPath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
+  let releaseLock: (() => void) | undefined;
   try {
-    await fsPromises.mkdir(versionedDir, { recursive: true });
+    releaseLock = await acquireDownloadLock(join(versionedDir, DOWNLOAD_LOCK_NAME), {
+      createDirectory: true,
+    });
+    if (isTrustedCachedBinary(cachedPath, version)) {
+      await touchBinaryCacheEntry(versionedDir);
+      return cachedPath;
+    }
     await fsPromises.copyFile(npmBinaryPath, tmpPath);
     if (process.platform !== "win32") {
       await fsPromises.chmod(tmpPath, 0o755);
     }
-    // Hash the private temp copy, which nothing else can touch, before it is
-    // renamed into place. Hashing the final path afterwards raced a second
-    // copy replacing it (another resolve, or another process, sees the entry
-    // without a sidecar and copies again), so on first start the identity was
-    // discarded as "changed while it was being hashed" and never recorded.
+    // Hash the private copy so the identity describes the bytes we publish.
     const sha256 = await sha256File(tmpPath);
     // Do not unlink the public path first: a refused rename must leave the
     // previous executable available to concurrent readers.
@@ -115,11 +119,14 @@ async function copyIntoCache(
         `Could not record identity for ${cachedPath}: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
+    await touchBinaryCacheEntry(versionedDir);
     return cachedPath;
   } catch (err) {
     await fsPromises.unlink(tmpPath).catch(() => {});
     warn(`Failed to copy binary to cache: ${err instanceof Error ? err.message : String(err)}`);
     return null;
+  } finally {
+    releaseLock?.();
   }
 }
 
@@ -363,10 +370,10 @@ export function findBinarySync(expectedVersion?: string): string | null {
     const cacheDir = getAftBinaryCacheDir(env);
     if (resolution.pendingCopy) {
       void resolution.pendingCopy.then((path) =>
-        pruneBinaryCache(cacheDir, path ?? resolution.path, version),
+        maintainBinaryCache(cacheDir, path ?? resolution.path, version),
       );
     } else {
-      void pruneBinaryCache(cacheDir, resolution.path, version);
+      void maintainBinaryCache(cacheDir, resolution.path, version);
     }
   }
   return resolution?.path ?? null;
@@ -512,7 +519,7 @@ export async function findBinary(expectedVersion?: string): Promise<string> {
       );
     }
     logBinaryResolution({ path: usable, source: "AFT_BINARY_PATH" });
-    await pruneBinaryCache(getAftBinaryCacheDir(env), usable, expectedVersion);
+    await maintainBinaryCache(getAftBinaryCacheDir(env), usable, expectedVersion);
     return usable;
   }
 
@@ -524,7 +531,7 @@ export async function findBinary(expectedVersion?: string): Promise<string> {
     const copied = resolution.pendingCopy ? await resolution.pendingCopy : null;
     const path = copied ?? resolution.path;
     logBinaryResolution({ path, source: resolution.source });
-    await pruneBinaryCache(getAftBinaryCacheDir(env), path, expectedVersion);
+    await maintainBinaryCache(getAftBinaryCacheDir(env), path, expectedVersion);
     return path;
   }
 
