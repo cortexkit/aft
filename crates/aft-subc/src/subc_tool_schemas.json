@@ -502,10 +502,6 @@
         "minimum": 0,
         "maximum": 9007199254740991
       },
-      "includeTests": {
-        "description": "Include test and fixture roots in diagnostics.",
-        "type": "boolean"
-      },
       "topK": {
         "description": "Max drill-down items per category. Default 20, max 100.",
         "type": "integer",

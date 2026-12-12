@@ -3,5 +3,5 @@
   "targeted_mechanism": "none",
   "kind": "harness",
   "fixtures": ["harness-goldens"],
-  "note": "Order and reuse language-server slots for inspect diagnostics. The inspect tool schema adds includeTests; aft_search's schema, routing and ranking are unchanged."
+  "note": "Order and reuse language-server slots for inspect diagnostics without changing tool schemas, search routing or ranking."
 }
