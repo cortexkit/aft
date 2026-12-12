@@ -178,3 +178,20 @@ fn patch_reads_long_options_with_values() {
         );
     }
 }
+
+/// `cpio -o` writes the archive `-F`/`--file` names; in copy-in mode the
+/// archive is only read.
+#[test]
+fn cpio_copy_out_writes_its_archive_file() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let rows = [
+        ("short", "cpio -o -F /usr/x < l"),
+        ("bundle", "cpio -oF /usr/x < l"),
+        ("long", "cpio --file=/usr/x -o < l"),
+        ("long-next", "cpio -o --file /usr/x < l"),
+        ("create", "cpio --create -F /usr/x < l"),
+    ];
+    assert_rows(&rows, &scan, writes_usr);
+    assert_rows(&[("list", "cpio -it -F /usr/x")], &scan, reads_inside);
+}

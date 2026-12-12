@@ -441,12 +441,14 @@ fn unzip(words: &[&str]) -> Vec<FolderWord> {
 }
 
 /// `cpio -i` keeps absolute member names unless told not to, so it may
-/// write anywhere; `-p` copies into its operand, and `-D` and `-O` name a
-/// folder and an archive it writes.
+/// write anywhere; `-p` copies into its operand, `-D` and `-O` name a
+/// folder and an archive it writes, and in copy-out mode (`-o`) so does
+/// `-F`.
 fn cpio(words: &[&str]) -> Vec<FolderWord> {
     let mut extract = false;
     let mut list = false;
     let mut pass = false;
+    let mut create = false;
     let mut relative = false;
     for raw in words {
         let Some(word) = decode_literal_word(raw) else {
@@ -459,6 +461,7 @@ fn cpio(words: &[&str]) -> Vec<FolderWord> {
             "--extract" => extract = true,
             "--list" => list = true,
             "--pass-through" => pass = true,
+            "--create" => create = true,
             "--no-absolute-filenames" => relative = true,
             _ if word.starts_with("--") => {}
             _ if word.starts_with('-') => {
@@ -467,6 +470,7 @@ fn cpio(words: &[&str]) -> Vec<FolderWord> {
                         'i' => extract = true,
                         't' => list = true,
                         'p' => pass = true,
+                        'o' => create = true,
                         // These take a value; the rest of the word is it.
                         'H' | 'E' | 'F' | 'M' | 'R' | 'C' | 'D' | 'O' | 'I' => break,
                         _ => {}
@@ -479,13 +483,25 @@ fn cpio(words: &[&str]) -> Vec<FolderWord> {
     if extract && !list && !relative {
         return vec![FolderWord::Unknown];
     }
-    let spec = Spec {
-        short: "DO",
-        long: &["directory"],
-        values: "HEFMRCI",
-        bundles: true,
-        abbreviate: true,
-        ..Spec::default()
+    // The archive `-F` names is written in copy-out mode and read otherwise.
+    let spec = if create {
+        Spec {
+            short: "DOF",
+            long: &["directory", "file"],
+            values: "HEMRCI",
+            bundles: true,
+            abbreviate: true,
+            ..Spec::default()
+        }
+    } else {
+        Spec {
+            short: "DO",
+            long: &["directory"],
+            values: "HEFMRCI",
+            bundles: true,
+            abbreviate: true,
+            ..Spec::default()
+        }
     };
     let mut out = write_options(&spec, words);
     if pass {
