@@ -2,6 +2,6 @@
   "slice_class": "non_ranking",
   "targeted_mechanism": "none",
   "kind": "harness",
-  "fixtures": [],
+  "fixtures": ["harness-goldens"],
   "note": "Documentation pointer only; search routing, scoring, and ranking are unchanged."
 }
