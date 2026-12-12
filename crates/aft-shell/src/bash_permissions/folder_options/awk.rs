@@ -186,6 +186,10 @@ fn program_effect(value: &Value) -> Effect {
 /// Reads the awk program `text` token by token: strings, regular
 /// expressions and comments are skipped, and a `/` starts a regular
 /// expression only where an operand may start (otherwise it divides).
+/// What the reading can't settle makes the program unknown rather than
+/// guessed: a string or regular expression that doesn't end, a `"` inside
+/// a regular expression (where a wrong guess about the `/` would start a
+/// string that hides a redirect), or a bracket closed without its opener.
 fn text_effect(text: &str) -> Effect {
     let effect = include_effect(text);
     if effect == Effect::Unknown {
@@ -193,44 +197,68 @@ fn text_effect(text: &str) -> Effect {
     }
     let bytes = text.as_bytes();
     let mut at = 0;
-    // Brackets open around the current token.
-    let mut depth = 0usize;
+    // The brackets open around the current token, each with whether it is
+    // the parenthesis of an `if`, `while` or `for` header: a statement
+    // follows that one, so a `/` after it starts a regular expression.
+    let mut open: Vec<(u8, bool)> = Vec::new();
     // The depth a `print` or `printf` statement started at, while in one.
     let mut print: Option<usize> = None;
     let mut operand = true;
-    // The last byte that wasn't a blank. After a comma, an operator or an
-    // open bracket, awk reads a newline as a blank.
+    // The previous token was `if`, `while` or `for`.
+    let mut header = false;
+    // The last byte that wasn't a blank or in a comment. After a comma, an
+    // operator or an open bracket, awk reads a newline as a blank.
     let mut last = b';';
     while let Some(&byte) = bytes.get(at) {
         at += 1;
         let next = bytes.get(at).copied();
         match byte {
-            b'"' => {
-                at = skip_quoted(bytes, at, b'"');
-                operand = false;
+            b' ' | b'\t' | b'\r' => continue,
+            b'\\' if next == Some(b'\n') => {
+                at += 1;
+                continue;
             }
-            b'/' if operand => {
-                at = skip_regex(bytes, at);
-                operand = false;
-            }
+            // A comment leaves the statement where it was: after
+            // `print "a", # c` the newline still continues it.
             b'#' => {
                 while bytes.get(at).is_some_and(|byte| *byte != b'\n') {
                     at += 1;
                 }
+                continue;
             }
-            b'\\' if next == Some(b'\n') => at += 1,
+            _ => {}
+        }
+        let after_keyword = std::mem::take(&mut header);
+        match byte {
+            b'"' => {
+                let Some(end) = skip_quoted(bytes, at) else {
+                    return Effect::Unknown;
+                };
+                at = end;
+                operand = false;
+            }
+            b'/' if operand => {
+                let Some(end) = skip_regex(bytes, at) else {
+                    return Effect::Unknown;
+                };
+                at = end;
+                operand = false;
+            }
             b'\n' if continues(last) => {}
             b'\n' | b';' | b'{' | b'}' => {
                 print = None;
                 operand = true;
             }
             b'(' | b'[' => {
-                depth += 1;
+                open.push((byte, byte == b'(' && after_keyword));
                 operand = true;
             }
             b')' | b']' => {
-                depth = depth.saturating_sub(1);
-                operand = false;
+                let opener = if byte == b')' { b'(' } else { b'[' };
+                match open.pop() {
+                    Some((found, header)) if found == opener => operand = header,
+                    _ => return Effect::Unknown,
+                }
             }
             // `||` is a logical or; any other `|` (and gawk's `|&`) pipes.
             b'|' if next == Some(b'|') => {
@@ -239,7 +267,7 @@ fn text_effect(text: &str) -> Effect {
             }
             b'|' => return Effect::Unknown,
             // Inside `print`, an unbracketed `>` or `>>` is a redirect.
-            b'>' if next != Some(b'=') && print == Some(depth) => return Effect::Unknown,
+            b'>' if next != Some(b'=') && print == Some(open.len()) => return Effect::Unknown,
             byte if byte.is_ascii_alphabetic() || byte == b'_' => {
                 let start = at - 1;
                 while bytes
@@ -253,13 +281,15 @@ fn text_effect(text: &str) -> Effect {
                     return Effect::Unknown;
                 }
                 if matches!(name, "print" | "printf") {
-                    print = Some(depth);
+                    print = Some(open.len());
                 }
+                header = matches!(name, "if" | "while" | "for");
                 // After a keyword an operand may follow; after a name or
-                // a number, `/` divides.
+                // a number, `/` divides. `getline` alone is a complete
+                // operand, so `getline / 1` divides.
                 operand = matches!(
                     name,
-                    "print" | "printf" | "return" | "in" | "case" | "else" | "do" | "getline"
+                    "print" | "printf" | "return" | "in" | "case" | "else" | "do"
                 );
             }
             byte if byte.is_ascii_digit() || byte == b'.' => {
@@ -271,16 +301,13 @@ fn text_effect(text: &str) -> Effect {
                 }
                 operand = false;
             }
-            b' ' | b'\t' | b'\r' => {}
             // A postfix `++` or `--` ends an operand, so a `/` after it
             // divides.
             b'+' | b'-' if next == Some(byte) && !operand => at += 1,
             // `$`, operators and `,` come before an operand.
             _ => operand = true,
         }
-        if !matches!(byte, b' ' | b'\t' | b'\r') {
-            last = byte;
-        }
+        last = byte;
     }
     effect
 }
@@ -346,36 +373,83 @@ fn include_effect(text: &str) -> Effect {
     effect
 }
 
-/// The index just after the string that starts before `at` and ends with
-/// `quote`, skipping escaped characters.
-fn skip_quoted(bytes: &[u8], mut at: usize, quote: u8) -> usize {
-    while let Some(&byte) = bytes.get(at) {
+/// The index just after the string that starts before `at`, skipping
+/// escaped characters, or `None` when the string doesn't end on its line.
+fn skip_quoted(bytes: &[u8], mut at: usize) -> Option<usize> {
+    loop {
+        let byte = *bytes.get(at)?;
         at += 1;
-        if byte == b'\\' {
-            at += 1;
-        } else if byte == quote || byte == b'\n' {
-            break;
+        match byte {
+            b'\\' => {
+                bytes.get(at)?;
+                at += 1;
+            }
+            b'"' => return Some(at),
+            b'\n' => return None,
+            _ => {}
         }
     }
-    at.min(bytes.len())
 }
 
 /// The index just after the regular expression that starts before `at`,
 /// skipping escapes and bracket expressions, where `/` needn't be escaped.
-fn skip_regex(bytes: &[u8], mut at: usize) -> usize {
-    let mut bracket = false;
-    while let Some(&byte) = bytes.get(at) {
+/// `None` when it doesn't end on its line or holds a `"`.
+fn skip_regex(bytes: &[u8], mut at: usize) -> Option<usize> {
+    loop {
+        let byte = *bytes.get(at)?;
         at += 1;
         match byte {
-            b'\\' => at += 1,
-            b'[' => bracket = true,
-            b']' => bracket = false,
-            b'/' if !bracket => break,
-            b'\n' => break,
+            b'\\' => {
+                bytes.get(at)?;
+                at += 1;
+            }
+            b'[' => at = skip_bracket(bytes, at)?,
+            b'/' => return Some(at),
+            b'\n' | b'"' => return None,
             _ => {}
         }
     }
-    at.min(bytes.len())
+}
+
+/// The index just after the bracket expression whose `[` is before `at`,
+/// read as POSIX reads one: a `]` first in the list (after `[` or `[^`) is
+/// literal, and `[:alpha:]`, `[.a.]` and `[=a=]` inside it don't close it.
+/// `None` when it doesn't close on its line or holds a `"`.
+fn skip_bracket(bytes: &[u8], mut at: usize) -> Option<usize> {
+    if bytes.get(at) == Some(&b'^') {
+        at += 1;
+    }
+    if bytes.get(at) == Some(&b']') {
+        at += 1;
+    }
+    loop {
+        let byte = *bytes.get(at)?;
+        at += 1;
+        match byte {
+            b']' => return Some(at),
+            b'[' if matches!(bytes.get(at), Some(b':' | b'.' | b'=')) => {
+                let kind = bytes[at];
+                at += 1;
+                loop {
+                    let byte = *bytes.get(at)?;
+                    at += 1;
+                    if byte == kind && bytes.get(at) == Some(&b']') {
+                        at += 1;
+                        break;
+                    }
+                    if matches!(byte, b'\n' | b'"') {
+                        return None;
+                    }
+                }
+            }
+            b'\\' => {
+                bytes.get(at)?;
+                at += 1;
+            }
+            b'\n' | b'"' => return None,
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]

@@ -101,6 +101,8 @@ mod review_twenty_three_tests;
 #[cfg(test)]
 mod review_twenty_two_tests;
 #[cfg(all(test, unix))]
+mod scanner_review_four_tests;
+#[cfg(all(test, unix))]
 mod scanner_review_one_tests;
 #[cfg(all(test, unix))]
 mod scanner_review_three_tests;
