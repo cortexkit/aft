@@ -179,3 +179,39 @@ fn compressor_options_are_read_in_the_walk_that_finds_operands() {
     ];
     assert_rows(&inside, &scan, reads_inside);
 }
+
+/// `xargs` and `parallel` add the paths they read from input to the
+/// command they run. When that command writes those paths, the line asks
+/// for the exact command, unless every path it writes is written out.
+#[test]
+fn commands_run_on_paths_from_input_ask_when_they_write_them() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let rows = [
+        ("echo", "echo /usr/x | xargs rm"),
+        ("find", "find /usr -name x | xargs rm -f"),
+        ("null", "find /usr -name x -print0 | xargs -0 rm"),
+        ("arg-file", "xargs -a l rm"),
+        ("replace", "xargs -I{} cp f {} < l"),
+        ("touch", "xargs touch < l"),
+        ("chmod", "xargs chmod +x < l"),
+        ("gzip", "xargs gzip < l"),
+        ("parallel", "ls | parallel rm"),
+        ("parallel-quote", "ls | parallel -q rm"),
+    ];
+    assert_rows(&rows, &scan, unknown_cwd);
+    let inside = [
+        ("grep", "find . -name '*.rs' | xargs grep -l foo"),
+        ("wc", "xargs wc -l < l"),
+        ("cat", "xargs cat < l"),
+        ("copy-source", "xargs iconv -o out < l"),
+        ("find-exec", "find . -name x -exec rm {} +"),
+        ("parallel", "ls | parallel echo"),
+    ];
+    assert_rows(&inside, &scan, reads_inside);
+    assert_rows(
+        &[("literal-output", "xargs iconv -o /usr/x < l")],
+        &scan,
+        |asks| writes_usr(asks) && !unknown_cwd(asks),
+    );
+}

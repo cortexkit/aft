@@ -342,6 +342,7 @@ fn scan_with_cdpath(
                     0,
                     false,
                     false,
+                    false,
                     syntax,
                     syntax,
                     names,
@@ -373,6 +374,7 @@ fn scan_at_depth(
     read_exemption: Option<ReadExemption<'_>>,
     depth: usize,
     input_tail: bool,
+    input_paths: bool,
     quoted_argv_time: bool,
     syntax: ShellSyntax,
     path_syntax: ShellSyntax,
@@ -802,6 +804,15 @@ fn scan_at_depth(
         let non_ascii_head = names.fold_case && !basename(decoded).is_ascii();
         unreadable |= non_ascii_head;
         if let Some(project_root) = local_project.filter(|_| !cwd_builtin) {
+            // The words a launcher such as `xargs` adds from its input are
+            // paths the scan can't see; a command that writes them asks for
+            // the exact command (see `indirect::Script::input_paths`).
+            let path_parts: Vec<Part> = parts
+                .iter()
+                .cloned()
+                .chain(omitted.clone().filter(|_| input_paths))
+                .collect();
+            let parts = &path_parts;
             let words: Vec<&str> = parts[1..].iter().map(|part| part.text.as_str()).collect();
             // A program the command runs from a file (`bash x.sh`,
             // `make -f f`) is read from it, as `source` reads its file.
@@ -1216,6 +1227,7 @@ fn scan_at_depth(
                     read_exemption,
                     depth + 1,
                     script.input_tail,
+                    script.input_paths,
                     script.quoted_argv_time,
                     nested_syntax,
                     nested_path_syntax,

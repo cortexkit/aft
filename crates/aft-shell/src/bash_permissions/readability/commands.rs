@@ -321,6 +321,7 @@ impl Checker<'_> {
                         same_directory: false,
                         remote: false,
                         input_tail: false,
+                        input_paths: false,
                         syntax: None,
                         quoted_argv_time: false,
                         runs_file: false,

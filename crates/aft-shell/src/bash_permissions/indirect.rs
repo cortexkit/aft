@@ -72,6 +72,10 @@ pub(super) struct Script {
     pub same_directory: bool,
     pub remote: bool,
     pub input_tail: bool,
+    /// Whether the words the launcher adds from its input are paths the
+    /// scan can't see (`find … | xargs rm`), so a command that writes them
+    /// writes places the scan can't name.
+    pub input_paths: bool,
     pub syntax: Option<ShellSyntax>,
     /// Only argv rendering adds quotes around `time` to avoid parsing a keyword.
     pub quoted_argv_time: bool,
@@ -152,6 +156,7 @@ impl Delegation {
                 same_directory,
                 remote: false,
                 input_tail,
+                input_paths: false,
                 syntax,
                 quoted_argv_time: false,
                 runs_file: false,
@@ -208,6 +213,7 @@ impl Delegation {
                 same_directory,
                 remote: false,
                 input_tail: args.last().is_some_and(|word| word.input_placeholder),
+                input_paths: false,
                 syntax: None,
                 quoted_argv_time,
                 runs_file,
@@ -257,6 +263,14 @@ impl Delegation {
             return Err(());
         }
         self.argv(args, same_directory)
+    }
+
+    /// Marks the scripts pushed from index `from` on as taking paths from
+    /// the launcher's input (see [`Script::input_paths`]).
+    fn mark_input_paths(&mut self, from: usize) {
+        for script in self.scripts.iter_mut().skip(from) {
+            script.input_paths = script.input_tail;
+        }
     }
 
     fn mark_remote(&mut self) {
@@ -875,11 +889,17 @@ fn direct(
                 .iter()
                 .find(|(flag, _)| matches!(*flag, "I" | "J" | "replace"))
             {
-                return result.argv(&replace_tail(args, marker.ok_or(())?, false)?, true);
+                let before = result.scripts.len();
+                result.argv(&replace_tail(args, marker.ok_or(())?, false)?, true)?;
+                result.mark_input_paths(before);
+                return Ok(());
             } else if !args.is_empty() {
                 let mut target = args.to_vec();
                 target.push(input_word(true));
-                return result.argv(&target, true);
+                let before = result.scripts.len();
+                result.argv(&target, true)?;
+                result.mark_input_paths(before);
+                return Ok(());
             }
         }
         _ => {}
@@ -1254,6 +1274,7 @@ fn parallel(mut args: Words<'_>, result: &mut Delegation) -> Known<()> {
     let same_directory = !["S", "sshlogin", "sshloginfile", "workdir"]
         .iter()
         .any(|flag| has(&flags, flag));
+    let before = result.scripts.len();
     if has(&flags, "q") || has(&flags, "quote") {
         let mut target = args.to_vec();
         target.push(input_word(true));
@@ -1266,6 +1287,7 @@ fn parallel(mut args: Words<'_>, result: &mut Delegation) -> Known<()> {
             Some(ShellSyntax::Posix),
         );
     }
+    result.mark_input_paths(before);
     let mut explicit_hosts = flags
         .iter()
         .filter_map(|(flag, value)| {
