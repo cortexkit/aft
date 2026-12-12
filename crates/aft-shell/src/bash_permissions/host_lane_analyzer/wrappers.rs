@@ -146,13 +146,16 @@ fn dispatcher(name: &str, args: &[Word], find_action: bool) -> Result<bool, Refu
         return Ok(matches!(flock(&mut words), Err(Refusal::Dispatcher)));
     }
     if name == "swift" {
+        // A bare `swift` starts the REPL, `swift <file>` and `swift repl` run
+        // code, and `swift <name>` can start a `swift-<name>` program. Only
+        // these subcommands stay on the package's own build and tests.
         let Some(arg) = args.first() else {
-            return Ok(false);
+            return Ok(true);
         };
         if find_action && arg.text.contains("{}") {
             return Err(Refusal::FindSubstitution);
         }
-        return Ok(arg.glob || arg.text.starts_with('-') || arg.text == "run");
+        return Ok(arg.glob || !matches!(arg.text.as_str(), "build" | "test" | "package"));
     }
     Ok(dispatcher_name(name))
 }
@@ -160,7 +163,8 @@ fn dispatcher(name: &str, args: &[Word], find_action: bool) -> Result<bool, Refu
 /// Programs that run code or another program chosen by their arguments, by
 /// name family: the agent picks the spelling (`perl5.40.1`, `ruby3.2`,
 /// `pwsh-preview`), and versioned or alternate names are common installs.
-/// `name` is already in lowercase.
+/// The fixed names below also match with a trailing version removed
+/// (`guile3.0`, `emacs-29.1`). `name` is already in lowercase.
 fn dispatcher_name(name: &str) -> bool {
     const FAMILIES: &[&str] = &[
         // Interpreters, including versioned and alternate names.
@@ -173,74 +177,169 @@ fn dispatcher_name(name: &str) -> bool {
         "php",
         "pypy",
         "python",
+        "micropython",
+        "ipython",
         "pwsh",
+        "ts-node",
         // Multi-call binaries, which run any of their applets.
         "busybox",
         "toybox",
         "coreutils",
-        // Dynamic loaders, which run any program file given to them.
+        // Dynamic loaders and emulators, which run any program file given
+        // to them.
         "ld-linux",
         "ld.so",
         "ld-musl",
         "ld64.so",
         "dyld",
+        "qemu-",
+        // Wrappers that run a child program (`fakeroot-sysv`, `fakeroot-tcp`).
+        "fakeroot",
+        "proxychains",
     ];
-    // A shell, possibly versioned (`bash5.2`, `zsh-5.9`). `ssh` ends the same
-    // way but is not a shell.
-    let stem = name.trim_end_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | '-' | '_'));
-    (stem.ends_with("sh") && stem != "ssh")
+    // Interpreter entry points, such as npm's `npx-cli.js` behind `npx`.
+    const SCRIPT_SUFFIXES: &[&str] = &[".js", ".mjs", ".cjs", ".py", ".rb", ".pl", ".sh"];
+    let unversioned = name.trim_end_matches(version_char);
+    shell(name)
+        || SCRIPT_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
         || FAMILIES.iter().any(|family| name.starts_with(family))
         || name.contains("awk")
-        || matches!(
-            name,
-            "docker"
-                | "podman"
-                | "nix"
-                | "nix-shell"
-                | "nix-build"
-                | "sed"
-                | "gsed"
-                | "xargs"
-                | "parallel"
-                | "watch"
-                | "script"
-                | "sudo"
-                | "doas"
-                | "xcrun"
-                | "npx"
-                | "bunx"
-                | "uvx"
-                | "bun"
-                | "deno"
-                | "osascript"
-                | "r"
-                | "rscript"
-                | "irb"
-                | "julia"
-                | "jshell"
-                | "expect"
-                // Wrappers whose child program and its arguments are not
-                // analyzed here.
-                | "sandbox-exec"
-                | "chroot"
-                | "taskset"
-                | "ionice"
-                | "chrt"
-                | "unshare"
-                | "systemd-run"
-                | "strace"
-                | "ltrace"
-                | "runuser"
-                | "su"
-                | "pkexec"
-                | "nsenter"
-                | "setpriv"
-                | "prlimit"
-                | "numactl"
-                | "firejail"
-                | "bwrap"
-        )
+        || [name, unversioned].iter().any(|name| FIXED.contains(name))
 }
+
+fn version_char(c: char) -> bool {
+    c.is_ascii_digit() || matches!(c, '.' | '-' | '_')
+}
+
+/// A shell, possibly versioned or with a suffix (`bash5.2`, `zsh-5.9`,
+/// `bash-static`, `sh.distrib`): the whole name, or any part of it before a
+/// `-` or `.`, ends in `sh`. `ssh` ends the same way but is not a shell.
+fn shell(name: &str) -> bool {
+    name.match_indices(['-', '.'])
+        .map(|(end, _)| &name[..end])
+        .chain([name])
+        .any(|part| {
+            let stem = part.trim_end_matches(version_char);
+            stem.ends_with("sh") && stem != "ssh"
+        })
+}
+
+const FIXED: &[&str] = &[
+    "docker",
+    "podman",
+    "nerdctl",
+    "nix",
+    "nix-shell",
+    "nix-build",
+    "sed",
+    "gsed",
+    "xargs",
+    "parallel",
+    "watch",
+    "script",
+    "sudo",
+    "doas",
+    "xcrun",
+    "npx",
+    "bunx",
+    "uvx",
+    "bun",
+    "deno",
+    "osascript",
+    "r",
+    "rscript",
+    "irb",
+    "julia",
+    "jshell",
+    "expect",
+    // Interpreters, and editors and tools with a command to run code or a
+    // shell command (`dc` and `ed` `!`, `m4` `syscmd`, `mlr` `system`,
+    // `duckdb` `.shell`).
+    "nu",
+    "jruby",
+    "truffleruby",
+    "guile",
+    "racket",
+    "sbcl",
+    "ghci",
+    "runghc",
+    "elixir",
+    "erl",
+    "escript",
+    "java",
+    "jrunscript",
+    "kotlin",
+    "scala",
+    "groovy",
+    "dart",
+    "qjs",
+    "tsx",
+    "emacs",
+    "dc",
+    "ed",
+    "m4",
+    "mlr",
+    "duckdb",
+    // Version managers and secret injectors that run their arguments
+    // (`rustup run`, `mise exec`, `direnv exec`, `op run --`).
+    "rustup",
+    "mise",
+    "direnv",
+    "asdf",
+    "pyenv",
+    "rbenv",
+    "volta",
+    "conda",
+    "pixi",
+    "poetry",
+    "op",
+    "doppler",
+    // Schedulers and launchers that run a program later or elsewhere.
+    "launchctl",
+    "crontab",
+    "automator",
+    "shortcuts",
+    // Wrappers whose child program and its arguments are not analyzed here.
+    "sandbox-exec",
+    "chroot",
+    "taskset",
+    "ionice",
+    "chrt",
+    "unshare",
+    "systemd-run",
+    "strace",
+    "ltrace",
+    "runuser",
+    "su",
+    "pkexec",
+    "nsenter",
+    "setpriv",
+    "prlimit",
+    "numactl",
+    "firejail",
+    "bwrap",
+    "setarch",
+    "runcon",
+    "valgrind",
+    "start-stop-daemon",
+    "dbus-run-session",
+    "xvfb-run",
+    "faketime",
+    "proot",
+    "torsocks",
+    "rlwrap",
+    "unbuffer",
+    "sshpass",
+    "flatpak-spawn",
+    "tini",
+    "dtach",
+    "pee",
+    "chpst",
+    "hyperfine",
+    "entr",
+    "watchexec",
+    "perf",
+];
 
 struct Operands<'a> {
     rest: &'a [Word],

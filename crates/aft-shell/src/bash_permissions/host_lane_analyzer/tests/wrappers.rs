@@ -294,6 +294,129 @@ fn dispatcher_families_and_wrappers_that_start_children_stay_one_shot() {
 }
 
 #[test]
+fn suffixed_spellings_runners_and_script_entry_points_stay_one_shot() {
+    use NotProvable::Dispatcher;
+    let f = Fixture::new();
+    f.add_tools(&["timeout", "prog", "ssh-keygen"]);
+    for name in [
+        // Spellings of shells and interpreters already on the list.
+        "bash-static",
+        "zsh-static",
+        "sh.distrib",
+        "micropython",
+        "ipython3",
+        "fakeroot-sysv",
+        "proxychains4",
+        // Interpreter entry points under their canonical file names.
+        "npx-cli.js",
+        "cli.mjs",
+        "cli.cjs",
+        "tool.py",
+        "tool.rb",
+        "tool.pl",
+        "tool.sh",
+        // Process wrappers and emulators.
+        "setarch",
+        "runcon",
+        "valgrind",
+        "start-stop-daemon",
+        "dbus-run-session",
+        "xvfb-run",
+        "faketime",
+        "proot",
+        "torsocks",
+        "rlwrap",
+        "unbuffer",
+        "sshpass",
+        "flatpak-spawn",
+        "tini",
+        "dtach",
+        "pee",
+        "chpst",
+        "hyperfine",
+        "entr",
+        "watchexec",
+        "perf",
+        "qemu-x86_64",
+        "qemu-aarch64-static",
+        // Version managers and secret injectors that run their arguments.
+        "rustup",
+        "mise",
+        "direnv",
+        "asdf",
+        "pyenv",
+        "rbenv",
+        "volta",
+        "conda",
+        "pixi",
+        "poetry",
+        "op",
+        "doppler",
+        // Schedulers, launchers and container runtimes.
+        "launchctl",
+        "crontab",
+        "automator",
+        "shortcuts",
+        "nerdctl",
+        // Interpreters and editors, including versioned names.
+        "nu",
+        "jruby",
+        "truffleruby",
+        "guile",
+        "guile3.0",
+        "racket",
+        "sbcl",
+        "ghci",
+        "ghci-9.4.7",
+        "runghc",
+        "elixir",
+        "erl",
+        "escript",
+        "java",
+        "jrunscript",
+        "kotlin",
+        "scala",
+        "groovy",
+        "dart",
+        "qjs",
+        "tsx",
+        "ts-node",
+        "emacs",
+        "emacs-29.1",
+        "dc",
+        "ed",
+        "m4",
+        "mlr",
+        "duckdb",
+    ] {
+        f.exe(format!("bin/{name}"));
+        f.refuses(&[
+            (&format!("@/bin/{name} ignored"), Dispatcher),
+            (&format!("timeout 5 @/bin/{name} @/bin/prog"), Dispatcher),
+        ]);
+    }
+    f.programs("ssh-keygen -l", &["bin/ssh-keygen"]);
+}
+
+#[test]
+fn swift_runs_only_its_build_and_test_subcommands() {
+    use NotProvable::Dispatcher;
+    let f = Fixture::new();
+    f.add_tools(&["swift"]);
+    f.refuses(&[
+        ("swift", Dispatcher),
+        ("swift x.swift", Dispatcher),
+        ("swift ./x.swift", Dispatcher),
+        ("swift repl", Dispatcher),
+        ("swift helper", Dispatcher),
+    ]);
+    f.programs(
+        "swift build; swift test; swift package resolve",
+        &["bin/swift"],
+    );
+}
+
+#[test]
 fn a_program_typed_under_another_name_never_gets_always() {
     use NotProvable::RenamedProgram;
     let f = Fixture::new();
