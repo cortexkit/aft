@@ -144,14 +144,14 @@ if '/contents/.github/merge-pr.json' in endpoint:
     if ref not in configs: raise SystemExit('HTTP 404: file not found')
     answer(configs[ref])
 def findings_run():
-    return {'id': 87, 'check_suite_id': 74, 'head_sha': s['findings_base'],
+    return {'id': 87, 'check_suite_id': 74, 'head_sha': s.get('findings_base', head()),
             'event': 'pull_request_target', 'run_attempt': 1,
-            'pull_requests': [{'number': s.get('findings_pr', 7), 'head': {'sha': head()}}],
+            'pull_requests': [{'number': s.get('findings_pr_87', s.get('findings_pr', 7)), 'head': {'sha': head()}}],
             'status': 'completed', 'conclusion': 'failure'}
 def findings_run_88():
-    return {'id': 88, 'check_suite_id': 75, 'head_sha': s['findings_base'],
+    return {'id': 88, 'check_suite_id': 75, 'head_sha': s.get('findings_base', head()),
             'event': 'pull_request_target', 'run_attempt': 1,
-            'pull_requests': [{'number': s.get('findings_pr', 7), 'head': {'sha': head()}}],
+            'pull_requests': [{'number': s.get('findings_pr_88', s.get('findings_pr', 7)), 'head': {'sha': head()}}],
             'status': 'completed', 'conclusion': 'failure'}
 if '/actions/runs?check_suite_id=74' in endpoint:
     answer([{'workflow_runs': [findings_run()]}])
@@ -218,9 +218,14 @@ if endpoint.endswith('/check-runs?per_page=100'):
                        'head_sha': check_head, 'status': entry.get('status', 'completed'),
                        'conclusion': entry.get('conclusion'), 'check_suite': {'id': entry['suite']}}
                       for entry in s['findings_check_runs']]
+            if s.get('findings_polls', 0) > 2:
+                for c in checks:
+                    if c['check_suite']['id'] == 74:
+                        c.update(status='completed', conclusion=s.get('rerun_conclusion', 'success'))
             if s.get('findings_polls_88', 0) > 2:
-                newest = max(checks, key=lambda c: c['id'])
-                newest.update(status='completed', conclusion=s.get('rerun_conclusion', 'success'))
+                for c in checks:
+                    if c['check_suite']['id'] == 75:
+                        c.update(status='completed', conclusion=s.get('rerun_conclusion', 'success'))
             answer([{'check_runs': checks}])
         status = 'completed'
         conclusion = s.get('findings_conclusion', 'failure')
@@ -699,6 +704,27 @@ class FleetMergeTests(PRFixture):
         self.assertEqual(sum(call[:2] == ["api", "repos/example/repo/actions/runs/88/rerun"] for call in args), 1)
         self.assertFalse(any(call[:2] == ["api", "repos/example/repo/actions/runs/87/rerun"] for call in args))
         self.assertEqual(sum(call[:2] == ["api", "repos/example/repo/actions/runs/88"] for call in args), 3)
+
+    def test_duplicate_findings_checks_other_pr_newer_red_ignored(self):
+        self.set_findings(findings_check_runs=[
+            {"id": 11, "suite": 74, "conclusion": "success"},
+            {"id": 12, "suite": 75, "conclusion": "failure"}],
+            findings_pr_88=42)
+        result = self.merge()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(any("/rerun" in " ".join(call["args"]) for call in self.calls()))
+
+    def test_duplicate_findings_checks_other_pr_newer_green_does_not_hide_red(self):
+        self.set_findings(findings_check_runs=[
+            {"id": 11, "suite": 74, "conclusion": "failure"},
+            {"id": 12, "suite": 75, "conclusion": "success"}],
+            findings_pr_88=42)
+        result = self.merge()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = [call["args"] for call in self.calls()]
+        self.assertEqual(sum(call[:2] == ["api", "repos/example/repo/actions/runs/87/rerun"] for call in args), 1)
+        self.assertFalse(any(call[:2] == ["api", "repos/example/repo/actions/runs/88/rerun"] for call in args))
+        self.assertEqual(sum(call[:2] == ["api", "repos/example/repo/actions/runs/87"] for call in args), 3)
 
     def test_new_thread_during_findings_wait_refuses(self):
         self.set_findings(thread_after_rerun=True)
