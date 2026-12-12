@@ -8,6 +8,7 @@ import { compareSemver, parseSemver } from "./semver.js";
 const RETAINED_VERSIONS = 3;
 const LAST_USED_NAME = ".last-used";
 const RETAINED_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+const PRUNE_PREFIX = ".prune-";
 
 function ignoreMissing(err: unknown): void {
   if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
@@ -52,6 +53,16 @@ export async function touchBinaryCacheEntry(dir: string): Promise<void> {
   }
 }
 
+async function removeRetiredEntry(dir: string): Promise<void> {
+  try {
+    await fs.rm(dir, { recursive: true, force: true });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      warn(`Could not prune AFT binary cache entry ${dir}: ${String(err)}`);
+    }
+  }
+}
+
 /** Record the selected binary, then prune old releases outside the newest three. */
 export async function maintainBinaryCache(
   cacheDir: string,
@@ -81,7 +92,6 @@ export async function maintainBinaryCache(
       (entry) =>
         entry.isDirectory() && entry.name.startsWith("v") && parseSemver(entry.name.slice(1)),
     );
-    if (versions.length <= RETAINED_VERSIONS) return;
     versions.sort(
       (a, b) => compareSemver(b.name.slice(1), a.name.slice(1)) || (a.name < b.name ? -1 : 1),
     );
@@ -109,15 +119,26 @@ export async function maintainBinaryCache(
         }
         // Detach the directory while its lock is still in place. A recursive rm
         // at the public path could unlink the lock before it removes the other files.
-        const retired = join(cacheDir, `.prune-${randomUUID()}`);
+        const retired = join(cacheDir, `${PRUNE_PREFIX}${randomUUID()}`);
         await fs.rename(dir, retired);
-        await fs.rm(retired, { recursive: true, force: true });
+        await removeRetiredEntry(retired);
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
           warn(`Could not prune AFT binary cache entry ${dir}: ${String(err)}`);
         }
       } finally {
         releaseLock?.();
+      }
+    }
+
+    // Use the initial scan so a failed removal above is retried on a later pass.
+    for (const entry of entries) {
+      if (
+        entry.isDirectory() &&
+        entry.name.startsWith(PRUNE_PREFIX) &&
+        !protectedTags.has(entry.name)
+      ) {
+        await removeRetiredEntry(join(cacheDir, entry.name));
       }
     }
   } catch (err) {

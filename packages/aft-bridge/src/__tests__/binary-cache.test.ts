@@ -89,6 +89,39 @@ describe("binary cache pruning", () => {
     }
   });
 
+  test("retries a failed retirement even when only three version directories remain", async () => {
+    cacheBinary("v1.0.0");
+    cacheBinary("v2.0.0");
+    cacheBinary("v3.0.0");
+    const selected = cacheBinary("v4.0.0");
+    const rm = fs.rm;
+    const logger = getActiveLogger();
+    const warning = logger ? spyOn(logger, "warn") : spyOn(console, "error");
+    const remove = spyOn(fs, "rm").mockImplementation(async (path, options) => {
+      if (typeof path === "string" && path.startsWith(join(cacheDir, ".prune-"))) {
+        throw Object.assign(new Error("injected cache removal failure"), { code: "EPERM" });
+      }
+      return rm(path, options);
+    });
+    try {
+      await expect(findBinary("4.0.0")).resolves.toBe(selected);
+      expect(
+        warning.mock.calls.some(([message]) =>
+          String(message).includes("injected cache removal failure"),
+        ),
+      ).toBe(true);
+    } finally {
+      remove.mockRestore();
+      warning.mockRestore();
+    }
+
+    const [retired, ...versions] = readdirSync(cacheDir).sort();
+    expect(retired).toMatch(/^\.prune-/);
+    expect(versions).toEqual(["v2.0.0", "v3.0.0", "v4.0.0"]);
+    await expect(findBinary("4.0.0")).resolves.toBe(selected);
+    expect(readdirSync(cacheDir).sort()).toEqual(["v2.0.0", "v3.0.0", "v4.0.0"]);
+  });
+
   test("synchronous cache hits prune in the background without counting the resolved version twice", () => {
     for (const tag of ["v2.0.0", "v1.0.0", "v3.0.0"]) cacheBinary(tag);
     const selected = cacheBinary("v4.0.0");
