@@ -420,8 +420,10 @@ fn ar(words: &[&str]) -> Vec<FolderWord> {
     out
 }
 
-/// `strip -o FILE` (GNU's `--output-file=FILE`, which `--output`
-/// abbreviates) writes FILE; without it strip rewrites each operand.
+/// `strip -o FILE` (GNU's `--output-file=FILE`, or a prefix of it) writes
+/// FILE; without it strip rewrites each operand. GNU strip refuses the
+/// ambiguous `--output` and writes nothing, so reading that as the output
+/// too leaves no write unreported.
 fn strip(words: &[&str]) -> Vec<FolderWord> {
     let spec = Spec {
         short: "o",

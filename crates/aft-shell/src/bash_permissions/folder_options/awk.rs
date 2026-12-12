@@ -5,9 +5,11 @@
 //! `-i inplace` or `@include "inplace"`. The scan doesn't follow what such
 //! a program writes, so a program with a redirect, a pipe or `system()`,
 //! one read from a file (`-f`, an `-i` library, an `@include`), one with a
-//! shell expansion in its text, or a native extension (`-l`, `@load`)
-//! makes the line's directory unknown, which asks for the exact command. A
-//! program that only reads (`{print $1}`) asks nothing more.
+//! shell expansion in its text, one with gawk's indirect call (`@f(…)`), or
+//! a native extension (`-l`, `@load`) makes the line's directory unknown,
+//! which asks for the exact command. gawk's `-d`, `-p` and `-o` (and their
+//! long forms) write the file their attached value names. A program that
+//! only reads (`{print $1}`) asks nothing more.
 
 use super::{literal_start, FolderWord};
 use crate::bash_parse::decode_literal_word;
@@ -222,27 +224,32 @@ fn program_effect(value: &Value) -> Effect {
 /// expressions and comments are skipped, and a `/` starts a regular
 /// expression only where an operand may start (otherwise it divides).
 /// What the reading can't settle makes the program unknown rather than
-/// guessed: a string or regular expression that doesn't end, a `"` inside
-/// a regular expression (where a wrong guess about the `/` would start a
-/// string that hides a redirect), or a bracket closed without its opener.
+/// guessed: a string, regular expression or bracket expression that doesn't
+/// end, a `"` inside a regular expression (where a wrong guess about the
+/// `/` would start a string that hides a redirect), a bracket closed
+/// without its opener, or an `@` that isn't a typed regular expression or
+/// a directive.
 fn text_effect(text: &str) -> Effect {
     let mut effect = Effect::Reads;
     let bytes = text.as_bytes();
     let mut at = 0;
     // The brackets open around the current token, each with whether it is
-    // the parenthesis of an `if`, `while` or `for` header: a statement
-    // follows that one, so a `/` after it starts a regular expression.
+    // the parenthesis of an `if`, `while` or `for` header. awk reads a
+    // statement after that one, so the scan reads a `/` right after it as
+    // the start of a regular expression.
     let mut open: Vec<(u8, bool)> = Vec::new();
     // The depth a `print` or `printf` statement started at, while in one.
     let mut print: Option<usize> = None;
     let mut operand = true;
-    // The previous token was `if`, `while` or `for`.
+    // Whether the previous token was `if`, `while` or `for`; the next
+    // token clears it, and marks its header when it is a `(`.
     let mut header = false;
-    // The current token starts a statement, where gawk reads `@include`
-    // and `@load`.
+    // The current token starts a statement, where gawk reads `@include`,
+    // `@load` and `@namespace`.
     let mut start = true;
-    // The last byte that wasn't a blank or in a comment. After a comma, an
-    // operator or an open bracket, awk reads a newline as a blank.
+    // The first byte of the last token (outside blanks and comments). After
+    // a comma, an operator or an open bracket, awk reads a newline as a
+    // blank.
     let mut last = b';';
     while let Some(&byte) = bytes.get(at) {
         at += 1;
@@ -303,16 +310,19 @@ fn text_effect(text: &str) -> Effect {
                 operand = true;
             }
             b'|' => return Effect::Unknown,
-            // gawk's indirect call `@name(…)` calls the function whose name
-            // the variable holds, built-ins such as `system` included.
-            b'@' if indirect_call(&text[at..]) => return Effect::Unknown,
-            b'@' if at_start => {
-                effect = effect.max(directive_effect(&text[at..]));
+            // gawk's typed regular expression `@/…/`.
+            b'@' if next == Some(b'/') => operand = true,
+            b'@' if at_start && directive_effect(&text[at..]).is_some() => {
+                effect = effect.max(directive_effect(&text[at..]).unwrap_or(Effect::Unknown));
                 if effect == Effect::Unknown {
                     return effect;
                 }
                 operand = true;
             }
+            // Any other `@` is gawk's indirect call `@name(…)`, which calls
+            // the function a variable names, built-ins such as `system`
+            // included (or a syntax error in the other awks).
+            b'@' => return Effect::Unknown,
             // Inside `print`, an unbracketed `>` or `>>` is a redirect. Only
             // `"/dev/stderr"` and `"/dev/stdout"` as the whole target write
             // the awk's own output; an input redirect on those descriptors
@@ -393,15 +403,6 @@ fn continues(last: u8) -> bool {
     )
 }
 
-/// Whether `rest`, the text after an `@`, is a variable name (gawk allows
-/// a `namespace::` prefix) followed by a call's `(`.
-fn indirect_call(rest: &str) -> bool {
-    let name = rest
-        .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == ':'))
-        .unwrap_or(rest.len());
-    name > 0 && calls(&rest[name..])
-}
-
 /// Whether `rest`, the text after a name, opens a call: blanks and
 /// backslash-newlines may come before the `(`.
 fn calls(mut rest: &str) -> bool {
@@ -415,25 +416,30 @@ fn calls(mut rest: &str) -> bool {
 }
 
 /// What the gawk directive in `rest` (the text after an `@` that starts a
-/// statement) does: `@include "inplace"` turns on in-place editing, any
-/// other `@include` or `@load` is code the scan can't see, and anything
-/// else (`@namespace`, a typed regular expression `@/…/`) only reads.
-fn directive_effect(rest: &str) -> Effect {
-    if rest.starts_with("load") {
-        return Effect::Unknown;
-    }
-    let Some(directive) = rest.strip_prefix("include") else {
-        return Effect::Reads;
+/// statement) does, or `None` when `rest` names no directive:
+/// `@include "inplace"` turns on in-place editing, any other `@include` or
+/// `@load` is code the scan can't see, and `@namespace` only reads.
+fn directive_effect(rest: &str) -> Option<Effect> {
+    let end = rest
+        .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .unwrap_or(rest.len());
+    let effect = match &rest[..end] {
+        "namespace" => Effect::Reads,
+        "load" => Effect::Unknown,
+        "include" => {
+            let name = rest[end..]
+                .trim_start_matches([' ', '\t'])
+                .strip_prefix('"')
+                .and_then(|name| name.split_once('"'))
+                .map(|(name, _)| name);
+            match name {
+                Some(name) if names_inplace(name) => Effect::InPlace,
+                _ => Effect::Unknown,
+            }
+        }
+        _ => return None,
     };
-    let name = directive
-        .trim_start_matches([' ', '\t'])
-        .strip_prefix('"')
-        .and_then(|name| name.split_once('"'))
-        .map(|(name, _)| name);
-    match name {
-        Some(name) if names_inplace(name) => Effect::InPlace,
-        _ => Effect::Unknown,
-    }
+    Some(effect)
 }
 
 /// The index just after the target of the `print` redirect whose `>` is
@@ -464,7 +470,8 @@ fn own_output(bytes: &[u8], mut at: usize) -> Option<usize> {
 }
 
 /// The index just after the string that starts before `at`, skipping
-/// escaped characters, or `None` when the string doesn't end on its line.
+/// escaped characters (a backslash-newline included), or `None` when the
+/// string reaches an unescaped newline or the end of the text first.
 fn skip_quoted(bytes: &[u8], mut at: usize) -> Option<usize> {
     loop {
         let byte = *bytes.get(at)?;
@@ -483,7 +490,8 @@ fn skip_quoted(bytes: &[u8], mut at: usize) -> Option<usize> {
 
 /// The index just after the regular expression that starts before `at`,
 /// skipping escapes and bracket expressions, where `/` needn't be escaped.
-/// `None` when it doesn't end on its line or holds a `"`.
+/// `None` when it, or a bracket expression in it, reaches an unescaped
+/// newline or the end of the text first, or holds a `"`.
 fn skip_regex(bytes: &[u8], mut at: usize) -> Option<usize> {
     loop {
         let byte = *bytes.get(at)?;
@@ -504,7 +512,8 @@ fn skip_regex(bytes: &[u8], mut at: usize) -> Option<usize> {
 /// The index just after the bracket expression whose `[` is before `at`,
 /// read as POSIX reads one: a `]` first in the list (after `[` or `[^`) is
 /// literal, and `[:alpha:]`, `[.a.]` and `[=a=]` inside it don't close it.
-/// `None` when it doesn't close on its line or holds a `"`.
+/// `None` when it reaches an unescaped newline or the end of the text
+/// before it closes, or holds a `"`.
 fn skip_bracket(bytes: &[u8], mut at: usize) -> Option<usize> {
     if bytes.get(at) == Some(&b'^') {
         at += 1;

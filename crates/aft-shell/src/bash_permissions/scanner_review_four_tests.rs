@@ -88,7 +88,8 @@ fn awk_programs_are_read_the_way_awk_reads_them() {
     assert_rows(&inside, &scan, reads_inside);
 }
 
-/// The line reads `/usr/x` and writes nothing outside.
+/// The line reads `/usr/x` and writes nothing outside (it may read other
+/// places too).
 fn reads_usr_x_only(asks: &[PermissionAsk]) -> bool {
     targets(asks).any(|target| target.path == Path::new("/usr/x"))
         && targets(asks).all(|target| target.operation == AccessOperation::Read)
@@ -127,8 +128,9 @@ fn an_alias_quoted_inside_code_the_line_runs_still_counts() {
     );
 }
 
-/// `xargs` and `parallel` add the paths they read from input to the
-/// command they run, and a launcher in front of a writer passes them on.
+/// `xargs` and `parallel` add the paths they read from input to the end of
+/// the command they run, and a launcher in front of a writer passes that
+/// end on to it.
 #[test]
 fn paths_from_input_reach_a_writer_behind_a_launcher() {
     let (_temp, project) = project();
@@ -184,7 +186,8 @@ fn gawk_dump_profile_and_pretty_print_files_are_written() {
 }
 
 /// gawk calls the function a variable names with `@name(…)`, built-ins
-/// such as `system` included, so the program may run any command.
+/// such as `system` included, so the program may run any command. Any `@`
+/// that isn't a typed regular expression or a directive counts.
 #[test]
 fn gawk_indirect_calls_ask_for_the_exact_command() {
     let (_temp, project) = project();
@@ -196,13 +199,16 @@ fn gawk_indirect_calls_ask_for_the_exact_command() {
         ),
         ("blank", "gawk 'BEGIN { @f (\"touch /usr/x\") }'"),
         ("namespace", "gawk 'BEGIN { @ns::f(\"x\") }'"),
+        ("subscript", "gawk 'BEGIN { @a[1](\"x\") }'"),
+        ("field", "gawk '{ @$1(\"x\") }' f"),
+        ("spaced", "gawk 'BEGIN { @ f(\"x\") }'"),
     ];
     assert_rows(&rows, &scan, unknown_cwd);
-    assert_rows(
-        &[("typed-regex", "gawk '$0 ~ @/a|b/ {print}' f")],
-        &scan,
-        reads_inside,
-    );
+    let inside = [
+        ("typed-regex", "gawk '$0 ~ @/a|b/ {print}' f"),
+        ("namespace-directive", "gawk '@namespace \"x\"; {print}' f"),
+    ];
+    assert_rows(&inside, &scan, reads_inside);
 }
 
 /// Writers whose output sits next to an operand or in an option the tables
@@ -307,8 +313,10 @@ fn awk_own_output_and_directive_lookalikes_ask_nothing_more() {
     );
 }
 
-/// GNU strip's long output option (`--output-file`, or any prefix such as
-/// `--output`) names the file it writes, so the input stays a read.
+/// GNU strip's long output option `--output-file` (or a prefix that
+/// selects it) names the file it writes, so the input stays a read. GNU
+/// strip rejects `--output` as ambiguous with `--output-target` and writes
+/// nothing, so reading it as the output asks nothing it shouldn't.
 /// objcopy has no output option: its second operand is the output, and
 /// `--output` abbreviates `--output-target` there.
 #[test]

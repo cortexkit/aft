@@ -45,9 +45,9 @@ impl Drop for Scope {
 /// write through an alias, for as long as the returned scope lives.
 /// `runs_code` is whether the line runs code of its own (`bash -c`,
 /// `xargs`, `source`). Code the line runs counts every input redirect when
-/// the line around it names an alias, or names anything under `/dev/` or
-/// `/proc/` once its quotes are removed, since that code may move
-/// descriptors the scan can't follow.
+/// the line around it names an alias, or when the line's text, with its
+/// quotes and backslashes removed, holds `/dev/` or `/proc/` anywhere,
+/// since that code may move descriptors the scan can't follow.
 pub(super) fn enter(root: Node<'_>, source: &str, runs_code: bool) -> Scope {
     let enclosing = REOPENS.with(Cell::get);
     let here = if enclosing == Reopens::Nothing {
@@ -165,8 +165,8 @@ impl Found {
     }
 }
 
-/// Whether `source`, with every quote and backslash removed, names a path
-/// under `/dev/` or `/proc/`. Code a line runs is shell text inside one of
+/// Whether `source`, with every quote and backslash removed, holds `/dev/`
+/// or `/proc/` anywhere. Code a line runs is shell text inside one of
 /// its words, so quoting inside that code (`bash -c 'echo x >
 /// /dev/std"in"'`) hides an alias from the words as the line decodes them;
 /// without its quotes the code shows the folder the alias lives in.

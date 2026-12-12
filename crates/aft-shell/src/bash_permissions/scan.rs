@@ -1232,8 +1232,9 @@ fn scan_at_depth(
                     read_exemption,
                     depth + 1,
                     script.input_tail,
-                    // A launcher (`env`, `nice`, `timeout`) that passes the
-                    // input tail on keeps the paths `xargs` adds there.
+                    // A script that keeps the input tail (a launcher such as
+                    // `env`, `nice` or `timeout` running the command `xargs`
+                    // gave it) keeps the paths `xargs` adds to that tail.
                     script.input_paths || (input_paths && script.input_tail),
                     script.quoted_argv_time,
                     nested_syntax,
