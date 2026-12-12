@@ -1,0 +1,7 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["crates/aft/tests/integration/tool_call_parity_test.rs"],
+  "note": "Check-only combination of the PRs held for after the 0.73.2 release. Only explicit subfolder searches of unindexed checkouts change their candidate scope; searches without path keep the reference ranking."
+}
