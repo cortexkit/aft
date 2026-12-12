@@ -1,7 +1,7 @@
 {
-  "slice_class": "non_ranking",
+  "slice_class": "engine_unwired",
   "targeted_mechanism": "none",
   "kind": "harness",
-  "fixtures": ["harness-goldens"],
-  "note": "Pi aft_search declares an output schema and returns its existing reply fields as structuredContent for code-mode scripts. The request, the ranked rows and the model-facing text are unchanged."
+  "fixtures": ["crates/aft/tests/integration/tool_call_parity_test.rs"],
+  "note": "Pi code mode: aft_search adds an output schema and structuredContent; requests, ranking and the model-facing rows are unchanged."
 }
