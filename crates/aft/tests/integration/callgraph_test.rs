@@ -46,6 +46,51 @@ fn format_callgraph_response(op: &str, data: &Value) -> String {
 }
 
 #[test]
+fn callgraph_mixed_language_family_keeps_known_edges_and_names_the_gap() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    for (file, source) in [
+        (
+            "lib.c",
+            "int target(void) { return 1; }\nint caller(void) { return target(); }\n",
+        ),
+        (
+            "bridge.m",
+            "extern int target(void);\nint bridge(void) { return target(); }\n",
+        ),
+        (
+            "lib.py",
+            "def target():\n    pass\n\ndef caller():\n    target()\n",
+        ),
+    ] {
+        fs::write(root.join(file), source).unwrap();
+    }
+    let mut aft = AftProcess::spawn();
+    configure_project(&mut aft, root);
+    for file in ["lib.c", "lib.py"] {
+        let response = aft.send(
+            &serde_json::json!({
+                "id": "mixed-callers", "command": "callers", "file": root.join(file),
+                "symbol": "target",
+            })
+            .to_string(),
+        );
+        assert_eq!(response["success"], true, "{response:#}");
+        assert_eq!(response["total_callers"], 1, "{response:#}");
+        assert_eq!(flattened_caller_entries(&response)[0]["symbol"], "caller");
+        if file == "lib.c" {
+            assert_eq!(response["complete"], false, "{response:#}");
+            assert_eq!(response["gaps"][0]["code"], "call_extraction_unsupported");
+            assert_eq!(response["gaps"][0]["language"], "objc");
+        } else {
+            assert!(response.get("gaps").is_none(), "{response:#}");
+            assert_ne!(response["complete"], false, "{response:#}");
+        }
+    }
+    aft.shutdown();
+}
+
+#[test]
 fn callgraph_python_imports_resolve_without_same_name_fallback() {
     let temp = tempdir().unwrap();
     let root = temp.path();
