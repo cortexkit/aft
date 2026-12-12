@@ -407,6 +407,48 @@ describe("grep and aft_search structured results", () => {
     });
     expect(result.content).toEqual([{ type: "text", text: "ranked text" }]);
   });
+  test("aft_search keeps every listed match of a ranked file and its remaining count", async () => {
+    const lines = [
+      { line: 4, column: 3, line_text: "  needle();", match_text: "needle" },
+      { line: 9, column: 7, line_text: "  call(needle);", match_text: "needle" },
+      {
+        line: 15,
+        column: 1,
+        line_text: "needle = 1;",
+        match_text: "needle",
+        line_truncated: true,
+        line_original_bytes: 4096,
+      },
+    ];
+    const reply = {
+      success: true,
+      text: "ranked regex text",
+      complete: true,
+      more_available: false,
+      result_count: 1,
+      results: [
+        {
+          file: "src/a.ts",
+          kind: "GrepLine",
+          source: "regex",
+          ...lines[0],
+          lines,
+          more_in_file: 4,
+        },
+      ],
+    };
+    const { api, tools } = makeMockApi();
+    registerSemanticTool(api, context(() => reply).ctx);
+    const result = await run(tools.get("aft_search")!, { query: "needle", pattern: "needle" });
+    const [row] = (result.structuredContent as { results: Array<Record<string, unknown>> }).results;
+    expect(row.lines).toEqual([
+      lines[0],
+      lines[1],
+      { line: 15, column: 1, line_text: "needle = 1;", match_text: "needle", line_truncated: true },
+    ]);
+    expect(row.more_in_file).toBe(4);
+    expect(result.content).toEqual([{ type: "text", text: "ranked regex text" }]);
+  });
 });
 
 describe("background notices around nested calls", () => {

@@ -70,6 +70,16 @@ export const GREP_OUTPUT_SCHEMA = Type.Object({
 
 const NullableNumber = Type.Union([Type.Number(), Type.Null()]);
 
+/** One matching line of a ranked file in a regex or literal search. */
+const SearchLine = Type.Object({
+  line: Type.Number(),
+  column: Type.Number(),
+  line_text: Type.String(),
+  match_text: Type.String(),
+  line_truncated: Type.Optional(Type.Boolean()),
+  match_truncated: Type.Optional(Type.Boolean()),
+});
+
 const SearchResult = Type.Object({
   file: Type.String(),
   kind: Type.Optional(Type.String()),
@@ -80,6 +90,8 @@ const SearchResult = Type.Object({
   column: Type.Optional(Type.Number()),
   line_text: Type.Optional(Type.String()),
   match_text: Type.Optional(Type.String()),
+  lines: Type.Optional(Type.Array(SearchLine)),
+  more_in_file: Type.Optional(Type.Number()),
   snippet: Type.Optional(Type.String()),
   score: Type.Optional(NullableNumber),
   source: Type.Optional(Type.String()),
