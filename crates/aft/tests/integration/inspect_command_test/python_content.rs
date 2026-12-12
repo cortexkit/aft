@@ -49,7 +49,11 @@ fn check_python_after_write(binary: &Path, fake: bool, ignored: bool, patch: boo
                 .collect::<String>()
         ),
     );
-    let before = scoped_diagnostics_inspect(&ctx, "python-before-write", scope);
+    let mut before = scoped_diagnostics_inspect(&ctx, "python-before-write", scope);
+    if !fake && before["complete"] == false {
+        // The real server can replace its diagnostic registration during startup.
+        before = scoped_diagnostics_inspect(&ctx, "python-before-write-warm", scope);
+    }
     assert_eq!(before["complete"], true, "{before:#}");
     assert_eq!(before["summary"]["diagnostics"]["errors"], 2, "{before:#}");
 
@@ -73,7 +77,8 @@ fn check_python_after_write(binary: &Path, fake: bool, ignored: bool, patch: boo
     }
     assert_eq!(fs::read_to_string(&file).unwrap(), FIXED);
     let after = scoped_diagnostics_inspect(&ctx, "python-after-write", scope);
-    if after["complete"] == true {
+    if fake || after["complete"] == true {
+        assert_eq!(after["complete"], true, "{after:#}");
         assert_eq!(after["summary"]["diagnostics"]["errors"], 0, "{after:#}");
     } else {
         assert!(
@@ -91,10 +96,13 @@ fn scoped_python_content_after_apply_patch_to_ignored_file() {
 }
 
 #[test]
-fn scoped_python_content_after_outside_write() {
-    for ignored in [true, false] {
-        check_python_after_write(&fake_server_path(), true, ignored, false);
-    }
+fn scoped_python_content_after_outside_write_to_ignored_file() {
+    check_python_after_write(&fake_server_path(), true, true, false);
+}
+
+#[test]
+fn scoped_python_content_after_outside_write_to_project_file() {
+    check_python_after_write(&fake_server_path(), true, false, false);
 }
 
 #[test]
