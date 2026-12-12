@@ -64,8 +64,11 @@ fn attach_with(
         || data.get("binary").and_then(Value::as_bool) == Some(true)
         || data.get("attachments").is_some()
         || data.get("entries").is_some()
-        // The read already hit its scan ceiling; scanning again would too.
-        || data.get("scan_gap").is_some_and(|gap| !gap.is_null())
+        // The read already spent its whole input ceiling; scanning again would too.
+        || data
+            .get("scan_bytes_examined")
+            .and_then(Value::as_u64)
+            .is_some_and(|scanned| scanned >= MAX_FILE_READ_BYTES)
     {
         return;
     }
