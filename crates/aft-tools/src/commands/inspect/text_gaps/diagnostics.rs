@@ -1,6 +1,8 @@
 use super::*;
 use crate::inspect::diagnostics_category::UNSUPPORTED_DIAGNOSTICS_REASON_CODE;
 
+const OUTSIDE_PROJECT_REASON: &str = "outside this session's project folder";
+
 pub(in super::super) fn language(id: &str) -> String {
     match id {
         "rust" | "rust-analyzer" => "Rust",
@@ -62,6 +64,7 @@ enum Cause<'a> {
     Off,
     NoWorkspace(&'a str),
     DidNotFinish,
+    OutsideProject,
 }
 
 fn classify<'a>(kind: &str, code: &str, reason: &'a str) -> Cause<'a> {
@@ -169,7 +172,17 @@ pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {
                 .extend(gap["file"].as_str());
             continue;
         }
-        let cause = classify(kind, code, reason);
+        let cause = match classify(kind, code, reason) {
+            Cause::NoWorkspace(_)
+                if kind == "uncovered_file"
+                    && gap["reason"].as_str().is_some_and(|reason| {
+                        reason.starts_with("outside_project_root_unverified:")
+                    }) =>
+            {
+                Cause::OutsideProject
+            }
+            cause => cause,
+        };
         let starting = cause == Cause::Starting;
         let group = groups.entry(cause).or_default();
         if starting {
@@ -280,6 +293,7 @@ pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {
                 format!("no project file (such as {marker}) was found for them"),
                 String::new(),
             ),
+            Cause::OutsideProject => (OUTSIDE_PROJECT_REASON.into(), String::new()),
             other => {
                 let mut gap = match other {
                     Cause::Worker => Gap::new(Rank::Diagnostics, "Rust compile errors aren't checked in worker sessions; run cargo check on a build server for them.".into()),
@@ -311,10 +325,17 @@ pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {
             "weren't"
         };
         let punctuation = if files == 0 { ":" } else { ";" };
+        let headline_explanation = if cause == Cause::OutsideProject {
+            "; AFT runs language servers only inside it"
+        } else {
+            ""
+        };
         out.push(Gap {
             rank: Rank::Diagnostics,
             files,
-            headline: format!("{subject} {verb} checked for errors ({reason}).{suffix}"),
+            headline: format!(
+                "{subject} {verb} checked for errors ({reason}{headline_explanation}).{suffix}"
+            ),
             line: format!("{prefix}{punctuation} {reason}.{suffix}"),
         });
     }
