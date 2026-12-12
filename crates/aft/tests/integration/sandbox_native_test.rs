@@ -1356,6 +1356,8 @@ fn native_sandbox_pty_denies_outside_write_and_renders_screen() {
 /// Linux the launcher's own warning line comes before the echo and must stay.
 #[test]
 fn native_sandbox_gated_pty_starts_on_its_token_and_hides_it() {
+    use aft::bash_background::persistence::{resolve_task_layout, session_tasks_dir};
+
     skip_if_landlock_absent!();
     let fixture = tempfile::tempdir().unwrap();
     let project = fixture.path().join("project");
@@ -1409,10 +1411,17 @@ fn native_sandbox_gated_pty_starts_on_its_token_and_hides_it() {
         "gated PTY did not start: {raw:?}"
     );
     assert_eq!(raw["exit_code"], 0, "gated PTY did not start: {raw:?}");
+    let session_dir = session_tasks_dir(&storage, "native-sandbox-session");
+    let paths = resolve_task_layout(&session_dir, task_id).unwrap().paths;
+    let saved: Value = serde_json::from_slice(&std::fs::read(paths.json).unwrap()).unwrap();
+    assert_eq!(
+        saved["memory_policy"]["mib"], 512,
+        "launch was not memory-capped"
+    );
     let rendered = format!("{raw}\n{screen}");
     assert!(
-        rendered.contains("Memory cap:"),
-        "the launch was not memory-capped, so not gated: {raw:?}"
+        !rendered.contains("Memory cap:"),
+        "successful PTY status still contains a memory cap note: {rendered}"
     );
     let capture_path = raw["output_path"].as_str().expect("PTY capture path");
     let capture = String::from_utf8_lossy(&std::fs::read(capture_path).unwrap()).into_owned();
