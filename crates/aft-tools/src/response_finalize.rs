@@ -811,7 +811,7 @@ mod tests {
         let ctx = standalone_ctx();
         let args = json!({"path":"fixture"});
         let start = Instant::now();
-        let reply = |index| {
+        let reply = |index: u64| {
             let mut text = "unchanged file contents".to_owned();
             let mut response = Response::success("read", json!({"text": text}));
             RepeatObservation::for_agent_call("repeat", "read", &args, false, true, true)
