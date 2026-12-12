@@ -6,7 +6,11 @@ use crate::error::AftError;
 use crate::parser::{node_range, node_text, MAX_SIGNATURE_BYTES};
 use crate::symbols::{Symbol, SymbolKind};
 
-pub(crate) const EXTRACTOR_VERSION: u32 = 3;
+/// Version 4: records from earlier versions were extracted with Tree-sitter
+/// 0.26.7, which read this grammar's reserved-word sets past the end of the
+/// copied table, so a keyword in an identifier position could be stored as an
+/// identifier. The new key makes those records extract again.
+pub(crate) const EXTRACTOR_VERSION: u32 = 4;
 
 fn child<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
     let mut cursor = node.walk();
