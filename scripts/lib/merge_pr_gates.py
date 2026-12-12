@@ -230,7 +230,8 @@ def findings_check(repo, pr, head, name, already_reran, timeout, poll):
     # can be shared by multiple PRs, and a pull_request_target run can have a
     # base SHA even though its check is reported on the PR head. Only a run
     # that provably belongs to another PR is skipped; a newer run that cannot
-    # be resolved refuses instead of falling back to an older run.
+    # be resolved refuses instead of falling back to an older run. A run with
+    # missing or empty PR links cannot prove another PR owns it, so it refuses.
     selected = None
     selected_run = None
     skipped_run_id = None
@@ -249,9 +250,12 @@ def findings_check(repo, pr, head, name, already_reran, timeout, poll):
         if (type(run_id) is not int or run_id <= 0
                 or run.get("event") not in ("pull_request", "pull_request_target")):
             raise ValueError(f"cannot prove '{name}' run {run_id} belongs to PR #{pr} at {head}; inspect and rerun it by hand")
+        links = run.get("pull_requests")
+        if not isinstance(links, list) or not links:
+            raise ValueError(f"cannot prove '{name}' run {run_id} belongs to PR #{pr} at {head}; inspect and rerun it by hand")
         if not any(link.get("number") == int(pr)
                    and (link.get("head") or {}).get("sha") == head
-                   for link in run.get("pull_requests") or []):
+                   for link in links):
             if skipped_run_id is None:
                 skipped_run_id = run_id
             continue

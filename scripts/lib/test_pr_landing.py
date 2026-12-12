@@ -149,9 +149,11 @@ def findings_run():
             'pull_requests': [{'number': s.get('findings_pr_87', s.get('findings_pr', 7)), 'head': {'sha': head()}}],
             'status': 'completed', 'conclusion': 'failure'}
 def findings_run_88():
+    prs = [] if s.get('findings_empty_pr_88') else [
+        {'number': s.get('findings_pr_88', s.get('findings_pr', 7)), 'head': {'sha': head()}}]
     return {'id': 88, 'check_suite_id': 75, 'head_sha': s.get('findings_base', head()),
             'event': 'pull_request_target', 'run_attempt': 1,
-            'pull_requests': [{'number': s.get('findings_pr_88', s.get('findings_pr', 7)), 'head': {'sha': head()}}],
+            'pull_requests': prs,
             'status': 'completed', 'conclusion': 'failure'}
 if '/actions/runs?check_suite_id=74' in endpoint:
     answer([{'workflow_runs': [findings_run()]}])
@@ -712,6 +714,16 @@ class FleetMergeTests(PRFixture):
         result = self.merge()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("could not identify the check suite for 'review-findings' on PR #7", result.stderr)
+        self.assertEqual(self.merges(), [])
+
+    def test_duplicate_findings_checks_newer_empty_links_refuses(self):
+        self.set_findings(findings_check_runs=[
+            {"id": 11, "suite": 74, "conclusion": "success"},
+            {"id": 12, "suite": 75, "conclusion": "success"}],
+            findings_empty_pr_88=True)
+        result = self.merge()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot prove 'review-findings' run 88 belongs to PR #7", result.stderr)
         self.assertEqual(self.merges(), [])
 
     def test_duplicate_findings_checks_other_pr_newer_red_ignored(self):
