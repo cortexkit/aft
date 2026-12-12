@@ -420,10 +420,12 @@ fn ar(words: &[&str]) -> Vec<FolderWord> {
     out
 }
 
-/// `strip -o FILE` writes FILE; without it strip rewrites each operand.
+/// `strip -o FILE` (GNU's `--output-file=FILE`, which `--output`
+/// abbreviates) writes FILE; without it strip rewrites each operand.
 fn strip(words: &[&str]) -> Vec<FolderWord> {
     let spec = Spec {
         short: "o",
+        long: &["output-file"],
         values: "FIORKNs",
         long_values: &[
             "input-target",

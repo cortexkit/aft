@@ -306,3 +306,27 @@ fn awk_own_output_and_directive_lookalikes_ask_nothing_more() {
         writes_usr,
     );
 }
+
+/// GNU strip's long output option (`--output-file`, or any prefix such as
+/// `--output`) names the file it writes, so the input stays a read.
+/// objcopy has no output option: its second operand is the output, and
+/// `--output` abbreviates `--output-target` there.
+#[test]
+fn strip_and_objcopy_long_output_options_leave_the_input_alone() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let inside = [
+        ("strip-output", "strip --output local.o /usr/x"),
+        ("strip-output-file", "strip --output-file=local.o /usr/x"),
+        ("strip-prefix", "strip --out local.o /usr/x"),
+        ("objcopy-output", "objcopy -O binary /usr/x out.bin"),
+        ("objcopy-target", "objcopy --output binary /usr/x out.bin"),
+    ];
+    assert_rows(&inside, &scan, reads_inside);
+    let rows = [
+        ("strip-output-outside", "strip --output-file=/usr/x f"),
+        ("strip-target", "strip --output-target elf64-x86-64 /usr/x"),
+        ("objcopy-outside", "objcopy --output binary f /usr/x"),
+    ];
+    assert_rows(&rows, &scan, writes_usr);
+}
