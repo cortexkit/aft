@@ -3472,7 +3472,7 @@ mod tests {
             page_cut_by_size: false,
             document_gap: false,
         };
-        assert!(github_read_response(&request, completion(), 1).success);
+        assert!(github_read_response(&request, completion(), 1, None).success);
         let _budget = crate::context::call_context::enter(true);
         let response = github_read_response(&request, completion(), 1, None);
         assert!(!response.success);
