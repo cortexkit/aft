@@ -12,14 +12,15 @@ import { linkCachedExecutable } from "../../../aft-bridge/src/__tests__/test-uti
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { resolveCortexKitProjectConfigPath } from "@cortexkit/aft-bridge";
 import {
   enterWindowsUserConfigFixture,
   writeSettingsFixture,
 } from "../../../aft-bridge/src/__tests__/test-utils/windows-user-config.js";
 
 import type { HarnessAdapter, HarnessConfigPaths } from "../adapters/types.js";
-import { runDoctor } from "../commands/doctor.js";
+import { buildDoctorFixPlan, runDoctor } from "../commands/doctor.js";
 import { runSetup } from "../commands/setup.js";
 import { diagnoseOpenCodeLoad } from "../doctor/opencode.js";
 import {
@@ -31,7 +32,8 @@ import {
 import type { NativeResult } from "../lib/feature-plan.js";
 import { AFT_SCHEMA_URL, ensureAftSchemaUrl } from "../lib/jsonc.js";
 import { getOnnxLibraryName, ONNX_RUNTIME_VERSION } from "../lib/onnx.js";
-import { runOnnxFix } from "../lib/onnx-fix.js";
+import { findOnnxFixCandidates, runOnnxFix } from "../lib/onnx-fix.js";
+import { getCortexKitStorageRoot } from "../lib/paths.js";
 import { getSelfVersion } from "../lib/self-version.js";
 import type { OpenCodeHostDetection } from "../setup/host-generation.js";
 import {
@@ -159,7 +161,7 @@ function fixtureAdapter(): HarnessAdapter {
       configPath: configPaths.harnessConfig,
     }),
     getPluginCacheInfo: () => ({ path: join(root, "cache"), exists: false }),
-    getStorageDir: () => join(sandbox, "storage"),
+    getStorageDir: getCortexKitStorageRoot,
     getLogFile: () => join(root, "aft-plugin.log"),
     getInstallHint: () => "fixture",
     clearPluginCache: async () => ({ action: "not_found", path: join(root, "cache") }),
@@ -176,7 +178,7 @@ async function harnessFor(config: unknown): Promise<HarnessDiagnostic> {
   return report.harnesses[0] as HarnessDiagnostic;
 }
 
-async function plainDoctor(): Promise<{ code: number; text: string }> {
+async function plainDoctor(report?: DiagnosticReport): Promise<{ code: number; text: string }> {
   const adapter = fixtureAdapter();
   const output = captureOutput();
   const code = await runDoctor({
@@ -186,6 +188,7 @@ async function plainDoctor(): Promise<{ code: number; text: string }> {
     issue: false,
     argv: [],
     resolveAdapters: async () => [adapter],
+    ...(report ? { collectDiagnostics: async () => report } : {}),
     collectRemovalHealth: async () => ({ available: false, message: "fixture" }),
     detectOpenCodeHost: v1,
     runNative: () => ({
@@ -231,7 +234,6 @@ describe("doctor reports every condition that puts the plugin in its config erro
     const { text } = await plainDoctor();
     expect(text).not.toContain("removed_config_key");
     expect(text).not.toContain("every AFT tool call fails with");
-    const { buildDoctorFixPlan } = await import("../commands/doctor.js");
     const plan = buildDoctorFixPlan(
       [fixtureAdapter()],
       fixReport(fixtureAdapter(), getSelfVersion()),
@@ -574,6 +576,102 @@ describe("ONNX Runtime is required only for the local semantic backend", () => {
   test("the semantic index switched off does not need ONNX", async () => {
     const harness = await harnessFor({ indexes: { semantic: false } });
     expect(harness.onnxRuntime.required).toBe(false);
+  });
+});
+
+describe("doctor with a system ONNX Runtime and no managed copy", () => {
+  async function systemOnlyReport() {
+    const adapter = fixtureAdapter();
+    const report = await collectDiagnostics([adapter]);
+    report.binaryVersion = getSelfVersion();
+    const [harness] = report.harnesses;
+    const systemDir = join(sandbox, "system-lib");
+    const library = join(systemDir, getOnnxLibraryName());
+    mkdirSync(systemDir);
+    writeFileSync(library, "system runtime fixture");
+    Object.assign(harness.onnxRuntime, {
+      systemPath: systemDir,
+      systemVersion: "1.29.0",
+      systemCompatible: true,
+      ignoredSystemPath: null,
+      ignoredSystemReason: null,
+      autoDownloadable: true,
+    });
+    return { adapter, report, harness, library };
+  }
+
+  function configureSubc() {
+    const connection = join(sandbox, "connection.json");
+    writeFileSync(connection, "{}");
+    writeUserConfig({ $schema: AFT_SCHEMA_URL, subc: { connection_file: ` ${connection} ` } });
+  }
+
+  test("reports the module's missing runtime and installs to AFT_STORAGE_DIR without touching the system library", async () => {
+    configureSubc();
+    const activeStorage = join(sandbox, "module-storage");
+    process.env.AFT_STORAGE_DIR = activeStorage;
+    const { adapter, report, library } = await systemOnlyReport();
+    const { code, text } = await plainDoctor(report);
+    const issue = `ONNX Runtime is installed at ${library}, but AFT running under CortexKit won't load it unless ORT_DYLIB_PATH names it when AFT starts.`;
+    expect(code).toBe(1);
+    expect(text).not.toContain("Everything looks good");
+    expect(text).toContain(`[MEDIUM] OpenCode: ${issue}`);
+    expect(text).toContain(
+      "Remediation: Run `npx @cortexkit/aft doctor --fix` to download the AFT-managed ONNX Runtime.",
+    );
+    expect(findOnnxFixCandidates(report)).toMatchObject([
+      { reason: issue, storageOnnxDir: join(activeStorage, "onnxruntime") },
+    ]);
+    expect(buildDoctorFixPlan([adapter], report).some((item) => item.kind === "onnx")).toBe(true);
+
+    const output = captureOutput();
+    const result = await runOnnxFix([adapter], report, {
+      yes: true,
+      ensureFn: async (staging) => {
+        const installed = join(staging, "onnxruntime", ONNX_RUNTIME_VERSION);
+        mkdirSync(installed, { recursive: true });
+        writeFileSync(join(installed, getOnnxLibraryName()), "managed runtime fixture");
+        return installed;
+      },
+    });
+    expect(result).toMatchObject({ cleared: 0, installed: 1, errors: [] });
+    expect(output.join("")).toContain("Restart AFT to use the newly installed ONNX Runtime.");
+    expect(output.join("")).not.toContain("Restart your AFT-using harness");
+    expect(
+      readFileSync(
+        join(activeStorage, "onnxruntime", ONNX_RUNTIME_VERSION, getOnnxLibraryName()),
+        "utf8",
+      ),
+    ).toBe("managed runtime fixture");
+    expect(readFileSync(library, "utf8")).toBe("system runtime fixture");
+  });
+
+  test("keeps standalone healthy when the system runtime is compatible", async () => {
+    writeUserConfig({ $schema: AFT_SCHEMA_URL, subc: { connection_file: "  " } });
+    const projectConfig = resolveCortexKitProjectConfigPath(process.cwd());
+    const connection = join(sandbox, "connection.json");
+    writeFileSync(connection, "{}");
+    mkdirSync(dirname(projectConfig), { recursive: true });
+    writeFileSync(projectConfig, JSON.stringify({ subc: { connection_file: connection } }));
+    const { report } = await systemOnlyReport();
+    const { code, text } = await plainDoctor(report);
+    expect(code).toBe(0);
+    expect(text).toContain("system: 1.29.0");
+    expect(text).toContain("Everything looks good.");
+    expect(findOnnxFixCandidates(report)).toEqual([]);
+  });
+
+  test("names the launch override instead of offering a download where there is no pin", async () => {
+    configureSubc();
+    const { report, harness, library } = await systemOnlyReport();
+    harness.onnxRuntime.autoDownloadable = false;
+    expect(collectDiagnosticIssues(report)).toContainEqual(
+      expect.objectContaining({
+        code: "onnx_missing",
+        remediation: `Set ORT_DYLIB_PATH to ${library} in AFT's launch environment, then restart AFT.`,
+      }),
+    );
+    expect(findOnnxFixCandidates(report)).toEqual([]);
   });
 });
 

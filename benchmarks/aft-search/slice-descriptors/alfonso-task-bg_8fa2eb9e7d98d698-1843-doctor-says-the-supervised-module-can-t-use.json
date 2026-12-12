@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["packages/aft-cli/src/__tests__/upgrade-drill.test.ts"],
+  "note": "Reports and repairs a missing AFT-managed ONNX Runtime when using CortexKit; search routing, scoring, and ranking are unchanged."
+}
