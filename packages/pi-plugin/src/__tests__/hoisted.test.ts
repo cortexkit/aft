@@ -1134,6 +1134,65 @@ describe("file: URL path arguments", () => {
 });
 
 describe("GitHub resource mutation permissions", () => {
+  test.each([true, false])("hashline comment edit honors confirmation (%s)", async (approve) => {
+    const root = await tempRoot();
+    const { api, tools } = makeMockApi();
+    const address = "pr://owner/repo/7/comments/1";
+    const patch = `[${address}#ABCD]\nPUT 1:\n+after`;
+    const body = "after\nsecond line";
+    const sequence: string[] = [];
+    const { bridge, calls } = makeMockBridge((command) => {
+      if (command === "hashline_preflight") {
+        sequence.push("preflight");
+        return { success: true, affected_paths: [address], mv_destinations: [] };
+      }
+      expect(command).toBe("edit");
+      if (calls.at(-1)?.params.preview === true) {
+        sequence.push("preview");
+        return { success: true, preview_diff: body, text: "preview" };
+      }
+      sequence.push("apply");
+      return { success: true, text: "Comment edited." };
+    });
+    registerHoistedTools(
+      api,
+      makePluginContext(bridge, {
+        config: { edit_mode: "hashline", github: { read: true, write: true } },
+        hashlineEffective: true,
+      }),
+      {
+        hoistRead: false,
+        hoistWrite: false,
+        hoistEdit: true,
+        hoistGrep: false,
+        restrictToProjectRoot: true,
+      },
+    );
+    const extCtx = {
+      ...makeExtContext(root, "comment-session"),
+      hasUI: true,
+      ui: {
+        confirm: async (title: string, preview: string) => {
+          expect(title).toBe("Edit GitHub comment?");
+          expect(preview).toBe(body);
+          sequence.push("confirm");
+          return approve;
+        },
+      },
+    } as ReturnType<typeof makeExtContext>;
+
+    const edit = executeTool(tools.get("edit")!, { patch }, extCtx);
+    if (approve) {
+      await edit;
+    } else {
+      await expect(edit).rejects.toThrow("GitHub comment was not edited.");
+    }
+    expect(sequence).toEqual(["preflight", "preview", "confirm", ...(approve ? ["apply"] : [])]);
+    expect(calls.map((call) => call.params.session_id)).toEqual(
+      Array(approve ? 3 : 2).fill("comment-session"),
+    );
+  });
+
   test("write shows the exact body before publishing and denial sends nothing", async () => {
     const { api, tools } = makeMockApi();
     const { bridge, calls } = makeMockBridge(() => ({ success: true, text: "published" }));
