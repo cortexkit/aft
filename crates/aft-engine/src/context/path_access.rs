@@ -9,6 +9,105 @@ use crate::policy_path::{
 };
 use crate::protocol::Response;
 
+use super::{AppContext, ReadPathPurpose};
+
+impl AppContext {
+    /// Validate a read path. Saved tool results, registered bash output and a task's
+    /// recorded scratch directory may live outside the project root; their owning
+    /// session may read them without an additional permission request. Mutating
+    /// tools use [`Self::validate_path`] or [`Self::validate_write_location`]
+    /// and never receive this exception.
+    pub fn validate_read_path(
+        &self,
+        req_id: &str,
+        session_id: &str,
+        path: &Path,
+    ) -> Result<PathBuf, Response> {
+        self.validate_read_path_with_approval(req_id, session_id, path, ReadPathPurpose::File, true)
+    }
+
+    /// Apply the regular read policy to a discovered outline leaf, reusing its
+    /// resolved path for ownership lookups.
+    #[doc(hidden)]
+    pub fn validate_discovered_outline_path(
+        &self,
+        req_id: &str,
+        session_id: &str,
+        path: &Path,
+    ) -> Result<PathBuf, Response> {
+        self.validate_read_path_with_approval(
+            req_id,
+            session_id,
+            path,
+            ReadPathPurpose::OutlineFile,
+            true,
+        )
+    }
+
+    pub(super) fn validate_unrestricted_outline_path(
+        &self,
+        req_id: &str,
+        original: &Path,
+        rooted: PathBuf,
+        session: &str,
+    ) -> Result<PathBuf, Response> {
+        let resolution = checked_read_path(req_id, original, &rooted)?;
+        if resolution.canonical
+            && self
+                .bash_background
+                .is_session_owned_scratch_at_resolved_path(session, &resolution.target)
+        {
+            // Revalidate scratch from the caller's spelling. The regular read
+            // path returns a canonical path so readers can verify that the
+            // opened file stays inside scratch, even when the caller uses an alias.
+            return self.validate_path_with_artifact_session(
+                req_id,
+                original,
+                Some(session),
+                ReadPathPurpose::File,
+                true,
+            );
+        }
+        self.check_path_access(
+            req_id,
+            original,
+            &rooted,
+            Some(session),
+            ReadPathPurpose::OutlineFile,
+            false,
+            true,
+            Some(resolution),
+        )?;
+        Ok(rooted)
+    }
+
+    pub(super) fn owns_checked_read_artifact(
+        &self,
+        session: &str,
+        identity: &Path,
+        canonical_read: Option<&Path>,
+        purpose: ReadPathPurpose,
+    ) -> bool {
+        let registry = &self.bash_background;
+        (if matches!(purpose, ReadPathPurpose::OutlineFile) {
+            canonical_read.is_some_and(|resolved| {
+                (registry.is_session_owned_artifact_at_resolved_path(session, resolved)
+                    || registry.is_session_owned_scratch_at_resolved_path(session, resolved))
+                    && still_resolves_to(identity, resolved)
+            })
+        } else {
+            registry.is_session_owned_artifact_path(session, identity)
+                || registry.is_session_owned_scratch_path(session, identity)
+        }) || registry.is_readable_task_path(session, identity)
+    }
+}
+
+// Recheck positive ownership matches. A replacement link must not inherit
+// permission to read the artifact or scratch entry that used to be there.
+fn still_resolves_to(path: &Path, resolved: &Path) -> bool {
+    std::fs::canonicalize(path).is_ok_and(|current| current == resolved)
+}
+
 const PROJECT_CONTROL_CODE: &str = "access_project_control";
 
 pub(super) fn refusal_reason(denial: &AccessDenial) -> &'static str {
@@ -173,6 +272,12 @@ fn resolve_restricted_inner(
     Ok((resolve_with_existing_ancestors(path), read_resolution))
 }
 
+pub(super) struct CheckedAccessPaths {
+    pub identity: PathBuf,
+    pub links: Vec<PathBuf>,
+    pub canonical_read: Option<PathBuf>,
+}
+
 pub(super) fn checked_access_paths(
     req_id: &str,
     original: &Path,
@@ -180,18 +285,23 @@ pub(super) fn checked_access_paths(
     preserve_final: bool,
     operation: AccessOperation,
     read_resolution: Option<ReadPathResolution>,
-) -> Result<(PathBuf, Vec<PathBuf>), Response> {
+) -> Result<CheckedAccessPaths, Response> {
     if operation == AccessOperation::Read {
         let resolution = match read_resolution {
             Some(resolution) => resolution,
             None => checked_read_path(req_id, original, resolved)?,
         };
-        return Ok((
-            crate::path_identity::normalize_path(&resolution.target),
-            resolution.links,
-        ));
+        return Ok(CheckedAccessPaths {
+            identity: crate::path_identity::normalize_path(&resolution.target),
+            links: resolution.links,
+            canonical_read: resolution.canonical.then_some(resolution.target),
+        });
     }
-    checked_identity(req_id, original, resolved, preserve_final).map(|path| (path, Vec::new()))
+    Ok(CheckedAccessPaths {
+        identity: checked_identity(req_id, original, resolved, preserve_final)?,
+        links: Vec::new(),
+        canonical_read: None,
+    })
 }
 
 fn checked_identity(
@@ -324,6 +434,11 @@ mod tests {
             ] {
                 let result = ctx.validate_read_path("read", "session", &path);
                 assert!(result.is_ok(), "{path:?}: {result:?}");
+                assert_eq!(
+                    ctx.validate_discovered_outline_path("read", "session", &path)
+                        .unwrap(),
+                    result.unwrap(),
+                );
             }
             for dir in ["src/secret", "src/linked_dir"] {
                 for name in ["present.rs", "absent.rs"] {
@@ -332,8 +447,43 @@ mod tests {
                         .validate_read_path("read", "session", &path)
                         .unwrap_err();
                     assert_eq!(denied.data["code"], "denied_floor", "{path:?}: {denied:?}");
+                    assert_eq!(
+                        ctx.validate_discovered_outline_path("read", "session", &path)
+                            .unwrap_err()
+                            .data,
+                        denied.data,
+                    );
                 }
             }
         }
+    }
+
+    #[test]
+    fn discovered_outline_leaf_is_denied_after_replacement_with_outside_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let leaf = root.join("leaf.rs");
+        let outside = dir.path().join("outside.rs");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(&leaf, "").unwrap();
+        std::fs::write(&outside, "").unwrap();
+        let ctx = super::AppContext::new(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root),
+                storage_dir: Some(dir.path().join("storage")),
+                restrict_to_project_root: true,
+                ..Default::default()
+            },
+        );
+        ctx.validate_discovered_outline_path("read", "session", &leaf)
+            .unwrap();
+
+        std::fs::remove_file(&leaf).unwrap();
+        symlink(&outside, &leaf).unwrap();
+        let denied = ctx
+            .validate_discovered_outline_path("read", "session", &leaf)
+            .unwrap_err();
+        assert_eq!(denied.data["code"], "path_outside_root", "{denied:?}");
     }
 }
