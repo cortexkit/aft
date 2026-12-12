@@ -280,9 +280,9 @@ async fn run(path: &std::path::Path, gate: &Gate, apply: Arc<Apply>) {
                 let subjects = Subjects::new(&names);
                 let mut state = client.connection_state();
                 let mut changes = client.connection_changes();
-                // Each pass reads over one connection. A pass that ends drops
-                // its `Session`, so saved programs wait for a fresh drain on
-                // the next connection.
+                // Each pass runs one reader session. When the connection
+                // changes, the pass ends and drops its `Session`, so saved
+                // programs wait until the next pass drains the revokes again.
                 loop {
                     let session = read(&client, &subjects, gate, &apply);
                     if until_connection_lost(&mut state, &mut changes, session).await
@@ -306,23 +306,28 @@ async fn run(path: &std::path::Path, gate: &Gate, apply: Arc<Apply>) {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Lost {
-    /// The client is reconnecting, or installed a replacement connection.
+    /// The pass ended but this client may connect again: it is reconnecting,
+    /// it installed a replacement connection, or the session itself ended.
     Changed,
-    /// The client stopped maintaining its connection for good.
+    /// This client's connection watches closed, so `run` connects a new client.
     Stopped,
 }
 
-/// Runs `session` until the connection it reads over is lost. While the client
-/// reconnects, a pending pull neither returns nor fails, so the session would
-/// otherwise outlive the outage and keep saved programs usable. Any change of
-/// the connection state ends it: the client reports only real changes, and a
-/// return to `Connected` means an outage happened since the last look.
+/// Runs `session` until the connection it reads over changes, or until the
+/// session ends on its own. While the client reconnects, a pending pull neither
+/// returns nor fails, so the session would otherwise outlive the outage and
+/// keep saved programs usable. Any state change seen while the session runs
+/// ends it: the client reports only real changes, so even a change back to
+/// `Connected` means an outage happened meanwhile. A new replacement
+/// connection ends it too. Returns at once, without polling `session`, if the
+/// client is not connected.
 async fn until_connection_lost(
     state: &mut watch::Receiver<ConnectionState>,
     changes: &mut watch::Receiver<u64>,
     session: impl Future<Output = ()>,
 ) -> Lost {
-    // Changes before this point happened before the session started.
+    // `session` is lazy and has not been polled yet, so changes up to here
+    // happened before it could drain anything.
     changes.borrow_and_update();
     if *state.borrow_and_update() != ConnectionState::Connected {
         return Lost::Changed;

@@ -243,19 +243,21 @@ async fn a_bus_outage_or_replaced_connection_withholds_programs_until_a_fresh_dr
     let (changes_tx, mut changes) = watch::channel(0_u64);
     let drained = Notify::new();
 
-    let lost = until_connection_lost(
-        &mut state,
-        &mut changes,
-        drained_session(&gate, &bus, &drained),
-    );
-    tokio::pin!(lost);
-    tokio::select! {
-        _ = &mut lost => panic!("the connection is still up"),
-        _ = drained.notified() => {},
+    {
+        let lost = until_connection_lost(
+            &mut state,
+            &mut changes,
+            drained_session(&gate, &bus, &drained),
+        );
+        tokio::pin!(lost);
+        tokio::select! {
+            _ = &mut lost => panic!("the connection is still up"),
+            _ = drained.notified() => {},
+        }
+        assert!(gate.programs_ready());
+        state_tx.send_replace(ConnectionState::Reconnecting { since_unix_ms: 1 });
+        assert_eq!(lost.await, Lost::Changed);
     }
-    assert!(gate.programs_ready());
-    state_tx.send_replace(ConnectionState::Reconnecting { since_unix_ms: 1 });
-    assert_eq!(lost.await, Lost::Changed);
     assert!(
         !gate.programs_ready(),
         "a reconnecting bus cannot deliver revokes"
@@ -272,20 +274,23 @@ async fn a_bus_outage_or_replaced_connection_withholds_programs_until_a_fresh_dr
     assert!(!gate.programs_ready());
 
     state_tx.send_replace(ConnectionState::Connected);
-    let lost = until_connection_lost(
-        &mut state,
-        &mut changes,
-        drained_session(&gate, &bus, &drained),
-    );
-    tokio::pin!(lost);
-    tokio::select! {
-        _ = &mut lost => panic!("the connection is still up"),
-        _ = drained.notified() => {},
+    {
+        let lost = until_connection_lost(
+            &mut state,
+            &mut changes,
+            drained_session(&gate, &bus, &drained),
+        );
+        tokio::pin!(lost);
+        tokio::select! {
+            _ = &mut lost => panic!("the connection is still up"),
+            _ = drained.notified() => {},
+        }
+        assert!(gate.programs_ready());
+        // A replacement connection without an observed outage also needs a
+        // fresh drain.
+        changes_tx.send_replace(1);
+        assert_eq!(lost.await, Lost::Changed);
     }
-    assert!(gate.programs_ready());
-    // A replacement connection without an observed outage also needs a drain.
-    changes_tx.send_replace(1);
-    assert_eq!(lost.await, Lost::Changed);
     assert!(!gate.programs_ready());
 
     drop(changes_tx);
@@ -295,6 +300,6 @@ async fn a_bus_outage_or_replaced_connection_withholds_programs_until_a_fresh_dr
         drained_session(&gate, &bus, &drained),
     )
     .await;
-    assert_eq!(lost, Lost::Stopped, "maintenance stopped for good");
+    assert_eq!(lost, Lost::Stopped, "this client's connection watch closed");
     assert!(!gate.programs_ready());
 }
