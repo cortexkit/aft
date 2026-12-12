@@ -19,6 +19,40 @@ const SIZE_CUT_NOTE: &str =
 /// Directory listings, binary files, media and failed reads are left as they
 /// are, and so is any read whose file cannot be read again.
 pub(super) fn attach(req: &RawRequest, path: &Path, response: &mut Response) {
+    attach_with(req, response, |start, last_requested, count_all| {
+        let mut reader = crate::bounded_io::reader(path, None)?;
+        select_lines(
+            |buffer| reader.chunk(buffer, CHUNK_BYTES),
+            start,
+            last_requested,
+            count_all,
+        )
+    });
+}
+
+/// [`attach`] for a read answered from bytes already in memory, such as a
+/// task's output file.
+pub(super) fn attach_bytes(req: &RawRequest, bytes: &[u8], response: &mut Response) {
+    attach_with(req, response, |start, last_requested, count_all| {
+        let mut chunks = bytes.chunks(CHUNK_BYTES);
+        select_lines(
+            |mut buffer| {
+                buffer.clear();
+                buffer.extend_from_slice(chunks.next().unwrap_or_default());
+                Ok(buffer)
+            },
+            start,
+            last_requested,
+            count_all,
+        )
+    });
+}
+
+fn attach_with(
+    req: &RawRequest,
+    response: &mut Response,
+    select: impl FnOnce(usize, usize, bool) -> std::io::Result<Selection>,
+) {
     if req.params.get("raw_text").and_then(Value::as_bool) != Some(true)
         || req.params.get("_hashline_bash_read_kind").is_some()
         || !response.success
@@ -49,7 +83,7 @@ pub(super) fn attach(req: &RawRequest, path: &Path, response: &mut Response) {
             .saturating_add(window.limit as usize)
             .saturating_sub(1)
     });
-    let Ok(selection) = select_lines(path, start, last_requested, known_total.is_none()) else {
+    let Ok(selection) = select(start, last_requested, known_total.is_none()) else {
         return;
     };
     let text = render(
@@ -75,16 +109,16 @@ struct Selection {
     total_lines: Option<usize>,
 }
 
-/// Read whole lines `start..=last_requested` within the byte budget. When
-/// `count_all` is set, keep counting lines to the end of the file after the
-/// selection stops, so the continuation note can name the file's length.
+/// Read whole lines `start..=last_requested` within the byte budget from the
+/// chunks `next_chunk` returns (an empty chunk ends the input). When
+/// `count_all` is set, keep counting lines to the end after the selection
+/// stops, so the continuation note can name the file's length.
 fn select_lines(
-    path: &Path,
+    mut next_chunk: impl FnMut(Vec<u8>) -> std::io::Result<Vec<u8>>,
     start: usize,
     last_requested: usize,
     count_all: bool,
 ) -> std::io::Result<Selection> {
-    let mut reader = crate::bounded_io::reader(path, None)?;
     let mut selection = Selection {
         bytes: Vec::new(),
         last_line: start.saturating_sub(1),
@@ -98,7 +132,7 @@ fn select_lines(
     let mut collecting = true;
     let mut buffer = Vec::new();
     loop {
-        buffer = reader.chunk(buffer, CHUNK_BYTES)?;
+        buffer = next_chunk(buffer)?;
         if buffer.is_empty() {
             break;
         }
@@ -310,6 +344,25 @@ mod tests {
         req.params.as_object_mut().unwrap().remove("raw_text");
         let response = super::super::handle_read(&req, &ctx);
         assert!(response.data.get("raw_text").is_none());
+    }
+
+    #[test]
+    fn raw_text_from_bytes_in_memory_matches_the_file_reader() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("lines.txt");
+        let body = format!("{}\nshort\n", "w".repeat(3_000));
+        std::fs::write(&file, &body).unwrap();
+        let req = request(serde_json::json!({"start_line": 1, "end_line": 2}));
+        let mut from_bytes = Response::success(
+            "raw",
+            serde_json::json!({"content": "1: w\n", "total_lines": 2}),
+        );
+        attach_bytes(&req, body.as_bytes(), &mut from_bytes);
+        assert_eq!(from_bytes.data["raw_text"], body.as_str());
+        assert_eq!(
+            rendered(&file, serde_json::json!({"start_line": 1, "end_line": 2})).unwrap(),
+            body
+        );
     }
 
     #[test]

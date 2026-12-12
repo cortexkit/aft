@@ -83,12 +83,16 @@ fn long_structured_output_keeps_head_and_tail_and_names_a_readable_full_file() {
     let read = aft.send(
         &serde_json::json!({
             "id": "read-full",
-            "method": "read",
-            "params": {"file": path, "start_line": 2, "end_line": 2}
+            "command": "read",
+            "file": path,
+            "start_line": 2,
+            "end_line": 2,
+            "raw_text": true,
         })
         .to_string(),
     );
     assert_eq!(read["success"], true, "{read:?}");
+    assert_eq!(read["raw_text"], "END_OF_STDERR", "{read:?}");
 
     assert!(aft.shutdown().success());
 }

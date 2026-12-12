@@ -1170,7 +1170,7 @@ fn handle_registered_artifact_read(req: &RawRequest, bytes: Vec<u8>) -> Response
         (!missing_lines).then_some(lines_read),
     );
     let truncated = missing_lines || !clipped_lines.is_empty();
-    Response::success(
+    let mut response = Response::success(
         &req.id,
         serde_json::json!({
             "content": output,
@@ -1183,7 +1183,9 @@ fn handle_registered_artifact_read(req: &RawRequest, bytes: Vec<u8>) -> Response
             "read_output_tail": read_output_tail,
             "byte_size": byte_size,
         }),
-    )
+    );
+    raw_text::attach_bytes(req, content.as_bytes(), &mut response);
+    response
 }
 
 pub(crate) fn is_github_read_target(file: &str) -> bool {
