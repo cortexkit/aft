@@ -123,9 +123,41 @@ impl ProgramPolicy {
             if !entry.is_absolute() {
                 return Err(NotProvable::RelativePathEntry);
             }
-            Chain::new(self, Walk::Folder)
-                .walk(&entry, &mut PathBuf::new())
+            let mut chain = Chain::new(self, Walk::Folder);
+            let mut folder = PathBuf::new();
+            chain
+                .walk(&entry, &mut folder)
                 .map_err(NotProvable::ProgramPolicy)?;
+            if !chain.missing {
+                self.check_folder_links(&folder)
+                    .map_err(NotProvable::ProgramPolicy)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A program found by name in a PATH folder runs outside the sandbox, so
+    /// no symlink there may lead into the write bounds (`npm link` puts one in
+    /// a global bin folder that points into a project). Only symlinks are
+    /// followed, each target walked like a PATH folder. A folder with more
+    /// entries than the scan allows is refused rather than partly checked.
+    fn check_folder_links(&self, folder: &Path) -> Result<(), ProgramRefusal> {
+        const ENTRY_LIMIT: usize = 10_000;
+        let refused = |_| ProgramRefusal::AgentWritable;
+        // Bash skips a PATH entry that is not a folder.
+        if !fs::metadata(folder).map_err(refused)?.is_dir() {
+            return Ok(());
+        }
+        for (index, entry) in fs::read_dir(folder).map_err(refused)?.enumerate() {
+            if index >= ENTRY_LIMIT {
+                return Err(ProgramRefusal::AgentWritable);
+            }
+            let entry = entry.map_err(refused)?;
+            if !entry.file_type().map_err(refused)?.is_symlink() {
+                continue;
+            }
+            let target = fs::read_link(entry.path()).map_err(refused)?;
+            Chain::new(self, Walk::Folder).walk(&target, &mut folder.to_path_buf())?;
         }
         Ok(())
     }

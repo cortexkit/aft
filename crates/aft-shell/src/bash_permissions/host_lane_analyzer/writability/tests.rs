@@ -160,3 +160,42 @@ fn case_insensitive_volume_matches_an_alternate_bound_spelling() {
     let strict = policy(false, vec![root.join("wRITABLErOOT")], vec![]);
     assert_eq!(check(&strict, &tool), Err(ProgramRefusal::AgentWritable));
 }
+
+#[test]
+fn refuses_a_path_folder_holding_a_symlink_into_the_write_bounds() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let project = root.join("project");
+    let bin = root.join("bin");
+    for folder in [&project, &bin] {
+        fs::create_dir(folder).unwrap();
+    }
+    program(&bin.join("tool"));
+    let elsewhere = program(&root.join("elsewhere"));
+    fs::write(project.join("cli.js"), "").unwrap();
+    let strict = policy(false, vec![project.clone()], vec![]);
+    let search = || strict.check_search_path(bin.as_os_str());
+    let refused = Err(NotProvable::ProgramPolicy(ProgramRefusal::AgentWritable));
+    assert_eq!(search(), Ok(()));
+    symlink(&elsewhere, bin.join("linked-elsewhere")).unwrap();
+    assert_eq!(search(), Ok(()), "a link outside the bounds is fine");
+    // `npm link` style: a global bin entry that points into a project, by
+    // absolute and by relative target, and one whose target is not there yet.
+    for target in [
+        project.join("cli.js"),
+        PathBuf::from("../project/cli.js"),
+        project.join("not-yet-created"),
+    ] {
+        symlink(&target, bin.join("mytool")).unwrap();
+        assert_eq!(search(), refused, "{target:?}");
+        fs::remove_file(bin.join("mytool")).unwrap();
+    }
+    assert_eq!(search(), Ok(()));
+    // A folder too large to scan is refused, not partly checked.
+    let large = root.join("large");
+    fs::create_dir(&large).unwrap();
+    for index in 0..10_001 {
+        fs::write(large.join(index.to_string()), "").unwrap();
+    }
+    assert_eq!(strict.check_search_path(large.as_os_str()), refused);
+}
