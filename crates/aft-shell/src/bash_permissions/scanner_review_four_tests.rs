@@ -264,3 +264,45 @@ fn writers_report_outputs_next_to_operands_and_in_skipped_options() {
     ];
     assert_rows(&inside, &scan, reads_inside);
 }
+
+/// Lines that asked more than they needed to: awk printing to its own
+/// standard error or output, `@include` and `@load` text that isn't a
+/// directive at a statement's start, and ssh-keygen's export and import,
+/// which only print.
+#[test]
+fn awk_own_output_and_directive_lookalikes_ask_nothing_more() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let inside = [
+        ("stderr", "awk '{ print $1 > \"/dev/stderr\" }' f"),
+        (
+            "stdout",
+            "awk '{ printf \"%s\\n\", $1 >> \"/dev/stdout\"; next }' f",
+        ),
+        ("include-regex", "awk '/@include/ {print}' f"),
+        ("load-regex", "awk '/@loadbalancer/' f"),
+        ("load-string", "awk '{ s = \"@load x\" }' f"),
+        (
+            "include-comment",
+            "awk '{print} # @include \"inplace\"' /usr/x",
+        ),
+        ("ssh-keygen-export", "ssh-keygen -e -f /usr/x.pub"),
+        ("ssh-keygen-import", "ssh-keygen -i -f /usr/x.pub"),
+    ];
+    assert_rows(&inside, &scan, reads_inside);
+    let rows = [
+        ("other-device", "awk '{ print > \"/dev/stderr2\" }' f"),
+        ("joined", "awk '{ print > \"/dev/stderr\" x }' f"),
+        ("load-after-rule", "gawk 'BEGIN{}\n@load \"filefuncs\"' f"),
+    ];
+    assert_rows(&rows, &scan, unknown_cwd);
+    // The awk's own standard error reopens the file a `2<` redirect opened.
+    assert_rows(
+        &[(
+            "stderr-input",
+            "awk '{ print > \"/dev/stderr\" }' f 2< /usr/x",
+        )],
+        &scan,
+        writes_usr,
+    );
+}

@@ -172,11 +172,11 @@ fn cluster<'w>(letters: &'w str, values: &str) -> (&'w str, bool) {
 /// and `-Y sign` writes `NAME.sig` next to each; the other `-Y` modes
 /// verify. A KRL (`-k`) is written to FILE. The modes that only print
 /// (fingerprints, the public key, a digest, a certificate, a known_hosts
-/// search, a key revocation list query, keys from a token) leave FILE
-/// alone.
+/// search, a key revocation list query, keys from a token, a key exported
+/// to or imported from another format) leave FILE alone.
 fn ssh_keygen(words: &[&str]) -> Vec<FolderWord> {
     const VALUES: &str = "abCDEFfIJjKMmNnOPrRsStVwWYZz";
-    const PRINTS: &str = "lyBLFQD";
+    const PRINTS: &str = "lyBLFQDei";
     let mut letters = String::new();
     // The `-Y` mode, `None` inside when it has an expansion.
     let mut mode: Option<Option<String>> = None;

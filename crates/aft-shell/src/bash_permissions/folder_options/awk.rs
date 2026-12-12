@@ -226,10 +226,7 @@ fn program_effect(value: &Value) -> Effect {
 /// a regular expression (where a wrong guess about the `/` would start a
 /// string that hides a redirect), or a bracket closed without its opener.
 fn text_effect(text: &str) -> Effect {
-    let effect = include_effect(text);
-    if effect == Effect::Unknown {
-        return effect;
-    }
+    let mut effect = Effect::Reads;
     let bytes = text.as_bytes();
     let mut at = 0;
     // The brackets open around the current token, each with whether it is
@@ -241,6 +238,9 @@ fn text_effect(text: &str) -> Effect {
     let mut operand = true;
     // The previous token was `if`, `while` or `for`.
     let mut header = false;
+    // The current token starts a statement, where gawk reads `@include`
+    // and `@load`.
+    let mut start = true;
     // The last byte that wasn't a blank or in a comment. After a comma, an
     // operator or an open bracket, awk reads a newline as a blank.
     let mut last = b';';
@@ -264,6 +264,7 @@ fn text_effect(text: &str) -> Effect {
             _ => {}
         }
         let after_keyword = std::mem::take(&mut header);
+        let at_start = std::mem::take(&mut start);
         match byte {
             b'"' => {
                 let Some(end) = skip_quoted(bytes, at) else {
@@ -279,10 +280,11 @@ fn text_effect(text: &str) -> Effect {
                 at = end;
                 operand = false;
             }
-            b'\n' if continues(last) => {}
+            b'\n' if continues(last) => start = at_start,
             b'\n' | b';' | b'{' | b'}' => {
                 print = None;
                 operand = true;
+                start = true;
             }
             b'(' | b'[' => {
                 open.push((byte, byte == b'(' && after_keyword));
@@ -304,8 +306,26 @@ fn text_effect(text: &str) -> Effect {
             // gawk's indirect call `@name(…)` calls the function whose name
             // the variable holds, built-ins such as `system` included.
             b'@' if indirect_call(&text[at..]) => return Effect::Unknown,
-            // Inside `print`, an unbracketed `>` or `>>` is a redirect.
-            b'>' if next != Some(b'=') && print == Some(open.len()) => return Effect::Unknown,
+            b'@' if at_start => {
+                effect = effect.max(directive_effect(&text[at..]));
+                if effect == Effect::Unknown {
+                    return effect;
+                }
+                operand = true;
+            }
+            // Inside `print`, an unbracketed `>` or `>>` is a redirect. Only
+            // `"/dev/stderr"` and `"/dev/stdout"` as the whole target write
+            // the awk's own output; an input redirect on those descriptors
+            // counts as written through the alias (see `descriptor_aliases`).
+            b'>' if next != Some(b'=') && print == Some(open.len()) => {
+                let Some(end) = own_output(bytes, at) else {
+                    return Effect::Unknown;
+                };
+                at = end;
+                operand = false;
+                last = b'"';
+                continue;
+            }
             byte if byte.is_ascii_alphabetic() || byte == b'_' => {
                 let start = at - 1;
                 while bytes
@@ -394,30 +414,53 @@ fn calls(mut rest: &str) -> bool {
     }
 }
 
-/// gawk's `@include "FILE"` and `@load "EXT"` directives: the in-place
-/// library turns on in-place editing, anything else is code the scan can't
-/// see.
-fn include_effect(text: &str) -> Effect {
-    let mut effect = Effect::Reads;
-    for (at, _) in text.match_indices('@') {
-        let rest = &text[at + 1..];
-        if rest.starts_with("load") {
-            return Effect::Unknown;
-        }
-        let Some(directive) = rest.strip_prefix("include") else {
-            continue;
-        };
-        let name = directive
-            .trim_start_matches([' ', '\t'])
-            .strip_prefix('"')
-            .and_then(|name| name.split_once('"'))
-            .map(|(name, _)| name);
-        match name {
-            Some(name) if names_inplace(name) => effect = effect.max(Effect::InPlace),
-            _ => return Effect::Unknown,
-        }
+/// What the gawk directive in `rest` (the text after an `@` that starts a
+/// statement) does: `@include "inplace"` turns on in-place editing, any
+/// other `@include` or `@load` is code the scan can't see, and anything
+/// else (`@namespace`, a typed regular expression `@/…/`) only reads.
+fn directive_effect(rest: &str) -> Effect {
+    if rest.starts_with("load") {
+        return Effect::Unknown;
     }
-    effect
+    let Some(directive) = rest.strip_prefix("include") else {
+        return Effect::Reads;
+    };
+    let name = directive
+        .trim_start_matches([' ', '\t'])
+        .strip_prefix('"')
+        .and_then(|name| name.split_once('"'))
+        .map(|(name, _)| name);
+    match name {
+        Some(name) if names_inplace(name) => Effect::InPlace,
+        _ => Effect::Unknown,
+    }
+}
+
+/// The index just after the target of the `print` redirect whose `>` is
+/// before `at`, when that target is only `"/dev/stderr"` or
+/// `"/dev/stdout"`, the awk's own output; `None` for any other target.
+fn own_output(bytes: &[u8], mut at: usize) -> Option<usize> {
+    if bytes.get(at) == Some(&b'>') {
+        at += 1;
+    }
+    while matches!(bytes.get(at), Some(b' ' | b'\t')) {
+        at += 1;
+    }
+    let start = at;
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let end = skip_quoted(bytes, start + 1)?;
+    if !matches!(&bytes[start..end], b"\"/dev/stderr\"" | b"\"/dev/stdout\"") {
+        return None;
+    }
+    // Anything after the string but the statement's end (`"/dev/stderr" x`)
+    // would join it to the name.
+    let mut after = end;
+    while matches!(bytes.get(after), Some(b' ' | b'\t' | b'\r')) {
+        after += 1;
+    }
+    matches!(bytes.get(after), None | Some(b';' | b'}' | b'\n' | b'#')).then_some(end)
 }
 
 /// The index just after the string that starts before `at`, skipping
