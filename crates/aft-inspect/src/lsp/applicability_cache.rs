@@ -226,6 +226,7 @@ struct Dependencies {
     paths: HashMap<PathBuf, PathState>,
     inputs: HashSet<PathBuf>,
     input_identities: HashSet<(u64, u64)>,
+    unloaded_systemverilog_grammar: bool,
 }
 
 thread_local! {
@@ -273,6 +274,27 @@ pub(super) fn observe_path(path: &Path) {
             }
         }
     });
+}
+
+/// A grammar may finish loading after its artifact has already been published.
+/// The artifact's filesystem metadata alone cannot detect that transition.
+#[cfg(feature = "wasm-grammars")]
+pub(super) fn observe_unloaded_systemverilog_grammar() {
+    DEPENDENCIES.with_borrow_mut(|capture| {
+        if let Some(capture) = capture {
+            capture.unloaded_systemverilog_grammar = true;
+        }
+    });
+}
+
+fn grammar_unchanged(unloaded_systemverilog_grammar: bool) -> bool {
+    #[cfg(feature = "wasm-grammars")]
+    if unloaded_systemverilog_grammar {
+        return aft_parse::grammar::registry("systemverilog")
+            .is_none_or(|registry| registry.status_snapshot().is_some());
+    }
+    let _ = unloaded_systemverilog_grammar;
+    true
 }
 
 pub(super) fn capture_id() -> Option<u64> {
@@ -326,6 +348,7 @@ impl Capture {
             paths: HashMap::new(),
             inputs: HashSet::new(),
             input_identities: HashSet::new(),
+            unloaded_systemverilog_grammar: false,
         })))
     }
 
@@ -335,6 +358,7 @@ impl Capture {
         HashMap<PathBuf, PathState>,
         HashSet<PathBuf>,
         HashSet<(u64, u64)>,
+        bool,
     ) {
         DEPENDENCIES.with_borrow_mut(|capture| {
             let capture = capture.as_mut().expect("active capture");
@@ -342,6 +366,7 @@ impl Capture {
                 std::mem::take(&mut capture.paths),
                 std::mem::take(&mut capture.inputs),
                 std::mem::take(&mut capture.input_identities),
+                capture.unloaded_systemverilog_grammar,
             )
         })
     }
@@ -378,6 +403,7 @@ struct State {
     dependencies: HashMap<PathBuf, PathState>,
     inputs: HashSet<PathBuf>,
     input_identities: HashSet<(u64, u64)>,
+    unloaded_systemverilog_grammar: bool,
     marker_names: HashSet<String>,
     cause: Option<InvalidationCause>,
     // Only a positively matched selection input is named. Topology batches
@@ -772,7 +798,8 @@ impl ApplicabilityCache {
             drop(check);
             absorbed.push((added, capture.finish()));
         }
-        for (basis, (added, (dependencies, inputs, input_identities))) in bases.iter().zip(absorbed)
+        for (basis, (added, (dependencies, inputs, input_identities, unloaded_grammar))) in
+            bases.iter().zip(absorbed)
         {
             let new_dirs: Vec<_> = input_directories(&basis.root, &inputs)
                 .into_iter()
@@ -792,6 +819,7 @@ impl ApplicabilityCache {
                 }
                 state.inputs.extend(inputs);
                 state.input_identities.extend(input_identities);
+                state.unloaded_systemverilog_grammar |= unloaded_grammar;
             }
         }
         true
@@ -908,7 +936,8 @@ impl ApplicabilityCache {
             }
             if let Some(result) = &state.result {
                 let start = Instant::now();
-                let valid = unchanged(&state.dependencies);
+                let valid = unchanged(&state.dependencies)
+                    && grammar_unchanged(state.unloaded_systemverilog_grammar);
                 {
                     let mut by_root = self.metrics.lock();
                     let metrics = &mut by_root.entry(root.into()).or_default().counters;
@@ -1016,7 +1045,7 @@ impl ApplicabilityCache {
                 };
                 let result = scan();
                 let elapsed = start.elapsed();
-                let (dependencies, inputs, input_identities) = capture.finish();
+                let (dependencies, inputs, input_identities, unloaded_grammar) = capture.finish();
                 {
                     let mut by_root = self.metrics.lock();
                     let metrics = &mut by_root.entry(root.into()).or_default().counters;
@@ -1086,7 +1115,10 @@ impl ApplicabilityCache {
                 } else if let Ok(walk) = &result {
                     state.incomplete = None;
                     // Only unchanged complete scans become applicability snapshots.
-                    if state.generation == generation && unchanged(&dependencies) {
+                    if state.generation == generation
+                        && unchanged(&dependencies)
+                        && grammar_unchanged(unloaded_grammar)
+                    {
                         state.input_dirs = input_dirs;
                         state.config = Some(Arc::new(config.clone()));
                         state.absorbed_entries = 0;
@@ -1094,6 +1126,7 @@ impl ApplicabilityCache {
                         state.dependencies = dependencies;
                         state.inputs = inputs;
                         state.input_identities = input_identities;
+                        state.unloaded_systemverilog_grammar = unloaded_grammar;
                     }
                 }
                 if result.is_ok() && state.generation != generation {

@@ -94,6 +94,67 @@ fn measured<T>(f: impl FnOnce() -> T) -> (T, Vec<PathBuf>, Duration) {
     (result, calls, elapsed)
 }
 
+#[cfg(feature = "wasm-grammars")]
+#[test]
+#[ignore = "requires AFT_TEST_SYSTEMVERILOG_WASM pointing to the built or published artifact"]
+fn slang_server_discovers_confirmed_verilog_after_the_grammar_is_stored() {
+    let artifact = std::env::var_os("AFT_TEST_SYSTEMVERILOG_WASM").unwrap();
+    let manifest = aft_parse::grammar::manifest("systemverilog").unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::path_identity::canonicalize_normalized(temp.path()).join("project");
+    let storage = root.with_file_name("storage");
+    std::fs::create_dir(&root).unwrap();
+    let files = [
+        ("proof.v", "Theorem t : True. Proof. exact I. Qed.\n", false),
+        ("defines.vh", "`define WIDTH 8\n", false),
+        ("rtl.v", "module rtl; endmodule\n", true),
+        ("header.vh", "package types; endpackage\n", true),
+    ];
+    for (name, source, _) in files {
+        std::fs::write(root.join(name), source).unwrap();
+    }
+    let config = Config {
+        storage_dir: Some(storage.clone()),
+        ..config(&root)
+    };
+    let cache = ApplicabilityCache::default();
+    let discover = || {
+        cache
+            .walk(
+                &root,
+                &config,
+                Instant::now() + Duration::from_secs(30),
+                || Ok(scan(&root, &config)),
+            )
+            .unwrap()
+    };
+    assert!(discover().candidates.is_empty());
+    assert!(discover().candidates.is_empty());
+    assert_eq!(cache.metrics(&root).full_walks, 1, "cache the initial miss");
+
+    let grammars = storage.join("grammars");
+    std::fs::create_dir_all(&grammars).unwrap();
+    std::fs::copy(artifact, grammars.join(format!("{}.wasm", manifest.sha256))).unwrap();
+    let walk = discover();
+    assert_eq!(walk.candidates.len(), 1, "{:?}", signature(&walk));
+    let candidate = &walk.candidates[0];
+    assert_eq!(candidate.key.kind, ServerKind::SlangServer);
+    assert_eq!(candidate.key.root, root);
+    assert!(
+        candidate.source_file == root.join("rtl.v")
+            || candidate.source_file == root.join("header.vh"),
+        "{:?}",
+        candidate.source_file
+    );
+    for (name, _, confirmed) in files {
+        assert_eq!(
+            !servers_for_file(&root.join(name), &config).is_empty(),
+            confirmed,
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn applicability_walk_plain_files_have_no_per_file_realpath() {
     let temp = tempfile::tempdir().unwrap();

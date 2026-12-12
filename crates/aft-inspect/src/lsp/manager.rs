@@ -39,8 +39,8 @@ use crate::lsp::pull_params::{
     AftWorkspaceDiagnosticRequest,
 };
 use crate::lsp::registry::{
-    is_config_file_path_with_custom, resolve_server_binary, servers_for_file, ServerDef,
-    ServerKind, TeardownMode,
+    is_config_file_path_with_custom, language_id_for_extension, resolve_server_binary,
+    servers_for_file, ServerDef, ServerKind, TeardownMode,
 };
 use crate::lsp::roots::ServerKey;
 use crate::lsp::typescript_project::{
@@ -7284,55 +7284,6 @@ pub fn language_id_for_path(path: &Path, source: Option<&str>) -> &'static str {
             .and_then(|ext| ext.to_str())
             .unwrap_or_default(),
     )
-}
-
-pub(crate) fn language_id_for_extension(ext: &str) -> &'static str {
-    match ext.to_ascii_lowercase().as_str() {
-        "ts" | "mts" | "cts" => "typescript",
-        "tsx" => "typescriptreact",
-        "js" | "mjs" | "cjs" => "javascript",
-        "jsx" => "javascriptreact",
-        "py" | "pyi" => "python",
-        "rs" => "rust",
-        "go" => "go",
-        "html" | "htm" => "html",
-        "md" | "markdown" | "mdx" | "mkd" | "mkdn" | "mdown" | "mdwn" | "qmd" | "rmd" => "markdown",
-        "vue" => "vue",
-        "svelte" => "svelte",
-        "astro" => "astro",
-        "sh" | "bash" | "zsh" => "shellscript",
-        "yaml" | "yml" => "yaml",
-        "clj" | "cljs" | "cljc" | "edn" => "clojure",
-        "dart" => "dart",
-        "ex" | "exs" => "elixir",
-        "fs" | "fsi" | "fsx" | "fsscript" => "fsharp",
-        "gleam" => "gleam",
-        "hs" | "lhs" => "haskell",
-        "java" => "java",
-        "jl" => "julia",
-        "nix" => "nix",
-        "ml" | "mli" => "ocaml",
-        "php" => "php",
-        "rb" | "rake" | "gemspec" | "ru" => "ruby",
-        "swift" => "swift",
-        "cs" | "csx" => "csharp",
-        "razor" | "cshtml" => "razor",
-        "c" => "c",
-        "cpp" | "cc" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "h++" => "cpp",
-        "lua" => "lua",
-        "zig" | "zon" => "zig",
-        "typ" | "typc" => "typst",
-        "kt" | "kts" => "kotlin",
-        "tex" => "latex",
-        "bib" => "bibtex",
-        "tf" => "terraform",
-        "tfvars" => "terraform-vars",
-        "prisma" => "prisma",
-        "json" => "json",
-        "jsonc" => "jsonc",
-        "dockerfile" => "dockerfile",
-        _ => "plaintext",
-    }
 }
 
 fn log_did_open_sent(key: &ServerKey, file: &Path, language_id: &str, version: i32) {

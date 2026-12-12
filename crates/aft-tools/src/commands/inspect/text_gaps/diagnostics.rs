@@ -26,6 +26,7 @@ pub(in super::super) fn language(id: &str) -> String {
         "zls" => "Zig",
         "tinymist" => "Typst",
         "kotlin-ls" => "Kotlin",
+        "slang-server" => "SystemVerilog",
         "texlab" => "LaTeX",
         "terraform-ls" => "Terraform",
         "" => "Diagnostics",
