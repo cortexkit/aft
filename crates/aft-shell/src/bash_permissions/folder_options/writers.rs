@@ -886,50 +886,105 @@ fn gpg(words: &[&str]) -> Vec<FolderWord> {
         .collect()
 }
 
-/// `sips --out FILE` (or `-o FILE`) writes FILE. Without it, an option that
-/// changes the image (resampling, rotating, setting a property) edits each
-/// operand in place, and some options write a file their value names, so
-/// any option outside the reading ones listed below (`-g`, `-1`, help,
-/// format listing, debug output) counts every word that isn't an option
-/// as written. Option values are short words, so this counts them rather
-/// than guessing which words are images.
 fn sips(words: &[&str]) -> Vec<FolderWord> {
-    const READS: &[&str] = &[
-        "-g",
-        "--getProperty",
-        "-1",
-        "--oneLine",
-        "-h",
-        "--help",
-        "-H",
-        "--helpProperties",
-        "--formats",
-        "--debug",
-    ];
-    let outputs = write_options(
-        &Spec {
-            short: "o",
-            long: &["out"],
-            ..Spec::default()
-        },
-        words,
-    );
-    if !outputs.is_empty() {
-        return outputs;
+    sips_outputs(words).unwrap_or_else(|| vec![FolderWord::Unknown])
+}
+
+/// `sips --out FILE` redirects edits from the operands to FILE. Extraction
+/// options name their own outputs. Other option values, including profiles
+/// and scripts, aren't output paths.
+fn sips_outputs(mut words: &[&str]) -> Option<Vec<FolderWord>> {
+    enum Effect {
+        Read,
+        Edit,
+        Out,
+        Extract,
     }
+    use Effect::*;
+
     let mut edits = false;
+    let mut has_out = false;
     let mut files = Vec::new();
-    for raw in words {
-        match decode_literal_word(raw) {
-            Some(word) if word.starts_with('-') && word != "-" => {
-                edits |= !READS.contains(&word.as_str());
+    let mut outputs = Vec::new();
+    while let Some((&raw, rest)) = words.split_first() {
+        words = rest;
+        let word = decode_literal_word(raw)?;
+        // The sips manual lists separate argument words, not getopt bundles
+        // or attached values. Even after an operand, sips still reads options.
+        let (arity, effect) = match word.as_str() {
+            "-1" | "--oneLine" | "--verify" | "--debug" | "-h" | "--help" | "-H"
+            | "--helpProperties" | "--man" | "-v" | "--version" | "--formats" => (0, Read),
+            "-g" | "--getProperty" => (1, Read),
+            "-i"
+            | "--addIcon"
+            | "--deleteColorManagementProperties"
+            | "--repair"
+            | "--optimizeColorForSharing" => (0, Edit),
+            "-d"
+            | "--deleteProperty"
+            | "--deleteTag"
+            | "-e"
+            | "--embedProfile"
+            | "-E"
+            | "--embedProfileIfNone"
+            | "-m"
+            | "--matchTo"
+            | "-r"
+            | "--rotate"
+            | "-f"
+            | "--flip"
+            | "--padColor"
+            | "-Z"
+            | "--resampleHeightWidthMax"
+            | "--resampleWidth"
+            | "--resampleHeight"
+            | "-j"
+            | "--js" => (1, Edit),
+            "-s"
+            | "--setProperty"
+            | "--copyTag"
+            | "--loadTag"
+            | "-M"
+            | "--matchToWithIntent"
+            | "-c"
+            | "--cropToHeightWidth"
+            | "--cropOffset"
+            | "-p"
+            | "--padToHeightWidth"
+            | "-z"
+            | "--resampleHeightWidth" => (2, Edit),
+            "-o" | "--out" => (1, Out),
+            "-x" | "--extractProfile" => (1, Extract),
+            "-X" | "--extractTag" => (2, Extract),
+            _ if word.starts_with('-') => return None,
+            _ => {
+                files.push(raw);
+                continue;
             }
-            _ => files.push(*raw),
+        };
+        let (values, rest) = words.split_at_checked(arity)?;
+        words = rest;
+        let mut last_value = None;
+        for &raw in values {
+            let value = decode_literal_word(raw)?;
+            // A missing value may leave another option in its place. Negative
+            // integers can be values (e.g. a rotation of -90), but -1 is a flag.
+            if value.starts_with('-') && (value == "-1" || value.parse::<i32>().is_err()) {
+                return None;
+            }
+            last_value = (!value.is_empty()).then_some(raw);
+        }
+        match effect {
+            Read => {}
+            Edit => edits = true,
+            Out | Extract => {
+                has_out |= matches!(effect, Out);
+                outputs.push(FolderWord::Raw(last_value?.to_owned()));
+            }
         }
     }
-    if edits {
-        raw_words(&files)
-    } else {
-        Vec::new()
+    if edits && !has_out {
+        outputs.extend(raw_words(&files));
     }
+    Some(outputs)
 }

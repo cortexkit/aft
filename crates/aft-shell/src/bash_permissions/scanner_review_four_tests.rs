@@ -271,6 +271,76 @@ fn writers_report_outputs_next_to_operands_and_in_skipped_options() {
     assert_rows(&inside, &scan, reads_inside);
 }
 
+#[test]
+fn sips_writes_images_or_explicit_outputs_but_not_option_inputs() {
+    let (_temp, project) = project();
+    // Point the relative output outside the project so the scanner can report
+    // its write separately from a write to the input image.
+    std::os::unix::fs::symlink("/usr/out.png", project.join("out.png")).unwrap();
+    let scan = scanner(&project);
+    let inside = [
+        ("match-profile", "sips --matchTo /usr/p.icc image.png"),
+        ("embed-profile", "sips -e /usr/p.icc image.png"),
+        ("embed-if-none", "sips -E /usr/p.icc image.png"),
+        ("match-with-intent", "sips -M /usr/p.icc relative image.png"),
+        ("script-file", "sips -j /usr/script.js image.png"),
+        ("get-property", "sips -g pixelWidth /usr/x.png"),
+        ("one-line", "sips -1 /usr/x.png"),
+        (
+            "extract-to-project",
+            "sips --extractProfile p.icc /usr/x.png",
+        ),
+    ];
+    assert_rows(&inside, &scan, reads_inside);
+
+    let outside = [
+        ("resample-in-place", "sips -Z 100 /usr/x.png", "/usr/x.png"),
+        (
+            "match-in-place",
+            "sips '--matchTo' /usr/p.icc /usr/x.png",
+            "/usr/x.png",
+        ),
+        (
+            "property-value",
+            "sips -s description /usr/metadata /usr/x.png",
+            "/usr/x.png",
+        ),
+        ("rotate-negative", "sips -r -90 /usr/x.png", "/usr/x.png"),
+        (
+            "extract-profile",
+            "sips -x /usr/p.icc image.png",
+            "/usr/p.icc",
+        ),
+        (
+            "extract-tag",
+            "sips -X desc /usr/tag /usr/p.icc",
+            "/usr/tag",
+        ),
+        (
+            "out-through-symlink",
+            "sips -Z 100 /usr/x.png --out out.png",
+            "/usr/out.png",
+        ),
+    ];
+    for (name, line, expected) in outside {
+        assert_rows(&[(name, line)], &scan, |asks| {
+            !unknown_cwd(asks)
+                && targets(asks)
+                    .filter(|target| target.operation == AccessOperation::Write)
+                    .map(|target| target.path.as_path())
+                    .eq([Path::new(expected)])
+        });
+    }
+
+    let unknown = [
+        ("unknown-option", "sips --unknown /usr/x.png --out out.png"),
+        ("unknown-value", "sips -M \"$profile\" relative image.png"),
+        ("dynamic-output", "sips -Z 100 /usr/x.png -o \"$out\""),
+        ("missing-value", "sips /usr/x.png --out"),
+    ];
+    assert_rows(&unknown, &scan, unknown_cwd);
+}
+
 /// Lines that asked more than they needed to: awk printing to its own
 /// standard error or output, `@include` and `@load` text that isn't a
 /// directive at a statement's start, and ssh-keygen's export and import,
