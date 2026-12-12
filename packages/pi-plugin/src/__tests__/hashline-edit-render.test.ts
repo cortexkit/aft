@@ -252,6 +252,84 @@ describe("hashline edit result", () => {
     expect(renderResult(tool, result, false)).toBe("edited src/a.ts and 1 more (+2/-1)");
   });
 
+  test("shows only applied changes and preserves every outcome of a partial edit", async () => {
+    const patch = unifiedPatch("a.txt", "@@ -1 +1 @@\n-old\n+new\n");
+    const classifications = [
+      {
+        requested_path: "a.txt",
+        role: "primary",
+        classification: "applied",
+        mutation_state: "applied",
+      },
+      {
+        requested_path: "locked/b.txt",
+        role: "primary",
+        classification: "failed_write",
+        mutation_state: "unknown_possibly_mutated",
+      },
+      {
+        requested_path: "c.txt",
+        role: "primary",
+        classification: "not_attempted",
+        mutation_state: "unmutated",
+      },
+    ];
+    const output = [
+      "1 of 3 files applied",
+      "primary a.txt: applied (applied)",
+      "[a.txt#1A2B]",
+      "primary locked/b.txt: failed_write (unknown_possibly_mutated)",
+      "primary c.txt: not_attempted (unmutated)",
+      "stop_reason: failed_write",
+    ].join("\n");
+    const reply = {
+      success: true,
+      complete: false,
+      partial: true,
+      stop_reason: "failed_write",
+      classifications,
+      output,
+      text: output,
+      metadata: {
+        diff: patch,
+        files: [
+          { relativePath: "a.txt", type: "update", patch, additions: 1, deletions: 1 },
+          ...classifications.slice(1).map((outcome) => ({
+            relativePath: outcome.requested_path,
+            classification: outcome.classification,
+            mutation_state: outcome.mutation_state,
+            type: "update",
+            patch: "",
+            additions: 0,
+            deletions: 0,
+          })),
+        ],
+      },
+    };
+    const { tool } = await hashlineEditTool(reply);
+    const result = buildHashlineMutationResult(reply);
+
+    expect(result.content).toEqual([{ type: "text", text: output }]);
+    expect(result.details).toMatchObject({
+      complete: false,
+      partial: true,
+      stop_reason: "failed_write",
+      classifications,
+      diff: "-1 old\n+1 new",
+      firstChangedLine: 1,
+      additions: 1,
+      deletions: 1,
+    });
+    expect(result.details?.files?.map((file) => file.path)).toEqual(["a.txt"]);
+    for (const expanded of [false, true]) {
+      const rendered = renderResult(tool, result, expanded);
+      expect(rendered.split("\n")[0]).toBe("1 of 3 files applied (+1/-1)");
+      expect(rendered).not.toContain("locked/b.txt");
+      expect(rendered).not.toContain("c.txt");
+    }
+    expect(renderResult(tool, result, true)).toContain("+1 new");
+  });
+
   test("shows a moved file's diff and names its source", async () => {
     const reply = hashlineReply([MOVE]);
     const { tool } = await hashlineEditTool(reply);
