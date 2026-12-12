@@ -810,8 +810,11 @@ fn zstd_may_remove_inputs(spec: &Spec, words: &[&str]) -> bool {
 }
 
 /// `mktemp` creates a file or folder from its template: in the folder
-/// `-p`/`--tmpdir=DIR` names when there is one, in the temp folder with
-/// `-t` or without a template, and otherwise where the template says.
+/// `-p`/`--tmpdir=DIR` names when there is one, in the temp folder without
+/// a template, and otherwise where the template says. GNU `-t` puts the
+/// template in the temp folder, while BSD `-t PREFIX` takes a prefix for a
+/// temp-folder file and still creates every template operand, so each
+/// operand after the `-t` value counts.
 fn mktemp(words: &[&str]) -> Vec<FolderWord> {
     let spec = Spec {
         short: "p",
@@ -825,19 +828,39 @@ fn mktemp(words: &[&str]) -> Vec<FolderWord> {
     if !folders.is_empty() {
         return folders;
     }
-    let temp = words.iter().any(|raw| {
-        decode_literal_word(raw).is_some_and(|word| {
-            word.strip_prefix('-')
-                .is_some_and(|letters| !letters.starts_with('-') && letters.contains('t'))
-        })
-    });
-    if temp {
-        return Vec::new();
+    let mut templates = Vec::new();
+    let mut options = true;
+    let mut index = 0;
+    while let Some(raw) = words.get(index) {
+        index += 1;
+        if options {
+            match read_word(&spec, raw) {
+                Found::End => {
+                    options = false;
+                    continue;
+                }
+                Found::SkipNext | Found::Next => {
+                    index += 1;
+                    continue;
+                }
+                Found::Attached(_) => continue,
+                Found::Nothing => {}
+            }
+            if let Some(word) = decode_literal_word(raw).filter(|word| word.starts_with('-')) {
+                if word != "-" {
+                    // BSD's `-t` at the end of a cluster takes the next
+                    // word as its prefix (GNU's template in the temp
+                    // folder).
+                    if !word.starts_with("--") && word.ends_with('t') {
+                        index += 1;
+                    }
+                    continue;
+                }
+            }
+        }
+        templates.push(FolderWord::Parent((*raw).to_owned()));
     }
-    operands(&spec, words)
-        .first()
-        .map(|template| vec![FolderWord::Parent((*template).to_owned())])
-        .unwrap_or_default()
+    templates
 }
 
 /// `flock FILE COMMAND…` opens FILE, creating it when it is missing, and

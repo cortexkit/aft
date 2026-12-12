@@ -215,3 +215,26 @@ fn commands_run_on_paths_from_input_ask_when_they_write_them() {
         |asks| writes_usr(asks) && !unknown_cwd(asks),
     );
 }
+
+/// BSD `mktemp -t PREFIX TEMPLATE` makes a temp-folder file and every
+/// template operand too; the word `-t` takes is a prefix (or GNU's
+/// template in the temp folder).
+#[test]
+fn mktemp_with_a_prefix_still_reports_its_templates() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let rows = [
+        ("prefix", "mktemp -t x /usr/aftXXXX"),
+        ("folder", "mktemp -d -t x /usr/aftXXXX"),
+        ("cluster", "mktemp -dt x /usr/aftXXXX"),
+        ("two-templates", "mktemp aXXXX /usr/aftXXXX"),
+    ];
+    assert_rows(&rows, &scan, writes_usr);
+    let inside = [
+        ("temp", "mktemp -t foo.XXXX"),
+        ("temp-folder", "mktemp -d -t foo.XXXX"),
+        ("prefix-only", "mktemp -t /usr/aftXXXX"),
+        ("template", "mktemp aXXXX"),
+    ];
+    assert_rows(&inside, &scan, reads_inside);
+}
