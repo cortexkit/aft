@@ -308,8 +308,9 @@ fn env(words: &mut Operands<'_>) -> Result<(), Refusal> {
     while words.option().is_some() {
         match words.take()? {
             "--" => break,
-            "-i" => {}
-            "-u" if assignment_name(words.take()?) => {}
+            // `-i` and `-u` (here and in every other spelling) are refused:
+            // the child then runs without the PATH that was checked, and a
+            // bash child falls back to a built-in PATH that can end in `.`.
             opt if env_split_string(opt) => return Err(Refusal::Dispatcher),
             _ => return Err(Refusal::WrapperGrammar),
         }

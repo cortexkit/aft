@@ -111,8 +111,7 @@ fn closed_wrapper_grammars_record_wrappers_and_their_absolute_programs() {
         "b",
     ]);
     for (script, paths) in [
-        ("env -i @/bin/true", &["bin/env", "bin/true"][..]),
-        ("env -u A -- NAME=v @/bin/prog", &["bin/env", "bin/prog"]),
+        ("env -- NAME=v @/bin/prog", &["bin/env", "bin/prog"][..]),
         ("env NAME=v @/bin/prog", &["bin/env", "bin/prog"]),
         ("timeout -s TERM --signal=KILL -k 2 --kill-after=3s --preserve-status --foreground -v 5 @/bin/prog", &["bin/timeout", "bin/prog"]),
         ("nice -n 5 --adjustment=-1 -5 @/bin/prog", &["bin/nice", "bin/prog"]),
@@ -184,6 +183,15 @@ fn refuses_unknown_options_wrapper_globs_and_identity_substitution() {
             WrapperAssignment,
         ),
         ("env PATH=/p @/bin/prog", WrapperAssignment),
+        // Clearing or unsetting any name can drop the checked PATH, so the
+        // child would search a fallback PATH nobody checked.
+        ("env -i @/bin/prog", WrapperGrammar),
+        ("env -u PATH @/bin/prog", WrapperGrammar),
+        ("env -u A -- NAME=v @/bin/prog", WrapperGrammar),
+        ("env -uPATH @/bin/prog", WrapperGrammar),
+        ("env --unset=PATH @/bin/prog", WrapperGrammar),
+        ("env --ignore-environment @/bin/prog", WrapperGrammar),
+        ("env - @/bin/prog", WrapperGrammar),
         ("timeout --bogus 5 @/bin/prog", WrapperGrammar),
         ("nice -n 5 @/bin/*", WrapperGrammar),
         ("find . -exec @/bin/a * ';'", FindGlob),
