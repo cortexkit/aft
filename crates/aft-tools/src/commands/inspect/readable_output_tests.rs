@@ -21,8 +21,10 @@ fn external_rust_scope_pages_uncovered_gaps_in_text_and_reply_data() {
     let mut request = scoped_fixture_request(&external, "diagnostics");
     for offset in [0, 1, 63] {
         request.params["offset"] = offset.into();
-        let response = handle_inspect(&request, &ctx);
+        let mut response = handle_inspect(&request, &ctx);
         assert!(response.success, "{response:?}");
+        let sections = parse_sections(request.params.get("sections")).unwrap();
+        set_inspect_completion(response.data.as_object_mut().unwrap(), &sections);
         let text = crate::subc_format::format_inspect_for_test(&response);
         let data = &response.data;
         let diagnostics = &data["summary"]["diagnostics"];
@@ -48,6 +50,10 @@ fn external_rust_scope_pages_uncovered_gaps_in_text_and_reply_data() {
         );
         assert_eq!(data["scope_files"], 64);
         assert_eq!(data["complete"], false);
+        assert!(data["partial_reason"]
+            .as_str()
+            .unwrap()
+            .contains("(64 files)"));
         assert_eq!(diagnostics["complete"], false);
         assert_eq!(diagnostics["uncovered_file_groups"][0]["files"], 64);
         for gaps in [&data["gaps"], &diagnostics["gaps"]] {
@@ -82,6 +88,12 @@ fn external_rust_scope_pages_uncovered_gaps_in_text_and_reply_data() {
 #[test]
 fn large_scoped_todo_section_keeps_the_wire_reply_bounded() {
     let project = tempfile::tempdir().unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .arg(project.path())
+        .status()
+        .unwrap()
+        .success());
     let src = project.path().join("src");
     std::fs::create_dir(&src).unwrap();
     for index in 0..64 {
@@ -92,6 +104,7 @@ fn large_scoped_todo_section_keeps_the_wire_reply_bounded() {
         .unwrap();
     }
     let ctx = scoped_fixture_context(project.path());
+    aft_engine::test_bridge::display_data::surfaces::serve_text_index_for_test(&ctx);
     let response = handle_inspect(&scoped_fixture_request(&src, "todos"), &ctx);
     assert!(response.success, "{response:?}");
     assert_eq!(response.data["scope_files"], 64);
@@ -99,7 +112,10 @@ fn large_scoped_todo_section_keeps_the_wire_reply_bounded() {
         response.data["summary"]["diagnostics"]["status"],
         "not_requested"
     );
-    assert_eq!(response.data["summary"]["todos"]["count"], 64);
+    assert_eq!(
+        response.data["summary"]["todos"]["count"], 64,
+        "{response:?}"
+    );
     assert_eq!(
         response.data["details"]["todos"].as_array().unwrap().len(),
         1
