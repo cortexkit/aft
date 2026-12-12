@@ -10275,7 +10275,7 @@ mod grant_path_tests {
         assert_eq!(done.response_for_test().data["code"], "executor_busy");
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn bash_admits_when_scheduler_lock_contention_clears() {
         use std::sync::atomic::{AtomicU64, Ordering};
 
