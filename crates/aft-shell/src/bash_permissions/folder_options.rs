@@ -19,6 +19,7 @@ use std::path::Path;
 use super::scan::PathArgTarget;
 use crate::bash_parse::decode_literal_word;
 
+mod awk;
 mod file_writes;
 mod outputs;
 

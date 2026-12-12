@@ -1,0 +1,390 @@
+//! What an awk program may write. Every awk (BWK awk on macOS, mawk and
+//! gawk on Linux, gawk as `awk` in Git Bash) writes the file a `print` or
+//! `printf` redirect names, runs a shell command for `system()` and for a
+//! `|` pipe, and gawk edits its operands in place after
+//! `-i inplace` or `@include "inplace"`. The scan doesn't follow what such
+//! a program writes, so a program with a redirect, a pipe or `system()`,
+//! one read from a file (`-f`, an `-i` library, an `@include`), or a native
+//! extension (`-l`, `@load`) makes the line's directory unknown, which asks
+//! for the exact command. A program that only reads (`{print $1}`) asks
+//! nothing more.
+
+use super::{literal_start, FolderWord};
+use crate::bash_parse::decode_literal_word;
+
+/// gawk's long options that take a value.
+const LONG_VALUES: &[&str] = &[
+    "include",
+    "file",
+    "source",
+    "exec",
+    "assign",
+    "field-separator",
+    "load",
+];
+
+/// What part of an awk program does to the files around it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Effect {
+    /// It only reads.
+    Reads,
+    /// It turns on gawk's in-place editing of the operands.
+    InPlace,
+    /// It may write files the scan can't name, or runs code the scan
+    /// can't see.
+    Unknown,
+}
+
+/// The files and folders `awk words…` (its words as written) writes, or
+/// [`FolderWord::Unknown`] when its program may write anywhere.
+pub(super) fn written_paths(words: &[&str]) -> Vec<FolderWord> {
+    let mut effect = Effect::Reads;
+    // Whether an option gave the program, so the first operand is a file.
+    let mut program = false;
+    let mut index = 0;
+    while let Some(raw) = words.get(index) {
+        let Some(word) = decode_literal_word(raw) else {
+            let start = literal_start(raw);
+            // A tilde prefix expands to a folder, never to an option.
+            if (start.is_empty() && !raw.starts_with('~')) || start.starts_with('-') {
+                return vec![FolderWord::Unknown];
+            }
+            break;
+        };
+        if word == "-" || !word.starts_with('-') {
+            break;
+        }
+        index += 1;
+        if word == "--" {
+            break;
+        }
+        // The value at `index`, as written, after the option word.
+        let separate = |index: &mut usize| {
+            *index += 1;
+            words.get(*index - 1).copied()
+        };
+        if let Some(long) = word.strip_prefix("--") {
+            let (name, attached) = long
+                .split_once('=')
+                .map_or((long, None), |(name, value)| (name, Some(value)));
+            let Some(option) = LONG_VALUES
+                .iter()
+                .find(|option| !name.is_empty() && option.starts_with(name))
+            else {
+                continue;
+            };
+            let value = match attached {
+                Some(value) => Value::Text(value.to_owned()),
+                None => Value::of(separate(&mut index)),
+            };
+            program |= matches!(*option, "file" | "source" | "exec");
+            effect = effect.max(option_effect(option, &value));
+            continue;
+        }
+        for (at, letter) in word[1..].char_indices() {
+            let option = match letter {
+                'e' => "source",
+                'E' => "exec",
+                'f' => "file",
+                'i' => "include",
+                'l' => "load",
+                'v' | 'F' => "assign",
+                // mawk's `-W exec FILE` and kin read a program from a file.
+                'W' => "mawk",
+                // gawk's optional values, attached: the rest of the word.
+                'd' | 'D' | 'o' | 'p' | 'L' => break,
+                _ => continue,
+            };
+            let rest = &word[1 + at + letter.len_utf8()..];
+            let value = if rest.is_empty() {
+                Value::of(separate(&mut index))
+            } else {
+                Value::Text(rest.to_owned())
+            };
+            program |= matches!(letter, 'e' | 'E' | 'f');
+            effect = effect.max(option_effect(option, &value));
+            break;
+        }
+    }
+    let operands = &words[index.min(words.len())..];
+    let files = if program {
+        operands
+    } else {
+        let Some((text, files)) = operands.split_first() else {
+            return finish(effect, &[]);
+        };
+        effect = effect.max(program_effect(&Value::of(Some(text))));
+        files
+    };
+    finish(effect, files)
+}
+
+fn finish(effect: Effect, files: &[&str]) -> Vec<FolderWord> {
+    match effect {
+        Effect::Reads => Vec::new(),
+        Effect::InPlace => files
+            .iter()
+            .map(|file| FolderWord::Raw((*file).to_owned()))
+            .collect(),
+        Effect::Unknown => vec![FolderWord::Unknown],
+    }
+}
+
+/// An option's value: its text, or the word as written when it has an
+/// expansion.
+enum Value {
+    Text(String),
+    Expanded(String),
+    Missing,
+}
+
+impl Value {
+    fn of(raw: Option<&str>) -> Self {
+        match raw {
+            None => Self::Missing,
+            Some(raw) => match decode_literal_word(raw) {
+                Some(text) => Self::Text(text),
+                None => Self::Expanded(raw.to_owned()),
+            },
+        }
+    }
+}
+
+fn option_effect(option: &str, value: &Value) -> Effect {
+    match option {
+        "source" => program_effect(value),
+        "include" => match value {
+            Value::Text(text) if names_inplace(text) => Effect::InPlace,
+            // Another library is a program the scan can't see.
+            _ => Effect::Unknown,
+        },
+        "file" | "exec" | "load" => Effect::Unknown,
+        "mawk" => match value {
+            Value::Text(text) if !text.starts_with(['e', 'f', 's', 'i', 'l']) => Effect::Reads,
+            _ => Effect::Unknown,
+        },
+        _ => Effect::Reads,
+    }
+}
+
+/// Whether the include name `name` loads gawk's in-place extension,
+/// spelled as a library name or a path to it.
+fn names_inplace(name: &str) -> bool {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    matches!(last, "inplace" | "inplace.awk")
+}
+
+/// What the program text `value` does. A program that is only an
+/// expansion can't be read; one with an expansion is read from its fixed
+/// text.
+fn program_effect(value: &Value) -> Effect {
+    match value {
+        Value::Text(text) => text_effect(text),
+        Value::Expanded(raw) => {
+            if literal_start(raw).is_empty() && raw.trim_start_matches('"').starts_with('$') {
+                Effect::Unknown
+            } else {
+                text_effect(&super::super::scan::unquote(raw))
+            }
+        }
+        Value::Missing => Effect::Reads,
+    }
+}
+
+/// Reads the awk program `text` token by token: strings, regular
+/// expressions and comments are skipped, and a `/` starts a regular
+/// expression only where an operand may start (otherwise it divides).
+fn text_effect(text: &str) -> Effect {
+    let effect = include_effect(text);
+    if effect == Effect::Unknown {
+        return effect;
+    }
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    // Brackets open around the current token.
+    let mut depth = 0usize;
+    // The depth a `print` or `printf` statement started at, while in one.
+    let mut print: Option<usize> = None;
+    let mut operand = true;
+    while let Some(&byte) = bytes.get(at) {
+        at += 1;
+        let next = bytes.get(at).copied();
+        match byte {
+            b'"' => {
+                at = skip_quoted(bytes, at, b'"');
+                operand = false;
+            }
+            b'/' if operand => {
+                at = skip_regex(bytes, at);
+                operand = false;
+            }
+            b'#' => {
+                while bytes.get(at).is_some_and(|byte| *byte != b'\n') {
+                    at += 1;
+                }
+            }
+            b'\\' if next == Some(b'\n') => at += 1,
+            b'\n' | b';' | b'{' | b'}' => {
+                print = None;
+                operand = true;
+            }
+            b'(' | b'[' => {
+                depth += 1;
+                operand = true;
+            }
+            b')' | b']' => {
+                depth = depth.saturating_sub(1);
+                operand = false;
+            }
+            // `||` is a logical or; any other `|` (and gawk's `|&`) pipes.
+            b'|' if next == Some(b'|') => {
+                at += 1;
+                operand = true;
+            }
+            b'|' => return Effect::Unknown,
+            // Inside `print`, an unbracketed `>` or `>>` is a redirect.
+            b'>' if next != Some(b'=') && print == Some(depth) => return Effect::Unknown,
+            byte if byte.is_ascii_alphabetic() || byte == b'_' => {
+                let start = at - 1;
+                while bytes
+                    .get(at)
+                    .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                {
+                    at += 1;
+                }
+                let name = &text[start..at];
+                if name == "system" {
+                    let call = text[at..].trim_start_matches([' ', '\t']).starts_with('(');
+                    if call {
+                        return Effect::Unknown;
+                    }
+                }
+                if matches!(name, "print" | "printf") {
+                    print = Some(depth);
+                }
+                // After a keyword an operand may follow; after a name or
+                // a number, `/` divides.
+                operand = matches!(
+                    name,
+                    "print" | "printf" | "return" | "in" | "case" | "else" | "do" | "getline"
+                );
+            }
+            byte if byte.is_ascii_digit() || byte == b'.' => {
+                while bytes
+                    .get(at)
+                    .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'.')
+                {
+                    at += 1;
+                }
+                operand = false;
+            }
+            b' ' | b'\t' | b'\r' => {}
+            // `$`, operators and `,` come before an operand.
+            _ => operand = true,
+        }
+    }
+    effect
+}
+
+/// gawk's `@include "FILE"` and `@load "EXT"` directives: the in-place
+/// library turns on in-place editing, anything else is code the scan can't
+/// see.
+fn include_effect(text: &str) -> Effect {
+    let mut effect = Effect::Reads;
+    for (at, _) in text.match_indices('@') {
+        let rest = &text[at + 1..];
+        if rest.starts_with("load") {
+            return Effect::Unknown;
+        }
+        let Some(directive) = rest.strip_prefix("include") else {
+            continue;
+        };
+        let name = directive
+            .trim_start_matches([' ', '\t'])
+            .strip_prefix('"')
+            .and_then(|name| name.split_once('"'))
+            .map(|(name, _)| name);
+        match name {
+            Some(name) if names_inplace(name) => effect = effect.max(Effect::InPlace),
+            _ => return Effect::Unknown,
+        }
+    }
+    effect
+}
+
+/// The index just after the string that starts before `at` and ends with
+/// `quote`, skipping escaped characters.
+fn skip_quoted(bytes: &[u8], mut at: usize, quote: u8) -> usize {
+    while let Some(&byte) = bytes.get(at) {
+        at += 1;
+        if byte == b'\\' {
+            at += 1;
+        } else if byte == quote || byte == b'\n' {
+            break;
+        }
+    }
+    at.min(bytes.len())
+}
+
+/// The index just after the regular expression that starts before `at`,
+/// skipping escapes and bracket expressions, where `/` needn't be escaped.
+fn skip_regex(bytes: &[u8], mut at: usize) -> usize {
+    let mut bracket = false;
+    while let Some(&byte) = bytes.get(at) {
+        at += 1;
+        match byte {
+            b'\\' => at += 1,
+            b'[' => bracket = true,
+            b']' => bracket = false,
+            b'/' if !bracket => break,
+            b'\n' => break,
+            _ => {}
+        }
+    }
+    at.min(bytes.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{text_effect, Effect};
+
+    #[test]
+    fn awk_program_text_is_read_token_by_token() {
+        let unknown = [
+            "{print > \"/usr/x\"}",
+            "{print >> \"x\"}",
+            "{printf \"%s\", $1 > \"x\"}",
+            "{printf(\"%s\", $1) > \"x\"}",
+            "{print | \"cat > x\"}",
+            "{print |& \"cmd\"}",
+            "BEGIN{\"date\" | getline d}",
+            "BEGIN{system(\"rm x\")}",
+            "BEGIN { system (\"rm x\") }",
+            "@load \"filefuncs\"",
+            "@include \"lib.awk\"",
+            "{print $1 > out}",
+            "NR > 1 {print > $2}",
+        ];
+        for text in unknown {
+            assert!(text_effect(text) == Effect::Unknown, "{text}");
+        }
+        let reads = [
+            "{print $1}",
+            "$1 > 5 {print}",
+            "{print ($1 > 5)}",
+            "{print a[$1 > 2]}",
+            "{print $1 >= 2}",
+            "/a|b/ {print}",
+            "{print \"a|b>c\"}",
+            "{x = $1 / 2; print x}",
+            "$1 || $2 {print}",
+            "{print} # | > system(",
+            "{n = split($0, a, /[|]/)}",
+            "{ mysystem = 1 }",
+        ];
+        for text in reads {
+            assert!(text_effect(text) == Effect::Reads, "{text}");
+        }
+        assert!(text_effect("@include \"inplace\"; {sub(/a/, \"b\")} 1") == Effect::InPlace);
+    }
+}

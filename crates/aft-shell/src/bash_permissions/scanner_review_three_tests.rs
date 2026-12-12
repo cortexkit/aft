@@ -59,3 +59,66 @@ fn sed_write_commands_report_their_files() {
     ];
     assert_rows(&inside, &scan, reads_inside);
 }
+
+/// An awk program that redirects `print`, pipes or calls `system()` may
+/// write anywhere, and so may one read from a file, so the line asks for
+/// the exact command. A program that only reads asks nothing more.
+#[test]
+fn awk_programs_that_write_or_run_commands_ask_for_the_exact_command() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let rows = [
+        ("print", "awk '{print > \"/usr/x\"}' f"),
+        ("computed", "awk -F: '{print > \"out\" $1}' f"),
+        ("append", "mawk '{print >> \"/usr/x\"}' f"),
+        ("printf", "gawk '{printf \"%s\\n\", $1 > \"/usr/x\"}' f"),
+        ("pipe", "awk '{print | \"cat > /usr/x\"}' f"),
+        ("getline-pipe", "awk 'BEGIN{\"date\" | getline d}'"),
+        ("system", "awk 'BEGIN{system(\"rm /usr/x\")}'"),
+        ("source", "gawk -e 'BEGIN{system(\"rm /usr/x\")}' f"),
+        ("file", "awk -f prog.awk f"),
+        ("file-long", "gawk --file=prog.awk /usr/x"),
+        ("file-attached", "awk -fprog.awk f"),
+        ("dynamic", "awk \"$prog\" f"),
+    ];
+    assert_rows(&rows, &scan, unknown_cwd);
+    let inside = [
+        ("fields", "awk '{print $1}' f"),
+        ("comparison", "awk '$1 > 5 {print}' f"),
+        ("bracketed", "awk '{print ($1 > 5)}' f"),
+        ("alternation", "awk '/a|b/ {print}' f"),
+        ("assign", "awk -v n=1 -F, '{print $n}' f"),
+    ];
+    assert_rows(&inside, &scan, reads_inside);
+}
+
+/// gawk edits its operands in place when `-i` names the in-place library
+/// by a path, or when the program includes it; any other included library
+/// or loaded extension is code the scan can't see.
+#[test]
+fn gawk_in_place_editing_is_found_in_every_spelling() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let rows = [
+        (
+            "library-path",
+            "gawk -i /usr/share/awk/inplace.awk '{sub(/a/,\"b\")} 1' /usr/x",
+        ),
+        ("path", "gawk -i /usr/share/awk/inplace '{sub(/a/,\"b\")} 1' /usr/x"),
+        ("include", "awk '@include \"inplace\"; {sub(/a/,\"b\")} 1' /usr/x"),
+        (
+            "include-source",
+            "gawk -e '@include \"inplace\"' -e '{sub(/a/,\"b\")} 1' /usr/x",
+        ),
+        ("held", "gawk -v x=1 -i inplace '{print}' /usr/x"),
+    ];
+    assert_rows(&rows, &scan, writes_usr);
+    let unknown = [
+        ("library", "gawk -i lib.awk '{print}' f"),
+        ("include-library", "gawk '@include \"lib\"; {print}' f"),
+        ("load", "gawk '@load \"filefuncs\"; {print}' f"),
+        ("load-option", "gawk -l filefuncs '{print}' f"),
+    ];
+    assert_rows(&unknown, &scan, unknown_cwd);
+}
+

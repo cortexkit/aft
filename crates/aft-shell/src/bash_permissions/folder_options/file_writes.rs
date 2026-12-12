@@ -65,7 +65,7 @@ pub(super) fn written_paths(head: &str, words: &[&str]) -> Vec<FolderWord> {
         "gzip" | "gunzip" | "xz" | "unxz" | "lzma" | "unlzma" | "zstd" | "unzstd" | "bzip2"
         | "bunzip2" => compressor(head, words),
         "mktemp" | "gmktemp" => mktemp(words),
-        "awk" | "gawk" => gawk(words),
+        "awk" | "gawk" | "mawk" | "nawk" => super::awk::written_paths(words),
         "iconv" => write_options(
             &Spec {
                 short: "o",
@@ -798,85 +798,3 @@ fn mktemp(words: &[&str]) -> Vec<FolderWord> {
         .unwrap_or_default()
 }
 
-/// The files `gawk -i inplace` (`--include=inplace`, or `inplace.awk`)
-/// edits: every operand after the program, which is the first operand
-/// unless `-f`, `-e` or `-E` gives it. gawk reads options only before the
-/// program. A word there that the scan can't spell out may be `-i`.
-fn gawk(words: &[&str]) -> Vec<FolderWord> {
-    const LONG_VALUES: &[&str] = &[
-        "include",
-        "file",
-        "source",
-        "exec",
-        "assign",
-        "field-separator",
-        "load",
-    ];
-    let mut in_place = false;
-    let mut program = false;
-    let mut index = 0;
-    let inplace = |value: Option<&str>| matches!(value, Some("inplace" | "inplace.awk"));
-    while let Some(raw) = words.get(index) {
-        let Some(word) = decode_literal_word(raw) else {
-            let start = literal_start(raw);
-            if (start.is_empty() && !raw.starts_with('~')) || start.starts_with('-') {
-                return vec![FolderWord::Unknown];
-            }
-            break;
-        };
-        if word == "-" || !word.starts_with('-') {
-            break;
-        }
-        index += 1;
-        if word == "--" {
-            break;
-        }
-        let next = |index: usize| words.get(index).and_then(|raw| decode_literal_word(raw));
-        if let Some(long) = word.strip_prefix("--") {
-            let (name, attached) = long
-                .split_once('=')
-                .map_or((long, None), |(name, value)| (name, Some(value.to_owned())));
-            let Some(option) = LONG_VALUES
-                .iter()
-                .find(|option| !name.is_empty() && option.starts_with(name))
-            else {
-                continue;
-            };
-            let value = match attached {
-                Some(value) => Some(value),
-                None => {
-                    index += 1;
-                    next(index - 1)
-                }
-            };
-            in_place |= *option == "include" && inplace(value.as_deref());
-            program |= matches!(*option, "file" | "source" | "exec");
-            continue;
-        }
-        for (at, letter) in word[1..].char_indices() {
-            if !"eEfFivl".contains(letter) {
-                continue;
-            }
-            let rest = &word[1 + at + letter.len_utf8()..];
-            let value = if rest.is_empty() {
-                index += 1;
-                next(index - 1)
-            } else {
-                Some(rest.to_owned())
-            };
-            in_place |= letter == 'i' && inplace(value.as_deref());
-            program |= matches!(letter, 'e' | 'E' | 'f');
-            break;
-        }
-    }
-    if !in_place {
-        return Vec::new();
-    }
-    let operands = &words[index.min(words.len())..];
-    let files = if program {
-        operands
-    } else {
-        operands.get(1..).unwrap_or_default()
-    };
-    raw_words(files)
-}
