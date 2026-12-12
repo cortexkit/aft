@@ -36,6 +36,7 @@ fn check_python_after_write(binary: &Path, fake: bool, ignored: bool, patch: boo
             lsp.set_extra_env("AFT_FAKE_LSP_DYNAMIC_PULL", "1");
             lsp.set_extra_env("AFT_FAKE_LSP_DISABLE_PUSH", "1");
             lsp.set_extra_env("AFT_FAKE_LSP_PULL_FROM_CONTENT", "1");
+            lsp.set_extra_env("AFT_FAKE_LSP_STALE_RESULT_ON_CHANGE", "1");
         }
     }
     patch_python(

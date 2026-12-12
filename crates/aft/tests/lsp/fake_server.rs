@@ -1540,11 +1540,21 @@ pub(crate) fn main() -> io::Result<()> {
                                 })
                             })
                             .collect::<Vec<_>>();
-                        write_response(
-                            &mut writer,
-                            id,
-                            json!({ "kind": "full", "items": items }),
-                        )?;
+                        if std::env::var_os("AFT_FAKE_LSP_STALE_RESULT_ON_CHANGE").is_some() {
+                            // Model a server still treating a cached diagnostic result as current
+                            // when the client asks to reuse it after sending different text.
+                            let response = if params.get("previousResultId").and_then(Value::as_str)
+                                == Some("broken-content")
+                            {
+                                json!({"kind": "unchanged", "resultId": "broken-content"})
+                            } else {
+                                let result_id = if items.is_empty() { "clean-content" } else { "broken-content" };
+                                json!({"kind": "full", "resultId": result_id, "items": items})
+                            };
+                            write_response(&mut writer, id, response)?;
+                        } else {
+                            write_response(&mut writer, id, json!({ "kind": "full", "items": items }))?;
+                        }
                     } else {
                         write_response(
                             &mut writer,
