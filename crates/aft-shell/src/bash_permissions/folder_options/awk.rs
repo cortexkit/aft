@@ -4,10 +4,10 @@
 //! `|` pipe, and gawk edits its operands in place after
 //! `-i inplace` or `@include "inplace"`. The scan doesn't follow what such
 //! a program writes, so a program with a redirect, a pipe or `system()`,
-//! one read from a file (`-f`, an `-i` library, an `@include`), or a native
-//! extension (`-l`, `@load`) makes the line's directory unknown, which asks
-//! for the exact command. A program that only reads (`{print $1}`) asks
-//! nothing more.
+//! one read from a file (`-f`, an `-i` library, an `@include`), one with a
+//! shell expansion in its text, or a native extension (`-l`, `@load`)
+//! makes the line's directory unknown, which asks for the exact command. A
+//! program that only reads (`{print $1}`) asks nothing more.
 
 use super::{literal_start, FolderWord};
 use crate::bash_parse::decode_literal_word;
@@ -130,11 +130,10 @@ fn finish(effect: Effect, files: &[&str]) -> Vec<FolderWord> {
     }
 }
 
-/// An option's value: its text, or the word as written when it has an
-/// expansion.
+/// An option's value: its text, or a word with an expansion.
 enum Value {
     Text(String),
-    Expanded(String),
+    Expanded,
     Missing,
 }
 
@@ -144,7 +143,7 @@ impl Value {
             None => Self::Missing,
             Some(raw) => match decode_literal_word(raw) {
                 Some(text) => Self::Text(text),
-                None => Self::Expanded(raw.to_owned()),
+                None => Self::Expanded,
             },
         }
     }
@@ -174,19 +173,12 @@ fn names_inplace(name: &str) -> bool {
     matches!(last, "inplace" | "inplace.awk")
 }
 
-/// What the program text `value` does. A program that is only an
-/// expansion can't be read; one with an expansion is read from its fixed
-/// text.
+/// What the program text `value` does. A program with an expansion can't
+/// be read: the expansion may add any token, such as a redirect.
 fn program_effect(value: &Value) -> Effect {
     match value {
         Value::Text(text) => text_effect(text),
-        Value::Expanded(raw) => {
-            if literal_start(raw).is_empty() && raw.trim_start_matches('"').starts_with('$') {
-                Effect::Unknown
-            } else {
-                text_effect(&super::super::scan::unquote(raw))
-            }
-        }
+        Value::Expanded => Effect::Unknown,
         Value::Missing => Effect::Reads,
     }
 }
@@ -206,6 +198,9 @@ fn text_effect(text: &str) -> Effect {
     // The depth a `print` or `printf` statement started at, while in one.
     let mut print: Option<usize> = None;
     let mut operand = true;
+    // The last byte that wasn't a blank. After a comma, an operator or an
+    // open bracket, awk reads a newline as a blank.
+    let mut last = b';';
     while let Some(&byte) = bytes.get(at) {
         at += 1;
         let next = bytes.get(at).copied();
@@ -224,6 +219,7 @@ fn text_effect(text: &str) -> Effect {
                 }
             }
             b'\\' if next == Some(b'\n') => at += 1,
+            b'\n' if continues(last) => {}
             b'\n' | b';' | b'{' | b'}' => {
                 print = None;
                 operand = true;
@@ -253,11 +249,8 @@ fn text_effect(text: &str) -> Effect {
                     at += 1;
                 }
                 let name = &text[start..at];
-                if name == "system" {
-                    let call = text[at..].trim_start_matches([' ', '\t']).starts_with('(');
-                    if call {
-                        return Effect::Unknown;
-                    }
+                if name == "system" && calls(&text[at..]) {
+                    return Effect::Unknown;
                 }
                 if matches!(name, "print" | "printf") {
                     print = Some(depth);
@@ -279,11 +272,52 @@ fn text_effect(text: &str) -> Effect {
                 operand = false;
             }
             b' ' | b'\t' | b'\r' => {}
+            // A postfix `++` or `--` ends an operand, so a `/` after it
+            // divides.
+            b'+' | b'-' if next == Some(byte) && !operand => at += 1,
             // `$`, operators and `,` come before an operand.
             _ => operand = true,
         }
+        if !matches!(byte, b' ' | b'\t' | b'\r') {
+            last = byte;
+        }
     }
     effect
+}
+
+/// Whether a newline after the byte `last` continues the statement.
+fn continues(last: u8) -> bool {
+    matches!(
+        last,
+        b',' | b'('
+            | b'['
+            | b'&'
+            | b'|'
+            | b'+'
+            | b'-'
+            | b'*'
+            | b'%'
+            | b'='
+            | b'<'
+            | b'>'
+            | b'!'
+            | b'?'
+            | b':'
+            | b'~'
+            | b'^'
+    )
+}
+
+/// Whether `rest`, the text after a name, opens a call: blanks and
+/// backslash-newlines may come before the `(`.
+fn calls(mut rest: &str) -> bool {
+    loop {
+        let trimmed = rest.trim_start_matches([' ', '\t']);
+        match trimmed.strip_prefix("\\\n") {
+            Some(after) => rest = after,
+            None => return trimmed.starts_with('('),
+        }
+    }
 }
 
 /// gawk's `@include "FILE"` and `@load "EXT"` directives: the in-place
@@ -364,6 +398,9 @@ mod tests {
             "@include \"lib.awk\"",
             "{print $1 > out}",
             "NR > 1 {print > $2}",
+            "{printf \"%s\",\n $1 > \"x\"}",
+            "{x = n++ / 2; system(\"rm x\") } # /",
+            "BEGIN { system \\\n(\"rm x\") }",
         ];
         for text in unknown {
             assert!(text_effect(text) == Effect::Unknown, "{text}");

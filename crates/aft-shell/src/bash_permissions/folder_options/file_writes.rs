@@ -155,7 +155,9 @@ pub(super) fn operands<'w>(spec: &Spec, words: &[&'w str]) -> Vec<&'w str> {
 }
 
 /// The folder holding the file a [`FolderWord::Raw`] names, for an option
-/// whose value is a prefix of the files the tool writes.
+/// whose value is a prefix of the files the tool writes (wget's WARC
+/// files) or a file the tool writes next to (openssl's `.srl` file). Other
+/// words are kept as they are.
 fn parent_of_raw(word: FolderWord) -> FolderWord {
     match word {
         FolderWord::Raw(raw) => FolderWord::Parent(raw),
@@ -781,7 +783,8 @@ fn compressor(head: &str, words: &[&str]) -> Vec<FolderWord> {
         if let Some(word) = decode_literal_word(raw) {
             if let Some(long) = word.strip_prefix("--").filter(|long| !long.is_empty()) {
                 let name = long.split('=').next().unwrap_or_default();
-                // Any abbreviation of a list option may name it.
+                // Every prefix of a list option counts; the tools refuse an
+                // ambiguous one anyway.
                 listed |= !name.is_empty() && lists.iter().any(|list| list.starts_with(name));
                 leaves_files |= matches!(name, "stdout" | "to-stdout" | "test" | "list");
             } else if let Some(letters) = word.strip_prefix('-') {

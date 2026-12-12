@@ -9,9 +9,9 @@
 //! write. Which descriptor ends up behind which alias can't be followed
 //! through duplications (`3<&0`, `2>&1`), `exec`, descriptors named by a
 //! variable (`{fd}<f`, `/dev/fd/$fd`) or code the line runs, so with any
-//! of those every input redirect counts. Without an alias the descriptors
-//! are the tool's own pipes, and the scan keeps the device allowlist for
-//! them.
+//! of those every input redirect counts. A line that names no alias keeps
+//! its input redirects as reads, and the scan keeps the device allowlist
+//! for the aliases themselves.
 
 use std::cell::Cell;
 
@@ -27,7 +27,8 @@ enum Reopens {
 }
 
 thread_local! {
-    /// The answer for the line being scanned, or a line that runs it.
+    /// Which input redirects the line being scanned may write. Code a line
+    /// runs gets `All` when the line around it names any alias.
     static REOPENS: Cell<Reopens> = const { Cell::new(Reopens::Nothing) };
 }
 
@@ -44,8 +45,8 @@ impl Drop for Scope {
 /// write through an alias, for as long as the returned scope lives.
 /// `runs_code` is whether the line runs code of its own (`bash -c`,
 /// `xargs`, `source`). Code the line runs counts every input redirect when
-/// the line around it names an alias: `bash -c 'cat < f' > /dev/stdin`
-/// writes `f`.
+/// the line around it names an alias, since that code may move descriptors
+/// the scan can't follow.
 pub(super) fn enter(root: Node<'_>, source: &str, runs_code: bool) -> Scope {
     let enclosing = REOPENS.with(Cell::get);
     let here = if enclosing == Reopens::Nothing {
@@ -109,7 +110,8 @@ fn line_aliases(root: Node<'_>, source: &str, runs_code: bool) -> Reopens {
     }
 }
 
-/// The aliases found so far.
+/// The aliases a line names: the descriptors they reopen, and whether one
+/// names a descriptor the scan can't tell.
 #[derive(Default)]
 struct Found {
     named: bool,

@@ -182,8 +182,8 @@ fn cluster<'w>(letters: &'w str, values: &str) -> (&'w str, bool) {
 
 /// `ssh-keygen -f FILE` writes the key FILE and FILE.pub, or rewrites the
 /// known_hosts FILE (`-R`, `-H`). The modes that only print (fingerprints,
-/// the public key, a digest, a certificate, a known_hosts search, a KRL
-/// query, keys from a token) leave FILE alone.
+/// the public key, a digest, a certificate, a known_hosts search, a key
+/// revocation list query, keys from a token) leave FILE alone.
 fn ssh_keygen(words: &[&str]) -> Vec<FolderWord> {
     const VALUES: &str = "abCDEFfIJjKMmNnOPrRsStVwWYZz";
     const PRINTS: &str = "lyBLFQD";
@@ -336,7 +336,7 @@ fn sqlite(words: &[&str]) -> Vec<FolderWord> {
         .collect()
 }
 
-/// `ar KEY [RELPOS] [COUNT] ARCHIVE [MEMBER…]` writes ARCHIVE when KEY
+/// `ar KEY [POSITION] [COUNT] ARCHIVE [MEMBER…]` writes ARCHIVE when KEY
 /// deletes, moves, appends, replaces or indexes members. The key's letters
 /// may follow a dash.
 fn ar(words: &[&str]) -> Vec<FolderWord> {

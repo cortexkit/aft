@@ -269,7 +269,7 @@ impl Delegation {
     /// the launcher's input (see [`Script::input_paths`]).
     fn mark_input_paths(&mut self, from: usize) {
         for script in self.scripts.iter_mut().skip(from) {
-            script.input_paths = script.input_tail;
+            script.input_paths |= script.input_tail;
         }
     }
 

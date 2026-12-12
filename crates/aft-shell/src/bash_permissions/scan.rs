@@ -2602,8 +2602,9 @@ fn node_text<'source>(source: &'source str, node: Node<'_>) -> &'source str {
 
 enum RedirectTarget {
     /// A resolved redirect target. `input_only` is true only for a plain `<`
-    /// redirect, which reads the file and never writes it. `descriptor` is
-    /// the descriptor that redirect opens, when the scan can tell.
+    /// redirect, which reads the file and never writes it. For such a
+    /// redirect, `descriptor` is the descriptor it opens, when the scan can
+    /// tell; other redirects don't use it.
     Path {
         path: PathBuf,
         input_only: bool,

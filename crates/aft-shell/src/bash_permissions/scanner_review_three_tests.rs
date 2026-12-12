@@ -81,6 +81,7 @@ fn awk_programs_that_write_or_run_commands_ask_for_the_exact_command() {
         ("file-long", "gawk --file=prog.awk /usr/x"),
         ("file-attached", "awk -fprog.awk f"),
         ("dynamic", "awk \"$prog\" f"),
+        ("expansion", "awk \"{print \\$$n}\" f"),
     ];
     assert_rows(&rows, &scan, unknown_cwd);
     let inside = [
@@ -410,7 +411,7 @@ fn reads_usr_x_only(asks: &[PermissionAsk]) -> bool {
 }
 
 /// Writing a descriptor alias reopens the file behind that descriptor
-/// only, so an input redirect on another descriptor stays a read. When the
+/// only, so an input redirect on another known descriptor stays a read. When the
 /// line can move descriptors around (duplication, `exec`, a descriptor in
 /// a variable, code it runs), every input redirect still counts.
 #[test]
