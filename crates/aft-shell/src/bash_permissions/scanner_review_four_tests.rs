@@ -126,3 +126,31 @@ fn an_alias_quoted_inside_code_the_line_runs_still_counts() {
         reads_usr_x_only,
     );
 }
+
+/// `xargs` and `parallel` add the paths they read from input to the
+/// command they run, and a launcher in front of a writer passes them on.
+#[test]
+fn paths_from_input_reach_a_writer_behind_a_launcher() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let rows = [
+        ("env", "xargs env rm < l"),
+        ("env-option", "xargs env -i rm < l"),
+        ("nice", "xargs nice rm < l"),
+        ("nice-value", "xargs nice -n 5 rm < l"),
+        ("timeout", "xargs timeout 5 rm < l"),
+        ("nohup", "xargs nohup rm < l"),
+        ("command", "xargs command rm < l"),
+        ("stdbuf", "xargs stdbuf -o0 rm < l"),
+        ("replace", "xargs -I{} env rm {} < l"),
+        ("gzip", "xargs nohup gzip < l"),
+        ("find", "find /usr -name x | xargs nice rm"),
+        ("parallel", "parallel env rm < l"),
+    ];
+    assert_rows(&rows, &scan, unknown_cwd);
+    let inside = [
+        ("grep", "xargs env grep -l foo < l"),
+        ("wc", "xargs nice wc -l < l"),
+    ];
+    assert_rows(&inside, &scan, reads_inside);
+}
