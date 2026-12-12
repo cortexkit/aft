@@ -275,3 +275,45 @@ fn cpio_modes_are_read_from_abbreviations() {
         reads_inside,
     );
 }
+
+/// Outputs the tool tables missed: wget's cookie, WARC, HSTS and rejected
+/// logs, openssl's seed, serial, session and OCSP files, curl's TLS session
+/// cache, and compressors that replace their operands.
+#[test]
+fn more_tool_outputs_are_reported() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let rows = [
+        ("wget-cookies", "wget --save-cookies /usr/x http://e"),
+        ("wget-warc", "wget --warc-file=/usr/x http://e"),
+        ("wget-hsts", "wget --hsts-file=/usr/x http://e"),
+        ("wget-rejected", "wget --rejected-log=/usr/x http://e"),
+        ("wget-e-cookies", "wget -e save_cookies=/usr/x http://e"),
+        ("wget-e-warc", "wget -e warc_file=/usr/x http://e"),
+        ("wget-e-hsts", "wget -e hsts_file=/usr/x http://e"),
+        ("wget-e-rejected", "wget -e rejected_log=/usr/x http://e"),
+        ("openssl-writerand", "openssl rand -writerand /usr/x 16"),
+        (
+            "openssl-createserial",
+            "openssl x509 -req -in r -CA /usr/ca.pem -CAkey k -CAcreateserial -out c",
+        ),
+        ("openssl-serial", "openssl x509 -req -in r -CAserial /usr/x -out c"),
+        ("openssl-session", "openssl s_client -sess_out /usr/x"),
+        ("openssl-keylog", "openssl s_client -keylogfile /usr/x"),
+        ("openssl-outdir", "openssl ca -outdir /usr -in r"),
+        ("openssl-ocsp", "openssl ocsp -respout /usr/x -reqout /usr/y"),
+        ("curl-sessions", "curl --ssl-sessions /usr/x u"),
+        ("zstdmt", "zstdmt /usr/x"),
+        ("compress", "compress /usr/x"),
+        ("uncompress", "uncompress /usr/x.Z"),
+        ("lz4", "lz4 f /usr/x"),
+        ("pigz", "pigz -p 4 /usr/x"),
+    ];
+    assert_rows(&rows, &scan, writes_usr);
+    let inside = [
+        ("openssl-ca", "openssl x509 -req -in r -CA /usr/ca.pem -out c"),
+        ("pigz-stdout", "pigz -c /usr/x"),
+        ("lz4-inside", "lz4 f out.lz4"),
+    ];
+    assert_rows(&inside, &scan, reads_inside);
+}

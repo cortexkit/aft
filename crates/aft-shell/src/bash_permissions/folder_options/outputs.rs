@@ -342,7 +342,8 @@ fn cmake_definition(raw: &str, skip: usize) -> Option<FolderWord> {
 }
 
 /// The files `curl` writes (`-o`, `--dump-header`, `--cookie-jar`, trace
-/// and log files, the HSTS and Alt-Svc caches it rewrites) and the
+/// and log files, the HSTS, Alt-Svc and TLS session caches it rewrites)
+/// and the
 /// `--output-dir` folder, which it puts in front of each output name. A
 /// config file (`-K`) may set any output, and so may a `-w` format that
 /// uses `%output{FILE}`, so those are unknown.
@@ -361,6 +362,7 @@ fn curl(words: &[&str]) -> Vec<FolderWord> {
             "etag-save",
             "hsts",
             "alt-svc",
+            "ssl-sessions",
         ],
         values: VALUES,
         bundles: true,

@@ -62,8 +62,9 @@ pub(super) fn written_paths(head: &str, words: &[&str]) -> Vec<FolderWord> {
         "scp" => scp(words),
         "unzip" => unzip(words),
         "cpio" => cpio(words),
-        "gzip" | "gunzip" | "xz" | "unxz" | "lzma" | "unlzma" | "zstd" | "unzstd" | "bzip2"
-        | "bunzip2" => compressor(head, words),
+        "gzip" | "gunzip" | "xz" | "unxz" | "lzma" | "unlzma" | "zstd" | "unzstd" | "zstdmt"
+        | "bzip2" | "bunzip2" | "pigz" | "unpigz" | "compress" | "uncompress" | "lz4"
+        | "unlz4" => compressor(head, words),
         "mktemp" | "gmktemp" => mktemp(words),
         "flock" => flock(words),
         "awk" | "gawk" | "mawk" | "nawk" => super::awk::written_paths(words),
@@ -79,14 +80,7 @@ pub(super) fn written_paths(head: &str, words: &[&str]) -> Vec<FolderWord> {
             },
             words,
         ),
-        "openssl" => write_options(
-            &Spec {
-                long: &["out", "keyout"],
-                single_dash_long: true,
-                ..Spec::default()
-            },
-            words,
-        ),
+        "openssl" => openssl(words),
         // `uniq [INPUT [OUTPUT]]` and `xxd [INFILE [OUTFILE]]` write their
         // second operand. xxd's long spellings (`-cols 8`) may shift the
         // operands, so every operand after the first counts.
@@ -157,6 +151,15 @@ fn operands<'w>(spec: &Spec, words: &[&'w str]) -> Vec<&'w str> {
         }
     }
     out
+}
+
+/// The folder holding the file a [`FolderWord::Raw`] names, for an option
+/// whose value is a prefix of the files the tool writes.
+fn parent_of_raw(word: FolderWord) -> FolderWord {
+    match word {
+        FolderWord::Raw(raw) => FolderWord::Parent(raw),
+        other => other,
+    }
 }
 
 fn raw_words(words: &[&str]) -> Vec<FolderWord> {
@@ -486,9 +489,11 @@ fn patch(words: &[&str], apple: bool) -> Vec<FolderWord> {
     out
 }
 
-/// `wget`'s output options, and the outputs a wgetrc command run with
-/// `-e`/`--execute` sets (`output_document=F` is `-O F`). wgetrc names
-/// ignore case, `_` and `-`. A config file (`--config`) may set anything.
+/// `wget`'s output options (the cookie, HSTS and rejected-URL files it
+/// saves too, and the WARC files named from a prefix), and the outputs a
+/// wgetrc command run with `-e`/`--execute` sets (`output_document=F` is
+/// `-O F`). wgetrc names ignore case, `_` and `-`. A config file
+/// (`--config`) may set anything.
 fn wget(words: &[&str]) -> Vec<FolderWord> {
     let mut out = write_options(
         &Spec {
@@ -498,6 +503,9 @@ fn wget(words: &[&str]) -> Vec<FolderWord> {
                 "directory-prefix",
                 "output-file",
                 "append-output",
+                "save-cookies",
+                "hsts-file",
+                "rejected-log",
             ],
             values: "tTwUeiBlARDIXQ",
             bundles: true,
@@ -505,6 +513,20 @@ fn wget(words: &[&str]) -> Vec<FolderWord> {
             ..Spec::default()
         },
         words,
+    );
+    out.extend(
+        write_options(
+            &Spec {
+                long: &["warc-file"],
+                values: "tTwUeiBlARDIXQOPoa",
+                bundles: true,
+                abbreviate: true,
+                ..Spec::default()
+            },
+            words,
+        )
+        .into_iter()
+        .map(parent_of_raw),
     );
     let commands = write_options(
         &Spec {
@@ -534,11 +556,12 @@ fn wget(words: &[&str]) -> Vec<FolderWord> {
             .filter(|ch| !matches!(ch, '_' | '-') && !ch.is_whitespace())
             .collect::<String>()
             .to_ascii_lowercase();
-        if matches!(
-            name.as_str(),
-            "outputdocument" | "dirprefix" | "logfile" | "appendoutput"
-        ) {
-            out.push(FolderWord::Raw(super::super::indirect::quote(value.trim())));
+        let value = FolderWord::Raw(super::super::indirect::quote(value.trim()));
+        match name.as_str() {
+            "outputdocument" | "dirprefix" | "logfile" | "appendoutput" | "savecookies"
+            | "hstsfile" | "rejectedlog" => out.push(value),
+            "warcfile" => out.push(parent_of_raw(value)),
+            _ => {}
         }
     }
     let config = write_options(
@@ -692,7 +715,7 @@ fn cpio(words: &[&str]) -> Vec<FolderWord> {
 /// files to compress (`xz --files`, `zstd --filelist`) decides which files
 /// are replaced, and the scan doesn't read it.
 fn compressor(head: &str, words: &[&str]) -> Vec<FolderWord> {
-    let zstd = head.ends_with("zstd");
+    let zstd = head.ends_with("zstd") || head == "zstdmt";
     let xz = matches!(head, "xz" | "unxz" | "lzma" | "unlzma");
     let spec = Spec {
         short: if zstd { "o" } else { "" },
@@ -703,12 +726,23 @@ fn compressor(head: &str, words: &[&str]) -> Vec<FolderWord> {
         },
         values: match head {
             "gzip" | "gunzip" => "S",
+            "pigz" | "unpigz" => "SAbCIJp",
+            "compress" | "uncompress" => "b",
             _ if xz => "SFCTM",
             _ if zstd => "D",
             _ => "",
         },
         long_values: match head {
             "gzip" | "gunzip" => &["suffix"],
+            "pigz" | "unpigz" => &[
+                "suffix",
+                "alias",
+                "blocksize",
+                "comment",
+                "iterations",
+                "maxsplits",
+                "processes",
+            ],
             // `--files[=FILE]` and `--files0[=FILE]` take only an attached
             // value.
             _ if xz => &[
@@ -921,6 +955,45 @@ fn flock(words: &[&str]) -> Vec<FolderWord> {
     } else {
         vec![FolderWord::Raw(file.to_owned())]
     }
+}
+
+
+/// The files `openssl` writes: `-out` and its kin, the random seed file,
+/// a CA's serial file (`-CAserial`, or the `.srl` file `-CAcreateserial`
+/// makes next to the `-CA` certificate), a TLS session or key log file,
+/// `ca -outdir` and the `ocsp` request and response files.
+fn openssl(words: &[&str]) -> Vec<FolderWord> {
+    let mut out = write_options(
+        &Spec {
+            long: &[
+                "out",
+                "keyout",
+                "writerand",
+                "CAserial",
+                "sess_out",
+                "keylogfile",
+                "outdir",
+                "respout",
+                "reqout",
+            ],
+            single_dash_long: true,
+            ..Spec::default()
+        },
+        words,
+    );
+    let creates_serial = words.iter().any(|raw| {
+        decode_literal_word(raw)
+            .is_some_and(|word| matches!(word.as_str(), "-CAcreateserial" | "--CAcreateserial"))
+    });
+    if creates_serial {
+        let ca = Spec {
+            long: &["CA"],
+            single_dash_long: true,
+            ..Spec::default()
+        };
+        out.extend(write_options(&ca, words).into_iter().map(parent_of_raw));
+    }
+    out
 }
 
 #[cfg(test)]
