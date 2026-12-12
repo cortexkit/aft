@@ -171,17 +171,7 @@ pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {
                 .extend(gap["file"].as_str());
             continue;
         }
-        let cause = match classify(kind, code, reason) {
-            Cause::NoWorkspace(_)
-                if kind == "uncovered_file"
-                    && gap["reason"].as_str().is_some_and(|reason| {
-                        reason.starts_with("outside_project_root_unverified:")
-                    }) =>
-            {
-                Cause::OutsideProject
-            }
-            cause => cause,
-        };
+        let cause = classify(kind, code, reason);
         let starting = cause == Cause::Starting;
         let group = groups.entry(cause).or_default();
         if starting {
@@ -325,9 +315,14 @@ pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {
         };
         let punctuation = if files == 0 { ":" } else { ";" };
         let headline_explanation = if cause == Cause::OutsideProject {
-            "; AFT runs language servers only inside it"
+            let checker = if only_language.is_some() {
+                "checker"
+            } else {
+                "checkers"
+            };
+            format!("; AFT runs the {names} {checker} only inside it")
         } else {
-            ""
+            String::new()
         };
         out.push(Gap {
             rank: Rank::Diagnostics,

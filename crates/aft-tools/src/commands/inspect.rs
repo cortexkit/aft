@@ -13,7 +13,7 @@ use crate::context::AppContext;
 use crate::inspect::diagnostics_category::{
     indexing_wait_reason, inspect_request_timeout, run_diagnostics_category, scope_walk_gap,
     scoped_coverage_candidates, start_inspect_rust_checks, InspectProducerWaitGap,
-    InspectRustCheck, ScopeWalkBudget,
+    InspectRustCheck, ScopeWalkBudget, OUTSIDE_PROJECT_REASON, OUTSIDE_PROJECT_REASON_CODE,
 };
 use crate::inspect::{
     format_wait_text, InspectCache, InspectCategory, InspectPhaseEntry, InspectPhaseId,
@@ -37,8 +37,6 @@ const MAX_TOP_K: usize = 100;
 // The remaining reasons stay in the body and structured gaps. This is a
 // presentation limit, not a limit on analysis or completion accounting.
 const MAX_INSPECT_HEADER_PARTS: usize = 3;
-const OUTSIDE_PROJECT_REASON_CODE: &str = "outside_project_folders";
-const OUTSIDE_PROJECT_REASON: &str = "outside this session's project folder";
 // Early waits use at most half the remaining work time so a slow producer
 // leaves room for other categories. Concurrent compiler checks and diagnostics
 // collected last can use the remaining request work budget.
@@ -7236,7 +7234,7 @@ mod deferred_terminal_tests {
                 let text = data["text"].as_str().unwrap();
                 assert_eq!(
                     text.lines().next(),
-                    Some("PARTIAL: Rust wasn't checked for errors (outside this session's project folder; AFT runs language servers only inside it)."),
+                    Some("PARTIAL: Rust wasn't checked for errors (outside this session's project folder; AFT runs the Rust checker only inside it)."),
                     "{data:#}"
                 );
                 assert!(
@@ -7285,6 +7283,66 @@ mod deferred_terminal_tests {
                         "{text}"
                     );
                 }
+            }
+        }
+
+        #[test]
+        fn external_typescript_keeps_timeout_and_retry_at_cutoff() {
+            let (_root, ctx, mut req) = fixture(true);
+            let (checkout, rust) = outside_rust_checkout(&mut req);
+            let typescript = checkout.path().join("src/side.ts");
+            std::fs::write(&typescript, "export const side = 1;\n").unwrap();
+            std::fs::write(checkout.path().join("tsconfig.json"), "{}").unwrap();
+            req.params["scope"] = serde_json::json!(typescript);
+            for after_inventory in [false, true] {
+                let data = cutoff(Arc::clone(&ctx), &req, after_inventory);
+                let text = data["text"].as_str().unwrap();
+                assert!(!text.contains("outside this session"), "{text}");
+                assert!(text.contains("didn't finish this time. Retry."), "{text}");
+                assert!(data["partial_reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("retry aft_inspect"));
+            }
+
+            req.params["scope"] = serde_json::json!([rust, typescript]);
+            req.params["topK"] = 20.into();
+            let data = cutoff(ctx, &req, true);
+            let text = data["text"].as_str().unwrap();
+            assert!(
+                text.contains("- Rust errors: 1 file; outside this session's project folder."),
+                "{text}"
+            );
+            assert!(text.contains("didn't finish this time. Retry."), "{text}");
+        }
+
+        #[test]
+        fn external_python_is_not_retryable_at_cutoff() {
+            let (_root, ctx, mut req) = fixture(true);
+            let (checkout, _) = outside_rust_checkout(&mut req);
+            let python = checkout.path().join("src/side.py");
+            std::fs::write(&python, "side = 1\n").unwrap();
+            std::fs::write(
+                checkout.path().join("pyproject.toml"),
+                "[project]\nname = \"side\"\n",
+            )
+            .unwrap();
+            req.params["scope"] = serde_json::json!(python);
+            for after_inventory in [false, true] {
+                let data = cutoff(Arc::clone(&ctx), &req, after_inventory);
+                let text = data["text"].as_str().unwrap();
+                assert_eq!(text.lines().next(), Some("PARTIAL: Python wasn't checked for errors (outside this session's project folder; AFT runs the Python checker only inside it)."), "{text}");
+                assert!(
+                    text.contains(
+                        "- Python errors: 1 file; outside this session's project folder."
+                    ),
+                    "{text}"
+                );
+                assert!(!text.contains("Retry"), "{text}");
+                assert!(
+                    !data["partial_reason"].as_str().unwrap().contains("retry"),
+                    "{data:#}"
+                );
             }
         }
 

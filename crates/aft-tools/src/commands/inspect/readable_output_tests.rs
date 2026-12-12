@@ -269,7 +269,7 @@ fn inspect_gap_wording_rolls_up_languages_without_rendering_internal_reasons() {
         "kind": "uncovered_file",
         "file": "/sibling/src/lib.rs",
         "reason": "outside_project_root_unverified: no LSP producer has a current diagnostic report for this file",
-        "cause": {"producer": "rust", "reason": "no workspace root marker found (looked for Cargo.toml)"},
+        "cause": {"producer": "rust", "reason_code": "outside_project_folders", "reason": "outside this session's project folder"},
     }));
     payloads.insert(InspectCategory::Diagnostics, diagnostics(Vec::new(), gaps));
     let outcome = header_response(&payloads, &Sections::summary_only());

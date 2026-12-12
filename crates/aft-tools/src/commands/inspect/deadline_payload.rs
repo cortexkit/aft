@@ -2,6 +2,7 @@ use std::sync::OnceLock;
 
 use super::*;
 use crate::inspect::diagnostics_category::CURRENT_CONTENT_UNVERIFIED_REASON;
+use crate::lsp::registry::project_bounded_server_extensions;
 
 const WAIT_BUDGET_REASON: &str = "analysis did not finish within its wait budget";
 
@@ -132,21 +133,29 @@ fn deadline_payload(
         let payload = if !requested {
             serde_json::json!({"status": "not_requested"})
         } else if category == InspectCategory::Diagnostics {
-            let mut outside_files = 0;
+            let mut rejected_files = 0;
+            let mut bounded_extensions = None;
             let mut gaps = files.iter().map(|file| {
                 let path = scope_root_display(&snapshot.project_root, file);
                 if !file.starts_with(&snapshot.project_root) {
-                    outside_files += 1;
-                    return serde_json::json!({
-                        "kind": "uncovered_file", "file": path,
-                        "reason": format!("outside_project_root_unverified: {OUTSIDE_PROJECT_REASON}"),
-                        "cause": {
-                            "producer": file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rs")).then_some("rust"),
-                            "root": null,
-                            "reason_code": OUTSIDE_PROJECT_REASON_CODE,
-                            "reason": OUTSIDE_PROJECT_REASON,
-                        },
+                    let bounded = bounded_extensions.get_or_insert_with(|| {
+                        project_bounded_server_extensions(&snapshot.config)
                     });
+                    if let Some(producer) = file.extension().and_then(|ext| ext.to_str())
+                        .and_then(|ext| bounded.get(&ext.to_ascii_lowercase()))
+                    {
+                        rejected_files += 1;
+                        return serde_json::json!({
+                            "kind": "uncovered_file", "file": path,
+                            "reason": format!("outside_project_root_unverified: {OUTSIDE_PROJECT_REASON}"),
+                            "cause": {
+                                "producer": producer.id_str(),
+                                "root": null,
+                                "reason_code": OUTSIDE_PROJECT_REASON_CODE,
+                                "reason": OUTSIDE_PROJECT_REASON,
+                            },
+                        });
+                    }
                 }
                 serde_json::json!({
                     "kind": "uncovered_file", "file": path,
@@ -154,12 +163,12 @@ fn deadline_payload(
                 })
             }).collect::<Vec<_>>();
             // Until the inventory is complete, in-project files may still be uncounted.
-            let only_outside = outside_files > 0
-                && outside_files == files.len()
+            let only_rejected = rejected_files > 0
+                && rejected_files == files.len()
                 && inventory.is_some_and(|(_, count, completeness)| {
-                    completeness.is_complete() && count == outside_files as u64
+                    completeness.is_complete() && count == rejected_files as u64
                 });
-            if !only_outside {
+            if !only_rejected {
                 gaps.push(gap);
             }
             serde_json::json!({"complete": false, "items": [], "gaps": gaps})

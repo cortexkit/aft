@@ -57,6 +57,10 @@ pub const CURRENT_CONTENT_UNVERIFIED_REASON: &str =
 const NO_DIAGNOSTICS_PRODUCER_REASON: &str = "no LSP producer is registered for this file type";
 #[doc(hidden)]
 pub const UNSUPPORTED_DIAGNOSTICS_REASON_CODE: &str = "language_unsupported";
+#[doc(hidden)]
+pub const OUTSIDE_PROJECT_REASON_CODE: &str = "outside_project_folders";
+#[doc(hidden)]
+pub const OUTSIDE_PROJECT_REASON: &str = "outside this session's project folder";
 
 #[doc(hidden)]
 pub enum InspectProducerWaitGap {
@@ -175,6 +179,7 @@ struct CoverageCause {
     /// no producer applies.
     root: Option<PathBuf>,
     reason: String,
+    reason_code: Option<&'static str>,
 }
 
 impl CoverageCause {
@@ -183,6 +188,7 @@ impl CoverageCause {
             producer: None,
             root: None,
             reason: reason.to_string(),
+            reason_code: None,
         }
     }
 
@@ -191,6 +197,7 @@ impl CoverageCause {
             producer: Some(server_id(key)),
             root: Some(key.root.clone()),
             reason,
+            reason_code: None,
         }
     }
 
@@ -624,6 +631,7 @@ fn collect_diagnostics_category(
                     producer: Some(server_id(&key)),
                     root: Some(key.root),
                     reason: CURRENT_CONTENT_UNVERIFIED_REASON.into(),
+                    reason_code: None,
                 },
             });
         }
@@ -1541,6 +1549,7 @@ impl DiagnosticsCollection {
                                 producer: Some(server_id(key)),
                                 root: Some(key.root.clone()),
                                 reason: reason.clone(),
+                                reason_code: None,
                             },
                         });
                     }
@@ -1572,6 +1581,7 @@ impl DiagnosticsCollection {
                                 reason
                             }
                         },
+                        reason_code: None,
                     },
                 });
                 continue;
@@ -1596,6 +1606,7 @@ impl DiagnosticsCollection {
                         producer: Some(server_id(key)),
                         root: Some(key.root.clone()),
                         reason: reason.clone(),
+                        reason_code: None,
                     },
                 });
                 continue;
@@ -1724,18 +1735,30 @@ impl DiagnosticsCollection {
         batch_keys: Option<&HashSet<ServerKey>>,
     ) -> Option<CoverageCause> {
         let config = &snapshot.config;
+        let project_root = config
+            .project_root
+            .as_deref()
+            .unwrap_or(&snapshot.project_root);
+        let servers = servers_for_file(file, config);
+        if let Some(server) = servers.first().filter(|_| {
+            !file.starts_with(&snapshot.project_root)
+                && servers
+                    .iter()
+                    .all(|server| server.kind.is_project_bounded())
+        }) {
+            return Some(CoverageCause {
+                producer: Some(server.kind.id_str().to_string()),
+                root: None,
+                reason: OUTSIDE_PROJECT_REASON.to_string(),
+                reason_code: Some(OUTSIDE_PROJECT_REASON_CODE),
+            });
+        }
         let manager = ctx.lsp_manager();
         let lsp = manager.lock();
         let mut best: Option<(u8, CoverageCause)> = None;
-        for def in servers_for_file(file, config) {
+        for def in servers {
             let producer = def.kind.id_str().to_string();
-            let root = def.workspace_root_for_file_with_project_root(
-                file,
-                config
-                    .project_root
-                    .as_deref()
-                    .or(Some(snapshot.project_root.as_path())),
-            );
+            let root = def.workspace_root_for_file_with_project_root(file, Some(project_root));
             let (rank, reason) = match &root {
                 None => (
                     4,
@@ -1763,6 +1786,7 @@ impl DiagnosticsCollection {
                         producer: Some(producer),
                         root,
                         reason,
+                        reason_code: None,
                     },
                 ));
             }
@@ -1969,7 +1993,9 @@ impl DiagnosticsCollection {
                     "reason": gap.cause.reason,
                 },
             });
-            if gap.reason == NO_DIAGNOSTICS_PRODUCER_REASON {
+            if let Some(code) = gap.cause.reason_code {
+                row["cause"]["reason_code"] = code.into();
+            } else if gap.reason == NO_DIAGNOSTICS_PRODUCER_REASON {
                 let language = aft_base::lang_id::language_by_extension(&gap.file)
                     .map(language_name)
                     .unwrap_or_else(|| {
@@ -2182,6 +2208,7 @@ fn sweep_cause(sweep: &ScopedSweep, file: &Path) -> Option<CoverageCause> {
             reason: format!(
                 "not examined: a scoped inspect opens at most {SCOPED_SWEEP_FILE_CAP} files; narrow the scope"
             ),
+            reason_code: None,
         });
     }
     sweep
@@ -2191,6 +2218,7 @@ fn sweep_cause(sweep: &ScopedSweep, file: &Path) -> Option<CoverageCause> {
             producer: Some(server_id(key)),
             root: Some(key.root.clone()),
             reason: reason.clone(),
+            reason_code: None,
         })
 }
 
@@ -2455,6 +2483,7 @@ mod payload_count_tests {
                     producer: Some(super::server_id(key)),
                     root: Some(key.root.clone()),
                     reason: super::CURRENT_CONTENT_UNVERIFIED_REASON.into(),
+                    reason_code: None,
                 },
             });
         }
@@ -2513,6 +2542,7 @@ mod payload_count_tests {
                 producer: Some(super::server_id(&rust)),
                 root: Some(rust.root.clone()),
                 reason: super::CURRENT_CONTENT_UNVERIFIED_REASON.into(),
+                reason_code: None,
             },
         });
         collected.apply_saved_check(&rust, check, Some(&[file]), |_| false);
@@ -3274,6 +3304,7 @@ mod payload_count_tests {
                 producer: Some("rust".into()),
                 root: Some(PathBuf::from("/repo")),
                 reason: "rust-analyzer is unavailable".into(),
+                reason_code: None,
             },
         });
 
