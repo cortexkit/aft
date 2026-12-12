@@ -33,6 +33,8 @@ class HotPathHarnessTests(unittest.TestCase):
         footer = "\n\n[AFT E? W? | ~D? U2874 C? | T?]"
         reminder = "\n\n<system-reminder>\nThis is the 3rd identical call (same command, same output) in 90s. This call is not returning anything new.\n</system-reminder>"
         self.assertEqual(without_volatile_footers(rows + reminder + footer), rows)
+        reminder = "\n\n<system-reminder>\nThis call has returned the same output several times in a row; it is not returning anything new. If you are waiting, use a watch.\n</system-reminder>"
+        self.assertEqual(without_volatile_footers(rows + reminder + footer), rows)
         self.assertEqual(without_volatile_footers(rows + "\n\n<system-reminder>\nother warning\n</system-reminder>"), rows + "\n\n<system-reminder>\nother warning\n</system-reminder>")
         self.assertEqual(without_volatile_footers(rows + "\n"), rows + "\n")
         self.assertEqual(without_volatile_footers(footer + "\nsource continues"), footer + "\nsource continues")
