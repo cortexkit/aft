@@ -1543,7 +1543,7 @@ pub(crate) fn main() -> io::Result<()> {
                         if std::env::var_os("AFT_FAKE_LSP_STALE_RESULT_ON_CHANGE").is_some() {
                             // Model a server still treating a cached diagnostic result as current
                             // when the client asks to reuse it after sending different text.
-                            let response = if params.get("previousResultId").and_then(Value::as_str)
+                            let response = if params.as_ref().and_then(|p| p["previousResultId"].as_str())
                                 == Some("broken-content")
                             {
                                 json!({"kind": "unchanged", "resultId": "broken-content"})
