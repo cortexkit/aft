@@ -16,7 +16,7 @@ use crate::access_policy::AccessOperation;
 
 /// A project below the crate's `target` folder, outside the system temp
 /// folder, holding the file `f` and the link `p -> /proc/self/cwd`.
-fn project() -> (tempfile::TempDir, PathBuf) {
+pub(super) fn project() -> (tempfile::TempDir, PathBuf) {
     let scratch = std::env::current_dir()
         .unwrap()
         .join("target/bash-scanner-review-1");
@@ -35,7 +35,9 @@ fn own_folder() -> PathBuf {
     std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap()
 }
 
-fn targets(asks: &[PermissionAsk]) -> impl Iterator<Item = &crate::access_policy::AccessGrant> {
+pub(super) fn targets(
+    asks: &[PermissionAsk],
+) -> impl Iterator<Item = &crate::access_policy::AccessGrant> {
     asks.iter()
         .filter(|ask| ask.kind == PermissionKind::ExternalDirectory)
         .flat_map(|ask| ask.targets.iter())
@@ -43,7 +45,7 @@ fn targets(asks: &[PermissionAsk]) -> impl Iterator<Item = &crate::access_policy
 
 /// The line asks to write `/usr` or a place below it, and reports nothing
 /// in the scanning process's own folder.
-fn writes_usr(asks: &[PermissionAsk]) -> bool {
+pub(super) fn writes_usr(asks: &[PermissionAsk]) -> bool {
     let own = own_folder();
     targets(asks)
         .any(|target| target.path.starts_with("/usr") && target.operation == AccessOperation::Write)
@@ -57,7 +59,7 @@ fn reads_usr_only(asks: &[PermissionAsk]) -> bool {
         })
 }
 
-fn assert_rows(
+pub(super) fn assert_rows(
     rows: &[(&str, &str)],
     scan: impl Fn(&str) -> Vec<PermissionAsk>,
     ok: impl Fn(&[PermissionAsk]) -> bool,

@@ -22,6 +22,7 @@ mod comparison_word_tests;
 mod copied_links;
 mod copy_options;
 mod created_links;
+mod descriptor_aliases;
 mod executable_case;
 mod folder_options;
 mod function_scope;
@@ -101,6 +102,8 @@ mod review_twenty_three_tests;
 mod review_twenty_two_tests;
 #[cfg(all(test, unix))]
 mod scanner_review_one_tests;
+#[cfg(all(test, unix))]
+mod scanner_review_two_tests;
 #[cfg(test)]
 mod token_boundaries_tests;
 #[cfg(test)]

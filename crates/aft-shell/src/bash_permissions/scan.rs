@@ -399,6 +399,9 @@ fn scan_at_depth(
     let source = repaired.as_deref().unwrap_or(command);
 
     let root = tree.root_node();
+    // Input redirects of a line that writes through `/dev/stdin` and its kin
+    // may be written (see `descriptor_aliases`).
+    let _aliases = super::descriptor_aliases::enter(root, source);
     let Some((command_nodes, heredoc_args)) = super::heredoc_args::permission_commands(root) else {
         return vec![parse_failed_ask(true)];
     };
@@ -2575,7 +2578,10 @@ enum RedirectTarget {
         input_only: bool,
     },
     RelativeToUnknown,
-    Dynamic,
+    /// A target the scan can't spell out; `input_only` as for `Path`.
+    Dynamic {
+        input_only: bool,
+    },
 }
 
 pub(super) enum PathArgTarget {
@@ -2597,6 +2603,9 @@ fn push_redirect_target(
     unknown_cwd: &mut bool,
     target: RedirectTarget,
 ) {
+    // An input file the line may write through a descriptor alias counts as
+    // written (see `descriptor_aliases`).
+    let reads_only = |input_only: bool| input_only && !super::descriptor_aliases::reopens();
     match target {
         RedirectTarget::Path { path, input_only } => {
             push_external_path(
@@ -2604,15 +2613,19 @@ fn push_redirect_target(
                 seen,
                 project_root,
                 &path,
-                redirect_operation(input_only),
+                redirect_operation(reads_only(input_only)),
                 read_exemption,
             );
         }
         RedirectTarget::RelativeToUnknown => *unknown_cwd = true,
-        // Dynamic redirect target (e.g. `echo hi > "$FOO/bar"`): no
+        // An input file the scan can't spell out that the line may write.
+        RedirectTarget::Dynamic { input_only: true } if super::descriptor_aliases::reopens() => {
+            *unknown_cwd = true
+        }
+        // Other dynamic redirect targets (e.g. `echo hi > "$FOO/bar"`): no
         // external_directory ask, same rationale as dynamic path args — match
         // native OpenCode and rely on the bash approval.
-        RedirectTarget::Dynamic => {}
+        RedirectTarget::Dynamic { .. } => {}
     }
 }
 
@@ -2762,7 +2775,7 @@ fn collect_redirection_targets_from_node(
                 continue;
             }
             if is_dynamic_node(child) {
-                on_target(RedirectTarget::Dynamic);
+                on_target(RedirectTarget::Dynamic { input_only });
                 continue;
             }
             if matches!(
@@ -2783,7 +2796,7 @@ fn collect_redirection_targets_from_node(
                     PathArgTarget::RelativeToUnknown => {
                         on_target(RedirectTarget::RelativeToUnknown);
                     }
-                    PathArgTarget::Dynamic => on_target(RedirectTarget::Dynamic),
+                    PathArgTarget::Dynamic => on_target(RedirectTarget::Dynamic { input_only }),
                     PathArgTarget::None => {}
                 }
             }
