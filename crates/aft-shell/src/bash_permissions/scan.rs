@@ -3362,9 +3362,49 @@ pub(super) fn expanded_text(arg: &str, cwd: Option<&Path>) -> Result<String, Pat
     };
     let text = home(&text, cwd);
     if dynamic(&text) {
+        if per_process_prefix(&text) {
+            return Err(PathArgTarget::RelativeToUnknown);
+        }
         return Err(PathArgTarget::Dynamic);
     }
     Ok(text)
+}
+
+/// Whether the fixed text before the first expansion in `text` may lead
+/// into one of the folders the kernel gives each process for itself,
+/// `/proc` or `/dev/fd`. Such a path leads through the shell's own folders,
+/// which the scan can't place, whatever the expansion gives:
+/// `/proc/$$/cwd/..` climbs out of the shell's working folder. The names
+/// are read in turn, folding `.`, `..` and repeated slashes, and the path
+/// counts once any prefix of it names one of those folders, so a later
+/// `..` can't fold it away (`/dev/fd/../cwd` is `/proc/self/cwd`). The
+/// last name, which the expansion may continue, counts when it starts
+/// like one (`/proc$x`).
+fn per_process_prefix(text: &str) -> bool {
+    let fixed = &text[..text.find(['$', '`']).unwrap_or(text.len())];
+    let Some(rest) = fixed.strip_prefix('/') else {
+        return false;
+    };
+    let reaches = |names: &[&str]| matches!(names, ["proc", ..] | ["dev", "fd", ..]);
+    let (complete, partial) = rest.rsplit_once('/').unwrap_or(("", rest));
+    let mut names = Vec::new();
+    for name in complete.split('/') {
+        match name {
+            "" | "." => {}
+            ".." => {
+                names.pop();
+            }
+            name => names.push(name),
+        }
+        if reaches(&names) {
+            return true;
+        }
+    }
+    match names.as_slice() {
+        [] => partial.starts_with("proc"),
+        ["dev"] => partial.starts_with("fd"),
+        _ => false,
+    }
 }
 
 /// The target of a word bash passes as exactly `text`, with no expansion

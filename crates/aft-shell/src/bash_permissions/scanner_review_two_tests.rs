@@ -76,3 +76,27 @@ fn a_write_through_a_descriptor_alias_writes_the_input_files() {
     assert_rows(&reads, &scan, reads_usr_x_only);
     assert_rows(&[("inside", "cat f > /dev/stdout")], &scan, reads_inside);
 }
+
+/// A path whose fixed text leads into a per-process folder leads wherever
+/// the shell's own folders are, whatever the expansion gives:
+/// `/proc/$$/cwd/..` climbs out of the shell's working folder.
+#[test]
+fn a_per_process_path_with_an_expansion_asks_for_the_exact_command() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let rows = [
+        ("cwd", "echo x > /proc/$$/cwd/../sib/x"),
+        ("root", "cat f > /proc/$BASHPID/root/usr/x"),
+        ("braces", "echo x > /proc/${BASHPID}/cwd/x"),
+        ("quoted", "echo x > \"/proc/$$/cwd/../x\""),
+        ("dot", "echo x > /./proc/$$/cwd/../x"),
+        ("fd", "echo x > /dev/fd/$n/x"),
+        ("touch", "touch /proc/$$/cwd/../x"),
+        ("read", "cat /proc/$$/root/usr/x"),
+        // A later `..` can't climb back out, and a name the expansion
+        // finishes may be `proc`.
+        ("climb", "cat /dev/fd/../cwd/$x"),
+        ("partial", "cat /proc$p/self/cwd/x"),
+    ];
+    assert_rows(&rows, &scan, unknown_cwd);
+}
