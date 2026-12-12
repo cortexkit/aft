@@ -143,7 +143,7 @@ fn canonical_path(path: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use aft_engine::test_bridge::display_data::surfaces::{
-        bind_for_test, root_fixture_config, settled, write,
+        bind_for_test, root_fixture_config, write,
     };
     use serde_json::json;
 
@@ -156,6 +156,22 @@ mod tests {
         let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
         ctx.set_canonical_cache_root(root.to_path_buf());
         ctx
+    }
+
+    fn bind_ready_callgraph(ctx: &AppContext) {
+        bind_for_test(ctx);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        // The graph can be published while the build is still marked active.
+        // Wait until zoom can read it without waiting for a writer.
+        while !matches!(ctx.probe_data_checkout(), Some(DataCheckoutProbe::Bound(checkout))
+            if checkout.checkout().try_ready_callgraph_view().is_some())
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the bound call graph never became available to the definition hint"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
@@ -179,8 +195,7 @@ mod tests {
             write(&root, file, content);
         }
         let target = root.join("src/lib.rs");
-        bind_for_test(&ctx);
-        settled(&ctx);
+        bind_ready_callgraph(&ctx);
         let mut req: RawRequest =
             serde_json::from_value(json!({"id":"miss","command":"zoom"})).unwrap();
         let mut sources = BTreeSet::new();
@@ -237,8 +252,7 @@ mod tests {
             );
         }
         write(&root, "src/single.ts", "export function uniqueName() {}\n");
-        bind_for_test(&ctx);
-        settled(&ctx);
+        bind_ready_callgraph(&ctx);
         let zoom = |name| {
             let req = serde_json::from_value(
                 json!({"id":"miss","command":"zoom", "file":target,"symbol":name}),
@@ -275,8 +289,8 @@ mod tests {
         };
         let fallback = "symbol 'lighthouse' not found. Retrying this exact zoom call will fail again. This file has 1 symbols; closest is `quasar` (lines 1-1). The requested symbol may be in another file, so change `target` or `symbols`.";
         assert_eq!(zoom("lighthouse")["message"], fallback);
-        bind_for_test(&ctx);
-        settled(&ctx);
+        bind_ready_callgraph(&ctx);
+        assert_eq!(zoom("lighthouse")["message"], "symbol 'lighthouse' not found in this file. It is defined in src/other.ts:2 (function). Change `target` to that file.");
         let checkout = ctx.data_checkout().unwrap();
         checkout.checkout().with_live_write_lock_for_test(|| {
             assert_eq!(zoom("lighthouse")["message"], fallback);

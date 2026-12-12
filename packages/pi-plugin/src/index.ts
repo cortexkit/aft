@@ -191,7 +191,7 @@ const PLUGIN_VERSION: string = (() => {
   }
 })();
 
-const ANNOUNCEMENT_VERSION = "0.73.1";
+const ANNOUNCEMENT_VERSION = "0.73.2";
 const ANNOUNCEMENT_FEATURES: string[] = [
   "aft_zoom names where a missed symbol is defined.",
   "More shell commands pass permission checks without asking.",

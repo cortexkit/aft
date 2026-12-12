@@ -272,7 +272,7 @@ maybeDescribe("e2e semantic search tool", () => {
     pools.push(pool);
 
     const bridgeA = pool.getBridge(projectA);
-    const deadline = Date.now() + 20_000;
+    const deadline = Date.now() + 30_000;
     let statusA = await bridgeA.send("status");
     while (statusA.search_index?.status !== "ready" && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 100));
@@ -283,15 +283,24 @@ maybeDescribe("e2e semantic search tool", () => {
     const tools = semanticTools(createPluginContext(pool, storageDir));
     const sdkCtx = createSdkContext(projectB);
     const expectedFile = join(projectA, "src", "lib.rs");
-    // Wait for A's publication before B binds it: an early bounded-walk hit
-    // would not exercise the borrowed engine's path presentation.
-    const output = await tools.aft_search.execute(
-      { query: "handle_request", hint: "literal", path: projectA },
-      sdkCtx,
-    );
+    const unindexedReply = "no AFT index for this project was usable";
+    const searchFromB = () =>
+      tools.aft_search.execute(
+        { query: "handle_request", hint: "literal", path: projectA },
+        sdkCtx,
+      );
+
+    // A's status reports its own ready view. B must independently open and
+    // validate that checkout; a filesystem hit does not prove it borrowed the index.
+    let output = await searchFromB();
+    while (output.includes(unindexedReply) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      output = await searchFromB();
+    }
     expect(output).toContain(expectedFile);
     expect(output).toContain("[exact]");
     expect(output).toContain("trigram: ready");
+    expect(output).not.toContain(unindexedReply);
     expect(output).not.toContain("answered by a filesystem scan");
   }, 40_000);
 });
