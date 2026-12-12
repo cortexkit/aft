@@ -257,12 +257,9 @@ pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {
                         "language"
                     }
                 ),
-                RETRY_MINUTE.into(),
+                String::new(),
             ),
-            Cause::Limit => (
-                "too many language servers were busy".into(),
-                RETRY_MINUTE.into(),
-            ),
+            Cause::Limit => ("too many language servers were busy".into(), String::new()),
             Cause::Starting => ("the checker is still starting".into(), retry(estimate_ms)),
             Cause::Missing => {
                 let reason = if labels.len() == 1 {

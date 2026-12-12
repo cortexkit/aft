@@ -347,6 +347,9 @@ export function inspectTools(ctx: PluginContext): Record<string, ToolDefinition>
             "Rows to skip independently in each drill-down list. Default 0; follow next_offset in each list envelope.",
           ),
       ),
+      includeTests: arg(
+        z.boolean().optional().describe("Include test and fixture roots in diagnostics."),
+      ),
       topK: arg(
         z
           .number()
@@ -366,6 +369,7 @@ export function inspectTools(ctx: PluginContext): Record<string, ToolDefinition>
       if (scoped.scope !== undefined) rawArgs.scope = scoped.scope;
       if (args.topK !== undefined && args.topK !== null) rawArgs.topK = args.topK;
       if (args.offset !== undefined && args.offset !== null) rawArgs.offset = args.offset;
+      if (args.includeTests !== undefined) rawArgs.includeTests = args.includeTests;
       const response = await callToolCall(ctx, context, "inspect", rawArgs, {
         transportTimeoutMs:
           resolveInspectDiagnosticsTimeoutMs(ctx.config) + INSPECT_TRANSPORT_HEADROOM_MS,

@@ -1,0 +1,235 @@
+use super::*;
+
+/// A file can select several producers. Cache the associations along with the
+/// discovery result so overlapping roots and duplicate watcher events count once.
+#[derive(Clone, Debug, Default)]
+pub(super) struct InspectFiles(Arc<HashMap<PathBuf, Vec<ServerKey>>>);
+
+impl InspectFiles {
+    pub(super) fn add(&mut self, file: &Path, key: &ServerKey) {
+        let keys = Arc::make_mut(&mut self.0)
+            .entry(file.to_path_buf())
+            .or_default();
+        if !keys.contains(key) {
+            keys.push(key.clone());
+        }
+    }
+
+    pub(super) fn counts(&self) -> HashMap<ServerKey, usize> {
+        let mut counts = HashMap::new();
+        for key in self.0.values().flatten() {
+            *counts.entry(key.clone()).or_default() += 1;
+        }
+        counts
+    }
+}
+
+impl ApplicableServerSnapshot {
+    /// Attempt the largest in-scope producers first; ties keep the stable
+    /// kind and workspace ordering used by discovery.
+    pub fn prioritize_for_inspect(&mut self) {
+        let counts = &self.file_counts;
+        self.server_keys.sort_by(|left, right| {
+            counts[right]
+                .cmp(&counts[left])
+                .then_with(|| server_key_sort(left, right))
+        });
+    }
+
+    pub fn inspect_file_counts(&self) -> &HashMap<ServerKey, usize> {
+        &self.file_counts
+    }
+}
+
+/// Discover producers from the same file inventory as normal LSP discovery,
+/// but don't spend a slot on a nested root made up entirely of excluded tests.
+pub fn walk_inspect_area(
+    project_root: &Path,
+    scope_roots: Option<&[PathBuf]>,
+    config: &Config,
+    deadline: Instant,
+    include_tests: bool,
+) -> Result<ApplicabilityWalk, ApplicabilityResolutionError> {
+    let mut walk = walk_applicable_area_with_tests(
+        project_root,
+        scope_roots,
+        config,
+        Some(deadline),
+        include_tests,
+    )?;
+    if !include_tests {
+        let project_root = crate::path_identity::canonicalize_normalized(project_root);
+        let mut examples = HashMap::new();
+        for (path, keys) in &*walk.inspect_files.0 {
+            let relative = path
+                .strip_prefix(&project_root)
+                .unwrap_or(path)
+                .to_string_lossy();
+            if crate::inspect::job::is_test_tree_file(&relative) {
+                continue;
+            }
+            for key in keys {
+                examples.entry(key).or_insert(path);
+            }
+        }
+        walk.candidates.retain_mut(|candidate| {
+            if candidate.key.root == project_root {
+                true
+            } else if let Some(path) = examples.get(&candidate.key) {
+                candidate.source_file.clone_from(path);
+                true
+            } else {
+                false
+            }
+        });
+    }
+    Ok(walk)
+}
+
+/// Check whether a topology change preserves the discovered server set and
+/// markers. If it does, update just the inventory used to rank those servers.
+pub(in crate::lsp) struct ApplicabilityTopologyCheck<'a> {
+    walk: &'a ApplicabilityWalk,
+    root: &'a Path,
+    keys: HashSet<ServerKey>,
+    resolver: crate::lsp::registry::WalkServerResolver<'a>,
+    files: InspectFiles,
+}
+
+impl<'a> ApplicabilityTopologyCheck<'a> {
+    pub(in crate::lsp) fn new(
+        walk: &'a ApplicabilityWalk,
+        root: &'a Path,
+        config: &'a Config,
+    ) -> Self {
+        Self {
+            walk,
+            root,
+            keys: walk
+                .candidates
+                .iter()
+                .map(|candidate| candidate.key.clone())
+                .collect(),
+            resolver: crate::lsp::registry::WalkServerResolver::new(
+                config,
+                crate::lsp::roots::RootPathMode::WalkEntry,
+            ),
+            files: walk.inspect_files.clone(),
+        }
+    }
+
+    pub(in crate::lsp) fn absorbs_present_file(&mut self, file: &Path) -> bool {
+        let Ok(relative) = file.strip_prefix(self.root) else {
+            return true;
+        };
+        for (index, component) in relative.components().enumerate() {
+            let name = component.as_os_str().to_string_lossy();
+            if name.starts_with('.') || crate::lsp::roots::skip_in_server_walk(&name, index + 1) {
+                return true;
+            }
+        }
+        if self.resolver.marker_servers(file).next().is_some() {
+            return false;
+        }
+        let mut covered = true;
+        self.resolver
+            .for_each_file_server(file, |definition, root| {
+                let key = ServerKey {
+                    kind: definition.kind.clone(),
+                    root: root.to_path_buf(),
+                };
+                covered &= self.keys.contains(&key);
+                self.files.add(file, &key);
+            });
+        covered
+    }
+
+    pub(in crate::lsp) fn survives_removed_path(&mut self, path: &Path) -> bool {
+        if self.files.0.contains_key(path) {
+            Arc::make_mut(&mut self.files.0).remove(path);
+        }
+        !self
+            .walk
+            .candidates
+            .iter()
+            .any(|candidate| candidate.source_file.starts_with(path))
+            && !self
+                .walk
+                .markers
+                .values()
+                .any(|(_, dir, name)| dir.join(name).starts_with(path))
+    }
+
+    pub(in crate::lsp) fn finish(self) -> ApplicabilityWalk {
+        ApplicabilityWalk {
+            inspect_files: self.files,
+            ..self.walk.clone()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspect_prioritizes_source_counts_and_skips_fixture_only_workspaces() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::path_identity::canonicalize_normalized(temp.path());
+        std::fs::create_dir(root.join(".git")).unwrap();
+        for crate_dir in [
+            root.clone(),
+            root.join("tests/corpus/fixture"),
+            root.join("tools/helper"),
+        ] {
+            std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+            std::fs::write(
+                crate_dir.join("Cargo.toml"),
+                "[package]\nname = 'fixture'\nversion = '0.1.0'\n",
+            )
+            .unwrap();
+            std::fs::write(crate_dir.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+        }
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join("entry.sh"), "#!/bin/bash\n").unwrap();
+        let config = Config::default();
+        let mut manager = LspManager::new();
+        for kind in [ServerKind::Rust, ServerKind::Bash] {
+            manager.override_binary(kind, crate::fake_lsp_test_helper::fake_server_binary());
+        }
+        let plan = |include_tests| {
+            let walk = walk_inspect_area(
+                &root,
+                None,
+                &config,
+                Instant::now() + Duration::from_secs(5),
+                include_tests,
+            )
+            .unwrap();
+            let mut snapshot = manager.classify_applicable_servers(walk, &config);
+            snapshot.prioritize_for_inspect();
+            snapshot
+        };
+        let default = plan(false);
+        assert_eq!(
+            default.server_keys[0],
+            ServerKey {
+                kind: ServerKind::Rust,
+                root: root.clone()
+            }
+        );
+        assert_eq!(default.inspect_file_counts()[&default.server_keys[0]], 2);
+        assert!(default
+            .server_keys
+            .iter()
+            .any(|key| key.root == root.join("tools/helper")));
+        assert!(!default
+            .server_keys
+            .iter()
+            .any(|key| key.root == root.join("tests/corpus/fixture")));
+        assert!(plan(true)
+            .server_keys
+            .iter()
+            .any(|key| key.root == root.join("tests/corpus/fixture")));
+    }
+}

@@ -1588,6 +1588,7 @@ fn legacy_scoped_walk(
     }
     ApplicabilityWalk {
         candidates,
+        inspect_files: Default::default(),
         markers,
         entries: 0,
     }

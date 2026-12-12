@@ -56,6 +56,9 @@ const InspectParams = Type.Object({
         "Rows to skip independently in each drill-down list. Default 0; follow next_offset in each list envelope.",
     }),
   ),
+  includeTests: Type.Optional(
+    Type.Boolean({ description: "Include test and fixture roots in diagnostics." }),
+  ),
   topK: Type.Optional(
     Type.Integer({
       minimum: 1,
@@ -529,6 +532,7 @@ export function registerInspectTool(pi: ExtensionAPI, ctx: PluginContext): void 
       if (scope !== undefined) rawArgs.scope = scope;
       if (topK !== undefined) rawArgs.topK = topK;
       if (params.offset !== undefined) rawArgs.offset = params.offset;
+      if (params.includeTests !== undefined) rawArgs.includeTests = params.includeTests;
       const response = await callToolCall(bridge, "inspect", rawArgs, extCtx, {
         transportTimeoutMs:
           resolveInspectDiagnosticsTimeoutMs(ctx.config) + INSPECT_TRANSPORT_HEADROOM_MS,

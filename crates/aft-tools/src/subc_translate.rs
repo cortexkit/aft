@@ -2885,6 +2885,10 @@ fn translate_inspect(args: Value, project_root: &Path) -> Result<Translated, Tra
         out.insert("topK".to_string(), Value::Number(top_k.into()));
     }
 
+    if let Some(include_tests) = map_in.get("includeTests").and_then(Value::as_bool) {
+        out.insert("includeTests".into(), Value::Bool(include_tests));
+    }
+
     Ok(Translated {
         command: "inspect".into(),
         args: out,
