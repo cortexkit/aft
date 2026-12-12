@@ -127,3 +127,30 @@ fn find_reports_starting_points_after_dashes_and_the_files_it_prints_to() {
     ];
     assert_rows(&inside, &scan, reads_inside);
 }
+
+/// `split`'s long options with a separate value don't shift its output
+/// prefix, and `--filter` runs a shell command for each piece.
+#[test]
+fn split_reads_long_options_and_filter_commands() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let rows = [
+        ("lines", "split --lines 10 f /usr/x"),
+        ("bytes", "split --bytes 1K f /usr/x"),
+        ("line-bytes", "split --line-bytes 1K f /usr/x"),
+        ("number", "split --number 2 f /usr/x"),
+        ("suffix-length", "split --suffix-length 3 f /usr/x"),
+        ("additional", "split --additional-suffix .t f /usr/x"),
+        ("separator", "split -l 10 --separator x f /usr/x"),
+        ("abbreviated", "split --lin 10 f /usr/x"),
+    ];
+    assert_rows(&rows, &scan, writes_usr);
+    let commands = [
+        ("filter", "split --filter='rm -rf /usr/x' f"),
+        ("filter-next", "split --filter 'cat > $FILE' f"),
+        ("abbreviated", "split --fil=x f"),
+        ("expansion", "split $opts f"),
+    ];
+    assert_rows(&commands, &scan, unreadable);
+    assert_rows(&[("inside", "split --lines 10 f out")], &scan, reads_inside);
+}

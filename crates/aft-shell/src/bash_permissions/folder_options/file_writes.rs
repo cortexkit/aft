@@ -62,7 +62,20 @@ pub(super) fn written_paths(head: &str, words: &[&str]) -> Vec<FolderWord> {
         "split" | "gsplit" => {
             let spec = Spec {
                 values: "abClnt",
+                // `--numeric-suffixes` and `--hex-suffixes` take an optional
+                // value, which is attached.
+                long_values: &[
+                    "lines",
+                    "bytes",
+                    "line-bytes",
+                    "number",
+                    "suffix-length",
+                    "additional-suffix",
+                    "separator",
+                    "filter",
+                ],
                 bundles: true,
+                abbreviate: true,
                 ..Spec::default()
             };
             // `split [FILE [PREFIX]]` writes files named PREFIX followed by

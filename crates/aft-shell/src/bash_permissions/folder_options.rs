@@ -92,6 +92,9 @@ struct Spec {
     /// Short options whose value (attached, or the next word) is something
     /// else.
     values: &'static str,
+    /// Long options whose value (`--name=V` or the next word) is something
+    /// else, so the next word is not an operand.
+    long_values: &'static [&'static str],
     /// Short options with an optional value, which is attached.
     optional: &'static str,
     /// Short options bundle (`-xC DIR`), as getopt reads them.
@@ -329,6 +332,14 @@ fn read_word(spec: &Spec, raw: &str) -> Found {
             // An expansion may finish the option's name.
             None if !literal && spec.long.iter().any(|option| option.starts_with(long)) => {
                 Found::Attached(FolderWord::Unknown)
+            }
+            None if literal
+                && spec.long_values.iter().any(|option| {
+                    *option == long
+                        || (spec.abbreviate && !long.is_empty() && option.starts_with(long))
+                }) =>
+            {
+                Found::SkipNext
             }
             None => Found::Nothing,
         };
