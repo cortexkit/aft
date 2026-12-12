@@ -168,8 +168,10 @@ enum Walk {
     Program,
     /// A PATH folder. AFT's own shim folders belong on PATH, so only the
     /// write bounds apply; a program found there is still refused when the
-    /// command names it. A missing component ends the walk: every folder
-    /// above it passed, so the agent cannot create it.
+    /// command names it. A missing component ends the walk unless a write
+    /// bound lies at or below it: a bound can name a folder that does not
+    /// exist yet, and the agent may create it. Otherwise every folder above it
+    /// passed, so the agent cannot create it.
     Folder,
 }
 
@@ -209,6 +211,9 @@ impl<'a> Chain<'a> {
                 Err(error)
                     if self.kind == Walk::Folder && error.kind() == io::ErrorKind::NotFound =>
                 {
+                    if self.policy.write.names_below(resolved) {
+                        return Err(ProgramRefusal::AgentWritable);
+                    }
                     self.missing = true;
                     return Ok(());
                 }
@@ -293,6 +298,14 @@ impl PathSet {
         }
         paths.insert(target);
         Ok(())
+    }
+
+    /// Whether a bound tree or file is `path` itself or lies below it.
+    fn names_below(&self, path: &Path) -> bool {
+        self.trees
+            .iter()
+            .chain(&self.files)
+            .any(|bound| bound.starts_with(path))
     }
 
     fn covers(&self, path: &Path, metadata: &Metadata) -> io::Result<bool> {

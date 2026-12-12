@@ -199,3 +199,25 @@ fn refuses_a_path_folder_holding_a_symlink_into_the_write_bounds() {
     }
     assert_eq!(strict.check_search_path(large.as_os_str()), refused);
 }
+
+#[test]
+fn a_missing_path_folder_is_refused_when_a_write_bound_lies_at_or_below_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    // The parent of one bound exists outside the bounds; nothing else does.
+    fs::create_dir(root.join("a")).unwrap();
+    symlink(root.join("cache"), root.join("link")).unwrap();
+    let strict = policy(
+        false,
+        vec![root.join("cache"), root.join("a/b")],
+        vec![root.join("files/exact")],
+    );
+    let search = |entry: &str| strict.check_search_path(root.join(entry).as_os_str());
+    let refused = Err(NotProvable::ProgramPolicy(ProgramRefusal::AgentWritable));
+    for entry in ["cache/bin", "cache", "a/b/bin", "link/bin", "files"] {
+        assert_eq!(search(entry), refused, "{entry}");
+    }
+    for entry in ["missing/bin", "a/c/bin"] {
+        assert_eq!(search(entry), Ok(()), "{entry}");
+    }
+}
