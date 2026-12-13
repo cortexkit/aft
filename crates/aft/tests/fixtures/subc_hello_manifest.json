@@ -3,6 +3,7 @@
   "module_version": "<CARGO_PKG_VERSION>",
   "protocol_ver": 2,
   "trust_tier": "first_party",
+  "confirm_operations": ["permissions.revoke"],
   "provider_declarations": {
     "callosum": {
       "version": 1,

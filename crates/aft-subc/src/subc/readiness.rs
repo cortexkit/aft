@@ -31,8 +31,8 @@ use std::collections::HashMap;
 
 use subc_protocol::manifest::ProviderRole;
 use subc_protocol::session::{
-    LiveRoot, ModuleControlRequestFromModule, ModuleControlResponseToModule,
-    MODULE_TO_SUBC_OP_CATALOG_UPDATE,
+    LiveRoot, ModuleControlRequestFromModule, ModuleControlResponseToModule, OperatorConfirmKind,
+    OperatorConfirmReply, OperatorConfirmRequest, MODULE_TO_SUBC_OP_CATALOG_UPDATE,
 };
 use subc_protocol::{ErrorBody, Flags, Frame, FrameType};
 use tokio::sync::{mpsc, oneshot};
@@ -40,7 +40,7 @@ use tokio::time::Instant;
 
 use super::health::DispatchPathMetrics;
 use super::manifest::control_flags;
-use super::wire::{send_reliable_writer_frame, WriterSender};
+use super::wire::{send_reliable_writer_frame, spawn_reliable_writer_frame, WriterSender};
 
 /// Warm-up budget on a plain start (first launch or restart). Callers see
 /// `module_warming` for this long at most, and the subc SDKs retry that code
@@ -539,6 +539,36 @@ impl Drop for PendingGuard<'_> {
     }
 }
 
+#[derive(Debug)]
+pub(super) enum ConfirmError {
+    Daemon(ErrorBody),
+    Control(ControlError),
+}
+
+impl From<ControlError> for ConfirmError {
+    fn from(error: ControlError) -> Self {
+        Self::Control(error)
+    }
+}
+
+struct ConfirmWithdrawal<'a> {
+    control: &'a DaemonControl,
+    cancel: Option<Frame>,
+}
+
+impl Drop for ConfirmWithdrawal<'_> {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            spawn_reliable_writer_frame(
+                &self.control.writer,
+                &self.control.metrics,
+                cancel,
+                "operator confirmation withdrawal",
+            );
+        }
+    }
+}
+
 /// [`ReadinessControl`] over the module's own daemon connection.
 pub(super) struct DaemonControl {
     pub(super) writer: WriterSender,
@@ -790,6 +820,74 @@ impl DaemonControl {
             .await
             .map_err(|_| ControlError::ConnectionClosed)?;
         rx.await.map_err(|_| ControlError::ConnectionClosed)
+    }
+
+    /// Ask on the module's own connection so the daemon can verify the caller's route.
+    pub(super) async fn confirm_operation(
+        &self,
+        summary: &str,
+        channel: u16,
+        epoch: u32,
+        operation: &'static str,
+    ) -> Result<(), ConfirmError> {
+        const OP: &str = "operator.confirm";
+        // Match the client helper's budget, including writer backpressure.
+        const TIMEOUT: Duration = Duration::from_secs(290);
+        if !self.advertises(OP) {
+            return Err(ControlError::NotAdvertised(OP).into());
+        }
+        let body = OperatorConfirmRequest::new(summary, channel, epoch)
+            .with_kind(Some(OperatorConfirmKind::Operation))
+            .with_operation(Some(operation.into()));
+        let (corr, body) = self.prepare_request(&body)?;
+        let control_frame = |ty, body| {
+            Frame::build_with_version(self.negotiated_ver, ty, control_flags(), 0, 0, corr, body)
+                .map_err(|error| ControlError::Decode(error.to_string()))
+        };
+        let request = control_frame(FrameType::Request, body)?;
+        let cancel = control_frame(FrameType::Cancel, Vec::new())?;
+        let rx = self.pending.register(corr);
+        let _pending = PendingGuard {
+            pending: &self.pending,
+            corr,
+        };
+        let frame = tokio::time::timeout(TIMEOUT, async {
+            let mut withdrawal = ConfirmWithdrawal {
+                control: self,
+                cancel: None,
+            };
+            send_reliable_writer_frame(&self.writer, &self.metrics, request, OP)
+                .await
+                .map_err(|_| ControlError::ConnectionClosed)?;
+            // Withdraw only after the request entered the writer queue, and only
+            // if it did not receive a terminal reply.
+            withdrawal.cancel = Some(cancel);
+            let reply = rx.await.map_err(|_| ControlError::ConnectionClosed)?;
+            withdrawal.cancel = None;
+            Ok::<_, ControlError>(reply)
+        })
+        .await
+        .map_err(|_| ControlError::Timeout)??;
+        match frame.header.ty {
+            FrameType::Response => {
+                match serde_json::from_slice::<OperatorConfirmReply>(&frame.body) {
+                    Ok(reply) if reply.outcome == "confirmed" => Ok(()),
+                    _ => Err(ControlError::Decode(
+                        "expected an operator.confirm with outcome confirmed".into(),
+                    )
+                    .into()),
+                }
+            }
+            FrameType::Error => {
+                let error = serde_json::from_slice(&frame.body)
+                    .map_err(|error| ControlError::Decode(error.to_string()))?;
+                Err(ConfirmError::Daemon(error))
+            }
+            other => Err(ControlError::Decode(format!(
+                "unexpected operator.confirm reply: {other:?}"
+            ))
+            .into()),
+        }
     }
 
     pub(super) async fn agent_commands(

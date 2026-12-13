@@ -729,7 +729,7 @@ jobs:
           broker_listing="$(cargo test "${broker[@]}" --list)"
           [[ "$broker_listing" == *"gh_shim_worker_broker::tests::gh_shim_broker_reply_shapes_keep_the_decoder_contract: test"* ]] || { echo 'missing aft-github worker broker regression' >&2; exit 1; }
           [[ "$broker_listing" == *"gh_shim_worker_broker::tests::gh_shim_broker_t1_allowlist_precedes_authentication_and_upstream: test"* ]] || { echo 'missing aft-shell worker broker regression' >&2; exit 1; }
-          [[ "$broker_listing" == *"subc::gh_relay_wait::gh_shim_relay_tests::cancellation_and_drain_interrupt_the_reply_wait_with_one_terminal: test"* ]] || { echo 'missing aft-subc worker broker regression' >&2; exit 1; }
+          [[ "$broker_listing" == *"subc::management_wait::gh_shim_relay_tests::cancellation_and_drain_interrupt_the_reply_wait_with_one_terminal: test"* ]] || { echo 'missing aft-subc worker broker regression' >&2; exit 1; }
           seatbelt_listing="$(cargo test "${seatbelt[@]}" --list)"
           [[ "$seatbelt_listing" == *"gh_shim_broker_seatbelt_root_uses_the_shared_namespace_definition: test"* ]] || { echo 'missing aft-tools seatbelt regression' >&2; exit 1; }
           cargo test "${broker[@]}" --test-threads=1
