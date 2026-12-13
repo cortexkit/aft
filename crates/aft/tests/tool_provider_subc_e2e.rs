@@ -381,25 +381,30 @@ fn fixture_logs(directory: &Path) -> String {
 /// atomically (sibling temp file then rename); keep polling until the file parses
 /// anyway, so a partial file retries instead of panicking, and a timeout reports
 /// the last read or parse error with the fixture logs.
+#[cfg(all(target_os = "linux", feature = "test-scope-owner"))]
 async fn wait_for_json_result(path: &Path, home: &Path, context: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(45);
-    let mut last_error = String::from("file never appeared");
+    let mut last_error: Option<String> = None;
     loop {
         match std::fs::read(path) {
             Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
                 Ok(value) => return value,
                 Err(error) => {
-                    last_error =
-                        format!("parse {} ({} bytes): {error}", path.display(), bytes.len());
+                    last_error = Some(format!(
+                        "parse {} ({} bytes): {error}",
+                        path.display(),
+                        bytes.len()
+                    ));
                 }
             },
             Err(error) => {
-                last_error = format!("read {}: {error}", path.display());
+                last_error = Some(format!("read {}: {error}", path.display()));
             }
         }
         assert!(
             Instant::now() < deadline,
-            "{context}:\nlast error: {last_error}\n{}\n{}",
+            "{context}:\nlast error: {}\n{}\n{}",
+            last_error.as_deref().unwrap_or("file never appeared"),
             fixture_logs(&home.join("logs")),
             std::fs::read_to_string(home.join("runner-transport.log")).unwrap_or_default()
         );

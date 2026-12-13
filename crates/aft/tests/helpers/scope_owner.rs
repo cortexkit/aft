@@ -13,7 +13,7 @@ struct ScopeOwner;
 /// The bytes go to a sibling temporary file in the same directory, then the
 /// temporary file is renamed over the target. A reader polling for the target
 /// sees either the old file or the complete new file, never a half-written one.
-pub(super) fn publish_json_atomic(dir: &std::path::Path, file_name: &str, bytes: &[u8]) {
+pub(crate) fn publish_json_atomic(dir: &std::path::Path, file_name: &str, bytes: &[u8]) {
     let target = dir.join(file_name);
     let temp = dir.join(format!(".{file_name}.tmp-{}", std::process::id()));
     std::fs::write(&temp, bytes).expect("write fixture temp file");
