@@ -243,6 +243,9 @@ fn configured_context_with_diagnostics_timeout_and_callgraph(
 mod external_diagnostics;
 #[path = "inspect_command_test/phase_timings.rs"]
 mod phase_timings;
+#[path = "inspect_command_test/python_content.rs"]
+mod python_content;
+use python_content::python_progress_fixture;
 
 fn inspect_tool_call(ctx: &AppContext, payload: Value) -> Value {
     serde_json::to_value(handle_inspect_tool_call(&request(payload), ctx))
@@ -2705,10 +2708,6 @@ fn scoped_kotlin_inspect_certifies_unversioned_pushes_after_open_and_edit() {
         !ctx.lsp().has_authoritative_report_for_file(&file),
         "a later outside write invalidates even a receive-ordered certificate"
     );
-}
-
-fn python_progress_fixture(mode: Option<&str>) -> (tempfile::TempDir, AppContext) {
-    python_progress_fixture_with_timeout(mode, 3000)
 }
 
 fn dynamic_python_pull_fixture() -> (tempfile::TempDir, AppContext, PathBuf) {

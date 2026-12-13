@@ -799,19 +799,19 @@ pub struct PullWorkspaceResult {
     pub supports_workspace: bool,
 }
 
-/// A workspace request keeps the exact result IDs sent to the server because
+/// A workspace request keeps the sent result IDs and their content hashes because
 /// another push or pull can replace the live cache while the lock is released.
 pub(crate) struct PendingWorkspacePull {
     watched_epoch: (ServerInstanceId, u64),
     request: crate::lsp::client::PendingLspRequest,
-    previous_result_ids: HashMap<PathBuf, String>,
+    previous_result_ids: HashMap<PathBuf, (String, [u8; 32])>,
 }
 
 /// The reply retains its request's cache identities through the unlocked wait.
 pub(crate) struct WorkspacePullReply {
     watched_epoch: Option<(ServerInstanceId, u64)>,
     reply: Result<serde_json::Value, LspError>,
-    previous_result_ids: HashMap<PathBuf, String>,
+    previous_result_ids: HashMap<PathBuf, (String, [u8; 32])>,
 }
 
 impl PendingWorkspacePull {
@@ -4823,9 +4823,9 @@ impl LspManager {
                 // The server says the previous resultId is still valid for the
                 // current document. That is only usable if we already have a
                 // report for this exact server/file; an initial `unchanged`
-                // response cannot prove freshness. A stale watcher entry is
-                // acceptable here because the pull response itself proves the
-                // cached diagnostics still describe the now-synced file.
+                // response cannot prove freshness. For an open document, the
+                // request only offers a previous result for the same text;
+                // an unchanged response can revalidate those cached rows.
                 if let Some(previous) = previous_report {
                     let authoritative = self.clients.get(key).map_or(true, |client| {
                         !client.diagnostics_are_provisional() || client.uses_analysis_progress()

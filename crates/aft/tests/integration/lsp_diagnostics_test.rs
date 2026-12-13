@@ -4303,6 +4303,7 @@ fn workspace_unchanged_reply_does_not_relabel_an_interleaved_report() {
                 Some(1),
                 false,
             );
+        manager.certify_diagnostic_content_for_test(&file);
         let manager = parking_lot::Mutex::new(manager);
         let locks = std::cell::Cell::new(0);
         let result = aft::lsp::manager::pull_workspace_diagnostics_unlocked(
