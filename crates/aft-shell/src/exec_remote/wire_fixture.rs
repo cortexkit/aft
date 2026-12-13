@@ -415,7 +415,7 @@ pub(super) async fn daemon_with_route_restart(
     clients: usize,
     restart: Option<RouteRestart>,
 ) -> Daemon {
-    daemon_with_options(script, claims, clients, restart, (None, None)).await
+    daemon_with_options(script, claims, clients, restart, |_| None).await
 }
 
 #[cfg(test)]
@@ -427,7 +427,20 @@ pub(super) async fn daemon_with_catalog_states(
         &[super::client::CAPABILITY, SUBMISSION_KEY_CAPABILITY],
         1,
         None,
-        states,
+        move |route_epoch| if route_epoch == 0 { states.0 } else { states.1 },
+    )
+    .await
+}
+
+#[cfg(all(test, unix))]
+pub(super) async fn daemon_with_catalog_sequence(states: &[&'static str]) -> Daemon {
+    let mut states = states.to_vec().into_iter();
+    daemon_with_options(
+        Script::Utf8,
+        &[super::client::CAPABILITY, SUBMISSION_KEY_CAPABILITY],
+        1,
+        Some(RouteRestart::AfterAccepted),
+        move |_| Some(states.next().expect("unexpected catalog read")),
     )
     .await
 }
@@ -438,7 +451,7 @@ async fn daemon_with_options(
     claims: &[&str],
     clients: usize,
     restart: Option<RouteRestart>,
-    catalog_states: (Option<&'static str>, Option<&'static str>),
+    mut catalog_state: impl FnMut(u32) -> Option<&'static str> + Send + 'static,
 ) -> Daemon {
     use subc_transport::connection_file::{self, ConnectionInfo, Endpoint, SCHEMA_VERSION};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -528,8 +541,9 @@ async fn daemon_with_options(
                              warming = true;
                          }
                           let mut module = json!({"module_id":"executor-picked-by-capability", "roles":[], "control_ops":[], "capabilities":{"provides":claims, "requires":[]}});
-                          if let Some(state) = if route_epoch == 0 { catalog_states.0 } else { catalog_states.1 } {
-                              module["state"] = json!(state);
+                           if let Some(state) = catalog_state(route_epoch) {
+                               module["state"] = json!(state);
+                               module["ready"] = json!(state == "running");
                           }
                           replies.push(reply(FrameType::Response, json!({"op":"catalog.list", "generation":1, "subc_ops":["catalog.list"], "modules":[module]})));
                      },
