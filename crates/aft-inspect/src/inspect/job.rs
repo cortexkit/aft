@@ -133,6 +133,7 @@ impl JobKey {
 #[derive(Clone)]
 pub struct InspectSnapshot {
     pub project_root: PathBuf,
+    pub approved_project_folders: Vec<PathBuf>,
     pub inspect_dir: PathBuf,
     pub config: Arc<Config>,
     pub symbol_cache: SharedSymbolCache,
@@ -160,12 +161,22 @@ impl InspectSnapshot {
     ) -> Self {
         Self {
             project_root,
+            approved_project_folders: Vec::new(),
             inspect_dir,
             config,
             symbol_cache,
             inspect_writer,
             callgraph_writer,
         }
+    }
+
+    /// Boundary for a normalized file path, or none if no project folder covers it.
+    pub fn diagnostics_project_folder(&self, file: &Path) -> Option<&Path> {
+        crate::lsp::roots::project_folder_for_file(
+            file,
+            Some(&self.project_root),
+            &self.approved_project_folders,
+        )
     }
 }
 

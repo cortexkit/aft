@@ -419,6 +419,26 @@ impl ServerDef {
         self.workspace_root_with_mode(file_path, project_root, RootPathMode::Resolve)
     }
 
+    pub(crate) fn workspace_root_with_approved_folders(
+        &self,
+        file: &Path,
+        project_root: Option<&Path>,
+        approved_folders: &[PathBuf],
+        mode: RootPathMode,
+    ) -> Option<PathBuf> {
+        if !self.kind.is_project_bounded() || approved_folders.is_empty() {
+            return self.workspace_root_with_mode(file, project_root, mode);
+        }
+        let file = mode.resolve(file);
+        let project_root = project_root.map(|root| mode.resolve(root));
+        let boundary = super::roots::project_folder_for_file(
+            &file,
+            project_root.as_deref(),
+            approved_folders,
+        )?;
+        self.workspace_root_with_mode(&file, Some(boundary), RootPathMode::WalkEntry)
+    }
+
     pub(crate) fn workspace_root_with_mode(
         &self,
         file_path: &Path,
@@ -1132,6 +1152,7 @@ fn stored_slang_grammar(config: &Config) -> bool {
 pub(crate) struct WalkServerResolver<'a> {
     config: &'a Config,
     mode: RootPathMode,
+    approved_folders: &'a [PathBuf],
     servers: Vec<ServerDef>,
     extensions: HashMap<String, Vec<usize>>,
     markers: HashMap<String, Vec<usize>>,
@@ -1179,12 +1200,18 @@ impl<'a> WalkServerResolver<'a> {
         Self {
             config,
             mode,
+            approved_folders: &[],
             servers,
             extensions,
             markers,
             directories: HashMap::new(),
             stored_slang_grammar: None,
         }
+    }
+
+    pub(crate) fn with_approved_folders(mut self, folders: &'a [PathBuf]) -> Self {
+        self.approved_folders = folders;
+        self
     }
 
     pub(crate) fn marker_servers(&self, path: &Path) -> impl Iterator<Item = &ServerDef> {
@@ -1228,9 +1255,10 @@ impl<'a> WalkServerResolver<'a> {
                 if is_disabled(&definition, self.config) {
                     return None;
                 }
-                let root = definition.workspace_root_with_mode(
+                let root = definition.workspace_root_with_approved_folders(
                     path,
                     self.config.project_root.as_deref(),
+                    self.approved_folders,
                     self.mode,
                 )?;
                 let biome = biome_file_selection(&definition, path, self.mode);

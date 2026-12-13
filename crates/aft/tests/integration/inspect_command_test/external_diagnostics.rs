@@ -15,6 +15,84 @@ fn write_rust_workspace(outside: &Path) -> PathBuf {
 }
 
 #[test]
+fn scoped_rust_diagnostics_follow_live_session_approved_folders() {
+    use aft_engine::context::external_checkouts::ProjectFolderReaders;
+
+    let (_temp, root) = fixture_project();
+    let enclosing = root.with_file_name("enclosing-workspace");
+    let approved = enclosing.join("approved-folder");
+    write_file(
+        &enclosing,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"approved-folder\"]\nresolver = \"2\"\n",
+    );
+    write_file(
+        &approved,
+        "Cargo.toml",
+        "[package]\nname = \"side\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    let file = write_file(&approved, "src/lib.rs", "pub fn side() {}\n");
+    let approved = crate::helpers::canonicalize_like_product(&approved);
+    let ctx = configured_context(&root);
+    configure_fake_rust_lsp(&ctx);
+    ctx.lsp().set_extra_env("AFT_FAKE_LSP_PULL", "1");
+    ctx.lsp().set_extra_env("AFT_FAKE_LSP_DISABLE_PUSH", "1");
+
+    let request = |id, session| {
+        inspect_tool_call_outside(
+            &ctx,
+            json!({
+                "id": id, "session_id": session, "command": "inspect",
+                "sections": "diagnostics", "scope": file,
+            }),
+        )
+    };
+    let refused = |response: Value| {
+        assert_eq!(response["inspect_terminal"], "partial", "{response:#}");
+        assert_eq!(
+            response["text"].as_str().and_then(|text| text.lines().next()),
+            Some("PARTIAL: Rust wasn't checked for errors (outside this session's project folder; AFT runs the Rust checker only inside it)."),
+            "{response:#}"
+        );
+    };
+    let session = "chat-with-approved-folder";
+    refused(request("before-approval", session));
+
+    let mut folders = ProjectFolderReaders::default();
+    let origin = ctx.canonical_cache_root_opt().expect("configured root");
+    folders.record_approved(
+        &origin,
+        session,
+        &crate::helpers::canonicalize_like_product(&enclosing),
+    );
+    folders.record_approved(&origin, session, &approved);
+    ctx.app().publish_project_folder_readers(folders);
+    let diagnostics =
+        crate::helpers::inspect_retrying_cold_deadline(|| request("after-approval", session));
+    let file = diagnostic_path(&crate::helpers::canonicalize_like_product(&file));
+    assert_eq!(
+        diagnostic_messages_for(&diagnostics, &file),
+        vec!["test pull diagnostic".to_string()],
+        "{diagnostics:#}"
+    );
+    assert_eq!(
+        ctx.lsp().active_server_keys(),
+        vec![ServerKey {
+            kind: ServerKind::Rust,
+            root: approved
+        }],
+        "the enclosing Cargo workspace must not own the approved folder's analyzer"
+    );
+    refused(request(
+        "same-file-different-chat",
+        "chat-without-approved-folder",
+    ));
+
+    ctx.app().publish_project_folder_readers(Default::default());
+    refused(request("after-removal", session));
+}
+
+#[test]
 fn scoped_diagnostics_distinguishes_external_rust_workspace_from_missing_manifest() {
     let (_temp, root) = fixture_project();
     let outside = root.with_file_name("sibling-checkout");

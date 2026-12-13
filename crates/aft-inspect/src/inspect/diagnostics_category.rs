@@ -371,7 +371,7 @@ fn collect_diagnostics_category(
         let scope_files = candidates.files.len();
         if let Some(batch_keys) = keys {
             candidates.files.retain(|file| {
-                let keys = producer_keys_for_file(file, &snapshot.config, &snapshot.project_root);
+                let keys = inspect_producer_keys_for_file(snapshot, file);
                 keys.iter().any(|key| batch_keys.contains(key))
                     || (include_unmatched && keys.is_empty())
             });
@@ -379,7 +379,7 @@ fn collect_diagnostics_category(
         let producer_keys = candidates
             .files
             .iter()
-            .flat_map(|file| producer_keys_for_file(file, &snapshot.config, &snapshot.project_root))
+            .flat_map(|file| inspect_producer_keys_for_file(snapshot, file))
             .filter(accepts)
             .collect::<HashSet<_>>();
         (candidates, producer_keys, scope_files)
@@ -484,7 +484,7 @@ fn collect_diagnostics_category(
             .filter(|file| file.starts_with(&snapshot.project_root))
             .filter(|file| {
                 keys.is_none()
-                    || producer_keys_for_file(file, &snapshot.config, &snapshot.project_root)
+                    || inspect_producer_keys_for_file(snapshot, file)
                         .iter()
                         .any(accepts)
             })
@@ -498,6 +498,7 @@ fn collect_diagnostics_category(
                 ctx,
                 &snapshot.config,
                 &snapshot.project_root,
+                &snapshot.approved_project_folders,
                 &candidates.files,
                 expected_producers,
                 |key, file| saved.get(key).is_some_and(|check| check.covers(file)),
@@ -633,8 +634,7 @@ fn collect_diagnostics_category(
                         .any(|((path, _), result)| path == file && result.is_ok())
                 })
             {
-                let mut keys =
-                    producer_keys_for_file(file, &snapshot.config, &snapshot.project_root);
+                let mut keys = inspect_producer_keys_for_file(snapshot, file);
                 keys.retain(accepts);
                 if keys.is_empty() && !include_unmatched {
                     continue;
@@ -759,10 +759,7 @@ fn collect_diagnostics_category(
                 let files = candidates
                     .files
                     .iter()
-                    .filter(|file| {
-                        producer_keys_for_file(file, &snapshot.config, &snapshot.project_root)
-                            .contains(key)
-                    })
+                    .filter(|file| inspect_producer_keys_for_file(snapshot, file).contains(key))
                     .collect::<Vec<_>>();
                 if !files.is_empty()
                     && files
@@ -933,6 +930,7 @@ fn collect_warm_batch(
                 accepts_producer(server)
                     && !replaced_by_scoped_request(server, file)
                     && accepts_file(file)
+                    && accepts_diagnostics_boundary(snapshot, server, file)
                     && !tsconfig_membership.should_skip_diagnostics(file)
             })
             .map(|(server, file, diagnostics)| {
@@ -1098,6 +1096,9 @@ fn collect_warm_batch(
 
     collection.diagnostics.retain(|diagnostic| {
         accepts_file(&diagnostic.diagnostic.file)
+            && diagnostic.producer.as_ref().is_none_or(|key| {
+                accepts_diagnostics_boundary(snapshot, key, &diagnostic.diagnostic.file)
+            })
             && !tsconfig_membership.should_skip_diagnostics(&diagnostic.diagnostic.file)
     });
     collection
@@ -1138,30 +1139,43 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
+// A server can outlive a folder's approval, but its reports cannot certify
+// files for a request that no longer has that workspace boundary.
+fn accepts_diagnostics_boundary(snapshot: &InspectSnapshot, key: &ServerKey, file: &Path) -> bool {
+    !key.kind.is_project_bounded()
+        || file.starts_with(&snapshot.project_root)
+        || snapshot
+            .diagnostics_project_folder(file)
+            .is_some_and(|folder| key.root.starts_with(folder))
+}
+
 fn scoped_file_coverage(
     ctx: &dyn DiagnosticsHost,
-    config: &Config,
+    snapshot: &InspectSnapshot,
     file: &Path,
     batch_keys: Option<&HashSet<ServerKey>>,
 ) -> ScopedFileCoverage {
     if FORCE_SCOPED_DIAGNOSTIC_COVERAGE.with(std::cell::Cell::get) {
         return ScopedFileCoverage::Covered;
     }
-    if servers_for_file(file, config).is_empty() {
+    if servers_for_file(file, &snapshot.config).is_empty() {
         return ScopedFileCoverage::NoProducer;
     }
+    let file = crate::path_identity::normalize_path(file);
     let manager = ctx.lsp_manager();
     let lsp = manager.lock();
-    if lsp.has_authoritative_report_for_file_matching(file, |key| {
+    let accepts = |key: &ServerKey| {
         batch_keys.is_none_or(|keys| keys.contains(key))
-    }) {
+            && accepts_diagnostics_boundary(snapshot, key, &file)
+    };
+    if lsp.has_authoritative_report_for_file_matching(&file, accepts) {
         return ScopedFileCoverage::Covered;
     }
     if batch_keys.map_or_else(
-        || lsp.has_diagnostic_report_for_file(file),
+        || lsp.has_diagnostic_report_for_file(&file),
         |keys| {
             keys.iter()
-                .any(|key| lsp.has_diagnostic_report_for_server_file(key, file))
+                .any(|key| accepts(key) && lsp.has_diagnostic_report_for_server_file(key, &file))
         },
     ) {
         // Reports exist but every one is warming (provisional): the server
@@ -1333,8 +1347,17 @@ pub fn scope_producer_keys(
     scoped_coverage_candidates(snapshot, scope, &snapshot.config, None, include_tests)
         .files
         .iter()
-        .flat_map(|file| producer_keys_for_file(file, &snapshot.config, &snapshot.project_root))
+        .flat_map(|file| inspect_producer_keys_for_file(snapshot, file))
         .collect()
+}
+
+fn inspect_producer_keys_for_file(snapshot: &InspectSnapshot, file: &Path) -> Vec<ServerKey> {
+    producer_keys_for_file(
+        file,
+        &snapshot.config,
+        &snapshot.project_root,
+        &snapshot.approved_project_folders,
+    )
 }
 
 impl DiagnosticsCollection {
@@ -1436,7 +1459,7 @@ impl DiagnosticsCollection {
             scoped_coverage_candidates(snapshot, scope, &snapshot.config, deadline, include_tests);
         self.scope_walk_truncated |= !candidates.walk_complete;
         for file in candidates.files {
-            for key in producer_keys_for_file(&file, &snapshot.config, &snapshot.project_root) {
+            for key in inspect_producer_keys_for_file(snapshot, &file) {
                 if self.producer_failures_by_key.contains_key(&key) {
                     self.producer_failure_files
                         .entry(key)
@@ -1528,6 +1551,7 @@ impl DiagnosticsCollection {
         for file in candidates {
             let failed = manager.lock().failed_diagnostic_producer(file, |key| {
                 batch_keys.is_none_or(|keys| keys.contains(key))
+                    && accepts_diagnostics_boundary(snapshot, key, file)
             });
             if let Some(key) = failed {
                 self.scope_coverage_gaps.push(ScopedCoverageGap {
@@ -1555,7 +1579,7 @@ impl DiagnosticsCollection {
             {
                 ScopedFileCoverage::ExcludedByTsconfig
             } else {
-                scoped_file_coverage(ctx, &snapshot.config, file, batch_keys)
+                scoped_file_coverage(ctx, snapshot, file, batch_keys)
             };
             let requested = sweep
                 .filter(|_| !matches!(coverage, ScopedFileCoverage::ExcludedByTsconfig))
@@ -1590,7 +1614,7 @@ impl DiagnosticsCollection {
             // A report published while `cargo check` was still running lacks
             // the compiler's errors, so it cannot certify the file.
             let checking = sweep.and_then(|sweep| {
-                producer_keys_for_file(file, &snapshot.config, &snapshot.project_root)
+                inspect_producer_keys_for_file(snapshot, file)
                     .into_iter()
                     .find(|key| sweep.still_checking.contains(key))
             });
@@ -1647,7 +1671,10 @@ impl DiagnosticsCollection {
             ) && manager
                 .lock()
                 .unverified_diagnostic_file(file)
-                .is_some_and(|key| batch_keys.is_none_or(|keys| keys.contains(&key)))
+                .is_some_and(|key| {
+                    batch_keys.is_none_or(|keys| keys.contains(&key))
+                        && accepts_diagnostics_boundary(snapshot, &key, file)
+                })
             {
                 self.scope_coverage_gaps.push(ScopedCoverageGap {
                     file: file.clone(),
@@ -1701,7 +1728,7 @@ impl DiagnosticsCollection {
         batch_keys: Option<&HashSet<ServerKey>>,
     ) -> Vec<ScopedCoverageGap> {
         let covered = &self.saved_files[file];
-        producer_keys_for_file(file, &snapshot.config, &snapshot.project_root)
+        inspect_producer_keys_for_file(snapshot, file)
             .into_iter()
             .filter(|key| batch_keys.is_none_or(|keys| keys.contains(key)))
             .filter_map(|key| {
@@ -1769,7 +1796,7 @@ impl DiagnosticsCollection {
             .unwrap_or(&snapshot.project_root);
         let servers = servers_for_file(file, config);
         if let Some(server) = servers.first().filter(|_| {
-            !file.starts_with(&snapshot.project_root)
+            snapshot.diagnostics_project_folder(file).is_none()
                 && servers
                     .iter()
                     .all(|server| server.kind.is_project_bounded())
@@ -1786,7 +1813,12 @@ impl DiagnosticsCollection {
         let mut best: Option<(u8, CoverageCause)> = None;
         for def in servers {
             let producer = def.kind.id_str().to_string();
-            let root = def.workspace_root_for_file_with_project_root(file, Some(project_root));
+            let root = def.workspace_root_with_approved_folders(
+                file,
+                Some(project_root),
+                &snapshot.approved_project_folders,
+                crate::lsp::roots::RootPathMode::Resolve,
+            );
             let (rank, reason) = match &root {
                 None => (
                     4,
@@ -2895,10 +2927,7 @@ mod payload_count_tests {
         let (_temp, snapshot, file, [rust, custom]) = saved_rust_fixture();
         let ctx = super::super::test_support::DiagnosticsFixture::default();
         let files = [file];
-        assert!(
-            super::producer_keys_for_file(&files[0], &snapshot.config, &snapshot.project_root)
-                .contains(&custom)
-        );
+        assert!(super::inspect_producer_keys_for_file(&snapshot, &files[0]).contains(&custom));
         let check = crate::lsp::completed_rust_check::SavedCheck::fixture(&rust.root);
         assert!(check.covers(&files[0]));
         let mut collected = DiagnosticsCollection::default();
@@ -3018,13 +3047,18 @@ mod payload_count_tests {
             Vec::new(),
         );
         ctx.lsp().certify_diagnostic_content_for_test(&file);
-        let config = crate::config::Config::default();
+        let snapshot = InspectSnapshot::new(
+            root.clone(),
+            root.join(".aft-inspect"),
+            Arc::default(),
+            Default::default(),
+        );
         assert_eq!(
-            super::scoped_file_coverage(&ctx, &config, &lookup, None),
+            super::scoped_file_coverage(&ctx, &snapshot, &lookup, None),
             super::ScopedFileCoverage::Covered
         );
         assert_eq!(
-            super::scoped_file_coverage(&ctx, &config, &lookup, Some(&HashSet::from([producer]))),
+            super::scoped_file_coverage(&ctx, &snapshot, &lookup, Some(&HashSet::from([producer]))),
             super::ScopedFileCoverage::Covered
         );
         let batch = HashSet::from([ServerKey {
@@ -3032,7 +3066,7 @@ mod payload_count_tests {
             root,
         }]);
         assert_eq!(
-            super::scoped_file_coverage(&ctx, &config, &lookup, Some(&batch)),
+            super::scoped_file_coverage(&ctx, &snapshot, &lookup, Some(&batch)),
             super::ScopedFileCoverage::NoReport
         );
     }

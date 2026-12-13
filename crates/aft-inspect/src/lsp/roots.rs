@@ -24,6 +24,25 @@ impl RootPathMode {
     }
 }
 
+/// Select the diagnostics boundary for a normalized file path. The session
+/// root keeps its own tree; elsewhere the closest approved folder bounds the
+/// search so a containing workspace cannot claim a more specific folder.
+pub(crate) fn project_folder_for_file<'a>(
+    file: &Path,
+    project_root: Option<&'a Path>,
+    approved_folders: &'a [PathBuf],
+) -> Option<&'a Path> {
+    project_root
+        .filter(|root| file.starts_with(root))
+        .or_else(|| {
+            approved_folders
+                .iter()
+                .filter(|root| file.starts_with(root))
+                .max_by_key(|root| root.components().count())
+                .map(PathBuf::as_path)
+        })
+}
+
 pub fn find_workspace_root<S>(file_path: &Path, markers: &[S]) -> Option<PathBuf>
 where
     S: AsRef<str>,

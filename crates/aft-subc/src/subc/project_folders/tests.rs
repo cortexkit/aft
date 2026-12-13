@@ -548,6 +548,10 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
         },
     );
     caller.set_canonical_cache_root(primary.as_path().to_path_buf());
+    let approved = caller.approved_project_folders("first");
+    assert!(approved.contains(&nested.as_path().to_path_buf()));
+    assert!(approved.contains(&parent.to_path_buf()));
+    assert!(caller.approved_project_folders("other-session").is_empty());
     let _approval =
         crate::access_policy::ask_route_guard(Some(crate::access_policy::AskRoute::Consent {
             once: vec![crate::access_policy::AccessGrant {
@@ -708,6 +712,12 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
         assert_eq!(
             live[&added].project_holds.len(),
             if keep_added { 2 } else { 0 }
+        );
+        assert_eq!(
+            caller
+                .approved_project_folders("first")
+                .contains(&added.as_path().to_path_buf()),
+            keep_added,
         );
     }
     while live[&added].project_bind.is_some() {

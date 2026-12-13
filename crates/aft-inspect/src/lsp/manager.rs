@@ -8399,42 +8399,14 @@ pub fn walk_applicable_area(
     config: &Config,
     deadline: Option<std::time::Instant>,
 ) -> Result<ApplicabilityWalk, ApplicabilityResolutionError> {
-    walk_applicable_area_with_tests(project_root, scope_roots, config, deadline, false)
-}
-
-fn walk_applicable_area_with_tests(
-    project_root: &Path,
-    scope_roots: Option<&[PathBuf]>,
-    config: &Config,
-    deadline: Option<Instant>,
-    include_tests: bool,
-) -> Result<ApplicabilityWalk, ApplicabilityResolutionError> {
-    let root = crate::path_identity::canonicalize_normalized(project_root);
-    let deadline = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(10));
-    let mut config = config.clone();
-    if let Some(config_root) = &config.project_root {
-        config.project_root = Some(if config_root == project_root {
-            root.clone()
-        } else {
-            crate::path_identity::canonicalize_normalized(config_root)
-        });
-    }
-    let scan = || {
-        walk_applicable_area_uncached(
-            &root,
-            scope_roots,
-            &config,
-            deadline,
-            APPLICABILITY_WALK_ENTRY_LIMIT,
-            crate::lsp::roots::RootPathMode::WalkEntry,
-            include_tests,
-        )
-    };
-    if !include_tests && scope_roots.is_none_or(|roots| roots.is_empty()) {
-        super::applicability_cache::shared().walk(&root, &config, deadline, scan)
-    } else {
-        scan()
-    }
+    inspect_applicability::walk_applicable_area_with_tests(
+        project_root,
+        scope_roots,
+        config,
+        deadline,
+        false,
+        &[],
+    )
 }
 
 pub use super::applicability_cache::ApplicabilityMetrics;
@@ -8513,6 +8485,7 @@ fn walk_applicable_area_uncached(
     entry_limit: usize,
     mode: crate::lsp::roots::RootPathMode,
     include_tests: bool,
+    approved_folders: &[PathBuf],
 ) -> Result<ApplicabilityWalk, ApplicabilityResolutionError> {
     // In WalkEntry mode every server key inherits the walk root's spelling,
     // because entries below it are not resolved again. `walk_applicable_area`
@@ -8578,7 +8551,8 @@ fn walk_applicable_area_uncached(
     })
     .build();
 
-    let mut resolver = crate::lsp::registry::WalkServerResolver::new(config, mode);
+    let mut resolver = crate::lsp::registry::WalkServerResolver::new(config, mode)
+        .with_approved_folders(approved_folders);
     let mut entries = 0;
     for (visited, entry) in walker.enumerate() {
         entries = visited + 1;
