@@ -7,6 +7,9 @@ use lsp_types::FileChangeType;
 
 use crate::context::AppContext;
 use crate::edit;
+use crate::edit::case_rename::is_case_only_alias;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+use crate::edit::case_rename::rename_noreplace;
 use crate::protocol::{RawRequest, Response};
 
 /// Handle a `move_file` request.
@@ -253,9 +256,6 @@ fn copy_regular_file_noreplace(source: &Path, destination: &Path) -> MoveOutcome
         Err(error) => MoveOutcome::Failed(error.to_string()),
     }
 }
-
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-use crate::edit::case_rename::rename_noreplace;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn rename_noreplace(source: &Path, destination: &Path) -> std::io::Result<()> {
@@ -534,8 +534,6 @@ mod audit_regressions {
         assert!(!names.contains(&std::ffi::OsString::from("Foo.txt")));
     }
 }
-
-use crate::edit::case_rename::is_case_only_alias;
 
 fn rename_case_only(source: &Path, destination: &Path) -> MoveOutcome {
     // A private temporary directory avoids collisions and forces the filesystem
