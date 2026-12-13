@@ -213,7 +213,10 @@ fn whole_repo_inspect_preview_orders_errors_and_warnings_before_findings_and_gap
     let response = header_response(&payloads, &Sections::summary_only());
     let text = response.data["text"].as_str().unwrap();
     let mut lines = text.lines();
-    assert_eq!(lines.next(), Some("PARTIAL: Rust wasn't checked for errors (the Rust checker was busy). Retry in about a minute."));
+    assert_eq!(
+        lines.next(),
+        Some("PARTIAL: Rust wasn't checked for errors (the Rust checker was busy).")
+    );
     lines.next();
     for line in 1..=10 {
         assert_eq!(
@@ -233,10 +236,7 @@ fn whole_repo_inspect_preview_orders_errors_and_warnings_before_findings_and_gap
     );
     let (findings, gaps) = text.split_once("\nNot checked:\n").unwrap();
     assert!(findings.contains("TODOs: 1"), "{text}");
-    assert_eq!(
-        gaps,
-        "- Rust errors: 2 files; the Rust checker was busy. Retry in about a minute."
-    );
+    assert_eq!(gaps, "- Rust errors: 2 files; the Rust checker was busy.");
     assert_eq!(
         response.data["summary"]["diagnostics"]["gaps"][0]["reason"],
         reason
@@ -246,8 +246,7 @@ fn whole_repo_inspect_preview_orders_errors_and_warnings_before_findings_and_gap
 #[test]
 fn inspect_gap_wording_rolls_up_languages_without_rendering_internal_reasons() {
     let mut payloads = fresh_payloads_for_all_categories();
-    let limit =
-        "server not ready: All language-server slots are busy. Retry later or narrow the request.";
+    let limit = "server not ready: All language-server slots are busy.";
     let mut gaps = vec![
         failure("yaml", limit, &["ci.yml", "release.yml"]),
         failure("python", limit, &["tool.py"]),
@@ -270,7 +269,7 @@ fn inspect_gap_wording_rolls_up_languages_without_rendering_internal_reasons() {
     let outcome = header_response(&payloads, &Sections::summary_only());
     let text = outcome.data["text"].as_str().unwrap();
     for line in [
-        "- Python errors: 1 file and YAML errors: 2 files; too many language servers were busy. Retry in about a minute.",
+        "- Python errors: 1 file and YAML errors: 2 files; too many language servers were busy.",
         "- Vue errors: 1 file; no Vue language server is installed.",
         "- JavaScript/JSON lint: 1 file; the checker gave no answer. Retry in about a minute.",
         "- TypeScript errors: 1 file; no project file (such as tsconfig.json) was found for them.",

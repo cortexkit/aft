@@ -215,6 +215,9 @@ pub(super) fn ops_graph<'a>(
                 if let Some(response) = grammar_gap(req_id, view, file) {
                     return Err(graph.answer(|| response));
                 }
+                if let Some(response) = graph.coverage_refusal(req_id, file) {
+                    return Err(graph.answer(|| response));
+                }
                 if !covers(view, file) {
                     // A file whose slice could not be read looks absent;
                     // say the read failed rather than that it is not

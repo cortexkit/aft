@@ -3570,9 +3570,21 @@ pub fn format_callgraph(op: &str, response_data: &Value, include_unresolved: boo
             .and_then(Value::as_object)
             .and_then(|notice| string_field(notice, "message"))
     };
+    let coverage = record
+        .get("gaps")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .filter(|gap| {
+            string_field(gap, "code")
+                == Some(crate::commands::callgraph_store_adapter::coverage::CODE)
+        })
+        .filter_map(|gap| string_field(gap, "message"));
     let mut lines: Vec<&str> = ["borrowed_callgraph", "borrowed_coverage"]
         .into_iter()
         .filter_map(notice)
+        .chain(coverage)
         .collect();
     if lines.is_empty() {
         return body;

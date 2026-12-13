@@ -464,6 +464,12 @@ pub struct ExclusionEntry {
 /// Exclusions from the registry-free discovery scan with non-empty written reasons.
 pub static EXCLUSIONS: &[ExclusionEntry] = &[
     ExclusionEntry {
+        file: "inspect/scoped_diagnostics_sweep.rs",
+        enclosing_item: "sweep_scoped_files_in_pass",
+        location_or_primitive: ".take(SCOPED_SWEEP_FILE_CAP)",
+        reason: "The sweep limits which files it opens, not which results it returns. Unexamined files remain named coverage gaps.",
+    },
+    ExclusionEntry {
         file: "commands/inspect.rs",
         enclosing_item: "assert_timeout, walk_with_expired_phase_deadline_reports_real_truncation",
         location_or_primitive: "walk_truncated",
@@ -1584,6 +1590,12 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         enclosing_item: "scan, push",
         location_or_primitive: "bounded unranged text window",
         reason: "retains only the text prefix needed to render the output window; the read response discloses content truncation and reports the exact line count",
+    },
+    ExclusionEntry {
+        file: "commands/read/raw_text.rs",
+        enclosing_item: "take_line",
+        location_or_primitive: "single-line byte budget cut",
+        reason: "cuts the bytes of one selected line that alone exceeds the raw text budget and appends the read's existing size note; no files or result records are removed from a list",
     },
     ExclusionEntry {
         file: "commands/lsp_diagnostics.rs",
