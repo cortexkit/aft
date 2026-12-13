@@ -1,7 +1,5 @@
 use super::*;
-use std::ffi::CString;
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 
 /// Publication checks only the artifact's size and hash against its manifest,
 /// so a synthetic artifact keeps this published crate free of workspace
@@ -15,7 +13,12 @@ fn artifact() -> (GrammarManifest, Vec<u8>) {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn review_gpt10_opus9_grammar_publication_writes_one_staged_file() {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+
     let (manifest, wasm) = artifact();
     let root = tempfile::tempdir().unwrap();
     let storage = Storage {
@@ -77,4 +80,75 @@ fn review_gpt10_opus9_grammar_publication_discards_faulted_staging_file() {
         assert!(storage.publish(&manifest, &wasm).is_err(), "{fault:?}");
         assert!(std::fs::read_dir(storage.folder()).unwrap().next().is_none());
     }
+}
+
+fn linked_storage(root: &Path) -> (Storage, PathBuf) {
+    let storage = Storage {
+        root: root.join("cache"),
+        fault: StorageFault::None,
+    };
+    let target = root.join("offline");
+    std::fs::create_dir(&storage.root).unwrap();
+    std::fs::create_dir(&target).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("../offline", storage.folder()).unwrap();
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(storage.folder())
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "mklink /J: {output:?}");
+    }
+    (storage, target)
+}
+
+#[test]
+fn grammar_reads_verified_artifact_in_linked_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let (storage, target) = linked_storage(root.path());
+    let (manifest, bytes) = artifact();
+    std::fs::write(target.join(artifact_name(&manifest)), &bytes).unwrap();
+
+    assert_eq!(storage.read(&manifest).unwrap(), Some(bytes));
+}
+
+#[test]
+fn grammar_rejects_wrong_hash_in_linked_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let (storage, target) = linked_storage(root.path());
+    let (manifest, mut bytes) = artifact();
+    bytes[0] ^= 1;
+    std::fs::write(target.join(artifact_name(&manifest)), bytes).unwrap();
+
+    assert_eq!(storage.read(&manifest).unwrap(), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn grammar_refuses_linked_artifact_in_real_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = Storage {
+        root: root.path().into(),
+        fault: StorageFault::None,
+    };
+    let (manifest, bytes) = artifact();
+    let target = root.path().join("verified.wasm");
+    std::fs::write(&target, bytes).unwrap();
+    std::fs::create_dir(storage.folder()).unwrap();
+    std::os::unix::fs::symlink(target, stored_path(&storage.root, &manifest)).unwrap();
+
+    assert_eq!(storage.read(&manifest).unwrap(), None);
+}
+
+#[test]
+fn grammar_refuses_publication_in_linked_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let (storage, target) = linked_storage(root.path());
+    let (manifest, bytes) = artifact();
+
+    assert!(storage.publish(&manifest, &bytes).is_err());
+    assert!(std::fs::read_dir(target).unwrap().next().is_none());
 }

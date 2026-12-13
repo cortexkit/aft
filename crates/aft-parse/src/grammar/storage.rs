@@ -173,5 +173,5 @@ pub fn stored_path(root: &std::path::Path, manifest: &GrammarManifest) -> PathBu
         .join(artifact_name(manifest))
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(unix, windows)))]
 mod tests;
