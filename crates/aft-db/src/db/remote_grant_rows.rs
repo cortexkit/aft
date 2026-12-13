@@ -184,6 +184,18 @@ pub fn exists(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
     )
 }
 
+pub fn folder(conn: &Connection, id: &str) -> rusqlite::Result<Option<String>> {
+    if !id.starts_with("aftrg_") || !present(conn)? {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT folder FROM remote_folder_grants WHERE id=?1",
+        [id],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
 pub fn revoke(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
     if !id.starts_with("aftrg_") || !present(conn)? {
         return Ok(false);

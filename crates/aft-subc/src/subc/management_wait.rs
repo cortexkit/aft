@@ -1,3 +1,4 @@
+//! Cancel management requests that are waiting for an external reply.
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -116,7 +117,7 @@ impl Drop for Wait {
     }
 }
 
-pub(super) async fn terminal(
+pub(super) async fn gh_relay_terminal(
     frame: &Frame,
     operation: &str,
     wait: &mut Wait,
@@ -165,7 +166,7 @@ mod gh_shim_relay_tests {
                         data: json!({}),
                     }
                 };
-                terminal(&frame, "gh_shim.bot_request", &mut wait, reply)
+                gh_relay_terminal(&frame, "gh_shim.bot_request", &mut wait, reply)
                     .await
                     .unwrap()
             });
