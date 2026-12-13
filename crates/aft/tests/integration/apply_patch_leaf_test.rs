@@ -531,21 +531,28 @@ fn apply_patch_move_after_delete_replaces_destination_and_is_undoable() {
     write_file(root, "source.txt", "before\n");
     write_file(root, "dest.txt", "deleted\n");
     let mut aft = configured_aft(root);
-    let patch = r#"*** Begin Patch
+    let move_path = if root.join("DEST.txt").exists() {
+        "DEST.txt"
+    } else {
+        "dest.txt"
+    };
+    let patch = format!(
+        r#"*** Begin Patch
 *** Delete File: dest.txt
 *** Update File: source.txt
-*** Move to: dest.txt
+*** Move to: {move_path}
 @@
 -before
 +after
-*** End Patch"#;
-
-    let response = apply(&mut aft, "apply-replace", patch);
-    assert_eq!(response["success"], true, "{response:?}");
-    assert_eq!(
-        fs::read_to_string(root.join("dest.txt")).unwrap(),
-        "after\n"
+*** End Patch"#
     );
+
+    let response = apply(&mut aft, "apply-replace", &patch);
+    assert_eq!(response["success"], true, "{response:?}");
+    assert_eq!(fs::read_to_string(root.join(move_path)).unwrap(), "after\n");
+    assert!(fs::read_dir(root)
+        .unwrap()
+        .any(|entry| entry.unwrap().file_name() == move_path));
     assert!(!root.join("source.txt").exists());
 
     let undo = aft.send(&json!({ "id": "undo-replace", "command": "undo" }).to_string());
@@ -558,6 +565,9 @@ fn apply_patch_move_after_delete_replaces_destination_and_is_undoable() {
         fs::read_to_string(root.join("dest.txt")).unwrap(),
         "deleted\n"
     );
+    assert!(fs::read_dir(root)
+        .unwrap()
+        .any(|entry| entry.unwrap().file_name() == "dest.txt"));
     assert!(aft.shutdown().success());
 }
 

@@ -1473,6 +1473,18 @@ fn apply_patch(
     // file away removes it; the syntax check reads the final content after
     // the loop.
     let mut created: HashMap<PathBuf, usize> = HashMap::new();
+    let mut deleted = HashSet::new();
+    // On a case-insensitive disk, the delete and move may spell the same file
+    // differently. Remember the original name before deleting it so undo keeps
+    // the delete backup instead of treating the replacement as a new file to remove.
+    let initial_paths: HashMap<_, _> = resolved
+        .iter()
+        .filter_map(|hunk| match &hunk.hunk {
+            Hunk::Delete { .. } => Some(&hunk.source.abs),
+            _ => hunk.move_dest.as_ref().map(|dest| &dest.abs),
+        })
+        .map(|path| (path, normalize_resolved_path(path.clone())))
+        .collect();
 
     for (index, resolved_hunk) in resolved.iter().enumerate() {
         admission.index.set(index);
@@ -1515,6 +1527,7 @@ fn apply_patch(
                     Ok(mut result) => {
                         result.index = index;
                         created.remove(&resolved_hunk.source.abs);
+                        deleted.insert(&initial_paths[&resolved_hunk.source.abs]);
                         output_lines.push(format!("Deleted {path}"));
                         applied.push(result);
                     }
@@ -1530,7 +1543,12 @@ fn apply_patch(
                 chunks,
             } => {
                 let target_created_in_call = match &resolved_hunk.move_dest {
-                    Some(dest) => created.contains_key(&dest.abs) || !dest.abs.exists(),
+                    Some(dest) => {
+                        if deleted.contains(&initial_paths[&dest.abs]) {
+                            backed_paths.insert(dest.abs.clone());
+                        }
+                        created.contains_key(&dest.abs) || !dest.abs.exists()
+                    }
                     None => created.contains_key(&resolved_hunk.source.abs),
                 };
                 match apply_update(
