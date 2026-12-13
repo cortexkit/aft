@@ -3123,27 +3123,9 @@ fn python_dynamic_pull_unregistration_prevents_new_requests() {
     assert!(!events.contains("pull registered=false"), "{events}");
 }
 
-fn python_progress_fixture_with_timeout(
-    mode: Option<&str>,
-    timeout_ms: u64,
-) -> (tempfile::TempDir, AppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(dir.path()).unwrap();
-    std::fs::write(
-        root.join("pyproject.toml"),
-        "[project]\nname = 'progress-fixture'\nversion = '0.1.0'\n",
-    )
-    .unwrap();
-    std::fs::write(root.join("broken.py"), "value: int = 'wrong'\n").unwrap();
-    let ctx = configured_context_with_diagnostics_timeout(&root, timeout_ms);
-    ctx.lsp()
-        .override_binary(ServerKind::Python, fake_server_path());
-    if let Some(mode) = mode {
-        ctx.lsp()
-            .set_extra_env("AFT_FAKE_LSP_ANALYSIS_PROGRESS", mode);
-    }
-    (dir, ctx)
-}
+#[path = "inspect_command_test/python_diagnostics.rs"]
+mod python_diagnostics;
+use python_diagnostics::python_progress_fixture_with_timeout;
 
 #[test]
 fn scoped_python_progress_waits_past_startup_empty_publication() {

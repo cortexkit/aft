@@ -182,6 +182,28 @@ fn write_publish_diagnostics_versioned(
 }
 
 fn opened_diagnostics() -> Value {
+    match std::env::var("AFT_FAKE_LSP_PYRIGHT_DIAGNOSTIC").as_deref() {
+        Ok("internal-error") => return json!([{
+            "range": {
+                "start": {"line": 0, "character": 0},
+                "end": {"line": 0, "character": 0}
+            },
+            "severity": 1,
+            "source": "Pyright",
+            "message": "An internal error occurred while type checking file \"broken.py\": TypeError: Cannot read properties of undefined (reading 'isStubFile')"
+        }]),
+        Ok("type-error") => return json!([{
+            "range": {
+                "start": {"line": 0, "character": 13},
+                "end": {"line": 0, "character": 20}
+            },
+            "severity": 1,
+            "code": "reportAssignmentType",
+            "source": "Pyright",
+            "message": "Type \"Literal['wrong']\" is not assignable to declared type \"int\""
+        }]),
+        _ => {}
+    }
     let server_status_mode = std::env::var("AFT_FAKE_LSP_SERVER_STATUS").ok();
     if server_status_mode.as_deref() == Some("empty_then_quiescent") {
         return json!([]);
