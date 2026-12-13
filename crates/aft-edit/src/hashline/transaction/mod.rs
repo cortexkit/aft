@@ -30,6 +30,36 @@ use crate::hashline::syntax::{
 pub struct MvDestinationInput<'a> {
     pub canonical_path: &'a Path,
     pub requested_path: &'a str,
+    observation: MvDestinationObservation,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MvDestinationObservation {
+    Vacant,
+    Occupied,
+    CaseOnlyAlias,
+}
+
+impl<'a> MvDestinationInput<'a> {
+    /// Observe the destination before waiting for admission, like the source
+    /// baseline. A writer that fills a vacancy while we wait causes baseline
+    /// drift, not an occupied-destination validation refusal.
+    pub fn observe(source: &Path, canonical_path: &'a Path, requested_path: &'a str) -> Self {
+        let observation = if fs::symlink_metadata(canonical_path)
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        {
+            MvDestinationObservation::Vacant
+        } else if crate::edit::case_rename::is_case_only_alias(source, canonical_path) {
+            MvDestinationObservation::CaseOnlyAlias
+        } else {
+            MvDestinationObservation::Occupied
+        };
+        Self {
+            canonical_path,
+            requested_path,
+            observation,
+        }
+    }
 }
 
 /// One patch section ready for transaction planning.
@@ -279,16 +309,14 @@ pub fn plan_transaction(
             )));
         }
         let destination = mv.destination.canonical_path;
-        mv.dest_kind = if crate::edit::case_rename::is_case_only_alias(source, destination) {
+        mv.dest_kind = if mv.destination.observation == MvDestinationObservation::CaseOnlyAlias {
             MvDestinationKind::CaseOnlyAlias
         } else if rem_paths
             .get(destination)
             .is_some_and(|&index| index < mv.section_index)
         {
             MvDestinationKind::RemovedEarlier
-        } else if !fs::symlink_metadata(destination)
-            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-        {
+        } else if mv.destination.observation == MvDestinationObservation::Occupied {
             return Err(HashlineRejection::parse(format!(
                 "edit: MV destination already exists: {}. Nothing was changed; remove it first with REM if you mean to replace it.",
                 mv.destination.requested_path
@@ -1793,10 +1821,7 @@ mod tests {
             snapshot: &snap,
             operations: &ops,
             resolved: &resolved,
-            mv_destination: Some(MvDestinationInput {
-                canonical_path: &new_dest,
-                requested_path: "new_dest.txt",
-            }),
+            mv_destination: Some(MvDestinationInput::observe(&src, &new_dest, "new_dest.txt")),
         }];
         let registers = RegisterStore::new();
         let plan = plan_transaction(&sections, &registers, true).unwrap();
@@ -1850,10 +1875,7 @@ mod tests {
             snapshot: &snap2,
             operations: &ops2,
             resolved: &resolved2,
-            mv_destination: Some(MvDestinationInput {
-                canonical_path: &dest2,
-                requested_path: "dest2.txt",
-            }),
+            mv_destination: Some(MvDestinationInput::observe(&src2, &dest2, "dest2.txt")),
         }];
         let refusal = plan_transaction(&sections2, &RegisterStore::new(), true).unwrap_err();
         assert_eq!(refusal.message, "edit: MV destination already exists: dest2.txt. Nothing was changed; remove it first with REM if you mean to replace it.");
@@ -1877,10 +1899,7 @@ mod tests {
             snapshot: &snapshot,
             operations: &[operation],
             resolved: &[resolved],
-            mv_destination: Some(MvDestinationInput {
-                canonical_path: dest,
-                requested_path: "dest.txt",
-            }),
+            mv_destination: Some(MvDestinationInput::observe(source, dest, "dest.txt")),
         }];
         plan_transaction(&sections, &RegisterStore::new(), true).unwrap()
     }
@@ -1979,10 +1998,7 @@ mod tests {
             snapshot: &snap,
             operations: &ops,
             resolved: &resolved,
-            mv_destination: Some(MvDestinationInput {
-                canonical_path: &dest,
-                requested_path: "dest.txt",
-            }),
+            mv_destination: Some(MvDestinationInput::observe(&src, &dest, "dest.txt")),
         }];
         let registers = RegisterStore::new();
         let plan = plan_transaction(&sections, &registers, true).unwrap();
@@ -2146,10 +2162,7 @@ mod tests {
             snapshot: &snap,
             operations: &ops,
             resolved: &resolved,
-            mv_destination: Some(MvDestinationInput {
-                canonical_path: &dest,
-                requested_path: "p-dest.txt",
-            }),
+            mv_destination: Some(MvDestinationInput::observe(&path, &dest, "p-dest.txt")),
         }];
         let mut registers = RegisterStore::new();
         // Seed a register so we can prove preview does not commit staged captures.
@@ -2376,10 +2389,7 @@ mod tests {
             snapshot: &s2_snap,
             operations: &mv2_ops,
             resolved: &mv2_resolved,
-            mv_destination: Some(MvDestinationInput {
-                canonical_path: &dest2,
-                requested_path: "d2.txt",
-            }),
+            mv_destination: Some(MvDestinationInput::observe(&src2, &dest2, "d2.txt")),
         }];
         let plan = plan_transaction(&mv2_sections, &registers, false).expect("new dest MV plans");
         let mut backups = backup_store(&temp.path().join("backups"));

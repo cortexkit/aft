@@ -182,9 +182,12 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
                     section.header.requested_path.clone(),
                     baseline.bytes.clone(),
                 ));
-                let mv_destination = destination.as_ref().map(|destination| MvDestinationInput {
-                    canonical_path: destination.canonical_path.as_path(),
-                    requested_path: destination.requested_path.as_str(),
+                let mv_destination = destination.as_ref().map(|destination| {
+                    MvDestinationInput::observe(
+                        &resolved.canonical_path,
+                        &destination.canonical_path,
+                        &destination.requested_path,
+                    )
                 });
                 TransactionSectionInput {
                     canonical_path: resolved.canonical_path.as_path(),
