@@ -15,7 +15,7 @@ pub(super) fn resolve_native_launch(
     mode: SandboxMode,
     setup_refusal: impl Fn(String) -> SpawnPlan,
 ) -> SpawnPlan {
-    let _steps = ProfileStepScope;
+    let _steps = ProfileStepScope::enter();
     let note_image_step = |step| {
         enter_profile_step(match step {
             TaskImageStep::PinCheck => ProfileStep::PinCheck,
