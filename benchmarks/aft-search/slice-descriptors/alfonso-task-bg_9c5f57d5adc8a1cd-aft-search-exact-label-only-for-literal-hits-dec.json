@@ -9,5 +9,17 @@
     "followup-census:950004",
     "standalone_search_deferred_test::scoped_declaration_search_ranks_named_definitions_before_literal_and_near_hits"
   ],
+  "unreachable_split_rows": [
+    {
+      "episode_id": "followup-census:910001",
+      "predicate": "split_rank1_required",
+      "reason": "The frozen reference already misses: the prose does not place commands/ast_search.rs in the top ten, and the stale name ast_grep_search does not occur in the answer file."
+    },
+    {
+      "episode_id": "followup-census:910002",
+      "predicate": "split_rank1_required",
+      "reason": "The frozen reference already ranks bash_background/registry.rs tenth: the stale name subagent_type does not occur in the answer file and cannot improve the prose-only rank."
+    }
+  ],
   "note": "A bare declaration head verifies the named definition independently of the literal wording. The scoped Failure row distinguishes the definition from FailureTracker, which contains the query verbatim but declares a different name. The other pinned rows cover scoped Rust visibility, TypeScript and Python; all four are measured against the unchanged engine. Public exact labels are verified separately and do not supply ranking evidence."
 }
