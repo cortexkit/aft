@@ -1,9 +1,12 @@
 use std::collections::HashMap;
 #[cfg(any(test, feature = "test-support"))]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 use rusqlite::{params, Connection};
+
+use super::TrackedConnection;
 
 pub struct CompressionEventRow<'a> {
     pub harness: &'a str,
@@ -81,8 +84,44 @@ impl SessionAggregateKey {
 #[derive(Debug, Clone, Copy)]
 struct CachedAggregate {
     aggregate: CompressionAggregate,
-    watermark: i64,
     rolled_up_events: i64,
+    snapshot: AggregateSnapshot,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct AggregateSnapshot {
+    watermark: i64,
+    rollup_revision: Option<(i64, u64)>,
+}
+
+impl AggregateSnapshot {
+    fn for_cache(
+        conn: &TrackedConnection,
+        watermark: i64,
+        owned_read: bool,
+        entries: [Option<CachedAggregate>; 2],
+    ) -> rusqlite::Result<Self> {
+        // data_version detects other connections' commits, not our own. Read it
+        // after the watermark pins the snapshot so the two cannot see different
+        // commits. Don't stamp data read in a caller-owned transaction that may
+        // include uncommitted changes. Idle reads need only the watermark.
+        let rollup_revision = if owned_read
+            && entries
+                .iter()
+                .any(|entry| entry.is_none_or(|entry| entry.snapshot.watermark != watermark))
+        {
+            let external = conn
+                .prepare_cached("PRAGMA main.data_version")?
+                .query_row([], |row| row.get(0))?;
+            Some((external, conn.compression_fold_revision()))
+        } else {
+            None
+        };
+        Ok(Self {
+            watermark,
+            rollup_revision,
+        })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -103,7 +142,7 @@ struct CompressionAggregateCacheInner {
 pub struct CompressionAggregateCache {
     inner: Mutex<CompressionAggregateCacheInner>,
     refreshing: Mutex<std::collections::HashSet<(usize, SessionAggregateKey)>>,
-    epoch: std::sync::atomic::AtomicU64,
+    epoch: AtomicU64,
     #[cfg(any(test, feature = "test-support"))]
     aggregate_scan_count: AtomicUsize,
 }
@@ -111,7 +150,7 @@ pub struct CompressionAggregateCache {
 impl CompressionAggregateCache {
     pub fn aggregates_for_session(
         &self,
-        conn: &Connection,
+        conn: &TrackedConnection,
         harness: &str,
         project_key: &str,
         session_id: &str,
@@ -122,7 +161,7 @@ impl CompressionAggregateCache {
 
     fn aggregates_for_session_at_epoch(
         &self,
-        conn: &Connection,
+        conn: &TrackedConnection,
         harness: &str,
         project_key: &str,
         session_id: &str,
@@ -148,6 +187,12 @@ impl CompressionAggregateCache {
                 inner.sessions.get(&session_key).copied(),
             )
         };
+        let snapshot = AggregateSnapshot::for_cache(
+            conn,
+            watermark,
+            read.is_some(),
+            [cached_project, cached_session],
+        )?;
         // Do not hold the cache mutex during SQL: a busy-connection status
         // reader must be able to serve the last exact values immediately.
         let project = match current_aggregate(
@@ -155,13 +200,13 @@ impl CompressionAggregateCache {
             cached_project,
             &project_key,
             None,
-            watermark,
+            snapshot,
             AggregateRead::IncludeNewRows,
         )? {
             Some(project) => project,
             None => {
                 self.note_aggregate_scan();
-                read_aggregate(conn, &project_key, None, watermark)?
+                read_aggregate(conn, &project_key, None, snapshot)?
             }
         };
         let session = match current_aggregate(
@@ -169,20 +214,20 @@ impl CompressionAggregateCache {
             cached_session,
             &project_key,
             Some(session_id),
-            watermark,
+            snapshot,
             AggregateRead::IncludeNewRows,
         )? {
             Some(session) => session,
             None => {
                 self.note_aggregate_scan();
-                read_aggregate(conn, &project_key, Some(session_id), watermark)?
+                read_aggregate(conn, &project_key, Some(session_id), snapshot)?
             }
         };
         if let Some(read) = read {
             read.commit()?;
         }
         let mut inner = self.inner.lock();
-        if inner.connection_identity == Some(conn as *const Connection as usize)
+        if inner.connection_identity == Some(std::ptr::from_ref::<Connection>(conn) as usize)
             && self.epoch.load(std::sync::atomic::Ordering::Acquire) == epoch
         {
             inner.projects.insert(project_key, project);
@@ -195,7 +240,7 @@ impl CompressionAggregateCache {
     /// cold or changed key is recomputed by `refresh_for_status`.
     pub fn validated_for_status(
         &self,
-        conn: &Connection,
+        conn: &TrackedConnection,
         harness: &str,
         project_key: &str,
         session_id: &str,
@@ -216,12 +261,14 @@ impl CompressionAggregateCache {
                 inner.sessions.get(&session_key).copied(),
             )
         };
+        let snapshot =
+            AggregateSnapshot::for_cache(conn, watermark, read.is_some(), [project, session])?;
         let project = current_aggregate(
             conn,
             project,
             &project_key,
             None,
-            watermark,
+            snapshot,
             AggregateRead::ValidateOnly,
         )?;
         let session = current_aggregate(
@@ -229,14 +276,14 @@ impl CompressionAggregateCache {
             session,
             &project_key,
             Some(session_id),
-            watermark,
+            snapshot,
             AggregateRead::ValidateOnly,
         )?;
         if let Some(read) = read {
             read.commit()?;
         }
         let mut inner = self.inner.lock();
-        if inner.connection_identity == Some(conn as *const Connection as usize)
+        if inner.connection_identity == Some(std::ptr::from_ref::<Connection>(conn) as usize)
             && self.epoch.load(std::sync::atomic::Ordering::Acquire) == epoch
         {
             if let Some(project) = project {
@@ -332,22 +379,22 @@ impl CompressionAggregateCache {
         reset_for_connection_change(&mut inner, conn);
 
         for (key, cached) in &mut inner.projects {
-            if cached.watermark != previous_watermark {
+            if cached.snapshot.watermark != previous_watermark {
                 continue;
             }
             if key == &project_key {
                 cached.aggregate.add_event(row);
             }
-            cached.watermark = inserted_row_id;
+            cached.snapshot.watermark = inserted_row_id;
         }
         for (key, cached) in &mut inner.sessions {
-            if cached.watermark != previous_watermark {
+            if cached.snapshot.watermark != previous_watermark {
                 continue;
             }
             if session_key.as_ref() == Some(key) {
                 cached.aggregate.add_event(row);
             }
-            cached.watermark = inserted_row_id;
+            cached.snapshot.watermark = inserted_row_id;
         }
     }
 
@@ -410,7 +457,7 @@ pub fn aggregate_for_project(
         conn,
         &ProjectAggregateKey::new(harness, project_key),
         None,
-        0,
+        AggregateSnapshot::default(),
     )?
     .aggregate)
 }
@@ -425,7 +472,7 @@ pub fn aggregate_for_session(
         conn,
         &ProjectAggregateKey::new(harness, project_key),
         Some(session_id),
-        0,
+        AggregateSnapshot::default(),
     )?
     .aggregate)
 }
@@ -457,13 +504,13 @@ fn read_aggregate(
     conn: &Connection,
     key: &ProjectAggregateKey,
     session: Option<&str>,
-    watermark: i64,
+    snapshot: AggregateSnapshot,
 ) -> rusqlite::Result<CachedAggregate> {
     let read = |row: &rusqlite::Row<'_>| {
         Ok(CachedAggregate {
             aggregate: read_aggregate_row(row)?,
             rolled_up_events: row.get(3)?,
-            watermark,
+            snapshot,
         })
     };
     // Without statistics the planner can prefer the project index, visiting
@@ -503,6 +550,12 @@ const SESSION_RAW_DELTA_SQL: &str = "
     FROM compression_events INDEXED BY idx_compression_session
     WHERE harness = ?1 AND project_key = ?2 AND id > ?3 AND session_id = ?4";
 
+const PROJECT_FOLDED_COUNT_SQL: &str = "SELECT COALESCE(SUM(events), 0)
+    FROM compression_event_rollups WHERE harness = ?1 AND project_key = ?2";
+const SESSION_FOLDED_COUNT_SQL: &str =
+    "SELECT COALESCE((SELECT events FROM compression_event_rollups
+    WHERE harness = ?1 AND project_key = ?2 AND session_is_null = 0 AND session_id = ?3), 0)";
+
 #[derive(PartialEq, Eq)]
 enum AggregateRead {
     ValidateOnly,
@@ -514,24 +567,25 @@ fn current_aggregate(
     cached: Option<CachedAggregate>,
     key: &ProjectAggregateKey,
     session: Option<&str>,
-    watermark: i64,
+    snapshot: AggregateSnapshot,
     mode: AggregateRead,
 ) -> rusqlite::Result<Option<CachedAggregate>> {
     let Some(cached) = cached else {
         return Ok(None);
     };
-    if cached.watermark == watermark {
+    let previous_watermark = cached.snapshot.watermark;
+    if previous_watermark == snapshot.watermark {
         return Ok(Some(cached));
     }
-    if cached.watermark > watermark {
+    if previous_watermark > snapshot.watermark {
         return Ok(None);
     }
-    let tail_params = params![key.harness, key.project_key, cached.watermark];
+    let tail_params = params![key.harness, key.project_key, previous_watermark];
     if mode == AggregateRead::ValidateOnly {
         let read_bool = |row: &rusqlite::Row<'_>| row.get::<_, bool>(0);
         let raw_advanced = if let Some(session) = session {
             conn.prepare_cached(SESSION_RAW_ADVANCED_SQL)?.query_row(
-                params![key.harness, key.project_key, cached.watermark, session],
+                params![key.harness, key.project_key, previous_watermark, session],
                 read_bool,
             )?
         } else {
@@ -542,33 +596,32 @@ fn current_aggregate(
             return Ok(None);
         }
     }
-    // Retention can fold a newly inserted, backdated event before a reader
-    // observes it. Folded counts only grow and the primary key bounds this
-    // check to one row per relevant rolled-up session, not raw event history.
-    let rolled_up_events = if let Some(session) = session {
-        conn.prepare_cached("SELECT COALESCE((SELECT events FROM compression_event_rollups
-             WHERE harness = ?1 AND project_key = ?2 AND session_is_null = 0 AND session_id = ?3), 0)")?
-            .query_row(params![key.harness, key.project_key, session], |row| row.get::<_, i64>(0))?
-    } else {
-        conn.prepare_cached(
-            "SELECT COALESCE(SUM(events), 0) FROM compression_event_rollups
-             WHERE harness = ?1 AND project_key = ?2",
-        )?
-        .query_row(params![key.harness, key.project_key], |row| {
-            row.get::<_, i64>(0)
-        })?
-    };
-    if rolled_up_events != cached.rolled_up_events {
-        return Ok(None);
+    // Retention can fold a backdated event before the reader sees it. If any
+    // connection could have folded rows, check the exact folded count before
+    // trusting the raw tail. The project query visits every rolled-up session.
+    if snapshot.rollup_revision.is_none()
+        || snapshot.rollup_revision != cached.snapshot.rollup_revision
+    {
+        let folded = if let Some(session) = session {
+            conn.prepare_cached(SESSION_FOLDED_COUNT_SQL)?
+                .query_row(params![key.harness, key.project_key, session], |row| {
+                    row.get::<_, i64>(0)
+                })?
+        } else {
+            conn.prepare_cached(PROJECT_FOLDED_COUNT_SQL)?
+                .query_row(params![key.harness, key.project_key], |row| {
+                    row.get::<_, i64>(0)
+                })?
+        };
+        if folded != cached.rolled_up_events {
+            return Ok(None);
+        }
     }
-    let mut next = CachedAggregate {
-        watermark,
-        ..cached
-    };
+    let mut next = CachedAggregate { snapshot, ..cached };
     if mode == AggregateRead::IncludeNewRows {
         let delta = if let Some(session) = session {
             conn.prepare_cached(SESSION_RAW_DELTA_SQL)?.query_row(
-                params![key.harness, key.project_key, cached.watermark, session],
+                params![key.harness, key.project_key, previous_watermark, session],
                 read_aggregate_row,
             )?
         } else {
@@ -758,14 +811,19 @@ fn compression_retention_due(conn: &Connection, now_ms: i64) -> rusqlite::Result
 /// aggregate cache's insertion watermark. Live tasks retain their identities
 /// because they can still emit compression events; completed history outside
 /// the retention window no longer participates in duplicate suppression.
-pub fn prune_compression_events(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<usize> {
+pub fn prune_compression_events(
+    conn: &mut TrackedConnection,
+    now_ms: i64,
+) -> rusqlite::Result<usize> {
     use rusqlite::TransactionBehavior;
     if !compression_retention_due(conn, now_ms)? {
         return Ok(0);
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let deleted = prune_compression_events_in_transaction(&tx, now_ms)?;
-    tx.commit()?;
+    let commit = tx.commit();
+    conn.note_compression_folds(deleted);
+    commit?;
     Ok(deleted)
 }
 
@@ -853,7 +911,7 @@ fn prune_compression_events_in_transaction(
 }
 
 pub fn prune_retention_tick(
-    conn: &mut Connection,
+    conn: &mut TrackedConnection,
     now_ms: i64,
     hooks: crate::db::bash_tasks::RetentionHooks,
 ) -> rusqlite::Result<RetentionTick> {
@@ -870,7 +928,7 @@ struct RetentionMutation {
 }
 
 fn apply_prepared_retention_tick(
-    conn: &mut Connection,
+    conn: &mut TrackedConnection,
     now_ms: i64,
     prepared: crate::db::bash_tasks::PreparedTerminalPrune,
 ) -> rusqlite::Result<RetentionTick> {
@@ -878,7 +936,7 @@ fn apply_prepared_retention_tick(
 }
 
 fn apply_prepared_retention_tick_timed(
-    conn: &mut Connection,
+    conn: &mut TrackedConnection,
     now_ms: i64,
     prepared: crate::db::bash_tasks::PreparedTerminalPrune,
 ) -> rusqlite::Result<RetentionMutation> {
@@ -896,7 +954,9 @@ fn apply_prepared_retention_tick_timed(
     crate::db::rich_ui::prune_presets(&tx, now_ms)?;
     let event_prune_micros = event_prune_started.elapsed().as_micros();
     let commit_started = Instant::now();
-    tx.commit()?;
+    let commit = tx.commit();
+    conn.note_compression_folds(compression_events_removed);
+    commit?;
     let commit_micros = commit_started.elapsed().as_micros();
     Ok(RetentionMutation {
         tick: RetentionTick {
@@ -2145,6 +2205,70 @@ pub mod tests {
             );
         }
         assert_eq!(cache.aggregate_scan_count_for_test() - before, 0);
+    }
+
+    #[test]
+    fn status_compression_only_reads_folded_counts_when_local_retention_folds() {
+        use crate::db::bash_tasks::{query_plan_tests::record, RetentionHooks};
+
+        let dir = tempdir().unwrap();
+        let mut conn = crate::db::open(&dir.path().join("aft.db")).unwrap();
+        let cache = CompressionAggregateCache::default();
+        let now = RETENTION_AGE_MS + 100;
+        let refresh = |conn: &TrackedConnection| {
+            cache
+                .aggregates_for_session(conn, "opencode", "project-a", "session-1")
+                .unwrap()
+        };
+        let validate = |conn: &TrackedConnection| {
+            cache
+                .validated_for_status(conn, "opencode", "project-a", "session-1")
+                .unwrap()
+        };
+        let reads_folded_count = |sql: &crate::db::bash_tasks::query_plan_tests::Executed| {
+            sql.template.contains("SELECT COALESCE(SUM(events), 0)")
+        };
+
+        insert_compression_event(&conn, &row("project-a", "initial", 100, 40, now)).unwrap();
+        let warm = refresh(&conn);
+
+        // Registries for other roots write through the same connection without
+        // notifying this root's cache. The watermark still has to be checked.
+        insert_compression_event(&conn, &row("project-b", "other", 100, 40, now)).unwrap();
+        let (validated, statements) = record(&mut conn, |conn| validate(conn));
+        assert_eq!(validated, Some(warm));
+        assert!(!statements.iter().any(reads_folded_count), "{statements:?}");
+
+        insert_compression_event(&conn, &row("project-a", "append", 200, 80, now)).unwrap();
+        assert_eq!(validate(&conn), None);
+        let ((project, session), statements) = record(&mut conn, |conn| refresh(conn));
+        assert_eq!(project.events, 2);
+        assert_eq!(project.original_tokens, 300);
+        assert_eq!(project.compressed_tokens, 120);
+        assert_eq!(project, session);
+        assert!(!statements.iter().any(reads_folded_count), "{statements:?}");
+
+        // An event can be folded before refresh sees it; no raw delta contains it.
+        insert_compression_event(&conn, &row("project-a", "backdated", 300, 120, 1)).unwrap();
+        insert_compression_event(&conn, &row("project-b", "watermark", 100, 40, now)).unwrap();
+        let hooks = RetentionHooks {
+            write_order_is_live: |_, _| false,
+            process_alive: |_, _| false,
+            layout_is_gone: |_, _| true,
+        };
+        assert_eq!(
+            prune_retention_tick(&mut conn, now, hooks)
+                .unwrap()
+                .compression_events_removed,
+            1
+        );
+        assert_eq!(validate(&conn), None);
+        let ((project, session), statements) = record(&mut conn, |conn| refresh(conn));
+        assert_eq!(project.events, 3);
+        assert_eq!(project.original_tokens, 600);
+        assert_eq!(project.compressed_tokens, 240);
+        assert_eq!(project, session);
+        assert!(statements.iter().any(reads_folded_count), "{statements:?}");
     }
 
     #[test]
