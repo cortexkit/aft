@@ -2021,9 +2021,7 @@ async fn open_and_send(
             reconnect: false,
         });
     }
-    let is_read = body["name"] == "github_read";
-    let digest = capabilities::action_digest(&body);
-    if is_read || digest.is_some() {
+    if body["name"] == "github_read" {
         // Probe this exact scoped route, not a process-wide catalog cache:
         // restarts and rollbacks must discard the old provider's advertisement.
         // A closed route is never reopened between the probe and the read.
@@ -2038,29 +2036,23 @@ async fn open_and_send(
         match capabilities::description(reply) {
             Ok(description) => {
                 if capabilities::advertises(&description, capabilities::ACTION_DIGEST_CAPABILITY) {
-                    let digest = if is_read {
-                        match crate::gh_shim::vocabulary::read_request_digest(&body["arguments"]) {
-                            Ok(digest) => digest,
-                            Err(()) => {
-                                return Ok(json!({"error": {
-                                    "code": ACTION_DIGEST_UNSUPPORTED,
-                                    "transmission": "not_sent"
-                                }}))
-                            }
+                    match crate::gh_shim::vocabulary::read_request_digest(&body["arguments"]) {
+                        Ok(Some(digest)) => body["arguments"]["action_digest"] = json!(digest),
+                        Ok(None) => {}
+                        Err(()) => {
+                            return Ok(json!({"error": {
+                                "code": ACTION_DIGEST_UNSUPPORTED,
+                                "transmission": "not_sent"
+                            }}));
                         }
-                    } else {
-                        digest
-                    };
-                    if let Some(digest) = digest {
-                        body["arguments"]["action_digest"] = json!(digest);
                     }
                 }
-                if is_read && capabilities::advertises_read_bulk(&description) {
+                if capabilities::advertises_read_bulk(&description) {
                     // Plexus's own audit can't tell this op from the tool call, so
                     // AFT's log is where a reader learns which path a read took.
                     crate::slog_info!("gh_shim relay: plexus advertises github.read.bulk; sending the read through it");
                     body = read_bulk_call(body["arguments"].take());
-                } else if is_read {
+                } else {
                     crate::slog_info!("gh_shim relay: plexus doesn't advertise github.read.bulk; sending github_read as a tool call");
                 }
             }
@@ -2107,6 +2099,7 @@ pub struct SubcRelayTransport {
     connection_file: PathBuf,
     governed_state_root: Option<PathBuf>,
     consumer: Arc<tokio::sync::Mutex<Option<Arc<subc_client_rs::SubcConsumer>>>>,
+    write_capabilities: Arc<capabilities::WriteCapabilities>,
     leases: Arc<RouteLeases>,
     /// Replaces the subc client's route-open deadline (30 s, with retries for
     /// up to 90 s) when set. Production leaves it unset; tests shorten it so a
@@ -2121,6 +2114,7 @@ impl SubcRelayTransport {
             connection_file,
             governed_state_root: Some(crate::gh_shim::governed_state::process_root()),
             consumer: Arc::new(tokio::sync::Mutex::new(None)),
+            write_capabilities: Arc::default(),
             leases: Arc::new(RouteLeases::default()),
             route_open_deadline: None,
             write_reply_timeout: WRITE_REPLY_TIMEOUT,
@@ -2179,6 +2173,7 @@ impl SubcRelayTransport {
         .await
         .map_err(|error| TransportError::Unavailable(error.to_string()))?;
         let consumer = Arc::new(consumer);
+        let _ = self.write_capabilities.discover(consumer.clone());
         *slot = Some(Arc::clone(&consumer));
         Ok(consumer)
     }
@@ -2189,9 +2184,10 @@ impl SubcRelayTransport {
         _project_root: &str,
         session: &str,
         scope: Option<&ScopeSelector>,
-        body: Value,
+        mut body: Value,
     ) -> Result<Value, TransportError> {
         let consumer = self.consumer().await?;
+        self.write_capabilities.prepare_write(&consumer, &mut body);
         let identity = subc_protocol::BindIdentity::new("aft-gh-relay", session.to_string());
         let mut options = subc_client_rs::CallOptions {
             ..subc_client_rs::CallOptions::default()
@@ -2229,12 +2225,11 @@ impl SubcRelayTransport {
                         &self.governed_state_root,
                         body.pointer("/arguments/agent_id").and_then(Value::as_str),
                     ) {
-                        crate::gh_shim::governed_state::observe_binding_reply(root, agent, &reply)
-                            .map_err(|error| {
-                                TransportError::UnavailableNoRetry(format!(
-                                    "could not persist GitHub governance: {error}"
-                                ))
-                            })?;
+                        if let Err(error) = crate::gh_shim::governed_state::observe_binding_reply(
+                            root, agent, &reply,
+                        ) {
+                            crate::slog_warn!("gh_shim: could not persist GitHub governance from a binding reply: {error}");
+                        }
                     }
                 }
                 Ok(reply)

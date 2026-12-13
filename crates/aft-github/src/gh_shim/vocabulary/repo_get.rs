@@ -17,7 +17,11 @@ pub(super) fn selected_kind<'a>(kinds: &'a [Value], arguments: &Value) -> Option
                         && rest["path"]
                             .as_str()
                             .is_some_and(|template| path_matches(template, &segments))
-                        && query_matches(rest.get("query"), query)
+                        && query_matches(
+                            kind["class"].as_str().unwrap_or_default(),
+                            rest.get("query"),
+                            query,
+                        )
                 })
             })
     });
@@ -111,7 +115,7 @@ fn positive_decimal(segment: &str, max: u64) -> bool {
             .is_ok_and(|value| (1..=max).contains(&value))
 }
 
-fn query_matches(rule: Option<&Value>, query: &Value) -> bool {
+fn query_matches(_class: &str, rule: Option<&Value>, query: &Value) -> bool {
     let Some(rule) = rule else { return true };
     let Some(fields) = rule.as_object() else {
         return false;
@@ -134,4 +138,35 @@ fn query_matches(rule: Option<&Value>, query: &Value) -> bool {
                         .chain(keys("optional"))
                         .any(|field| field == key.as_str())
             })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn query_constraint_absent_on_read_allows_any_query() {
+        assert!(query_matches(
+            "read",
+            None,
+            &json!({"page":"2", "anything":"else"})
+        ));
+        assert!(query_matches("read", None, &Value::Null));
+    }
+
+    #[test]
+    fn query_constraint_absent_on_nonread_allows_no_query() {
+        assert!(query_matches("write", None, &Value::Null));
+        assert!(!query_matches("write", None, &json!({"page":"2"})));
+    }
+
+    #[test]
+    fn query_constraint_empty_allows_no_query_for_any_class() {
+        for class in ["read", "write"] {
+            let rule = json!({});
+            assert!(query_matches(class, Some(&rule), &json!({})));
+            assert!(!query_matches(class, Some(&rule), &json!({"page":"2"})));
+        }
+    }
 }

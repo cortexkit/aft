@@ -8,8 +8,7 @@ use super::{
     api_request_shape, command_head, current_platform, delegate_after_invalid_manifest_notice,
     enable_gate, governed_state, graphql_document_shape, invocation_verb, is_unbound_safe, refuse,
     regressed_disposition, trust_root, unix_seconds, ManifestProblem, ManifestResolution,
-    RefusalCode, RegressedDisposition, StatePaths, GOVERNANCE_UNAVAILABLE_TEXT,
-    NO_TRUST_ROOT_REFUSAL,
+    RefusalCode, RegressedDisposition, StatePaths, NO_TRUST_ROOT_REFUSAL,
 };
 
 /// Refusal text for an undeclared invocation.
@@ -128,18 +127,16 @@ impl<'a> ManifestGuard<'a> {
                 ));
             }
         }
-        if governed_launch || local_provisioned || manifest_state_was_provisioned(&default_root) {
+        let marker_blocks_write = !super::operator_bypass_requested()
+            && (governed_state::is_set(&self.paths.root) || governed_state::is_set(&default_root));
+        if governed_launch
+            || local_provisioned
+            || manifest_state_was_provisioned(&default_root)
+            || marker_blocks_write
+        {
             return Some(refuse(
                 RefusalCode::ManifestUnavailable,
                 "GitHub writes are refused because this machine's signed routing manifest is missing or invalid; without it the write would run as the operator's own account. Ask the operator to repair the manifest. Reads still work.",
-            ));
-        }
-        if !super::operator_bypass_requested()
-            && (governed_state::is_set(&self.paths.root) || governed_state::is_set(&default_root))
-        {
-            return Some(refuse(
-                RefusalCode::GovernanceUnavailable,
-                GOVERNANCE_UNAVAILABLE_TEXT,
             ));
         }
         None

@@ -807,7 +807,7 @@ fn run(args: &[OsString]) -> i32 {
     run_with_native(
         args,
         native_guard::delegate,
-        worker_reads::identity_for_command,
+        &mut worker_reads::identity_for_command,
     )
 }
 
@@ -815,32 +815,31 @@ fn run(args: &[OsString]) -> i32 {
 fn run_with(
     args: &[OsString],
     mut native_delegate: impl FnMut(&[OsString]) -> i32,
-    read_identity: impl FnMut(
+    mut read_identity: impl FnMut(
         &[OsString],
         &Manifest,
         &StatePaths,
-        &RelayContext,
+        &relay_client::CommandRelay,
     ) -> Result<Option<bool>, String>,
 ) -> i32 {
     run_with_native(
         args,
-        |guard, args| match guard {
+        |guard, args, _| match guard {
             Some(guard) => guard.delegate(args, &mut native_delegate),
             None => native_delegate(args),
         },
-        read_identity,
+        &mut read_identity,
     )
 }
 
 fn run_with_native(
     args: &[OsString],
-    mut native_dispatch: impl FnMut(Option<&manifest_guard::ManifestGuard<'_>>, &[OsString]) -> i32,
-    mut read_identity: impl FnMut(
+    mut native_dispatch: impl FnMut(
+        Option<&manifest_guard::ManifestGuard<'_>>,
         &[OsString],
-        &Manifest,
-        &StatePaths,
-        &RelayContext,
-    ) -> Result<Option<bool>, String>,
+        &relay_client::CommandRelay,
+    ) -> i32,
+    read_identity: &mut worker_reads::IdentityLookup<'_>,
 ) -> i32 {
     if aft_base::remote_shell_marker::active() {
         return refuse(
@@ -853,11 +852,12 @@ fn run_with_native(
         print_self_report(&paths, status_audit_requested(args));
         return 0;
     }
+    let relay = relay_client::CommandRelay::from_process();
     if enable_gate::operator_disabled() {
-        return native_dispatch(None, args);
+        return native_dispatch(None, args, &relay);
     }
     let manifest_guard = manifest_guard::ManifestGuard::new(&paths);
-    let mut delegate = |args: &[OsString]| native_dispatch(Some(&manifest_guard), args);
+    let mut delegate = |args: &[OsString]| native_dispatch(Some(&manifest_guard), args, &relay);
     if let Some(status) = cache_delete::dispatch(args, &paths, &manifest_guard, &mut delegate) {
         return status;
     }
@@ -918,9 +918,7 @@ fn run_with_native(
     // excluded here so they keep their existing operator-credentials refusal
     // below. Reads (`is_unbound_safe`) fall through to the governed-read path
     // unchanged.
-    if relay_client::RelayContext::from_process()
-        .worker_broker
-        .is_some()
+    if relay.relay.worker_broker.is_some()
         && operator_credential_use(args).is_none()
         && !is_unbound_safe(args)
     {
@@ -956,7 +954,6 @@ fn run_with_native(
     let initial_manifest = manifest_guard.initial();
     let invalid_manifest_problem = initial_manifest.invalid_problem().cloned();
     if let ManifestResolution::Regressed { manifest, problem } = initial_manifest {
-        let relay = RelayContext::from_process();
         match read_identity(args, manifest, &paths, &relay) {
             Ok(Some(true)) => {
                 return refuse(
@@ -964,7 +961,7 @@ fn run_with_native(
                     "worker reads require a valid signed manifest; repair the installed manifest",
                 )
             }
-            Err(_) if worker_reads::refuse_unavailable_identity(&paths, &relay) => {
+            Err(_) if worker_reads::refuse_unavailable_identity(&paths, &relay.relay) => {
                 return refuse(
                     RefusalCode::GovernanceUnavailable,
                     GOVERNANCE_UNAVAILABLE_TEXT,
@@ -995,8 +992,7 @@ fn run_with_native(
     // compare against; the fallback checks manifest history before allowing
     // upstream execution.
     if let ManifestResolution::Active(manifest) = initial_manifest {
-        if let Some(status) =
-            worker_reads::dispatch(args, manifest, &cwd, &paths, &mut read_identity)
+        if let Some(status) = worker_reads::dispatch(args, manifest, &paths, &relay, read_identity)
         {
             return status;
         }

@@ -86,6 +86,44 @@ impl RelayContext {
     }
 }
 
+/// Share one authenticated session answer across read dispatch, repository
+/// selection, and the final check before delegating to native gh.
+pub(super) struct CommandRelay {
+    pub(super) relay: RelayContext,
+    session: std::cell::OnceCell<Result<Option<SessionContext>, String>>,
+}
+
+impl CommandRelay {
+    pub(super) fn from_process() -> Self {
+        Self {
+            relay: RelayContext::from_process(),
+            session: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn session(&self) -> Result<Option<&SessionContext>, String> {
+        self.session
+            .get_or_init(|| session_context(&self.relay))
+            .as_ref()
+            .map(Option::as_ref)
+            .map_err(Clone::clone)
+    }
+
+    pub(super) fn worker_session(&self) -> Result<Option<bool>, String> {
+        self.session().map(session_worker_role)
+    }
+
+    pub(super) fn worker_repository(&self) -> Result<&str, String> {
+        let context = self.session()?.ok_or("no authenticated session context")?;
+        if !context.worker {
+            return Err("the session is not a worker".into());
+        }
+        context.repository.as_deref().ok_or_else(|| {
+            "the ticket has no immutable repository snapshot; restart the command".into()
+        })
+    }
+}
+
 fn relay_budget_from_process() -> Duration {
     #[cfg(debug_assertions)]
     if let Some(millis) = std::env::var(REQUEST_TIMEOUT_TEST_ENV)
@@ -1654,33 +1692,24 @@ mod partner_contract_tests;
 
 /// Resolve session kind from the daemon's ticket record, never from a body claim.
 pub(super) fn worker_session(relay: &RelayContext) -> Result<Option<bool>, String> {
-    session_context(relay).map(|context| {
-        context.and_then(|context| {
-            if context.worker {
-                Some(true)
-            } else if context.head {
-                Some(false)
-            } else {
-                None
-            }
-        })
-    })
+    session_context(relay).map(|context| session_worker_role(context.as_ref()))
+}
+
+fn session_worker_role(context: Option<&SessionContext>) -> Option<bool> {
+    let context = context?;
+    if context.worker {
+        Some(true)
+    } else if context.head {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 pub(super) struct SessionContext {
     pub(super) worker: bool,
     pub(super) head: bool,
     pub(super) repository: Option<String>,
-}
-
-pub(super) fn worker_repository(relay: &RelayContext) -> Result<String, String> {
-    let context = session_context(relay)?.ok_or("no authenticated session context")?;
-    if !context.worker {
-        return Err("the session is not a worker".into());
-    }
-    context.repository.ok_or_else(|| {
-        "the ticket has no immutable repository snapshot; restart the command".into()
-    })
 }
 
 fn session_context(relay: &RelayContext) -> Result<Option<SessionContext>, String> {

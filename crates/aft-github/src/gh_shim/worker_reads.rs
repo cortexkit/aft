@@ -185,20 +185,10 @@ fn reviewed_tuple(args: &[OsString]) -> Option<String> {
     TUPLES.contains(&tuple).then_some(command)
 }
 
-fn ticket_present(relay: &RelayContext) -> bool {
-    relay
-        .ticket
-        .as_ref()
-        .is_some_and(|ticket| !ticket.is_empty())
-}
-
 pub(super) fn refuse_unavailable_identity(paths: &StatePaths, relay: &RelayContext) -> bool {
     let signals = native_guard::ShellSignals::from_process();
     governed_state::governed(&paths.root)
-        && (relay.worker_broker.is_some()
-            || signals.sandboxed
-            || signals.worker_marked
-            || ticket_present(relay))
+        && (relay.worker_broker.is_some() || signals.sandboxed || signals.worker_marked)
 }
 
 pub(super) fn refuse_without_manifest(args: &[OsString], paths: &StatePaths) -> Option<i32> {
@@ -214,9 +204,7 @@ pub(super) fn refuse_without_manifest(args: &[OsString], paths: &StatePaths) -> 
         // The native guard already prevents these shells from falling back.
         return None;
     }
-    if relay.worker_broker.is_some()
-        || (ticket_present(&relay) && !matches!(lookup(paths, &relay), Ok(Some(false) | None)))
-    {
+    if relay.worker_broker.is_some() {
         return Some(refuse(
             RefusalCode::GovernanceUnavailable,
             GOVERNANCE_UNAVAILABLE_TEXT,
@@ -229,12 +217,14 @@ pub(super) fn identity_for_command(
     args: &[OsString],
     manifest: &Manifest,
     paths: &StatePaths,
-    relay: &RelayContext,
+    relay: &relay_client::CommandRelay,
 ) -> Result<Option<bool>, String> {
     if !candidate(args, manifest, current_platform()) {
         return Ok(None);
     }
-    lookup(paths, relay)
+    let result = relay.worker_session();
+    record_lookup(paths, &result);
+    result
 }
 
 fn api_read_candidate(args: &[OsString]) -> bool {
@@ -257,12 +247,6 @@ fn api_read_candidate(args: &[OsString]) -> bool {
         .map(|url| url.path().to_string())
         .unwrap_or_else(|| endpoint.split('?').next().unwrap_or(endpoint).to_string());
     !path.trim_matches('/').eq_ignore_ascii_case("graphql")
-}
-
-pub(super) fn lookup(paths: &StatePaths, relay: &RelayContext) -> Result<Option<bool>, String> {
-    let result = relay_client::worker_session(relay);
-    record_lookup(paths, &result);
-    result
 }
 
 #[derive(Serialize, Deserialize)]
@@ -321,34 +305,30 @@ pub(super) fn refuse_unavailable_command(args: &[OsString]) -> Option<i32> {
     ))
 }
 
-pub(super) fn dispatch(
-    args: &[OsString],
-    manifest: &Manifest,
-    _cwd: &Path,
-    paths: &StatePaths,
-    identity: &mut impl FnMut(
+pub(super) type IdentityLookup<'a> = dyn FnMut(
         &[OsString],
         &Manifest,
         &StatePaths,
-        &RelayContext,
-    ) -> Result<Option<bool>, String>,
+        &relay_client::CommandRelay,
+    ) -> Result<Option<bool>, String>
+    + 'a;
+
+pub(super) fn dispatch(
+    args: &[OsString],
+    manifest: &Manifest,
+    paths: &StatePaths,
+    relay: &relay_client::CommandRelay,
+    identity: &mut IdentityLookup<'_>,
 ) -> Option<i32> {
-    let relay = RelayContext::from_process();
-    match identity(args, manifest, paths, &relay) {
+    match identity(args, manifest, paths, relay) {
         Ok(Some(false) | None) => return None,
         Err(text) => {
             let signals = native_guard::ShellSignals::from_process();
-            if relay.worker_broker.is_some() || signals.sandboxed || signals.worker_marked {
+            if relay.relay.worker_broker.is_some() || signals.sandboxed || signals.worker_marked {
                 // A failed identity lookup does not change a read into native gh.
                 return Some(refuse(
                     RefusalCode::GovernanceUnavailable,
                     &format!("gh read failed: {text}"),
-                ));
-            }
-            if ticket_present(&relay) && governed_state::governed(&paths.root) {
-                return Some(refuse(
-                    RefusalCode::GovernanceUnavailable,
-                    GOVERNANCE_UNAVAILABLE_TEXT,
                 ));
             }
             return None;
@@ -361,7 +341,7 @@ pub(super) fn dispatch(
             GOVERNANCE_UNAVAILABLE_TEXT,
         ));
     }
-    let repository = match relay_client::worker_repository(&relay) {
+    let repository = match relay.worker_repository() {
         Ok(repository) => repository,
         Err(text) => {
             return Some(refuse(
@@ -370,7 +350,7 @@ pub(super) fn dispatch(
             ))
         }
     };
-    let binding = match ticket_bound_repository(args, manifest, &repository) {
+    let binding = match ticket_bound_repository(args, manifest, repository) {
         Ok(binding) => binding,
         Err(text) => return Some(refuse(RefusalCode::UnboundTarget, &text)),
     };
@@ -382,7 +362,7 @@ pub(super) fn dispatch(
     let context = ExecutionContext {
         binding: &binding,
         manifest,
-        relay: &relay,
+        relay: &relay.relay,
     };
     let result = render::run(
         &plan,

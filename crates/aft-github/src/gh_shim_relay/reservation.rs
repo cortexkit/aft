@@ -92,6 +92,12 @@ impl SubcRelayTransport {
                     unavailable("relay_unavailable")
                 }
             })?;
+        // Only the wire body changes; BotRequest's receipt data stays intact.
+        self.write_capabilities.prepare_write(&consumer, &mut body);
+        let bytes = serde_json::to_vec(&body)
+            .map_err(|_| Refusal::new(Code::PolicyDenied, "payload_denied"))?;
+        let body = RequestBody::new(bytes)
+            .map_err(|_| Refusal::new(Code::PolicyDenied, "payload_denied"))?;
         let target = subc_protocol::RouteTarget::ToolProvider {
             module_id: PLEXUS_MODULE_ID.into(),
         };
@@ -179,33 +185,6 @@ impl SubcRelayTransport {
                 drop(lease);
                 return;
             }
-            // Negotiate on the same scoped route that will send the mutation.
-            // Only the wire body changes; BotRequest's receipt data stays intact.
-            if let Some(digest) = capabilities::action_digest(&body) {
-                let probe =
-                    consumer.request(&route, capabilities::DESCRIBE.to_vec(), options.clone());
-                match tokio::time::timeout_at(deadline, probe).await {
-                    Ok(reply) => match capabilities::description(reply) {
-                        Ok(description) => {
-                            if let Some(digest) = capabilities::advertised_digest(&description, Some(digest)) {
-                                body["arguments"]["action_digest"] = json!(digest);
-                            }
-                        }
-                        Err(error) => crate::slog_warn!("gh_shim relay: plexus role.describe failed ({error}); using the legacy request"),
-                    },
-                    Err(_) => {
-                        let _ = result.send(Err(unavailable("reservation_timeout")));
-                        return;
-                    }
-                }
-            }
-            let Some(body) = serde_json::to_vec(&body)
-                .ok()
-                .and_then(|bytes| RequestBody::new(bytes).ok())
-            else {
-                let _ = result.send(Err(Refusal::new(Code::PolicyDenied, "payload_denied")));
-                return;
-            };
             // SDK reservations use one absolute deadline for both admission and
             // reply, ignoring send's timeout option. Reserve through the latest
             // possible reply, but bound admission by the preflight deadline.

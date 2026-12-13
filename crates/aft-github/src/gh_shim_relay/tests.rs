@@ -1077,10 +1077,9 @@ async fn production_transport_opens_a_delegating_stamps_route_under_its_scope() 
         opens[0]
     );
     let requests = daemon.requests();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0]["name"], "role.describe");
-    assert_eq!(requests[1]["arguments"]["op"], "bot_request");
-    assert!(requests[1]["arguments"].get("assertion").is_none());
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["arguments"]["op"], "bot_request");
+    assert!(requests[0]["arguments"].get("assertion").is_none());
     let closes = daemon.closes(1).await;
     assert_eq!(
         closes.len(),
@@ -1765,11 +1764,23 @@ async fn action_digest_in_scoped_reservation_stays_outside_the_bot_request() {
         } else {
             json!({})
         };
+        // Reconnecting must forget the old advertisement, even when the new
+        // provider answers that it supports only the legacy request.
+        let consumer = Arc::new(daemon.consumer().await);
+        *transport.consumer.lock().await = Some(consumer.clone());
+        transport
+            .write_capabilities
+            .discover(consumer.clone())
+            .unwrap()
+            .await
+            .unwrap();
+        assert!(transport.write_capabilities.discover(consumer).is_none());
+        let stamp = delegating_stamp();
         let slot = transport
             .reserve_scoped(
                 "/p",
                 "write-digest-session",
-                &delegating_stamp(),
+                &stamp,
                 legacy.clone(),
                 tokio::time::Instant::now() + Duration::from_secs(5),
             )
@@ -1777,25 +1788,30 @@ async fn action_digest_in_scoped_reservation_stays_outside_the_bot_request() {
             .unwrap();
         let reply = slot.send().unwrap().response().await.unwrap();
         assert_eq!(reply["result"]["sent"], true);
+        let direct = transport
+            .plexus(
+                "/p",
+                "direct-digest-session",
+                Some(&scope_selector(&stamp)),
+                legacy.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(direct["result"]["sent"], true);
         let sent = daemon.requests();
-        assert_eq!(sent[index * 2]["name"], "role.describe");
-        let mut actual = sent[index * 2 + 1].clone();
-        let digest_field = actual["arguments"]
-            .as_object_mut()
-            .unwrap()
-            .remove("action_digest");
-        assert_eq!(digest_field.as_ref().and_then(Value::as_str), digest);
-        assert_eq!(
-            serde_json::to_vec(&actual).unwrap(),
-            serde_json::to_vec(&legacy).unwrap()
-        );
-    }
-    let log = daemon.log.lock().unwrap();
-    for channels in log.request_channels.chunks_exact(2) {
-        assert_eq!(
-            channels[0], channels[1],
-            "probe and write must share the route"
-        );
+        assert_eq!(sent.len(), (index + 1) * 3);
+        assert_eq!(sent[index * 3]["name"], "role.describe");
+        for mut actual in sent[index * 3 + 1..].iter().cloned() {
+            let digest_field = actual["arguments"]
+                .as_object_mut()
+                .unwrap()
+                .remove("action_digest");
+            assert_eq!(digest_field.as_ref().and_then(Value::as_str), digest);
+            assert_eq!(
+                serde_json::to_vec(&actual).unwrap(),
+                serde_json::to_vec(&legacy).unwrap()
+            );
+        }
     }
 }
 
@@ -1869,35 +1885,62 @@ async fn write_never_waits_for_role_description() {
         })
         .await;
         let transport = daemon.transport().await;
-        let stamp = delegating_stamp();
-        let body = github_call(
-            json!({"op":"bot_request", "request_nonce":"nonce", "request":{"action":"issue comment"}}),
-        );
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        let slot = transport
-            .reserve_scoped("/p", "reserved", &stamp, body.clone(), deadline)
-            .await
+        let probe = transport
+            .write_capabilities
+            .discover(transport.consumer().await.unwrap())
             .unwrap();
-        assert_eq!(
-            slot.send().unwrap().response().await.unwrap()["result"]["sent"],
-            true
-        );
-        let selector = scope_selector(&stamp);
-        let answer = tokio::time::timeout(
-            Duration::from_secs(2),
-            transport.plexus("/p", "direct", Some(&selector), body.clone()),
-        )
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while daemon.requests().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
         .await
-        .unwrap()
         .unwrap();
-        assert_eq!(answer["result"]["sent"], true);
-        let writes: Vec<_> = daemon
-            .requests()
-            .into_iter()
-            .filter(|request| request["arguments"]["op"] == "bot_request")
-            .collect();
-        assert_eq!(writes, vec![body.clone(), body]);
+        assert_eq!(daemon.requests()[0]["name"], "role.describe");
+        if !silence_describe {
+            // Exercise a failed, rather than a still-pending, discovery.
+            probe.await.unwrap();
+            assert_legacy_writes(&transport, &daemon).await;
+            continue;
+        }
+        assert_legacy_writes(&transport, &daemon).await;
+        assert!(
+            !probe.is_finished(),
+            "the silent probe returned before the writes"
+        );
+        probe.await.unwrap();
     }
+}
+
+async fn assert_legacy_writes(transport: &SubcRelayTransport, daemon: &FakeDaemon) {
+    let stamp = delegating_stamp();
+    let body = github_call(
+        json!({"op":"bot_request", "request_nonce":"nonce", "request":{"action":"issue comment"}}),
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let slot = transport
+        .reserve_scoped("/p", "reserved", &stamp, body.clone(), deadline)
+        .await
+        .unwrap();
+    assert_eq!(
+        slot.send().unwrap().response().await.unwrap()["result"]["sent"],
+        true
+    );
+    let selector = scope_selector(&stamp);
+    let answer = tokio::time::timeout(
+        Duration::from_secs(2),
+        transport.plexus("/p", "direct", Some(&selector), body.clone()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(answer["result"]["sent"], true);
+    let writes: Vec<_> = daemon
+        .requests()
+        .into_iter()
+        .filter(|request| request["arguments"]["op"] == "bot_request")
+        .collect();
+    assert_eq!(writes, vec![body.clone(), body]);
 }
 
 #[tokio::test]
