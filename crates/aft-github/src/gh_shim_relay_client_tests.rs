@@ -15,6 +15,44 @@ use super::super::{
 };
 use super::*;
 
+#[test]
+fn catalog_state_gates_gh_routing_and_relay_holders() {
+    let entry = |module_id, operation, state| {
+        let mut data = json!({
+            "module_id": module_id,
+            "roles": [{"role":"management_surface", "operations":[{"name":operation,"kind":"query"}],
+                       "config_schema":{},"observability":[],"identity_scope":[]}],
+            "control_ops": []
+        });
+        if let Some(state) = state {
+            data["state"] = json!(state);
+        }
+        serde_json::from_value::<subc_client_rs::CatalogEntry>(data).unwrap()
+    };
+    use super::super::{route_holder, ROUTING_HOLDER_MODULE_ID, ROUTING_OPERATION};
+
+    for (state, expected) in [
+        (Some("stopped"), false),
+        (Some("running"), true),
+        (None, true),
+    ] {
+        let router = entry(ROUTING_HOLDER_MODULE_ID, ROUTING_OPERATION, state);
+        let stopped_other = entry("other", ROUTING_OPERATION, Some("stopped"));
+        let holder = route_holder(&[router, stopped_other]);
+        assert_eq!(
+            holder.module_id.as_deref(),
+            expected.then_some(ROUTING_HOLDER_MODULE_ID)
+        );
+        assert!(holder.unexpected_advertisers.is_empty());
+
+        let relay = entry(RELAY_MODULE_ID, BOT_REQUEST_OPERATION, state);
+        assert_eq!(
+            relay_holder(&[relay]).as_deref(),
+            expected.then_some(RELAY_MODULE_ID)
+        );
+    }
+}
+
 fn assert_approved_background_refusal(
     refusal: crate::gh_shim_speech::Refusal,
     code: &str,

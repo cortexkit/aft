@@ -38,17 +38,23 @@ pub struct Daemon {
 
 impl Daemon {
     pub fn start(query_group: usize, disconnect_first_group: bool) -> Self {
-        Self::start_inner(query_group, disconnect_first_group, None)
+        Self::start_inner(query_group, disconnect_first_group, None, None)
     }
 
     pub fn with_held_consent_open(scope: Value) -> Self {
-        Self::start_inner(1, false, Some(scope))
+        Self::start_inner(1, false, Some(scope), None)
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_catalog_state(state: Option<&'static str>) -> Self {
+        Self::start_inner(1, false, None, state)
     }
 
     fn start_inner(
         query_group: usize,
         disconnect_first_group: bool,
         held_open_scope: Option<Value>,
+        state: Option<&'static str>,
     ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("connection.json");
@@ -145,10 +151,15 @@ impl Daemon {
                                     if request.header.ty != FrameType::Request { continue; }
                                     let value: Value = serde_json::from_slice(&request.body).unwrap();
                                     let reply = match value["op"].as_str() {
-                                        Some("catalog.list") => json!({"op":"catalog.list","generation":1,"modules":[{
-                                            "module_id":"synapse","module_version":"1","roles":[{"role":"management_surface",
-                                            "operations":[{"name":"models.list","kind":"query"},{"name":"embed.query","kind":"query"},{"name":"embed.batch","kind":"query"},{"name":"rerank.score","kind":"query"}],
-                                            "config_schema":{"type":"object"},"observability":[],"identity_scope":[]}],"control_ops":[]}],"subc_ops":["catalog.list","route.open"]}),
+                                        Some("catalog.list") => {
+                                            let mut module = json!({"module_id":"synapse","module_version":"1","roles":[{"role":"management_surface",
+                                                "operations":[{"name":"models.list","kind":"query"},{"name":"embed.query","kind":"query"},{"name":"embed.batch","kind":"query"},{"name":"rerank.score","kind":"query"}],
+                                                "config_schema":{"type":"object"},"observability":[],"identity_scope":[]}],"control_ops":[]});
+                                            if let Some(state) = state {
+                                                module["state"] = json!(state);
+                                            }
+                                            json!({"op":"catalog.list","generation":1,"modules":[module],"subc_ops":["catalog.list","route.open"]})
+                                        },
                                         Some("route.open") => {
                                             {
                                                 let mut count = counts.0.lock().unwrap();

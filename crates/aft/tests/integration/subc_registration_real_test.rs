@@ -202,7 +202,7 @@ async fn registration_real_daemon_binds_vault_and_bus() {
             let ready = catalog
                 .modules
                 .iter()
-                .any(|module| module.module_id == "aft" && module.ready);
+                .any(|module| module.is_running() && module.module_id == "aft" && module.ready);
             if ready
                 && ["claustrum", "ckbus"]
                     .into_iter()

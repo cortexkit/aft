@@ -18,6 +18,125 @@ fn send(aft: &mut AftProcess, request: serde_json::Value) -> serde_json::Value {
 }
 
 #[test]
+fn outline_zoom_retries_declaration_keywords_and_unique_swift_names() {
+    let dir = TempDir::new().unwrap();
+    let rust = write_file(dir.path(), "worker.rs", "fn run(worker: Arc<Worker>) {}\n");
+    let ts = write_file(
+        dir.path(),
+        "worker.ts",
+        "async function run(worker: Worker) {}\n",
+    );
+    let swift = write_file(
+        dir.path(),
+        "requests.swift",
+        "struct DataRequest {\n    public func validate(_ validation: Validation) {}\n    func performSetupOperations(for request: Request, using data: Data, isRetry: Bool) {}\n}\n",
+    );
+    let mut aft = AftProcess::spawn();
+    let response = send(
+        &mut aft,
+        json!({"id":"declarations", "command":"zoom", "targets":[
+            {"file":rust, "symbols":["fn run(worker: Arc<Worker>)", "pub fn run(worker:",
+                "pub(crate) async fn run(", "const fn run(", "unsafe fn run(",
+                "unsafe extern \"C\" fn run(worker:"]},
+            {"file":ts, "symbols":["function run(worker: Worker)", "async function run(worker:"]},
+            {"file":swift, "symbols":["public static func validate(_ validation:",
+                "validate()", "validate(statusCode:)", "validate(contentType:)",
+                "performSetupOperations(for:using:alreadyRetried:)"]}
+        ]}),
+    );
+    let entries = response["targets"].as_array().unwrap();
+    let expected = [
+        "fn run(worker:",
+        "fn run(worker:",
+        "fn run(worker:",
+        "fn run(worker:",
+        "fn run(worker:",
+        "fn run(worker:",
+        "function run(worker:",
+        "function run(worker:",
+        "func validate(_ validation:",
+        "func validate(_ validation:",
+        "func validate(_ validation:",
+        "func validate(_ validation:",
+        "func performSetupOperations(for request:",
+    ];
+    assert_eq!(entries.len(), expected.len(), "{response}");
+    for (entry, expected) in entries.iter().zip(expected) {
+        let response = &entry["response"];
+        assert_eq!(response["success"], true, "{entry}");
+        assert!(
+            response["content"].as_str().unwrap().contains(expected),
+            "{entry}"
+        );
+    }
+    for (file, paste, declaration) in [
+        (&rust, "pub fn run(worker: Arc<Worker>)", "fn run(worker:"),
+        (
+            &rust,
+            r#"pub(crate) unsafe extern "C" fn run(worker:"#,
+            "fn run(worker:",
+        ),
+        (
+            &ts,
+            "export default async function run(worker: Worker)",
+            "function run(worker:",
+        ),
+        (
+            &swift,
+            "private mutating func validate(_ validation:",
+            "func validate(_ validation:",
+        ),
+    ] {
+        for field in ["symbol", "symbols"] {
+            let mut request = json!({"id":"string-declaration", "command":"zoom", "file":file});
+            request[field] = json!(paste);
+            let result = send(&mut aft, request);
+            assert_eq!(result["success"], true, "{field}: {result}");
+            assert!(
+                result["content"]
+                    .as_str()
+                    .is_some_and(|body| body.contains(declaration)),
+                "{field}: {result}"
+            );
+
+            let mut target = json!({"file":file});
+            target[field] = json!(paste);
+            let result = send(
+                &mut aft,
+                json!({"id":"string-batch-declaration", "command":"zoom", "targets":[target]}),
+            );
+            let entries = result["targets"].as_array().unwrap();
+            assert_eq!(entries.len(), 1, "{field}: {result}");
+            assert_eq!(entries[0]["name"], paste, "{field}: {result}");
+            assert!(
+                entries[0]["response"]["content"]
+                    .as_str()
+                    .is_some_and(|body| body.contains(declaration)),
+                "{field}: {result}"
+            );
+        }
+    }
+    for (file, paste) in [
+        (&rust, "Wrong::run(worker: Arc<Worker>)"),
+        (&ts, "Wrong.run(worker: Worker)"),
+    ] {
+        let miss = send(
+            &mut aft,
+            json!({"id":"wrong-owner", "command":"zoom", "file":file, "symbol":paste}),
+        );
+        assert_eq!(miss["code"], "symbol_not_found", "{miss}");
+        assert!(
+            miss["message"]
+                .as_str()
+                .unwrap()
+                .contains("`run#L1` (lines 1-1)"),
+            "{miss}"
+        );
+    }
+    assert!(aft.shutdown().success());
+}
+
+#[test]
 fn outline_zoom_accepts_qualified_swift_extension_methods() {
     let dir = TempDir::new().unwrap();
     let file = write_file(
@@ -2382,6 +2501,62 @@ function compute_total() {}
     assert!(msg.contains("handle_semantic_or_hybrid_search"));
     assert!(!msg.contains("compute_total"));
 
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn zoom_symbol_miss_names_indexed_definition_until_host_excludes_it() {
+    let dir = TempDir::new().unwrap();
+    let storage = TempDir::new().unwrap();
+    let root = aft::path_identity::normalize_path(&dir.path().canonicalize().unwrap());
+    let target = write_file(&root, "src/local.ts", "// No symbols here.\n");
+    let definition = write_file(
+        &root,
+        "src/definition.ts",
+        "export class Navigator {\n  locateBeacon() {}\n}\n",
+    );
+    let mut aft = AftProcess::spawn();
+    let configured = send(
+        &mut aft,
+        json!({
+            "id": "configure", "command": "configure", "harness": "opencode",
+            "project_root": root, "storage_dir": storage.path(),
+            "config": super::helpers::user_config(json!({
+                "indexes": {"trigram": true, "semantic": false, "callgraph": true},
+            })),
+        }),
+    );
+    assert_eq!(configured["success"], true, "{configured}");
+    super::helpers::wait_for_published_call_graph(&mut aft, &definition, "locateBeacon");
+
+    let mut request = json!({
+        "id": "indexed-zoom-miss", "command": "tool_call", "name": "zoom",
+        "arguments": {"batch": [{"target": "src/local.ts", "symbols": ["locateBeacon"]}]},
+    });
+    let response = send(&mut aft, request.clone());
+    let message = "symbol 'locateBeacon' not found in this file. It is defined in src/definition.ts:2 (method). Change `target` to that file.";
+    assert_eq!(
+        response["targets"][0]["response"]["code"], "symbol_not_found",
+        "{response}"
+    );
+    assert_eq!(response["targets"][0]["response"]["message"], message);
+    assert!(response["text"].as_str().unwrap().contains(message));
+    let files = serde_json::from_value::<Vec<PathBuf>>(response["content_files"].clone()).unwrap();
+    assert_eq!(files, [definition.clone(), target.clone()]);
+
+    request["arguments"]["_exclude_read_paths"] = json!([definition]);
+    let response = send(&mut aft, request);
+    assert_eq!(
+        response["targets"][0]["response"]["code"], "symbol_not_found",
+        "{response}"
+    );
+    assert_eq!(response["targets"][0]["response"]["message"], "symbol 'locateBeacon' not found. Retrying this exact zoom call will fail again. Read a symbol-less local file or choose a different `target` and `symbols` in the batch.");
+    assert!(
+        !response.to_string().contains("definition.ts"),
+        "{response}"
+    );
+    let files = serde_json::from_value::<Vec<PathBuf>>(response["content_files"].clone()).unwrap();
+    assert_eq!(files, [target]);
     assert!(aft.shutdown().success());
 }
 

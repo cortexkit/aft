@@ -343,7 +343,8 @@ fn language_spec(language: LangId) -> Option<LanguageSpec> {
         | LangId::Toml
         | LangId::Pascal
         | LangId::Hlsl
-        | LangId::Nix => return None,
+        | LangId::Nix
+        | LangId::SystemVerilog => return None,
     };
     Some(spec)
 }

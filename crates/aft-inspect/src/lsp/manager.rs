@@ -17,6 +17,7 @@ use lsp_types::{
 pub use super::edit_diagnostics::PostEditWaitOutcome;
 use super::event_ingress::{EventIngress, EventReceiver, EVENT_CAP};
 use super::initialize_cancellation::InitializeCancellation;
+pub(crate) use super::registry::language_id_for_extension;
 use super::typescript_temp::typescript_server_temp_dir;
 use crate::alert_state::AcceptedDiagnosticSnapshot;
 use crate::config::Config;
@@ -27,7 +28,8 @@ use crate::lsp::client::{
     FLYCHECK_PUBLISH_SETTLE,
 };
 use crate::lsp::diagnostics::{
-    from_lsp_diagnostics, DiagnosticEntry, DiagnosticsStore, StoredDiagnostic,
+    from_lsp_diagnostics, has_pyright_checker_failure, DiagnosticEntry, DiagnosticsStore,
+    StoredDiagnostic, NO_CURRENT_DIAGNOSTIC_REPORT,
 };
 use crate::lsp::document::{
     file_content_hash, read_file_content, DiskSnapshot, DocumentStore, SynchronizedText,
@@ -39,8 +41,7 @@ use crate::lsp::pull_params::{
     AftWorkspaceDiagnosticRequest,
 };
 use crate::lsp::registry::{
-    is_config_file_path_with_custom, resolve_server_binary, servers_for_file, ServerDef,
-    ServerKind, TeardownMode,
+    is_config_file_path_with_custom, resolve_server_binary, servers_for_file, ServerDef, ServerKind,
 };
 use crate::lsp::roots::ServerKey;
 use crate::lsp::typescript_project::{
@@ -100,7 +101,14 @@ mod document_change;
 use document_change::reused_content_matches;
 pub use document_change::PostEditNotification;
 mod capacity;
+pub use capacity::InspectCapacity;
+mod file_admission;
+pub use file_admission::{
+    ensure_diagnostic_servers_for_file_unlocked, ensure_server_for_file_detailed_unlocked,
+};
+mod inspect_applicability;
 pub(super) use capacity::ServerCapacitySlot;
+pub use inspect_applicability::walk_inspect_area;
 #[path = "manager/document_close.rs"]
 mod document_close;
 #[path = "manager/document_pull_lifetime.rs"]
@@ -123,7 +131,7 @@ use typescript_sdk::typescript_runtime_options;
 mod watched_overflow;
 mod worker_analyzer;
 mod workspace_pulls;
-pub use worker_analyzer::start_applicable_server_unlocked;
+pub use worker_analyzer::{start_applicable_server_unlocked, start_inspect_server_ordered};
 #[doc(hidden)]
 pub use worker_analyzer::{
     DiagnosticsActivity, DiagnosticsActivityGuard, RustAnalyzerPolicy, RustAnalyzerSession,
@@ -230,6 +238,7 @@ pub struct ApplicableServerSnapshot {
     pub not_applicable: Vec<NotApplicableServer>,
     candidates: Vec<ApplicableServerCandidate>,
     producer_failures: Vec<ApplicableServerFailure>,
+    file_counts: HashMap<ServerKey, usize>,
 }
 
 /// A configured server that has a root marker but nothing to analyze.
@@ -274,6 +283,8 @@ struct ApplicableServerCandidate {
 pub struct ApplicabilityWalk {
     /// The first walked file for each server key, in walk order.
     candidates: Vec<ApplicableServerCandidate>,
+    /// Counts and an example source tracked separately from the discovery result.
+    inspect_files: inspect_applicability::InspectFiles,
     /// First root marker seen per server kind, with the directory holding it
     /// and the marker's file name.
     markers: HashMap<ServerKind, (ServerDef, PathBuf, String)>,
@@ -293,98 +304,7 @@ impl ApplicabilityWalk {
     }
 }
 
-/// Decides whether files created or removed since a whole-project walk leave
-/// that walk's result as a fresh walk would find it, so the cached result can
-/// be kept without walking the tree again.
-///
-/// A walk's result is the set of server keys its files select plus the first
-/// root marker per server kind. The caller has already ruled out every change
-/// to a path the walk read to resolve those keys: root markers, ignore files,
-/// TypeScript installs, and the directories the walk visited. With those
-/// fixed, each surviving file resolves to the same keys it did before, so:
-///
-/// - a created file changes the result only if it selects a key no walked
-///   file selects (the first file of a language or workspace);
-/// - a removed file changes it only if it was the file a candidate was
-///   recorded with, or a recorded marker. Any other removed file had a
-///   recorded file selecting each of its keys, and that file survives.
-///
-/// Which file is recorded per key follows directory listing order, so a
-/// fresh walk may record a different file of the same key; spawning accepts
-/// any file of the key.
-pub(super) struct ApplicabilityTopologyCheck<'a> {
-    walk: &'a ApplicabilityWalk,
-    root: &'a Path,
-    keys: HashSet<ServerKey>,
-    resolver: crate::lsp::registry::WalkServerResolver<'a>,
-}
-
-impl<'a> ApplicabilityTopologyCheck<'a> {
-    /// `root` and `config` must be the ones the walk ran with, in the
-    /// normalized spelling watcher paths use.
-    pub(super) fn new(walk: &'a ApplicabilityWalk, root: &'a Path, config: &'a Config) -> Self {
-        Self {
-            walk,
-            root,
-            keys: walk
-                .candidates
-                .iter()
-                .map(|candidate| candidate.key.clone())
-                .collect(),
-            resolver: crate::lsp::registry::WalkServerResolver::new(
-                config,
-                crate::lsp::roots::RootPathMode::WalkEntry,
-            ),
-        }
-    }
-
-    /// Whether a walk that also met the existing regular file `file` would
-    /// select no server key beyond the recorded ones and no new marker.
-    pub(super) fn absorbs_present_file(&mut self, file: &Path) -> bool {
-        let Ok(relative) = file.strip_prefix(self.root) else {
-            return true;
-        };
-        // The walk never yields an entry below, or named, a hidden or skipped
-        // component (`standard_filters` hides dot names; `filter_entry`
-        // applies `skip_in_server_walk`), so such a file adds nothing.
-        for (index, component) in relative.components().enumerate() {
-            let name = component.as_os_str().to_string_lossy();
-            if name.starts_with('.')
-                || crate::lsp::roots::skip_in_server_walk(name.as_ref(), index + 1)
-            {
-                return true;
-            }
-        }
-        if self.resolver.marker_servers(file).next().is_some() {
-            return false;
-        }
-        let keys = &self.keys;
-        let mut covered = true;
-        self.resolver
-            .for_each_file_server(file, |definition, root| {
-                covered &= keys.contains(&ServerKey {
-                    kind: definition.kind.clone(),
-                    root: root.to_path_buf(),
-                });
-            });
-        covered
-    }
-
-    /// Whether removing `path` (a file, or a directory nothing recorded as
-    /// visited) keeps every recorded candidate file and marker.
-    pub(super) fn survives_removed_path(&self, path: &Path) -> bool {
-        !self
-            .walk
-            .candidates
-            .iter()
-            .any(|candidate| candidate.source_file.starts_with(path))
-            && !self
-                .walk
-                .markers
-                .values()
-                .any(|(_, dir, name)| dir.join(name).starts_with(path))
-    }
-}
+pub(super) use inspect_applicability::ApplicabilityTopologyCheck;
 
 #[derive(Clone, Debug)]
 pub enum ApplicabilityResolutionError {
@@ -880,19 +800,19 @@ pub struct PullWorkspaceResult {
     pub supports_workspace: bool,
 }
 
-/// A workspace request keeps the exact result IDs sent to the server because
+/// A workspace request keeps the sent result IDs and their content hashes because
 /// another push or pull can replace the live cache while the lock is released.
 pub(crate) struct PendingWorkspacePull {
     watched_epoch: (ServerInstanceId, u64),
     request: crate::lsp::client::PendingLspRequest,
-    previous_result_ids: HashMap<PathBuf, String>,
+    previous_result_ids: HashMap<PathBuf, (String, [u8; 32])>,
 }
 
 /// The reply retains its request's cache identities through the unlocked wait.
 pub(crate) struct WorkspacePullReply {
     watched_epoch: Option<(ServerInstanceId, u64)>,
     reply: Result<serde_json::Value, LspError>,
-    previous_result_ids: HashMap<PathBuf, String>,
+    previous_result_ids: HashMap<PathBuf, (String, [u8; 32])>,
 }
 
 impl PendingWorkspacePull {
@@ -1846,6 +1766,7 @@ impl LspManager {
             not_applicable,
             candidates,
             producer_failures,
+            file_counts: walk.inspect_files.counts(),
         }
     }
 
@@ -4875,6 +4796,12 @@ impl LspManager {
     ) -> PullFileOutcome {
         match report {
             lsp_types::DocumentDiagnosticReportKind::Full(full) => {
+                if has_pyright_checker_failure(&key.kind, &full.items) {
+                    self.diagnostics.record_failed_check(key, canonical_path);
+                    return PullFileOutcome::RequestFailed {
+                        reason: NO_CURRENT_DIAGNOSTIC_REPORT.into(),
+                    };
+                }
                 let result_id = full.result_id;
                 let stored =
                     from_lsp_diagnostics(canonical_path.to_path_buf(), full.items, &key.kind);
@@ -4903,9 +4830,9 @@ impl LspManager {
                 // The server says the previous resultId is still valid for the
                 // current document. That is only usable if we already have a
                 // report for this exact server/file; an initial `unchanged`
-                // response cannot prove freshness. A stale watcher entry is
-                // acceptable here because the pull response itself proves the
-                // cached diagnostics still describe the now-synced file.
+                // response cannot prove freshness. For an open document, the
+                // request only offers a previous result for the same text;
+                // an unchanged response can revalidate those cached rows.
                 if let Some(previous) = previous_report {
                     let authoritative = self.clients.get(key).map_or(true, |client| {
                         !client.diagnostics_are_provisional() || client.uses_analysis_progress()
@@ -5356,11 +5283,11 @@ impl LspManager {
             .collect()
     }
 
-    pub(crate) fn unverified_diagnostic_files(&self) -> Vec<(ServerKey, PathBuf)> {
+    pub(crate) fn unverified_diagnostic_files(&self) -> Vec<(ServerKey, PathBuf, bool)> {
         self.diagnostics
             .reports()
             .filter(|(key, file, entry)| !self.report_matches_current_content(key, file, entry))
-            .map(|(key, file, _)| (key.clone(), file.to_path_buf()))
+            .map(|(key, file, entry)| (key.clone(), file.to_path_buf(), entry.check_failed))
             .collect()
     }
 
@@ -5417,29 +5344,7 @@ impl LspManager {
     /// report. Needed for per-file diagnostic authority: a global "some server
     /// reported" bit cannot prove that a specific file was analyzed.
     pub fn has_authoritative_report_for_file(&self, file: &Path) -> bool {
-        let normalized = normalize_lookup_path(file);
-        self.diagnostics
-            .entries_for_file(&normalized)
-            .into_iter()
-            .any(|(key, entry)| {
-                !entry.stale
-                    && !entry.provisional
-                    && self.report_matches_current_content(key, &normalized, entry)
-                    && self.clients.get(key).is_none_or(|client| {
-                        !client.uses_analysis_progress()
-                            || ((if client.uses_document_pull(Some(&normalized)) {
-                                entry.from_document_pull
-                            } else {
-                                !self.server_is_warming(key)
-                            }) && self
-                                .documents
-                                .get(key)
-                                .and_then(|documents| documents.version(&normalized))
-                                .is_none_or(|version| {
-                                    entry.version.is_none_or(|reported| reported == version)
-                                }))
-                    })
-            })
+        self.has_authoritative_report_for_file_matching(file, |_| true)
     }
 
     /// True if this server instance holds any authoritative report: an entry
@@ -5988,7 +5893,8 @@ impl LspManager {
             diagnostic_count
         );
         let key = ServerKey { kind: server, root };
-        let stored = self.receive_diagnostic_push(&key, &file, publish_params, receive_order)?;
+        let (stored, check_failed) =
+            self.receive_diagnostic_push(&key, &file, publish_params, receive_order)?;
         if self
             .clients
             .get(&key)
@@ -5996,7 +5902,8 @@ impl LspManager {
         {
             return None;
         }
-        if self.discard_duplicate_closed_push(&key, &file, &stored, Instant::now()) {
+        if !check_failed && self.discard_duplicate_closed_push(&key, &file, &stored, Instant::now())
+        {
             return None;
         }
         let from_receive_order = version.is_none();
@@ -6018,7 +5925,8 @@ impl LspManager {
                 }
             }
         }
-        if self.is_late_close_reply(&key, &file, version.is_some(), stored.is_empty()) {
+        let diagnostics_empty = stored.is_empty() && !check_failed;
+        if self.is_late_close_reply(&key, &file, version.is_some(), diagnostics_empty) {
             if key.kind == ServerKind::Rust
                 && self.rust_check_state(&key) != RustCheckState::Current
             {
@@ -6034,7 +5942,7 @@ impl LspManager {
             );
             return None;
         }
-        if self.is_inspect_close_clearing(&key, &file, stored.is_empty()) {
+        if self.is_inspect_close_clearing(&key, &file, diagnostics_empty) {
             if key.kind == ServerKind::Rust
                 && self.rust_check_state(&key) != RustCheckState::Current
             {
@@ -6050,6 +5958,12 @@ impl LspManager {
                 diagnostic_count
             );
             return None;
+        }
+        if check_failed {
+            self.diagnostics.record_failed_check(&key, &file);
+            self.note_accepted_push_receipt(&key, &file, receive_order);
+            self.queue_publish_document_pull(&key, &file);
+            return Some(file);
         }
         if key.kind == ServerKind::Rust && self.server_supports_pull(&key) {
             // Ignore close clears for the merge cache too, unless a new check
@@ -6185,36 +6099,6 @@ impl LspManager {
         }
         self.close_answering_servers.insert(key.clone());
         true
-    }
-
-    /// True when this publish is the late reply to a scoped inspect's
-    /// `didClose` for a document AFT has since reopened (see
-    /// `late_close_replies`), and must not be stored. A versioned publish
-    /// describes the reopened document, so the reply is no longer expected:
-    /// the server sends it before anything about the reopened document. The
-    /// first unversioned publish is taken as the reply; only an empty one is
-    /// ignored, because a non-empty one is real news about the file, as it is
-    /// for a closed document.
-    fn is_late_close_reply(
-        &mut self,
-        key: &ServerKey,
-        file: &Path,
-        versioned: bool,
-        diagnostics_empty: bool,
-    ) -> bool {
-        if self.late_close_replies.is_empty()
-            || self
-                .late_close_replies
-                .remove(&(key.clone(), file.to_path_buf()))
-                .is_none()
-        {
-            return false;
-        }
-        if versioned {
-            return false;
-        }
-        self.close_answering_servers.insert(key.clone());
-        diagnostics_empty
     }
 
     /// AFT is opening or editing a document. A scoped inspect's close of it
@@ -7286,55 +7170,6 @@ pub fn language_id_for_path(path: &Path, source: Option<&str>) -> &'static str {
     )
 }
 
-pub(crate) fn language_id_for_extension(ext: &str) -> &'static str {
-    match ext.to_ascii_lowercase().as_str() {
-        "ts" | "mts" | "cts" => "typescript",
-        "tsx" => "typescriptreact",
-        "js" | "mjs" | "cjs" => "javascript",
-        "jsx" => "javascriptreact",
-        "py" | "pyi" => "python",
-        "rs" => "rust",
-        "go" => "go",
-        "html" | "htm" => "html",
-        "md" | "markdown" | "mdx" | "mkd" | "mkdn" | "mdown" | "mdwn" | "qmd" | "rmd" => "markdown",
-        "vue" => "vue",
-        "svelte" => "svelte",
-        "astro" => "astro",
-        "sh" | "bash" | "zsh" => "shellscript",
-        "yaml" | "yml" => "yaml",
-        "clj" | "cljs" | "cljc" | "edn" => "clojure",
-        "dart" => "dart",
-        "ex" | "exs" => "elixir",
-        "fs" | "fsi" | "fsx" | "fsscript" => "fsharp",
-        "gleam" => "gleam",
-        "hs" | "lhs" => "haskell",
-        "java" => "java",
-        "jl" => "julia",
-        "nix" => "nix",
-        "ml" | "mli" => "ocaml",
-        "php" => "php",
-        "rb" | "rake" | "gemspec" | "ru" => "ruby",
-        "swift" => "swift",
-        "cs" | "csx" => "csharp",
-        "razor" | "cshtml" => "razor",
-        "c" => "c",
-        "cpp" | "cc" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "h++" => "cpp",
-        "lua" => "lua",
-        "zig" | "zon" => "zig",
-        "typ" | "typc" => "typst",
-        "kt" | "kts" => "kotlin",
-        "tex" => "latex",
-        "bib" => "bibtex",
-        "tf" => "terraform",
-        "tfvars" => "terraform-vars",
-        "prisma" => "prisma",
-        "json" => "json",
-        "jsonc" => "jsonc",
-        "dockerfile" => "dockerfile",
-        _ => "plaintext",
-    }
-}
-
 fn log_did_open_sent(key: &ServerKey, file: &Path, language_id: &str, version: i32) {
     slog_info!(
         "lsp_protocol server={} root={} method=textDocument/didOpen event=sent file={} language_id={} version={}",
@@ -7423,7 +7258,7 @@ struct PreparedSpawn {
     instance: ServerInstanceId,
     rust_worker_policy: Arc<RustAnalyzerPolicy>,
     kind: ServerKind,
-    teardown: TeardownMode,
+    teardown: super::registry::TeardownMode,
     /// The installable binary name, used in failure reasons.
     binary_name: String,
     root: PathBuf,
@@ -8078,54 +7913,6 @@ enum FileServerStart {
     Spawn(Box<PreparedSpawn>),
 }
 
-/// Start or join matching servers, releasing the manager mutex while waiting
-/// for the shared startup completion. Cold locked callers use the same worker.
-pub fn ensure_server_for_file_detailed_unlocked<G>(
-    lock: impl Fn() -> G,
-    file_path: &Path,
-    config: &Config,
-) -> EnsureServerOutcomes
-where
-    G: std::ops::DerefMut<Target = LspManager>,
-{
-    let mut outcomes = EnsureServerOutcomes::default();
-    for def in servers_for_file(file_path, config) {
-        let result = if let Some(key) = server_key_for_definition(&def, file_path, config) {
-            let (initial, signal) = {
-                let mut manager = lock();
-                let result = manager.start_server(&def, &key, file_path, config);
-                let signal = manager.starting.get(&key).map(|r| Arc::clone(&r.signal));
-                (result, signal)
-            };
-            if let (ServerAttemptResult::InProgress { .. }, Some(signal)) = (&initial, signal) {
-                wait_for_startup_outcome(
-                    &lock,
-                    &signal,
-                    Instant::now()
-                        + super::client::HANDSHAKE_REQUEST_TIMEOUT
-                        + INITIALIZE_EXIT_WAIT,
-                )
-                .unwrap_or(initial)
-            } else {
-                initial
-            }
-        } else {
-            ServerAttemptResult::NoRootMarker {
-                looked_for: def.root_markers.iter().map(|s| s.to_string()).collect(),
-            }
-        };
-        if let ServerAttemptResult::Ok { server_key } = &result {
-            outcomes.successful.push(server_key.clone());
-        }
-        outcomes.attempts.push(ServerAttempt {
-            server_id: def.kind.id_str().to_string(),
-            server_name: def.name.to_string(),
-            result,
-        });
-    }
-    outcomes
-}
-
 /// Start the servers for `file_path` without the manager lock (see
 /// [`ensure_server_for_file_detailed_unlocked`]), for a caller that then
 /// notifies or pulls under the lock. The path is canonicalized first, as the
@@ -8612,6 +8399,16 @@ pub fn walk_applicable_area(
     config: &Config,
     deadline: Option<std::time::Instant>,
 ) -> Result<ApplicabilityWalk, ApplicabilityResolutionError> {
+    walk_applicable_area_with_tests(project_root, scope_roots, config, deadline, false)
+}
+
+fn walk_applicable_area_with_tests(
+    project_root: &Path,
+    scope_roots: Option<&[PathBuf]>,
+    config: &Config,
+    deadline: Option<Instant>,
+    include_tests: bool,
+) -> Result<ApplicabilityWalk, ApplicabilityResolutionError> {
     let root = crate::path_identity::canonicalize_normalized(project_root);
     let deadline = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(10));
     let mut config = config.clone();
@@ -8630,9 +8427,10 @@ pub fn walk_applicable_area(
             deadline,
             APPLICABILITY_WALK_ENTRY_LIMIT,
             crate::lsp::roots::RootPathMode::WalkEntry,
+            include_tests,
         )
     };
-    if scope_roots.is_none_or(|roots| roots.is_empty()) {
+    if !include_tests && scope_roots.is_none_or(|roots| roots.is_empty()) {
         super::applicability_cache::shared().walk(&root, &config, deadline, scan)
     } else {
         scan()
@@ -8714,6 +8512,7 @@ fn walk_applicable_area_uncached(
     deadline: Instant,
     entry_limit: usize,
     mode: crate::lsp::roots::RootPathMode,
+    include_tests: bool,
 ) -> Result<ApplicabilityWalk, ApplicabilityResolutionError> {
     // In WalkEntry mode every server key inherits the walk root's spelling,
     // because entries below it are not resolved again. `walk_applicable_area`
@@ -8739,7 +8538,7 @@ fn walk_applicable_area_uncached(
     crate::io_accounting::WORK
         .applicability_walks
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    delay_applicability_walk_for_test();
+    delay_applicability_walk_for_test(scope_roots.is_some_and(|roots| !roots.is_empty()));
 
     let walk_roots = match scope_roots.filter(|roots| !roots.is_empty()) {
         // Explicit scope roots can contain symlinked parent components. Resolve
@@ -8752,6 +8551,7 @@ fn walk_applicable_area_uncached(
     };
 
     let mut seen = HashSet::<ServerKey>::new();
+    let mut inspect_files = inspect_applicability::InspectFiles::default();
     let mut candidates = Vec::new();
     let mut markers = HashMap::<ServerKind, (ServerDef, PathBuf, String)>::new();
     // Prevent a disappearing child mount from making ReadDir::drop abort on ENXIO.
@@ -8772,11 +8572,9 @@ fn walk_applicable_area_uncached(
             crate::project_walk::IgnoreFileAccess::Allowed
         },
     )
-    .filter_entry(|entry| {
-        !crate::lsp::roots::skip_in_server_walk(
-            entry.file_name().to_string_lossy().as_ref(),
-            entry.depth(),
-        )
+    .filter_entry(move |entry| {
+        let name = entry.file_name().to_string_lossy();
+        !crate::lsp::roots::skip_in_server_walk_with_tests(&name, entry.depth(), include_tests)
     })
     .build();
 
@@ -8831,6 +8629,7 @@ fn walk_applicable_area_uncached(
                 kind: definition.kind.clone(),
                 root: root.to_path_buf(),
             };
+            inspect_files.add(file, &key);
             // Whether a key starts or fails depends only on the key and its
             // definition, so the first file seen for it decides, as it did
             // when the classification ran inside this loop.
@@ -8847,6 +8646,7 @@ fn walk_applicable_area_uncached(
 
     Ok(ApplicabilityWalk {
         candidates,
+        inspect_files,
         markers,
         entries,
     })
@@ -8861,17 +8661,17 @@ fn is_windows_verbatim(path: &Path) -> bool {
     )
 }
 
-/// Test hook: hold the applicability walk so a test can prove that configure
-/// does not wait for it. Debug builds only. `AFT_TEST_APPLICABILITY_WALK_DELAY_MS`
-/// caps the hold in milliseconds. When `AFT_TEST_APPLICABILITY_WALK_SIGNAL`
-/// names a file, it is written as the hold starts; when
-/// `AFT_TEST_APPLICABILITY_WALK_RELEASE` names a file, the hook waits for it to
-/// appear or until the cap expires.
-fn delay_applicability_walk_for_test() {
+/// Debug-build test hook: `AFT_TEST_APPLICABILITY_WALK_DELAY_MS` holds the walk, `..._SIGNAL` names a
+/// file written as the hold starts, `..._RELEASE` a file that ends it, and `..._SCOPED_ONLY` limits it to
+/// scoped (inspect) walks, ignoring configure's whole-project walk. `_scoped` is unused in release builds.
+fn delay_applicability_walk_for_test(_scoped: bool) {
     #[cfg(debug_assertions)]
     if let Some(delay_ms) = std::env::var("AFT_TEST_APPLICABILITY_WALK_DELAY_MS")
         .ok()
         .and_then(|raw| raw.parse::<u64>().ok())
+        .filter(|_| {
+            _scoped || std::env::var_os("AFT_TEST_APPLICABILITY_WALK_SCOPED_ONLY").is_none()
+        })
     {
         if let Some(signal) = std::env::var_os("AFT_TEST_APPLICABILITY_WALK_SIGNAL") {
             let _ = std::fs::write(signal, b"walking");
@@ -11757,7 +11557,10 @@ mod current_content_diagnostics_tests {
                 "version={version:?}"
             );
             assert!(!manager.has_authoritative_report_for_file(&file));
-            assert_eq!(manager.unverified_diagnostic_files(), vec![(key, file)]);
+            assert_eq!(
+                manager.unverified_diagnostic_files(),
+                vec![(key, file, false)]
+            );
         }
     }
 

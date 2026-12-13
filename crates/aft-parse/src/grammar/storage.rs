@@ -168,7 +168,6 @@ impl Storage {
     }
 }
 
-#[cfg(any(any(test, feature = "test-support"), feature = "test-hooks"))]
 pub fn stored_path(root: &std::path::Path, manifest: &GrammarManifest) -> PathBuf {
     root.join("grammars")
         .join(artifact_name(manifest))

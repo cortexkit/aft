@@ -98,7 +98,7 @@ impl Drop for App {
 
 impl AppContext {
     #[doc(hidden)]
-    pub fn lsp_diagnostics_activity(&self) -> impl Drop {
+    pub fn lsp_diagnostics_activity(&self) -> crate::lsp::manager::DiagnosticsActivityGuard {
         crate::lsp::manager::DiagnosticsActivityGuard::begin(&self.lsp_diagnostics_activity)
     }
 

@@ -1,6 +1,19 @@
 //! Adopting publications and applying a filesystem scan to the checkout it observed.
 
 use super::*;
+use crate::data_layer::content::language_for;
+
+/// The language a changed file is parsed as: the one its path and bytes
+/// choose, for a text file.
+fn changed_language(record: &PathRecord, bytes: &[u8]) -> String {
+    if !matches!(record.kind, PathKind::Text | PathKind::Large) {
+        return String::new();
+    }
+    std::str::from_utf8(&record.path)
+        .ok()
+        .and_then(|path| language_for(path, bytes))
+        .unwrap_or_default()
+}
 
 /// `base` with every change's record in place of the base's.
 pub(super) fn with_changes(
@@ -402,9 +415,10 @@ impl PreparedScan {
         // bytes choose. Only changed paths get a language anew: a file read
         // again only because its stat moved (a touch, a copied checkout) has
         // the content it had.
-        // Choosing a language reads the path, and only for a C header parses
-        // the bytes; the changed files' extraction waits for the call graph
-        // (see `ChangeContent`).
+        // C headers and ambiguous hardware description language (HDL) files may
+        // need a parse to choose a language. `ChangeContent` holds a changed
+        // file's source until the call graph needs it, so the scan leaves HDL
+        // trees in the bounded parser cache instead of keeping one per change.
         if let Some(updated) = updated {
             // A scoped scan already kept all untouched records. Restoring
             // languages by point lookup avoids flattening its path overlay.

@@ -42,7 +42,8 @@ impl IndentStyle {
             | LangId::Scss
             | LangId::Yaml
             | LangId::Toml
-            | LangId::Nix => IndentStyle::Spaces(2),
+            | LangId::Nix
+            | LangId::SystemVerilog => IndentStyle::Spaces(2),
             LangId::Rust => IndentStyle::Spaces(4),
             LangId::Go => IndentStyle::Tabs,
             LangId::C
@@ -195,6 +196,21 @@ mod tests {
         assert_eq!(
             IndentStyle::default_for(LangId::Nix),
             IndentStyle::Spaces(2)
+        );
+    }
+
+    #[test]
+    fn systemverilog_defaults_to_two_spaces_but_keeps_detected_indentation() {
+        assert_eq!(
+            detect_indent("module m;\nendmodule\n", LangId::SystemVerilog),
+            IndentStyle::Spaces(2)
+        );
+        assert_eq!(
+            detect_indent(
+                "module m;\n    logic ready;\nendmodule\n",
+                LangId::SystemVerilog
+            ),
+            IndentStyle::Spaces(4)
         );
     }
 }

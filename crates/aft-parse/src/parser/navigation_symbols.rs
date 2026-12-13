@@ -1,7 +1,7 @@
-use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
+use std::{fs, io};
 
 use super::{
     complete_rust_trait_members, content_hash_for_source, extract_tree_symbols_with,
@@ -32,19 +32,47 @@ impl FileParser {
             path: format!("{}: {error}", path.display()),
         };
         let metadata = crate::bounded_io::metadata(path).map_err(file_error)?;
-        let mtime = metadata.modified().unwrap_or(UNIX_EPOCH);
-        let stamp = Stamp::of(&metadata);
         let source = read(path).map_err(file_error)?;
-        let stamp = stamp.and_then(|stamp| stamp.unchanged_after(path));
+        self.count_symbols_from_source(path, source, &metadata, None)
+    }
+
+    /// Extract symbols from the tree that classified these exact source bytes.
+    /// `metadata` describes the file before the caller read the source.
+    pub fn count_symbols_from_hdl_tree(
+        &mut self,
+        path: &Path,
+        source: String,
+        metadata: &fs::Metadata,
+        tree: Tree,
+    ) -> Result<usize, AftError> {
+        self.count_symbols_from_source(path, source, metadata, Some(tree))
+    }
+
+    fn count_symbols_from_source(
+        &mut self,
+        path: &Path,
+        source: String,
+        metadata: &fs::Metadata,
+        hdl_tree: Option<Tree>,
+    ) -> Result<usize, AftError> {
+        let mtime = metadata.modified().unwrap_or(UNIX_EPOCH);
+        let stamp = Stamp::of(metadata).and_then(|stamp| stamp.unchanged_after(path));
         let size = source.len() as u64;
         let content_hash = content_hash_for_source(&source);
-        let (tree, lang) = self.parse_with_source(path, &source, mtime, size, content_hash)?;
+        let (tree, lang) = match hdl_tree {
+            Some(tree) => (tree, LangId::SystemVerilog),
+            None => {
+                let (tree, lang) =
+                    self.parse_with_source(path, &source, mtime, size, content_hash)?;
+                (tree.clone(), lang)
+            }
+        };
         parse_deadline::check_work_deadline()?;
         let parsed = ParsedFile {
             modules: (lang == LangId::Rust)
                 .then(|| Arc::new(rust_modules(tree.root_node(), &source))),
             source: Arc::new(source),
-            tree: tree.clone(),
+            tree,
             lang,
             mtime,
             stamp,

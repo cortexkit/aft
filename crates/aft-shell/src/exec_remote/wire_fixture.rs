@@ -409,12 +409,36 @@ fn motor_route_closed(epoch: u32) -> [Frame; 2] {
     [closing, goodbye]
 }
 
-#[rustfmt::skip]
 pub(super) async fn daemon_with_route_restart(
     script: Script,
     claims: &[&str],
     clients: usize,
     restart: Option<RouteRestart>,
+) -> Daemon {
+    daemon_with_options(script, claims, clients, restart, (None, None)).await
+}
+
+#[cfg(test)]
+pub(super) async fn daemon_with_catalog_states(
+    states: (Option<&'static str>, Option<&'static str>),
+) -> Daemon {
+    daemon_with_options(
+        Script::Utf8,
+        &[super::client::CAPABILITY, SUBMISSION_KEY_CAPABILITY],
+        1,
+        None,
+        states,
+    )
+    .await
+}
+
+#[rustfmt::skip]
+async fn daemon_with_options(
+    script: Script,
+    claims: &[&str],
+    clients: usize,
+    restart: Option<RouteRestart>,
+    catalog_states: (Option<&'static str>, Option<&'static str>),
 ) -> Daemon {
     use subc_transport::connection_file::{self, ConnectionInfo, Endpoint, SCHEMA_VERSION};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -503,8 +527,11 @@ pub(super) async fn daemon_with_route_restart(
                              route_closed = true;
                              warming = true;
                          }
-                         replies.push(reply(FrameType::Response, json!({"op":"catalog.list", "generation":1, "subc_ops":["catalog.list"],
-                             "modules":[{"module_id":"executor-picked-by-capability", "roles":[], "control_ops":[], "capabilities":{"provides":claims, "requires":[]}}]})));
+                          let mut module = json!({"module_id":"executor-picked-by-capability", "roles":[], "control_ops":[], "capabilities":{"provides":claims, "requires":[]}});
+                          if let Some(state) = if route_epoch == 0 { catalog_states.0 } else { catalog_states.1 } {
+                              module["state"] = json!(state);
+                          }
+                          replies.push(reply(FrameType::Response, json!({"op":"catalog.list", "generation":1, "subc_ops":["catalog.list"], "modules":[module]})));
                      },
                     Some("route.open") if matches!(script, Script::GatedRoute) => {
                         let frame = reply(FrameType::Response, json!({"op":"route.open", "route_channel":40, "route_epoch":1}));

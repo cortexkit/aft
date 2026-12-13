@@ -359,7 +359,11 @@ fn sweep_after_metadata(
     // Enumerate first, checking the deadline at every walk entry (directories
     // and rejected entries included), so a huge tree cannot hold the request.
     let coverage = crate::grep_executor::WalkCoverage::default();
-    let walker = crate::grep_executor::fallback_project_walk_builder(root, coverage.clone());
+    let walker = crate::grep_executor::fallback_project_walk_builder(
+        root,
+        coverage.clone(),
+        &super::folder_scope::filters(),
+    );
     let file_limit = crate::grep_executor::fallback_walk_limit();
     let mut files: Vec<(FileClass, PathBuf)> = Vec::new();
     for entry in walker.build() {

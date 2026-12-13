@@ -416,7 +416,6 @@ fn replay(
         },
     ));
     install_bash_compressor(&candidate);
-    candidate.install_fleet_status_client(Some(push_senders.fleet_status_client.clone()));
     candidate.set_progress_sender(Some(push::progress_sender_for_root(
         push_senders.clone(),
         root.clone(),
@@ -536,7 +535,6 @@ pub(crate) mod tests {
             reliable_tx: push::ReliableIngress::channel(Arc::default()).0,
             lossy_overflow: Arc::new(push::LossyOverflow::default()),
             lossy_seq: Arc::new(AtomicU64::new(0)),
-            fleet_status_client: FleetStatusClient::channel(1).0,
         }
     }
 

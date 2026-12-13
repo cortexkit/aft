@@ -116,6 +116,48 @@ async fn remote_progress_is_requested_only_with_the_advertised_capability() {
     }
 }
 
+#[tokio::test]
+async fn catalog_state_gates_exec_remote_provider_and_route_capabilities() {
+    let daemon = daemon_with_catalog_states((Some("stopped"), None)).await;
+    let connect =
+        ExecRemoteClient::connect(&daemon.connection, BindIdentity::new("aft-test", "session"))
+            .await;
+    assert!(matches!(
+        connect,
+        Err(Error::Transport(
+            subc_client_rs::CallError::CapabilityUnprovided { .. }
+        ))
+    ));
+    assert!(!daemon
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, body)| body["op"] == "route.open"));
+
+    for (state, expected, reads) in [
+        (Some("stopped"), false, 3),
+        (Some("running"), true, 2),
+        (None, true, 2),
+    ] {
+        let daemon = daemon_with_catalog_states((None, state)).await;
+        let client = client(&daemon).await;
+        for _ in 0..2 {
+            assert_eq!(client.supports_submission_key().await.unwrap(), expected);
+        }
+        assert_eq!(
+            daemon
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, body)| body["op"] == "catalog.list")
+                .count(),
+            reads
+        );
+    }
+}
+
 /// One submission checks several capabilities of the executor (submission
 /// keys, progress, the return cap). A route reads the daemon catalog once for
 /// all of them; a reopened route reads it again.

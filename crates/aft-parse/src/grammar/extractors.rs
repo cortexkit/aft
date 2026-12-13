@@ -25,6 +25,14 @@ const EXTRACTORS: &[Extractor] = &[
         ],
     },
     Extractor {
+        language: "systemverilog",
+        id: LangId::SystemVerilog,
+        version: || crate::systemverilog::EXTRACTOR_VERSION,
+        parse_deadline: crate::parser::downloaded::hdl_parse_deadline,
+        #[cfg(feature = "wasm-grammars")]
+        queries: &[],
+    },
+    Extractor {
         language: "hlsl",
         id: LangId::Hlsl,
         version: hlsl::extractor_version,

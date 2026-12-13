@@ -51,7 +51,6 @@ import {
 } from "@cortexkit/aft-bridge";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
-  appendToolResultBgCompletions,
   getActiveSessionId,
   handlePushedBgCompletion,
   handlePushedBgLongRunning,
@@ -88,6 +87,12 @@ import { recordActiveExtensionApi } from "./harness.js";
 import { loadOmpInternalUrlRouter } from "./omp-internal-urls.js";
 import { MAGIC_CONTEXT_SUBAGENT_ENV, skipsEagerStartup } from "./session-kind.js";
 import { registerShutdownCleanup } from "./shutdown-hooks.js";
+import {
+  handleToolCall,
+  handleToolResult,
+  type ToolCallEventLike,
+  type ToolResultEventLike,
+} from "./tool-hooks.js";
 import {
   piHashlineDowngrade,
   piHashlineEffective,
@@ -191,11 +196,11 @@ const PLUGIN_VERSION: string = (() => {
   }
 })();
 
-const ANNOUNCEMENT_VERSION = "0.72.0";
+const ANNOUNCEMENT_VERSION = "0.73.2";
 const ANNOUNCEMENT_FEATURES: string[] = [
-  "Shell commands can run in a sandbox (Off, Credentials, Standard, Strict) on macOS and Linux, with a one-time approval to run a command outside it.",
-  "AFT reads a shell command fully before checking your deny and ask rules, so commands it can't read for certain now ask.",
-  "AFT installs missing language servers itself, and HLSL joins the downloaded grammars.",
+  "aft_zoom names where a missed symbol is defined.",
+  "More shell commands pass permission checks without asking.",
+  "bash_watch waits up to the session limit instead of refusing.",
 ];
 
 /**
@@ -842,33 +847,24 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   // Slash command: /aft-status
   registerStatusCommand(pi, ctx);
 
+  // Code-mode scripts call tools through Pi; those nested calls carry
+  // `parentToolCallId` on this event (see nested-calls.ts).
+  (
+    pi.on as (
+      event: "tool_call",
+      handler: (event: ToolCallEventLike | undefined) => undefined,
+    ) => void
+  )("tool_call", handleToolCall);
+
   (
     pi.on as (
       event: "tool_result",
       handler: (
-        event: {
-          content: Array<
-            { type: "text"; text: string } | { type: "image"; data: string; mimeType: string }
-          >;
-          details: unknown;
-          isError: boolean;
-        },
+        event: ToolResultEventLike,
         ctx: Parameters<typeof resolveSessionId>[0] & { cwd: string },
       ) => unknown,
     ) => void
-  )("tool_result", async (event, extCtx) => {
-    const sessionID = resolveSessionId(extCtx);
-    setActiveSessionId(sessionID);
-    const bgContent = await appendToolResultBgCompletions(
-      { ctx, directory: extCtx.cwd, sessionID },
-      event.content,
-    );
-    // Start from the bg-completion-augmented content if present, else original.
-    const content = bgContent ?? event.content;
-    // Nothing to add → leave the tool result untouched.
-    if (content === event.content) return undefined;
-    return { content, details: event.details, isError: event.isError };
-  });
+  )("tool_result", (event, extCtx) => handleToolResult(ctx, event, extCtx));
 
   (
     pi.on as (

@@ -179,6 +179,82 @@ fn default_catalog_preset(identity: &RouteIdentity) -> tool_provider::CatalogPre
     }
 }
 
+pub(super) fn take_catalog_routing_params(
+    body: &mut Value,
+    preset: &str,
+    identity: Option<&RouteIdentity>,
+) -> Result<serde_json::Map<String, Value>, subc_protocol::ErrorBody> {
+    let Some(args) = body.get_mut("params").and_then(Value::as_object_mut) else {
+        return Ok(serde_json::Map::new());
+    };
+    let original = args.clone();
+    if let Some(value) = original.get("confine") {
+        if value != "root" {
+            return Err(subc_protocol::ErrorBody::new(
+                "invalid_confine",
+                "params.confine accepts only \"root\"",
+            ));
+        }
+        if !identity.is_some_and(|identity| policy_key(identity, Some(preset)).is_ok()) {
+            return Err(subc_protocol::ErrorBody::new(
+                "confine_requires_scoped_worker",
+                "params.confine requires a scoped worker with an authenticated principal",
+            ));
+        }
+    }
+    // Rendering does not consume routing hints; the route still needs the
+    // original params to validate and save any session policy.
+    for (name, value) in &original {
+        let valid = match name.as_str() {
+            "behavior" => matches!(value.as_str(), Some("autonomous" | "interactive")),
+            "tool_descs" => matches!(value.as_str(), Some("concise" | "full")),
+            "scope" => match preset {
+                "reader" => value == "read",
+                "head" | "worker" => value == "readwrite" || value == "all",
+                _ => false,
+            },
+            "host" => value.as_str().is_some_and(|s| !s.is_empty()),
+            "mode" => {
+                serde_json::from_value::<crate::access_policy::ApprovalMode>(value.clone()).is_ok()
+            }
+            "remote_exec" | "siblings" | "allow_paths" if preset == "worker" => true,
+            "confine" => true,
+            _ => continue,
+        };
+        if !valid {
+            return Err(cortexkit_role_tool_provider::errors::invalid_request(
+                &format!("params.{name}"),
+                format!("unsupported {name} value {value}"),
+            ));
+        }
+        args.remove(name);
+    }
+    Ok(original)
+}
+
+pub(super) fn decode_catalog_worker_routing(
+    params: &serde_json::Map<String, Value>,
+) -> Result<Option<crate::exec_remote::FrozenParams>, subc_protocol::ErrorBody> {
+    if !["remote_exec", "siblings", "confine"]
+        .iter()
+        .any(|name| params.contains_key(*name))
+    {
+        return Ok(None);
+    }
+    crate::exec_remote::FrozenParams::decode(params)
+        .map(Some)
+        .map_err(|error| {
+            let field = if error.starts_with("remote_exec:") {
+                "params.remote_exec"
+            } else if error.starts_with("confine:") {
+                "params.confine"
+            } else {
+                "params.siblings"
+            };
+            cortexkit_role_tool_provider::errors::invalid_request(field, error)
+        })
+}
+
 fn catalog_inner(
     mut body: Value,
     identity: &RouteIdentity,
@@ -191,57 +267,7 @@ fn catalog_inner(
         .and_then(Value::as_str)
         .unwrap_or("head")
         .to_owned();
-    let original = body
-        .get("params")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    if let Some(value) = original.get("confine") {
-        if value != "root" {
-            return Err(subc_protocol::ErrorBody::new(
-                "invalid_confine",
-                "params.confine accepts only \"root\"",
-            ));
-        }
-        if policy_key(identity, Some(&preset)).is_err() {
-            return Err(subc_protocol::ErrorBody::new(
-                "confine_requires_scoped_worker",
-                "params.confine requires a scoped worker with an authenticated principal",
-            ));
-        }
-    }
-    // Routing params also support unscoped plan preflights. Confinement is
-    // different: it requires a scoped, authenticated worker plan, checked above.
-    // Remove recognized params before the generic catalog validator runs.
-    if let Some(args) = body.get_mut("params").and_then(Value::as_object_mut) {
-        for (name, value) in &original {
-            let valid = match name.as_str() {
-                "behavior" => matches!(value.as_str(), Some("autonomous" | "interactive")),
-                "tool_descs" => matches!(value.as_str(), Some("concise" | "full")),
-                "scope" => match preset.as_str() {
-                    "reader" => value == "read",
-                    "head" | "worker" => value == "readwrite" || value == "all",
-                    _ => false,
-                },
-                "host" => value.as_str().is_some_and(|s| !s.is_empty()),
-                "mode" => {
-                    serde_json::from_value::<crate::access_policy::ApprovalMode>(value.clone())
-                        .is_ok()
-                }
-                "remote_exec" | "siblings" if preset == "worker" => true,
-                "allow_paths" if preset == "worker" => true,
-                "confine" => true,
-                _ => continue,
-            };
-            if !valid {
-                return Err(cortexkit_role_tool_provider::errors::invalid_request(
-                    &format!("params.{name}"),
-                    format!("unsupported {name} value {value}"),
-                ));
-            }
-            args.remove(name);
-        }
-    }
+    let original = take_catalog_routing_params(&mut body, &preset, Some(identity))?;
     let powershell = crate::bash_background::powershell_available();
     let worker_wait_max_ms = ctx.config().bash.worker_wait_max_ms;
     // Keep the request's preset absent for discovery and persistence semantics;
@@ -273,23 +299,8 @@ fn catalog_inner(
             selected.as_ref(),
         );
     }
-    let mut routing_policy = if preset == "worker"
-        && (original.contains_key("remote_exec")
-            || original.contains_key("siblings")
-            || original.contains_key("confine"))
-    {
-        Some(
-            crate::exec_remote::FrozenParams::decode(&original).map_err(|error| {
-                let field = if error.starts_with("remote_exec:") {
-                    "params.remote_exec"
-                } else if error.starts_with("confine:") {
-                    "params.confine"
-                } else {
-                    "params.siblings"
-                };
-                cortexkit_role_tool_provider::errors::invalid_request(field, error)
-            })?,
-        )
+    let mut routing_policy = if preset == "worker" {
+        decode_catalog_worker_routing(&original)?
     } else {
         None
     };

@@ -1,11 +1,18 @@
 import { hostWildcardMatches } from "@cortexkit/aft-bridge";
 import type { PluginContext } from "../types.js";
 
-/** An unrecognized row is not evidence that the policy is allow-only. */
+/**
+ * Check one ruleset at a time: OpenCode's recorded responses do not establish
+ * which ruleset wins when agent and session rules conflict.
+ */
 export function hasBashRestrictions(rows: unknown, version: 1 | 2): boolean | undefined {
   if (!Array.isArray(rows)) return undefined;
+  const [nativeName, legacyName] = version === 1 ? ["bash", "shell"] : ["shell", "bash"];
+  const allowed = new Set<string>();
   let restricted = false;
-  for (const row of rows) {
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row: unknown = rows[i];
+    // Keep validating after finding a restriction: an unknown row makes the ruleset unreliable.
     if (typeof row !== "object" || row === null) return undefined;
     const rule = row as Record<string, unknown>;
     const action = version === 2 ? rule.action : rule.permission;
@@ -18,11 +25,20 @@ export function hasBashRestrictions(rows: unknown, version: 1 | 2): boolean | un
     ) {
       return undefined;
     }
-    if (
-      effect !== "allow" &&
-      (hostWildcardMatches("bash", action) || hostWildcardMatches("shell", action))
-    ) {
-      restricted = true;
+    const matchesNative = hostWildcardMatches(nativeName, action);
+    const matchesLegacy = hostWildcardMatches(legacyName, action);
+    if (effect === "allow") {
+      // Matching both probes requires a free `*`: the empty string rules out
+      // required characters, and "x" rules out just the host's optional ` *` suffix.
+      if (hostWildcardMatches("", resource) && hostWildcardMatches("x", resource)) {
+        if (matchesNative) allowed.add(nativeName);
+        if (matchesLegacy) allowed.add(legacyName);
+      }
+    } else {
+      // A wildcard deny belongs to the native action. An explicit legacy
+      // restriction still counts, but only an allow for that name clears it.
+      const name = matchesNative ? nativeName : matchesLegacy ? legacyName : undefined;
+      if (name !== undefined && !allowed.has(name)) restricted = true;
     }
   }
   return restricted;

@@ -11,13 +11,38 @@ pub(crate) fn meaning_callgraph_off_reason(language: &str) -> String {
 
 #[doc(hidden)]
 pub fn prepare(ctx: &dyn super::host::IndexHost, path: &std::path::Path) -> Result<(), AftError> {
-    if let Some(entry) = crate::grammar::manifest_for_path(path) {
-        crate::grammar::configure(&ctx.config());
-        if let Some(registry) = crate::grammar::registry(&entry.language) {
-            registry.request()?;
-        }
+    if let Some(registry) = registry_for_source(ctx, path)? {
+        registry.request()?;
     }
     Ok(())
+}
+
+#[doc(hidden)]
+pub fn prepare_for_read(
+    ctx: &dyn super::host::IndexHost,
+    path: &std::path::Path,
+) -> Result<(), AftError> {
+    if let Some(registry) = registry_for_source(ctx, path)? {
+        aft_base::bounded_io::with_grammar_preparation(path, || registry.request()).map_err(
+            |error| AftError::IoError {
+                path: path.display().to_string(),
+                message: error.to_string(),
+            },
+        )??;
+    }
+    Ok(())
+}
+
+fn registry_for_source(
+    ctx: &dyn super::host::IndexHost,
+    path: &std::path::Path,
+) -> Result<Option<&'static std::sync::Arc<crate::grammar::GrammarRegistry>>, AftError> {
+    crate::parser::downloaded::check_file_size(path)?;
+    let Some(entry) = crate::grammar::manifest_for_path(path) else {
+        return Ok(None);
+    };
+    crate::grammar::configure(&ctx.config());
+    Ok(crate::grammar::registry(&entry.language))
 }
 
 pub(crate) fn error_response(id: &str, error: &AftError) -> crate::protocol::Response {
@@ -161,13 +186,57 @@ impl GapReply {
 pub(super) fn extract(
     source: &[u8],
     language: &str,
+    path: &std::path::Path,
+) -> Result<aft_store::content::ContentRecord, ManifestJoinError> {
+    extract_with_hdl_parse(source, language, path, None)
+}
+
+pub(super) fn extract_classified(
+    source: &[u8],
+    path: &str,
+    classified: super::content::ClassifiedLanguage,
+) -> Result<aft_store::content::ContentRecord, ManifestJoinError> {
+    let mut record = extract_with_hdl_parse(
+        source,
+        &classified.name,
+        std::path::Path::new(path),
+        classified.hdl_parse,
+    )?;
+    // Without these markers a configuration file's TODOs are reported as
+    // unread; the resolver still reads its bytes.
+    let _ = super::content::add_config_markers(&mut record, path, source);
+    Ok(record)
+}
+
+pub(super) fn extract_with_hdl_parse(
+    source: &[u8],
+    language: &str,
+    path: &std::path::Path,
+    hdl_parse: Option<Result<tree_sitter::Tree, AftError>>,
 ) -> Result<aft_store::content::ContentRecord, ManifestJoinError> {
     request(language)?;
     #[cfg(any(test, feature = "test-support"))]
     if extraction_for_test(source) == Some(TestExtraction::Failure) {
         return Err(ManifestJoinError::UnsupportedLanguage(language.into()));
     }
-    let record = super::content::extract(source, language);
+    let record = if language == "systemverilog" {
+        use super::content::SyntaxTree;
+        let text =
+            std::str::from_utf8(source).map_err(|_| ManifestJoinError::InvalidSourceEncoding)?;
+        let tree = hdl_parse
+            .unwrap_or_else(|| crate::parser::downloaded::parse_hdl(path, text))
+            .map_err(crate::callgraph_store::join::extraction_error)?;
+        super::content::extract_parsed(
+            source,
+            language,
+            &SyntaxTree {
+                tree,
+                language: crate::parser::LangId::SystemVerilog,
+            },
+        )
+    } else {
+        super::content::extract(source, language)
+    };
     #[cfg(any(test, feature = "test-support"))]
     let record = record.map(|mut record| {
         if extraction_for_test(source) == Some(TestExtraction::NoOutline) {
@@ -238,11 +307,13 @@ pub fn response(
     reason: &str,
     path: &std::path::Path,
 ) -> Option<crate::protocol::Response> {
-    let data = GapReply::capture().value(reason, path)?;
+    gap_response(id, GapReply::capture().value(reason, path)?)
+}
+
+pub(super) fn gap_response(id: &str, data: serde_json::Value) -> Option<crate::protocol::Response> {
     let mut response =
         crate::protocol::Response::error(id, data["code"].as_str()?, data["message"].as_str()?);
     response.data = data;
     response.data["complete"] = false.into();
-    response.data["path"] = serde_json::json!(path);
     Some(response)
 }

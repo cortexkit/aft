@@ -40,5 +40,6 @@ pub fn lang_label(lang: LangId) -> &'static str {
         LangId::ObjC => "objc",
         LangId::Toml => "toml",
         LangId::Nix => "nix",
+        LangId::SystemVerilog => "systemverilog",
     }
 }

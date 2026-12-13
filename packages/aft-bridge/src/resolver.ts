@@ -10,6 +10,7 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { log, warn } from "./active-logger.js";
+import { maintainBinaryCache, touchBinaryCacheEntry } from "./binary-cache.js";
 import {
   binaryStampKey,
   isTrustedCachedBinary,
@@ -18,6 +19,7 @@ import {
   writeBinaryIdentitySidecar,
 } from "./binary-identity.js";
 import { getAftBinaryCacheDir } from "./cache-paths.js";
+import { acquireDownloadLock, DOWNLOAD_LOCK_NAME } from "./download-lock.js";
 import { ensureBinary, readBinaryVersion } from "./downloader.js";
 import { PLATFORM_ARCH_MAP } from "./platform.js";
 import { probeBinaryVersionWithStamp } from "./version-probe.js";
@@ -94,23 +96,30 @@ async function copyIntoCache(
   cachedPath: string,
   npmLauncherPath: string | null,
 ): Promise<string | null> {
+  const binaryDir = dirname(cachedPath);
+  // Pruning and downloads lock the whole version, not its Windows architecture subdirectory.
+  const versionedDir = npmLauncherPath ? dirname(binaryDir) : binaryDir;
   const suffix = `.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
   const launcherPath = npmLauncherPath ? mxcLauncherBeside(cachedPath) : null;
   const tmpLauncherPath = launcherPath ? `${launcherPath}${suffix}` : null;
   const tmpPath = `${cachedPath}${suffix}`;
+  let releaseLock: (() => void) | undefined;
   try {
+    releaseLock = await acquireDownloadLock(join(versionedDir, DOWNLOAD_LOCK_NAME), {
+      createDirectory: true,
+    });
+    if (isTrustedVersionedBinary(cachedPath, version, !!npmLauncherPath)) {
+      await touchBinaryCacheEntry(versionedDir);
+      return cachedPath;
+    }
     const binaryStamp = npmLauncherPath ? binaryStampKey(npmBinaryPath) : null;
     const launcherStamp = npmLauncherPath ? binaryStampKey(npmLauncherPath) : null;
-    await fsPromises.mkdir(dirname(cachedPath), { recursive: true });
+    if (npmLauncherPath) await fsPromises.mkdir(binaryDir, { recursive: true });
     await fsPromises.copyFile(npmBinaryPath, tmpPath);
     if (!npmLauncherPath) {
       await fsPromises.chmod(tmpPath, 0o755);
     }
-    // Hash the private temp copy, which nothing else can touch, before it is
-    // renamed into place. Hashing the final path afterwards raced a second
-    // copy replacing it (another resolve, or another process, sees the entry
-    // without a sidecar and copies again), so on first start the identity was
-    // discarded as "changed while it was being hashed" and never recorded.
+    // Hash the private copy so the identity describes the bytes we publish.
     const sha256 = await sha256File(tmpPath);
     let launcherSha256: string | null = null;
     if (npmLauncherPath && tmpLauncherPath && launcherPath) {
@@ -143,6 +152,7 @@ async function copyIntoCache(
         `Could not record identity for ${cachedPath}: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
+    await touchBinaryCacheEntry(versionedDir);
     return !npmLauncherPath || isTrustedVersionedBinary(cachedPath, version, true)
       ? cachedPath
       : null;
@@ -151,6 +161,8 @@ async function copyIntoCache(
     if (tmpLauncherPath) await fsPromises.unlink(tmpLauncherPath).catch(() => {});
     warn(`Failed to copy binary to cache: ${err instanceof Error ? err.message : String(err)}`);
     return null;
+  } finally {
+    releaseLock?.();
   }
 }
 
@@ -390,10 +402,22 @@ function npmPlatformPackage(ext: string): NpmPlatformPackage | null {
  * @returns Absolute path to a binary whose identity is established, or null.
  */
 export function findBinarySync(expectedVersion?: string): string | null {
-  const resolution = findTrustedBinarySync(expectedVersion, { ...process.env });
+  const env = { ...process.env };
+  const version = expectedVersion ?? ownPackageVersion() ?? undefined;
+  const resolution = findTrustedBinarySync(version, env);
   // Keep one durable, source-labeled line after every successful binary-resolution
   // path. Operators need to distinguish a stale cache hit from npm, PATH, cargo, or a download.
-  if (resolution) logBinaryResolution(resolution);
+  if (resolution) {
+    logBinaryResolution(resolution);
+    const cacheDir = getAftBinaryCacheDir(env);
+    if (resolution.pendingCopy) {
+      void resolution.pendingCopy.then((path) =>
+        maintainBinaryCache(cacheDir, path ?? resolution.path, version),
+      );
+    } else {
+      void maintainBinaryCache(cacheDir, resolution.path, version);
+    }
+  }
   return resolution?.path ?? null;
 }
 
@@ -548,6 +572,7 @@ export async function findBinary(expectedVersion?: string): Promise<string> {
       );
     }
     logBinaryResolution({ path: usable, source: "AFT_BINARY_PATH" });
+    await maintainBinaryCache(getAftBinaryCacheDir(env), usable, expectedVersion);
     return usable;
   }
 
@@ -559,6 +584,7 @@ export async function findBinary(expectedVersion?: string): Promise<string> {
     const copied = resolution.pendingCopy ? await resolution.pendingCopy : null;
     const path = copied ?? resolution.path;
     logBinaryResolution({ path, source: resolution.source });
+    await maintainBinaryCache(getAftBinaryCacheDir(env), path, expectedVersion);
     return path;
   }
 

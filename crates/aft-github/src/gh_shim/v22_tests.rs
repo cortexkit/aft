@@ -445,6 +445,10 @@ fn v22_graphql_admits_only_the_two_review_thread_mutations() {
             vec![],
         ),
         (
+            r#"mutation { addComment(input: {subjectId: "X", body: "y"}) { clientMutationId } }"#,
+            vec!["--jq", ".data"],
+        ),
+        (
             r#"mutation { resolveReviewThread(input: {threadId: "PRRT_a"}) { thread { id } } addComment(input: {subjectId: "X", body: "y"}) { clientMutationId } }"#,
             vec![],
         ),
@@ -468,7 +472,6 @@ fn v22_graphql_admits_only_the_two_review_thread_mutations() {
             r#"mutation { resolveReviewThread(input: {threadId: "not a node id"}) { thread { id } } }"#,
             vec![],
         ),
-        (RESOLVE_LITERAL, vec!["--jq", ".data"]),
         (RESOLVE_LITERAL, vec!["-H", "X: y"]),
     ] {
         let mut raw = vec![
@@ -1552,33 +1555,80 @@ fn v22_review_reply_carries_the_thread_from_the_path_and_one_body() {
     }
 }
 
+const API_OUTPUT_FILTERS: &[(&[&str], &str)] = &[
+    (&["--jq", ".data"], "--jq"),
+    (&["--jq=.data"], "--jq"),
+    (&["-q", ".data"], "-q"),
+    (&["-q=.data"], "-q"),
+    (&["-q.data"], "-q.data"),
+    (&["-q.data==null"], "-q.data==null"),
+    (&["--template", "{{.data}}"], "--template"),
+    (&["--template={{.data}}"], "--template"),
+    (&["-t", "{{.data}}"], "-t"),
+    (&["-t={{.data}}"], "-t"),
+    (&["-t{{.data}}"], "-t{{.data}}"),
+];
+
+fn assert_api_output_filter_refusal(error: CanonicalizeError, flag: &str, raw: &[&str]) {
+    assert_eq!(error.code, RefusalCode::UnsupportedFlag, "{raw:?}");
+    assert_eq!(
+        refusal_line(error.code, &error.text),
+        format!(
+            "gh-shim: gh_shim_unsupported_flag: {flag}: a post as the bot prints only the link to what it posted, so there is nothing for --jq/-q or --template/-t to filter; read the item back with a gh api GET, which accepts them"
+        ),
+        "{raw:?}"
+    );
+}
+
 #[test]
 fn v22_api_writes_explain_why_output_filters_are_unsupported() {
     for (method, endpoint) in [
         ("POST", "repos/cortexkit/aft/pulls/7/comments/99/replies"),
         ("PATCH", "repos/cortexkit/aft/pulls/7"),
     ] {
-        for (suffix, flag) in [
-            (vec!["--jq", ".user.login"], "--jq"),
-            (vec!["--jq=.user.login"], "--jq"),
-            (vec!["-q", ".user.login"], "-q"),
-            (vec!["-q=.user.login"], "-q"),
-            (vec!["-q.user.login"], "-q.user.login"),
-            (vec!["-q.user.login==\"bot\""], "-q.user.login==\"bot\""),
-            (vec!["--template", "{{.user.login}}"], "--template"),
-            (vec!["--template={{.user.login}}"], "--template"),
-            (vec!["-t", "{{.user.login}}"], "-t"),
-            (vec!["-t={{.user.login}}"], "-t"),
-            (vec!["-t{{.user.login}}"], "-t{{.user.login}}"),
-        ] {
+        for &(suffix, flag) in API_OUTPUT_FILTERS {
             let mut raw = vec!["api", "-X", method, endpoint, "-f", "body=Fixed"];
-            raw.extend(suffix);
+            raw.extend_from_slice(suffix);
             let error = api_request(&raw, "").unwrap_err();
-            assert_eq!(error.code, RefusalCode::UnsupportedFlag, "{raw:?}");
-            assert_eq!(
-                refusal_line(error.code, &error.text),
-                format!(
-                    "gh-shim: gh_shim_unsupported_flag: {flag}: a post as the bot prints only the link to what it posted, so there is nothing for --jq/-q or --template/-t to filter; read the item back with a gh api GET, which accepts them"
+            assert_api_output_filter_refusal(error, flag, &raw);
+        }
+    }
+}
+
+#[test]
+fn v22_graphql_refuses_output_filters_only_on_bot_mutations() {
+    fn filtered_args<'a>(document: &'a str, filter: &[&'a str], leading: bool) -> Vec<&'a str> {
+        let graphql = ["graphql", "-f", document];
+        if leading {
+            [&["api"], filter, &graphql].concat()
+        } else {
+            [&["api"], &graphql[..], filter].concat()
+        }
+    }
+
+    let manifest = manifest();
+    let mutation = format!("query={RESOLVE_LITERAL}");
+    let query = "query=query { viewer { login } }";
+    for &(filter, flag) in API_OUTPUT_FILTERS {
+        for leading in [false, true] {
+            let raw = filtered_args(&mutation, filter, leading);
+            let argv = args(&raw);
+            let Classification::Governed { tuple, canonical } = classify(&argv, &manifest, "linux")
+            else {
+                panic!("{raw:?} must classify as a declared bot mutation");
+            };
+            assert_eq!(tuple, REVIEW_THREAD_RESOLVE_TUPLE);
+            let error = canonicalize_governed(&argv, &tuple, &canonical, manifest.manifest_version)
+                .unwrap_err();
+            assert_api_output_filter_refusal(error, flag, &raw);
+
+            let raw = filtered_args(query, filter, leading);
+            let argv = args(&raw);
+            assert!(is_unbound_safe(&argv), "{raw:?}");
+            assert!(
+                matches!(
+                    classify(&argv, &manifest, "linux"),
+                    Classification::Mechanical
                 ),
                 "{raw:?}"
             );

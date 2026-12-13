@@ -710,9 +710,13 @@ fn inspect_initialize_timeout_releases_reservation_and_allows_retry() {
         .lock()
         .override_binary(ServerKind::Rust, fake_server_path());
     let initialize_log = temp.path().join("initialize-requests");
+    // The fake server never answers its first initialize, so this handshake
+    // always expires. Give the server long enough to start and read the
+    // request first: a slow Windows runner can take longer than a few hundred
+    // milliseconds just to start the process.
     manager
         .lock()
-        .set_extra_env("AFT_TEST_LSP_INITIALIZE_TIMEOUT_MS", "350");
+        .set_extra_env("AFT_TEST_LSP_INITIALIZE_TIMEOUT_MS", "5000");
     manager.lock().set_extra_env(
         "AFT_FAKE_LSP_INITIALIZATION_LOG",
         &initialize_log.display().to_string(),
@@ -728,7 +732,7 @@ fn inspect_initialize_timeout_releases_reservation_and_allows_retry() {
     let deadline = Instant::now() + Duration::from_millis(80);
     let outcome = start_applicable_server_unlocked(&manager, &snapshot, &key, &config, deadline);
     assert_eq!(outcome.deadline_exceeded, Some(key.clone()));
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + Duration::from_secs(30);
     while Instant::now() < until
         && (!registry.pids().is_empty() || !temp.path().join("init-attempted").exists())
     {

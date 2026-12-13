@@ -4340,46 +4340,7 @@ fn is_js_ts_language(language: crate::parser::LangId) -> bool {
     )
 }
 
-fn language_name(language: crate::parser::LangId) -> &'static str {
-    match language {
-        crate::parser::LangId::TypeScript => "typescript",
-        crate::parser::LangId::Tsx => "tsx",
-        crate::parser::LangId::JavaScript => "javascript",
-        crate::parser::LangId::Python => "python",
-        crate::parser::LangId::Rust => "rust",
-        crate::parser::LangId::Go => "go",
-        crate::parser::LangId::C => "c",
-        crate::parser::LangId::Cpp => "cpp",
-        crate::parser::LangId::Cuda => "cuda",
-        crate::parser::LangId::Metal => "metal",
-        crate::parser::LangId::Zig => "zig",
-        crate::parser::LangId::CSharp => "csharp",
-        crate::parser::LangId::Bash => "bash",
-        crate::parser::LangId::Html => "html",
-        crate::parser::LangId::Markdown => "markdown",
-        crate::parser::LangId::Yaml => "yaml",
-        crate::parser::LangId::Solidity => "solidity",
-        crate::parser::LangId::Scss => "scss",
-        crate::parser::LangId::Vue => "vue",
-        crate::parser::LangId::Json => "json",
-        crate::parser::LangId::Scala => "scala",
-        crate::parser::LangId::Java => "java",
-        crate::parser::LangId::Ruby => "ruby",
-        crate::parser::LangId::Kotlin => "kotlin",
-        crate::parser::LangId::Swift => "swift",
-        crate::parser::LangId::Php => "php",
-        crate::parser::LangId::Lua => "lua",
-        crate::parser::LangId::Luau => "luau",
-        crate::parser::LangId::Hlsl => "hlsl",
-        crate::parser::LangId::Perl => "perl",
-        crate::parser::LangId::Pascal => "pascal",
-        crate::parser::LangId::R => "r",
-        crate::parser::LangId::Groovy => "groovy",
-        crate::parser::LangId::ObjC => "objc",
-        crate::parser::LangId::Toml => "toml",
-        crate::parser::LangId::Nix => "nix",
-    }
-}
+use crate::callgraph_store::lang_label as language_name;
 
 fn unused_public_api_entries(project_root: &Path) -> (BTreeSet<String>, Vec<String>) {
     let entry_points = crate::inspect::entry_points::resolve_entry_points(project_root);

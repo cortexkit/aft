@@ -2,7 +2,7 @@ use super::super::{
     executable_case::{basename, program_name},
     heredoc_args,
     indirect::{self, ShellSyntax},
-    indirect_word, locale, redirect_args,
+    indirect_word, locale, path_lookup, redirect_args,
 };
 use super::words::{name_operand, path_head};
 use super::{
@@ -153,6 +153,13 @@ impl Checker<'_> {
         {
             return None;
         }
+        // A POSIX shell or Bun Shell can run external programs with these
+        // names. The directory stack model would skip asking about them.
+        if matches!(self.syntax, ShellSyntax::Posix | ShellSyntax::Bun)
+            && matches!(head.as_str(), "pushd" | "popd")
+        {
+            return None;
+        }
         // Unicode case-insensitive lookup can resolve a non-ASCII spelling to
         // a different executable. Neither the parser nor the host can tell
         // which, so the scan marks the line unreadable. The command's words
@@ -170,10 +177,12 @@ impl Checker<'_> {
         // program models below see them in their actual positions.
         let mut args = redirect_args::arguments(node, self.source)?;
         let mut redirected = false;
+        let mut assigned = false;
         for child in children(node) {
             match child.kind() {
                 "command_name" if child == head_node => self.word(child, local)?,
                 "variable_assignment" if !args.contains(&child) => {
+                    assigned = true;
                     // The read builtin runs no external command, so it may
                     // use a temporary IFS.
                     let is_read_builtin = head == "read" && !self.functions.contains("read");
@@ -231,14 +240,41 @@ impl Checker<'_> {
         match head.as_str() {
             "set" => set_options(&args, self.source)?,
             "exec" => {
-                if !args.is_empty()
-                    || !(redirected
-                        || node.parent().is_some_and(|p| {
-                            p.kind() == "redirected_statement"
-                                && p.child_by_field_name("body") == Some(node)
-                        }))
-                {
+                // Bun Shell has no exec builtin. Rewriting the command as
+                // its operand would miss the executable named exec.
+                if self.syntax == ShellSyntax::Bun {
                     return None;
+                }
+                let redirected = redirected
+                    || node.parent().is_some_and(|p| {
+                        p.kind() == "redirected_statement"
+                            && p.child_by_field_name("body") == Some(node)
+                    });
+                if args.is_empty() {
+                    if !redirected {
+                        return None;
+                    }
+                } else if redirected || self.functions.contains("exec") {
+                    // Keep the redirect-only builtin model separate from an
+                    // argv launch. A shadowing function is not the builtin.
+                    return None;
+                } else {
+                    // Exec can use a prefix PATH assignment for its program
+                    // lookup. The delegated scan does not receive that PATH
+                    // from the special builtin's prefix.
+                    if assigned {
+                        return None;
+                    }
+                    // Exec searches PATH even for names like echo. The
+                    // delegated scan treats those names as shell builtins
+                    // and would not check the local executable's path.
+                    if self.check_local_paths
+                        && fixed(args[0], self.source)
+                            .is_some_and(|target| path_lookup::bash_builtin_name(&target))
+                    {
+                        return None;
+                    }
+                    self.launcher(node, &head, &args, false)?;
                 }
             }
             "source" | "." => {
@@ -287,6 +323,7 @@ impl Checker<'_> {
                         input_tail: false,
                         syntax: None,
                         quoted_argv_time: false,
+                        runs_file: false,
                     }],
                 );
                 // A trap runs in this shell and may source a file between commands.

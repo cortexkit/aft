@@ -108,21 +108,36 @@ pub(super) fn orphaned(root: Node<'_>) -> bool {
 }
 
 /// Redirects on a compound command, such as `( echo a ) > ~/x`,
-/// `{ …; } > f` or `while …; done < list`. No simple command owns them, so
+/// `{ …; } > f` or `while …; done < list`, and redirects with no command
+/// at all (`true; > ~/x`, `cat f | > w`, `x=$(< f)`). No simple command owns them, so
 /// [`owned`] never returns them, yet bash opens them before the compound
-/// command runs. Returns each such statement with the node its redirects
-/// apply to, in source order. Bash opens the redirects just before that node
-/// runs, in the working directory of that moment. Redirects that belong to a
-/// function definition are left out: they open at each call (see
-/// [`function_redirects`]).
+/// command runs, or, for a redirect with no command, where it stands in the
+/// line. Returns each such statement with the node its redirects apply to
+/// (the statement itself for a redirect with no command), in source order.
+/// Bash opens the redirects just before that node runs, in the working
+/// directory of that moment. Redirects that belong to a function definition
+/// are left out: they open at each call (see [`function_redirects`]).
 pub(super) fn compound_statements(root: Node<'_>) -> Vec<(Node<'_>, Node<'_>)> {
     let mut out = Vec::new();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        if node.kind() == "redirected_statement" && owner(node).is_none() {
+        if node.kind() == "redirected_statement" && node.child_by_field_name("body").is_none() {
+            out.push((node, node));
+        } else if node.kind() == "redirected_statement" && owner(node).is_none() {
             if let Some(subject) = subject(node).filter(|subject| !is_function(*subject)) {
                 out.push((node, subject));
             }
+        } else if node.kind() == "file_redirect"
+            && node.parent().is_some_and(|parent| {
+                matches!(
+                    parent.kind(),
+                    "command_substitution" | "process_substitution"
+                )
+            })
+        {
+            // The grammar puts a substitution's lone redirect directly
+            // under the substitution, without a redirected statement.
+            out.push((node, node));
         }
         let mut cursor = node.walk();
         stack.extend(node.children(&mut cursor));

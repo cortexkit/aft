@@ -3299,17 +3299,15 @@ struct RouteHolder {
 
 fn route_holder(entries: &[subc_client_rs::CatalogEntry]) -> RouteHolder {
     select_route_holder(entries.iter().filter_map(|entry| {
-        entry
-            .roles
-            .iter()
-            .any(|role| {
+        (entry.is_running()
+            && entry.roles.iter().any(|role| {
                 matches!(
                     role,
                     ProviderRole::ManagementSurface { operations, .. }
                         if operations.iter().any(|operation| operation.name == ROUTING_OPERATION)
                 )
-            })
-            .then(|| entry.module_id.clone())
+            }))
+        .then(|| entry.module_id.clone())
     }))
 }
 

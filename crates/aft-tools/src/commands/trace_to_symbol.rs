@@ -161,7 +161,12 @@ fn answer_trace_to_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
                         format!("trace_to_symbol: target symbol '{}' not found", to_symbol),
                     ));
                 }
-                1 => {}
+                1 => {
+                    let path = Path::new(&target_candidates[0].file);
+                    if let Some(response) = graph.coverage_refusal(&req.id, path) {
+                        return response;
+                    }
+                }
                 _ => {
                     let candidates_json = match serialized_value(
                         &req.id,

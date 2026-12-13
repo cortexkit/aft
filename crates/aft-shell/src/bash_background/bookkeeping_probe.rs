@@ -92,7 +92,7 @@ fn bash_background_bookkeeping_day_probe() {
             let task = registry.task(&layout.paths.task_id).unwrap();
             task.state.lock().unwrap().io_handles = Some(handles);
             // Count persistence, not notifications or a real runner connection.
-            *task.terminal_notification_routed.lock().unwrap() = true;
+            task.terminal_notification.lock().unwrap().routed = true;
             tasks.push(task);
         }
     });

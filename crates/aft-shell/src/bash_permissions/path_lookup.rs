@@ -14,6 +14,8 @@ use std::path::Path;
 
 use tree_sitter::Node;
 
+use super::indirect::ShellSyntax;
+
 /// The `PATH` a command looks its program up in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Lookup {
@@ -321,9 +323,69 @@ fn folders(raw: &str) -> Lookup {
     }
 }
 
-/// Builtins of bash and of the POSIX shells: bash runs them without
-/// looking at `PATH`.
-pub(super) fn builtin(name: &str) -> bool {
+/// Bash builtin names, including ones whose spelling a launcher may use
+/// to run an external executable. Local `exec` cannot safely reparse one
+/// of these names as a shell command.
+pub(super) fn bash_builtin_name(name: &str) -> bool {
+    bash_posix_path_exemption(name)
+        || matches!(
+            name,
+            "bind"
+                | "builtin"
+                | "caller"
+                | "compgen"
+                | "complete"
+                | "compopt"
+                | "declare"
+                | "dirs"
+                | "disown"
+                | "enable"
+                | "help"
+                | "history"
+                | "let"
+                | "logout"
+                | "mapfile"
+                | "popd"
+                | "pushd"
+                | "readarray"
+                | "shopt"
+                | "source"
+                | "suspend"
+                | "typeset"
+        )
+}
+
+pub(super) fn skips_path_lookup(name: &str, syntax: ShellSyntax) -> bool {
+    if syntax != ShellSyntax::Bun {
+        return bash_posix_path_exemption(name);
+    }
+    // Bun Shell 1.4.4's builtin table (src/runtime/shell/Builtin.rs).
+    // Its cat and cp can be disabled on POSIX, so check their paths as well.
+    matches!(
+        name,
+        "true"
+            | "false"
+            | "pwd"
+            | "exit"
+            | "basename"
+            | "dirname"
+            | "cd"
+            | "echo"
+            | "export"
+            | "mv"
+            | "rm"
+            | "which"
+            | "ls"
+            | "mkdir"
+            | "touch"
+            | "seq"
+            | "yes"
+    )
+}
+
+/// Keep the existing Bash and POSIX exemptions. A launcher may run an
+/// executable even when a direct Bash command would use a builtin.
+fn bash_posix_path_exemption(name: &str) -> bool {
     matches!(
         name,
         "." | ":"

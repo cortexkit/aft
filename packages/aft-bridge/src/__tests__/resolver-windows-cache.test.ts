@@ -9,6 +9,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -129,6 +130,31 @@ test("Windows uses the trusted flat cache as a fallback without a matching npm p
 
   expect(findBinarySync(version)).toBe(flatBinary);
   await expect(findBinary(version)).resolves.toBe(flatBinary);
+});
+
+test("Windows cache pruning retains a recently used MXC pair but removes an unused older pair", async () => {
+  const cacheDir = join(root, "cache", "bin");
+  const old = new Date(Date.now() - 31 * 24 * 60 * 60 * 1000);
+  writeTrustedFixture(cachedBinary, "old ARM binary");
+  writeTrustedFixture(cachedLauncher, "old ARM launcher");
+  const stamp = join(dirname(flatBinary), ".last-used");
+  writeFileSync(stamp, "");
+  utimesSync(stamp, old, old);
+  await expect(findBinary(version)).resolves.toBe(cachedBinary);
+
+  const unusedVersion = join(cacheDir, "v1.0.0");
+  const unusedBinary = join(unusedVersion, "win32-x64", "aft.exe");
+  writeTrustedFixture(unusedBinary, "unused x64 binary", "1.0.0");
+  writeTrustedFixture(join(dirname(unusedBinary), launcherName), "unused x64 launcher", "1.0.0");
+  utimesSync(unusedBinary, old, old);
+  for (const newer of ["2.0.0", "3.0.0", "4.0.0"]) {
+    writeTrustedFixture(join(cacheDir, `v${newer}`, "aft.exe"), `binary ${newer}`, newer);
+  }
+
+  await findBinary("4.0.0");
+  expect(readFileSync(cachedBinary, "utf8")).toBe("old ARM binary");
+  expect(readFileSync(cachedLauncher, "utf8")).toBe("old ARM launcher");
+  expect(existsSync(unusedVersion)).toBe(false);
 });
 
 test("Windows npm cache copy never unlinks the public executable before rename", async () => {

@@ -219,7 +219,7 @@ impl BashCallClaim {
             )
             .is_ok();
         if claimed {
-            self.changed.notify_one();
+            self.changed.notify_waiters();
         }
         claimed
     }
@@ -241,20 +241,31 @@ impl BashCallClaim {
 
     fn request_cancel(&self) {
         self.cancel_requested.store(true, Ordering::SeqCst);
-        self.changed.notify_one();
+        self.changed.notify_waiters();
     }
 
     pub(super) fn cancel_requested(&self) -> bool {
         self.cancel_requested.load(Ordering::SeqCst)
     }
 
+    /// Resolves on cancellation even before there is a task the module loop can detach.
+    pub(super) async fn cancelled(&self) {
+        self.wait_until(|| self.cancel_requested()).await;
+    }
+
     /// Resolves after the module loop claimed the call. The wait task selects
     /// on this so it stops even while it is parked on an executor poll that
     /// may not run for a long time.
     pub(super) async fn module_loop_claimed(&self) {
+        self.wait_until(|| self.claimed_by_module_loop()).await;
+    }
+
+    async fn wait_until(&self, ready: impl Fn() -> bool) {
         loop {
+            // Create the notification future before checking state so a racing
+            // notify_waiters call cannot be lost.
             let notified = self.changed.notified();
-            if self.claimed_by_module_loop() {
+            if ready() {
                 return;
             }
             notified.await;
@@ -560,6 +571,7 @@ impl HeldBashCalls {
                         SessionStopOutcome::AlreadyFinished
                     } else {
                         startup.cancel.request_cancel();
+                        call.claim.request_cancel();
                         SessionStopOutcome::Stopped
                     }
                 });
@@ -1076,7 +1088,7 @@ mod tests {
             epoch: 1,
         };
         let cancel = JobCancellation::new();
-        calls.insert(route, 2);
+        let claim = calls.insert(route, 2);
         calls.record_startup(
             route,
             2,
@@ -1092,6 +1104,7 @@ mod tests {
             matches!(stopped.as_slice(), [(key, 2, crate::bash_background::registry::SessionStopOutcome::Stopped)] if *key == route)
         );
         assert!(cancel.cancel_requested_before_commit());
+        assert!(claim.cancel_requested());
     }
 
     #[test]

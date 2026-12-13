@@ -883,9 +883,8 @@ fn page_collect_base_leaving_the_root_is_denied_and_never_opened() {
     assert_eq!(opened_paths(&opened), vec![f.root.join("based.html")]);
 }
 
-/// Longest a test stall holds a read. Past it the read goes on, so a reader
-/// that waits for its reads (instead of bounding them) is late, not hung.
-const STALL_MAX: Duration = Duration::from_secs(4);
+/// Backstop so a regression that waits for the read fails rather than hangs.
+const STALL_MAX: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct StallState {
@@ -952,29 +951,30 @@ fn call_with_deadline(
     }
 }
 
-/// A referenced file whose read stalls is listed as past the deadline, and
-/// the collection returns at its deadline, not when the read finishes.
+/// A referenced file whose read stalls is listed as past the deadline while
+/// the read is still blocked.
 #[test]
 fn page_collect_stalled_read_is_a_deadline_omission() {
     let f = fixture(BindTrust::FirstParty);
     std::fs::write(f.root.join("stall.html"), r#"<img src="ok.png">"#).unwrap();
     let store = Arc::new(SnapshotStore::open(&f.ctx.storage_dir()));
-    let (before_read, _stall) = stall_reads_of("ok.png", Some(STALL_MAX));
+    let (before_read, stall) = stall_reads_of("ok.png", Some(STALL_MAX));
     let hooks = ReadHooks {
         before_read: Some(before_read),
         ..ReadHooks::production()
     };
-    let started = Instant::now();
-    let response = collect_with_hooks(call_with_deadline(&f, &store, "stall.html", 300), hooks);
-    let elapsed = started.elapsed();
+    // Leave time for the entry and the referenced file's checks and open, so
+    // the test exercises the stalled read, not an already-expired deadline.
+    let response = collect_with_hooks(call_with_deadline(&f, &store, "stall.html", 3_000), hooks);
     assert!(response.success, "{:?}", response.data);
     assert_eq!(
         omitted(&response),
         vec![("ok.png".to_string(), "deadline".to_string())]
     );
-    assert!(
-        elapsed < Duration::from_secs(2),
-        "returned after {elapsed:?}"
+    assert_eq!(
+        stall.waiting(),
+        1,
+        "the read must still be stalled on return"
     );
 }
 

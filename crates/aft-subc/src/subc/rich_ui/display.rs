@@ -1000,20 +1000,16 @@ async fn send_loop(connection_file: PathBuf, mut receiver: tokio::sync::mpsc::Re
         }
         let mut retry = true;
         if let Some(client) = consumer.as_ref() {
-            // Resolution includes warming modules and refuses ambiguity. Resolve
+            // Running display providers may still be warming. Resolve
             // again for every attempt, even when a prior route was usable.
             let module_id = match client.catalog_list().await {
                 Ok(catalog) => {
                     let display = declared_display(&catalog.modules);
                     if display.is_none() {
-                        let present = catalog.modules.iter().any(|module| {
-                            module.capabilities.as_ref().is_some_and(|caps| {
-                                caps.provides.iter().any(|capability| {
-                                    capability
-                                        == cortexkit_role_tool_display::TOOL_DISPLAY_CAPABILITY
-                                })
-                            })
-                        });
+                        let present =
+                            crate::late_result_bus::display::display_claimants(&catalog.modules)
+                                .next()
+                                .is_some();
                         count(if present {
                             WriterAmbiguousDisplay
                         } else {
@@ -1448,15 +1444,18 @@ pub(crate) fn check_reader(
     principal: Option<&Principal>,
     discovered: Option<&str>,
 ) -> Result<(), subc_protocol::ErrorBody> {
-    if matches!((principal, discovered), (Some(Principal::Reserved { module_id }), Some(reader)) if module_id == reader)
-    {
-        Ok(())
-    } else {
-        Err(subc_protocol::ErrorBody::new(
-            cortexkit_role_tool_display::DISPLAY_READ_DENIED,
-            "display reads are restricted to the discovered display server",
-        ))
+    match (principal, discovered) {
+        (Some(Principal::Reserved { module_id }), Some(reader)) if module_id == reader => Ok(()),
+        (Some(Principal::Reserved { .. }), None) => Err(cortexkit_role_tool_display::not_ready()),
+        _ => Err(read_denied()),
     }
+}
+
+fn read_denied() -> subc_protocol::ErrorBody {
+    subc_protocol::ErrorBody::new(
+        cortexkit_role_tool_display::DISPLAY_READ_DENIED,
+        "display reads are restricted to the discovered display server",
+    )
 }
 
 pub(crate) async fn read(
@@ -1464,28 +1463,30 @@ pub(crate) async fn read(
     arguments: Value,
 ) -> Result<Vec<u8>, subc_protocol::ErrorBody> {
     if !matches!(principal, Some(Principal::Reserved { .. })) {
-        return check_reader(principal, None).map(|_| Vec::new());
+        return Err(read_denied());
     }
     let writer = SENDER
         .get()
         .ok_or_else(cortexkit_role_tool_display::not_ready)?;
-    let discovered = if arguments
+    let needs_notice = arguments
         .get("record_id")
         .and_then(Value::as_str)
-        .is_some_and(super::notices::is_notice_id)
+        .is_some_and(super::notices::is_notice_id);
+    if needs_notice && super::notices::WRITER_CAPABILITY.is_none() {
+        return Err(read_denied());
+    }
+    let discovered = crate::late_result_bus::display_reader_for_read()?;
+    if needs_notice
+        && discovered
+            .as_ref()
+            .is_some_and(|reader| !reader.notice_capable)
     {
-        if super::notices::WRITER_CAPABILITY.is_none() {
-            None
-        } else {
-            crate::late_result_bus::notice_display_reader()?
-        }
-    } else {
-        crate::late_result_bus::display_reader()?
-    };
+        return Err(read_denied());
+    }
     read_for_reader(
         writer,
         principal,
-        discovered.as_deref(),
+        discovered.as_ref().map(|reader| reader.module_id.as_str()),
         arguments,
         Instant::now(),
         crate::db::display_records::now_ms(),

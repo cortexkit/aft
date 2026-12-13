@@ -78,6 +78,7 @@ pub(super) struct FileTool {
     arguments: Value,
     write_paths: Vec<String>,
     context: ToolCallContext,
+    usage_owner: aft_base::spend_usage::Owner,
 }
 
 impl FileTool {
@@ -121,6 +122,7 @@ impl FileTool {
             arguments: call.arguments,
             write_paths: Vec::new(),
             context,
+            usage_owner: aft_base::spend_usage::Owner::from_stamp(Some(&scope)),
         };
         let _config = ctx.pin_config();
         let write_paths = confinement::with_remote_mutation(mode == Mode::ReadWrite, || {
@@ -226,6 +228,7 @@ impl FileTool {
         dispatch: DispatchFn,
     ) -> Result<ToolCallResult, ErrorBody> {
         let _config = ctx.pin_config();
+        let _usage_owner = aft_base::spend_usage::enter_owner(self.usage_owner.clone());
         let format = self.format();
         let id = self.context.request_id.clone();
         let mutation = self.mode == Mode::ReadWrite;

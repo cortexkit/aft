@@ -1,6 +1,5 @@
-//! Per-runner status segments in bus KV. The existing status-holder route still
-//! carries AFT's segment when KV is unavailable. The KV writer only attaches
-//! to the bus-owned bucket and never provisions it.
+//! Per-runner status segments in bus KV. The writer attaches to the bus-owned
+//! bucket and never provisions it.
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -248,7 +247,7 @@ pub(crate) fn test_value(session: &str) -> Option<serde_json::Value> {
         .map(|segment| serde_json::from_slice(&encode(&segment.text, segment.generation)).unwrap())
 }
 
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) mod test_writer;
+#[cfg(test)]
+mod test_writer;
 #[cfg(test)]
 pub(crate) mod tests;

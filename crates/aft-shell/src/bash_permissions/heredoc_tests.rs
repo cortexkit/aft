@@ -31,6 +31,72 @@ fn reaches(command: &str, expected: &str) -> bool {
     patterns(command).iter().any(|pattern| pattern == expected)
 }
 
+#[test]
+fn ssh_quoted_argument_with_heredoc_keeps_its_remote_commands() {
+    for (opener, remote) in [
+        ("ssh h 'echo hi'", "echo hi"),
+        (
+            r#"ssh h 'sh -c '\''exec echo -p"$PW" hi'\'''"#,
+            r#"echo -p"$PW" hi"#,
+        ),
+        (
+            r"ssh h 'docker exec -i db sh -c '\''exec echo hi'\'''",
+            "echo hi",
+        ),
+    ] {
+        let with_body = format!("{opener} <<'SQL'\nSELECT 1;\nSELECT 2;\nSQL");
+        let delegated = |command: &str| {
+            let asks = asks(command);
+            assert!(
+                asks.iter()
+                    .all(|ask| !ask.unreadable && ask.kind == PermissionKind::Bash),
+                "{command:?}: {asks:?}"
+            );
+            assert!(asks.iter().any(|ask| ask
+                .patterns
+                .iter()
+                .any(|p| p == command.trim_end_matches('\n'))));
+            asks.into_iter()
+                .filter(|ask| ask.always != ["ssh *"])
+                .flat_map(|ask| ask.patterns)
+                .collect::<Vec<_>>()
+        };
+        let expected = delegated(opener);
+        assert!(
+            expected.iter().any(|p| p == remote),
+            "{opener:?}: {expected:?}"
+        );
+        assert_eq!(
+            delegated(&format!("{with_body}\n")),
+            expected,
+            "{with_body:?}"
+        );
+    }
+}
+
+#[test]
+fn a_quoted_join_before_a_heredoc_does_not_hide_local_commands() {
+    let deny = glob::Pattern::new("rm *").unwrap();
+    for command in [
+        "echo 'a'\\''b' ; rm -rf x <<EOF\nbody\nEOF\n",
+        "cat 'x'\\''y' <<EOF\nrm -rf body_data\nEOF\nrm -rf x\n",
+    ] {
+        let asks = asks(command);
+        assert!(asks.iter().all(|ask| !ask.unreadable), "{asks:?}");
+        let denied: Vec<_> = asks
+            .iter()
+            .filter(|ask| ask.kind == PermissionKind::Bash)
+            .flat_map(|ask| &ask.patterns)
+            .filter(|pattern| deny.matches(pattern))
+            .collect();
+        assert!(!denied.is_empty(), "{command:?}: {asks:?}");
+        assert!(
+            denied.iter().all(|pattern| pattern.as_str() == "rm -rf x" || pattern.starts_with("rm -rf x <<")),
+            "{command:?}: {asks:?}"
+        );
+    }
+}
+
 #[cfg(unix)]
 fn assert_external_target(asks: &[PermissionAsk], expected: &str) {
     // Absolute targets are reported as written and `cd` targets resolved, so

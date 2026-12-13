@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Bash changed-files reporting distinguishes watcher acknowledgement from marker cleanup, and the native test checks exit-write ordering independently of the production wait budget. No search ranking changes."
+}

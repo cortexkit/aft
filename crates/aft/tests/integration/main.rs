@@ -13,6 +13,8 @@ mod test_helpers;
 #[cfg(all(feature = "test-hooks", feature = "wasm-grammars"))]
 mod grammar_loader_test;
 mod helpers;
+#[cfg(feature = "wasm-grammars")]
+mod systemverilog_outline_test;
 
 mod aft_search_contract_test;
 mod apply_patch_leaf_test;
@@ -32,6 +34,7 @@ mod bash_pty_test;
 mod bash_reply_timing_contract_test;
 mod bash_rewrite_differential_test;
 mod bash_rewrite_test;
+mod bash_structured_output_test;
 mod bash_tasks_dual_write_test;
 mod bash_tasks_retention_test;
 mod bash_test;

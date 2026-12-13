@@ -130,6 +130,16 @@ impl StandingBuildAdmission {
     pub fn strict_mark_revision(&self) -> u64 {
         *self.lifecycle.strict_marks.lock()
     }
+
+    /// Delay rechecking a current root while its selection, ownership, and
+    /// strict-mark revision still match the completed proof.
+    pub fn defer_current_verification(&self, strict_revision: u64, until: std::time::Instant) {
+        *self.lifecycle.current_verification.lock() = Some(CurrentVerification {
+            admission_epoch: self.publication.admission_epoch,
+            strict_revision,
+            recheck_at: until,
+        });
+    }
 }
 
 impl Drop for StandingBuildAdmission {
@@ -185,6 +195,14 @@ struct ArtifactLifecycle {
     /// only while the count still equals the one it captured at admission,
     /// so a mark made during the pass is never undone by it.
     strict_marks: Mutex<u64>,
+    current_verification: Mutex<Option<CurrentVerification>>,
+}
+
+#[derive(Clone, Copy)]
+struct CurrentVerification {
+    admission_epoch: u64,
+    strict_revision: u64,
+    recheck_at: std::time::Instant,
 }
 
 #[derive(Default)]
@@ -207,6 +225,7 @@ impl Default for ArtifactLifecycle {
             checkpoint_acknowledged: Condvar::new(),
             admission_epoch: AtomicU64::new(0),
             strict_marks: Mutex::new(0),
+            current_verification: Mutex::new(None),
         }
     }
 }
@@ -568,13 +587,43 @@ impl StandingRoots {
     /// Admit a standing build and capture its lifecycle epoch. The caller must
     /// carry `publication.admission_epoch` through its Standing limiter permit.
     pub fn admit_build(&self, literal_path: &str) -> Option<StandingBuildAdmission> {
+        self.admit_build_matching(literal_path, |_| true)
+    }
+
+    /// Admit a queued verification only if it still describes the selected root.
+    pub fn admit_build_for_entry(
+        &self,
+        expected: &StandingRootEntry,
+    ) -> Option<StandingBuildAdmission> {
+        self.admit_build_matching(&expected.literal_path, |entry| entry == expected)
+    }
+
+    fn admit_build_matching(
+        &self,
+        literal_path: &str,
+        matches_entry: impl FnOnce(&StandingRootEntry) -> bool,
+    ) -> Option<StandingBuildAdmission> {
         self.inner
             .state
             .lock()
             .entries
             .get(literal_path)
-            .filter(|entry| !entry.refused)
+            .filter(|entry| !entry.refused && matches_entry(&entry.entry))
             .and_then(|entry| entry.lifecycle.admit())
+    }
+
+    /// Whether a root is outside its current-proof cooldown. Admission still
+    /// checks that the root is selected and not owned by a session.
+    pub fn verification_due(&self, literal_path: &str, now: std::time::Instant) -> bool {
+        let Ok(lifecycle) = self.lifecycle(literal_path) else {
+            return true;
+        };
+        let proof = *lifecycle.current_verification.lock();
+        proof.is_none_or(|proof| {
+            now >= proof.recheck_at
+                || proof.admission_epoch != lifecycle.admission_epoch.load(Ordering::SeqCst)
+                || proof.strict_revision != *lifecycle.strict_marks.lock()
+        })
     }
 
     /// Begin a session bind by revoking standing admissions, advancing the

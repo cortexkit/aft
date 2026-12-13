@@ -2678,6 +2678,7 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
     let shell_dir = manifest_path("../aft-shell/src");
     let index_dir = manifest_path("../aft-index/src");
     let edit_dir = manifest_path("../aft-edit/src");
+    let inspect_dir = manifest_path("../aft-inspect/src");
     let mut paths = collect_rs_files(&tools_dir.join("commands"));
     paths.extend(collect_rs_files(&index_dir.join("search_state")));
     paths.extend(collect_rs_files(&index_dir.join("search_index")));
@@ -2689,6 +2690,7 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
     paths.push(tools_dir.join("tool_output.rs"));
     paths.push(shell_dir.join("output_store.rs"));
     paths.push(edit_dir.join("file_read_exact.rs"));
+    paths.push(inspect_dir.join("inspect/scoped_diagnostics_sweep.rs"));
     paths.push(subc_dir.join("subc/bind_log.rs"));
     paths.push(subc_dir.join("subc/diagnostics_findings.rs"));
     paths.push(engine_dir.join("runtime_drain.rs"));
@@ -2724,6 +2726,7 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
                 .or_else(|_| path.strip_prefix(&shell_dir))
                 .or_else(|_| path.strip_prefix(&index_dir))
                 .or_else(|_| path.strip_prefix(&edit_dir))
+                .or_else(|_| path.strip_prefix(&inspect_dir))
                 .or_else(|_| path.strip_prefix(&base_dir))
                 .unwrap_or(&path),
         );

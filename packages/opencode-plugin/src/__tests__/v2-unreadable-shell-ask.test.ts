@@ -16,6 +16,7 @@ import { resolve } from "node:path";
 import type { BridgePool } from "@cortexkit/aft-bridge";
 import { Effect } from "effect";
 
+import { hasBashRestrictions } from "../permissions/bash-policy.js";
 import { requestPermission, type V2PermissionHostContext } from "../permissions/v2.js";
 import { executeV2Bash } from "../tools/bash/executor.js";
 import { createBashTool } from "../tools/bash.js";
@@ -32,6 +33,60 @@ const ALLOW_ALL_BUT_STASH: V2PermissionRule[] = [
   { action: "*", resource: "*", effect: "allow" },
   { action: "shell", resource: "git stash *", effect: "deny" },
 ];
+
+for (const [version, native, legacy] of [
+  [1, "bash", "shell"],
+  [2, "shell", "bash"],
+] as const) {
+  describe(`OpenCode ${version} effective shell restrictions`, () => {
+    const row = (action: string, effect: V2PermissionRule["effect"], resource = "*") =>
+      version === 1
+        ? { permission: action, action: effect, pattern: resource }
+        : { action, effect, resource };
+    const denyAll = row("*", "deny");
+    const allowNative = row(native, "allow");
+
+    test.each([
+      ["a later native allow-all clears the default deny", [denyAll, allowNative], false],
+      ["a later default deny restricts the native action", [allowNative, denyAll], true],
+      [
+        "a later git-only allow leaves the default deny",
+        [denyAll, row(native, "allow", "git *")],
+        true,
+      ],
+      ["a command-specific deny restricts the shell", [row(native, "deny", "rm *")], true],
+      [
+        "an allow for the legacy name cannot clear the default deny",
+        [denyAll, row(legacy, "allow")],
+        true,
+      ],
+      [
+        "an allow for the native name cannot clear a legacy deny",
+        [row(legacy, "deny"), allowNative],
+        true,
+      ],
+      [
+        "a later allow for the same legacy name clears its deny",
+        [row(legacy, "deny"), row(legacy, "allow")],
+        false,
+      ],
+      [
+        "host wildcard action and resource patterns can clear a deny",
+        [denyAll, row(`${native[0]}*`, "allow", "* *")],
+        false,
+      ],
+      [
+        "the host's optional space suffix alone is not an allow-all",
+        [denyAll, row(native, "allow", " *")],
+        true,
+      ],
+      ["an unrecognized row keeps the result unknown", [{}, denyAll, allowNative], undefined],
+      ["an unrecognized row stays unknown after finding a restriction", [{}, denyAll], undefined],
+    ] as const)("%s", (_label: string, rows: unknown, expected: boolean | undefined) => {
+      expect(hasBashRestrictions(rows, version)).toBe(expected);
+    });
+  });
+}
 
 type EvaluateEvent = { effect: string } & Record<string, unknown>;
 
@@ -165,6 +220,22 @@ describe("OpenCode 2: a command the scanner could not read", () => {
       UNREADABLE,
       unreadable,
       ALLOW_ALL_BUT_STASH.slice(0, 1),
+      { version: "2.4.4" },
+    );
+    expect(prompts).toHaveLength(0);
+    expect(calls[0]?.metadata).toEqual({ input: { command: UNREADABLE }, reason: "" });
+    expect(ran).toBe(1);
+    expect(exit._tag).toBe("Success");
+  });
+
+  test("a later shell allow lets the native guard handle unreadable commands", async () => {
+    const { exit, calls, prompts, ran } = await runShell(
+      UNREADABLE,
+      unreadable,
+      [
+        { action: "*", resource: "*", effect: "deny" },
+        { action: "shell", resource: "*", effect: "allow" },
+      ],
       { version: "2.4.4" },
     );
     expect(prompts).toHaveLength(0);

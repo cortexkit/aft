@@ -89,9 +89,11 @@ impl DiagnosticSeverity {
     }
 }
 
-/// One server's published diagnostics for one file, plus bookkeeping that
-/// distinguishes "checked clean" (`diagnostics.is_empty()` AND
-/// `epoch.is_some()`) from "never checked" (entry not present).
+pub(crate) const NO_CURRENT_DIAGNOSTIC_REPORT: &str =
+    "no LSP producer has a current diagnostic report for this file";
+
+/// One server's latest diagnostics response for one file, with bookkeeping
+/// to distinguish a successful empty report from an unusable response.
 #[derive(Debug, Clone)]
 pub struct DiagnosticEntry {
     pub diagnostics: Vec<StoredDiagnostic>,
@@ -119,6 +121,9 @@ pub struct DiagnosticEntry {
     /// in the store so resultIds and server coverage are not lost, but warm
     /// readers must not count or display them as current diagnostics.
     pub stale: bool,
+    /// The checker answered but failed to analyze the file. The epoch keeps
+    /// the receipt ordered; there are no usable diagnostics or pull result ID.
+    pub(super) check_failed: bool,
     /// True until the server has certified its background analysis, through
     /// Rust workspace/check state or an enabled work-done completion barrier.
     /// Provisional diagnostics are leads, not authoritative counts.
@@ -605,6 +610,14 @@ impl DiagnosticsStore {
         );
     }
 
+    pub(super) fn record_failed_check(&mut self, server: &ServerKey, file: &Path) {
+        let pair = (server.clone(), file.to_path_buf());
+        self.publish(pair.0.clone(), pair.1.clone(), Vec::new());
+        let entry = self.entries.get_mut(&pair).expect("report was just stored");
+        entry.stale = true;
+        entry.check_failed = true;
+    }
+
     pub(super) fn publish_provider_results(
         &mut self,
         server: ServerKey,
@@ -650,6 +663,7 @@ impl DiagnosticsStore {
             provider_results,
             version,
             stale: false,
+            check_failed: false,
             provisional,
             from_document_pull,
             content_hash: None,
@@ -848,26 +862,26 @@ impl DiagnosticsStore {
         self.entries.get(&(server.clone(), file.to_path_buf()))
     }
 
-    /// True if this exact server instance has a non-stale report for this file.
-    /// `(file, resultId)` of every current (not stale) report from `server`
-    /// that carries a result id: what a workspace pull sends back as
-    /// `previousResultIds` so the server can answer "unchanged" for them.
-    pub(crate) fn result_ids_for_server(&self, server: &ServerKey) -> Vec<(PathBuf, String)> {
-        let mut ids: Vec<(PathBuf, String)> = self
+    /// Result IDs and their certified content for non-stale reports. A workspace
+    /// pull must still compare the certificate with the file's current content.
+    pub(crate) fn result_ids_for_server(
+        &self,
+        server: &ServerKey,
+    ) -> Vec<(PathBuf, String, [u8; 32])> {
+        let mut ids: Vec<_> = self
             .entries
             .iter()
             .filter(|((key, _), entry)| key == server && !entry.stale)
             .filter_map(|((_, file), entry)| {
-                entry
-                    .result_id
-                    .as_ref()
-                    .map(|result_id| (file.clone(), result_id.clone()))
+                let id = entry.result_id.as_ref()?;
+                Some((file.clone(), id.clone(), entry.content_hash?))
             })
             .collect();
         ids.sort();
         ids
     }
 
+    /// True if this exact server instance has a non-stale report for this file.
     pub fn has_fresh_report_for_server_file(&self, server: &ServerKey, file: &Path) -> bool {
         self.entries
             .get(&(server.clone(), file.to_path_buf()))
@@ -1165,7 +1179,11 @@ impl DiagnosticsStore {
     /// describes the current document (for example a pull `kind: unchanged`).
     pub fn mark_fresh_for_server_file(&mut self, key: &ServerKey, file: &Path) -> bool {
         let cache_key = (key.clone(), file.to_path_buf());
-        let Some(entry) = self.entries.get_mut(&cache_key) else {
+        let Some(entry) = self
+            .entries
+            .get_mut(&cache_key)
+            .filter(|entry| !entry.check_failed)
+        else {
             return false;
         };
         let changed = entry.stale;
@@ -1529,6 +1547,25 @@ impl Default for DiagnosticsStore {
     }
 }
 
+pub(super) fn has_pyright_checker_failure(
+    server: &ServerKind,
+    diagnostics: &[lsp_types::Diagnostic],
+) -> bool {
+    let Some(source) = server.pyright_diagnostic_source() else {
+        return false;
+    };
+    // Both servers emit Diagnostic.internalTypeCheckingError as a ruleless
+    // error at the empty range. The localization key is not sent over LSP.
+    const PREFIX: &str = "An internal error occurred while type checking file \"";
+    diagnostics.iter().any(|diagnostic| {
+        diagnostic.source.as_deref() == Some(source)
+            && diagnostic.severity == Some(lsp_types::DiagnosticSeverity::ERROR)
+            && diagnostic.code.is_none()
+            && diagnostic.range == lsp_types::Range::default()
+            && diagnostic.message.starts_with(PREFIX)
+    })
+}
+
 /// Convert LSP diagnostics to our stored format.
 /// LSP uses 0-based line/character; we convert to 1-based.
 pub fn from_lsp_diagnostics(
@@ -1576,7 +1613,10 @@ mod tests {
         Diagnostic, DiagnosticSeverity as LspDiagnosticSeverity, NumberOrString, Position, Range,
     };
 
-    use super::{from_lsp_diagnostics, DiagnosticSeverity, DiagnosticsStore, StoredDiagnostic};
+    use super::{
+        from_lsp_diagnostics, has_pyright_checker_failure, DiagnosticSeverity, DiagnosticsStore,
+        StoredDiagnostic,
+    };
     use crate::lsp::registry::ServerKind;
     use crate::lsp::roots::ServerKey;
 
@@ -1585,6 +1625,82 @@ mod tests {
             kind,
             root: PathBuf::from("/tmp/repo"),
         }
+    }
+
+    #[test]
+    fn pyright_checker_failure_requires_the_upstream_diagnostic_shape() {
+        let failure = Diagnostic {
+            severity: Some(LspDiagnosticSeverity::ERROR),
+            source: Some("Pyright".into()),
+            message:
+                "An internal error occurred while type checking file \"m.py\": checker crashed"
+                    .into(),
+            ..Default::default()
+        };
+        let matches = |kind, diagnostic: &Diagnostic| {
+            has_pyright_checker_failure(kind, std::slice::from_ref(diagnostic))
+        };
+        assert!(matches(&ServerKind::Python, &failure));
+        assert!(!matches(&ServerKind::Rust, &failure));
+        let based = ServerKind::Custom("basedpyright".into());
+        assert!(!matches(&based, &failure));
+        assert!(matches(
+            &based,
+            &Diagnostic {
+                source: Some("basedpyright".into()),
+                ..failure.clone()
+            }
+        ));
+
+        for normal in [
+            Diagnostic {
+                severity: Some(LspDiagnosticSeverity::WARNING),
+                ..failure.clone()
+            },
+            Diagnostic {
+                code: Some(NumberOrString::String("reportAssignmentType".into())),
+                ..failure.clone()
+            },
+            Diagnostic {
+                range: Range::new(Position::new(0, 0), Position::new(0, 1)),
+                ..failure.clone()
+            },
+            Diagnostic {
+                message: format!("reveal_type: {}", failure.message),
+                ..failure
+            },
+        ] {
+            assert!(!matches(&ServerKind::Python, &normal));
+        }
+    }
+
+    #[test]
+    fn failed_check_replaces_previous_report_without_keeping_its_result_id() {
+        let file = PathBuf::from("m.py");
+        let key = server_key(ServerKind::Python);
+        let mut store = DiagnosticsStore::new();
+        store.publish_with_result_id(
+            key.clone(),
+            file.clone(),
+            Vec::new(),
+            Some("previous".into()),
+        );
+        assert!(store.has_any_fresh_report());
+
+        store.record_failed_check(&key, &file);
+        assert!(!store.has_any_fresh_report());
+        let failed = store.report_for_server_file(&key, &file).unwrap();
+        assert!(failed.check_failed);
+        assert_eq!(failed.result_id, None);
+
+        store.publish(key.clone(), file.clone(), Vec::new());
+        assert!(store.has_any_fresh_report());
+        assert!(
+            !store
+                .report_for_server_file(&key, &file)
+                .unwrap()
+                .check_failed
+        );
     }
 
     fn diag(file: &str, line: u32, msg: &str, sev: DiagnosticSeverity) -> StoredDiagnostic {

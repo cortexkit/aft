@@ -2,8 +2,45 @@
 
 use super::*;
 use aft_base::provider_vault::{send_with_vault_retry, sensitive_bearer, HeldKey};
+use aft_base::spend_usage::{self, Attempt, Owner, Provider, WorkClass};
 use reqwest::header::HeaderValue;
 use std::sync::Weak;
+
+impl SemanticEmbeddingEngine {
+    /// The same backend for a query handle: the local query worker, the
+    /// Synapse client and the HTTP connection pool are shared, not rebuilt.
+    pub(super) fn share(&self) -> Self {
+        match self {
+            Self::Local(engine) => Self::Local(LocalEmbeddingEngine {
+                model: Arc::clone(&engine.model),
+                query_worker: Arc::clone(&engine.query_worker),
+            }),
+            Self::OpenAiCompatible {
+                client,
+                model,
+                base_url,
+                api_key,
+                usage,
+            } => Self::OpenAiCompatible {
+                client: client.clone(),
+                model: model.clone(),
+                base_url: base_url.clone(),
+                api_key: api_key.clone(),
+                usage: usage.clone(),
+            },
+            Self::Ollama {
+                client,
+                model,
+                base_url,
+            } => Self::Ollama {
+                client: client.clone(),
+                model: model.clone(),
+                base_url: base_url.clone(),
+            },
+            Self::Synapse(client) => Self::Synapse(Arc::clone(client)),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(super) enum OpenAiApiKey {
@@ -165,6 +202,17 @@ impl SemanticEmbeddingModel {
                     "base_url is required for openai_compatible backend".to_string()
                 })?;
                 let base_url = normalize_base_url(raw)?;
+                let usage = url::Url::parse(&base_url).ok().and_then(|url| {
+                    Provider::from_endpoint(
+                        &url,
+                        &model,
+                        config
+                            .api_key
+                            .as_ref()
+                            .map(aft_base::config::VaultApiKey::credential_id),
+                        WorkClass::Embedding,
+                    )
+                });
 
                 let api_key = if let Some(reference) = &config.api_key {
                     Some(OpenAiApiKey::Vault(reference.held()?))
@@ -184,6 +232,7 @@ impl SemanticEmbeddingModel {
                     model,
                     base_url,
                     api_key,
+                    usage,
                 }
             }
             SemanticBackend::Ollama => {
@@ -256,6 +305,7 @@ pub(super) fn embed_openai(
     api_key: Option<&OpenAiApiKey>,
     texts: &[String],
     policy: EmbeddingRequestPolicy,
+    usage: Option<(&Provider, Owner)>,
 ) -> Result<Vec<Vec<f32>>, String> {
     let endpoint = build_openai_embeddings_endpoint(base_url);
     // Embed arbitrary source text as text even if the server accepts image inputs.
@@ -270,6 +320,7 @@ pub(super) fn embed_openai(
         "openai compatible",
         policy,
         api_key,
+        usage,
     )?;
 
     #[derive(Deserialize)]
@@ -309,6 +360,29 @@ pub(super) fn embed_openai(
         return Err("openai compatible response contained missing vectors".into());
     }
     Ok(vectors)
+}
+
+pub(super) fn report_exchange(attempt: Attempt, exchange: &EmbeddingExchange) {
+    #[derive(Deserialize)]
+    struct UsageEnvelope {
+        usage: Option<serde_json::Value>,
+    }
+
+    match exchange {
+        EmbeddingExchange::Response { status, body } if status.is_success() => {
+            let tokens = body
+                .as_ref()
+                .ok()
+                .and_then(|raw| serde_json::from_str::<UsageEnvelope>(raw).ok())
+                .and_then(|parsed| parsed.usage)
+                .and_then(|usage| usage.get("total_tokens")?.as_i64());
+            attempt.report(tokens);
+        }
+        EmbeddingExchange::SendFailed(error) if spend_usage::outcome_unknown(error) => {
+            attempt.report(None)
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]

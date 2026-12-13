@@ -3,6 +3,63 @@ use super::*;
 use std::sync::Arc;
 
 #[test]
+fn catalog_state_gates_synapse_embedding_and_rerank_routes() {
+    for (state, expected_opens) in [(Some("stopped"), 0), (Some("running"), 2), (None, 2)] {
+        let daemon = Daemon::with_catalog_state(state);
+        let config = daemon.config(0);
+        let embed = SynapseEmbeddingClient::from_config(&config);
+        let mut rerank = SynapseRerankTransport::new(&config).unwrap();
+        let models = rerank.call(
+            MODELS_LIST_OPERATION,
+            json!({}),
+            Instant::now() + Duration::from_secs(5),
+        );
+        if expected_opens == 0 {
+            assert!(matches!(
+                embed,
+                Err(SynapseEmbeddingError::CapabilityUnavailable(_))
+            ));
+            assert!(matches!(
+                models,
+                Err(SynapseEmbeddingError::CapabilityUnavailable(_))
+            ));
+        } else {
+            assert!(embed.is_ok());
+            assert!(models.unwrap()["models"].is_array());
+        }
+        assert_eq!(
+            daemon.counts.0.lock().unwrap().opens,
+            expected_opens,
+            "state: {state:?}"
+        );
+        drop(embed);
+        drop(rerank);
+        daemon.finish();
+    }
+}
+
+#[test]
+fn spend_usage_synapse_embedding_emits_nothing() {
+    use crate::semantic_index::{QueryBudget, SemanticEmbeddingModel};
+
+    let daemon = Daemon::start(1, false);
+    let mut config = daemon.config(0);
+    config.query_timeout_ms = 5_000;
+    aft_base::spend_usage::testing::with_recorder(|recorder| {
+        let mut model = SemanticEmbeddingModel::from_config_for_query(&config).unwrap();
+        assert_eq!(
+            model
+                .embed_query_cached("healthy", QueryBudget::from_config(&config))
+                .unwrap(),
+            vec![1.0, 0.0]
+        );
+        assert!(recorder.pop_body().is_none());
+    });
+    daemon.wait_closed();
+    daemon.finish();
+}
+
+#[test]
 fn synapse_semantic_models_share_one_route_across_roots() {
     let daemon = Daemon::start(1, false);
     let models = (0..12)

@@ -2,6 +2,18 @@
 
 use super::*;
 
+#[cfg(test)]
+pub(super) struct SchedulerRetryHooks {
+    pub(super) before_lookup: Box<dyn FnOnce() + Send>,
+    pub(super) after_lookup: Option<Box<dyn FnOnce(bool) + Send>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static SCHEDULER_RETRY_HOOKS: std::cell::RefCell<Option<SchedulerRetryHooks>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::subc) fn submit_deferred_bash(
     handles_progress: bool,
@@ -126,6 +138,7 @@ pub(in crate::subc) fn submit_deferred_bash(
     });
     let submit = move |state: Option<Option<Arc<AppContext>>>,
                        retry: Option<(Arc<drain::BashCallClaim>, JobCancellation)>,
+                       cancel: BashWaitCancel,
                        executor: &Arc<Executor>,
                        completion_tx: &mpsc::Sender<BashDeferredCompletion>,
                        poll_touch_tx: &mpsc::Sender<ProjectRootId>,
@@ -217,6 +230,7 @@ pub(in crate::subc) fn submit_deferred_bash(
         submit(
             state,
             retry,
+            cancel,
             executor,
             completion_tx,
             poll_touch_tx,
@@ -225,12 +239,11 @@ pub(in crate::subc) fn submit_deferred_bash(
         return;
     };
 
-    // The actor supplies the startup window. Until the lookup succeeds, use a
-    // short retry within the reply budget without resetting the startup clock.
-    let retry_deadline = reply_budget.cap(
-        (reply_budget.now() + Duration::from_millis(100))
-            .min(startup_started_at + Duration::from_millis(BASH_STARTUP_MAX_MS)),
-    );
+    // The actor supplies the configured startup window after lookup. Until then,
+    // use the startup ceiling and the caller's reply budget: scheduler contention
+    // consumes time from those same budgets, not a separate allowance.
+    let retry_deadline =
+        reply_budget.cap(startup_started_at + Duration::from_millis(BASH_STARTUP_MAX_MS));
     let lookup_executor = executor.clone();
     let executor = executor.clone();
     let completion_tx = completion_tx.clone();
@@ -240,21 +253,42 @@ pub(in crate::subc) fn submit_deferred_bash(
     let grant_scope = crate::access_policy::current_scope();
     let grant_denial = crate::access_policy::scope_grants_denial();
     let ask_route = crate::access_policy::current_ask_route();
+    #[cfg(test)]
+    let hooks = SCHEDULER_RETRY_HOOKS.with(|slot| slot.take());
     tokio::spawn(async move {
         let mut lookup = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            let after_lookup = hooks.and_then(|hooks| {
+                (hooks.before_lookup)();
+                hooks.after_lookup
+            });
             let remaining = retry_deadline.saturating_duration_since(reply_budget.now());
-            if remaining.is_zero() {
-                return None;
-            }
-            lookup_executor.actor_context_for(&lookup_root, remaining)
-        });
-        let state = match reply_budget.timeout_at(retry_deadline, &mut lookup).await {
-            Ok(Ok(state)) if reply_budget.now() < retry_deadline => state,
-            _ => {
-                lookup.abort();
+            let state = if remaining.is_zero() {
                 None
+            } else {
+                lookup_executor.actor_context_for(&lookup_root, remaining)
+            };
+            #[cfg(test)]
+            if let Some(after_lookup) = after_lookup {
+                after_lookup(matches!(&state, Some(Some(_))));
             }
+            state
+        });
+        let (claim, _) = retry.as_ref().expect("a deferred lookup holds its call");
+        let state = tokio::select! {
+            biased;
+            _ = claim.cancelled() => None,
+            _ = cancel.cancelled() => None,
+            result = reply_budget.timeout_at(retry_deadline, &mut lookup) => match result {
+                Ok(Ok(state)) if reply_budget.now() < retry_deadline => state,
+                _ => None,
+            },
         };
+        if state.is_none() {
+            // Abort queued work. If the lock lookup is already running, its
+            // result belongs only to this handle and cannot dispatch the call.
+            lookup.abort();
+        }
         // Capture the route's authority on the caller's thread, and restore it
         // only for synchronous dispatch preparation on this task's thread.
         let _identity = secret_consent::SecretIdentityGuard::install_optional(identity);
@@ -264,6 +298,7 @@ pub(in crate::subc) fn submit_deferred_bash(
         submit(
             state,
             retry,
+            cancel,
             &executor,
             &completion_tx,
             &poll_touch_tx,

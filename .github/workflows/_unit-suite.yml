@@ -1910,6 +1910,7 @@ jobs:
           package-manager-cache: false
 
       - uses: ./.github/actions/windows-ci-defender
+      - uses: ./.github/actions/windows-ci-pagefile
 
       - uses: ./.github/actions/windows-unit-rust
 
@@ -2013,6 +2014,7 @@ jobs:
           node-version: "24"
           package-manager-cache: false
       - uses: ./.github/actions/windows-ci-defender
+      - uses: ./.github/actions/windows-ci-pagefile
       - uses: ./.github/actions/windows-unit-rust
       - name: Check CMake for wasm-grammars
         shell: bash
@@ -2073,6 +2075,7 @@ jobs:
           node-version: "24"
           package-manager-cache: false
       - uses: ./.github/actions/windows-ci-defender
+      - uses: ./.github/actions/windows-ci-pagefile
       - uses: ./.github/actions/windows-unit-rust
       - uses: ./.github/actions/setup-nextest
       - uses: ./.github/actions/download-artifact-retry
@@ -2133,6 +2136,7 @@ jobs:
           package-manager-cache: false
 
       - uses: ./.github/actions/windows-ci-defender
+      - uses: ./.github/actions/windows-ci-pagefile
 
       - uses: ./.github/actions/windows-unit-rust
 
@@ -2237,6 +2241,7 @@ jobs:
           package-manager-cache: false
 
       - uses: ./.github/actions/windows-ci-defender
+      - uses: ./.github/actions/windows-ci-pagefile
 
       - uses: ./.github/actions/windows-unit-rust
 
@@ -2311,6 +2316,7 @@ jobs:
         with:
           node-version: "24"
           package-manager-cache: false
+      - uses: ./.github/actions/windows-ci-pagefile
       - uses: ./.github/actions/integration-shard
         with:
           platform: windows
@@ -2342,6 +2348,7 @@ jobs:
         with:
           node-version: "24"
           package-manager-cache: false
+      - uses: ./.github/actions/windows-ci-pagefile
       - uses: ./.github/actions/integration-shard
         with:
           platform: windows
@@ -2373,6 +2380,7 @@ jobs:
         with:
           node-version: "24"
           package-manager-cache: false
+      - uses: ./.github/actions/windows-ci-pagefile
       - uses: ./.github/actions/integration-shard
         with:
           platform: windows
@@ -2417,6 +2425,7 @@ jobs:
           package-manager-cache: false
 
       - uses: ./.github/actions/windows-ci-defender
+      - uses: ./.github/actions/windows-ci-pagefile
 
       - uses: ./.github/actions/windows-unit-rust
 
@@ -2518,6 +2527,7 @@ jobs:
           package-manager-cache: false
 
       - uses: ./.github/actions/windows-ci-defender
+      - uses: ./.github/actions/windows-ci-pagefile
 
       - uses: ./.github/actions/windows-unit-rust
 

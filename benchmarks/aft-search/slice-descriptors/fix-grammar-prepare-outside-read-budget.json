@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Outline and zoom give synchronous grammar preparation time back to default read budgets, without extending caller deadlines. Search matching, ranking, and routing are unchanged."
+}

@@ -6191,10 +6191,7 @@ fn round_snapshot(
         ("claims".into(), addr(saved_remote_task_claims())),
         ("task.state".into(), addr(&task.state)),
         ("task.notice_registry".into(), addr(&task.notice_registry)),
-        (
-            "task.routed".into(),
-            addr(&task.terminal_notification_routed),
-        ),
+        ("task.routed".into(), addr(&task.terminal_notification)),
         ("task.terminal_render".into(), addr(&task.terminal_render)),
         ("task.terminal_at".into(), addr(&task.terminal_at)),
         (
@@ -6246,7 +6243,7 @@ fn round_snapshot(
         ("claims", held(saved_remote_task_claims())),
         ("task.state", held(&task.state)),
         ("task.notice_registry", held(&task.notice_registry)),
-        ("task.routed", held(&task.terminal_notification_routed)),
+        ("task.routed", held(&task.terminal_notification)),
         ("task.terminal_render", held(&task.terminal_render)),
     ]
     .into_iter()

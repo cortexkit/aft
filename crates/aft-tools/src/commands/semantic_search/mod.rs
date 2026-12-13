@@ -150,8 +150,8 @@ use crate::semantic_index::{
 use crate::symbols::{Range, Symbol, SymbolKind};
 use checkout_gaps::CheckoutSemanticGaps;
 use extensions::try_read_with_budget;
-pub use first_text_wait::first_text_index_wait_needed;
 use first_text_wait::wait_for_first_text_index;
+pub use first_text_wait::{first_text_index_wait_needed, handle_first_index_search_deferred};
 #[cfg(test)]
 use path_lookup::with_watcher_live_for_test;
 use path_lookup::{disclose_excluded_test_match, path_lookup_paths};
@@ -381,83 +381,6 @@ impl extensions::ReadinessSource for RuntimeReadinessSource<'_> {
     fn bounded_first_search_wait(&self) -> extensions::ReadinessWait {
         wait_for_first_text_index(self.ctx)
     }
-}
-
-/// The cold-search continuation uses the existing pending-response transport,
-/// leaving the executor free to publish the index it is waiting for.
-/// Prepare a search that may wait for the initial index within the reply deadline.
-pub fn handle_first_index_search_deferred(
-    req: &RawRequest,
-    ctx: Arc<AppContext>,
-    force_restrict: bool,
-    reply_deadline: Instant,
-    wait_fields: Option<Arc<std::sync::Mutex<Option<String>>>>,
-) -> crate::response_finalize::DispatchOutcome {
-    use crate::response_finalize::{DispatchOutcome, PendingResponse};
-    let request = req.clone();
-    let cancellation = crate::executor::current_job_cancellation()
-        .unwrap_or_else(crate::executor::JobCancellation::new);
-    let worker_cancellation = cancellation.clone();
-    let timeout_cancellation = cancellation.clone();
-    let (tx, rx) = crate::response_finalize::pending_response_channel();
-    let admitted_config = ctx.config();
-    let grant_scope = crate::access_policy::current_scope();
-    let ask_route = crate::access_policy::current_ask_route();
-    let io_budget = Some(
-        crate::bounded_io::current()
-            .unwrap_or_else(|| {
-                crate::bounded_io::Budget::after(
-                    reply_deadline.saturating_duration_since(Instant::now()),
-                )
-            })
-            .capped(reply_deadline),
-    );
-    std::thread::spawn(move || {
-        let _io = crate::bounded_io::enter(io_budget);
-        let _ask_route = crate::access_policy::ask_route_guard(Some(ask_route));
-        let _grant_scope = crate::access_policy::scope_guard(grant_scope);
-        let _config_pin = ctx.pin_config_to(admitted_config);
-        let _cancellation = crate::executor::install_job_cancellation(worker_cancellation);
-        let _force_restrict = force_restrict.then(|| ctx.force_restrict_guard(&request.id));
-        let search_waits = waits::begin();
-        let response = if search_cancellation_requested() {
-            cancelled_search_response(&request)
-        } else {
-            handle_semantic_search(&request, &ctx)
-        };
-        if let (Some(fields), Some(waits)) = (wait_fields, search_waits.finish()) {
-            *fields
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(waits.render());
-        }
-        let _ = tx.send(crate::bounded_io::finish_response(response));
-    });
-    let terminal_id = req.id.clone();
-    let shutdown_id = req.id.clone();
-    DispatchOutcome::Deferred(
-        PendingResponse::from_receiver(
-            req.id.clone(),
-            req.session().to_string(),
-            req.command.clone(),
-            rx,
-            move |_, completion| match completion {
-                Ok(response) => Some(response),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    Some(cancelled_search_response_from_id(&terminal_id))
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) if Instant::now() >= reply_deadline => {
-                    timeout_cancellation.request_cancel();
-                    Some(cancelled_search_response_from_id(&terminal_id))
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            },
-        )
-        .with_cancellation(cancellation)
-        .with_shutdown(Box::new(move |_| {
-            cancelled_search_response_from_id(&shutdown_id)
-        }))
-        .with_poll_interval(Duration::from_millis(25)),
-    )
 }
 
 #[derive(Debug, Clone)]
@@ -2233,19 +2156,10 @@ fn handle_external_unindexed_fallback(
     shape: &QueryShape,
     external_root: &Path,
 ) -> Response {
-    handle_external_bounded_lexical_fallback(req, ctx, params, top_k, shape, external_root)
-}
-
-fn handle_external_bounded_lexical_fallback(
-    req: &RawRequest,
-    ctx: &AppContext,
-    params: &SemanticSearchParams,
-    top_k: usize,
-    shape: &QueryShape,
-    external_root: &Path,
-) -> Response {
     let borrow_metadata = ExternalBorrowMetadata::default();
     let display_root = absolute_display_root(external_root);
+    let folder = folder_scope::folder();
+    let searched = folder.as_deref().unwrap_or(external_root);
     // For an identifier query, list every line that contains the identifier,
     // reading source files before docs and data, instead of the generic
     // substring scan below, which reads files newest first.
@@ -2264,7 +2178,7 @@ fn handle_external_bounded_lexical_fallback(
         let reply = external_exact::reply(
             &outcome,
             &terms,
-            external_root,
+            searched,
             &display_root,
             params.offset,
             top_k,
@@ -2336,7 +2250,7 @@ fn handle_external_bounded_lexical_fallback(
         path_exclusion: grep_path_exclusion(params.include_tests),
     };
     let result = waits::timed(waits::SearchWait::Grep, || {
-        grep_executor::execute(ctx, &compiled, &scope, &grep_params)
+        folder_scope::grep(ctx, &compiled, &scope, &grep_params)
     });
     if search_cancellation_requested() {
         return cancelled_search_response(req);
@@ -2352,7 +2266,7 @@ fn handle_external_bounded_lexical_fallback(
         result.walk_truncated || result.truncated || result.total_matches > result.matches.len();
     // No index exists, so nothing could rank this query; say so plainly,
     // with how much of the project the scan for its literal text covered.
-    let text = unindexed_scan_text(&result, &display_root, external_root, &params.query);
+    let text = unindexed_scan_text(&result, &display_root, searched, &params.query);
     let envelope = fallback_search_envelope(
         result_values.len(),
         more_available,
@@ -2404,7 +2318,7 @@ fn external_fallback_response(
 
     let mut warnings = vec![format!(
         "No AFT index exists for {} — returning a bounded lexical scan (no semantic ranking). Open a session in that project for full indexed search.",
-        external_root.display()
+        folder_scope::folder().as_deref().unwrap_or(external_root).display()
     )];
     if body.walk_truncated {
         warnings.push(
@@ -8175,12 +8089,8 @@ fn rerank_semantic_candidates(results: &mut Vec<SemanticResult>, shape: &QuerySh
     }
 }
 
-#[derive(Clone, Copy)]
-enum SemanticKindPriorStrength {
-    NaturalLanguage,
-    Mixed,
-    Inert,
-}
+mod kind_priors;
+use kind_priors::{semantic_kind_multiplier, SemanticKindPriorStrength};
 
 fn semantic_kind_prior_strength(
     shape: &QueryShape,
@@ -8201,37 +8111,6 @@ fn semantic_rerank_tokens(query: &str, shape: &QueryShape) -> (Vec<String>, bool
         QueryKind::Mixed => (query_shape::extract_tokens(query, shape), true),
         QueryKind::NaturalLanguage => (query_shape::extract_explicit_code_tokens(query), true),
         QueryKind::Path | QueryKind::ErrorCode | QueryKind::Regex => (Vec::new(), false),
-    }
-}
-
-fn semantic_kind_multiplier(kind: &SymbolKind, strength: SemanticKindPriorStrength) -> f32 {
-    match strength {
-        SemanticKindPriorStrength::NaturalLanguage => match kind {
-            SymbolKind::Function
-            | SymbolKind::Kernel
-            | SymbolKind::Class
-            | SymbolKind::Method
-            | SymbolKind::Struct
-            | SymbolKind::Interface
-            | SymbolKind::Enum
-            | SymbolKind::TypeAlias => 1.08,
-            SymbolKind::Variable => 0.92,
-            SymbolKind::FileSummary => 0.80,
-            SymbolKind::Heading | SymbolKind::Macro => 1.0,
-        },
-        SemanticKindPriorStrength::Mixed => match kind {
-            SymbolKind::Function
-            | SymbolKind::Kernel
-            | SymbolKind::Class
-            | SymbolKind::Method
-            | SymbolKind::Struct
-            | SymbolKind::Interface
-            | SymbolKind::Enum
-            | SymbolKind::TypeAlias => 1.03,
-            SymbolKind::FileSummary => 0.90,
-            SymbolKind::Variable | SymbolKind::Heading | SymbolKind::Macro => 1.0,
-        },
-        SemanticKindPriorStrength::Inert => 1.0,
     }
 }
 
@@ -8891,7 +8770,7 @@ fn format_grep_search_text(
 fn unindexed_scan_text(
     result: &GrepResult,
     display_root: &Path,
-    external_root: &Path,
+    searched: &Path,
     query: &str,
 ) -> String {
     fn count(count: usize, noun: &str) -> String {
@@ -8901,7 +8780,7 @@ fn unindexed_scan_text(
             format!("{count} {noun}s")
         }
     }
-    let root = external_root.display();
+    let root = searched.display();
     let found = if result.total_matches == 0 {
         "found no line containing it".to_string()
     } else {
@@ -10664,7 +10543,10 @@ mod tests {
                     &semantic_request("first_index_needle", 5),
                     worker_ctx,
                     false,
-                    Instant::now() + Duration::from_secs(5),
+                    // A loaded Windows runner can take several seconds to publish
+                    // the text index and wake the search; this test checks that
+                    // publication isn't blocked, not how fast it is.
+                    Instant::now() + Duration::from_secs(60),
                     None,
                 ) else {
                     panic!("cold search defers");
@@ -12586,6 +12468,51 @@ mod tests {
             }),
         );
         assert_eq!(reply["code"], "file_scope_unavailable", "{reply}");
+    }
+
+    #[test]
+    fn subfolder_scope_applies_to_published_external_index() {
+        let projects = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let external = projects.path().join("external");
+        let session = projects.path().join("caller/project");
+        std::fs::create_dir(&external).unwrap();
+        std::fs::create_dir_all(&session).unwrap();
+        let root = subfolder_scope_fixture(&external, true);
+        let context = |root: &Path| {
+            let ctx = test_context(root);
+            ctx.update_config(|config| {
+                config.storage_dir = Some(storage.path().to_path_buf());
+                config.indexes.semantic = false;
+                config.restrict_to_project_root = false;
+            });
+            ctx
+        };
+        let indexed = context(&root);
+        aft_engine::test_bridge::display_data::surfaces::serve_text_index_for_test(&indexed);
+        let ctx = context(&session);
+        let folder = crate::path_identity::normalize_path(&root.join("scope"));
+
+        for mut params in [
+            serde_json::json!({"pattern": "scope_marker"}),
+            serde_json::json!({"query": "scope_marker"}),
+            serde_json::json!({"query": "scope_marker", "pattern": "scope_marker"}),
+        ] {
+            params["path"] = serde_json::json!("../../external/scope");
+            params["topK"] = serde_json::json!(3);
+            let reply = subfolder_scope_search(&ctx, params);
+            assert!(reply.get("unindexed_scan").is_none(), "{reply}");
+            assert_ne!(reply["semantic_status"], "external_unindexed", "{reply}");
+            assert_eq!(reply["external_root"], serde_json::json!(root), "{reply}");
+            let files = subfolder_scope_paths(&reply);
+            assert_eq!(files.len(), 3, "{reply}");
+            assert!(
+                files
+                    .iter()
+                    .all(|file| crate::path_identity::normalize_path(file).starts_with(&folder)),
+                "{reply}"
+            );
+        }
     }
 
     #[test]

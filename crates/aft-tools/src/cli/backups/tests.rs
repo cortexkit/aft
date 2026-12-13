@@ -9,6 +9,25 @@ use std::sync::{mpsc, Arc, Mutex};
 
 const SESSION: &str = "cli-purge-session";
 
+#[test]
+fn catalog_state_gates_online_backup_purge_ownership() {
+    use serde_json::json;
+    for state in [Some("stopped"), Some("running"), None] {
+        let mut entry = json!({"module_id":"aft","roles":[{"role":"management_surface",
+            "operations":[{"name":BACKUPS_PURGE_OPERATION,"kind":"mutate"}],"config_schema":{},
+            "observability":[],"identity_scope":[]}],"control_ops":[]});
+        if let Some(state) = state {
+            entry["state"] = json!(state);
+        }
+        let result = require_purge_owner(&[serde_json::from_value(entry).unwrap()]);
+        if state == Some("stopped") {
+            assert!(matches!(result, Err(OwnerReply::NotOwned(_))));
+        } else {
+            assert!(result.is_ok());
+        }
+    }
+}
+
 /// Tempdir fixtures live under the system temp directory, which production
 /// builds of the backup store refuse to snapshot. Debug builds honor this
 /// opt-in; the library's own tests enable it through a test-only switch that a

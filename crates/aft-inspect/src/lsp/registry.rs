@@ -229,6 +229,7 @@ pub enum ServerKind {
     SourceKit, // Swift
     CSharp,
     Razor,
+    SlangServer,
     // --- v0.17.0: Pattern C (PATH-first, GitHub-release auto-download in plugin) ---
     Clangd,
     LuaLs,
@@ -249,6 +250,18 @@ pub enum ServerKind {
 }
 
 impl ServerKind {
+    pub(super) fn pyright_diagnostic_source(&self) -> Option<&'static str> {
+        match self {
+            Self::Python => Some("Pyright"),
+            Self::Custom(id) if id.as_ref() == "basedpyright" => Some("basedpyright"),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_project_bounded(&self) -> bool {
+        matches!(self, Self::Rust | Self::Python | Self::Ty)
+    }
+
     pub fn id_str(&self) -> &str {
         match self {
             Self::TypeScript(_) => "typescript",
@@ -275,6 +288,7 @@ impl ServerKind {
             Self::SourceKit => "sourcekit-lsp",
             Self::CSharp => "csharp",
             Self::Razor => "razor",
+            Self::SlangServer => "slang-server",
             // Pattern C
             Self::Clangd => "clangd",
             Self::LuaLs => "lua-ls",
@@ -417,18 +431,18 @@ impl ServerDef {
             }
         }
 
-        let bounded_to_project = matches!(
-            self.kind,
-            ServerKind::Rust | ServerKind::Python | ServerKind::Ty
-        );
+        let bounded_to_project = self.kind.is_project_bounded();
         let nearest =
             match self.nearest_marker_root(file_path, project_root, bounded_to_project, mode) {
                 Some(nearest) => nearest,
-                // A Python script with no project file above it (a helper under
-                // `scripts/`, say) is still Python that Pyright can check with its
-                // defaults. Serving it from the project root keeps such files from
-                // being permanently "no workspace root" gaps in a scoped inspect.
-                None if matches!(self.kind, ServerKind::Python | ServerKind::Ty) => {
+                // Python and Slang can use defaults without a project file.
+                // Serve them from the configured root rather than leaving those
+                // files without a workspace in scoped inspect.
+                None if matches!(
+                    self.kind,
+                    ServerKind::Python | ServerKind::Ty | ServerKind::SlangServer
+                ) =>
+                {
                     let project_root = mode.resolve(project_root?);
                     mode.resolve(file_path)
                         .starts_with(&project_root)
@@ -737,6 +751,15 @@ pub fn builtin_servers() -> Vec<ServerDef> {
             &[],
             &[".slnx", ".sln", ".csproj", "global.json"],
         ),
+        builtin_server_with_priority_roots(
+            ServerKind::SlangServer,
+            "slang-server",
+            &["sv", "svh", "v", "vh"],
+            "slang-server",
+            &[],
+            &[".git"],
+            &[".slang/server.json"],
+        ),
         // ===== Pattern C: PATH-first; plugin auto-downloads from GitHub releases =====
         builtin_server(
             ServerKind::Clangd,
@@ -918,6 +941,76 @@ pub fn servers_for_file(path: &Path, config: &Config) -> Vec<ServerDef> {
     servers_for_file_with_mode(path, config, RootPathMode::Resolve)
 }
 
+pub(crate) fn language_id_for_extension(ext: &str) -> &'static str {
+    match ext.to_ascii_lowercase().as_str() {
+        "ts" | "mts" | "cts" => "typescript",
+        "tsx" => "typescriptreact",
+        "js" | "mjs" | "cjs" => "javascript",
+        "jsx" => "javascriptreact",
+        "py" | "pyi" => "python",
+        "rs" => "rust",
+        "go" => "go",
+        "html" | "htm" => "html",
+        "md" | "markdown" | "mdx" | "mkd" | "mkdn" | "mdown" | "mdwn" | "qmd" | "rmd" => "markdown",
+        "vue" => "vue",
+        "svelte" => "svelte",
+        "astro" => "astro",
+        "sh" | "bash" | "zsh" => "shellscript",
+        "yaml" | "yml" => "yaml",
+        "clj" | "cljs" | "cljc" | "edn" => "clojure",
+        "dart" => "dart",
+        "ex" | "exs" => "elixir",
+        "fs" | "fsi" | "fsx" | "fsscript" => "fsharp",
+        "gleam" => "gleam",
+        "hs" | "lhs" => "haskell",
+        "java" => "java",
+        "jl" => "julia",
+        "nix" => "nix",
+        "ml" | "mli" => "ocaml",
+        "php" => "php",
+        "rb" | "rake" | "gemspec" | "ru" => "ruby",
+        "swift" => "swift",
+        "cs" | "csx" => "csharp",
+        "razor" | "cshtml" => "razor",
+        "c" => "c",
+        "cpp" | "cc" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "h++" => "cpp",
+        "lua" => "lua",
+        "zig" | "zon" => "zig",
+        "typ" | "typc" => "typst",
+        "kt" | "kts" => "kotlin",
+        "sv" | "svh" => "systemverilog",
+        "v" | "vh" => "verilog",
+        "tex" => "latex",
+        "bib" => "bibtex",
+        "tf" => "terraform",
+        "tfvars" => "terraform-vars",
+        "prisma" => "prisma",
+        "json" => "json",
+        "jsonc" => "jsonc",
+        "dockerfile" => "dockerfile",
+        _ => "plaintext",
+    }
+}
+
+/// Extensions for which every enabled server's root policy rejects files
+/// outside the project. Return the first matching kind for diagnostic labels.
+/// This checks only policy, without probing for markers, SDKs or binaries.
+#[doc(hidden)]
+pub fn project_bounded_server_extensions(config: &Config) -> HashMap<String, ServerKind> {
+    let resolver = WalkServerResolver::new(config, RootPathMode::Resolve);
+    resolver
+        .extensions
+        .into_iter()
+        .filter_map(|(extension, indices)| {
+            let first = *indices.first()?;
+            indices
+                .iter()
+                .all(|&index| resolver.servers[index].kind.is_project_bounded())
+                .then(|| (extension, resolver.servers[first].kind.clone()))
+        })
+        .collect()
+}
+
 pub(crate) fn servers_for_file_with_mode(
     path: &Path,
     config: &Config,
@@ -976,13 +1069,66 @@ fn servers_for_file_selecting(
         // the second filter lets `typescript-native` be disabled on its own.
         .map(|server| select_typescript_server(server, path, config, mode))
         .filter(|server| !is_disabled(server, config))
+        .filter(|server| {
+            server.kind != ServerKind::SlangServer
+                || confirms_slang_source(path, config, &mut None)
+        })
         .filter(|server| !biome_config_excludes(server, path, mode, memo.as_deref_mut()))
         .collect()
 }
 
+fn confirms_slang_source(path: &Path, config: &Config, stored: &mut Option<bool>) -> bool {
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default();
+    if !extension.eq_ignore_ascii_case("v") && !extension.eq_ignore_ascii_case("vh") {
+        return true;
+    }
+    #[cfg(feature = "wasm-grammars")]
+    {
+        use crate::parser::downloaded;
+
+        if !downloaded::ambiguous_hdl_path(path) {
+            return false;
+        }
+        if !*stored.get_or_insert_with(|| stored_slang_grammar(config)) {
+            return false;
+        }
+        // Unlike extension-based selection, changing this file's contents can
+        // add or remove a workspace from the discovery result.
+        super::applicability_cache::observe_path(path);
+        crate::parser::read_source(path)
+            .ok()
+            .and_then(|source| downloaded::confirm_hdl_source(path, &source).ok())
+            == Some(true)
+    }
+    #[cfg(not(feature = "wasm-grammars"))]
+    {
+        let _ = (config, stored);
+        false
+    }
+}
+
+#[cfg(feature = "wasm-grammars")]
+fn stored_slang_grammar(config: &Config) -> bool {
+    let Some(registry) = aft_parse::grammar::registry("systemverilog") else {
+        return false;
+    };
+    aft_parse::grammar::configure(config);
+    if let Some(path) = registry.stored_artifact_path() {
+        super::applicability_cache::observe_path(&path);
+    }
+    if registry.stored().is_ok() {
+        return true;
+    }
+    super::applicability_cache::observe_unloaded_systemverilog_grammar();
+    false
+}
+
 /// A walk owns one resolved registry. Files in the same directory reuse the
 /// selected server definition, workspace root and Biome configuration, but
-/// extensions and Biome include patterns are still checked for each file.
+/// extension, Biome include patterns and ambiguous Verilog extensions are checked per file.
 pub(crate) struct WalkServerResolver<'a> {
     config: &'a Config,
     mode: RootPathMode,
@@ -990,6 +1136,7 @@ pub(crate) struct WalkServerResolver<'a> {
     extensions: HashMap<String, Vec<usize>>,
     markers: HashMap<String, Vec<usize>>,
     directories: HashMap<PathBuf, HashMap<usize, Option<WalkDirectoryServer>>>,
+    stored_slang_grammar: Option<bool>,
 }
 
 struct WalkDirectoryServer {
@@ -1036,6 +1183,7 @@ impl<'a> WalkServerResolver<'a> {
             extensions,
             markers,
             directories: HashMap::new(),
+            stored_slang_grammar: None,
         }
     }
 
@@ -1065,6 +1213,11 @@ impl<'a> WalkServerResolver<'a> {
             .entry(path.parent().unwrap_or(path).to_path_buf())
             .or_default();
         for index in indices {
+            if self.servers[*index].kind == ServerKind::SlangServer
+                && !confirms_slang_source(path, self.config, &mut self.stored_slang_grammar)
+            {
+                continue;
+            }
             let facts = directory.entry(*index).or_insert_with(|| {
                 let definition = select_typescript_server(
                     self.servers[*index].clone(),
@@ -1860,12 +2013,13 @@ fn strings(values: &[&str]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     use super::{
-        biome_includes, builtin_servers, is_config_file_path, resolve_lsp_binary, servers_for_file,
-        ServerDef, ServerKind, BIOME_PARSES,
+        biome_includes, builtin_servers, is_config_file_path, project_bounded_server_extensions,
+        resolve_lsp_binary, servers_for_file, ServerDef, ServerKind, BIOME_PARSES,
     };
     use crate::config::{Config, UserServerDef};
 
@@ -2861,6 +3015,40 @@ mod tests {
     }
 
     #[test]
+    fn project_bounded_extensions_respect_checker_configuration() {
+        let defaults = project_bounded_server_extensions(&Config::default());
+        assert_eq!(
+            defaults,
+            HashMap::from([
+                ("rs".into(), ServerKind::Rust),
+                ("py".into(), ServerKind::Python),
+                ("pyi".into(), ServerKind::Python),
+            ])
+        );
+
+        let config = Config {
+            disabled_lsp: ["python".into()].into_iter().collect(),
+            experimental_lsp_ty: true,
+            lsp_servers: vec![UserServerDef {
+                id: "custom-rust".into(),
+                extensions: vec!["RS".into()],
+                binary: "custom-rust".into(),
+                root_markers: vec!["Cargo.toml".into()],
+                ..UserServerDef::default()
+            }],
+            ..Config::default()
+        };
+        let policies = project_bounded_server_extensions(&config);
+        assert_eq!(
+            policies,
+            HashMap::from([
+                ("py".into(), ServerKind::Ty),
+                ("pyi".into(), ServerKind::Ty),
+            ])
+        );
+    }
+
+    #[test]
     fn test_pattern_a_servers_register_for_their_extensions() {
         let cases: &[(&str, ServerKind)] = &[
             ("/tmp/a.clj", ServerKind::Clojure),
@@ -2886,6 +3074,81 @@ mod tests {
                 kinds.contains(expected),
                 "expected {expected:?} for {path}; got {kinds:?}",
             );
+        }
+    }
+
+    #[test]
+    fn slang_server_registers_for_systemverilog() {
+        use crate::lsp::manager::language_id_for_extension;
+
+        let config = Config::default();
+        for path in ["design.sv", "header.svh", "design.SV"] {
+            let servers = servers_for_file(Path::new(path), &config);
+            assert_eq!(servers.len(), 1, "{path}");
+            let server = &servers[0];
+            assert_eq!(server.kind, ServerKind::SlangServer);
+            assert_eq!(server.kind.id_str(), "slang-server");
+            assert_eq!(server.binary, "slang-server");
+            assert!(server.args.is_empty());
+            assert!(server.initialization_options.is_none());
+        }
+        let def = super::builtin_servers()
+            .into_iter()
+            .find(|server| server.kind == ServerKind::SlangServer)
+            .unwrap();
+        assert_eq!(def.extensions, ["sv", "svh", "v", "vh"]);
+        assert_eq!(language_id_for_extension("sv"), "systemverilog");
+        assert_eq!(language_id_for_extension("v"), "verilog");
+        assert!(servers_for_file(Path::new("missing.v"), &config).is_empty());
+    }
+
+    #[test]
+    fn slang_server_prefers_nearest_workspace_config_then_repository_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let design = repo.join("design");
+        let nested = design.join("nested");
+        let file = nested.join("rtl/top.sv");
+        write_file(&file, "module top; endmodule\n");
+        write_file(&repo.join(".git"), "gitdir: ../worktree-git-dir\n");
+        write_file(&nested.join(".slang/local/server.json"), "{}");
+        let root = |path: &Path| Some(crate::path_identity::canonicalize_normalized(path));
+        let server = servers_for_file(&file, &Config::default()).remove(0);
+        assert_eq!(server.workspace_root_for_file(&file), root(&repo));
+        write_file(&design.join(".slang/server.json"), "{}");
+        assert_eq!(server.workspace_root_for_file(&file), root(&design));
+        write_file(&nested.join(".slang/server.json"), "{}");
+        assert_eq!(server.workspace_root_for_file(&file), root(&nested));
+    }
+
+    #[test]
+    fn slang_server_resolves_a_workspace_outside_the_session_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("session");
+        let external = dir.path().join("external");
+        let file = external.join("design/rtl/top.sv");
+        write_file(&project.join(".slang/server.json"), "{}");
+        write_file(&external.join(".git"), "gitdir: ../worktree-git-dir\n");
+        write_file(&file, "module top; endmodule\n");
+        let config = Config {
+            project_root: Some(project.clone()),
+            ..Config::default()
+        };
+        let server = servers_for_file(&file, &config).remove(0);
+        let expected = |path: &Path| Some(crate::path_identity::canonicalize_normalized(path));
+        assert_eq!(
+            server.workspace_root_for_file_with_project_root(&file, Some(&project)),
+            expected(&external)
+        );
+        let design = external.join("design");
+        write_file(&design.join(".slang/server.json"), "{}");
+        assert_eq!(
+            server.workspace_root_for_file_with_project_root(&file, Some(&project)),
+            expected(&design)
+        );
+        let bounded = project_bounded_server_extensions(&config);
+        for extension in ["sv", "svh", "v", "vh"] {
+            assert!(!bounded.contains_key(extension), "{extension}");
         }
     }
 

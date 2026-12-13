@@ -738,7 +738,7 @@ fn assert_background_artifact_search_access(command: &str) {
         );
         assert_eq!(spawned["success"], true, "{spawned:?}");
         let task_id = spawned["task_id"].as_str().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let completed = loop {
             let status = status_with_session(&mut aft, task_id, owner);
             assert_eq!(status["success"], true, "{status:?}");

@@ -87,6 +87,7 @@ pub(super) fn start_publication_services(
 ) -> (
     Option<crate::late_result_bus::Worker>,
     crate::late_result_bus::ConnectionHealth,
+    Option<aft_base::spend_usage::Reporter>,
 ) {
     #[cfg(test)]
     display_hook_tests::observe(_probe, display_hook_tests::Step::StartingBus);
@@ -102,7 +103,10 @@ pub(super) fn start_publication_services(
     rich_ui::display::start(connection, app, storage_dir);
     #[cfg(test)]
     display_hook_tests::observe(_probe, display_hook_tests::Step::StartedDisplay);
-    (bus, bus_health)
+    let spend = aft_base::registration::module_consumer_allowed()
+        .then(|| aft_base::spend_usage::start(connection.to_path_buf()))
+        .flatten();
+    (bus, bus_health, spend)
 }
 
 // A current-thread runtime polls its root future on the thread calling

@@ -3,6 +3,7 @@ use super::{
 };
 
 mod cargo;
+mod docker;
 mod runners;
 mod sed;
 
@@ -12,6 +13,7 @@ pub(super) enum Model {
     Options(Options),
     Runner(runners::Runner),
     Cargo,
+    Docker,
     Tar,
     Make,
     Sed,
@@ -32,7 +34,7 @@ impl Model {
             "mise" => Self::Commands(&[&["ls"], &["version"]]),
             "kubectl" => Self::Commands(&[&["get"], &["version"]]),
             "nix" => Self::Commands(&[&["flake", "show"]]),
-            "docker" => Self::Commands(&[&["images"], &["ps"], &["compose", "ps"]]),
+            "docker" => Self::Docker,
             "tar" | "gtar" | "bsdtar" => Self::Tar,
             "make" | "gmake" => Self::Make,
             "cargo" => Self::Cargo,
@@ -54,6 +56,7 @@ impl Model {
             Self::Options(options) => options.check(args),
             Self::Runner(runner) => runner.check(args, result),
             Self::Cargo => cargo::check(args),
+            Self::Docker => docker::check(args, result),
             Self::Tar => check_tar(args),
             Self::Make => check_make(args, result),
             Self::Sed => sed::check(args),

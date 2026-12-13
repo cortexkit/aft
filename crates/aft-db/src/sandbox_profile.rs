@@ -3,6 +3,8 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
+pub mod read_split;
+
 pub const SANDBOX_PROFILE_VERSION: u32 = 7;
 
 /// Cargo's cache locks, tracking database, and SQLite sidecars in `CARGO_HOME`.

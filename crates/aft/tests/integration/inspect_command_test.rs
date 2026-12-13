@@ -239,8 +239,13 @@ fn configured_context_with_diagnostics_timeout_and_callgraph(
     ctx
 }
 
+#[path = "inspect_command_test/external_diagnostics.rs"]
+mod external_diagnostics;
 #[path = "inspect_command_test/phase_timings.rs"]
 mod phase_timings;
+#[path = "inspect_command_test/python_content.rs"]
+mod python_content;
+use python_content::python_progress_fixture;
 
 fn inspect_tool_call(ctx: &AppContext, payload: Value) -> Value {
     serde_json::to_value(handle_inspect_tool_call(&request(payload), ctx))
@@ -2363,6 +2368,8 @@ fn rust_worker_inspect_is_partial_and_never_invokes_cargo_on_path() {
     );
 }
 
+#[path = "inspect_command_test/slot_reuse.rs"]
+mod slot_reuse;
 #[path = "inspect_command_test/worker_capacity.rs"]
 mod worker_capacity;
 
@@ -2701,10 +2708,6 @@ fn scoped_kotlin_inspect_certifies_unversioned_pushes_after_open_and_edit() {
         !ctx.lsp().has_authoritative_report_for_file(&file),
         "a later outside write invalidates even a receive-ordered certificate"
     );
-}
-
-fn python_progress_fixture(mode: Option<&str>) -> (tempfile::TempDir, AppContext) {
-    python_progress_fixture_with_timeout(mode, 3000)
 }
 
 fn dynamic_python_pull_fixture() -> (tempfile::TempDir, AppContext, PathBuf) {
@@ -3120,27 +3123,9 @@ fn python_dynamic_pull_unregistration_prevents_new_requests() {
     assert!(!events.contains("pull registered=false"), "{events}");
 }
 
-fn python_progress_fixture_with_timeout(
-    mode: Option<&str>,
-    timeout_ms: u64,
-) -> (tempfile::TempDir, AppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(dir.path()).unwrap();
-    std::fs::write(
-        root.join("pyproject.toml"),
-        "[project]\nname = 'progress-fixture'\nversion = '0.1.0'\n",
-    )
-    .unwrap();
-    std::fs::write(root.join("broken.py"), "value: int = 'wrong'\n").unwrap();
-    let ctx = configured_context_with_diagnostics_timeout(&root, timeout_ms);
-    ctx.lsp()
-        .override_binary(ServerKind::Python, fake_server_path());
-    if let Some(mode) = mode {
-        ctx.lsp()
-            .set_extra_env("AFT_FAKE_LSP_ANALYSIS_PROGRESS", mode);
-    }
-    (dir, ctx)
-}
+#[path = "inspect_command_test/python_diagnostics.rs"]
+mod python_diagnostics;
+use python_diagnostics::python_progress_fixture_with_timeout;
 
 #[test]
 fn scoped_python_progress_waits_past_startup_empty_publication() {
@@ -4014,34 +3999,6 @@ fn scoped_blocking_inspect_waits_to_pull_native_rust_diagnostics_until_current_c
 #[path = "inspect_command_test/sweep_cap.rs"]
 mod sweep_cap;
 
-/// When `cargo check` is still running at the end of the budget, the Rust files
-/// are named as incomplete with that cause first (a slow runner may add a
-/// freshness gap after it), not certified from reports lacking compiler errors.
-#[test]
-fn scoped_blocking_inspect_names_an_unfinished_cargo_check() {
-    let (_temp_dir, root, _lib) = single_crate_fixture("sweep-flycheck-slow");
-    let ctx = configured_context_with_diagnostics_timeout(&root, 10_000);
-    configure_fake_rust_lsp(&ctx);
-    ctx.lsp().set_extra_env("AFT_FAKE_LSP_FLYCHECK", "never");
-
-    let response = scoped_diagnostics_inspect(&ctx, "inspect-sweep-flycheck-slow", "src");
-
-    assert_eq!(response["complete"], false, "response: {response:#}");
-    let uncovered = uncovered_files(&response);
-    assert_eq!(uncovered.len(), 1, "response: {response:#}");
-    assert_eq!(uncovered[0].0, "src/lib.rs");
-    assert!(
-        uncovered[0].1.starts_with("still checking:"),
-        "response: {response:#}"
-    );
-    let text = response["text"].as_str().expect("rendered text");
-    assert!(
-        text.starts_with(rust_readiness::RUST_CHECK_RUNNING_LEAD)
-            && rust_readiness::names_running_rust_check(text),
-        "{text}"
-    );
-}
-
 /// A TypeScript server started for an earlier request keeps its runtime note
 /// (which SDK it runs). An inspect scoped to Rust files must not repeat it.
 /// The fake is installed as the project's `typescript-language-server` so the
@@ -4198,50 +4155,6 @@ fn external_error(file: &Path) -> StoredDiagnostic {
         message: "not assignable to number".into(),
         code: Some("2322".into()),
         source: Some("typescript".into()),
-    }
-}
-
-#[test]
-fn scoped_diagnostics_external_directory_without_workspace_marker_counts_unchecked_files() {
-    let (_temp, root) = fixture_project();
-    let (_external, external_root) = fixture_project();
-    let files = [
-        write_file(&external_root, "first.ts", "export const first = 1;\n"),
-        write_file(&external_root, "second.ts", "export const second = 2;\n"),
-    ];
-    let ctx = configured_context(&root);
-    let response = inspect_outside(
-        &ctx,
-        json!({
-            "id": "inspect-outside-rootless-directory",
-            "command": "inspect",
-            "sections": ["diagnostics"],
-            "scope": external_root,
-            "topK": 20,
-        }),
-    );
-    assert_eq!(response["success"], true, "{response:#}");
-    assert_eq!(response["scope_files"], 2, "{response:#}");
-    assert_eq!(response["complete"], false, "{response:#}");
-    assert!(
-        response["summary"]["diagnostics"]["errors"].is_null(),
-        "{response:#}"
-    );
-    for file in files {
-        let file = crate::helpers::canonicalize_like_product(&file);
-        assert!(
-            response["gaps"].as_array().unwrap().iter().any(|gap| {
-                gap["kind"] == "uncovered_file"
-                    && gap["file"] == diagnostic_path(&file)
-                    && gap["reason"]
-                        .as_str()
-                        .is_some_and(|reason| reason.contains("outside_project_root_unverified"))
-                    && gap["cause"]["reason"]
-                        .as_str()
-                        .is_some_and(|reason| reason.contains("no workspace root marker found"))
-            }),
-            "{response:#}"
-        );
     }
 }
 
@@ -4607,38 +4520,6 @@ fn configure_content_pull_typescript_lsp(ctx: &AppContext, native: ServerKind) {
         .set_extra_env("AFT_FAKE_LSP_PULL_FROM_CONTENT", "1");
     ctx.lsp()
         .set_extra_env("AFT_FAKE_LSP_SERVER_NAME", "typescript-go");
-}
-
-#[test]
-fn server_capacity_inspect_is_partial_with_producer_and_file_gaps_then_retries() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = crate::helpers::canonicalize_like_product(temp.path());
-    write_file(&root, "tsconfig.json", "{}");
-    write_file(&root, "broken.ts", "export const value = BROKEN;\n");
-    let native = install_content_pull_native_typescript(&root);
-    let ctx = configured_context(&root);
-    configure_content_pull_typescript_lsp(&ctx, native);
-    ctx.update_config(|config| config.lsp_max_servers = 0);
-    let refused = scoped_diagnostics_inspect(&ctx, "capacity-refused", "broken.ts");
-    assert_eq!(refused["complete"], false, "{refused:#}");
-    assert_eq!(refused["inspect_terminal"], "partial", "{refused:#}");
-    let gaps = refused["gaps"].as_array().unwrap();
-    for code in ["failed_producer", "uncovered_file"] {
-        assert!(
-            gaps.iter()
-                .any(|gap| gap["kind"] == code || gap["code"] == code),
-            "missing {code}: {refused:#}"
-        );
-    }
-    let busy = "All language-server slots are busy. Retry later or narrow the request.";
-    assert!(gaps.iter().any(|gap| gap.to_string().contains(busy)));
-    ctx.update_config(|config| config.lsp_max_servers = 1);
-    let retried = crate::helpers::inspect_retrying_cold_deadline(|| {
-        scoped_diagnostics_inspect(&ctx, "capacity-retry", "broken.ts")
-    });
-    assert_eq!(retried["complete"], true, "{retried:#}");
-    let errors = &retried["summary"]["diagnostics"]["errors"];
-    assert_eq!(errors, 1, "{retried:#}");
 }
 
 #[test]
@@ -5009,22 +4890,21 @@ fn blocking_inspect_returns_before_the_configured_request_deadline() {
         "Cargo.toml",
         "[package]\nname = \"diag-blocking-deadline\"\n",
     );
-    write_file(&root, "src/main.rs", "fn main() {}\n");
+    let file = write_file(&root, "src/main.rs", "fn main() {}\n");
     let ctx = configured_context_with_diagnostics_timeout(&root, 10_000);
     configure_fake_rust_lsp(&ctx);
     // Warming mode without any later edit: the server declares warming at
     // startup and nothing ever declares quiescence.
     ctx.lsp().set_extra_env("AFT_FAKE_LSP_SERVER_STATUS", "1");
+    rust_readiness::wait_for_rust_server_startup(&ctx, &file);
+    let status = collect_lsp_notifications(&ctx, "experimental/serverStatus", 1);
+    assert_eq!(status[0]["quiescent"], false);
 
     let started = Instant::now();
-    let response = serde_json::to_value(handle_inspect_tool_call(
-        &request(json!({
-            "id": "inspect-blocking-deadline",
-            "command": "inspect",
-        })),
+    let response = inspect_tool_call(
         &ctx,
-    ))
-    .expect("inspect response serializes");
+        json!({"id": "inspect-blocking-deadline", "command": "inspect"}),
+    );
 
     assert_eq!(response["success"], true, "response: {response:#}");
     assert_eq!(response["complete"], false);
@@ -5924,41 +5804,8 @@ fn inspect_command_diagnostics_missing_server_is_a_named_partial_gap() {
         .is_some_and(|reason| !reason.is_empty()));
 }
 
-#[test]
-fn inspect_command_diagnostics_unsupported_file_is_not_returned_as_a_zero_result() {
-    let (_temp_dir, root) = fixture_project();
-    write_file(
-        &root,
-        "Cargo.toml",
-        "[package]\nname = \"diag-no-server\"\n",
-    );
-    write_file(&root, "docs/readme.md", "# Title\n\nsome prose\n");
-    let ctx = configured_context(&root);
-
-    let response = inspect_warm_event_driven(
-        &ctx,
-        json!({
-            "id": "inspect-diagnostics-no-server",
-            "command": "inspect",
-            "sections": ["diagnostics"],
-            "scope": "docs/readme.md",
-        }),
-    );
-
-    // A file no producer applies to is a named coverage gap: incomplete,
-    // never a confident zero result.
-    assert_eq!(response["success"], true, "response: {response:#}");
-    assert_eq!(response["complete"], false);
-    assert!(response["summary"]["diagnostics"]["errors"].is_null());
-    let gap = response["gaps"]
-        .as_array()
-        .and_then(|gaps| gaps.iter().find(|gap| gap["kind"] == "uncovered_file"))
-        .unwrap_or_else(|| panic!("uncovered_file gap missing: {response:#}"));
-    assert_eq!(gap["file"], "docs/readme.md");
-    assert!(gap["reason"]
-        .as_str()
-        .is_some_and(|reason| reason.contains("no LSP producer")));
-}
+#[path = "inspect_command_test/unsupported_diagnostics.rs"]
+mod unsupported_diagnostics;
 
 #[test]
 fn inspect_command_inapplicable_server_is_not_returned_as_a_zero_result() {
@@ -6903,8 +6750,10 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
     // A restart can restore only the record whose atomic write has completed.
     wait_for_completed_rust_check(&storage, 0, || {})
         .unwrap_or_else(|error| panic!("{error}\nRust check timeline:\n{trace}"));
+    let file = root.join("src/lib.rs");
     drop(ctx);
     let ctx = new_context();
+    rust_readiness::wait_for_rust_server_startup(&ctx, &file);
     let started = std::time::Instant::now();
     let cold = scoped_diagnostics_inspect(&ctx, "saved-cold", "src");
     assert!(
@@ -6924,10 +6773,7 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
     write_file(&root, "src/lib.rs", "pub fn answer() -> u8 { unknown }\n");
     let ctx = new_context();
     let config = ctx.config();
-    let file = root.join("src/lib.rs");
-    crate::test_helpers::settled_lsp(&mut ctx.lsp(), |startup_manager| {
-        startup_manager.ensure_server_for_file(&file, &config)
-    });
+    rust_readiness::wait_for_rust_server_startup(&ctx, &file);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
     loop {
         ctx.lsp().drain_events();
@@ -6966,6 +6812,7 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
     }
     drop(ctx);
     let ctx = new_context();
+    rust_readiness::wait_for_rust_server_startup(&ctx, &file);
     let started = std::time::Instant::now();
     let restored_errors = scoped_diagnostics_inspect(&ctx, "saved-errors-cold", "src");
     let restored_elapsed = started.elapsed();
@@ -7288,74 +7135,6 @@ fn scoped_rust_inspect_asks_for_no_extra_check_without_unmatched_compiler_errors
         "{response:#}"
     );
     assert_eq!(checks_asked_for(&check_log), ["load"]);
-}
-
-/// An unscoped inspect makes a whole-project claim, so it too must wait for
-/// rust-analyzer's `cargo check`. The fake's check never finishes: the
-/// answer names the running check instead of certifying the published
-/// reports, and does not call the producer failed.
-#[test]
-fn unscoped_inspect_names_an_unfinished_cargo_check() {
-    let (_temp_dir, root, _lib) = single_crate_fixture("unscoped-flycheck-slow");
-    let ctx = configured_context_with_diagnostics_timeout(&root, 10_000);
-    // Enable only diagnostics so unrelated cold scanners cannot use the
-    // inspection request budget and crowd the unfinished-check cause out
-    // of the bounded status line.
-    ctx.update_config(|config| {
-        config.inspect.categories = aft::config::InspectCategories {
-            diagnostics: true,
-            todos: false,
-            dead_code: false,
-            unused_exports: false,
-            duplicates: false,
-            cycles: false,
-            complexity: false,
-        };
-    });
-    configure_fake_rust_lsp(&ctx);
-    ctx.lsp().set_extra_env("AFT_FAKE_LSP_FLYCHECK", "never");
-    // Hold begin after the already-flushed quiescent status to expose the
-    // idle Current observation without relying on machine contention.
-    ctx.lsp()
-        .set_extra_env("AFT_FAKE_LSP_FLYCHECK_BEGIN_DELAY_MS", "500");
-
-    let response = inspect_tool_call(
-        &ctx,
-        json!({
-            "id": "inspect-unscoped-flycheck-slow",
-            "command": "inspect",
-            "sections": "diagnostics",
-        }),
-    );
-
-    assert_eq!(response["complete"], false, "response: {response:#}");
-    let gaps: Vec<&Value> = response["gaps"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|gap| gap["producer"] == "rust")
-        .collect();
-    assert_eq!(gaps.len(), 1, "response: {response:#}");
-    assert_eq!(gaps[0]["kind"], "checking_producer", "{response:#}");
-    assert!(
-        response["summary"]["diagnostics"]["errors"].is_null(),
-        "{response:#}"
-    );
-    let text = response["text"].as_str().expect("rendered text");
-    // The unscoped status line must name why Rust diagnostics are unknown.
-    assert!(
-        text.lines().next().is_some_and(|line| line
-            .starts_with(rust_readiness::RUST_CHECK_RUNNING_LEAD)
-            && rust_readiness::names_running_rust_check(line)
-            && line.contains("Retry in about")),
-        "{text}"
-    );
-    assert!(!text.contains("producer rust failed"), "{text}");
-    assert!(!text.contains("unknown producer"), "{text}");
-    assert!(response["summary"]["diagnostics"]["by_producer"]
-        .as_object()
-        .expect("producer counts")
-        .contains_key("rust"));
 }
 
 #[test]

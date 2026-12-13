@@ -5,6 +5,16 @@ use crate::edit::report_file as file;
 mod file_page_samples;
 
 #[test]
+fn display_read_with_no_discovered_server_returns_module_warming() {
+    let reader = Principal::Reserved {
+        module_id: "reader".into(),
+    };
+    let error = check_reader(Some(&reader), None).unwrap_err();
+    assert_eq!(error.code, "module_warming");
+    assert_eq!(error, cortexkit_role_tool_display::not_ready());
+}
+
+#[test]
 fn display_read_authorizes_only_the_single_attested_display_module() {
     let display = Principal::Reserved {
         module_id: "reader".into(),
@@ -15,8 +25,8 @@ fn display_read_authorizes_only_the_single_attested_display_module() {
     assert!(check_reader(Some(&display), Some("reader")).is_ok());
     for (principal, discovered) in [
         (Some(&other), Some("reader")),
-        (Some(&display), None),
         (None, Some("reader")),
+        (None, None),
     ] {
         assert_eq!(
             check_reader(principal, discovered).unwrap_err().code,
@@ -24,12 +34,12 @@ fn display_read_authorizes_only_the_single_attested_display_module() {
         );
     }
     for principal in [Principal::Unverified, Principal::Direct] {
-        assert_eq!(
-            check_reader(Some(&principal), Some("reader"))
-                .unwrap_err()
-                .code,
-            cortexkit_role_tool_display::DISPLAY_READ_DENIED
-        );
+        for discovered in [Some("reader"), None] {
+            assert_eq!(
+                check_reader(Some(&principal), discovered).unwrap_err().code,
+                cortexkit_role_tool_display::DISPLAY_READ_DENIED
+            );
+        }
     }
 }
 
@@ -680,6 +690,27 @@ fn exactly_one_capability_declaration_including_warming_is_required() {
         entry("b", "tool-display/v1", false)
     ])
     .is_none());
+}
+
+#[test]
+fn catalog_state_gates_display_writer_claimants() {
+    let entries: Vec<subc_client_rs::CatalogEntry> = serde_json::from_value(json!([
+        {"module_id":"stopped-display","state":"stopped","roles":[],"control_ops":[],
+         "capabilities":{"provides":["tool-display/v1"],"requires":[]}},
+        {"module_id":"running-display","state":"running","ready":false,"roles":[],"control_ops":[],
+         "capabilities":{"provides":["tool-display/v1"],"requires":[]}}
+    ]))
+    .unwrap();
+    assert!(declared_display(&entries[..1]).is_none());
+    assert!(
+        crate::late_result_bus::display::display_claimants(&entries[..1])
+            .next()
+            .is_none()
+    );
+    assert_eq!(
+        declared_display(&entries).as_deref(),
+        Some("running-display")
+    );
 }
 
 #[cfg(unix)]
@@ -1863,9 +1894,8 @@ async fn display_read_restart_reopens_identical_frozen_bytes_and_preserves_reade
     assert_eq!(
         read_for_reader(&restarted, Some(&reader), None, args, now, ack + 1)
             .await
-            .unwrap_err()
-            .code,
-        cortexkit_role_tool_display::DISPLAY_READ_DENIED
+            .unwrap_err(),
+        cortexkit_role_tool_display::not_ready()
     );
 }
 

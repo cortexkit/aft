@@ -62,7 +62,6 @@ pub(crate) use aft_base::environment;
 pub(crate) use aft_base::executable_cache;
 #[cfg(test)]
 pub(crate) use aft_base::feature_config;
-pub(crate) use aft_base::fleet_status;
 pub(crate) use aft_base::harness;
 pub(crate) use aft_base::host_tool_names;
 #[cfg(test)]

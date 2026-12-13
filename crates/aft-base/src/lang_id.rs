@@ -42,6 +42,7 @@ pub enum LangId {
     Toml,
     Luau,
     Nix,
+    SystemVerilog,
     Hlsl,
 }
 

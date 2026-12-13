@@ -16,8 +16,10 @@ use std::path::{Path, PathBuf};
 use super::glob_matches::with_frozen_clock;
 use super::redirect_args_tests::scan;
 #[cfg(unix)]
-use super::review_twenty_four_tests::unknown_cwd;
+use super::redirect_args_tests::unreadable;
 use super::review_twenty_four_tests::{failures, reads_inside};
+#[cfg(unix)]
+use super::review_twenty_four_tests::{reports, unknown_cwd};
 #[cfg(unix)]
 use super::PermissionAsk;
 
@@ -353,6 +355,7 @@ fn pattern_listing_has_one_budget_per_scan() {
         // A new scan gets a fresh budget and lists repeated patterns once.
         let asks = scan(&format!("cat {}", vec!["many/f0*"; 100].join(" ")));
         assert!(reads_inside(&asks), "{asks:?}");
+        assert!(!unreadable(&asks) && !reports(&asks, "other"), "{asks:?}");
     });
 }
 

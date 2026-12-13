@@ -183,8 +183,15 @@ fn a_glob_that_may_leave_its_prefix_asks() {
 
 #[test]
 fn a_pattern_at_the_start_of_a_path_is_checked_in_the_working_directory() {
-    let asks = scan("cd /etc && rm *");
-    assert!(reports(&asks, "etc") || reports(&asks, "etc/*"), "{asks:?}");
+    // A shell root like `/etc` isn't always mappable on Windows. The
+    // relative `cd` keeps the scan independent of the installed shell.
+    let project = std::path::Path::new(if cfg!(windows) {
+        "C:/workspace/project"
+    } else {
+        "/workspace/project"
+    });
+    let asks = super::scan::scan_with_project_root("cd ../other && rm *", project, project);
+    assert!(reports(&asks, "other"), "{asks:?}");
 }
 
 #[test]

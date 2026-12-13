@@ -14,8 +14,8 @@ use super::mailbox::Wake;
 /// Native Windows file notifications are slower and less prompt than inotify or
 /// FSEvents: on a busy machine building the marker file itself can take most of a
 /// second, so a 300 ms cap reports changes as incomplete even though every file was
-/// seen. The wait still ends as soon as the acknowledgement arrives; the larger
-/// Windows cap only bounds the worst case where it never does.
+/// seen. The larger Windows cap gives the acknowledgement more time without
+/// delaying the usual case where the marker is seen and removed promptly.
 #[cfg(windows)]
 #[doc(hidden)]
 pub const BASH_FLUSH_LIMIT: Duration = Duration::from_millis(1500);
@@ -33,6 +33,13 @@ struct Pending {
     ack: mpsc::Sender<bool>,
 }
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+#[derive(Debug)]
+struct MarkerCleanupGate {
+    created: mpsc::Sender<PathBuf>,
+    release: mpsc::Receiver<()>,
+}
+
 #[derive(Debug, Default)]
 #[doc(hidden)]
 pub struct FlushControl {
@@ -44,6 +51,8 @@ pub struct FlushControl {
     native: Mutex<Option<NativeFlushSender>>,
     #[cfg(test)]
     pub(crate) force_timeout: std::sync::atomic::AtomicBool,
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+    cleanup_gate: Mutex<Option<MarkerCleanupGate>>,
 }
 
 #[cfg(target_os = "macos")]
@@ -172,7 +181,7 @@ impl FlushControl {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let (cleanup_tx, cleanup_rx) = mpsc::channel();
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        let (cleaned_tx, cleaned_rx) = mpsc::channel();
+        let (cleanup_done_tx, cleanup_done_rx) = mpsc::channel();
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let event_deadline = deadline
             - Duration::from_millis(100)
@@ -192,6 +201,8 @@ impl FlushControl {
             // same native event stream. FSEvents also flushes its pending batch,
             // but success still requires observing the marker itself.
             let marker = marker.clone();
+            #[cfg(test)]
+            let cleanup_gate = self.cleanup_gate.lock().unwrap().take();
             std::thread::Builder::new()
                 .name("aft-watcher-marker".into())
                 .spawn(move || {
@@ -202,8 +213,13 @@ impl FlushControl {
                         .is_err()
                     {
                         let _ = tx.send(false);
-                        let _ = cleaned_tx.send(false);
                         return;
+                    }
+                    #[cfg(test)]
+                    if let Some(gate) = cleanup_gate {
+                        if gate.created.send(marker.clone()).is_ok() {
+                            let _ = gate.release.recv();
+                        }
                     }
                     #[cfg(target_os = "macos")]
                     if let Some(native) = native {
@@ -216,16 +232,14 @@ impl FlushControl {
                     }
                     let _ = cleanup_rx
                         .recv_timeout(event_deadline.saturating_duration_since(Instant::now()));
-                    let removed = std::fs::remove_file(&marker)
-                        .or_else(|error| {
-                            if error.kind() == std::io::ErrorKind::NotFound {
-                                Ok(())
-                            } else {
-                                std::fs::remove_file(&marker)
-                            }
-                        })
-                        .is_ok();
-                    let _ = cleaned_tx.send(removed);
+                    let _ = std::fs::remove_file(&marker).or_else(|error| {
+                        if error.kind() == std::io::ErrorKind::NotFound {
+                            Ok(())
+                        } else {
+                            std::fs::remove_file(&marker)
+                        }
+                    });
+                    let _ = cleanup_done_tx.send(());
                 })
                 .is_ok()
         };
@@ -245,12 +259,10 @@ impl FlushControl {
             .remove(&id);
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let _ = cleanup_tx.send(());
+        // The marker event already proves journal intake caught up. A slow or
+        // failed deletion cannot undo that; give cleanup only the time left.
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        let caught_up = started
-            && cleaned_rx
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .unwrap_or(false)
-            && caught_up;
+        let _ = cleanup_done_rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
         caught_up
     }
 
@@ -400,6 +412,39 @@ mod tests {
         assert!(control.pending.lock().unwrap().is_empty());
         assert!(control.observe(&Event::new(notify::EventKind::Any).add_path(marker)));
         assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn bash_changed_files_flush_ack_survives_slow_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let control = FlushControl::default();
+        let (created, marker_created) = mpsc::channel();
+        let (release, hold) = mpsc::channel();
+        *control.cleanup_gate.lock().unwrap() = Some(MarkerCleanupGate {
+            created,
+            release: hold,
+        });
+
+        std::thread::scope(|scope| {
+            let budget = Duration::from_secs(5);
+            let (flush, root) = (&control, root.path());
+            let wait = scope.spawn(move || flush.wait(root, Instant::now() + budget));
+            let marker = marker_created
+                .recv_timeout(budget)
+                .expect("marker was not created");
+            assert!(control.observe(&Event::new(notify::EventKind::Any).add_path(marker.clone())));
+
+            // The marker is acknowledged now, but deletion cannot run until
+            // after the waiter returns, regardless of thread scheduling.
+            let caught_up = wait.join().unwrap();
+            assert!(
+                marker.is_file(),
+                "cleanup gate did not hold marker deletion"
+            );
+            release.send(()).unwrap();
+            assert!(caught_up, "slow cleanup hid a received acknowledgement");
+        });
     }
 
     #[test]

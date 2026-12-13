@@ -8,7 +8,7 @@ use super::{indirect::ShellSyntax, PermissionScanHost};
 
 use super::{arity, PermissionAsk, PermissionKind};
 
-const FILE_COMMANDS: &[&str] = &[
+pub(super) const FILE_COMMANDS: &[&str] = &[
     "rm", "cp", "mv", "mkdir", "touch", "chmod", "chown", "cat", "cd", "source", ".", "install",
 ];
 /// Commands that make links, whose folder check reads where each link goes
@@ -17,10 +17,9 @@ const LINK_MAKERS: &[&str] = &["ln", "link"];
 const CWD_COMMANDS: &[&str] = &["cd", "pushd", "popd"];
 pub const UNKNOWN_CWD_PERMISSION_REASON: &str =
     "Working directory is unknown; approve this exact command.";
-/// File commands whose path arguments are only read. Only these (and `<`
-/// input redirects) may use a read exemption; a command that can modify,
-/// move or delete its arguments always gets the normal external-directory ask.
-const READ_ONLY_FILE_COMMANDS: &[&str] = &["cat"];
+/// Native file commands whose path arguments are only read. A command that
+/// can modify, move or delete its arguments never gets a read exemption.
+pub(super) const READ_ONLY_FILE_COMMANDS: &[&str] = &["cat"];
 
 /// Decides whether reading one resolved out-of-root path needs no
 /// external-directory ask. The hoisted bash tool passes the background-task
@@ -28,7 +27,7 @@ const READ_ONLY_FILE_COMMANDS: &[&str] = &["cat"];
 /// its own task output files (which live under the AFT storage root, outside
 /// every project) without a prompt whose "always allow" could never match the
 /// next task's freshly named directory.
-type ReadExemption<'a> = &'a dyn Fn(&Path) -> bool;
+pub(super) type ReadExemption<'a> = &'a dyn Fn(&Path) -> bool;
 
 #[derive(Debug, Clone)]
 struct Part {
@@ -78,8 +77,8 @@ pub fn scan_with_cwd(
 /// path must equal a registered artifact of a task owned by this session.
 /// There is no `bash-tasks` prefix rule, so other sessions' artifacts and
 /// unregistered files next to an artifact still ask. The exemption covers
-/// only read-only uses (`cat` arguments and `<` input redirects); every other
-/// out-of-root path in the command still produces its own ask.
+/// only read-only uses, such as Bash's `cat` arguments and `<` input redirects
+/// or PowerShell's modeled read operands. Writes still produce their own asks.
 pub fn scan_with_cwd_for_session(
     command: &str,
     ctx: &dyn PermissionScanHost,
@@ -115,7 +114,8 @@ pub fn scan_with_cwd_for_session_and_launch_env(
     let Some(project_root) = ctx.config().project_root.clone() else {
         return Vec::new();
     };
-    if !safe_locale {
+    let syntax = launch_shell_syntax();
+    if !safe_locale && matches!(syntax, Some(LaunchSyntax::Posix(_))) {
         return vec![parse_failed_ask(true)];
     }
     let registry = ctx.bash_background();
@@ -125,16 +125,24 @@ pub fn scan_with_cwd_for_session_and_launch_env(
         &project_root,
         cwd,
         Some(&owned_artifact),
-        launch_shell_syntax(),
+        syntax,
         ExecutableNames::HOST,
         launch_names,
         may_use_cdpath || inherited_cdpath(launch_names),
     )
 }
 
-/// The grammar of the shell that runs a bash tool command, or `None` when
-/// that shell is not one the Bash rules describe.
-fn launch_shell_syntax() -> Option<ShellSyntax> {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum LaunchSyntax {
+    Posix(ShellSyntax),
+    #[cfg(any(windows, test))]
+    PowerShell {
+        legacy: bool,
+    },
+}
+
+/// The grammar of the shell that runs a bash tool command, if supported.
+fn launch_shell_syntax() -> Option<LaunchSyntax> {
     #[cfg(windows)]
     {
         windows_launch_syntax(&crate::windows_shell::bash_tool_candidates(
@@ -143,24 +151,28 @@ fn launch_shell_syntax() -> Option<ShellSyntax> {
     }
     #[cfg(not(windows))]
     {
-        Some(default_shell_syntax())
+        Some(LaunchSyntax::Posix(default_shell_syntax()))
     }
 }
 
 /// The grammar of the preferred Windows shell. The command can only launch
-/// in that shell. PowerShell and cmd don't use Bash grammar, and ksh and zsh
-/// read some words differently, so only bash, sh and dash get these rules.
+/// in that shell. Use the PowerShell reader for pwsh and Windows PowerShell;
+/// cmd and unsupported POSIX variants do not share either scanner's grammar.
 #[cfg(any(windows, test))]
 pub(super) fn windows_launch_syntax(
     candidates: &[crate::windows_shell::WindowsShell],
-) -> Option<ShellSyntax> {
-    let crate::windows_shell::WindowsShell::Posix(path) = candidates.first()? else {
-        return None;
+) -> Option<LaunchSyntax> {
+    use crate::windows_shell::WindowsShell;
+    let path = match candidates.first()? {
+        WindowsShell::Pwsh => return Some(LaunchSyntax::PowerShell { legacy: false }),
+        WindowsShell::Powershell => return Some(LaunchSyntax::PowerShell { legacy: true }),
+        WindowsShell::Cmd => return None,
+        WindowsShell::Posix(path) => path,
     };
     let name = path.file_name()?.to_str()?;
     match program_name(name, ExecutableNames::WINDOWS).as_ref() {
-        "bash" => Some(ShellSyntax::Bash),
-        "sh" | "dash" => Some(ShellSyntax::Posix),
+        "bash" => Some(LaunchSyntax::Posix(ShellSyntax::Bash)),
+        "sh" | "dash" => Some(LaunchSyntax::Posix(ShellSyntax::Posix)),
         _ => None,
     }
 }
@@ -175,13 +187,24 @@ pub(super) fn scan_in_launch_shell(
     project_root: &Path,
     cwd: &Path,
     read_exemption: Option<ReadExemption<'_>>,
-    syntax: Option<ShellSyntax>,
+    syntax: Option<LaunchSyntax>,
     names: ExecutableNames,
     launch_names: Option<&HashSet<String>>,
     cdpath: bool,
 ) -> Vec<PermissionAsk> {
-    let Some(syntax) = syntax else {
-        return vec![parse_failed_ask(true)];
+    let syntax = match syntax {
+        None => return vec![parse_failed_ask(true)],
+        Some(LaunchSyntax::Posix(syntax)) => syntax,
+        #[cfg(any(windows, test))]
+        Some(LaunchSyntax::PowerShell { legacy }) => {
+            return super::powershell::policy::permission_asks(
+                command,
+                project_root,
+                cwd,
+                legacy,
+                read_exemption,
+            );
+        }
     };
     scan_with_cdpath(
         command,
@@ -341,6 +364,7 @@ fn scan_with_cdpath(
                     false,
                     false,
                     syntax,
+                    syntax,
                     names,
                     launch_names,
                     cdpath,
@@ -358,6 +382,10 @@ fn scan_with_cdpath(
     })
 }
 
+/// `path_syntax` is the shell whose builtin names run without a `PATH`
+/// lookup. It differs from `syntax` when a launcher such as `env` runs a
+/// program file from Bun Shell code: the launcher looks the name up in `PATH`
+/// even when Bun Shell has a builtin of that name.
 #[allow(clippy::too_many_arguments)]
 fn scan_at_depth(
     command: &str,
@@ -368,6 +396,7 @@ fn scan_at_depth(
     input_tail: bool,
     quoted_argv_time: bool,
     syntax: ShellSyntax,
+    path_syntax: ShellSyntax,
     names: ExecutableNames,
     launch_names: Option<&HashSet<String>>,
     cdpath: bool,
@@ -394,9 +423,15 @@ fn scan_at_depth(
     let Some((command_nodes, heredoc_args)) = super::heredoc_args::permission_commands(root) else {
         return vec![parse_failed_ask(true)];
     };
-    let Some(readable) =
-        super::readability::check(root, source, input_tail, syntax, names, launch_names)
-    else {
+    let Some(readable) = super::readability::check(
+        root,
+        source,
+        input_tail,
+        syntax,
+        names,
+        launch_names,
+        local_project.is_some(),
+    ) else {
         return vec![parse_failed_ask(true)];
     };
     // A signal trap's handler may `cd` between any two commands, so no
@@ -478,7 +513,25 @@ fn scan_at_depth(
     // and is intentional (cd has no externally visible effect beyond
     // updating scan_cwd, already handled).
     if command_nodes.is_empty() && builtins.is_empty() && !command.trim().is_empty() {
-        asks.push(parse_failed_ask(false));
+        // Bash still opens the line's redirects (`> w`, `(( 1 )) > w`), so
+        // their targets are checked like any command's. A target the scan
+        // can't place makes the line unreadable.
+        let mut unknown = false;
+        if let Some(project_root) = local_project {
+            for (statement, _) in super::redirect_args::compound_statements(root) {
+                collect_statement_redirects(source, statement, scan_cwd.as_deref(), |target| {
+                    push_redirect_target(
+                        &mut asks,
+                        &mut seen,
+                        project_root,
+                        read_exemption,
+                        &mut unknown,
+                        target,
+                    )
+                });
+            }
+        }
+        asks.push(parse_failed_ask(unknown));
         return asks;
     }
 
@@ -512,7 +565,8 @@ fn scan_at_depth(
     // run any file.
     let known_program = |node: Node<'_>, decoded: &str| {
         !decoded.contains(['/', '\\'])
-            && (super::path_lookup::builtin(decoded) || !path_changes.lookup(node).changed())
+            && (super::path_lookup::skips_path_lookup(decoded, path_syntax)
+                || !path_changes.lookup(node).changed())
     };
     // Which commands may run before which: a command that removes, renames
     // or creates names changes where a later `cd` through `..` or `ln` goes.
@@ -569,19 +623,16 @@ fn scan_at_depth(
         let Some(project_root) = local_project else {
             return;
         };
-        let mut cursor = statement.walk();
-        for redirect in statement.children_by_field_name("redirect", &mut cursor) {
-            collect_redirection_targets_from_node(source, redirect, scan_cwd, &mut |target| {
-                push_redirect_target(
-                    asks,
-                    seen,
-                    project_root,
-                    read_exemption,
-                    unknown_cwd,
-                    target,
-                )
-            });
-        }
+        collect_statement_redirects(source, statement, scan_cwd, |target| {
+            push_redirect_target(
+                asks,
+                seen,
+                project_root,
+                read_exemption,
+                unknown_cwd,
+                target,
+            )
+        });
     };
     // What the command before may have changed, noted once the scan has
     // read it (and before the next command is checked).
@@ -822,6 +873,36 @@ fn scan_at_depth(
                     }
                 }
             }
+            // Folders a tool writes into, named by an option (`tar -C`,
+            // `git --work-tree`) or a `git clone` operand, and the files and
+            // folders a tool writes through an operand or output option
+            // (`rsync`'s destination, `tar -cf`, `curl -o`). A value the scan
+            // can't place leaves the directory unknown.
+            let folders = if function_call {
+                Vec::new()
+            } else {
+                super::folder_options::write_folders(head, &words)
+            };
+            for (folder, cwd) in folders
+                .iter()
+                .flat_map(|folder| tracked.bases().into_iter().map(move |cwd| (folder, cwd)))
+            {
+                let target = super::folder_options::target(folder, cwd);
+                match target {
+                    PathArgTarget::Path(path) => {
+                        push_external_path(&mut asks, &mut seen, project_root, &path, None)
+                    }
+                    PathArgTarget::Paths(paths) => {
+                        for path in paths {
+                            push_external_path(&mut asks, &mut seen, project_root, &path, None);
+                        }
+                    }
+                    PathArgTarget::RelativeToUnknown | PathArgTarget::Dynamic => {
+                        unknown_cwd = true;
+                    }
+                    PathArgTarget::None => {}
+                }
+            }
 
             for cwd in tracked.bases() {
                 collect_redirection_targets(source, node, cwd, |target| {
@@ -838,7 +919,7 @@ fn scan_at_depth(
         }
         // Links this command makes change where later paths lead. Its own
         // operands are read before it makes any, so note them only now.
-        if !function_call && super::link_regions::LINK_COMMANDS.contains(&head) {
+        if !function_call && super::link_regions::makes_links(head) {
             let args: Vec<&str> = parts[1..].iter().map(|part| part.text.as_str()).collect();
             // A function the line defines may run its body, written
             // earlier, after this command, and so may a job started with
@@ -958,7 +1039,7 @@ fn scan_at_depth(
         if let Some(project_root) = local_project.filter(|_| {
             !function_call
                 && !decoded.contains(['/', '\\'])
-                && !super::path_lookup::builtin(decoded)
+                && !super::path_lookup::skips_path_lookup(decoded, path_syntax)
         }) {
             match path_changes.lookup(node) {
                 super::path_lookup::Lookup::Unchanged => {}
@@ -1004,6 +1085,18 @@ fn scan_at_depth(
             let cwd = code_cwd
                 .filter(|_| script.same_directory)
                 .map(Path::to_owned);
+            let nested_syntax = script.syntax.unwrap_or(syntax);
+            // A launcher that runs a program file finds it through `PATH`
+            // whatever builtins Bun Shell has, so its target gets the Bash
+            // and POSIX exemptions. Readability still follows the shell
+            // that parses the copy. A delegate that names no shell of its own
+            // keeps this scan's PATH rules, so code below a file-running
+            // launcher never gets Bun's exemptions back.
+            let nested_path_syntax = match script.syntax {
+                _ if script.runs_file && nested_syntax == ShellSyntax::Bun => ShellSyntax::Posix,
+                None => path_syntax,
+                Some(own) => own,
+            };
             let nested = super::path_lookup::inheriting(path_changes.launch(node), || {
                 scan_at_depth(
                     &script.code,
@@ -1013,7 +1106,8 @@ fn scan_at_depth(
                     depth + 1,
                     script.input_tail,
                     script.quoted_argv_time,
-                    script.syntax.unwrap_or(syntax),
+                    nested_syntax,
+                    nested_path_syntax,
                     names,
                     // A launcher can change the environment or source startup files.
                     None,
@@ -1102,7 +1196,7 @@ fn scan_at_depth(
 /// The fail-closed ask: one bash ask for `*`. `unreadable` marks a command
 /// the scanner could not parse; a parsed command with no command word (a
 /// bare redirect or assignment) gets the same ask without the mark.
-fn parse_failed_ask(unreadable: bool) -> PermissionAsk {
+pub(super) fn parse_failed_ask(unreadable: bool) -> PermissionAsk {
     PermissionAsk {
         kind: PermissionKind::Bash,
         patterns: vec!["*".to_string()],
@@ -2511,6 +2605,22 @@ fn is_last_named_child(parent: Node<'_>, child: Node<'_>) -> bool {
         .is_some_and(|last| last.id() == child.id())
 }
 
+fn collect_statement_redirects(
+    source: &str,
+    statement: Node<'_>,
+    cwd: Option<&Path>,
+    mut on_target: impl FnMut(RedirectTarget),
+) {
+    if statement.kind() == "file_redirect" {
+        collect_redirection_targets_from_node(source, statement, cwd, &mut on_target);
+    } else {
+        let mut cursor = statement.walk();
+        for redirect in statement.children_by_field_name("redirect", &mut cursor) {
+            collect_redirection_targets_from_node(source, redirect, cwd, &mut on_target);
+        }
+    }
+}
+
 fn collect_redirection_targets_from_node(
     source: &str,
     node: Node<'_>,
@@ -3096,13 +3206,24 @@ pub(super) fn change_directory_for_tests(words: &[&str], cwd: &mut Option<PathBu
 }
 
 fn path_arg_target(arg: &str, cwd: Option<&Path>) -> PathArgTarget {
+    path_arg_target_from(arg, cwd, cwd)
+}
+
+/// The target of the argument word `arg`, which bash expands in `cwd` and
+/// the command reads from the folder `base` when the result is relative
+/// (`tar -C a -C b` reads `b` from `a`).
+pub(super) fn path_arg_target_from(
+    arg: &str,
+    cwd: Option<&Path>,
+    base: Option<&Path>,
+) -> PathArgTarget {
     // A word without expansions or glob characters is exactly its decoded
     // text, whatever quoting spells it (`$'\x2e\x2e'`, `'$x'`).
     if let Some(text) = crate::bash_parse::decode_literal_word(arg) {
-        return literal_path_target(&text, cwd);
+        return literal_path_target(&text, base);
     }
     match expanded_text(arg, cwd) {
-        Ok(text) => path_text_target(&text, cwd, true),
+        Ok(text) => path_text_target(&text, base, true),
         Err(target) => target,
     }
 }
@@ -3517,7 +3638,7 @@ fn is_device_file(s: &str) -> bool {
         .is_some_and(|fd| !fd.is_empty() && fd.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn push_external_path(
+pub(super) fn push_external_path(
     asks: &mut Vec<PermissionAsk>,
     seen: &mut HashSet<String>,
     project_root: &Path,
@@ -3575,7 +3696,11 @@ fn within(path: &Path, root: &Path) -> bool {
     }
 }
 
-fn push_ask(asks: &mut Vec<PermissionAsk>, seen: &mut HashSet<String>, ask: PermissionAsk) {
+pub(super) fn push_ask(
+    asks: &mut Vec<PermissionAsk>,
+    seen: &mut HashSet<String>,
+    ask: PermissionAsk,
+) {
     let key = format!("{:?}:{:?}:{:?}", ask.kind, ask.patterns, ask.always);
     if seen.insert(key) {
         asks.push(ask);

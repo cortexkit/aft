@@ -152,8 +152,9 @@ export const WATCH_TIMEOUT_PARAM_DESCRIPTION =
  * `bash.worker_wait_max_ms`) by default: long enough that re-watching is
  * rare, short enough that a stuck command cannot hold it forever. A timeout
  * it passes is clamped to the worker limit, not to the primary cap. A
- * primary keeps the short default and the cap because it can do other work
- * or end its turn and be woken by the completion reminder.
+ * primary keeps the short default and clamps an explicit timeout to the cap
+ * because it can do other work or end its turn and be woken by the
+ * completion reminder.
  */
 export function resolveWatchTimeoutMs(
   requestedMs: number | undefined,
@@ -166,11 +167,12 @@ export function resolveWatchTimeoutMs(
 }
 
 /**
- * Largest bash_watch timeout a caller of this role may pass. A primary is
- * bounded by the configured cap; a worker only by the schema maximum.
+ * Largest bash_watch timeout a caller of this role may pass. Both roles are
+ * bounded by the schema maximum; a primary's effective wait is clamped to the
+ * configured cap by `resolveWatchTimeoutMs` instead of refusing longer waits.
  */
-export function maxWatchTimeoutMs(role: WatchCallerRole, capMs: number): number {
-  return role === "worker" ? MAX_WATCH_TIMEOUT_MS : capMs;
+export function maxWatchTimeoutMs(_role: WatchCallerRole, _capMs: number): number {
+  return MAX_WATCH_TIMEOUT_MS;
 }
 
 /**

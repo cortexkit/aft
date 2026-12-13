@@ -52,6 +52,7 @@ pub struct GrammarUnavailable {
 pub fn display_name(language: &str) -> &str {
     match language {
         "luau" => "Luau",
+        "systemverilog" => "SystemVerilog",
         "hlsl" => "HLSL",
         _ => language,
     }

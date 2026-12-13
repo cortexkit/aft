@@ -32,7 +32,7 @@ use aft_store::text::{
 };
 
 use super::callgraph::{CheckoutInputs, EncodedResolution, FileResolution};
-use super::content::language_for;
+use super::content::language_for_extraction;
 #[cfg(test)]
 use super::content::EXTRACTOR_VERSION;
 use super::graph_store::{Held, SectionsWriter, StoredSlices};
@@ -4137,18 +4137,6 @@ fn is_unparsed(record: &PathRecord) -> bool {
         && super::content::is_parsed_language(&record.language)
 }
 
-/// The language a changed file is parsed as: the one its path and bytes
-/// choose, for a text file.
-fn changed_language(record: &PathRecord, bytes: &[u8]) -> String {
-    if !matches!(record.kind, PathKind::Text | PathKind::Large) {
-        return String::new();
-    }
-    std::str::from_utf8(&record.path)
-        .ok()
-        .and_then(|path| language_for(path, bytes))
-        .unwrap_or_default()
-}
-
 /// The index of the newest segment `find` locates a key in.
 /// What [`Checkout::segments_read_by`] found in one generation.
 struct SegmentsRead {
@@ -4480,14 +4468,14 @@ impl ContentSink for BuildSink {
         let Ok(path_text) = std::str::from_utf8(path) else {
             return;
         };
-        let Some(language) = language_for(path_text, bytes) else {
+        let Some(classified) = language_for_extraction(path_text, bytes) else {
             return;
         };
         self.languages
             .lock()
             .expect("no panics while holding it")
-            .insert(path.to_vec(), language.clone());
-        let record_key = crate::data_layer::content::record_key(key, &language);
+            .insert(path.to_vec(), classified.name.clone());
+        let record_key = crate::data_layer::content::record_key(key, &classified.name);
         let parse_key = record_key.digest().to_string();
         let held = if self.stage.is_some() {
             self.staged
@@ -4527,12 +4515,7 @@ impl ContentSink for BuildSink {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 Ok(record)
             }
-            None => super::grammar::extract(bytes, &language).map(|mut record| {
-                // Without them a configuration file's TODOs are reported
-                // unread; the resolver still reads its bytes.
-                let _ = super::content::add_config_markers(&mut record, path_text, bytes);
-                record
-            }),
+            None => super::grammar::extract_classified(bytes, path_text, classified),
         };
         match extracted {
             Ok(record) if self.stage.is_some() => {
@@ -5448,7 +5431,7 @@ impl Checkout {
                 // retries transient gaps; a TODO query must not wait for a
                 // publication that cannot contain this file's markers yet.
                 if let Some(reason) = view.current_state().skipped_parses().get(path) {
-                    return Ok(grammar::todo_parse_gap(reason));
+                    return Ok(grammar::todo_parse_gap(path, reason));
                 }
                 let published = !view.published.state.skipped_parses().contains_key(path)
                     && view.published.state.get(path).is_some_and(|published| {
@@ -5486,7 +5469,7 @@ impl Checkout {
                         note_source_work(&self.root, |work| work.todo_decodes += 1);
                         PathTodos::Recorded(stored.todos().map_err(DataError::store)?)
                     }
-                    Extracted::GrammarGap(reason) => grammar::todo_parse_gap(reason),
+                    Extracted::GrammarGap(reason) => grammar::todo_parse_gap(path, reason),
                     Extracted::Nothing | Extracted::ConversionFailed => PathTodos::Unextracted,
                 })
             })

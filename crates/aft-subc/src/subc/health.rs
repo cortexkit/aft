@@ -5220,13 +5220,6 @@ fn assemble_health_report(
     // Reads over 4 MiB: totals over every site, with only the four busiest
     // sites detailed so telemetry leaves room for root health diagnostics.
     metrics.insert("large_reads".to_string(), crate::large_read::health());
-    // Routes the fleet status dial stopped reopening after a terminal refusal,
-    // each naming its target, session and refusal code. An empty list means
-    // no route is stopped.
-    metrics.insert(
-        "stopped_routes".to_string(),
-        crate::fleet_status::stopped_routes_snapshot(),
-    );
     metrics.insert(
         "write_ledger_top_10m".to_string(),
         json!(crate::write_ledger::recent_top_writers()),
@@ -7510,7 +7503,6 @@ mod tests {
             ("cold_build_limiter", Some("queued"), "root"),
             ("dispatch_path", Some("off_lane_jobs"), "root"),
             ("write_ledger_top_10m", None, "root_id"),
-            ("stopped_routes", None, "project_root"),
         ] {
             let rows = metrics.get_mut(section).and_then(|value| match list {
                 Some(list) => value.get_mut(list),
@@ -7735,7 +7727,6 @@ mod tests {
             },
             "dispatch_path": { "off_lane_jobs": [{ "root": other }, { "root": own }] },
             "write_ledger_top_10m": [{ "root_id": nested }, { "root_id": other }],
-            "stopped_routes": [{ "project_root": other }],
         })
         .as_object()
         .expect("synthetic metrics")
@@ -7747,7 +7738,6 @@ mod tests {
                 "cold_build_limiter": { "holders": [{ "root": own }], "queued": [] },
                 "dispatch_path": { "off_lane_jobs": [{ "root": own }] },
                 "write_ledger_top_10m": [{ "root_id": nested }],
-                "stopped_routes": [],
             })
         );
     }
@@ -10540,22 +10530,6 @@ mod tests {
                     .is_some_and(|bytes| bytes > 0)
         );
         assert_eq!(profile.as_object().unwrap().len(), 3);
-    }
-
-    #[test]
-    fn health_report_lists_stopped_routes() {
-        let executor = Executor::new();
-        let metrics = DispatchPathMetrics::new();
-        let app = crate::test_app();
-        let report = build_health_report(
-            &HealthRollupCache::new(),
-            &executor,
-            &HashMap::new(),
-            &metrics,
-            &app,
-        );
-        let stopped = &report.metrics.expect("health metrics")["stopped_routes"];
-        assert!(stopped.is_array(), "{stopped}");
     }
 
     #[test]
