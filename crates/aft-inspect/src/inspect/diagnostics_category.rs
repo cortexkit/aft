@@ -16,7 +16,7 @@ use crate::config::{
 };
 use crate::lsp::client::RustCheckState;
 use crate::lsp::completed_rust_check::SavedCheck;
-use crate::lsp::diagnostics::{DiagnosticSeverity, StoredDiagnostic};
+use crate::lsp::diagnostics::{DiagnosticSeverity, StoredDiagnostic, NO_CURRENT_DIAGNOSTIC_REPORT};
 use crate::lsp::manager::{
     language_id_for_extension, ApplicableServerFailure, LspManager, NotApplicableServer,
     ServerAttemptResult,
@@ -612,29 +612,12 @@ fn collect_diagnostics_category(
         .collect();
     if scoped.is_none() {
         let lsp = manager.lock();
-        for (key, file) in lsp.unverified_diagnostic_files() {
-            if !accepts(&key)
-                || !file.starts_with(&snapshot.project_root)
-                || sweep.as_ref().is_some_and(|sweep| {
-                    matches!(
-                        sweep.requested_reports.get(&(file.clone(), key.clone())),
-                        Some(Ok(_))
-                    )
-                })
-            {
-                continue;
-            }
-            collection.scope_coverage_gaps.push(ScopedCoverageGap {
-                file,
-                reason: CURRENT_CONTENT_UNVERIFIED_REASON,
-                cause: CoverageCause {
-                    producer: Some(server_id(&key)),
-                    root: Some(key.root),
-                    reason: CURRENT_CONTENT_UNVERIFIED_REASON.into(),
-                    reason_code: None,
-                },
-            });
-        }
+        collection.record_unscoped_unverified_files(
+            &snapshot.project_root,
+            lsp.unverified_diagnostic_files(),
+            sweep.as_ref(),
+            accepts,
+        );
         // An opened document with no publication is unknown too. A report with
         // no document version must never turn that absence into checked-clean.
         for file in &warm_files {
@@ -1481,6 +1464,40 @@ impl DiagnosticsCollection {
         });
     }
 
+    fn record_unscoped_unverified_files(
+        &mut self,
+        project_root: &Path,
+        files: impl IntoIterator<Item = (ServerKey, PathBuf, bool)>,
+        sweep: Option<&ScopedSweep>,
+        accepts: impl Fn(&ServerKey) -> bool,
+    ) {
+        for (key, file, check_failed) in files {
+            if !accepts(&key) || !file.starts_with(project_root) {
+                continue;
+            }
+            let reason = if check_failed {
+                // A failed check can replace a report collected earlier in the
+                // sweep. Neither that report nor an idle server covers the file.
+                self.authoritative_empty_producers.remove(&server_id(&key));
+                NO_CURRENT_DIAGNOSTIC_REPORT
+            } else if sweep.is_some_and(|sweep| {
+                matches!(
+                    sweep.requested_reports.get(&(file.clone(), key.clone())),
+                    Some(Ok(_))
+                )
+            }) {
+                continue;
+            } else {
+                CURRENT_CONTENT_UNVERIFIED_REASON
+            };
+            self.scope_coverage_gaps.push(ScopedCoverageGap {
+                file,
+                reason,
+                cause: CoverageCause::for_producer(&key, reason.into()),
+            });
+        }
+    }
+
     /// Name every scoped file that no producer has authoritatively analyzed.
     /// The global `server_ran` signal is per-root, not per-file, so without
     /// this check a scoped request for a file nothing ever analyzed would
@@ -1509,6 +1526,17 @@ impl DiagnosticsCollection {
         };
         let mut tsconfig_membership = TsconfigMembershipCache::new();
         for file in candidates {
+            let failed = manager.lock().failed_diagnostic_producer(file, |key| {
+                batch_keys.is_none_or(|keys| keys.contains(key))
+            });
+            if let Some(key) = failed {
+                self.scope_coverage_gaps.push(ScopedCoverageGap {
+                    file: file.clone(),
+                    reason: NO_CURRENT_DIAGNOSTIC_REPORT,
+                    cause: CoverageCause::for_producer(&key, NO_CURRENT_DIAGNOSTIC_REPORT.into()),
+                });
+                continue;
+            }
             if self.saved_files.contains_key(file) {
                 let gaps = self.saved_file_gaps(
                     snapshot,
@@ -2195,8 +2223,6 @@ const RUNNING_WITHOUT_REPORT: &str = "running, but has not published diagnostics
 
 const UNANSWERED_DIAGNOSTICS_REQUEST: &str =
     "the reporting LSP server has not answered the diagnostics request for this file";
-const NO_CURRENT_DIAGNOSTIC_REPORT: &str =
-    "no LSP producer has a current diagnostic report for this file";
 
 /// The cause the scoped sweep recorded for an uncovered file: past the file
 /// cap, or opened without a report before the budget ran out.
@@ -2350,6 +2376,43 @@ mod payload_count_tests {
             server_ran: true,
             ..DiagnosticsCollection::default()
         }
+    }
+
+    #[test]
+    fn unscoped_failed_check_takes_precedence_over_the_sweeps_earlier_success() {
+        let snapshot = snapshot();
+        let key = ServerKey {
+            kind: ServerKind::Python,
+            root: snapshot.project_root.clone(),
+        };
+        let broken = snapshot.project_root.join("broken.py");
+        let stale = snapshot.project_root.join("stale.py");
+        let mut sweep = super::ScopedSweep::default();
+        for file in [&broken, &stale] {
+            sweep
+                .requested_reports
+                .insert((file.clone(), key.clone()), Ok(Vec::new()));
+        }
+        let mut collection = DiagnosticsCollection::default();
+        collection
+            .authoritative_empty_producers
+            .insert("python".into());
+        collection.record_unscoped_unverified_files(
+            &snapshot.project_root,
+            [(key.clone(), broken, true), (key, stale, false)],
+            Some(&sweep),
+            |_| true,
+        );
+
+        let report = collection.into_payload(&snapshot);
+        let gaps = report["gaps"].as_array().expect("diagnostic gaps");
+        assert_eq!(gaps.len(), 1, "{report:#}");
+        assert_eq!(gaps[0]["file"], "broken.py", "{report:#}");
+        assert_eq!(report["complete"], false, "{report:#}");
+        assert!(
+            report["by_producer"]["python"]["errors"].is_null(),
+            "{report:#}"
+        );
     }
 
     #[test]

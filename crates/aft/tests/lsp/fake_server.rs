@@ -182,6 +182,28 @@ fn write_publish_diagnostics_versioned(
 }
 
 fn opened_diagnostics() -> Value {
+    match std::env::var("AFT_FAKE_LSP_PYRIGHT_DIAGNOSTIC").as_deref() {
+        Ok("internal-error") => return json!([{
+            "range": {
+                "start": {"line": 0, "character": 0},
+                "end": {"line": 0, "character": 0}
+            },
+            "severity": 1,
+            "source": "Pyright",
+            "message": "An internal error occurred while type checking file \"broken.py\": TypeError: Cannot read properties of undefined (reading 'isStubFile')"
+        }]),
+        Ok("type-error") => return json!([{
+            "range": {
+                "start": {"line": 0, "character": 13},
+                "end": {"line": 0, "character": 20}
+            },
+            "severity": 1,
+            "code": "reportAssignmentType",
+            "source": "Pyright",
+            "message": "Type \"Literal['wrong']\" is not assignable to declared type \"int\""
+        }]),
+        _ => {}
+    }
     let server_status_mode = std::env::var("AFT_FAKE_LSP_SERVER_STATUS").ok();
     if server_status_mode.as_deref() == Some("empty_then_quiescent") {
         return json!([]);
@@ -1366,6 +1388,12 @@ pub(crate) fn main() -> io::Result<()> {
                         record_pull_event(&format!("pull registered={diagnostic_registered} {}", request_document_uri_string(&params)))?;
                         if !diagnostic_registered {
                             write_json_message(&mut writer, &json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"document diagnostics were not registered"}}))?;
+                            continue;
+                        }
+                        if std::env::var_os("AFT_FAKE_LSP_PYRIGHT_DIAGNOSTIC").is_some() {
+                            let locale = std::env::var("VSCODE_NLS_CONFIG").unwrap_or_default();
+                            record_pull_event(&format!("locale={locale}"))?;
+                            write_response(&mut writer, id, json!({"kind":"full","resultId":"pyright-result","items":opened_diagnostics()}))?;
                             continue;
                         }
                         if open_documents.get(&request_document_uri_string(&params)).is_some_and(|(items, _)| items.as_array().is_some_and(|items| items.is_empty())) {
