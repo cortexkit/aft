@@ -34,6 +34,8 @@ fn catalog_state_gates_gh_routing_and_relay_holders() {
     for (state, expected) in [
         (Some("stopped"), false),
         (Some("running"), true),
+        (Some("restarting"), true),
+        (Some("starting"), true),
         (None, true),
     ] {
         let router = entry(ROUTING_HOLDER_MODULE_ID, ROUTING_OPERATION, state);

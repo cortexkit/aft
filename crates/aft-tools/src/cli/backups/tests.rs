@@ -12,7 +12,13 @@ const SESSION: &str = "cli-purge-session";
 #[test]
 fn catalog_state_gates_online_backup_purge_ownership() {
     use serde_json::json;
-    for state in [Some("stopped"), Some("running"), None] {
+    for state in [
+        Some("stopped"),
+        Some("running"),
+        Some("restarting"),
+        Some("starting"),
+        None,
+    ] {
         let mut entry = json!({"module_id":"aft","roles":[{"role":"management_surface",
             "operations":[{"name":BACKUPS_PURGE_OPERATION,"kind":"mutate"}],"config_schema":{},
             "observability":[],"identity_scope":[]}],"control_ops":[]});
