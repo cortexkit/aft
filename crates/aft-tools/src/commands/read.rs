@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
-use std::io::{BufRead, Cursor, Read, Seek, SeekFrom};
+use std::io::{BufRead, Cursor, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -2371,18 +2371,11 @@ fn handle_read_path(
     captured_source: &mut Option<CapturedRead>,
     observed_size: &mut Option<u64>,
 ) -> PreparedPathRead {
-    // Check existence
-    if !path.exists() {
-        return PreparedPathRead::Response(read_file_not_found(&req.id, path));
-    }
-
-    // Directory listing
-    if path.is_dir() {
-        return PreparedPathRead::Response(handle_directory(req, path));
-    }
-
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return PreparedPathRead::Response(read_file_not_found(&req.id, path));
+        }
         Err(e) => {
             return PreparedPathRead::Response(Response::error(
                 &req.id,
@@ -2391,6 +2384,10 @@ fn handle_read_path(
             ));
         }
     };
+
+    if metadata.is_dir() {
+        return PreparedPathRead::Response(handle_directory(req, path));
+    }
 
     if !metadata.is_file() {
         return PreparedPathRead::Response(Response::error(

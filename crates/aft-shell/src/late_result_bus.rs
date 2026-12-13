@@ -163,6 +163,12 @@ pub fn display_reader() -> Result<Option<String>, subc_protocol::ErrorBody> {
 }
 
 #[doc(hidden)]
+pub fn display_reader_for_read() -> Result<Option<display::DisplayReader>, subc_protocol::ErrorBody>
+{
+    display::reader_for_read()
+}
+
+#[doc(hidden)]
 pub struct Worker {
     stop: Option<oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,

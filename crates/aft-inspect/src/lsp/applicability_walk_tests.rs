@@ -95,6 +95,117 @@ fn measured<T>(f: impl FnOnce() -> T) -> (T, Vec<PathBuf>, Duration) {
     (result, calls, elapsed)
 }
 
+#[cfg(feature = "wasm-grammars")]
+#[test]
+#[ignore = "requires AFT_TEST_SYSTEMVERILOG_WASM pointing to the built or published artifact"]
+fn slang_server_discovers_confirmed_verilog_after_grammar_storage_changes() {
+    let artifact = std::env::var_os("AFT_TEST_SYSTEMVERILOG_WASM").unwrap();
+    let manifest = aft_parse::grammar::manifest("systemverilog").unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::path_identity::canonicalize_normalized(temp.path()).join("project");
+    let storage = root.with_file_name("storage");
+    std::fs::create_dir(&root).unwrap();
+    let files = [
+        ("proof.v", "Theorem t : True. Proof. exact I. Qed.\n", false),
+        ("defines.vh", "`define WIDTH 8\n", false),
+        ("rtl.v", "module rtl; endmodule\n", true),
+        ("header.vh", "package types; endpackage\n", true),
+    ];
+    for (name, source, _) in files {
+        std::fs::write(root.join(name), source).unwrap();
+    }
+    let mut empty = Config {
+        storage_dir: Some(storage),
+        cache_dir: Some(root.with_file_name("empty-cache")),
+        ..config(&root)
+    };
+    let mut populated = Config {
+        cache_dir: Some(root.with_file_name("populated-cache")),
+        ..empty.clone()
+    };
+    for config in [&mut empty, &mut populated] {
+        std::fs::create_dir(config.cache_dir.as_ref().unwrap()).unwrap();
+        let warning = aft_db::reader_floor::prepare_cache_root_for_test(config);
+        assert!(warning.is_none(), "{warning:?}");
+    }
+    let switched_root_cache = ApplicabilityCache::default();
+    let unchanged_root_cache = ApplicabilityCache::default();
+    let discover = |cache: &ApplicabilityCache, config: &Config| {
+        cache
+            .walk(
+                &root,
+                config,
+                Instant::now() + Duration::from_secs(30),
+                || Ok(scan(&root, config)),
+            )
+            .unwrap()
+    };
+    for (cache, config) in [
+        (&switched_root_cache, &empty),
+        (&unchanged_root_cache, &populated),
+    ] {
+        assert!(discover(cache, config).candidates.is_empty());
+        assert!(discover(cache, config).candidates.is_empty());
+        assert_eq!(cache.metrics(&root).full_walks, 1, "cache the initial miss");
+    }
+
+    let grammars = aft_base::cache_location::cache_root(&populated).join("grammars");
+    std::fs::create_dir_all(&grammars).unwrap();
+    std::fs::copy(artifact, grammars.join(format!("{}.wasm", manifest.sha256))).unwrap();
+    // Check the switched root first, before any walk loads the grammar into memory.
+    let walk = discover(&switched_root_cache, &populated);
+    assert_eq!(walk.candidates.len(), 1, "{:?}", signature(&walk));
+    assert_eq!(switched_root_cache.metrics(&root).full_walks, 2);
+    assert_eq!(
+        canonical(&discover(&unchanged_root_cache, &populated)),
+        canonical(&walk)
+    );
+    let candidate = &walk.candidates[0];
+    assert_eq!(candidate.key.kind, ServerKind::SlangServer);
+    assert_eq!(candidate.key.root, root);
+    assert!(
+        candidate.source_file == root.join("rtl.v")
+            || candidate.source_file == root.join("header.vh"),
+        "{:?}",
+        candidate.source_file
+    );
+    for (name, _, confirmed) in files {
+        assert_eq!(
+            !servers_for_file(&root.join(name), &populated).is_empty(),
+            confirmed,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn scoped_applicability_walk_keeps_rust_workspace_inside_session_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    let sibling = temp.path().join("sibling-checkout");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::create_dir_all(sibling.join("src")).unwrap();
+    std::fs::write(
+        sibling.join("Cargo.toml"),
+        "[package]\nname = \"sibling\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let file = sibling.join("src/lib.rs");
+    std::fs::write(&file, "pub fn sibling() {}\n").unwrap();
+    let scope = Some(std::slice::from_ref(&file));
+
+    let external = walk_applicable_area(&project, scope, &config(&project), None).unwrap();
+    assert!(external.candidates.is_empty());
+
+    let local = walk_applicable_area(&sibling, scope, &config(&sibling), None).unwrap();
+    assert_eq!(local.candidates.len(), 1);
+    assert_eq!(local.candidates[0].key.kind, ServerKind::Rust);
+    assert_eq!(
+        local.candidates[0].key.root,
+        crate::path_identity::canonicalize_normalized(&sibling)
+    );
+}
+
 #[test]
 fn applicability_walk_plain_files_have_no_per_file_realpath() {
     let temp = tempfile::tempdir().unwrap();
@@ -639,8 +750,9 @@ fn capture_applicability_walk_miss<T>(root: &Path, run: impl FnOnce() -> T) -> (
 }
 
 #[test]
-fn applicability_walk_reuses_snapshot_when_checkout_storage_is_prepared() {
-    let fixture = WatcherWalkFixture::new();
+fn applicability_walk_reuses_snapshot_when_effective_grammar_storage_is_unchanged() {
+    let mut fixture = WatcherWalkFixture::new();
+    fixture.config.cache_dir = Some(fixture.root.join("cache"));
     let before = fixture.walk();
 
     let mut prepared = fixture.config.clone();

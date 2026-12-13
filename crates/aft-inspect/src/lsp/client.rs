@@ -1407,6 +1407,12 @@ impl LspClient {
             }
             command.env(key, value);
         }
+        if kind.pyright_diagnostic_source().is_some() {
+            // Pyright gives its internal checker failure no diagnostic code.
+            // Its localizer reads this before the system locale, so the error
+            // can be distinguished from an ordinary source diagnostic.
+            command.env("VSCODE_NLS_CONFIG", r#"{"locale":"en"}"#);
+        }
         #[cfg(not(windows))]
         let mut command = command.build();
         #[cfg(not(windows))]

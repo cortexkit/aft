@@ -239,8 +239,13 @@ fn configured_context_with_diagnostics_timeout_and_callgraph(
     ctx
 }
 
+#[path = "inspect_command_test/external_diagnostics.rs"]
+mod external_diagnostics;
 #[path = "inspect_command_test/phase_timings.rs"]
 mod phase_timings;
+#[path = "inspect_command_test/python_content.rs"]
+mod python_content;
+use python_content::python_progress_fixture;
 
 fn inspect_tool_call(ctx: &AppContext, payload: Value) -> Value {
     serde_json::to_value(handle_inspect_tool_call(&request(payload), ctx))
@@ -2705,10 +2710,6 @@ fn scoped_kotlin_inspect_certifies_unversioned_pushes_after_open_and_edit() {
     );
 }
 
-fn python_progress_fixture(mode: Option<&str>) -> (tempfile::TempDir, AppContext) {
-    python_progress_fixture_with_timeout(mode, 3000)
-}
-
 fn dynamic_python_pull_fixture() -> (tempfile::TempDir, AppContext, PathBuf) {
     let (dir, ctx) = python_progress_fixture(None);
     let log = dir.path().join(".aft-test-storage/python-pull.log");
@@ -3122,27 +3123,9 @@ fn python_dynamic_pull_unregistration_prevents_new_requests() {
     assert!(!events.contains("pull registered=false"), "{events}");
 }
 
-fn python_progress_fixture_with_timeout(
-    mode: Option<&str>,
-    timeout_ms: u64,
-) -> (tempfile::TempDir, AppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(dir.path()).unwrap();
-    std::fs::write(
-        root.join("pyproject.toml"),
-        "[project]\nname = 'progress-fixture'\nversion = '0.1.0'\n",
-    )
-    .unwrap();
-    std::fs::write(root.join("broken.py"), "value: int = 'wrong'\n").unwrap();
-    let ctx = configured_context_with_diagnostics_timeout(&root, timeout_ms);
-    ctx.lsp()
-        .override_binary(ServerKind::Python, fake_server_path());
-    if let Some(mode) = mode {
-        ctx.lsp()
-            .set_extra_env("AFT_FAKE_LSP_ANALYSIS_PROGRESS", mode);
-    }
-    (dir, ctx)
-}
+#[path = "inspect_command_test/python_diagnostics.rs"]
+mod python_diagnostics;
+use python_diagnostics::python_progress_fixture_with_timeout;
 
 #[test]
 fn scoped_python_progress_waits_past_startup_empty_publication() {
@@ -4172,50 +4155,6 @@ fn external_error(file: &Path) -> StoredDiagnostic {
         message: "not assignable to number".into(),
         code: Some("2322".into()),
         source: Some("typescript".into()),
-    }
-}
-
-#[test]
-fn scoped_diagnostics_external_directory_without_workspace_marker_counts_unchecked_files() {
-    let (_temp, root) = fixture_project();
-    let (_external, external_root) = fixture_project();
-    let files = [
-        write_file(&external_root, "first.ts", "export const first = 1;\n"),
-        write_file(&external_root, "second.ts", "export const second = 2;\n"),
-    ];
-    let ctx = configured_context(&root);
-    let response = inspect_outside(
-        &ctx,
-        json!({
-            "id": "inspect-outside-rootless-directory",
-            "command": "inspect",
-            "sections": ["diagnostics"],
-            "scope": external_root,
-            "topK": 20,
-        }),
-    );
-    assert_eq!(response["success"], true, "{response:#}");
-    assert_eq!(response["scope_files"], 2, "{response:#}");
-    assert_eq!(response["complete"], false, "{response:#}");
-    assert!(
-        response["summary"]["diagnostics"]["errors"].is_null(),
-        "{response:#}"
-    );
-    for file in files {
-        let file = crate::helpers::canonicalize_like_product(&file);
-        assert!(
-            response["gaps"].as_array().unwrap().iter().any(|gap| {
-                gap["kind"] == "uncovered_file"
-                    && gap["file"] == diagnostic_path(&file)
-                    && gap["reason"]
-                        .as_str()
-                        .is_some_and(|reason| reason.contains("outside_project_root_unverified"))
-                    && gap["cause"]["reason"]
-                        .as_str()
-                        .is_some_and(|reason| reason.contains("no workspace root marker found"))
-            }),
-            "{response:#}"
-        );
     }
 }
 

@@ -169,6 +169,7 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
             destinations.push(owned);
         }
 
+        // Include existing paths even when empty, but not missing move destinations.
         let mut display_baselines = Vec::<(String, Vec<u8>)>::new();
         let inputs = resolved
             .iter()

@@ -297,6 +297,13 @@ describe("OMP tiers for patch targets", () => {
     expect(tier("[src/a.ts#CAFE]\nREM\n[~/notes.md#BEEF]\nCUT 2\n")).toBe("exec");
   });
 
+  test("extracts complete Hashline paths with hashes before the tag", () => {
+    expect(hashlinePatchPaths("[имя #1 file.txt#CAFE]\nPUT 1:\n+x\n[a#1234#BEEF]\nREM\n")).toEqual([
+      "имя #1 file.txt",
+      "a#1234",
+    ]);
+  });
+
   test("an unparseable patch is exec", () => {
     const tier = hashlineEdit();
     expect(tier("")).toBe("exec");

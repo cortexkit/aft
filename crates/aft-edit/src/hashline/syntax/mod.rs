@@ -644,7 +644,8 @@ pub fn parse_section_header(line: &str) -> Result<SectionHeader, HashlineRejecti
         ));
     }
     let inner = &trimmed[1..trimmed.len() - 1];
-    let Some((path, tag)) = inner.split_once('#') else {
+    // Tagged reads render the path verbatim, so only the last '#' starts the tag.
+    let Some((path, tag)) = inner.rsplit_once('#') else {
         return Err(HashlineRejection::missing_tag(
             "section header is missing its #TAG handle",
         ));
@@ -654,9 +655,9 @@ pub fn parse_section_header(line: &str) -> Result<SectionHeader, HashlineRejecti
             "section header must name a path before #TAG",
         ));
     }
-    if path.contains('#') || path.contains(['\r', '\n']) {
+    if path.contains(['\r', '\n']) {
         return Err(HashlineRejection::parse(
-            "section paths cannot contain #, carriage return, or newline",
+            "section paths cannot contain carriage return or newline",
         ));
     }
     SectionHeader::new(path, tag)
@@ -1389,7 +1390,12 @@ mod tests {
         assert_eq!(missing.code, HashlineRejectionCode::MissingTag);
         assert_eq!(missing.stage, RejectionStage::Header);
 
-        for header in ["[src/lib.rs#]", "[src/lib.rs#abc]", "[src/lib.rs#ABCDE]"] {
+        for header in [
+            "[src/lib.rs#]",
+            "[src/lib.rs#abc]",
+            "[src/lib.rs#ABCDE]",
+            "[file#s.txt]",
+        ] {
             let malformed = parse_section_header(header).expect_err("malformed tag");
             assert_eq!(malformed.code, HashlineRejectionCode::MalformedTag);
             assert_eq!(malformed.stage, RejectionStage::Header);
@@ -1400,6 +1406,14 @@ mod tests {
                 .tag,
             "CAFE"
         );
+    }
+
+    #[test]
+    fn headers_reject_line_breaks_in_paths() {
+        for header in ["[file\rs.txt#abcd]", "[file\ns.txt#abcd]"] {
+            let rejection = parse_section_header(header).expect_err("line break in path");
+            assert_eq!(rejection.code, HashlineRejectionCode::ParseError);
+        }
     }
 
     #[test]
