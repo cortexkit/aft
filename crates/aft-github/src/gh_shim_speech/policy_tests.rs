@@ -715,6 +715,43 @@ fn provisioned_head_run_rerun_names_the_audited_operator_bypass() {
 const UNDECLARED_POLICY_REFUSAL: &str = "gh-shim: gh_shim_seam_refusal: task_gh_policy_denied: this GitHub command is not declared in the signed manifest (not_governed); ask the operator to update the manifest and start the command again.";
 
 #[test]
+fn captured_head_policy_delegates_local_text_without_a_read_probe() {
+    let _lock = crate::test_env::process_env_lock();
+    let manifest: Manifest =
+        serde_json::from_str(include_str!("../../fixtures/gh_shim/v10-manifest.json")).unwrap();
+    let _fixture = RunWithFixture::new(&manifest);
+    let _provisioned = Env::set(
+        crate::gh_shim_speech::start_view::PROVISIONED_ENV,
+        Some(OsStr::new("1")),
+    );
+    let commands = [
+        &["version"][..],
+        &["--version"][..],
+        &["help"][..],
+        &["help", "issue"][..],
+        &["completion"][..],
+        &["completion", "zsh"][..],
+    ];
+    let actual = commands.map(|raw| {
+        let args = raw.iter().map(OsString::from).collect::<Vec<_>>();
+        let probed = std::cell::Cell::new(false);
+        let exit = run_with(
+            &args,
+            |native_args| {
+                assert_eq!(native_args, args);
+                73
+            },
+            |_, _, _, _| {
+                probed.set(true);
+                Ok(None)
+            },
+        );
+        (raw, exit, probed.get())
+    });
+    assert_eq!(actual, commands.map(|raw| (raw, 73, false)));
+}
+
+#[test]
 fn captured_policy_undeclared_command_does_not_claim_to_be_a_write() {
     let _lock = crate::test_env::process_env_lock();
     let manifest: Manifest =
