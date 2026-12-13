@@ -546,3 +546,35 @@ fn project_control_rollback_reports_external_target_but_restores_local_controls(
         "baseline"
     );
 }
+
+#[test]
+fn project_control_rollback_quarantines_git_init_in_an_approved_root() {
+    let mut f = Fixture::new();
+    let approved = f._temp.path().join("approved");
+    fs::create_dir(&approved).unwrap();
+    f.extra_write_roots.push(approved.clone());
+
+    let id = f.start(
+        "set -e; git -C ../approved init --quiet --template=; mkdir ../approved/.git/hooks; printf fixture > ../approved/.git/hooks/pre-commit; printf keep > ../approved/ordinary",
+        SandboxMode::Standard,
+        false,
+        Duration::from_secs(10),
+    );
+    let done = f.wait(&id);
+    let git = approved.join(".git");
+    assert_eq!(done.info.status, BgTaskStatus::Completed, "{done:?}");
+    assert!(!git.exists(), "new .git was left in place: {done:?}");
+    assert_eq!(
+        done.output_preview.trim(),
+        format!("{UNDO_LINE} {}.", git.display())
+    );
+    assert_eq!(fs::read(approved.join("ordinary")).unwrap(), b"keep");
+    let quarantine = f.storage.join("project-control-quarantine");
+    let saved = fs::read_dir(quarantine).unwrap().next().unwrap().unwrap();
+    assert!(saved.path().join(".git/HEAD").is_file());
+    assert!(saved.path().join(".git/config").is_file());
+    assert_eq!(
+        fs::read(saved.path().join(".git/hooks/pre-commit")).unwrap(),
+        b"fixture"
+    );
+}
