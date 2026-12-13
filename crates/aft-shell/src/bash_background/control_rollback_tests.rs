@@ -284,7 +284,7 @@ fn project_control_rollback_refuses_incomplete_census_and_later_edit() {
     let capture = f.capture();
     fs::write(f.project.join(".mcp.json"), "no validated baseline").unwrap();
     assert_eq!(
-        capture.finish(true).unwrap(),
+        capture.finish(true, Some(&f.storage)).unwrap(),
         format!("{UNRESTORED_LINE} {}.", f.project.display())
     );
     assert_eq!(
@@ -303,7 +303,7 @@ fn project_control_rollback_restores_an_intermediate_link() {
     let capture = f.capture();
     fs::rename(&alias, f.project.join("moved.json")).unwrap();
     assert_eq!(
-        capture.finish(true).unwrap(),
+        capture.finish(true, Some(&f.storage)).unwrap(),
         format!("{UNDO_LINE} alias.json.")
     );
     assert_eq!(
@@ -326,7 +326,7 @@ fn project_control_rollback_tracks_links_above_the_listed_control() {
     fs::write(f.project.join("controls/settings.json"), "changed").unwrap();
     fs::write(f.project.join("controls/ordinary"), "keep").unwrap();
     assert_eq!(
-        capture.finish(true).unwrap(),
+        capture.finish(true, Some(&f.storage)).unwrap(),
         format!("{UNDO_LINE} alias, controls/settings.json.")
     );
     assert_eq!(
@@ -531,7 +531,7 @@ fn project_control_rollback_reports_external_target_but_restores_local_controls(
     fs::write(sibling.join("target.json"), "changed").unwrap();
     fs::write(f.project.join(".mcp.json"), "changed").unwrap();
     assert_eq!(
-        capture.finish(true).unwrap(),
+        capture.finish(true, Some(&f.storage)).unwrap(),
         format!(
             "{UNDO_LINE} .mcp.json.\n{UNRESTORED_LINE} {}.",
             sibling.join("target.json").display()
@@ -555,7 +555,7 @@ fn project_control_rollback_quarantines_git_init_in_an_approved_root() {
     f.extra_write_roots.push(approved.clone());
 
     let id = f.start(
-        "set -e; git -C ../approved init --quiet --template=; mkdir ../approved/.git/hooks; printf fixture > ../approved/.git/hooks/pre-commit; printf keep > ../approved/ordinary",
+        "set -e; git -C ../approved init --quiet --template=; mkdir -p ../approved/.git/hooks; printf fixture > ../approved/.git/hooks/pre-commit; printf keep > ../approved/ordinary",
         SandboxMode::Standard,
         false,
         Duration::from_secs(10),
@@ -569,12 +569,71 @@ fn project_control_rollback_quarantines_git_init_in_an_approved_root() {
         format!("{UNDO_LINE} {}.", git.display())
     );
     assert_eq!(fs::read(approved.join("ordinary")).unwrap(), b"keep");
-    let quarantine = f.storage.join("project-control-quarantine");
-    let saved = fs::read_dir(quarantine).unwrap().next().unwrap().unwrap();
-    assert!(saved.path().join(".git/HEAD").is_file());
-    assert!(saved.path().join(".git/config").is_file());
+    let saved = quarantined_entry(&f, ".git");
+    assert!(saved.join("HEAD").is_file());
+    assert!(saved.join("config").is_file());
     assert_eq!(
-        fs::read(saved.path().join(".git/hooks/pre-commit")).unwrap(),
+        fs::read(saved.join("hooks/pre-commit")).unwrap(),
         b"fixture"
+    );
+}
+
+fn quarantined_entry(f: &Fixture, original: &str) -> PathBuf {
+    let mut entries = fs::read_dir(f.storage.join("project-control-quarantine")).unwrap();
+    let entry = entries.next().unwrap().unwrap();
+    assert!(entry.file_name().to_str().unwrap().starts_with(original));
+    assert!(entries.next().is_none());
+    entry.path()
+}
+
+#[test]
+fn project_control_rollback_replay_preserves_existing_git_and_quarantines_new_hooks() {
+    let mut f = Fixture::new();
+    f.registry.leave_tasks_unwatched_for_test();
+    let approved = f._temp.path().join("approved");
+    let git = approved.join(".git");
+    fs::create_dir_all(&git).unwrap();
+    fs::write(git.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+    fs::write(git.join("config"), b"baseline").unwrap();
+    let before = fs::metadata(&git).unwrap();
+    f.extra_write_roots.push(approved);
+
+    let id = f.start(
+        "set -e; printf changed > ../approved/.git/config; mkdir ../approved/.git/hooks; printf fixture > ../approved/.git/hooks/pre-commit",
+        SandboxMode::Strict,
+        true,
+        Duration::from_secs(30),
+    );
+    let paths = task_paths(&f, &id);
+    until(|| super::super::persistence::read_exit_marker(&paths).unwrap());
+    drop(std::mem::take(&mut f.registry));
+    f.registry
+        .replay_live_task_for_test(&f.storage, SESSION, &id);
+    let completion = f
+        .registry
+        .pending_completions_for_session(SESSION)
+        .into_iter()
+        .find(|completion| completion.task_id == id)
+        .unwrap();
+
+    let after = fs::metadata(&git).unwrap();
+    assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+    assert_eq!(
+        fs::read(git.join("HEAD")).unwrap(),
+        b"ref: refs/heads/main\n"
+    );
+    assert_eq!(fs::read(git.join("config")).unwrap(), b"changed");
+    assert!(!git.join("hooks").exists());
+    assert_eq!(
+        fs::read(quarantined_entry(&f, "hooks").join("pre-commit")).unwrap(),
+        b"fixture"
+    );
+    assert_eq!(
+        completion.output_preview.trim(),
+        format!(
+            "{UNDO_LINE} {}.\n{UNRESTORED_LINE} {}.",
+            git.join("hooks").display(),
+            git.join("config").display()
+        )
     );
 }
