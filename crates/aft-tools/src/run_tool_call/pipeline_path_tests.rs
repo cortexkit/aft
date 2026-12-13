@@ -36,11 +36,58 @@ fn call(root: &Path, name: &str, args: Value) -> ToolCallResult {
         "write" => crate::commands::write::handle_write(&req, ctx),
         "batch" => crate::commands::batch::handle_batch(&req, ctx),
         "grep" => crate::commands::grep::handle_grep(&req, ctx),
+        "ast_replace" => crate::commands::ast_replace::handle_ast_replace(&req, ctx),
+        "callers" => Response::success(req.id, json!({"callers": [], "total_callers": 0})),
         other => panic!("unexpected command: {other}"),
     };
     let ToolCallOutcome::Unary(result) =
         run_tool_call(name, args, &format, &tool_ctx, &ctx, &dispatch, None, None);
     result
+}
+
+#[test]
+fn padded_reply_key_uses_callgraph_callers_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let result = call(
+        dir.path(),
+        "callgraph",
+        json!({"op ": "callers", "path": "main.rs", "symbol": "main"}),
+    );
+    assert!(result.response.success, "{:?}", result.response);
+    assert_eq!(result.text, "0 callers");
+}
+
+#[test]
+fn padded_reply_key_renders_ast_replace_preview_diff() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let file = root.join("main.rs");
+    let original = "fn main() {}\n";
+    fs::write(&file, original).unwrap();
+    let result = call(
+        &root,
+        "ast_replace",
+        json!({
+            "pattern": "fn main() {}",
+            "rewrite": "fn main() { let changed = 1; }",
+            "lang": "rust",
+            "paths": ["main.rs"],
+            "dryRun ": true,
+        }),
+    );
+    assert!(result.response.success, "{:?}", result.response);
+    assert_eq!(result.response.data["dry_run"], true);
+    assert_eq!(fs::read_to_string(file).unwrap(), original);
+    assert!(
+        result.text.contains("[DRY RUN] Would replace 1"),
+        "{}",
+        result.text
+    );
+    assert!(
+        result.text.contains("+fn main() { let changed = 1; }"),
+        "{}",
+        result.text
+    );
 }
 
 #[test]
