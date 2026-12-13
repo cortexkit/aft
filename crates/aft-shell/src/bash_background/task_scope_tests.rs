@@ -383,7 +383,7 @@ fn task_scope_deadline_survives_durable_starting_checkpoint() {
             true,
         )
     });
-    let id = arrived_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    let id = arrived_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let _stop = StopOnDrop::new(id.clone());
     let layout = super::super::persistence::resolve_task(root.path(), "task-scope", &id).unwrap();
     let saved = read_task_at(&layout).unwrap();

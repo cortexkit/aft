@@ -155,7 +155,7 @@ async fn delivered_frame_limit_keeps_bash_status_and_capture_pointer() {
         send_reliable_writer_frame(&writer, &metrics, frame, "delivered frame test")
             .await
             .unwrap();
-        let reply = tokio::time::timeout(Duration::from_secs(30), read_frame(&mut daemon))
+        let reply = tokio::time::timeout(Duration::from_secs(10), read_frame(&mut daemon))
             .await
             .unwrap()
             .unwrap()

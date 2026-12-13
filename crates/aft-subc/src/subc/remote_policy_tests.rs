@@ -396,10 +396,10 @@ fn confine_lookup_never_waits_for_the_database_handle_slot_on_the_frame_loop() {
     let holder = std::thread::spawn(move || {
         app.with_database_slot_locked_for_test(|| {
             ready_tx.send(()).unwrap();
-            let _ = release_rx.recv_timeout(Duration::from_secs(60));
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
         });
     });
-    ready_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let started = Instant::now();
     let answer = confinement_from_memory(&ctx, &route);
     let elapsed = started.elapsed();
@@ -421,7 +421,7 @@ fn confine_lookup_never_waits_for_the_database_handle_slot_on_the_frame_loop() {
     assert_eq!(answer, None);
     assert_eq!(before_release, Err(mpsc::RecvTimeoutError::Timeout));
     assert_eq!(
-        answer_rx.recv_timeout(Duration::from_secs(30)).unwrap(),
+        answer_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
         Ok(false)
     );
     assert_eq!(ctx.policy_confinement_reads_for_test(), 1);
@@ -480,10 +480,10 @@ async fn unconfined_call_keeps_policy_answer_when_database_slot_becomes_busy() {
     let holder = std::thread::spawn(move || {
         app.with_database_slot_locked_for_test(|| {
             held_tx.send(()).unwrap();
-            let _ = release_rx.recv_timeout(Duration::from_secs(60));
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
         });
     });
-    held_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let started = Instant::now();
     assert_eq!(confinement_from_memory(&ctx, &route), None);
     let admitted = admit_confined_on_frame_loop(&ctx, &route, "bash", decoded.confinement.as_ref());
@@ -541,10 +541,10 @@ async fn uncached_calls_wait_for_busy_database_slot_and_keep_saved_confinement()
         let holder = std::thread::spawn(move || {
             app.with_database_slot_locked_for_test(|| {
                 held_tx.send(()).unwrap();
-                let _ = release_rx.recv_timeout(Duration::from_secs(60));
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
             });
         });
-        held_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let mut waits = DatabaseWaits::default();
         let started = Instant::now();
         assert!(waits
@@ -558,7 +558,7 @@ async fn uncached_calls_wait_for_busy_database_slot_and_keep_saved_confinement()
         );
         release_tx.send(()).unwrap();
         holder.join().unwrap();
-        let decoded = tokio::time::timeout(Duration::from_secs(30), waits.next())
+        let decoded = tokio::time::timeout(Duration::from_secs(5), waits.next())
             .await
             .unwrap();
         assert_eq!(
@@ -634,10 +634,10 @@ async fn policy_read_wait_budget_exhaustion_fails_closed() {
     let holder = std::thread::spawn(move || {
         app.with_database_slot_locked_for_test(|| {
             held_tx.send(()).unwrap();
-            let _ = release_rx.recv_timeout(Duration::from_secs(60));
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
         });
     });
-    held_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let mut frame = admission_frame();
     // An already-expired budget avoids a ten-second sleep in this regression.
     frame.phase_trace = super::super::PhaseTrace::new(Instant::now() - Duration::from_secs(11));

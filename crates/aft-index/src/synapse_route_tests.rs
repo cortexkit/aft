@@ -12,7 +12,7 @@ fn catalog_state_gates_synapse_embedding_and_rerank_routes() {
         let models = rerank.call(
             MODELS_LIST_OPERATION,
             json!({}),
-            Instant::now() + Duration::from_secs(30),
+            Instant::now() + Duration::from_secs(5),
         );
         if expected_opens == 0 {
             assert!(matches!(
@@ -591,7 +591,7 @@ fn synapse_rerank_request_errors_and_timeouts_keep_the_route() {
         .call(
             "rerank.score",
             json!({"text":"module-error"}),
-            Instant::now() + Duration::from_secs(30),
+            Instant::now() + Duration::from_secs(1),
         )
         .unwrap_err();
     assert!(error.to_string().contains("test_refused: request rejected"));
@@ -599,7 +599,7 @@ fn synapse_rerank_request_errors_and_timeouts_keep_the_route() {
         .call(
             "rerank.score",
             json!({"text":"malformed"}),
-            Instant::now() + Duration::from_secs(30),
+            Instant::now() + Duration::from_secs(1),
         )
         .unwrap_err();
     assert!(matches!(error, SynapseEmbeddingError::InvalidEnvelope(_)));
@@ -607,7 +607,7 @@ fn synapse_rerank_request_errors_and_timeouts_keep_the_route() {
         .call(
             "rerank.score",
             json!({"text":"application-error"}),
-            Instant::now() + Duration::from_secs(30),
+            Instant::now() + Duration::from_secs(1),
         )
         .unwrap();
     assert_eq!(reply["error"]["code"], "test_rejected");
@@ -615,7 +615,7 @@ fn synapse_rerank_request_errors_and_timeouts_keep_the_route() {
         .call(
             "rerank.score",
             json!({"text":"healthy"}),
-            Instant::now() + Duration::from_secs(30),
+            Instant::now() + Duration::from_secs(1),
         )
         .unwrap();
     let current = transport
@@ -694,7 +694,7 @@ fn synapse_rerankers_across_roots_share_one_connection_and_route() {
             .call(
                 "rerank.score",
                 json!({"text":"healthy"}),
-                Instant::now() + Duration::from_secs(30),
+                Instant::now() + Duration::from_secs(5),
             )
             .unwrap();
     }

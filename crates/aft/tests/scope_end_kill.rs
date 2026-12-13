@@ -1134,7 +1134,7 @@ async fn nondefinitive_answers_retry_without_killing_and_detached_result_is_once
         "running"
     );
     std::fs::write(root.join("project/release"), "release").unwrap();
-    let until = tokio::time::Instant::now() + Duration::from_secs(15);
+    let until = tokio::time::Instant::now() + Duration::from_secs(8);
     let page = loop {
         let page = body(
             &daemon

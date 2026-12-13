@@ -15394,7 +15394,7 @@ public class Greeter {
                     &[RerankDoc {
                         text: "sample result",
                     }],
-                    Instant::now() + Duration::from_secs(30),
+                    Instant::now() + Duration::from_secs(5),
                 )
                 .unwrap();
             provider.join().unwrap();

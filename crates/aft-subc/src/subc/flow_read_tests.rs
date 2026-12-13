@@ -1519,7 +1519,7 @@ async fn flow_read_refuses_after_bound_when_parent_never_registers() {
     let started = Instant::now();
     let mut output = start_live_read(&executor, &parent, child, Duration::from_secs(10)).await;
     ctx.finish_database_runtime_error("database cannot open".into(), false);
-    let answer = tokio::time::timeout(Duration::from_secs(30), output.recv())
+    let answer = tokio::time::timeout(Duration::from_secs(5), output.recv())
         .await
         .expect("a failed parent database is refused without waiting out the bound")
         .unwrap();
@@ -1553,7 +1553,7 @@ async fn flow_read_policy_lock_held_past_limit_replies_once_with_timeout() {
     let read_limit = Duration::from_millis(400);
     let started = Instant::now();
     let mut output = start_live_read(&executor, &parent, child, read_limit).await;
-    let answer = tokio::time::timeout(Duration::from_secs(30), output.recv())
+    let answer = tokio::time::timeout(Duration::from_secs(5), output.recv())
         .await
         .expect("the read answers while aft.db is still held")
         .unwrap();

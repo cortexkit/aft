@@ -273,7 +273,7 @@ fn bash_background_terminal_temp_cleanup_does_not_block_watchdog_timeouts() {
         .unwrap()
         .insert(task.task_id.clone(), task.clone());
     registry.start_watchdog();
-    entered.recv_timeout(Duration::from_secs(30)).unwrap();
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
 
     let other = BgTaskRegistry::default();
     let other_dir = tempfile::tempdir().unwrap();
@@ -294,7 +294,7 @@ fn bash_background_terminal_temp_cleanup_does_not_block_watchdog_timeouts() {
         )
         .unwrap();
     let other_task = other.task(&id).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(3);
     while !other_task.is_terminal() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }

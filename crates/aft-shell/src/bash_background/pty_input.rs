@@ -638,9 +638,7 @@ mod tests {
             "input the caller reported unsent was sent anyway ({sent_input} bytes)"
         );
 
-        let after = input.write(b"after", Instant::now() + Duration::from_secs(30), &|| {
-            false
-        });
+        let after = input.write(b"after", Instant::now() + Duration::from_secs(5), &|| false);
         assert_eq!(after, Ok(()));
         assert!(program.received().ends_with(b"after"));
     }
@@ -654,7 +652,7 @@ mod tests {
         std::thread::spawn(move || {
             let _ = done.send(writing.write(
                 &[b'x'; 4096],
-                Instant::now() + Duration::from_secs(30),
+                Instant::now() + Duration::from_secs(10),
                 &|| false,
             ));
         });

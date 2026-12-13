@@ -673,7 +673,7 @@ async fn frozen_lsp_edit_releases_writer_before_route_bind_deadline() {
         "edit",
         Box::new(move |ctx| crate::commands::edit_match::handle_edit_match(&request, ctx)),
     );
-    let write_deadline = Instant::now() + Duration::from_secs(15);
+    let write_deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let edit_in_flight = edit.is_empty();
         if frozen_lsp_edit_write_is_visible(
@@ -1019,7 +1019,7 @@ fn post_edit_diagnostics_budget_includes_manager_contention() {
         );
         tx.send(result).unwrap();
     });
-    let bounded = rx.recv_timeout(Duration::from_secs(30));
+    let bounded = rx.recv_timeout(Duration::from_secs(1));
     drop(guard);
     worker.join().unwrap();
     let outcome = bounded.expect("LSP manager contention escaped the diagnostics budget");

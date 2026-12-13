@@ -1010,7 +1010,7 @@ fn memory_limit_quick_piped_success_keeps_exit_zero() {
             None,
         )
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(6);
     loop {
         let snapshot = registry
             .status(&id, "quick-success", None, None, 4096)
@@ -1070,7 +1070,7 @@ fn memory_limit_fast_successful_pty_keeps_exit_zero() {
         )
         .unwrap();
     let task = registry.task_for_test(&id).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(6);
     loop {
         let exited = task.lock_state().is_ok_and(|state| {
             matches!(&state.runtime,

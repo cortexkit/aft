@@ -1650,7 +1650,7 @@ fn finalize_releases_task_state_while_aft_db_mutex_is_held() {
     };
 
     // The JSON write lands before the database write is attempted.
-    let json_by = Instant::now() + Duration::from_secs(15);
+    let json_by = Instant::now() + Duration::from_secs(10);
     while !read_task(&task.paths.json)
         .map(|metadata| metadata.status.is_terminal())
         .unwrap_or(false)
@@ -1661,7 +1661,7 @@ fn finalize_releases_task_state_while_aft_db_mutex_is_held() {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
-    let state_by = Instant::now() + Duration::from_secs(15);
+    let state_by = Instant::now() + Duration::from_millis(1_000);
     let status = loop {
         if let Ok(state) = task.state.try_lock() {
             break state.metadata.status.clone();
@@ -2178,7 +2178,7 @@ fn status_settled_waits_out_an_in_flight_kill_and_only_then() {
     let killer_task_id = task_id.clone();
     let killer = std::thread::spawn(move || killer_registry.kill(&killer_task_id, "session"));
     reached
-        .recv_timeout(Duration::from_secs(30))
+        .recv_timeout(Duration::from_secs(10))
         .expect("kill reached its signal step");
 
     let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -2193,7 +2193,7 @@ fn status_settled_waits_out_an_in_flight_kill_and_only_then() {
     let snapshot = match answered_early {
         Some(snapshot) => snapshot,
         None => done_rx
-            .recv_timeout(Duration::from_secs(30))
+            .recv_timeout(Duration::from_secs(10))
             .expect("status answered once the kill settled"),
     }
     .expect("task status");
@@ -2669,7 +2669,7 @@ fn assert_natural_exit_wins_timeout(publish_before_signal: bool) {
         let killer = std::thread::spawn(move || {
             killer_registry.kill_for_timeout(&killer_task_id, "session")
         });
-        reached.recv_timeout(Duration::from_secs(30)).unwrap();
+        reached.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(
             task.state.lock().unwrap().metadata.status,
             BgTaskStatus::Killing
@@ -2677,7 +2677,7 @@ fn assert_natural_exit_wins_timeout(publish_before_signal: bool) {
 
         // Let the real command exit before the paused kill delivers a signal.
         fs::write(&finish, "finish").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(10);
         while read_exit_marker(&task.paths).unwrap().is_none() {
             assert!(
                 Instant::now() < deadline,
@@ -2732,7 +2732,7 @@ fn timeout_kill_does_not_claim_a_preexisting_natural_exit() {
     let dir = tempfile::tempdir().unwrap();
     let task_id = spawn_unsandboxed_for_kill_test(&registry, dir.path(), QUICK_SUCCESS_COMMAND);
     let task = registry.task_for_test(&task_id).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(10);
     while read_exit_marker(&task.paths).unwrap().is_none() {
         assert!(
             Instant::now() < deadline,
@@ -2767,9 +2767,9 @@ fn timeout_kill_signals_before_waiting_for_database_mirror() {
     let killer_task_id = task_id.clone();
     let killer =
         std::thread::spawn(move || killer_registry.kill_for_timeout(&killer_task_id, "session"));
-    let reached_before_db_release = reached.recv_timeout(Duration::from_secs(30)).is_ok();
+    let reached_before_db_release = reached.recv_timeout(Duration::from_secs(10)).is_ok();
     release.send(()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(10);
     let mut terminated_before_db_release = false;
     if reached_before_db_release {
         while Instant::now() < deadline {
@@ -2790,7 +2790,7 @@ fn timeout_kill_signals_before_waiting_for_database_mirror() {
     });
     let status_before_db_release = if terminated_before_db_release {
         status_rx
-            .recv_timeout(Duration::from_secs(30))
+            .recv_timeout(Duration::from_secs(10))
             .ok()
             .flatten()
     } else {

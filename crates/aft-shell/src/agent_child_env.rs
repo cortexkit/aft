@@ -4742,7 +4742,7 @@ mod tests {
     fn dispatcher_sigkilled_hook_descendants_exit_within_deadline() {
         let mut fixture = DispatcherProcessFixture::new("#!/bin/sh\nexec sleep 600\n");
         let mut child = fixture.spawn(&managed_git_hook_contents("post-index-change"));
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(6);
         loop {
             if fixture
                 .remaining_processes()

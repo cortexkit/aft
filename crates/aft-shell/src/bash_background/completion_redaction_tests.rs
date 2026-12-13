@@ -888,7 +888,7 @@ fn bash_background_completion_redaction_preserves_pipeline_failure_warning() {
         let expected = warning.replace(&token, SECRET_PLACEHOLDER);
         let snapshot = registry.completion_snapshot_for_task(&task).unwrap();
         // Terminal state is visible before completion rendering and queueing.
-        let completion_deadline = Instant::now() + Duration::from_secs(15);
+        let completion_deadline = Instant::now() + Duration::from_secs(10);
         let queued = loop {
             let queued = registry.pending_completions_for_session("pipeline-redaction");
             if !queued.is_empty() {

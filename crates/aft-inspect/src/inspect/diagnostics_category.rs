@@ -2685,7 +2685,7 @@ mod payload_count_tests {
             &refresh,
             &[rust.clone(), ts.clone()],
             |key, path| saved.get(key).is_some_and(|check| check.covers(path)),
-            Instant::now() + std::time::Duration::from_secs(15),
+            Instant::now() + std::time::Duration::from_secs(8),
         );
         assert_eq!(
             ctx.lsp().diagnostic_epoch(&ts, &ts_file),
@@ -2802,7 +2802,7 @@ mod payload_count_tests {
         }
         let saved = LspManager::saved_rust_checks_unlocked(
             &fixture.lsp_manager(),
-            Instant::now() + Duration::from_secs(15),
+            Instant::now() + Duration::from_secs(10),
         );
         assert!(saved[&rust].covers(&file));
         let forwards = std::cell::Cell::new(0);
@@ -2835,7 +2835,7 @@ mod payload_count_tests {
             &[],
             std::slice::from_ref(&rust),
             &[],
-            Some(Instant::now() + Duration::from_secs(15)),
+            Some(Instant::now() + Duration::from_secs(10)),
             Vec::new(),
             false,
         ) else {
@@ -2859,7 +2859,7 @@ mod payload_count_tests {
             lsp.set_extra_env("AFT_FAKE_LSP_PULL", "1");
             lsp.set_extra_env("AFT_FAKE_LSP_DISABLE_PUSH", "1");
         }
-        let deadline = Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = Instant::now() + std::time::Duration::from_secs(8);
         crate::lsp::manager::start_servers_for_file_unlocked(|| ctx.lsp(), &file, &snapshot.config);
         loop {
             let mut lsp = ctx.lsp();

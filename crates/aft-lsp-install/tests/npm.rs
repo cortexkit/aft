@@ -605,7 +605,7 @@ async fn npm_deadline_terminates_tree_before_releasing_lock() {
         .unwrap()
         .is_none());
     fs::write(dir.join("release"), b"").unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(30), task)
+    let result = tokio::time::timeout(Duration::from_secs(7), task)
         .await
         .unwrap()
         .unwrap()

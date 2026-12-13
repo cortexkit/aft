@@ -3608,7 +3608,7 @@ mod deferred_semantic_search_tests {
             &deferred_ctx,
         ));
         deferred_started
-            .recv_timeout(Duration::from_secs(30))
+            .recv_timeout(Duration::from_secs(10))
             .expect("deferred query embedding starts");
         // The embedding server holds its reply until released below, so the
         // query embedding is provably still in flight while status runs. If

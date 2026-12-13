@@ -359,7 +359,7 @@ fn server_capacity_evicts_global_lru_without_spreading_a_project_limit_to_peers(
         .ensure_server_for_file(&files[2], &config)
         .is_empty());
     assert_eq!(first.lock().server_count(), 0);
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if !settled_lsp(&mut second.lock(), |manager| {
             manager.ensure_server_for_file(&files[2], &config)
@@ -2748,7 +2748,7 @@ fn dynamic_pull_survives_same_text_versioned_push_while_in_flight() {
         .open_document_for_servers(&file, std::slice::from_ref(&key))
         .unwrap();
     let pull = manager
-        .begin_document_pull(&key, &file, Instant::now() + Duration::from_secs(15))
+        .begin_document_pull(&key, &file, Instant::now() + Duration::from_secs(5))
         .unwrap();
     assert!(matches!(&pull.state, DocumentPullState::Registered(_)));
     let version = manager.documents[&key].version(&file).unwrap();
@@ -2802,7 +2802,7 @@ fn review_opus9_pulls_all_matching_dynamic_providers_with_their_own_result_ids()
         .unwrap();
     for _ in 0..2 {
         let pull = manager
-            .begin_document_pull(&key, &file, Instant::now() + Duration::from_secs(15))
+            .begin_document_pull(&key, &file, Instant::now() + Duration::from_secs(5))
             .unwrap();
         manager.finish_document_pull(pull);
         let entries = manager.diagnostics.entries_for_file(&file);
@@ -2826,7 +2826,7 @@ fn review_opus9_pulls_all_matching_dynamic_providers_with_their_own_result_ids()
     );
     std::fs::write(key.root.join("fail-lint"), "").unwrap();
     let pull = manager
-        .begin_document_pull(&key, &file, Instant::now() + Duration::from_secs(15))
+        .begin_document_pull(&key, &file, Instant::now() + Duration::from_secs(5))
         .unwrap();
     assert!(matches!(
         manager.finish_document_pull(pull),

@@ -245,11 +245,11 @@ async fn program_reply_window_hands_off_running_output_to_one_late_result() {
         run.session.clone(),
     );
     // Close the reply window only after startup has reached the running wait.
-    tokio::time::timeout(Duration::from_secs(30), window.armed())
+    tokio::time::timeout(Duration::from_secs(10), window.armed())
         .await
         .expect("the running command arms the reply deadline");
     window.expire();
-    let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
+    let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
         .await
         .unwrap()
         .unwrap();

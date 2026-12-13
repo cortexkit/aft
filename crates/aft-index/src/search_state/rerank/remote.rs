@@ -287,7 +287,7 @@ pub(crate) mod tests {
                     .score(
                         "q",
                         &[RerankDoc { text: "a" }],
-                        Instant::now() + Duration::from_secs(30)
+                        Instant::now() + Duration::from_secs(5)
                     )
                     .unwrap(),
                 vec![0.6]
@@ -385,7 +385,7 @@ pub(crate) mod tests {
                     .score(
                         "q",
                         &[RerankDoc { text: "a" }],
-                        Instant::now() + Duration::from_secs(30)
+                        Instant::now() + Duration::from_secs(5)
                     )
                     .unwrap(),
                 vec![0.6]
@@ -409,7 +409,7 @@ pub(crate) mod tests {
             .score(
                 "query",
                 &[RerankDoc { text: "a" }, RerankDoc { text: "b" }],
-                Instant::now() + Duration::from_secs(30),
+                Instant::now() + Duration::from_secs(2),
             )
             .unwrap();
         assert_eq!(scores, vec![0.2, 0.8]);
@@ -435,7 +435,7 @@ pub(crate) mod tests {
                 .score(
                     "q",
                     &[RerankDoc { text: "a" }],
-                    Instant::now() + Duration::from_secs(30)
+                    Instant::now() + Duration::from_secs(2)
                 )
                 .unwrap(),
             vec![0.6]

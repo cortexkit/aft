@@ -1151,10 +1151,10 @@ mod tests {
             StopWitnesses::default(),
             move || {
                 let _ = entered.send(());
-                let _ = held.recv_timeout(Duration::from_secs(30));
+                let _ = held.recv_timeout(Duration::from_secs(10));
             },
         ));
-        tokio::time::timeout(Duration::from_secs(30), waiting)
+        tokio::time::timeout(Duration::from_secs(5), waiting)
             .await
             .unwrap()
             .unwrap();
@@ -1164,7 +1164,7 @@ mod tests {
         assert_eq!(read_task(&record).unwrap().status, BgTaskStatus::Running);
 
         release.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if read_task(&record).is_ok_and(|record| record.status == BgTaskStatus::Killed) {
                     break;

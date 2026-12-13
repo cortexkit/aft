@@ -5400,11 +5400,11 @@ mod guard_tests {
                 key.clone(),
                 waiter_tx,
                 None,
-                Instant::now() + Duration::from_secs(15),
+                Instant::now() + Duration::from_secs(5),
             )
             .expect("enqueue metrics scan");
 
-        let result_deadline = Instant::now() + Duration::from_secs(15);
+        let result_deadline = Instant::now() + Duration::from_secs(5);
         while manager.result_rx.is_empty() {
             assert!(
                 Instant::now() < result_deadline,
@@ -5872,7 +5872,7 @@ mod guard_tests {
                 let _observer = crate::fs_lock::observe_retry_sleeps_for_test(sleeps.clone());
                 manager.cache_for_paths(inspect_dir.clone(), root.clone())
             });
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(5);
             while sleeps.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(1));
             }

@@ -3181,7 +3181,7 @@ fn same_root_maintenance_tail_observes_a_queued_bind_and_lets_it_run() {
         }),
     );
     tail_started_rx
-        .recv_timeout(Duration::from_secs(30))
+        .recv_timeout(Duration::from_secs(5))
         .expect("tail starts");
 
     let submitted_at = Instant::now();
@@ -3361,7 +3361,7 @@ fn bind_needing_exclusive_use_is_rerun_after_a_polling_tail_steps_aside() {
             // If the bind is never admitted beside the tail, give up waiting
             // and poll anyway: the bind then runs only exclusively and the
             // assertions below report it instead of the test hanging.
-            let _ = shared_attempt_rx.recv_timeout(Duration::from_secs(30));
+            let _ = shared_attempt_rx.recv_timeout(Duration::from_secs(5));
             for step in 0..500 {
                 if current_actor_writer_waiting() {
                     return ok(format!("stepped-aside-after-{step}"));
@@ -3372,7 +3372,7 @@ fn bind_needing_exclusive_use_is_rerun_after_a_polling_tail_steps_aside() {
         }),
     );
     tail_started_rx
-        .recv_timeout(Duration::from_secs(30))
+        .recv_timeout(Duration::from_secs(5))
         .expect("tail starts");
 
     let runs = Arc::new(Mutex::new(Vec::<bool>::new()));
@@ -4245,7 +4245,7 @@ fn quiesced_root_past_grace_signals_running_maintenance_and_refuses_late_work() 
         "running".into(),
         Box::new(move |_| {
             started_tx.send(()).unwrap();
-            release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
             assert!(
                 current_job_cancelled(),
                 "running maintenance must observe quiesce"
@@ -4253,7 +4253,7 @@ fn quiesced_root_past_grace_signals_running_maintenance_and_refuses_late_work() 
             ok("running")
         }),
     );
-    started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     ctx.mark_subc_unbound();
     assert_eq!(executor.cancel_queued_root_maintenance(&root), 0);
     let late = executor.submit_maintenance_async(
@@ -4328,7 +4328,7 @@ fn quiesced_root_rebound_within_grace_preserves_running_maintenance() {
         "short-unbind".into(),
         Box::new(move |_| {
             started_tx.send(()).unwrap();
-            release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
             assert!(
                 !current_job_cancelled(),
                 "short rebind must preserve running maintenance"
@@ -4336,7 +4336,7 @@ fn quiesced_root_rebound_within_grace_preserves_running_maintenance() {
             ok("short-unbind")
         }),
     );
-    started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     ctx.mark_subc_unbound();
     executor.cancel_queued_root_maintenance(&root);
     ctx.mark_subc_bound();

@@ -138,7 +138,7 @@ async fn stop_session_repeats_are_bounded_by_daemon_tool_route_credit() {
         socket
     };
     async fn receive(socket: &mut TcpStream) -> Frame {
-        tokio::time::timeout(Duration::from_secs(30), read_frame(socket))
+        tokio::time::timeout(Duration::from_secs(5), read_frame(socket))
             .await
             .expect("daemon delivered the expected frame")
             .unwrap()

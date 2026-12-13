@@ -285,7 +285,7 @@ mod tests {
         // A killed child can stay visible for a while on a loaded runner
         // (macOS reports it exiting before it becomes a zombie). The child
         // sleeps 30 s, so a kill that never reached it still fails here.
-        let stopped = wait_for_process_stop(child_pid, Instant::now() + Duration::from_secs(15));
+        let stopped = wait_for_process_stop(child_pid, Instant::now() + Duration::from_secs(10));
         if stopped {
             child_cleanup.0 = None;
         }

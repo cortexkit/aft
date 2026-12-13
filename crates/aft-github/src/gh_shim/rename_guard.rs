@@ -523,7 +523,7 @@ mod tests {
         let result = read_gh(
             Path::new("/bin/sh"),
             &["-c".into(), "printf 123456789".into()],
-            Instant::now() + Duration::from_secs(15),
+            Instant::now() + Duration::from_secs(2),
             8,
         );
         assert!(result.unwrap_err().contains("capture limit"));
@@ -588,7 +588,7 @@ mod tests {
         // FIFO EOF observes closure of the grandchild's write end, even while it
         // remains a zombie. This liveness observation is independent of reaping
         // and PID reuse.
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             match lifetime.read(&mut [0]) {
                 Ok(0) => break,

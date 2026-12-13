@@ -82,7 +82,7 @@ async fn audit_expiry_revocation_at_send() {
         );
         (reply, client)
     });
-    tokio::time::timeout(Duration::from_secs(30), server.handshake_seen.notified())
+    tokio::time::timeout(Duration::from_secs(5), server.handshake_seen.notified())
         .await
         .unwrap();
     assert_eq!(

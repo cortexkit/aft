@@ -5122,7 +5122,7 @@ mod tests {
                     &path,
                     1,
                     &counters,
-                    Instant::now() + Duration::from_secs(15),
+                    Instant::now() + Duration::from_secs(10),
                     || {
                         run_bounded_exclusion_planner(
                             Duration::from_secs(2),
@@ -5655,7 +5655,7 @@ mod tests {
             });
             started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             let result = result_rx
-                .recv_timeout(Duration::from_secs(30))
+                .recv_timeout(Duration::from_secs(2))
                 .expect("planner must return while directory I/O is still blocked");
             assert_eq!(result, Err(ExclusionPlanUnavailable::IoDeadline));
             caller.join().unwrap();

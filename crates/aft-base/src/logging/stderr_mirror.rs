@@ -235,7 +235,7 @@ mod tests {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             if let Some((entered, release)) = self.write_gate.take() {
                 entered.send(()).unwrap();
-                let _ = release.recv_timeout(Duration::from_secs(60));
+                let _ = release.recv_timeout(Duration::from_secs(5));
             }
             self.bytes.lock().unwrap().extend_from_slice(bytes);
             Ok(bytes.len())
@@ -244,7 +244,7 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             if let Some((entered, release)) = self.flush_gate.take() {
                 entered.send(()).unwrap();
-                let _ = release.recv_timeout(Duration::from_secs(60));
+                let _ = release.recv_timeout(Duration::from_secs(5));
             }
             Ok(())
         }
@@ -272,7 +272,7 @@ mod tests {
         let drainer = thread::spawn(move || {
             let _ = done.send(probe.drain_on_exit(Duration::from_millis(20)));
         });
-        let bounded = received.recv_timeout(Duration::from_secs(30));
+        let bounded = received.recv_timeout(Duration::from_secs(1));
         // Release the sink before asserting, so even a broken fence cannot leave
         // the worker blocked behind the test's gate after a failure.
         release.send(()).unwrap();
@@ -331,7 +331,7 @@ mod tests {
         )
         .unwrap();
         mirror.record(b"first\n");
-        entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         mirror.record(b"second\n");
         let start = Instant::now();
         mirror.record(b"dropped\n");
@@ -367,7 +367,7 @@ mod tests {
         )
         .unwrap();
         mirror.flush();
-        entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let start = Instant::now();
         mirror.record(b"after flush\n");
         mirror.flush();

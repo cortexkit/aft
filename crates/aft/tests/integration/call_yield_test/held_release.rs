@@ -160,7 +160,7 @@ fn held_release_after_runner_restart_uses_fresh_route() {
             .executor
             .actor_context(&ProjectRootId::from_path(&root).unwrap())
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
             while !ctx
                 .bash_background()
                 .notice_metadata(task)

@@ -2418,7 +2418,7 @@ fn slow_post_edit_wait_does_not_hold_lsp_manager_mutex() {
         )
     });
 
-    let signal_deadline = Instant::now() + Duration::from_secs(15);
+    let signal_deadline = Instant::now() + Duration::from_secs(10);
     while !delay_signal.exists() && Instant::now() < signal_deadline {
         thread::sleep(Duration::from_millis(10));
     }

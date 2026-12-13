@@ -783,7 +783,7 @@ fn deleted_root_reap_drops_synapse_runtime_on_async_frame_loop() {
                 Some("test-pin".into()),
                 100,
                 true,
-                Instant::now() + Duration::from_secs(15),
+                Instant::now() + Duration::from_secs(5),
             )
             .map_err(|error| format!("{error:?}"))?;
             Ok(Some(SelectedBackend {

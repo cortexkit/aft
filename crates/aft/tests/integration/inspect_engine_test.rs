@@ -330,7 +330,7 @@ fn inspect_engine_blocking_deadline_outlives_soft_deadline_for_cold_scan() {
         snapshot,
         InspectCategory::Metrics,
         scope,
-        Instant::now() + Duration::from_secs(15),
+        Instant::now() + Duration::from_secs(10),
     );
 
     assert!(matches!(blocking_outcome, JobOutcome::Fresh { .. }));

@@ -225,7 +225,7 @@ fn interrupt_grown_pause(
         done.send(watch.job.wait(&worker_token)).unwrap();
     });
 
-    let pause = parked.recv_timeout(Duration::from_secs(30));
+    let pause = parked.recv_timeout(Duration::from_secs(5));
     let started = Instant::now();
     interrupt(&signal, &token);
     let finished =

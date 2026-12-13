@@ -1389,7 +1389,7 @@ mod tests {
         );
         recover_watches(restarted.clone(), &WatchYields::default());
         std::fs::write(release, "").unwrap();
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let result = loop {
             let row = ledger::get(&restarted.db().unwrap().lock().unwrap(), &key)
                 .unwrap()

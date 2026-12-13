@@ -4633,7 +4633,7 @@ with open(sys.argv[1], 'w') as output:
             .writer
             .try_enqueue("x".repeat(1 << 20))
             .expect("the writer slot starts free");
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(5);
         while client.writer.try_enqueue("{}".into()).is_err() {
             assert!(
                 Instant::now() < deadline,

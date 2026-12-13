@@ -238,7 +238,7 @@ async fn teardown_gives_up_on_a_daemon_that_never_closes_its_side() {
         reader_dropped.load(Ordering::SeqCst),
         "the reader task has stopped and released the read half"
     );
-    let received = tokio::time::timeout(Duration::from_secs(30), daemon_task)
+    let received = tokio::time::timeout(Duration::from_secs(10), daemon_task)
         .await
         .expect("daemon finishes")
         .unwrap();

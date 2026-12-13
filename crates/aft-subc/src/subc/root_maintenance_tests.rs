@@ -222,9 +222,9 @@ fn maintenance_probes_count_a_held_source_lock_as_pending_without_waiting() {
         }
     }
 
-    // The test releases the lock only after observing the probe result or
-    // reaching this guard, so a probe that waits for the lock still fails.
-    const PROBE_DEADLINE: Duration = Duration::from_secs(30);
+    // Generous for a probe that never waits, and far shorter than the
+    // holder below would keep the lock if a probe did wait.
+    const PROBE_DEADLINE: Duration = Duration::from_secs(5);
 
     for lock in MaintenanceProbeLock::ALL {
         let (_dir, root) = test_root("maintenance-probe-held-lock");

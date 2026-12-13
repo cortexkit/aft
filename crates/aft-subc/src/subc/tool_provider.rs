@@ -12851,7 +12851,7 @@ mod ledger_terminal_tests {
         assert!(edge
             .defer(decode(&body, 7), &routes, &executor, &writer, &metrics)
             .is_ok());
-        let admitted = tokio::time::timeout(std::time::Duration::from_secs(30), ready.recv())
+        let admitted = tokio::time::timeout(std::time::Duration::from_secs(5), ready.recv())
             .await
             .unwrap()
             .unwrap();
@@ -12869,7 +12869,7 @@ mod ledger_terminal_tests {
         send_reliable_writer_frame(&writer, &metrics, frame, "copy work test")
             .await
             .unwrap();
-        let reply = tokio::time::timeout(std::time::Duration::from_secs(30), receiver.recv())
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv())
             .await
             .unwrap()
             .unwrap();
@@ -12912,7 +12912,7 @@ mod ledger_terminal_tests {
                     &metrics
                 )
                 .is_ok());
-            let replay = tokio::time::timeout(std::time::Duration::from_secs(30), receiver.recv())
+            let replay = tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -12944,7 +12944,7 @@ mod ledger_terminal_tests {
         assert!(edge
             .defer(decode(&write, 11), &routes, &executor, &writer, &metrics)
             .is_ok());
-        tokio::time::timeout(std::time::Duration::from_secs(30), ready.recv())
+        tokio::time::timeout(std::time::Duration::from_secs(5), ready.recv())
             .await
             .unwrap()
             .unwrap();
@@ -12964,7 +12964,7 @@ mod ledger_terminal_tests {
         )
         .await
         .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(30), receiver.recv())
+        tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv())
             .await
             .unwrap()
             .unwrap();
@@ -13038,7 +13038,7 @@ mod ledger_terminal_tests {
             "block-yield-admission".into(),
             Box::new(move |_| {
                 started_tx.send(()).unwrap();
-                release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
                 crate::protocol::Response::success("block-yield-admission", json!({}))
             }),
         );
@@ -13108,7 +13108,7 @@ mod ledger_terminal_tests {
         );
         release_tx.send(()).unwrap();
         blocked.await.unwrap();
-        let admitted = tokio::time::timeout(Duration::from_secs(30), ready.recv())
+        let admitted = tokio::time::timeout(Duration::from_secs(5), ready.recv())
             .await
             .unwrap()
             .unwrap();
@@ -13116,7 +13116,7 @@ mod ledger_terminal_tests {
         let mut held = false;
         let mut accepted = false;
         for _ in 0..2 {
-            let frame = tokio::time::timeout(Duration::from_secs(30), receiver.recv())
+            let frame = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -14099,7 +14099,7 @@ mod metadata_lane_tests {
             "held-metadata".into(),
             Box::new(move |_| {
                 let _ = entered.send(());
-                let _ = held.recv_timeout(Duration::from_secs(30));
+                let _ = held.recv_timeout(Duration::from_secs(5));
                 Response::success("held", json!({}))
             }),
         );

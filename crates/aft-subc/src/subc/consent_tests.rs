@@ -2058,7 +2058,7 @@ async fn consent_answer_within_the_budget_runs_the_held_call() {
         &call_key,
         json!({"state": "settled", "outcome": "allow_scope"}),
     );
-    let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
+    let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
         .await
         .unwrap()
         .unwrap();
@@ -2769,7 +2769,7 @@ async fn consent_deadline_during_settled_application_waits_for_the_real_answer()
             "a received answer must not promise another resume"
         );
         gate.release();
-        let frame = tokio::time::timeout(Duration::from_secs(30), first.recv())
+        let frame = tokio::time::timeout(Duration::from_secs(5), first.recv())
             .await
             .unwrap()
             .unwrap();
@@ -3046,7 +3046,7 @@ async fn consent_settled_application_bound_says_retry_now_and_preserves_once() {
     let retry = f.read(&f.worker, &target, 802).await;
     assert_eq!(code(&retry), "access_retry", "{retry}");
     assert!(text(&retry).contains(ACCESS_RETRY_MESSAGE), "{retry}");
-    let frame = tokio::time::timeout(Duration::from_secs(30), first.recv())
+    let frame = tokio::time::timeout(Duration::from_secs(5), first.recv())
         .await
         .unwrap()
         .unwrap();
@@ -3088,7 +3088,7 @@ async fn consent_deadline_during_settled_denial_returns_the_refusal() {
         "a received denial must not promise another resume"
     );
     gate.release();
-    let frame = tokio::time::timeout(Duration::from_secs(30), first.recv())
+    let frame = tokio::time::timeout(Duration::from_secs(5), first.recv())
         .await
         .unwrap()
         .unwrap();

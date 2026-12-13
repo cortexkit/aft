@@ -2312,7 +2312,7 @@ pub(super) mod tests {
     #[test]
     fn reinclude_walk_timeout_is_visible_and_retried() {
         let fixture = ReincludeFixture::new();
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(4);
         loop {
             let health = fixture.counters.snapshot().exclusion_planning.unwrap();
             if health.last_failure == Some("io_deadline") {
@@ -3157,7 +3157,7 @@ pub(super) mod tests {
             &matcher,
             std::slice::from_ref(&excluded),
             NEW_DIRECTORY_FILE_CAP,
-            Instant::now() + Duration::from_secs(15),
+            Instant::now() + Duration::from_secs(5),
             |_| {},
         );
         assert_eq!(scan, NewDirectoryScan::Complete);
@@ -3181,7 +3181,7 @@ pub(super) mod tests {
             &Arc::new(RwLock::new(None)),
             &[],
             NEW_DIRECTORY_FILE_CAP,
-            Instant::now() + Duration::from_secs(15),
+            Instant::now() + Duration::from_secs(5),
             |directory| {
                 // Lands between this directory's watch and its read.
                 if directory == fresh {
@@ -3235,7 +3235,7 @@ pub(super) mod tests {
             &matcher,
             &[],
             2,
-            Instant::now() + Duration::from_secs(15),
+            Instant::now() + Duration::from_secs(5),
             |_| {},
         );
         assert_eq!(scan, NewDirectoryScan::Bounded);
@@ -3265,7 +3265,7 @@ pub(super) mod tests {
             &Arc::new(RwLock::new(None)),
             &[],
             NEW_DIRECTORY_FILE_CAP,
-            Instant::now() + Duration::from_secs(15),
+            Instant::now() + Duration::from_secs(5),
             |_| {},
         );
         assert_eq!(scan, NewDirectoryScan::Complete);

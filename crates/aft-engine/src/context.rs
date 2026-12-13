@@ -11824,7 +11824,7 @@ mod post_edit_diagnostics_tests {
         });
 
         entered_rx
-            .recv_timeout(Duration::from_secs(30))
+            .recv_timeout(Duration::from_secs(5))
             .expect("server selection hook did not run");
         let outcome = outcome_rx.recv_timeout(budget + Duration::from_millis(300));
         drop(release_tx);

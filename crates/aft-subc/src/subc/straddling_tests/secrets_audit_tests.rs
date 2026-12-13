@@ -447,7 +447,7 @@ fn audit_killing_revokes_before_term_grace() {
         let before_stop = revision(Source::Shell);
         let killed_id = id.clone();
         let kill = std::thread::spawn(move || registry.kill(&killed_id, "secret-bash"));
-        reached.recv_timeout(Duration::from_secs(30)).unwrap();
+        reached.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(revision(Source::Shell) > before_stop);
         assert!(f
             .ctx

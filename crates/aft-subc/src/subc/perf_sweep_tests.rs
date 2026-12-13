@@ -313,7 +313,7 @@ fn perf_sweep_native_child_deadline_and_output_bound() {
     let error = child_output(
         Path::new("/bin/sh"),
         &["-c", "printf 123456789"],
-        Instant::now() + Duration::from_secs(15),
+        Instant::now() + Duration::from_secs(2),
         8,
     )
     .unwrap_err();
@@ -322,7 +322,7 @@ fn perf_sweep_native_child_deadline_and_output_bound() {
         child_output(
             Path::new("/bin/sh"),
             &["-c", "printf 12345678"],
-            Instant::now() + Duration::from_secs(15),
+            Instant::now() + Duration::from_secs(2),
             8
         )
         .unwrap(),
@@ -339,7 +339,7 @@ fn perf_sweep_child_stderr_tail_keeps_cause_and_stdout_separate() {
     let error = child_output(
         Path::new("/bin/sh"),
         &["-c", "printf '%s' \"$1\" >&2; exit 17", "sh", &payload],
-        Instant::now() + Duration::from_secs(15),
+        Instant::now() + Duration::from_secs(2),
         128,
     )
     .unwrap_err();
@@ -354,7 +354,7 @@ fn perf_sweep_child_stderr_tail_keeps_cause_and_stdout_separate() {
             "-c",
             "printf 'debug artifact warning' >&2; printf '{\"threads\":[]}'",
         ],
-        Instant::now() + Duration::from_secs(15),
+        Instant::now() + Duration::from_secs(2),
         128,
     )
     .unwrap();
@@ -376,7 +376,7 @@ fn perf_sweep_symbolication_failure_is_named_gap_with_stderr_and_metrics() {
         LOG_BYTES,
         LOG_LINES,
         || {
-            profile_result(child_output(Path::new("/bin/sh"), &["-c", "printf 'could not find a DWARF/debug file; the unsymbolicated sample was kept at /tmp/sample.txt' >&2; exit 1"], Instant::now() + Duration::from_secs(15), 128))
+            profile_result(child_output(Path::new("/bin/sh"), &["-c", "printf 'could not find a DWARF/debug file; the unsymbolicated sample was kept at /tmp/sample.txt' >&2; exit 1"], Instant::now() + Duration::from_secs(2), 128))
         },
     );
     let gap = report["gaps"]

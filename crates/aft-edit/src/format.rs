@@ -3329,7 +3329,7 @@ mod tests {
                 ToolOutcome::from_result(capture_bounded_command(
                     command,
                     "tsc",
-                    Instant::now() + Duration::from_secs(15),
+                    Instant::now() + Duration::from_secs(5),
                     || false,
                     output.len(),
                     true,
@@ -3739,7 +3739,7 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(5);
         while process_is_running_for_test(pid) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }

@@ -6361,7 +6361,7 @@ mod grant_path_tests {
                 super::remote_policy::RemoteSource::None,
                 Instant::now(),
             );
-            let completion = tokio::time::timeout(Duration::from_secs(30), completion_rx.recv())
+            let completion = tokio::time::timeout(Duration::from_secs(5), completion_rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -6754,7 +6754,7 @@ mod grant_path_tests {
                 true,
             )
         });
-        let completion = tokio::time::timeout(Duration::from_secs(30), reply.recv())
+        let completion = tokio::time::timeout(Duration::from_secs(5), reply.recv())
             .await
             .expect("remote timeout metadata must not suppress promotion at the wait cap")
             .unwrap();
@@ -10162,7 +10162,7 @@ mod grant_path_tests {
             json!({"command":"uname -s", "runon":"linux", "timeout":500}),
         );
         daemon.wait_for_requests("exec.run", 1).await;
-        let done = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+        let done = tokio::time::timeout(Duration::from_secs(10), rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -10485,12 +10485,12 @@ mod grant_path_tests {
             "bash",
             Box::new(move |_| {
                 entered_tx.send(()).unwrap();
-                let _ = release_rx.recv_timeout(Duration::from_secs(30));
+                let _ = release_rx.recv_timeout(Duration::from_secs(10));
                 Response::success("reused-call", json!({}))
             }),
             current.clone(),
         );
-        entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
         // Model the scheduler/callback gap with admitted=false while keeping
         // the occupant stable, without relying on operating-system scheduling.
@@ -10500,7 +10500,7 @@ mod grant_path_tests {
         // own-job and other-job answers rather than lock timing.
         let ((own, other), lines) = crate::logging::capture_log_lines(|| {
             let refusal = |token: &JobCancellation| {
-                let deadline = std::time::Instant::now() + Duration::from_secs(15);
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
                 loop {
                     let response = startup_deadline_response(
                         "waiting-call",
@@ -11111,7 +11111,7 @@ mod grant_path_tests {
             }
             let mut replies =
                 deadline_test_call(&executor, &root, slow_running_record_stub, arguments);
-            let done = tokio::time::timeout(Duration::from_secs(30), replies.recv())
+            let done = tokio::time::timeout(Duration::from_secs(5), replies.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -11146,7 +11146,7 @@ mod grant_path_tests {
             slow_starting_record_stub,
             json!({"command": "printf startup-terminal", "wait": true, "timeout": 5000}),
         );
-        let done = tokio::time::timeout(Duration::from_secs(30), replies.recv())
+        let done = tokio::time::timeout(Duration::from_secs(5), replies.recv())
             .await
             .unwrap()
             .unwrap();
@@ -11220,7 +11220,7 @@ mod grant_path_tests {
             json!({"command": "printf committed-terminal", "wait": true, "timeout": 5000}),
             Instant::now() - Duration::from_millis(14_500),
         );
-        let done = tokio::time::timeout(Duration::from_secs(30), replies.recv())
+        let done = tokio::time::timeout(Duration::from_secs(5), replies.recv())
             .await
             .unwrap()
             .unwrap();
@@ -11717,7 +11717,7 @@ mod grant_path_tests {
                     Box::new(move |_| {
                         let _state = task.test_state().lock().unwrap();
                         held_tx.send(()).unwrap();
-                        let _ = release_rx.recv_timeout(Duration::from_secs(30));
+                        let _ = release_rx.recv_timeout(Duration::from_secs(5));
                         Response::success("held-writer", json!({}))
                     }),
                 );
@@ -11874,7 +11874,7 @@ mod grant_path_tests {
             Box::new(move |_| {
                 let _state = task.test_state().lock().unwrap();
                 held_tx.send(()).unwrap();
-                let _ = release_rx.recv_timeout(Duration::from_secs(30));
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
                 Response::success("writer-after-spawn", json!({}))
             }),
         );
@@ -11957,7 +11957,7 @@ mod grant_path_tests {
             Box::new(move |_| {
                 let _state = task.test_state().lock().unwrap();
                 held_tx.send(()).unwrap();
-                let _ = release_rx.recv_timeout(Duration::from_secs(30));
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
                 Response::success("held-writer", json!({}))
             }),
         );

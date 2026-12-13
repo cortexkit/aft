@@ -311,7 +311,7 @@ async fn grants_restore_cannot_extend_caller_start_deadline() {
         json!({"command":format!("touch '{}'", marker.display())}),
     )
     .await;
-    stall.reached.recv_timeout(Duration::from_secs(30)).unwrap();
+    stall.reached.recv_timeout(Duration::from_secs(5)).unwrap();
     let reply = wire.reply(100, Duration::from_secs(5)).await.unwrap();
     drop(stall);
     wire.stop().await;
@@ -807,7 +807,7 @@ async fn grants_stalled_restore_refuses_within_deadline_without_partial_grants()
         30_000,
     )
     .await;
-    stall.reached.recv_timeout(Duration::from_secs(30)).unwrap();
+    stall.reached.recv_timeout(Duration::from_secs(5)).unwrap();
     let reply = wire.reply(100, Duration::from_secs(15)).await;
     wire.assert_unrestored();
     drop(stall);

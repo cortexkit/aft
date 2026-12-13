@@ -3004,7 +3004,7 @@ pub mod tests {
             fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
                 if let Some(entered) = self.entered.take() {
                     entered.send(()).unwrap();
-                    let _ = self.release.recv_timeout(Duration::from_secs(60));
+                    let _ = self.release.recv_timeout(Duration::from_secs(5));
                 }
                 self.bytes.lock().unwrap().extend_from_slice(bytes);
                 Ok(bytes.len())
@@ -3045,7 +3045,7 @@ pub mod tests {
         };
         tee.write_all(b"Authorization: Bearer mirror-secret-value\n")
             .unwrap();
-        entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let start = Instant::now();
         tee.write_all(b"Authorization: Bearer second-secret-value\n")
             .unwrap();

@@ -1125,7 +1125,7 @@ async fn assert_state_based_bash_terminal_uses_timer(case: &str, expected_status
             .kill(&task_id, "polled-bash-session")
             .unwrap();
     }
-    let ready = tokio::time::timeout(Duration::from_secs(30), async {
+    let ready = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             tokio::time::sleep_until(tokio::time::Instant::from_std(
                 registry.next_deadline_poll.unwrap(),

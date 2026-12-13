@@ -1116,7 +1116,7 @@ mod tests {
             locked_tx.send(()).unwrap();
             // Process creation can hold this same lock. Keep it held until
             // shutdown returns; the timeout only prevents a broken test hanging.
-            release_rx.recv_timeout(Duration::from_secs(60)).is_ok()
+            release_rx.recv_timeout(Duration::from_secs(10)).is_ok()
         });
         locked_rx.recv().unwrap();
 
@@ -1133,7 +1133,7 @@ mod tests {
                 if deadlines.len() == 2 {
                     // All signals have been sent, but cleanup and client drops
                     // cannot finish while the registry mutex is still held.
-                    cleanup_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                    cleanup_rx.recv_timeout(Duration::from_secs(10)).unwrap();
                     assert!(rx.try_recv().is_err());
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Timeout)
@@ -1156,7 +1156,7 @@ mod tests {
             outcome.unreaped, 6,
             "completion must not precede client drop"
         );
-        let reaped_by = Instant::now() + Duration::from_secs(15);
+        let reaped_by = Instant::now() + Duration::from_secs(2);
         while Instant::now() < reaped_by
             && (!registry.pids().is_empty()
                 || pids
@@ -1189,7 +1189,7 @@ mod tests {
         let owner = std::thread::spawn(move || {
             // Keep the killed child waitable after the dispatcher signals it.
             // A successful signal is not evidence of a reap.
-            let released = release_rx.recv_timeout(Duration::from_secs(60)).is_ok();
+            let released = release_rx.recv_timeout(Duration::from_secs(10)).is_ok();
             child.wait().unwrap();
             released
         });
@@ -1205,9 +1205,9 @@ mod tests {
                 deadlines.push(until.duration_since(started));
                 if deadlines.len() == 2 {
                     // Simulate the final timeout only after the real dispatcher
-                    // has signalled the still-waitable child. The channel
-                    // waits bound the test if a worker never reaches its gate.
-                    killed_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                    // has signalled the still-waitable child. The
+                    // ten-second waits are deadlock guards, not timing oracles.
+                    killed_rx.recv_timeout(Duration::from_secs(10)).unwrap();
                     assert_eq!(registry.pids(), vec![pid]);
                     assert!(crate::process_identity::is_process_alive(pid));
                 }
@@ -1243,7 +1243,7 @@ mod tests {
         registry.force_kill_hook = Some(Arc::new(move |phase| {
             if matches!(phase, ForceKillPhase::BeforeSignals) {
                 entered_tx.send(std::thread::current().id()).unwrap();
-                let released = release_rx.recv_timeout(Duration::from_secs(60)).is_ok();
+                let released = release_rx.recv_timeout(Duration::from_secs(10)).is_ok();
                 finished_tx.send(released).unwrap();
             }
         }));
@@ -1264,9 +1264,9 @@ mod tests {
                 Err(crossbeam_channel::RecvTimeoutError::Timeout)
             },
         );
-        let dispatch_thread = entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        let dispatch_thread = entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
         release_tx.send(()).ok();
-        let released = finished_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        let released = finished_rx.recv_timeout(Duration::from_secs(10)).unwrap();
         child.wait().unwrap();
         assert!(released, "the caller must not join or run the blocked kill");
         assert_ne!(dispatch_thread, std::thread::current().id());

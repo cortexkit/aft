@@ -424,7 +424,7 @@ async fn outline_with_slow_approval(after_reply_deadline: bool) {
             }
         }),
     );
-    let frame = tokio::time::timeout(Duration::from_secs(30), replies.recv())
+    let frame = tokio::time::timeout(Duration::from_secs(5), replies.recv())
         .await
         .expect("outline finished")
         .expect("outline replied");

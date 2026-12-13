@@ -650,7 +650,7 @@ mod tests {
                 &snapshot,
                 &key,
                 &config,
-                Instant::now() + Duration::from_secs(15),
+                Instant::now() + Duration::from_secs(5),
             );
             assert_eq!(outcome.successful.as_slice(), std::slice::from_ref(&key));
             manager.lock().clients[&key].instance
@@ -712,7 +712,7 @@ mod tests {
         let start = |deadline| {
             start_applicable_server_unlocked(&manager, &snapshot, key, &config, deadline)
         };
-        let worker = start(Instant::now() + Duration::from_secs(15));
+        let worker = start(Instant::now() + Duration::from_secs(5));
         assert_eq!(worker.successful.as_slice(), std::slice::from_ref(key));
 
         assert!(manager.lock().rust_worker_policy.claim_head());
@@ -841,7 +841,7 @@ mod tests {
             &request_key,
             &admission,
             &signal,
-            Instant::now() + Duration::from_secs(15),
+            Instant::now() + Duration::from_secs(5),
         )
         .expect("the oldest idle worker should release a slot");
         assert!(
@@ -876,7 +876,7 @@ mod tests {
             &snapshot,
             &first_key,
             &config,
-            Instant::now() + Duration::from_secs(15),
+            Instant::now() + Duration::from_secs(5),
         );
         assert_eq!(
             outcome.successful,

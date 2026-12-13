@@ -2680,7 +2680,7 @@ mod tests {
         let (reached, release) =
             aft_engine::test_bridge::bash_remote::bash_background::registry::install_kill_signal_gate_for_test(&task_id);
         reached
-            .recv_timeout(std::time::Duration::from_secs(30))
+            .recv_timeout(std::time::Duration::from_secs(10))
             .expect("the timeout kill reached its signal step");
 
         let status_request: RawRequest = serde_json::from_value(json!({
@@ -2703,7 +2703,7 @@ mod tests {
             release.send(()).expect("release the timeout kill");
             answered_early.unwrap_or_else(|| {
                 done_rx
-                    .recv_timeout(std::time::Duration::from_secs(30))
+                    .recv_timeout(std::time::Duration::from_secs(10))
                     .expect("bash_status answered once the kill settled")
             })
         });
@@ -3045,7 +3045,7 @@ mod tests {
             .renew_hard_kill(&watched, session, std::time::Duration::from_secs(60))
             .is_some());
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let status = |task_id: &str| {
             crate::commands::bash_status::handle(&status_request(task_id, false), &ctx).data
                 ["status"]
@@ -3253,7 +3253,7 @@ mod tests {
         set_recorded_limit(&ctx, &task, 200);
 
         let restarted = restart(&ctx, project.path(), storage.path(), 2 * 3600 * 1000);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let data =
                 crate::commands::bash_status::handle(&status_request(&task, false), &restarted)
@@ -3283,7 +3283,7 @@ mod tests {
         let storage = tempfile::tempdir().unwrap();
         let ctx = spawn_test_context(project.path(), storage.path());
         let task = spawn_background_task(&ctx, json!({ "timeout": 200 }));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let data =
                 crate::commands::bash_status::handle(&status_request(&task, false), &ctx).data;

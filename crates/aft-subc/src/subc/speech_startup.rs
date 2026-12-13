@@ -587,7 +587,7 @@ mod tests {
         let (startup, ready, release, worker) = blocked_start(storage.path()).await;
         let mut persisted = queue_end(&ready, "too-late-end");
         startup.handoff_startup();
-        tokio::time::timeout(Duration::from_secs(30), startup.wait_for_handoff())
+        tokio::time::timeout(Duration::from_secs(5), startup.wait_for_handoff())
             .await
             .expect("handoff cannot wait indefinitely for a blocked database open");
         assert!(matches!(

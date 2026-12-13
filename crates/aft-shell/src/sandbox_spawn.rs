@@ -7324,7 +7324,7 @@ mod policy_tests {
     #[test]
     fn shell_env_provider_unused_grant_expires_without_another_mint() {
         let (ctx, id, path) = provider_layout_grant(Duration::from_millis(50));
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(2);
         while path.exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }

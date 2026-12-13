@@ -1332,7 +1332,7 @@ fn git_policy_cache_waiter_honours_its_real_wait_deadline() {
     let owner =
         std::thread::spawn(move || with_worker_jail(true, || resolve_git_policy(&owner_root)));
     entered_rx
-        .recv_timeout(Duration::from_secs(30))
+        .recv_timeout(Duration::from_secs(5))
         .expect("miss owner did not enter uncached resolution");
 
     let (waiter_result_tx, waiter_result_rx) = std::sync::mpsc::channel();

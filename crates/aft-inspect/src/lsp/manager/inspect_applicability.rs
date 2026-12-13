@@ -221,7 +221,7 @@ mod tests {
                 &root,
                 None,
                 &config,
-                Instant::now() + Duration::from_secs(15),
+                Instant::now() + Duration::from_secs(5),
                 include_tests,
             )
             .unwrap();
