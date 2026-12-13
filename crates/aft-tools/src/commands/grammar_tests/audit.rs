@@ -1005,6 +1005,13 @@ fn todo_gaps(terminal: bool) {
         f.registry
             .force_unavailable_for_test(GrammarState::AttemptsExhausted)
     });
+    // A query that waits for a record that will never exist would sit out the
+    // whole store wait. Make that wait far longer than any slow runner needs
+    // for a real answer, so the elapsed-time check below separates the two.
+    let store_wait = Duration::from_secs(600);
+    aft_engine::test_bridge::search_misc::inspect::data_sources::set_todo_store_wait_for_test(
+        &f.root, store_wait,
+    );
     configure_inspect(&f);
     let runtime = f.ctx.data_checkout().unwrap();
     runtime.wait_for_memory_profile_idle_for_test();
@@ -1023,7 +1030,7 @@ fn todo_gaps(terminal: bool) {
         let started = Instant::now();
         let response = inspect_category(&f.ctx, &f.root, "todos");
         assert!(
-            started.elapsed() < Duration::from_secs(5),
+            started.elapsed() < store_wait / 5,
             "TODO query waited for a nonexistent record"
         );
         assert!(response.success, "{:?}", response.data);
