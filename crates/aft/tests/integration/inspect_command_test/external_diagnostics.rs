@@ -93,6 +93,92 @@ fn scoped_rust_diagnostics_follow_live_session_approved_folders() {
 }
 
 #[test]
+fn saved_external_rust_errors_stay_in_the_approved_scope() {
+    use aft_engine::context::external_checkouts::ProjectFolderReaders;
+
+    let (_temp, root) = fixture_project();
+    let approved = root.with_file_name("external-rust-workspace");
+    let file = write_rust_workspace(&approved);
+    std::fs::write(&file, "pub fn side() -> u32 { \"not a number\" }\n").unwrap();
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    assert!(std::process::Command::new(&cargo)
+        .current_dir(&approved)
+        .args(["generate-lockfile", "--offline"])
+        .status()
+        .unwrap()
+        .success());
+
+    let ctx = configured_context(&root);
+    ctx.lsp()
+        .override_binary(ServerKind::Rust, fake_server_path());
+    ctx.lsp().set_extra_env("AFT_FAKE_LSP_PULL", "1");
+    ctx.lsp().set_extra_env("AFT_FAKE_LSP_DISABLE_PUSH", "1");
+
+    let session = "chat-with-saved-external-rust-check";
+    let request = |id, scoped| {
+        crate::helpers::inspect_retrying_cold_deadline(|| {
+            let mut payload = json!({
+                "id": id, "session_id": session, "command": "inspect", "sections": "diagnostics",
+            });
+            if scoped {
+                payload["scope"] = json!(file);
+            }
+            inspect_tool_call_outside(&ctx, payload)
+        })
+    };
+    let baseline = request("before-scoped-check", false);
+
+    let mut folders = ProjectFolderReaders::default();
+    let origin = ctx.canonical_cache_root_opt().expect("configured root");
+    folders.record_approved(
+        &origin,
+        session,
+        &crate::helpers::canonicalize_like_product(&approved),
+    );
+    ctx.app().publish_project_folder_readers(folders);
+
+    let scoped = request("scoped-saved-error", true);
+    let file_display = diagnostic_path(&crate::helpers::canonicalize_like_product(&file));
+    assert!(
+        diagnostic_messages_for(&scoped, &file_display)
+            .iter()
+            .any(|message| message.contains("mismatched types")),
+        "approved scoped inspect must see the compiler diagnostic: {scoped:#}"
+    );
+    assert!(
+        rust_readiness::has_saved_compiler_check(&scoped["summary"]["diagnostics"]),
+        "{scoped:#}"
+    );
+
+    let unscoped_approved = request("unscoped-while-approved", false);
+    ctx.app().publish_project_folder_readers(Default::default());
+    let unscoped_revoked = request("unscoped-after-revocation", false);
+    let scoped_revoked = request("scoped-after-revocation", true);
+    let before = diagnostic_messages_for(&unscoped_approved, &file_display);
+    let after = diagnostic_messages_for(&unscoped_revoked, &file_display);
+    assert_eq!(
+        (before, after),
+        (Vec::<String>::new(), Vec::<String>::new()),
+        "unscoped inspect must never display external compiler errors"
+    );
+    for unscoped in [&unscoped_approved, &unscoped_revoked] {
+        assert_eq!(
+            unscoped["summary"]["diagnostics"]["errors"],
+            baseline["summary"]["diagnostics"]["errors"],
+            "unscoped inspect must not count external compiler errors: {unscoped:#}"
+        );
+    }
+    assert_eq!(
+        scoped_revoked["inspect_terminal"], "partial",
+        "{scoped_revoked:#}"
+    );
+    assert!(
+        diagnostic_messages_for(&scoped_revoked, &file_display).is_empty(),
+        "{scoped_revoked:#}"
+    );
+}
+
+#[test]
 fn scoped_diagnostics_distinguishes_external_rust_workspace_from_missing_manifest() {
     let (_temp, root) = fixture_project();
     let outside = root.with_file_name("sibling-checkout");
