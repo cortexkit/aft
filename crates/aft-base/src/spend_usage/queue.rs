@@ -224,7 +224,7 @@ impl DaemonRoute {
         .map_err(|_| Delivery::Retry)?;
         let catalog = consumer.catalog_list().await.map_err(|_| Delivery::Retry)?;
         if !catalog.modules.iter().any(|entry| {
-            entry.is_running()
+            crate::protocol::catalog_presence::is_present(entry)
                 && entry.module_id == MODULE_ID
                 && entry.roles.iter().any(|role| {
                     matches!(role, ProviderRole::ManagementSurface { operations, .. }

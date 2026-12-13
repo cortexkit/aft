@@ -4,7 +4,13 @@ use std::sync::Arc;
 
 #[test]
 fn catalog_state_gates_synapse_embedding_and_rerank_routes() {
-    for (state, expected_opens) in [(Some("stopped"), 0), (Some("running"), 2), (None, 2)] {
+    for (state, expected_opens) in [
+        (Some("stopped"), 0),
+        (Some("running"), 2),
+        (Some("restarting"), 2),
+        (Some("starting"), 2),
+        (None, 2),
+    ] {
         let daemon = Daemon::with_catalog_state(state);
         let config = daemon.config(0);
         let embed = SynapseEmbeddingClient::from_config(&config);
