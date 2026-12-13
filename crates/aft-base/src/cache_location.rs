@@ -943,10 +943,9 @@ fn pin_storage_root(storage: &Path) -> io::Result<PinnedDir> {
 }
 /// How long preparation waits for a conflicting exclusive hold on a root's
 /// use lock (cache cleanup takes one briefly) before reporting the root busy.
-#[cfg(not(any(test, feature = "test-support")))]
+/// Tests use the same wait: with a shorter one, a test that frees the lock
+/// after a short sleep can miss the window on a slow Windows runner.
 const USE_LOCK_WAIT: Duration = Duration::from_secs(2);
-#[cfg(any(test, feature = "test-support"))]
-const USE_LOCK_WAIT: Duration = Duration::from_millis(400);
 
 fn take_shared_pinned(root: PinnedDir) -> io::Result<Arc<CacheLease>> {
     let file = open_use_lock(&root).map_err(|error| {
