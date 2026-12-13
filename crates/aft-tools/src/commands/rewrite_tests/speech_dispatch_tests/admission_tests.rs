@@ -71,8 +71,8 @@ async fn unknown_digest_field_reserves_again_and_rechecks_the_send_gate() {
             if first {
                 Ok(reserved_bot_request(|| {
                     Ok(queued_bot_response(async {
-                        // This drives the handoff after transport validation; it is
-                        // not a sample of the provider's wire refusal.
+                        // Inject the validated refusal to exercise a second send gate.
+                        // The value is not a sample of the provider's wire refusal.
                         Err(QueuedResponseError::DigestFieldUnknown(
                             json!({"error":{"code":"invalid_params"}}),
                         ))

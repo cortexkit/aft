@@ -3,6 +3,20 @@ use crate::gh_shim_speech::partner::{QueuedBotResponse, QueuedResponseError, Res
 use crate::gh_shim_speech::{Code, Refusal};
 use subc_client_rs::consumer::RequestBody;
 
+pub(crate) struct WriteEnvelope {
+    pub(crate) body: Value,
+    pub(super) negotiate_digest: bool,
+}
+
+impl From<Value> for WriteEnvelope {
+    fn from(body: Value) -> Self {
+        Self {
+            body,
+            negotiate_digest: true,
+        }
+    }
+}
+
 struct LeasePayload {
     consumer: Arc<subc_client_rs::SubcConsumer>,
     leases: Arc<RouteLeases>,
@@ -79,9 +93,13 @@ impl SubcRelayTransport {
         _project: &str,
         session: &str,
         scope: &ScopeStamp,
-        mut body: Value,
+        envelope: impl Into<WriteEnvelope>,
         deadline: tokio::time::Instant,
     ) -> Result<ReservedBotRequest, Refusal> {
+        let WriteEnvelope {
+            mut body,
+            negotiate_digest,
+        } = envelope.into();
         let consumer = tokio::time::timeout_at(deadline, self.consumer())
             .await
             .map_err(|_| unavailable("reservation_timeout"))?
@@ -93,7 +111,11 @@ impl SubcRelayTransport {
                 }
             })?;
         // Only the wire body changes; BotRequest's receipt data stays intact.
-        self.write_capabilities.prepare_write(&consumer, &mut body);
+        let decoration = if negotiate_digest {
+            self.write_capabilities.prepare_write(&consumer, &mut body)
+        } else {
+            None
+        };
         let bytes = serde_json::to_vec(&body)
             .map_err(|_| Refusal::new(Code::PolicyDenied, "payload_denied"))?;
         let body = RequestBody::new(bytes)
@@ -122,6 +144,7 @@ impl SubcRelayTransport {
         let reply_timeout = self.write_reply_timeout;
         let leases = self.leases.clone();
         let slot = self.consumer.clone();
+        let write_capabilities = self.write_capabilities.clone();
         let (result, receiver) = tokio::sync::oneshot::channel();
         // This owner may open/register/reserve after its requester is dropped,
         // but never sends a mutation. Only the returned slot can do that in SQL.
@@ -223,7 +246,15 @@ impl SubcRelayTransport {
                             return Err(QueuedResponseError::Unknown("reply_timeout".into()));
                         }
                     };
-                    match response.map_err(aft_base::protocol::preserve_module_call_error) {
+                    let response = response.map_err(aft_base::protocol::preserve_module_call_error);
+                    if let Some(decoration) = decoration {
+                        if let Some(refusal) = capabilities::unknown_digest_field(&response) {
+                            let _ =
+                                write_capabilities.refresh_rejected(consumer.clone(), decoration);
+                            return Err(QueuedResponseError::DigestFieldUnknown(refusal));
+                        }
+                    }
+                    match response {
                         Ok(bytes) => serde_json::from_slice(&bytes)
                             .map_err(|_| QueuedResponseError::Unknown("malformed_reply".into())),
                         Err(subc_client_rs::CallError::NotSent(_)) => {

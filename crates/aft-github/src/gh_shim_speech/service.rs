@@ -1028,12 +1028,12 @@ impl Service {
         project: &str,
         session: &str,
         scope: &ScopeStamp,
-        body: Value,
+        body: crate::gh_shim_relay::WriteEnvelope,
         deadline: tokio::time::Instant,
     ) -> Result<super::partner::ReservedBotRequest, Refusal> {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(partners) = self.test_partners() {
-            return (partners.reserve)(project, session, scope, body);
+            return (partners.reserve)(project, session, scope, body.body);
         }
         let relay = {
             let runtime = self

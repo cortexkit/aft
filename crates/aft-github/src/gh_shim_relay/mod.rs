@@ -376,6 +376,7 @@ pub(crate) use capabilities::ACTION_DIGEST_UNSUPPORTED;
 mod pending_watch;
 mod read_path_template;
 mod reservation;
+pub(crate) use reservation::WriteEnvelope;
 
 /// How a call reached plexus, for the relay log line: under the session's
 /// scope stamp, or (for the binding read) on an unscoped route.
@@ -1418,140 +1419,153 @@ async fn post_captured_inner(
     } else {
         ScopeRole::Authority
     };
-    let reserve_generation = service.generation();
-    let slot = match retry
-        .run(|| {
-            service.reserve(
-                &redeemed.project_root,
-                &redeemed.session_id,
-                &launch.authority,
-                github_call(body.value()),
-                probe_deadline,
-            )
-        })
-        .await
-    {
-        Ok(slot) => slot,
-        Err(mut error) => {
-            if error.code == Code::ScopeEnded && error.reason == "ended" {
-                if error.role.is_some_and(|role| role != route_role) {
-                    return Err(Refusal::scoped(
-                        Code::ScopeUnknown,
-                        "unverifiable",
-                        route_role,
-                    ));
-                }
-                if let Err(proof_error) = service.record_rpc_end(
+    let mut negotiate_digest = true;
+    let (reply, dispatch_generation) = loop {
+        let reserve_generation = service.generation();
+        let slot = match retry
+            .run(|| {
+                service.reserve(
+                    &redeemed.project_root,
+                    &redeemed.session_id,
                     &launch.authority,
-                    route_role,
-                    &scope_selector(&launch.authority),
-                    &reserve_generation,
-                    crate::gh_shim_speech::scope::ScopedRpcEndSource::RouteOpen,
-                ) {
-                    if proof_error.code == Code::ScopeUnknown {
-                        return Err(proof_error);
+                    WriteEnvelope {
+                        body: github_call(body.value()),
+                        negotiate_digest,
+                    },
+                    probe_deadline,
+                )
+            })
+            .await
+        {
+            Ok(slot) => slot,
+            Err(mut error) => {
+                if error.code == Code::ScopeEnded && error.reason == "ended" {
+                    if error.role.is_some_and(|role| role != route_role) {
+                        return Err(Refusal::scoped(
+                            Code::ScopeUnknown,
+                            "unverifiable",
+                            route_role,
+                        ));
                     }
+                    if let Err(proof_error) = service.record_rpc_end(
+                        &launch.authority,
+                        route_role,
+                        &scope_selector(&launch.authority),
+                        &reserve_generation,
+                        crate::gh_shim_speech::scope::ScopedRpcEndSource::RouteOpen,
+                    ) {
+                        if proof_error.code == Code::ScopeUnknown {
+                            return Err(proof_error);
+                        }
+                    }
+                    error.role = Some(route_role);
                 }
-                error.role = Some(route_role);
+                return Err(error);
             }
-            return Err(error);
-        }
-    };
-    service.check_pending(
-        Some(&stored.record.incarnation),
-        launch,
-        &redeemed.session_id,
-        &redeemed.task_id,
-    )?;
-    service.store.get(&stored.record.incarnation)?;
-    service.store.prepare_request(
-        nonce,
-        &stored.record.incarnation,
-        &body.payload_digest(),
-        &body.expect_json(),
-    )?;
-    let dispatch_generation = service.generation();
-    #[cfg(any(test, feature = "test-support"))]
-    service.test_before_final_gate();
-    let queued = {
-        let _local = service
-            .admission
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        };
         service.check_pending(
             Some(&stored.record.incarnation),
             launch,
             &redeemed.session_id,
             &redeemed.task_id,
         )?;
-        let stored = service.store.revalidate_authority(
-            &stored,
-            &crate::gh_shim_ticket::speech_digest(ticket)
-                .ok_or_else(|| invalid("ticket_digest"))?,
-            foreground,
+        service.store.get(&stored.record.incarnation)?;
+        service.store.prepare_request(
+            nonce,
+            &stored.record.incarnation,
+            &body.payload_digest(),
+            &body.expect_json(),
         )?;
-        let send = || {
-            for (role, scope) in launch.required_scopes() {
-                let origin = if role == ScopeRole::Head {
-                    launch.head_origin.as_ref()
-                } else {
-                    launch.origin.as_ref()
-                };
-                if !routes.origin_live(origin, scope) {
-                    if tokio::time::Instant::now() >= probe_deadline {
-                        return Err(Refusal::scoped(Code::ScopeUnknown, "timeout", role));
+        let dispatch_generation = service.generation();
+        #[cfg(any(test, feature = "test-support"))]
+        service.test_before_final_gate();
+        let queued = {
+            let _local = service
+                .admission
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            service.check_pending(
+                Some(&stored.record.incarnation),
+                launch,
+                &redeemed.session_id,
+                &redeemed.task_id,
+            )?;
+            let stored = service.store.revalidate_authority(
+                &stored,
+                &crate::gh_shim_ticket::speech_digest(ticket)
+                    .ok_or_else(|| invalid("ticket_digest"))?,
+                foreground,
+            )?;
+            let send = || {
+                for (role, scope) in launch.required_scopes() {
+                    let origin = if role == ScopeRole::Head {
+                        launch.head_origin.as_ref()
+                    } else {
+                        launch.origin.as_ref()
+                    };
+                    if !routes.origin_live(origin, scope) {
+                        if tokio::time::Instant::now() >= probe_deadline {
+                            return Err(Refusal::scoped(Code::ScopeUnknown, "timeout", role));
+                        }
+                        service.check_cached_scope(scope, role)?;
                     }
-                    service.check_cached_scope(scope, role)?;
                 }
+                slot.send()
+            };
+            let queued = if foreground {
+                service.store.final_foreground_gate(
+                    &stored.record.incarnation,
+                    nonce,
+                    stored.generation,
+                    policy_generation,
+                    &current,
+                    send,
+                )
+            } else {
+                service.store.final_gate(
+                    &stored.record.incarnation,
+                    nonce,
+                    stored.generation,
+                    policy_generation,
+                    &current,
+                    send,
+                )
+            };
+            queued
+        };
+        let queued = match queued {
+            Ok(queued) => queued,
+            Err(crate::gh_shim_speech::store::GateError::BeforeSend(error)) => return Err(error),
+            Err(crate::gh_shim_speech::store::GateError::AfterSend) => {
+                return Ok(RelayReply::refused(
+                    "outcome_unknown",
+                    "plexus",
+                    "the request was queued but its final database commit failed",
+                ))
             }
-            slot.send()
         };
-        let queued = if foreground {
-            service.store.final_foreground_gate(
-                &stored.record.incarnation,
-                nonce,
-                stored.generation,
-                policy_generation,
-                &current,
-                send,
-            )
-        } else {
-            service.store.final_gate(
-                &stored.record.incarnation,
-                nonce,
-                stored.generation,
-                policy_generation,
-                &current,
-                send,
-            )
-        };
-        queued
-    };
-    let queued = match queued {
-        Ok(queued) => queued,
-        Err(crate::gh_shim_speech::store::GateError::BeforeSend(error)) => return Err(error),
-        Err(crate::gh_shim_speech::store::GateError::AfterSend) => {
-            return Ok(RelayReply::refused(
-                "outcome_unknown",
-                "plexus",
-                "the request was queued but its final database commit failed",
-            ))
-        }
-    };
-    let reply = match queued.response().await {
-        Ok(reply) => reply,
-        Err(crate::gh_shim_speech::partner::QueuedResponseError::DigestFieldUnknown(reply)) => {
-            reply
-        }
-        Err(crate::gh_shim_speech::partner::QueuedResponseError::NotSent(refusal)) => {
-            return Ok(RelayReply::task_refused(refusal));
-        }
-        Err(crate::gh_shim_speech::partner::QueuedResponseError::Unknown(cause)) => {
-            return Ok(RelayReply::refused(
-                "outcome_unknown",
-                "plexus",
-                format!("the queued write returned no verifiable result ({cause})"),
-            ))
+        match queued.response().await {
+            Ok(reply) => break (reply, dispatch_generation),
+            Err(partner::QueuedResponseError::DigestFieldUnknown(_))
+                if negotiate_digest && tokio::time::Instant::now() < probe_deadline =>
+            {
+                // The provider refused before contacting GitHub. Keep the same
+                // nonce and fingerprint, but reserve and revalidate before resending.
+                negotiate_digest = false;
+            }
+            Err(partner::QueuedResponseError::DigestFieldUnknown(reply)) => {
+                break (reply, dispatch_generation);
+            }
+            Err(crate::gh_shim_speech::partner::QueuedResponseError::NotSent(refusal)) => {
+                return Ok(RelayReply::task_refused(refusal));
+            }
+            Err(crate::gh_shim_speech::partner::QueuedResponseError::Unknown(cause)) => {
+                return Ok(RelayReply::refused(
+                    "outcome_unknown",
+                    "plexus",
+                    format!("the queued write returned no verifiable result ({cause})"),
+                ))
+            }
         }
     };
     let facade = facade_reply(&reply);
@@ -2190,7 +2204,7 @@ impl SubcRelayTransport {
         mut body: Value,
     ) -> Result<Value, TransportError> {
         let consumer = self.consumer().await?;
-        self.write_capabilities.prepare_write(&consumer, &mut body);
+        let _ = self.write_capabilities.prepare_write(&consumer, &mut body);
         let identity = subc_protocol::BindIdentity::new("aft-gh-relay", session.to_string());
         let mut options = subc_client_rs::CallOptions {
             ..subc_client_rs::CallOptions::default()
@@ -2322,7 +2336,7 @@ impl GhRelay {
         project: &str,
         session: &str,
         scope: &ScopeStamp,
-        body: Value,
+        body: impl Into<WriteEnvelope>,
         deadline: tokio::time::Instant,
     ) -> Result<crate::gh_shim_speech::partner::ReservedBotRequest, crate::gh_shim_speech::Refusal>
     {
