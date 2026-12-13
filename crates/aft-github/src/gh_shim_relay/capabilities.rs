@@ -57,8 +57,8 @@ impl WriteCapabilities {
             let same_connection = state.consumer.ptr_eq(&connection);
             let should_probe = match refresh {
                 None => !same_connection,
-                // Late refusals must not erase a replacement connection or a
-                // capability answer already being refreshed by another read.
+                // A read that rejects action_digest can arrive after the
+                // connection changed or another read refreshed capabilities.
                 Some(generation) => same_connection && state.generation == generation,
             };
             if !should_probe {
