@@ -1853,6 +1853,80 @@ async fn bound_bot_observation_survives_relay_restart_and_empty_binding_read() {
     assert!(marker.is_file());
 }
 
+#[tokio::test]
+async fn write_never_waits_for_role_description() {
+    for silence_describe in [true, false] {
+        let daemon = fake_daemon(DaemonScript {
+            silence_describe,
+            reply: Some(Arc::new(|body, _| {
+                if body["name"] == "role.describe" {
+                    json!({"error":{"code":"unavailable"}})
+                } else {
+                    json!({"result":{"sent":true}})
+                }
+            })),
+            ..Default::default()
+        })
+        .await;
+        let transport = daemon.transport().await;
+        let stamp = delegating_stamp();
+        let body = github_call(
+            json!({"op":"bot_request", "request_nonce":"nonce", "request":{"action":"issue comment"}}),
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let slot = transport
+            .reserve_scoped("/p", "reserved", &stamp, body.clone(), deadline)
+            .await
+            .unwrap();
+        assert_eq!(
+            slot.send().unwrap().response().await.unwrap()["result"]["sent"],
+            true
+        );
+        let selector = scope_selector(&stamp);
+        let answer = tokio::time::timeout(
+            Duration::from_secs(2),
+            transport.plexus("/p", "direct", Some(&selector), body.clone()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(answer["result"]["sent"], true);
+        let writes: Vec<_> = daemon
+            .requests()
+            .into_iter()
+            .filter(|request| request["arguments"]["op"] == "bot_request")
+            .collect();
+        assert_eq!(writes, vec![body.clone(), body]);
+    }
+}
+
+#[tokio::test]
+async fn binding_reply_survives_governance_marker_io_failure() {
+    let response = json!({"result":{"repo_binding_generation":1,"bindings":[
+        {"agent_id":"agent-x","repository":"cortexkit/aft","app_handle_id":"app-x"}
+    ]}});
+    let expected = response.clone();
+    let daemon = fake_daemon(DaemonScript {
+        reply: Some(Arc::new(move |_, _| response.clone())),
+        ..Default::default()
+    })
+    .await;
+    let inaccessible_root = daemon._dir.path().join("not-a-directory");
+    std::fs::write(&inaccessible_root, b"regular file").unwrap();
+    let mut transport = daemon.transport().await;
+    transport.governed_state_root = Some(inaccessible_root);
+    let reply = transport
+        .plexus(
+            "/p",
+            "binding-session",
+            None,
+            agent_bindings_call("agent-x"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply, expected);
+}
+
 #[test]
 fn read_relay_uses_github_read_and_the_ticket_scope_without_identity_fields() {
     let ticket = crate::gh_shim_ticket::ScopedTicket::issue("ses-read", "read-call", "/p");

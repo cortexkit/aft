@@ -522,9 +522,7 @@ fn gh_shim_governed_latch_refuses_bot_commands_across_restarts() {
         "accepting a signed manifest must latch governance"
     );
     let read_with_manifest = run(&read, true);
-    assert_eq!(read_with_manifest.status.code(), Some(86));
-    assert!(String::from_utf8_lossy(&read_with_manifest.stderr)
-        .contains("gh_shim_governance_unavailable"));
+    assert_eq!(read_with_manifest.status.code(), Some(73));
     for entry in fs::read_dir(&root).unwrap().map(Result::unwrap) {
         if entry.path() != marker {
             if entry.file_type().unwrap().is_dir() {
@@ -536,15 +534,14 @@ fn gh_shim_governed_latch_refuses_bot_commands_across_restarts() {
     }
     fs::remove_file(&recorder).unwrap();
 
-    for args in [&write[..], &read[..]] {
-        let refused = run(args, true);
-        assert_eq!(refused.status.code(), Some(86));
-        assert!(String::from_utf8_lossy(&refused.stderr).contains("gh_shim_governance_unavailable"));
-    }
+    let refused = run(&write, true);
+    assert_eq!(refused.status.code(), Some(86));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("gh_shim_manifest_unavailable: GitHub writes are refused because this machine's signed routing manifest is missing or invalid"));
     assert!(
         !recorder.exists(),
         "bot commands went through the operator's gh"
     );
+    assert_eq!(run(&read, true).status.code(), Some(73));
     assert_eq!(run(&read, false).status.code(), Some(73));
 }
 
