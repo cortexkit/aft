@@ -58,7 +58,7 @@ fn padded_reply_key_uses_callgraph_callers_format() {
         json!({"op ": "callers", "path": "main.rs", "symbol": "main"}),
     );
     assert!(result.response.success, "{:?}", result.response);
-    assert_eq!(result.text, "0 callers");
+    assert_eq!(result.text, "0 callers · 0 file groups");
 }
 
 #[test]
