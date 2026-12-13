@@ -289,7 +289,7 @@ export async function createHarness(
   );
 
   const hashlineEffective = config.edit_mode === "hashline";
-  pool.setConfigureOverride("edit_slot_survives", hashlineEffective);
+  if (hashlineEffective) pool.setConfigureOverride("edit_slot_survives", true);
   const bridge = pool.getBridge(tempDir);
   const storageDir = join(tempDir, ".aft-storage");
   const ctx: PluginContext = { pool, config, storageDir, hashlineEffective };

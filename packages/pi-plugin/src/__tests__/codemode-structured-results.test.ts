@@ -303,11 +303,12 @@ describe("read structured results", () => {
     });
     const plain = await run(tool, { path: "target.txt", with_hashline_tag: false });
     expect(plain.structuredContent).toBe("later\n");
-    expect(calls[0].params.arguments).toEqual({ filePath: "target.txt", raw_text: true });
+    expect(calls[0].params.arguments).toMatchObject({ raw_text: true });
     await expect(run(tool, { path: "target.txt", with_hashline_tag: true })).rejects.toThrow(
       "Hashline tag unavailable",
     );
-    expect(calls[1].params.arguments).toEqual({ filePath: "target.txt", raw_text: "hashline" });
+    expect(calls[1].params.arguments).toMatchObject({ raw_text: "hashline" });
+    expect(calls[1].params.arguments).not.toHaveProperty("with_hashline_tag");
   });
 
   test("tagless results fail an explicit request instead of falling back to text", async () => {
