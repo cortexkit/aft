@@ -7175,15 +7175,17 @@ mod deferred_terminal_tests {
             ) else {
                 panic!("inspect must defer");
             };
+            // Positive waits: a loaded Windows runner can take several
+            // seconds to schedule the worker, so allow it generously.
             entered
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("worker reached gate");
             assert!((pending.poll)(&ctx).is_none());
             *clock.lock().unwrap() = start + Duration::from_millis(250);
             let response = (pending.poll)(&ctx).expect("reply cutoff must return a payload");
             assert!(response.success, "{response:?}");
             assert!((pending.poll)(&ctx).is_none(), "only one terminal reply");
-            let join_deadline = Instant::now() + Duration::from_secs(5);
+            let join_deadline = Instant::now() + Duration::from_secs(30);
             while wake.generation() == 0 {
                 assert!(
                     Instant::now() < join_deadline,
