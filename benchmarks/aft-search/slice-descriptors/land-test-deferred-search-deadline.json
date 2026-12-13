@@ -1,0 +1,7 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["crates/aft/tests/integration/tool_call_parity_test.rs"],
+  "note": "Test-only: a longer request deadline in one deferred-search unit test. Search requests, ranking and replies are unchanged."
+}

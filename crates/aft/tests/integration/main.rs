@@ -34,6 +34,7 @@ mod bash_pty_test;
 mod bash_reply_timing_contract_test;
 mod bash_rewrite_differential_test;
 mod bash_rewrite_test;
+mod bash_structured_output_test;
 mod bash_tasks_dual_write_test;
 mod bash_tasks_retention_test;
 mod bash_test;

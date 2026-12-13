@@ -11,7 +11,9 @@ use aft_store::checkout::{PathKind, PathRecord};
 
 use super::DataGraph;
 use crate::callgraph_store::CallGraphRead;
-use crate::commands::callgraph_store_adapter::{response_with_admitted_view, serialized_response};
+use crate::commands::callgraph_store_adapter::{
+    coverage, response_with_admitted_view, serialized_response,
+};
 use crate::context::{AppContext, WorkerSearchTool};
 use crate::data_layer::checkout::{CheckoutView, PlaneStatus};
 use crate::data_layer::query::{AdmittedSlices, SliceReader, SliceSource};
@@ -519,6 +521,15 @@ impl<'a> OpsGraph<'a> {
         &self.view
     }
 
+    pub(in crate::commands) fn coverage_refusal(&self, id: &str, file: &Path) -> Option<Response> {
+        let response = coverage::refusal(id, &self.view, file)?;
+        let path = super::relative(self.view.root(), file)?;
+        self.policy
+            .as_ref()
+            .is_none_or(|policy| policy.admits(&path))
+            .then_some(response)
+    }
+
     /// The error for a read of the call graph that failed. Its detail names
     /// stored files, so it is shown only for the session's own checkout and
     /// only when the request may read every file of it.
@@ -594,11 +605,18 @@ impl<'a> OpsGraph<'a> {
         response: Response,
         queried_paths: &[&Path],
     ) -> Response {
-        response_with_admitted_view(response, Some(&self.view), queried_paths, |path| {
+        let mut response =
+            response_with_admitted_view(response, Some(&self.view), queried_paths, |path| {
+                self.policy
+                    .as_ref()
+                    .is_none_or(|policy| path.to_str().is_some_and(|path| policy.admits(path)))
+            });
+        coverage::disclose(&mut response, &self.view, queried_paths, |path| {
             self.policy
                 .as_ref()
-                .is_none_or(|policy| path.to_str().is_some_and(|path| policy.admits(path)))
-        })
+                .is_none_or(|policy| policy.admits(path))
+        });
+        response
     }
 
     pub(in crate::commands) fn serialize(

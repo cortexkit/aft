@@ -106,143 +106,188 @@ pub(crate) fn handle_comment_edit(
     match_text: &str,
     replacement: &str,
 ) -> Response {
-    if let Err(response) = require_write_enabled(req, ctx) {
-        return response;
-    }
-    let resource = match parse_resource(resource_spelling) {
-        Ok(resource) => resource,
-        Err(error) => {
-            return Response::error(&req.id, "invalid_resource", format!("edit: {error}"));
-        }
-    };
-    let Some(selector) = resource.comment_selector.as_ref() else {
-        return Response::error(
-            &req.id,
-            "invalid_request",
-            "edit: GitHub comment paths must use issue://N/comments/K or pr://N/comments/K",
-        );
-    };
-    let Some(ordinal) = selector.single_positive_ordinal() else {
-        return Response::error(
-            &req.id,
-            "invalid_request",
-            "edit: GitHub comments support exactly one positive comment ordinal",
-        );
-    };
-    let base = resource.without_comment_selector();
-    let working_directory = working_directory(ctx);
-    let completion =
-        match reread_resource(req, ctx, &base.base_spelling(), working_directory.clone()) {
-            Ok(completion) => completion,
-            Err(response) => return response,
-        };
-    let Some(document) = completion.document.as_ref() else {
-        return Response::error(
-            &req.id,
-            "github_write_failed",
-            "GitHub comment editing requires a successful live read",
-        );
-    };
-    let comment = match crate::github_read::discussion_target_at_ordinal(document, ordinal) {
-        Some(crate::github_read::GithubDiscussionTarget::Comment(comment)) => comment.clone(),
-        Some(crate::github_read::GithubDiscussionTarget::ReviewThreadComment) => {
-            return Response::error(
-                &req.id,
-                "invalid_request",
-                "Pull-request review-thread comments are out of scope; edit a conversation comment instead",
-            );
-        }
-        Some(crate::github_read::GithubDiscussionTarget::Other) => {
-            return Response::error(
-                &req.id,
-                "invalid_request",
-                "The selected discussion ordinal is not an editable conversation comment; review-thread comments are out of scope",
-            );
-        }
-        None => {
-            return Response::error(
-                &req.id,
-                "invalid_comment_selector",
-                format!("Comment ordinal {ordinal} is outside the live discussion"),
-            );
-        }
-    };
-    let comment_url = match comment.url.as_deref() {
-        Some(url) => url,
-        None => {
-            return Response::error(
-                &req.id,
-                "github_write_failed",
-                "The selected GitHub comment has no stable URL for an id-addressed edit",
-            );
-        }
-    };
-    let comment_id = match issue_comment_id(comment_url) {
-        Some(id) => id,
-        None => {
-            return Response::error(
-                &req.id,
-                "invalid_request",
-                "Pull-request review-thread comments are out of scope; the selected URL is not an issue comment",
-            );
-        }
+    let target = match load_comment_edit_target(req, ctx, resource_spelling) {
+        Ok(target) => target,
+        Err(response) => return response,
     };
     let (edited_body, replacements) = match apply_comment_match(
         req,
         resource_spelling,
-        &comment.body,
+        &target.body,
         match_text,
         replacement,
     ) {
         Ok(result) => result,
         Err(response) => return response,
     };
-    if crate::edit::wants_preview(&req.params) {
-        return Response::success(
+    if !crate::edit::wants_preview(&req.params) && target.body == edited_body {
+        return crate::edit::no_change_response(&req.id);
+    }
+    target.send(req, ctx, resource_spelling, edited_body, replacements)
+}
+
+pub(super) struct CommentEditTarget {
+    pub body: String,
+    repository: String,
+    ordinal: usize,
+    comment_url: String,
+    comment_id: u64,
+    working_directory: PathBuf,
+}
+
+pub(super) fn load_comment_edit_target(
+    req: &RawRequest,
+    ctx: &AppContext,
+    resource_spelling: &str,
+) -> Result<CommentEditTarget, Response> {
+    require_write_enabled(req, ctx)?;
+    let resource = parse_resource(resource_spelling)
+        .map_err(|error| Response::error(&req.id, "invalid_resource", format!("edit: {error}")))?;
+    let Some(selector) = resource.comment_selector.as_ref() else {
+        return Err(Response::error(
+            &req.id,
+            "invalid_request",
+            "edit: GitHub comment paths must use issue://N/comments/K or pr://N/comments/K",
+        ));
+    };
+    let Some(ordinal) = selector.single_positive_ordinal() else {
+        return Err(Response::error(
+            &req.id,
+            "invalid_request",
+            "edit: GitHub comments support exactly one positive comment ordinal",
+        ));
+    };
+    let base = resource.without_comment_selector();
+    let working_directory = working_directory(ctx);
+    let completion = reread_resource(req, ctx, &base.base_spelling(), working_directory.clone())?;
+    let Some(document) = completion.document else {
+        return Err(Response::error(
+            &req.id,
+            "github_write_failed",
+            "GitHub comment editing requires a successful live read",
+        ));
+    };
+    let comment = match crate::github_read::discussion_target_at_ordinal(&document, ordinal) {
+        Some(crate::github_read::GithubDiscussionTarget::Comment(comment)) => comment,
+        Some(crate::github_read::GithubDiscussionTarget::ReviewThreadComment) => {
+            return Err(Response::error(
+                &req.id,
+                "invalid_request",
+                "Pull-request review-thread comments are out of scope; edit a conversation comment instead",
+            ));
+        }
+        Some(crate::github_read::GithubDiscussionTarget::Other) => {
+            return Err(Response::error(
+                &req.id,
+                "invalid_request",
+                "The selected discussion ordinal is not an editable conversation comment; review-thread comments are out of scope",
+            ));
+        }
+        None => {
+            return Err(Response::error(
+                &req.id,
+                "invalid_comment_selector",
+                format!("Comment ordinal {ordinal} is outside the live discussion"),
+            ));
+        }
+    };
+    let comment_url = match comment.url.as_deref() {
+        Some(url) => url,
+        None => {
+            return Err(Response::error(
+                &req.id,
+                "github_write_failed",
+                "The selected GitHub comment has no stable URL for an id-addressed edit",
+            ));
+        }
+    };
+    let comment_id = match issue_comment_id(comment_url) {
+        Some(id) => id,
+        None => {
+            return Err(Response::error(
+                &req.id,
+                "invalid_request",
+                "Pull-request review-thread comments are out of scope; the selected URL is not an issue comment",
+            ));
+        }
+    };
+    Ok(CommentEditTarget {
+        body: comment.body.clone(),
+        comment_url: comment_url.to_owned(),
+        repository: document.repository,
+        ordinal,
+        comment_id,
+        working_directory,
+    })
+}
+
+impl CommentEditTarget {
+    pub(super) fn snapshot_key(&self) -> PathBuf {
+        comment_snapshot_key(&self.repository, self.comment_id)
+    }
+
+    pub(super) fn send(
+        self,
+        req: &RawRequest,
+        ctx: &AppContext,
+        resource_spelling: &str,
+        edited_body: String,
+        replacements: usize,
+    ) -> Response {
+        let Self {
+            body,
+            repository,
+            ordinal,
+            comment_url,
+            comment_id,
+            working_directory,
+        } = self;
+        if crate::edit::wants_preview(&req.params) {
+            return Response::success(
+                &req.id,
+                serde_json::json!({
+                    "resource": resource_spelling,
+                    "ordinal": ordinal,
+                    "replacements": replacements,
+                    "preview_diff": edited_body,
+                    // GitHub caps a comment body at 65,536 characters, so its diff cannot grow large.
+                    "metadata": { "diff": crate::edit::build_unbounded_unified_diff(resource_spelling, &body, &edited_body) },
+                    "text": edited_body,
+                }),
+            );
+        }
+        if body != edited_body {
+            let patch_body = serde_json::json!({ "body": edited_body }).to_string();
+            let args = vec![
+                "api".to_string(),
+                "--method".to_string(),
+                "PATCH".to_string(),
+                format!("repos/{repository}/issues/comments/{comment_id}"),
+                "--input".to_string(),
+                "-".to_string(),
+            ];
+            let output = match run_governed_gh(ctx, req, &working_directory, &args, &patch_body) {
+                Ok(output) => output,
+                Err(error) => return Response::error(&req.id, "github_write_failed", error),
+            };
+            if !output.status.success() {
+                return gh_failure_response(req, output, "GitHub comment edit failed");
+            }
+        }
+
+        Response::success(
             &req.id,
             serde_json::json!({
                 "resource": resource_spelling,
+                "comment_url": comment_url,
                 "ordinal": ordinal,
                 "replacements": replacements,
-                "preview_diff": edited_body,
+                "text": format!("{comment_url}\nComment ordinal: {ordinal}\n{SAFETY_NOTICE}"),
                 // GitHub caps a comment body at 65,536 characters, so its diff cannot grow large.
-                "metadata": { "diff": crate::edit::build_unbounded_unified_diff(resource_spelling, &comment.body, &edited_body) },
-                "text": edited_body,
+                "metadata": { "diff": crate::edit::build_unbounded_unified_diff(resource_spelling, &body, &edited_body) },
             }),
-        );
+        )
     }
-    if comment.body == edited_body {
-        return crate::edit::no_change_response(&req.id);
-    }
-    let patch_body = serde_json::json!({ "body": edited_body }).to_string();
-    let args = vec![
-        "api".to_string(),
-        "--method".to_string(),
-        "PATCH".to_string(),
-        format!("repos/{}/issues/comments/{comment_id}", document.repository),
-        "--input".to_string(),
-        "-".to_string(),
-    ];
-    let output = match run_governed_gh(ctx, req, &working_directory, &args, &patch_body) {
-        Ok(output) => output,
-        Err(error) => return Response::error(&req.id, "github_write_failed", error),
-    };
-    if !output.status.success() {
-        return gh_failure_response(req, output, "GitHub comment edit failed");
-    }
-
-    Response::success(
-        &req.id,
-        serde_json::json!({
-            "resource": resource_spelling,
-            "comment_url": comment_url,
-            "ordinal": ordinal,
-            "replacements": replacements,
-            "text": format!("{comment_url}\nComment ordinal: {ordinal}\n{SAFETY_NOTICE}"),
-            // GitHub caps a comment body at 65,536 characters, so its diff cannot grow large.
-            "metadata": { "diff": crate::edit::build_unbounded_unified_diff(resource_spelling, &comment.body, &edited_body) },
-        }),
-    )
 }
 
 fn apply_comment_match(
@@ -367,10 +412,15 @@ fn apply_comment_match(
     }
 }
 
-fn issue_comment_id(comment_url: &str) -> Option<u64> {
+pub(super) fn issue_comment_id(comment_url: &str) -> Option<u64> {
     comment_url
         .split_once("#issuecomment-")
         .and_then(|(_, id)| id.parse().ok())
+}
+
+pub(super) fn comment_snapshot_key(repository: &str, comment_id: u64) -> PathBuf {
+    // Ordinals can shift as the discussion changes; tags belong to the stable comment ID.
+    PathBuf::from(format!("issue://{repository}/comments/{comment_id}"))
 }
 
 pub(crate) fn require_write_enabled(req: &RawRequest, ctx: &AppContext) -> Result<(), Response> {

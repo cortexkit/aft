@@ -526,6 +526,7 @@ jobs:
           package-manager-cache: false
 
       - uses: ./.github/actions/windows-ci-defender
+      - uses: ./.github/actions/windows-ci-pagefile
 
       - uses: dtolnay/rust-toolchain@stable
         with:

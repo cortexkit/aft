@@ -1,4 +1,5 @@
 use super::*;
+use crate::lsp::registry::TeardownMode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Completion flag for a server start running without the manager lock. A
