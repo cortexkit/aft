@@ -176,7 +176,9 @@ maybeDescribe("e2e bash command (Pi adapter + bridge + Rust)", () => {
   ): Promise<Record<string, unknown>> {
     const launched = await h.bridge.send("bash", args);
     expect(launched.success).toBe(true);
-    expect(launched.status).toBe("running");
+    // A fast command can finish before the spawn reply is built; bash_status
+    // below reads the finished task either way.
+    expect(["running", "completed"]).toContain(String(launched.status));
     const taskId = launched.task_id as string;
     const started = Date.now();
     while (Date.now() - started < 5_000) {
