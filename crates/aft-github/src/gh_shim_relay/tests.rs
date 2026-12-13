@@ -1816,69 +1816,6 @@ async fn action_digest_in_scoped_reservation_stays_outside_the_bot_request() {
 }
 
 #[tokio::test]
-async fn digest_refusal_only_refreshes_the_consumer_and_probe_that_decorated_it() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let advertised = Arc::new(AtomicBool::new(true));
-    let provider = advertised.clone();
-    let daemon = fake_daemon(DaemonScript {
-        reply: Some(Arc::new(move |_, _| {
-            if provider.load(Ordering::SeqCst) {
-                json!({"capabilities":[capabilities::ACTION_DIGEST_CAPABILITY]})
-            } else {
-                json!({})
-            }
-        })),
-        ..Default::default()
-    })
-    .await;
-    let cache = Arc::new(capabilities::WriteCapabilities::default());
-    let request = github_call(
-        json!({"op":"bot_request", "request_nonce":"nonce", "request":{"action":"issue comment"}}),
-    );
-    let old = Arc::new(daemon.consumer().await);
-    cache.discover(old.clone()).unwrap().await.unwrap();
-    let old_decoration = cache.prepare_write(&old, &mut request.clone()).unwrap();
-
-    let current = Arc::new(daemon.consumer().await);
-    cache.discover(current.clone()).unwrap().await.unwrap();
-    let current_decoration = cache.prepare_write(&current, &mut request.clone()).unwrap();
-    assert!(cache.refresh_rejected(old, old_decoration).is_none());
-    assert!(cache
-        .prepare_write(&current, &mut request.clone())
-        .is_some());
-
-    let probe = cache
-        .refresh_rejected(current.clone(), current_decoration)
-        .unwrap();
-    assert!(cache
-        .prepare_write(&current, &mut request.clone())
-        .is_none());
-    assert!(cache
-        .refresh_rejected(current.clone(), current_decoration)
-        .is_none());
-    probe.await.unwrap();
-    let new_decoration = cache.prepare_write(&current, &mut request.clone()).unwrap();
-    assert!(cache
-        .refresh_rejected(current.clone(), current_decoration)
-        .is_none());
-
-    advertised.store(false, Ordering::SeqCst);
-    cache
-        .refresh_rejected(current.clone(), new_decoration)
-        .unwrap()
-        .await
-        .unwrap();
-    assert!(cache
-        .prepare_write(&current, &mut request.clone())
-        .is_none());
-    assert_eq!(
-        daemon.requests().len(),
-        4,
-        "one probe per refresh or consumer"
-    );
-}
-
-#[tokio::test]
 async fn bound_bot_observation_survives_relay_restart_and_empty_binding_read() {
     let response = Arc::new(Mutex::new(
         json!({"result":{"repo_binding_generation":1,"bindings":[]}}),

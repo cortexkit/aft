@@ -12,11 +12,7 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 struct Discovery {
     consumer: Weak<SubcConsumer>,
     action_digest: bool,
-    generation: u64,
 }
-
-#[derive(Clone, Copy)]
-pub(super) struct DigestDecoration(u64);
 
 #[derive(Default)]
 pub(super) struct WriteCapabilities(Mutex<Discovery>);
@@ -28,46 +24,20 @@ impl WriteCapabilities {
         self: &Arc<Self>,
         consumer: Arc<SubcConsumer>,
     ) -> Option<tokio::task::JoinHandle<()>> {
-        self.start_probe(consumer, None)
-    }
-
-    pub(super) fn refresh_rejected(
-        self: &Arc<Self>,
-        consumer: Arc<SubcConsumer>,
-        decoration: DigestDecoration,
-    ) -> Option<tokio::task::JoinHandle<()>> {
-        self.start_probe(consumer, Some(decoration))
-    }
-
-    fn start_probe(
-        self: &Arc<Self>,
-        consumer: Arc<SubcConsumer>,
-        rejected: Option<DigestDecoration>,
-    ) -> Option<tokio::task::JoinHandle<()>> {
         let connection = Arc::downgrade(&consumer);
-        let generation = {
+        {
             let mut state = self
                 .0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let same_connection = state.consumer.ptr_eq(&connection);
-            let should_probe = match rejected {
-                None => !same_connection,
-                Some(rejected) => {
-                    same_connection && state.generation == rejected.0 && state.action_digest
-                }
-            };
-            if !should_probe {
+            if state.consumer.ptr_eq(&connection) {
                 return None;
             }
-            let generation = state.generation.wrapping_add(1);
             *state = Discovery {
                 consumer: connection.clone(),
                 action_digest: false,
-                generation,
             };
-            generation
-        };
+        }
         let cache = Arc::clone(self);
         Some(tokio::spawn(async move {
             let enabled = match describe(&consumer).await {
@@ -83,36 +53,26 @@ impl WriteCapabilities {
                 .0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.consumer.ptr_eq(&connection) && state.generation == generation {
+            if state.consumer.ptr_eq(&connection) {
                 state.action_digest = enabled;
             }
         }))
     }
 
-    pub(super) fn prepare_write(
-        &self,
-        consumer: &Arc<SubcConsumer>,
-        body: &mut Value,
-    ) -> Option<DigestDecoration> {
-        let decoration = {
+    pub(super) fn prepare_write(&self, consumer: &Arc<SubcConsumer>, body: &mut Value) {
+        let enabled = {
             let state = self
                 .0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (state.action_digest && state.consumer.ptr_eq(&Arc::downgrade(consumer)))
-                .then_some(DigestDecoration(state.generation))
-        }?;
-        body["arguments"]["action_digest"] = json!(action_digest(body)?);
-        Some(decoration)
+            state.action_digest && state.consumer.ptr_eq(&Arc::downgrade(consumer))
+        };
+        if enabled {
+            if let Some(digest) = action_digest(body) {
+                body["arguments"]["action_digest"] = json!(digest);
+            }
+        }
     }
-}
-
-/// Retry only when the provider explicitly says it did not recognize the digest
-/// field and sent nothing to GitHub. A generic invalid-parameters error proves neither.
-pub(super) fn unknown_digest_field(
-    _reply: &Result<impl AsRef<[u8]>, subc_client_rs::CallError>,
-) -> Option<Value> {
-    None
 }
 
 async fn describe(consumer: &SubcConsumer) -> Result<Value, String> {
@@ -177,21 +137,4 @@ pub(super) fn advertises_read_bulk(description: &Value) -> bool {
                         .is_some_and(|ops| ops.iter().any(|value| value == READ_BULK_OPERATION))
             })
         })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn digest_mismatch_and_uncertain_transmission_never_allow_a_legacy_retry() {
-        for error in [
-            json!({"code": ACTION_DIGEST_UNSUPPORTED, "field": "action_digest", "transmission": "not_sent"}),
-            json!({"code": "invalid_params", "field": "action_digest"}),
-            json!({"code": "invalid_params", "field": "action_digest", "transmission": "unknown"}),
-        ] {
-            let reply = Ok(serde_json::to_vec(&json!({"error": error})).unwrap());
-            assert!(unknown_digest_field(&reply).is_none());
-        }
-    }
 }
