@@ -37,20 +37,20 @@ impl Storage {
         self.root.join("grammars")
     }
 
-    fn directory(&self, create: bool) -> io::Result<PinnedDir> {
+    fn publication_directory(&self) -> io::Result<PinnedDir> {
         let folder = self.folder();
         crate::cache_location::refuse_durable_cache_write(&folder)?;
-        if create && (self.fault == StorageFault::Admit || self.fault == StorageFault::Create) {
+        if self.fault == StorageFault::Admit || self.fault == StorageFault::Create {
             return Err(io::Error::other("injected grammar storage failure"));
         }
-        if create {
-            crate::private_storage::create_dir_all(&folder)?;
-        }
-        if let Some(access) = crate::cache_location::pin_cache_path(&folder)? {
-            access.directory(false)
-        } else {
-            PinnedDir::repair_open_path(&folder)
-        }
+        crate::private_storage::create_dir_all(&folder)?;
+        crate::cache_location::pin_cache_child_directory(&folder)
+    }
+
+    fn read_directory(&self) -> io::Result<PinnedDir> {
+        let folder = self.folder();
+        crate::cache_location::refuse_durable_cache_write(&folder)?;
+        crate::cache_location::pin_cache_child_directory_for_verified_read(&folder)
     }
 
     fn read_at(&self, dir: &PinnedDir, manifest: &GrammarManifest) -> io::Result<Option<Vec<u8>>> {
@@ -108,7 +108,7 @@ impl Storage {
     }
 
     pub fn read(&self, manifest: &GrammarManifest) -> io::Result<Option<Vec<u8>>> {
-        match self.directory(false) {
+        match self.read_directory() {
             Ok(dir) => self.read_at(&dir, manifest),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
@@ -118,7 +118,7 @@ impl Storage {
     /// Publish verified bytes atomically. Return only bytes
     /// re-read and verified from storage, never the download buffer.
     pub fn publish(&self, manifest: &GrammarManifest, bytes: &[u8]) -> io::Result<Vec<u8>> {
-        let dir = self.directory(true)?;
+        let dir = self.publication_directory()?;
         if !verified(manifest, bytes) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

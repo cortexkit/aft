@@ -25,7 +25,7 @@ fn review_gpt10_opus9_grammar_publication_writes_one_staged_file() {
         root: root.path().into(),
         fault: StorageFault::None,
     };
-    storage.directory(true).unwrap();
+    storage.publication_directory().unwrap();
     let folder = CString::new(storage.folder().as_os_str().as_bytes()).unwrap();
     // Read the kernel's queued directory events after synchronous publication.
     let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
