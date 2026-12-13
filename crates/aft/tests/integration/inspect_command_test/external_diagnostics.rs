@@ -167,6 +167,10 @@ fn saved_external_rust_errors_stay_in_the_approved_scope() {
             baseline["summary"]["diagnostics"]["errors"],
             "unscoped inspect must not count external compiler errors: {unscoped:#}"
         );
+        assert!(
+            !rust_readiness::has_saved_compiler_check(&unscoped["summary"]["diagnostics"]),
+            "the external saved check must not certify the local workspace: {unscoped:#}"
+        );
     }
     assert_eq!(
         scoped_revoked["inspect_terminal"], "partial",

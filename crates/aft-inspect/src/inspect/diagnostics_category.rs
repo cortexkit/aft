@@ -434,7 +434,11 @@ fn collect_diagnostics_category(
             .min(Instant::now() + crate::lsp::completed_rust_check::BUDGET);
         let mut saved =
             crate::lsp::manager::LspManager::saved_rust_checks_unlocked(&manager, deadline);
-        saved.retain(|key, _| accepts(key));
+        // An external check must not mark a producer as ready for an unscoped
+        // inspect, even when the session still has approval for the folder.
+        saved.retain(|key, _| {
+            accepts(key) && (scoped.is_some() || key.root.starts_with(&snapshot.project_root))
+        });
         saved
     };
     let collect = |sweep: Option<&ScopedSweep>| {
@@ -704,6 +708,7 @@ fn collect_diagnostics_category(
                 .insert((server_id(&key), key.root.clone()));
         }
         collection.apply_saved_check(
+            snapshot,
             &key,
             check,
             scoped.as_ref().map(|(files, _, _)| &*files.files),
@@ -1363,11 +1368,19 @@ fn inspect_producer_keys_for_file(snapshot: &InspectSnapshot, file: &Path) -> Ve
 impl DiagnosticsCollection {
     fn apply_saved_check(
         &mut self,
+        snapshot: &InspectSnapshot,
         key: &ServerKey,
         check: crate::lsp::completed_rust_check::SavedCheck,
         scoped_files: Option<&[PathBuf]>,
         is_compiler_only: impl Fn(&StoredDiagnostic) -> bool,
     ) {
+        // Saved checks can contain files outside the server's workspace. Apply
+        // the folder boundary before enqueuing their rows; scoped collection
+        // also intersects the saved rows with the requested paths in apply_scope.
+        let accepts_file = |file: &Path| {
+            (scoped_files.is_some() || file.starts_with(&snapshot.project_root))
+                && accepts_diagnostics_boundary(snapshot, key, file)
+        };
         let producer = (server_id(key), key.root.clone());
         self.checking_producers.remove(&producer);
         self.authoritative_empty_producers.insert(server_id(key));
@@ -1385,7 +1398,10 @@ impl DiagnosticsCollection {
                 || !is_compiler_only(&row.diagnostic)
         });
         if let Some(files) = scoped_files {
-            for file in files.iter().filter(|file| check.covers(file)) {
+            for file in files
+                .iter()
+                .filter(|file| accepts_file(file) && check.covers(file))
+            {
                 self.saved_files
                     .entry(file.clone())
                     .or_default()
@@ -1393,6 +1409,9 @@ impl DiagnosticsCollection {
             }
         }
         for (file, diagnostics) in check.diagnostics {
+            if !accepts_file(&file) {
+                continue;
+            }
             let rows = diagnostics
                 .into_iter()
                 .map(|diagnostic| CollectedDiagnostic {
@@ -2584,7 +2603,7 @@ mod payload_count_tests {
         }
         let check = crate::lsp::completed_rust_check::SavedCheck::fixture(&rust.root);
         assert!(check.covers(&file));
-        collected.apply_saved_check(&rust, check, None, |row| {
+        collected.apply_saved_check(&snapshot, &rust, check, None, |row| {
             row.message == "replaced compiler error"
         });
 
@@ -2610,6 +2629,36 @@ mod payload_count_tests {
         assert_eq!(gaps[0]["cause"]["producer"], "rust");
         assert_eq!(gaps[1]["cause"]["producer"], "custom-lint");
         assert_eq!(gaps[2]["cause"]["root"], "other");
+    }
+
+    #[test]
+    fn saved_compiler_rows_respect_the_file_boundary_even_for_a_local_producer() {
+        let (_temp, mut snapshot, local, [rust, _]) = saved_rust_fixture();
+        let approved = tempfile::tempdir().unwrap();
+        let external_root = crate::path_identity::canonicalize_normalized(approved.path());
+        let external = external_root.join("external.rs");
+        std::fs::write(&external, "pub fn external() {}\n").unwrap();
+        snapshot.approved_project_folders.push(external_root);
+
+        let mut check = crate::lsp::completed_rust_check::SavedCheck::fixture(&rust.root);
+        let mut diagnostic = collection().diagnostics.remove(0).diagnostic;
+        for file in [&local, &external] {
+            diagnostic.file = file.clone();
+            check
+                .diagnostics
+                .insert(file.clone(), vec![diagnostic.clone()]);
+        }
+
+        let scoped = [local, external];
+        for selected in [None, Some(scoped.as_slice())] {
+            let mut collected = DiagnosticsCollection::default();
+            collected.apply_saved_check(&snapshot, &rust, check.clone(), selected, |_| false);
+            let payload = collected.into_payload(&snapshot);
+            assert_eq!(payload["items"].as_array().unwrap().len(), 1, "{payload:#}");
+            assert_eq!(payload["items"][0]["file"], "src/lib.rs", "{payload:#}");
+            assert_eq!(payload["errors"], 1, "{payload:#}");
+            assert_eq!(payload["by_producer"]["rust"]["errors"], 1, "{payload:#}");
+        }
     }
 
     #[test]
@@ -2640,7 +2689,7 @@ mod payload_count_tests {
                 reason_code: None,
             },
         });
-        collected.apply_saved_check(&rust, check, Some(&[file]), |_| false);
+        collected.apply_saved_check(&snapshot, &rust, check, Some(&[file]), |_| false);
         let payload = collected.into_payload(&snapshot);
         assert_eq!(
             payload["items"][0]["message"], "live native Rust diagnostic",
@@ -2931,7 +2980,7 @@ mod payload_count_tests {
         let check = crate::lsp::completed_rust_check::SavedCheck::fixture(&rust.root);
         assert!(check.covers(&files[0]));
         let mut collected = DiagnosticsCollection::default();
-        collected.apply_saved_check(&rust, check, Some(&files), |_| false);
+        collected.apply_saved_check(&snapshot, &rust, check, Some(&files), |_| false);
         collected.record_scope_coverage_gaps(&ctx, &snapshot, &files, None, None);
         let payload = collected.into_payload(&snapshot);
         assert_eq!(payload["complete"], false, "{payload:#}");
