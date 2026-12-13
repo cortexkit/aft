@@ -37,7 +37,10 @@ impl TaskSink {
         let result = if became_running {
             // Older runners omit Started. Their first output is still a
             // running transition, saved durably at once like Started is.
-            self.commit(|remote| remote.output_received = true)
+            self.commit(|remote| {
+                remote.output_received = true;
+                remote.execution_observed_at_ms = Some(unix_millis());
+            })
         } else if self.progress_elapsed() < PROGRESS_CHECKPOINT_INTERVAL {
             return Ok(());
         } else {
