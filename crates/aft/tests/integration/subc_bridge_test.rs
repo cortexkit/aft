@@ -790,14 +790,12 @@ fn bash_completed_push(task_id: &str, session_id: &str) -> PushFrame {
 }
 
 fn bash_long_running_push(task_id: &str, session_id: &str) -> PushFrame {
-    PushFrame::BashLongRunning(BashLongRunningFrame {
-        launching_identity: None,
-        frame_type: "bash_long_running",
-        task_id: task_id.to_string(),
-        session_id: session_id.to_string(),
-        command: format!("sleep {task_id}"),
-        elapsed_ms: 1_000,
-    })
+    PushFrame::BashLongRunning(BashLongRunningFrame::new(
+        task_id,
+        session_id,
+        format!("sleep {task_id}"),
+        1_000,
+    ))
 }
 
 fn emit_push_frame(ctx: &AppContext, frame: PushFrame) -> bool {

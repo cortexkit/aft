@@ -49,6 +49,7 @@ import {
   cancelPendingWakesForContext,
   clearSessionBgState,
   consumeBgCompletion,
+  formatLongRunningReminder,
   formatPatternMatchReminder,
   formatSystemReminder,
   handleIdleBgCompletions,
@@ -69,6 +70,34 @@ import {
 import type { PluginContext } from "../types.js";
 
 type BridgeResponse = Record<string, unknown>;
+
+test("the long-running reminder shows remote time without changing local bullets", () => {
+  const local = {
+    task_id: "bash-local",
+    session_id: "session",
+    command: "cargo test",
+    elapsed_ms: 3_602_000,
+  };
+  const text = formatLongRunningReminder([
+    local,
+    {
+      ...local,
+      task_id: "bash-queued",
+      elapsed_ms: 3_002_000,
+      remote_timing: { phase: "queued", position: 3 },
+    },
+    {
+      ...local,
+      task_id: "bash-remote",
+      remote_timing: { phase: "running", queued_ms: 3_525_000, running_ms: 77_000 },
+    },
+  ]);
+  expect(text.split("\n").slice(2, 5)).toEqual([
+    "- bash-local still running after 60m 2s: cargo test",
+    "- bash-queued still running after 50m 2s (queued the whole time, position 3): cargo test",
+    "- bash-remote still running after 60m 2s (queued 58m 45s, then running 1m 17s): cargo test",
+  ]);
+});
 
 beforeEach(() => {
   sessionLogSpy.mockClear();

@@ -1,5 +1,6 @@
-//! Byte-compatible ports of the OpenCode plugin's background notice formatters.
+//! Background notice text that matches the plugin renderers.
 
+use crate::protocol::BashRemoteTiming;
 use serde_json::Value;
 
 fn string<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -43,6 +44,14 @@ fn duration(ms: f64) -> String {
     } else {
         format!("{}s", js_number(seconds))
     }
+}
+
+pub(super) fn remote_running_duration(queued_ms: u64, running_ms: u64) -> String {
+    format!(
+        "queued {}, then running {}",
+        duration(queued_ms as f64),
+        duration(running_ms as f64)
+    )
 }
 
 pub fn completion(value: &Value) -> String {
@@ -165,7 +174,22 @@ pub fn long_running(value: &Value) -> String {
     } else {
         command.into()
     };
-    wrap("BACKGROUND BASH STILL RUNNING", &format!("- {} still running after {}: {command}\nUse bash_status({{ taskId: \"...\" }}) to inspect output or bash_kill({{ taskId: \"...\" }}) to terminate.",
+    let timing = match serde_json::from_value(value["remote_timing"].clone()).ok() {
+        Some(BashRemoteTiming::Queued {
+            position: Some(position),
+        }) => {
+            format!(" (queued the whole time, position {position})")
+        }
+        Some(BashRemoteTiming::Queued { position: None }) => " (queued the whole time)".into(),
+        Some(BashRemoteTiming::Running {
+            queued_ms,
+            running_ms,
+        }) => {
+            format!(" ({})", remote_running_duration(queued_ms, running_ms))
+        }
+        None => String::new(),
+    };
+    wrap("BACKGROUND BASH STILL RUNNING", &format!("- {} still running after {}{timing}: {command}\nUse bash_status({{ taskId: \"...\" }}) to inspect output or bash_kill({{ taskId: \"...\" }}) to terminate.",
         string(value, "task_id"), duration(value["elapsed_ms"].as_f64().unwrap_or(0.0))))
 }
 
@@ -264,6 +288,7 @@ fn watch_batch(task: &str, batch: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn runner_notice_text_matches_original_typescript_renderers() {
@@ -281,5 +306,34 @@ mod tests {
             };
             assert_eq!(text, vector["text"], "{}", vector["input"]);
         }
+    }
+
+    #[test]
+    fn long_running_reminders_show_remote_queue_and_execution_time() {
+        let mut frame =
+            json!({"task_id":"bash-demo", "command":"cargo test", "elapsed_ms":3_602_000});
+        let line = |frame: &Value| long_running(frame).lines().nth(2).unwrap().to_owned();
+        assert_eq!(
+            line(&frame),
+            "- bash-demo still running after 60m 2s: cargo test"
+        );
+        frame["elapsed_ms"] = json!(3_002_000);
+        frame["remote_timing"] = json!({"phase":"queued", "position":3});
+        assert_eq!(
+            line(&frame),
+            "- bash-demo still running after 50m 2s (queued the whole time, position 3): cargo test"
+        );
+        frame["remote_timing"] = json!({"phase":"queued"});
+        assert_eq!(
+            line(&frame),
+            "- bash-demo still running after 50m 2s (queued the whole time): cargo test"
+        );
+        frame["elapsed_ms"] = json!(3_602_000);
+        frame["remote_timing"] =
+            json!({"phase":"running", "queued_ms":3_525_000, "running_ms":77_000});
+        assert_eq!(
+            line(&frame),
+            "- bash-demo still running after 60m 2s (queued 58m 45s, then running 1m 17s): cargo test"
+        );
     }
 }
