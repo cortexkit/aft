@@ -65,12 +65,12 @@ impl GitBaseline {
                 if absolute.starts_with(checkout) || checkout.starts_with(&absolute) {
                     return;
                 }
-                let result = (|| {
-                    let name = relative.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-                    let meta = match entry_meta(parent, name) {
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-                        result => result?,
-                    };
+                let name = relative.file_name().expect("listed Git control name");
+                let meta = match entry_meta(parent, name) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+                    result => result,
+                };
+                let result = meta.and_then(|meta| {
                     if (relative == git_path && meta.is_symlink())
                         || baseline_parent.is_some_and(|expected| {
                             !entry_meta(parent, OsStr::new("."))
@@ -86,13 +86,9 @@ impl GitBaseline {
                         Stamp::from(&meta),
                         storage,
                         &mut rename,
-                    )?;
-                    Ok(Some(()))
-                })
-                .transpose();
-                if let Some(result) = result {
-                    changes.record(root, relative, result);
-                }
+                    )
+                });
+                changes.record(root, relative, result);
             };
         match self {
             Self::Absent => candidate(root, git_path, None),
