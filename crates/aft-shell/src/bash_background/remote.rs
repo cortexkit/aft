@@ -8,6 +8,9 @@ mod disclosures;
 #[cfg(unix)]
 #[path = "remote/output_progress.rs"]
 mod output_progress;
+#[path = "remote/phase_timing.rs"]
+mod phase_timing;
+pub(crate) use phase_timing::{remote_phase_note, remote_reminder_timing};
 #[path = "remote/refusal_text.rs"]
 mod refusal_text;
 #[cfg(unix)]
@@ -834,6 +837,9 @@ pub struct RemoteTask {
     pub accepted: bool,
     #[serde(default)]
     pub started: Option<Started>,
+    /// Local wall-clock time when the stream first showed execution had started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) execution_observed_at_ms: Option<u64>,
     pub job_id: Option<Uuid>,
     pub last_seq: Option<u64>,
     #[serde(default)]
@@ -1129,56 +1135,6 @@ impl RemoteProgress {
             phase: RemotePhase::of(remote),
         }
     }
-}
-
-/// Where a still-running remote task is, for bash_status and bash_watch:
-/// `submitting to the runner (capturing inputs)` before a job id arrives, then
-/// waiting on the runner until it supplies queue or execution evidence.
-/// `queued on the runner (N s, position P)` lasts until the runner reports that the
-/// command started, then `the runner stops it N s after it started`, because
-/// the runner enforces the timeout from start, not from queue entry.
-///
-/// It is read from the task's persisted record, so it reads the same after an
-/// AFT restart. `None` for a local task, a finished task, or a final refusal;
-/// a draining refusal awaiting retry is still submitting inputs.
-pub(crate) fn remote_phase_note(metadata: &super::PersistedTask, now_ms: u64) -> Option<String> {
-    if metadata.is_terminal() || metadata.child_pid.is_some() {
-        return None;
-    }
-    let remote = metadata
-        .remote
-        .as_ref()
-        .filter(|remote| remote.terminal.is_none() || !remote.accepted && remote.retry.is_some())?;
-    let phase = RemotePhase::of(remote);
-    if phase == RemotePhase::Submitting {
-        return Some("submitting to the runner (capturing inputs; not accepted yet)".to_string());
-    }
-    if phase == RemotePhase::Running {
-        // The request asks the runner for this many whole seconds (see
-        // `spawn_remote`), so round up the same way.
-        return Some(match metadata.timeout_ms {
-            Some(ms) => format!(
-                "the runner stops it {} s after it started",
-                ms.div_ceil(1000)
-            ),
-            None => "running on the runner".to_string(),
-        });
-    }
-    // Queue progress supplies its own elapsed time, independent of when AFT
-    // created the task. Reuse the same rendering as the live progress line.
-    if matches!(phase, RemotePhase::QueueWait { .. })
-        || phase == RemotePhase::WaitingOnRunner && !remote.accepted
-    {
-        return Some(phase.describe());
-    }
-    // The persisted task creation time includes submission as well as queueing.
-    let queued_s = now_ms.saturating_sub(metadata.started_at) / 1000;
-    Some(match phase {
-        RemotePhase::Queued { position } => {
-            format!("queued on the runner ({queued_s} s, position {position})")
-        }
-        _ => format!("queued on the runner ({queued_s} s)"),
-    })
 }
 
 #[cfg(unix)]
@@ -1890,8 +1846,10 @@ impl OutputSink for TaskSink {
         Ok(())
     }
     fn started(&mut self, started: &Started) -> io::Result<()> {
-        // Runner wall-clock time is display data, not a local watchdog deadline.
         self.commit(|r| {
+            if r.started.is_none() && !r.output_received {
+                r.execution_observed_at_ms = Some(unix_millis());
+            }
             r.started = Some(started.clone());
             r.last_seq = Some(started.seq);
         })?;
@@ -2676,6 +2634,7 @@ impl BgTaskRegistry {
             granted_network: false,
             accepted: false,
             started: None,
+            execution_observed_at_ms: None,
             job_id: None,
             last_seq: None,
             gap_recovery: None,
@@ -3045,6 +3004,7 @@ impl BgTaskRegistry {
                     r.last_seq = None;
                     r.accepted = false;
                     r.started = None;
+                    r.execution_observed_at_ms = None;
                     r.host_connect_seen = false;
                 }
             })

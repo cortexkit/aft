@@ -15,7 +15,12 @@ import {
 } from "./command-timeouts.js";
 import type { Logger, LogMeta } from "./logger.js";
 import { withPathPrepended } from "./path-env.js";
-import { type BgCompletion, isTerminalBashStatus, type StatusCompression } from "./protocol.js";
+import {
+  type BashLongRunningFrame,
+  type BgCompletion,
+  isTerminalBashStatus,
+  type StatusCompression,
+} from "./protocol.js";
 import { findBinary } from "./resolver.js";
 import { compareSemver } from "./semver.js";
 import type {
@@ -483,13 +488,7 @@ export interface BashCompletedPayload extends BgCompletion {
   session_id: string;
 }
 
-export interface BashLongRunningPayload {
-  type: "bash_long_running";
-  task_id: string;
-  session_id: string;
-  command: string;
-  elapsed_ms: number;
-}
+export type BashLongRunningPayload = BashLongRunningFrame;
 
 export interface BashWatchLineBatch {
   retry_gap?: {
