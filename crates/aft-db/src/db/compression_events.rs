@@ -1,7 +1,7 @@
 use std::collections::HashMap;
+use std::sync::atomic::AtomicU64;
 #[cfg(any(test, feature = "test-support"))]
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 use rusqlite::{params, Connection};
