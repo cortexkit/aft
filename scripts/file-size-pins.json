@@ -56,7 +56,7 @@
     "reason": "Split checkout lifecycle and storage pending; AFT crate split lane."
   },
   "crates/aft-shell/src/bash_background/remote.rs": {
-    "lines": 5602,
+    "lines": 5599,
     "reason": "Split remote job transport and lifecycle pending; AFT crate split lane."
   },
   "crates/aft-parse/src/callgraph_store/mod.rs": {
