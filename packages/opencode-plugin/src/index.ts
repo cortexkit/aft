@@ -104,13 +104,7 @@ type BashPatternMatchPayload = {
   once: boolean;
 };
 
-type BashLongRunningPayload = {
-  session_id: string;
-  task_id: string;
-  command: string;
-  elapsed_ms: number;
-  mode?: "pipes" | "pty" | string;
-};
+type BashLongRunningPayload = import("./bg-notifications.js").BgLongRunningReminder;
 
 type BridgePendingState = {
   hasPendingRequests(): boolean;
