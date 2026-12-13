@@ -107,8 +107,8 @@ impl WriteCapabilities {
     }
 }
 
-/// A generic invalid-parameters error does not prove that the field was unknown
-/// or that GitHub received nothing. Do not retry until that wire evidence is known.
+/// Retry only when the provider explicitly says it did not recognize the digest
+/// field and sent nothing to GitHub. A generic invalid-parameters error proves neither.
 pub(super) fn unknown_digest_field(
     _reply: &Result<impl AsRef<[u8]>, subc_client_rs::CallError>,
 ) -> Option<Value> {
@@ -177,4 +177,21 @@ pub(super) fn advertises_read_bulk(description: &Value) -> bool {
                         .is_some_and(|ops| ops.iter().any(|value| value == READ_BULK_OPERATION))
             })
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digest_mismatch_and_uncertain_transmission_never_allow_a_legacy_retry() {
+        for error in [
+            json!({"code": ACTION_DIGEST_UNSUPPORTED, "field": "action_digest", "transmission": "not_sent"}),
+            json!({"code": "invalid_params", "field": "action_digest"}),
+            json!({"code": "invalid_params", "field": "action_digest", "transmission": "unknown"}),
+        ] {
+            let reply = Ok(serde_json::to_vec(&json!({"error": error})).unwrap());
+            assert!(unknown_digest_field(&reply).is_none());
+        }
+    }
 }
