@@ -1,6 +1,29 @@
 use super::*;
 use crate::grammar::{self, GrammarRegistry, GrammarState};
 
+#[cfg(unix)]
+#[test]
+fn grammar_loader_compiles_from_a_symlinked_grammar_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = crate::test_support::manifest_dir().join("../aft/tests/fixtures/grammars");
+    let fixture: Value =
+        serde_json::from_slice(&std::fs::read(fixtures.join("manifest-a.json")).unwrap()).unwrap();
+    let manifest: grammar::GrammarManifest =
+        serde_json::from_value(fixture["grammars"][0].clone()).unwrap();
+    let filename = format!("{}.wasm", manifest.sha256);
+    let cache = dir.path().join("cache");
+    let offline = dir.path().join("offline");
+    std::fs::create_dir(&cache).unwrap();
+    std::fs::create_dir(&offline).unwrap();
+    std::fs::copy(fixtures.join(&filename), offline.join(&filename)).unwrap();
+    std::os::unix::fs::symlink(&offline, cache.join("grammars")).unwrap();
+
+    let registry = GrammarRegistry::new(&manifest, Some(cache));
+    registry.stored().unwrap();
+    assert_eq!(registry.compile_count(), 1);
+    assert_eq!(registry.request_count(), 0);
+}
+
 #[test]
 fn grammar_registries_download_fail_and_retry_independently() {
     if let Some(dir) = std::env::var_os("AFT_TEST_MULTI_GRAMMAR_ROOT") {
