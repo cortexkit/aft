@@ -96,6 +96,34 @@ fn measured<T>(f: impl FnOnce() -> T) -> (T, Vec<PathBuf>, Duration) {
 }
 
 #[test]
+fn scoped_applicability_walk_keeps_rust_workspace_inside_session_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    let sibling = temp.path().join("sibling-checkout");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::create_dir_all(sibling.join("src")).unwrap();
+    std::fs::write(
+        sibling.join("Cargo.toml"),
+        "[package]\nname = \"sibling\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let file = sibling.join("src/lib.rs");
+    std::fs::write(&file, "pub fn sibling() {}\n").unwrap();
+    let scope = Some(std::slice::from_ref(&file));
+
+    let external = walk_applicable_area(&project, scope, &config(&project), None).unwrap();
+    assert!(external.candidates.is_empty());
+
+    let local = walk_applicable_area(&sibling, scope, &config(&sibling), None).unwrap();
+    assert_eq!(local.candidates.len(), 1);
+    assert_eq!(local.candidates[0].key.kind, ServerKind::Rust);
+    assert_eq!(
+        local.candidates[0].key.root,
+        crate::path_identity::canonicalize_normalized(&sibling)
+    );
+}
+
+#[test]
 fn applicability_walk_plain_files_have_no_per_file_realpath() {
     let temp = tempfile::tempdir().unwrap();
     let root = crate::path_identity::canonicalize_normalized(temp.path());

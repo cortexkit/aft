@@ -239,6 +239,8 @@ fn configured_context_with_diagnostics_timeout_and_callgraph(
     ctx
 }
 
+#[path = "inspect_command_test/external_diagnostics.rs"]
+mod external_diagnostics;
 #[path = "inspect_command_test/phase_timings.rs"]
 mod phase_timings;
 
@@ -4172,50 +4174,6 @@ fn external_error(file: &Path) -> StoredDiagnostic {
         message: "not assignable to number".into(),
         code: Some("2322".into()),
         source: Some("typescript".into()),
-    }
-}
-
-#[test]
-fn scoped_diagnostics_external_directory_without_workspace_marker_counts_unchecked_files() {
-    let (_temp, root) = fixture_project();
-    let (_external, external_root) = fixture_project();
-    let files = [
-        write_file(&external_root, "first.ts", "export const first = 1;\n"),
-        write_file(&external_root, "second.ts", "export const second = 2;\n"),
-    ];
-    let ctx = configured_context(&root);
-    let response = inspect_outside(
-        &ctx,
-        json!({
-            "id": "inspect-outside-rootless-directory",
-            "command": "inspect",
-            "sections": ["diagnostics"],
-            "scope": external_root,
-            "topK": 20,
-        }),
-    );
-    assert_eq!(response["success"], true, "{response:#}");
-    assert_eq!(response["scope_files"], 2, "{response:#}");
-    assert_eq!(response["complete"], false, "{response:#}");
-    assert!(
-        response["summary"]["diagnostics"]["errors"].is_null(),
-        "{response:#}"
-    );
-    for file in files {
-        let file = crate::helpers::canonicalize_like_product(&file);
-        assert!(
-            response["gaps"].as_array().unwrap().iter().any(|gap| {
-                gap["kind"] == "uncovered_file"
-                    && gap["file"] == diagnostic_path(&file)
-                    && gap["reason"]
-                        .as_str()
-                        .is_some_and(|reason| reason.contains("outside_project_root_unverified"))
-                    && gap["cause"]["reason"]
-                        .as_str()
-                        .is_some_and(|reason| reason.contains("no workspace root marker found"))
-            }),
-            "{response:#}"
-        );
     }
 }
 
