@@ -31,6 +31,7 @@ mod opened_checks;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use opened_checks::after_authorization_for_test;
 mod raw_text;
+pub(crate) use raw_text::HASHLINE_MODE as HASHLINE_RAW_TEXT_MODE;
 mod unranged;
 
 const DEFAULT_LIMIT: u32 = 2000;
@@ -1929,22 +1930,21 @@ fn handle_read_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         reserved_bytes: 10 * 1024,
         ..Default::default()
     };
+    #[cfg(test)]
+    let reuse = !LEGACY_HASHLINE_READ.with(|legacy| legacy.get());
+    #[cfg(not(test))]
+    let reuse = true;
+    let reused_source = captured_source.as_ref().filter(|_| reuse);
     let publication = guard.with_binding_mut(|binding| {
-        if let Some(captured) = &captured_source {
-            #[cfg(test)]
-            let reuse = !LEGACY_HASHLINE_READ.with(|legacy| legacy.get());
-            #[cfg(not(test))]
-            let reuse = true;
-            if reuse {
-                return crate::hashline::snapshot::capture_taggable_source_with_options(
-                    binding.snapshots_mut(),
-                    &path,
-                    requested_path.clone(),
-                    selection,
-                    render_options,
-                    &captured.source,
-                );
-            }
+        if let Some(captured) = reused_source {
+            return crate::hashline::snapshot::capture_taggable_source_with_options(
+                binding.snapshots_mut(),
+                &path,
+                requested_path.clone(),
+                selection,
+                render_options,
+                &captured.source,
+            );
         }
         if let Some(kind) = bash_kind {
             crate::hashline::snapshot::capture_bash_rewrite_read_with_options(
@@ -2000,6 +2000,16 @@ fn handle_read_inner(req: &RawRequest, ctx: &AppContext) -> Response {
                     Value::String(rendering.requested_path),
                 );
                 data.insert("hashline_tag".into(), Value::String(rendering.tag));
+                if let Some(captured) = reused_source.filter(|_| raw_text::wants_hashline_text(req))
+                {
+                    if let Some(text) = raw_text::from_hashline_capture(
+                        req,
+                        captured.source.bytes(),
+                        snapshot.total_lines,
+                    ) {
+                        data.insert("hashline_raw_text".into(), Value::String(text));
+                    }
+                }
                 data.insert(
                     "lines_read".into(),
                     Value::from(rendering.rendered_lines.len()),
@@ -2462,7 +2472,7 @@ fn handle_text_or_binary_read(
     }
 
     if has_explicit_range {
-        return handle_streaming_range_read(
+        let response = handle_streaming_range_read(
             req,
             path,
             file_byte_size,
@@ -2470,6 +2480,21 @@ fn handle_text_or_binary_read(
             explicit_end_line,
             limit,
         );
+        // A ranged read streams its ordinary response. If the caller wants
+        // snapshot-bound plain text, keep the full capture that tags those rows.
+        if capture_source
+            && raw_text::wants_hashline_text(req)
+            && response.success
+            && response.data["content"].is_string()
+        {
+            if let Ok(source) = crate::hashline::snapshot::read_source(path) {
+                *captured_source = Some(CapturedRead {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        }
+        return response;
     }
 
     if file_byte_size > MAX_FILE_READ_BYTES {

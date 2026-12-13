@@ -4,11 +4,9 @@
  * of its text. Older hosts ignore both fields, and the model-facing `content`
  * never changes.
  *
- * `bash` and `read` copy the output schemas of Pi's own tools, including the
- * field descriptions of Pi's bash schema, so a script gets the same shape from
- * AFT's tools. `grep` and `aft_search` declare the fields AFT's reply already
- * carries, as types only: Pi shows these schemas to the model as types, and
- * no new wording is added there.
+ * `bash` and `read` preserve the default result shapes of Pi's own tools.
+ * `grep` and `aft_search` declare the fields AFT's reply already carries as
+ * types only; Pi shows these schemas to the model as types.
  */
 
 import { type TObject, type TSchema, Type } from "typebox";
@@ -35,7 +33,7 @@ const BashStartedOutput = Type.Object({
 
 export const BASH_OUTPUT_SCHEMA = Type.Union([BashFinishedOutput, BashStartedOutput]);
 
-/** Pi's read result (`core/tools/read.ts`): the text, or an image block. */
+/** Pi's text and image results, plus an opt-in Hashline result. */
 export const READ_OUTPUT_SCHEMA = Type.Union([
   Type.String(),
   Type.Object({
@@ -44,6 +42,7 @@ export const READ_OUTPUT_SCHEMA = Type.Union([
     mimeType: Type.String(),
     note: Type.String(),
   }),
+  Type.Object({ text: Type.String(), hashline_tag: Type.String() }),
 ]);
 
 const GrepMatch = Type.Object({
