@@ -97,9 +97,9 @@ const EDIT_B: DisplayFile = {
 const MOVE: DisplayFile = {
   path: "new.ts",
   type: "move",
-  hunks: "@@ -0,0 +1 @@\n+keep\n",
+  hunks: "@@ -1,2 +1,2 @@\n-old\n+new\n keep\n",
   additions: 1,
-  deletions: 0,
+  deletions: 1,
   sourcePath: "old.ts",
 };
 
@@ -363,12 +363,12 @@ describe("hashline edit result", () => {
     const { tool } = await hashlineEditTool(reply);
     const result = buildHashlineMutationResult(reply);
 
-    expect(result.details?.diff).toBe("+1 keep");
+    expect(result.details?.diff).toBe("-1 old\n+1 new\n 2 keep");
     expect(result.details?.additions).toBe(1);
-    expect(result.details?.deletions).toBe(0);
+    expect(result.details?.deletions).toBe(1);
     expect(result.details?.firstChangedLine).toBe(1);
     expect(result.details?.files?.[0]?.sourcePath).toBe("old.ts");
-    expect(renderResult(tool, result, true)).toContain("+1 keep");
+    expect(renderResult(tool, result, true)).toContain("+1 new");
   });
 
   test("lists only confirmed no-hunk moves in the expanded view", async () => {

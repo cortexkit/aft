@@ -438,9 +438,16 @@ mod tests {
     fn registered_fixture(
         contents: &str,
     ) -> (tempfile::TempDir, PathBuf, PathBuf, AppContext, String) {
+        registered_named_fixture("sample.txt", contents)
+    }
+
+    fn registered_named_fixture(
+        name: &str,
+        contents: &str,
+    ) -> (tempfile::TempDir, PathBuf, PathBuf, AppContext, String) {
         let temp = tempfile::tempdir().expect("tempdir");
         let root = std::fs::canonicalize(temp.path()).expect("canonical root");
-        let path = root.join("sample.txt");
+        let path = root.join(name);
         std::fs::write(&path, contents).expect("fixture write");
         let ctx = crate::test_context(
             default_language_provider_factory(),
@@ -459,14 +466,18 @@ mod tests {
             },
         );
         assert!(registration.effective);
+        let tag = read_tag(&ctx, &path, name);
+        (temp, root, path, ctx, tag)
+    }
+
+    fn read_tag(ctx: &AppContext, path: &Path, name: &str) -> String {
         let mut read = request("read", json!({ "file": path }));
-        read.params["_hashline_requested_path"] = Value::String("sample.txt".to_string());
-        let response = crate::commands::read::handle_read(&read, &ctx);
-        let tag = response.data["hashline_tag"]
+        read.params["_hashline_requested_path"] = json!(name);
+        let response = crate::commands::read::handle_read(&read, ctx);
+        response.data["hashline_tag"]
             .as_str()
             .expect("tagged read")
-            .to_string();
-        (temp, root, path, ctx, tag)
+            .to_string()
     }
 
     #[test]
@@ -832,6 +843,105 @@ mod tests {
     }
 
     #[test]
+    fn mv_and_another_edit_each_report_one_changed_line() {
+        assert_move_and_edit_previews("two\nthree\n");
+    }
+
+    #[test]
+    fn mv_of_80_kb_file_keeps_both_edit_previews() {
+        use std::fmt::Write as _;
+
+        let mut tail = String::new();
+        let padding = "a".repeat(74);
+        for i in 1..=1000 {
+            writeln!(tail, "{i:04} {padding}").unwrap();
+        }
+        assert_move_and_edit_previews(&tail);
+    }
+
+    fn assert_move_and_edit_previews(source_tail: &str) {
+        let (_temp, root, source, ctx, a_tag) =
+            registered_named_fixture("a.txt", &format!("one\n{source_tail}"));
+        // A large source crosses the read reply cap. Cover it in tagged pages
+        // so MV has read evidence for every line of the same version.
+        let total_lines = 1 + source_tail.lines().count();
+        if total_lines > 400 {
+            for start in (1..=total_lines).step_by(400) {
+                let read = request(
+                    "read",
+                    json!({
+                        "file": source,
+                        "_hashline_requested_path": "a.txt",
+                        "start_line": start,
+                        "end_line": (start + 399).min(total_lines),
+                    }),
+                );
+                let tagged = crate::commands::read::handle_read(&read, &ctx);
+                assert_eq!(tagged.data["hashline_tag"], a_tag);
+            }
+        }
+        let other = root.join("b.txt");
+        let dest = root.join("c.txt");
+        fs::write(&other, "one\ntwo\nthree\n").unwrap();
+        let b_tag = read_tag(&ctx, &other, "b.txt");
+        let patch = format!("[a.txt#{a_tag}]\nPUT 1:\n+X\nMV c.txt\n[b.txt#{b_tag}]\nPUT 1:\n+X");
+
+        let response = handle_edit(&request("hashline_edit", json!({ "patch": patch })), &ctx);
+        assert!(response.success, "{}", response.data);
+        assert!(!source.exists());
+        assert_eq!(
+            fs::read_to_string(&dest).unwrap(),
+            format!("X\n{source_tail}")
+        );
+        assert_eq!(fs::read(&other).unwrap(), b"X\ntwo\nthree\n");
+        assert!(response.data["output"]
+            .as_str()
+            .unwrap()
+            .starts_with("2 of 2 files applied\nmv_destination c.txt: applied (applied)"));
+        assert!(response.data.get("diff_preview_omitted").is_none());
+
+        let metadata = &response.data["metadata"];
+        let rows = metadata["files"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["type"], "move");
+        assert_eq!(rows[0]["sourcePath"], "a.txt");
+        assert_eq!(rows[0]["movePath"], "a.txt");
+        assert_eq!(rows[0]["relativePath"], "c.txt");
+        assert_eq!(rows[0]["filePath"], json!(dest));
+        assert_eq!(rows[1]["relativePath"], "b.txt");
+        let mut patches = Vec::new();
+        for row in rows {
+            assert_eq!(row["additions"], 1);
+            assert_eq!(row["deletions"], 1);
+            let patch = row["patch"].as_str().unwrap();
+            assert!(patch.contains("\n-one\n+X\n"), "{patch}");
+            patches.push(patch);
+        }
+        assert_eq!(metadata["diff"], patches.join("\n"));
+    }
+
+    #[test]
+    fn pure_mv_reports_no_changed_lines() {
+        let contents = "one\ntwo\nthree\n";
+        let (_temp, root, source, ctx, tag) = registered_named_fixture("a.txt", contents);
+        let patch = format!("[a.txt#{tag}]\nMV c.txt");
+
+        let response = handle_edit(&request("hashline_edit", json!({ "patch": patch })), &ctx);
+        assert!(response.success, "{}", response.data);
+        assert!(!source.exists());
+        assert_eq!(fs::read_to_string(root.join("c.txt")).unwrap(), contents);
+        let rows = response.data["metadata"]["files"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["type"], "move");
+        assert_eq!(rows[0]["sourcePath"], "a.txt");
+        assert_eq!(rows[0]["relativePath"], "c.txt");
+        assert_eq!(rows[0]["additions"], 0);
+        assert_eq!(rows[0]["deletions"], 0);
+        let patch = rows[0]["patch"].as_str().unwrap();
+        assert!(!patch.lines().any(|line| line.starts_with("@@")), "{patch}");
+    }
+
+    #[test]
     fn github_address_mv_destination_rejects_before_mutation() {
         let (_temp, root, source, ctx, tag) = registered_fixture("alpha\n");
         let patch = format!("[sample.txt#{tag}]\nMV issue://7");
@@ -956,6 +1066,17 @@ mod tests {
         assert!(has_entry("SAMPLE.txt"));
         assert!(!has_entry("sample.txt"));
         assert_eq!(fs::read(root.join("SAMPLE.txt")).unwrap(), b"edited\n");
+        let rows = response.data["metadata"]["files"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["type"], "move");
+        assert_eq!(rows[0]["sourcePath"], "sample.txt");
+        assert_eq!(rows[0]["relativePath"], "SAMPLE.txt");
+        assert_eq!(rows[0]["additions"], 1);
+        assert_eq!(rows[0]["deletions"], 1);
+        assert!(rows[0]["patch"]
+            .as_str()
+            .unwrap()
+            .contains("\n-source\n+edited\n"));
 
         let undo = crate::commands::undo::handle_undo(&request("undo", json!({})), &ctx);
         assert!(undo.success, "{}", undo.data);

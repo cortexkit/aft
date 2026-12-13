@@ -358,7 +358,6 @@ pub fn build_display_metadata(
             entry["mutation_state"] = json!(mutation_state.as_str());
         } else if let Some(src) = &file.move_from {
             entry["movePath"] = json!(src);
-            // Spec: MV displays the destination diff and names the source.
             entry["sourcePath"] = json!(src);
         }
         files.push(entry);
@@ -487,11 +486,15 @@ pub fn display_files_from_envelope(
         } else {
             None
         };
+        // A completed move cannot overwrite a destination. Its diff measures
+        // what changed from the original source to the final destination.
+        let baseline_path = match &move_from {
+            Some(source) if !envelope.preview => source,
+            _ => &file.requested_path,
+        };
         out.push(DisplayFileBytes {
             requested_path: file.requested_path.clone(),
-            before: baseline_map
-                .get(file.requested_path.as_str())
-                .map(|b| b.to_vec()),
+            before: baseline_map.get(baseline_path.as_str()).map(|b| b.to_vec()),
             after: file.final_bytes.clone(),
             remove_file: file.remove_file,
             move_from,
