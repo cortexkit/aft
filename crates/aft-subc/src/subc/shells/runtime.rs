@@ -531,7 +531,7 @@ impl Service {
                 let tx = tx.clone();
                 let metrics = metrics.clone();
                 let frame = frame.clone();
-                let route_cancel = identity.shells_cancel.0.clone();
+                let route_cancel = identity.lifetime.0.clone();
                 let response_guard = super::super::ResponseTaskGuard::new(&metrics);
                 tokio::spawn(async move {
                     let _response = response_guard;

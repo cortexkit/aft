@@ -1,8 +1,17 @@
+use super::super::{
+    control_flags, read_frame, run_module_loop, write_frame, ModuleControlRequest, QuiescedLsp,
+    RouteTarget, HELLO_CORR,
+};
 use super::*;
 use crate::access_policy::{AccessDecision, AccessGrant};
 use crate::config::Config;
 use crate::db::access_grants::{self as store, ScopeKey};
 use std::sync::Mutex;
+use std::time::Duration;
+use subc_client_rs::test_support::OperatorRefusal;
+use subc_protocol::peer::OperatorApp;
+use subc_protocol::session::{OperatorConfirmKind, OperatorConfirmReply, OperatorConfirmRequest};
+use tokio::io::DuplexStream;
 
 const OWNER: &str = r#"{"kind":"reserved","module_id":"prefrontal"}"#;
 
@@ -744,60 +753,83 @@ fn permissions_list_matches_published_ends_with_holder_sample() {
     assert_eq!(actual, expected);
 }
 
-/// Cingulate is not a first-party AFT principal, so its management route is
-/// admitted for the `permissions/v1` operations alone. A first-party route
-/// that is not the operator's is refused by name.
-#[tokio::test]
-async fn permissions_cingulate_route_serves_only_permissions_operations() {
-    use super::super::{
-        control_flags, read_frame, run_module_loop, write_frame, Executor, Frame, FrameType,
-        ModuleControlRequest, QuiescedLsp, RouteTarget, HELLO_CORR,
-    };
-    use std::sync::Arc;
-    use std::time::Duration;
+const EPOCH: u32 = 7;
 
-    async fn receive(daemon: &mut tokio::io::DuplexStream, channel: u16, corr: u64) -> Frame {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let frame = read_frame(daemon).await.unwrap().unwrap();
-                if frame.header.channel == channel && frame.header.corr == corr {
-                    return frame;
-                }
-            }
-        })
+fn is_confirmation(frame: &Frame) -> bool {
+    frame.header.channel == 0
+        && frame.header.ty == FrameType::Request
+        && serde_json::from_slice::<Value>(&frame.body)
+            .is_ok_and(|body| body["op"] == "operator.confirm")
+}
+
+async fn next_frame(daemon: &mut DuplexStream) -> Frame {
+    tokio::time::timeout(Duration::from_secs(10), read_frame(daemon))
         .await
-        .expect("permissions route response timed out")
-    }
+        .expect("permissions frame timed out")
+        .unwrap()
+        .unwrap()
+}
 
-    async fn request(
-        daemon: &mut tokio::io::DuplexStream,
-        channel: u16,
-        corr: u64,
-        body: Value,
-    ) -> Frame {
-        let frame = Frame::build(
-            FrameType::Request,
-            control_flags(),
-            channel,
-            u32::from(channel != 0),
-            corr,
-            serde_json::to_vec(&body).unwrap(),
-        )
-        .unwrap();
-        write_frame(daemon, &frame).await.unwrap();
-        receive(daemon, channel, corr).await
+async fn receive(daemon: &mut DuplexStream, channel: u16, corr: u64) -> Frame {
+    loop {
+        let frame = next_frame(daemon).await;
+        assert!(
+            !is_confirmation(&frame),
+            "unexpected confirmation: {frame:?}"
+        );
+        if frame.header.channel == channel && frame.header.corr == corr {
+            return frame;
+        }
     }
+}
 
-    fn error(frame: &Frame) -> ErrorBody {
-        assert_eq!(frame.header.ty, FrameType::Error, "{frame:?}");
-        serde_json::from_slice(&frame.body).unwrap()
+async fn send(daemon: &mut DuplexStream, ty: FrameType, channel: u16, corr: u64, body: Vec<u8>) {
+    let epoch = if channel == 0 { 0 } else { EPOCH };
+    let frame = Frame::build(ty, control_flags(), channel, epoch, corr, body).unwrap();
+    write_frame(daemon, &frame).await.unwrap();
+}
+
+async fn send_request(daemon: &mut DuplexStream, channel: u16, corr: u64, body: Value) {
+    send(
+        daemon,
+        FrameType::Request,
+        channel,
+        corr,
+        serde_json::to_vec(&body).unwrap(),
+    )
+    .await;
+}
+
+async fn call(daemon: &mut DuplexStream, channel: u16, corr: u64, body: Value) -> Frame {
+    send_request(daemon, channel, corr, body).await;
+    receive(daemon, channel, corr).await
+}
+
+fn error(frame: &Frame) -> ErrorBody {
+    assert_eq!(frame.header.ty, FrameType::Error, "{frame:?}");
+    serde_json::from_slice(&frame.body).unwrap()
+}
+
+fn result(frame: &Frame) -> Value {
+    assert_eq!(frame.header.ty, FrameType::Response, "{frame:?}");
+    serde_json::from_slice::<Value>(&frame.body).unwrap()["result"].clone()
+}
+
+struct PermissionDaemon {
+    stream: DuplexStream,
+    db: Arc<GrantDb>,
+    module: std::thread::JoinHandle<Result<super::super::ModuleLoopExit, SubcError>>,
+    _dir: tempfile::TempDir,
+}
+
+impl PermissionDaemon {
+    fn shutdown(self) {
+        drop(self.stream);
+        self.module.join().unwrap().unwrap();
     }
+}
 
-    fn result(frame: &Frame) -> Value {
-        assert_eq!(frame.header.ty, FrameType::Response, "{frame:?}");
-        serde_json::from_slice::<Value>(&frame.body).unwrap()["result"].clone()
-    }
-
+async fn permission_daemon() -> PermissionDaemon {
     let dir = tempfile::tempdir().unwrap();
     let storage = dir.path().join("module-storage");
     let app = crate::test_app();
@@ -830,24 +862,26 @@ async fn permissions_cingulate_route_serves_only_permissions_operations() {
             None,
         ))
     });
+    let hello = receive(&mut daemon, 0, HELLO_CORR).await;
+    assert_eq!(hello.header.ty, FrameType::Hello);
+    let hello: subc_protocol::ModuleHelloBody = serde_json::from_slice(&hello.body).unwrap();
     assert_eq!(
-        receive(&mut daemon, 0, HELLO_CORR).await.header.ty,
-        FrameType::Hello
+        hello.manifest.confirm_operations.as_deref().unwrap(),
+        ["permissions.revoke"]
     );
-    write_frame(
+    send(
         &mut daemon,
-        &Frame::build(
-            FrameType::HelloAck,
-            control_flags(),
-            0,
-            0,
-            HELLO_CORR,
-            b"{}".to_vec(),
-        )
+        FrameType::HelloAck,
+        0,
+        HELLO_CORR,
+        serde_json::to_vec(&json!({
+            "negotiated_ver": hello.protocol_ver,
+            "subc_ops": ["operator.confirm"],
+            "subc_capabilities": []
+        }))
         .unwrap(),
     )
-    .await
-    .unwrap();
+    .await;
     // Share the database the module opens itself: on macOS its startup opens
     // `<storage>/aft.db` (to withdraw earlier builds' macOS cards), and that
     // open replaces a handle installed under any other path. Opening the same
@@ -868,32 +902,54 @@ async fn permissions_cingulate_route_serves_only_permissions_operations() {
         .unwrap();
     }
 
-    let bind = |channel: u16, principal: Option<Principal>| {
-        serde_json::to_value(ModuleControlRequest::RouteBind {
-            route_channel: channel,
-            epoch: 1,
-            target: RouteTarget::ManagementSurface {
-                module_id: "aft".into(),
-            },
-            identity: subc_protocol::BindIdentity::new(
-                "cingulate",
-                format!("permissions:{channel}"),
-            ),
-            principal,
-            consumer_capabilities: None,
-            admission_facts: Default::default(),
-            scope: None,
-            role_versions: None,
-            call_mode: None,
-        })
-        .unwrap()
-    };
+    assert!(Arc::ptr_eq(&app.db().unwrap(), &db));
+    PermissionDaemon {
+        stream: daemon,
+        db,
+        module: module_thread,
+        _dir: dir,
+    }
+}
 
-    let ack = request(&mut daemon, 0, 41, bind(41, cingulate().principal)).await;
+async fn bind(
+    daemon: &mut DuplexStream,
+    channel: u16,
+    principal: Option<Principal>,
+    app: Option<OperatorApp>,
+) {
+    let identity =
+        subc_protocol::BindIdentity::new("permissions", format!("permissions:{channel}"));
+    let mut body = serde_json::to_value(ModuleControlRequest::RouteBind {
+        route_channel: channel,
+        epoch: EPOCH,
+        target: RouteTarget::ManagementSurface {
+            module_id: "aft".into(),
+        },
+        identity,
+        principal,
+        consumer_capabilities: None,
+        admission_facts: Default::default(),
+        scope: None,
+        role_versions: None,
+        call_mode: None,
+    })
+    .unwrap();
+    if let Some(app) = app {
+        body["operator_app"] = serde_json::to_value(app).unwrap();
+    }
+    let ack = call(daemon, 0, u64::from(channel), body).await;
     assert_eq!(ack.header.ty, FrameType::Response, "{ack:?}");
+}
+
+/// Cingulate may list and revoke, but AFT must not ask again on its route.
+#[tokio::test]
+async fn permissions_cingulate_route_serves_only_permissions_operations() {
+    let mut harness = permission_daemon().await;
+    let daemon = &mut harness.stream;
+    bind(daemon, 41, cingulate().principal, None).await;
     let listed = result(
-        &request(
-            &mut daemon,
+        &call(
+            daemon,
             41,
             1,
             json!({"method": LIST_OPERATION, "params": {}}),
@@ -901,10 +957,6 @@ async fn permissions_cingulate_route_serves_only_permissions_operations() {
         .await,
     );
     let rows = listed["grants"].as_array().unwrap();
-    assert!(
-        Arc::ptr_eq(&app.db().unwrap(), &db),
-        "the handler reads the module's one shared database"
-    );
     assert_eq!(rows.len(), 1, "{listed}");
     assert_contract_row(&rows[0]);
     let id = rows[0]["id"].clone();
@@ -917,27 +969,23 @@ async fn permissions_cingulate_route_serves_only_permissions_operations() {
         json!({"method": "permissions.list_all", "params": {}}),
     ] {
         assert_eq!(
-            error(&request(&mut daemon, 41, 2, body).await).code,
+            error(&call(daemon, 41, 2, body).await).code,
             "route_not_admitted"
         );
     }
 
     // A first-party route that is not the operator's is refused by name.
-    let ack = request(
-        &mut daemon,
-        0,
+    bind(
+        daemon,
         42,
-        bind(
-            42,
-            Some(Principal::Reserved {
-                module_id: "prefrontal".into(),
-            }),
-        ),
+        Some(Principal::Reserved {
+            module_id: "prefrontal".into(),
+        }),
+        None,
     )
     .await;
-    assert_eq!(ack.header.ty, FrameType::Response, "{ack:?}");
-    let refused = request(
-        &mut daemon,
+    let refused = call(
+        daemon,
         42,
         3,
         json!({"method": REVOKE_OPERATION, "params": {"id": id}}),
@@ -947,17 +995,212 @@ async fn permissions_cingulate_route_serves_only_permissions_operations() {
 
     let revoke_body = json!({"method": REVOKE_OPERATION, "params": {"id": id}});
     assert_eq!(
-        result(&request(&mut daemon, 41, 4, revoke_body.clone()).await),
+        result(&call(daemon, 41, 4, revoke_body.clone()).await),
         json!({"outcome": "revoked"})
     );
     assert_eq!(
-        result(&request(&mut daemon, 41, 5, revoke_body).await),
+        result(&call(daemon, 41, 5, revoke_body).await),
         json!({"outcome": "not_found"})
     );
-    assert!(store::list(&db.lock().unwrap(), &head())
+    assert!(store::list(&harness.db.lock().unwrap(), &head())
         .unwrap()
         .is_empty());
 
-    drop(daemon);
-    module_thread.join().unwrap().unwrap();
+    harness.shutdown();
+}
+
+const DESKTOP: u16 = 43;
+
+async fn bind_desktop(daemon: &mut DuplexStream) {
+    bind(
+        daemon,
+        DESKTOP,
+        Some(Principal::Direct),
+        Some(OperatorApp::new("alfonso-desktop", 42)),
+    )
+    .await;
+}
+
+async fn desktop_list(daemon: &mut DuplexStream, corr: u64) -> Value {
+    result(&call(daemon, DESKTOP, corr, json!({"method": "permissions.list"})).await)["grants"]
+        .clone()
+}
+
+async fn desktop_revoke(daemon: &mut DuplexStream, corr: u64, row: &Value) -> u64 {
+    let body = json!({"method": "permissions.revoke", "params": {"id": row["id"]}});
+    send_request(daemon, DESKTOP, corr, body).await;
+    loop {
+        let frame = next_frame(daemon).await;
+        assert_ne!(
+            (frame.header.channel, frame.header.corr),
+            (DESKTOP, corr),
+            "revoke completed before asking for confirmation: {frame:?}"
+        );
+        if is_confirmation(&frame) {
+            let confirm: OperatorConfirmRequest = serde_json::from_slice(&frame.body).unwrap();
+            assert_eq!(frame.header.epoch, 0);
+            assert_eq!(confirm.route_channel, DESKTOP);
+            assert_eq!(confirm.route_epoch, EPOCH);
+            assert_eq!(confirm.kind, Some(OperatorConfirmKind::Operation));
+            assert_eq!(confirm.operation.as_deref(), Some("permissions.revoke"));
+            assert_eq!(
+                confirm.summary,
+                format!(
+                    "Remove the agent's access to {}",
+                    row["subject_label"].as_str().unwrap()
+                )
+            );
+            return frame.header.corr;
+        }
+    }
+}
+
+async fn confirm(daemon: &mut DuplexStream, corr: u64) {
+    send(
+        daemon,
+        FrameType::Response,
+        0,
+        corr,
+        serde_json::to_vec(&OperatorConfirmReply::confirmed()).unwrap(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn permissions_desktop_revoke_waits_off_loop_and_keeps_grant_on_refusal() {
+    let mut harness = permission_daemon().await;
+    let daemon = &mut harness.stream;
+    bind_desktop(daemon).await;
+    let rows = desktop_list(daemon, 1).await;
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    let row = &rows[0];
+
+    for (corr, refusal, reason, code, message) in [
+        (
+            2,
+            OperatorRefusal::Declined,
+            "backoff",
+            "permissions_confirm_declined",
+            "Confirmation was declined. No access was removed.",
+        ),
+        (
+            5,
+            OperatorRefusal::PresenceUnavailable,
+            "provider_error",
+            "permissions_confirm_unavailable",
+            "Couldn't confirm the removal. No access was removed.",
+        ),
+    ] {
+        let prompt = desktop_revoke(daemon, corr, row).await;
+        // A list over the same route must read the same database while the
+        // daemon is still holding the confirmation reply.
+        assert_eq!(desktop_list(daemon, corr + 1).await, rows);
+        let detail = json!({"reason": reason});
+        let refused = ErrorBody::new(refusal.code(), "daemon refusal").with_detail(detail.clone());
+        send(
+            daemon,
+            FrameType::Error,
+            0,
+            prompt,
+            serde_json::to_vec(&refused).unwrap(),
+        )
+        .await;
+        assert_eq!(
+            error(&receive(daemon, DESKTOP, corr).await),
+            ErrorBody::new(code, message).with_detail(detail)
+        );
+        assert_eq!(desktop_list(daemon, corr + 2).await, rows);
+    }
+
+    let prompt = desktop_revoke(daemon, 8, row).await;
+    // A Response that does not carry a confirmation must also leave the row.
+    send(
+        daemon,
+        FrameType::Response,
+        0,
+        prompt,
+        br#"{"op":"operator.confirm","outcome":"unknown"}"#.to_vec(),
+    )
+    .await;
+    assert_eq!(
+        error(&receive(daemon, DESKTOP, 8).await).code,
+        "permissions_confirm_unavailable"
+    );
+    assert_eq!(desktop_list(daemon, 9).await, rows);
+
+    let prompt = desktop_revoke(daemon, 10, row).await;
+    confirm(daemon, prompt).await;
+    assert_eq!(
+        result(&receive(daemon, DESKTOP, 10).await),
+        json!({"outcome":"revoked"})
+    );
+    assert_eq!(desktop_list(daemon, 11).await, json!([]));
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn permissions_desktop_cancel_withdraws_remote_grant_confirmation() {
+    let mut harness = permission_daemon().await;
+    let id = remote_grant_rows::save(
+        &harness.db.lock().unwrap(),
+        &remote_grant_rows::Key {
+            pairing_id: "device".into(),
+            caller_id: "agent-remote".into(),
+            project_id: "project".into(),
+            root_kind: "folder",
+            root_key: "root".into(),
+        },
+        harness._dir.path().join("remote-notes").to_str().unwrap(),
+        remote_grant_rows::Mode::Read,
+        "Remote notes",
+        "remote-card",
+    )
+    .unwrap();
+    let daemon = &mut harness.stream;
+    bind_desktop(daemon).await;
+    let rows = desktop_list(daemon, 1).await;
+    let row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == id)
+        .unwrap();
+
+    let prompt = desktop_revoke(daemon, 2, row).await;
+    send(daemon, FrameType::Cancel, DESKTOP, 2, Vec::new()).await;
+    let (mut withdrew, mut replied) = (false, false);
+    while !withdrew || !replied {
+        let frame = next_frame(daemon).await;
+        assert!(!is_confirmation(&frame), "cancel must not ask again");
+        match (frame.header.channel, frame.header.corr) {
+            (0, corr) if corr == prompt => {
+                assert_eq!(frame.header.ty, FrameType::Cancel);
+                assert_eq!(frame.header.epoch, 0);
+                assert!(!withdrew, "duplicate withdrawal");
+                withdrew = true;
+            }
+            (DESKTOP, 2) => {
+                assert_eq!(error(&frame).code, "cancelled");
+                assert!(!replied, "duplicate terminal reply");
+                replied = true;
+            }
+            _ => {}
+        }
+    }
+    confirm(daemon, prompt).await;
+    assert_eq!(
+        desktop_list(daemon, 3).await,
+        rows,
+        "late approval cannot revoke"
+    );
+
+    let next_prompt = desktop_revoke(daemon, 4, row).await;
+    assert_ne!(next_prompt, prompt);
+    confirm(daemon, next_prompt).await;
+    assert_eq!(
+        result(&receive(daemon, DESKTOP, 4).await),
+        json!({"outcome":"revoked"})
+    );
+    assert!(!remote_grant_rows::exists(&harness.db.lock().unwrap(), &id).unwrap());
+    harness.shutdown();
 }
