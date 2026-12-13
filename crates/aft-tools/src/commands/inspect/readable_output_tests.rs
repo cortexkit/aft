@@ -265,6 +265,12 @@ fn inspect_gap_wording_rolls_up_languages_without_rendering_internal_reasons() {
         serde_json::json!({"kind": "cargo_check_disabled_for_worker", "reason_code": "cargo_check_disabled_for_worker", "producer": "rust", "root": ".", "reason": "cargo_check_disabled_for_worker: compile diagnostics are rust-analyzer-only for this session", "suggestion": "Run cargo check via runon: \"linux,4c\" for compiler diagnostics."}),
     ];
     gaps.push(serde_json::json!({"kind": "uncovered_file", "file": "src/main.rs", "reason": "no LSP producer has a current diagnostic report for this file", "cause": {"producer": "rust", "root": ".", "reason": "still checking: rust-analyzer's cargo check of the current files had not finished within the inspect budget, so compiler errors may be missing or out of date; retry aft_inspect"}}));
+    gaps.push(serde_json::json!({
+        "kind": "uncovered_file",
+        "file": "/sibling/src/lib.rs",
+        "reason": "outside_project_root_unverified: no LSP producer has a current diagnostic report for this file",
+        "cause": {"producer": "rust", "reason_code": "outside_project_folders", "reason": "outside this session's project folder"},
+    }));
     payloads.insert(InspectCategory::Diagnostics, diagnostics(Vec::new(), gaps));
     let outcome = header_response(&payloads, &Sections::summary_only());
     let text = outcome.data["text"].as_str().unwrap();
@@ -274,6 +280,7 @@ fn inspect_gap_wording_rolls_up_languages_without_rendering_internal_reasons() {
         "- JavaScript/JSON lint: 1 file; the checker gave no answer. Retry in about a minute.",
         "- TypeScript errors: 1 file; no project file (such as tsconfig.json) was found for them.",
         "- Rust errors: 1 file; the checker is still starting. Retry in about 40 s.",
+        "- Rust errors: 1 file; outside this session's project folder.",
         "- Rust compile errors aren't checked in worker sessions; run cargo check on a build server for them.",
     ] {
         assert_eq!(text.lines().filter(|&actual| actual == line).count(), 1, "missing or repeated: {line}\n{text}");
@@ -286,6 +293,8 @@ fn inspect_gap_wording_rolls_up_languages_without_rendering_internal_reasons() {
         "lsp.max_servers",
         "inspect.categories.",
         "cargo_check_disabled_for_worker",
+        "outside_project_root_unverified",
+        "no project file (such as Cargo.toml)",
         "age_s=",
         "producer",
         "authoritative",
