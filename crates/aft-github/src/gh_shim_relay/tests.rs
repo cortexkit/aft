@@ -1734,6 +1734,119 @@ async fn action_digest_read_routing_uses_only_advertised_singleton_digests() {
 }
 
 #[tokio::test]
+async fn not_sent_invalid_read_retries_without_digest_on_the_same_route() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for bulk in [false, true] {
+        // Live Service Connections reply for an extra member in github_read.
+        // Exercise the same refusal shape for the bulk operation.
+        let legacy_refusal: Value = serde_json::from_str(
+            r#"{"error":{"code":"invalid_request","message":"github_read requires only action, repository (string or string array), and args (object)","transmission":"not_sent"}}"#,
+        )
+        .unwrap();
+        let refresh = Arc::new(tokio::sync::Notify::new());
+        let refreshed = refresh.clone();
+        let connection_probes = AtomicUsize::new(0);
+        let daemon = fake_daemon(DaemonScript {
+            reply: Some(Arc::new(move |body, scope| {
+                if body["name"] == "role.describe" {
+                    if scope.is_none() && connection_probes.fetch_add(1, Ordering::SeqCst) != 0 {
+                        refreshed.notify_one();
+                        return json!({});
+                    }
+                    let mut capabilities = vec![capabilities::ACTION_DIGEST_CAPABILITY];
+                    if bulk {
+                        capabilities.push(READ_BULK_CAPABILITY);
+                    }
+                    return json!({"capabilities": capabilities});
+                }
+                let key = if bulk { "params" } else { "arguments" };
+                if body[key]["action_digest"].is_string() {
+                    legacy_refusal.clone()
+                } else {
+                    json!({"result":{"sent":true}})
+                }
+            })),
+            ..Default::default()
+        })
+        .await;
+        let transport = daemon.transport().await;
+        let consumer = transport.consumer().await.unwrap();
+        transport
+            .write_capabilities
+            .discover(consumer.clone())
+            .unwrap()
+            .await
+            .unwrap();
+        let writer = github_call(
+            json!({"op":"bot_request", "request_nonce":"nonce", "request":{"action":"issue comment"}}),
+        );
+        let mut prepared = writer.clone();
+        transport
+            .write_capabilities
+            .prepare_write(&consumer, &mut prepared);
+        assert!(prepared["arguments"]["action_digest"].is_string());
+
+        let mut request = read_params("unused")["request"].clone();
+        request["args"]["path"] = json!("");
+        let request = serde_json::from_value(request).unwrap();
+        let tool = read_call(&request, false);
+        let undecorated = read_call(&request, bulk);
+        let selector = scope_selector(&read_worker_stamp());
+        for _ in 0..2 {
+            let reply = transport
+                .plexus("/p", "read-downgrade", Some(&selector), tool.clone())
+                .await
+                .unwrap();
+            assert_eq!(reply, json!({"result":{"sent":true}}), "bulk: {bulk}");
+            tokio::time::timeout(Duration::from_secs(3), refresh.notified())
+                .await
+                .unwrap();
+        }
+        let mut prepared = writer.clone();
+        transport
+            .write_capabilities
+            .prepare_write(&consumer, &mut prepared);
+        assert_eq!(prepared, writer);
+
+        let log = daemon.log.lock().unwrap();
+        let mut reads = log
+            .requests
+            .iter()
+            .zip(&log.request_channels)
+            .filter(|(request, _)| request["name"] != "role.describe");
+        for _ in 0..2 {
+            let (mut decorated, channel) = reads
+                .next()
+                .map(|(body, channel)| (body.clone(), channel))
+                .unwrap();
+            let (retried, retry_channel) = reads.next().unwrap();
+            let key = if bulk { "params" } else { "arguments" };
+            assert_eq!(
+                decorated[key]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("action_digest"),
+                Some(json!(
+                    "a287d5850f77faa962b925b23092270ded62651ea4d76c24c558427b5680fe9e"
+                ))
+            );
+            assert_eq!(decorated, undecorated);
+            assert_eq!(retried, &undecorated);
+            assert_eq!(channel, retry_channel);
+        }
+        assert!(reads.next().is_none());
+        assert_eq!(
+            log.opens
+                .iter()
+                .filter(|open| open["scope"].is_object())
+                .count(),
+            2
+        );
+    }
+}
+
+#[tokio::test]
 async fn action_digest_in_scoped_reservation_stays_outside_the_bot_request() {
     let advertised = Arc::new(Mutex::new(json!({})));
     let description = advertised.clone();
