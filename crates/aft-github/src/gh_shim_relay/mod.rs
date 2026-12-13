@@ -1871,6 +1871,7 @@ impl Drop for RequestCancellation {
 async fn route_request(
     consumer: &Arc<subc_client_rs::SubcConsumer>,
     leases: &Arc<RouteLeases>,
+    write_capabilities: &Arc<capabilities::WriteCapabilities>,
     target: subc_protocol::RouteTarget,
     identity: subc_protocol::BindIdentity,
     scope: Option<&ScopeSelector>,
@@ -1893,6 +1894,7 @@ async fn route_request(
         })?;
     let consumer = Arc::clone(consumer);
     let leases = Arc::clone(leases);
+    let write_capabilities = Arc::clone(write_capabilities);
     let scope = scope.cloned();
     options.timeout = options.timeout.min(RELAY_CALL_TIMEOUT);
     options.route_retry_deadline = options.route_retry_deadline.min(RELAY_CALL_TIMEOUT);
@@ -1925,6 +1927,7 @@ async fn route_request(
             open_and_send(
                 &consumer,
                 &leases,
+                &write_capabilities,
                 &key,
                 target,
                 identity,
@@ -1957,8 +1960,9 @@ async fn route_request(
 
 #[allow(clippy::too_many_arguments)]
 async fn open_and_send(
-    consumer: &subc_client_rs::SubcConsumer,
+    consumer: &Arc<subc_client_rs::SubcConsumer>,
     leases: &RouteLeases,
+    write_capabilities: &Arc<capabilities::WriteCapabilities>,
     key: &str,
     target: subc_protocol::RouteTarget,
     identity: subc_protocol::BindIdentity,
@@ -2021,7 +2025,10 @@ async fn open_and_send(
             reconnect: false,
         });
     }
+    let mut digest_arguments = None;
+    let mut discovery_generation = None;
     if body["name"] == "github_read" {
+        discovery_generation = write_capabilities.generation(consumer);
         // Probe this exact scoped route, not a process-wide catalog cache:
         // restarts and rollbacks must discard the old provider's advertisement.
         // A closed route is never reopened between the probe and the read.
@@ -2037,7 +2044,10 @@ async fn open_and_send(
             Ok(description) => {
                 if capabilities::advertises(&description, capabilities::ACTION_DIGEST_CAPABILITY) {
                     match crate::gh_shim::vocabulary::read_request_digest(&body["arguments"]) {
-                        Ok(Some(digest)) => body["arguments"]["action_digest"] = json!(digest),
+                        Ok(Some(digest)) => {
+                            body["arguments"]["action_digest"] = json!(digest);
+                            digest_arguments = Some("arguments");
+                        }
                         Ok(None) => {}
                         Err(()) => {
                             return Ok(json!({"error": {
@@ -2052,6 +2062,7 @@ async fn open_and_send(
                     // AFT's log is where a reader learns which path a read took.
                     crate::slog_info!("gh_shim relay: plexus advertises github.read.bulk; sending the read through it");
                     body = read_bulk_call(body["arguments"].take());
+                    digest_arguments = digest_arguments.map(|_| "params");
                 } else {
                     crate::slog_info!("gh_shim relay: plexus doesn't advertise github.read.bulk; sending github_read as a tool call");
                 }
@@ -2061,14 +2072,40 @@ async fn open_and_send(
             ),
         }
     }
-    let bytes = serde_json::to_vec(&body).map_err(|error| CallFailure {
+    let deadline = tokio::time::Instant::now() + reply_timeout;
+    let reply = send_on_route(consumer, &route, &body, reply_timeout, canceled).await?;
+    if let Some(key) = digest_arguments.filter(|_| capabilities::rejected_read_digest(&reply)) {
+        if let Some(generation) = discovery_generation {
+            write_capabilities.refresh(consumer.clone(), generation);
+        }
+        // Old providers reject extra read fields before sending to GitHub. Keep
+        // the route and operation, and retry once without extending the deadline.
+        if let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) {
+            if let Some(object) = body[key].as_object_mut() {
+                object.remove("action_digest");
+                return send_on_route(consumer, &route, &body, remaining, canceled).await;
+            }
+        }
+    }
+    Ok(reply)
+}
+
+async fn send_on_route(
+    consumer: &subc_client_rs::SubcConsumer,
+    route: &subc_client_rs::RouteHandle,
+    body: &Value,
+    reply_timeout: Duration,
+    canceled: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<Value, CallFailure> {
+    use subc_client_rs::{CallError, CallOptions};
+    let bytes = serde_json::to_vec(body).map_err(|error| CallFailure {
         error: TransportError::UnavailableNoRetry(error.to_string()),
         reconnect: false,
     })?;
     let reply = tokio::select! {
         biased;
         _ = canceled.changed() => return Err(CallFailure { error:TransportError::Unavailable("relay requester canceled".into()), reconnect:false }),
-        reply = consumer.request(&route, bytes, CallOptions { timeout:reply_timeout, ..CallOptions::default() }) => reply,
+        reply = consumer.request(route, bytes, CallOptions { timeout:reply_timeout, ..CallOptions::default() }) => reply,
     };
     match reply.map_err(aft_base::protocol::preserve_module_call_error) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| CallFailure {
@@ -2206,6 +2243,7 @@ impl SubcRelayTransport {
         match route_request(
             &consumer,
             &self.leases,
+            &self.write_capabilities,
             target,
             identity,
             scope,

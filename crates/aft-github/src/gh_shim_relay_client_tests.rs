@@ -731,6 +731,38 @@ fn refusal_explanation_table_covers_bot_request_codes() {
 }
 
 #[test]
+fn plexus_bot_request_digest_reply_vectors() {
+    let matching: Value = serde_json::from_str(include_str!(
+        "../fixtures/test-vectors/plexus-action-digest-replies/bot-request-matching.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        parse_reply(&ok_envelope(matching["reply"].clone())),
+        Reply::Completed {
+            result: json!({"id":123}),
+            generation: Some(1)
+        }
+    );
+    let mismatching: Value = serde_json::from_str(include_str!(
+        "../fixtures/test-vectors/plexus-action-digest-replies/bot-request-mismatching.json"
+    ))
+    .unwrap();
+    let reply = &mismatching["reply"];
+    assert_eq!(refusal_explanation(reply.clone()), "Plexus refused the bot write: action_digest_unsupported. This request action or shape is not supported. Nothing reached GitHub. An operator must fix the setup, grants, or policy.");
+
+    let ticket = crate::gh_shim_ticket::ScopedTicket::issue("ses-digest", "call-digest", "/p");
+    let harness = harness(ticket_gated(vec![
+        json!({"op":BOT_REQUEST_OPERATION,"status":"ok","data":reply}),
+        plexus_completed(),
+    ]));
+    assert_eq!(
+        dispatch_comment(&harness, ticket.value(), "verified"),
+        (REFUSAL_EXIT_STATUS, false)
+    );
+    assert_eq!(nonces(&harness).len(), 1, "a mismatch is not a downgrade");
+}
+
+#[test]
 fn digest_mismatch_uses_existing_unsupported_action_text() {
     let code = crate::gh_shim_relay::ACTION_DIGEST_UNSUPPORTED;
     let facts =

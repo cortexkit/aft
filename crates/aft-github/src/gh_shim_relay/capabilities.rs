@@ -12,6 +12,7 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 struct Discovery {
     consumer: Weak<SubcConsumer>,
     action_digest: bool,
+    generation: u64,
 }
 
 #[derive(Default)]
@@ -24,20 +25,53 @@ impl WriteCapabilities {
         self: &Arc<Self>,
         consumer: Arc<SubcConsumer>,
     ) -> Option<tokio::task::JoinHandle<()>> {
+        self.start_probe(consumer, None)
+    }
+
+    pub(super) fn generation(&self, consumer: &Arc<SubcConsumer>) -> Option<u64> {
+        let state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .consumer
+            .ptr_eq(&Arc::downgrade(consumer))
+            .then_some(state.generation)
+    }
+
+    pub(super) fn refresh(self: &Arc<Self>, consumer: Arc<SubcConsumer>, generation: u64) {
+        let _ = self.start_probe(consumer, Some(generation));
+    }
+
+    fn start_probe(
+        self: &Arc<Self>,
+        consumer: Arc<SubcConsumer>,
+        refresh: Option<u64>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
         let connection = Arc::downgrade(&consumer);
-        {
+        let generation = {
             let mut state = self
                 .0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.consumer.ptr_eq(&connection) {
+            let same_connection = state.consumer.ptr_eq(&connection);
+            let should_probe = match refresh {
+                None => !same_connection,
+                // Late refusals must not erase a replacement connection or a
+                // capability answer already being refreshed by another read.
+                Some(generation) => same_connection && state.generation == generation,
+            };
+            if !should_probe {
                 return None;
             }
+            let generation = state.generation.wrapping_add(1);
             *state = Discovery {
                 consumer: connection.clone(),
                 action_digest: false,
+                generation,
             };
-        }
+            generation
+        };
         let cache = Arc::clone(self);
         Some(tokio::spawn(async move {
             let enabled = match describe(&consumer).await {
@@ -53,7 +87,7 @@ impl WriteCapabilities {
                 .0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.consumer.ptr_eq(&connection) {
+            if state.consumer.ptr_eq(&connection) && state.generation == generation {
                 state.action_digest = enabled;
             }
         }))
@@ -73,6 +107,15 @@ impl WriteCapabilities {
             }
         }
     }
+}
+
+pub(super) fn rejected_read_digest(reply: &Value) -> bool {
+    let reply = facade_reply(reply);
+    let error = &reply["error"];
+    reply.get("result").is_none()
+        && reply.get("isError").is_none_or(|value| value == true)
+        && error["code"] == "invalid_request"
+        && error["transmission"] == "not_sent"
 }
 
 async fn describe(consumer: &SubcConsumer) -> Result<Value, String> {

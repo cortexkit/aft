@@ -165,6 +165,39 @@ fn reply_is_error(value: &Value) -> Result<bool, ReadError> {
     }
 }
 
+#[cfg(test)]
+mod digest_reply_tests {
+    use super::*;
+
+    #[test]
+    fn plexus_github_read_digest_reply_vectors() {
+        let matching: Value = serde_json::from_str(include_str!(
+            "../../fixtures/test-vectors/plexus-action-digest-replies/github-read-matching.json"
+        ))
+        .unwrap();
+        let request = wire_request(
+            "org/repo",
+            &ReadRequest::Get {
+                path: "/repos/org/repo".into(),
+                accept: None,
+            },
+        )
+        .unwrap();
+        let reply = decode_reply(&request, &matching["reply"]).unwrap();
+        assert_eq!(reply.bytes().unwrap(), br#"{"ok":true}"#);
+        assert_eq!(reply.next_page(), None);
+
+        let mismatching: Value = serde_json::from_str(include_str!(
+            "../../fixtures/test-vectors/plexus-action-digest-replies/github-read-mismatching.json"
+        ))
+        .unwrap();
+        let Err(ReadError::Refused(text)) = decode_reply(&request, &mismatching["reply"]) else {
+            panic!("a mismatch must be a permanent refusal");
+        };
+        assert_eq!(text, "read_dispatch_failed: the GitHub read was not sent, and trying again won't help (action_digest_unsupported)");
+    }
+}
+
 pub(super) fn decode_reply(request: &WireRequest, value: &Value) -> Result<ReadReply, ReadError> {
     let is_error = reply_is_error(value)?;
     if is_error {

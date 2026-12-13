@@ -1847,6 +1847,66 @@ async fn not_sent_invalid_read_retries_without_digest_on_the_same_route() {
 }
 
 #[tokio::test]
+async fn digest_read_downgrade_requires_not_sent_invalid_request_and_is_not_repeated() {
+    let mismatching: Value = serde_json::from_str(include_str!(
+        "../../fixtures/test-vectors/plexus-action-digest-replies/github-read-mismatching.json"
+    ))
+    .unwrap();
+    let mut request = mismatching["request"].clone();
+    request["arguments"]
+        .as_object_mut()
+        .unwrap()
+        .remove("action_digest");
+    let invalid =
+        |transmission| json!({"error":{"code":"invalid_request", "transmission":transmission}});
+    for (advertised, refusal, sends) in [
+        (true, mismatching["reply"].clone(), 1),
+        (true, invalid("unknown"), 1),
+        (true, invalid("sent"), 1),
+        (true, json!({"error":{"code":"invalid_request"}}), 1),
+        (
+            true,
+            json!({"error":invalid("not_sent")["error"],"result":{"status":200}}),
+            1,
+        ),
+        (false, invalid("not_sent"), 1),
+        (true, invalid("not_sent"), 2),
+    ] {
+        let response = refusal.clone();
+        let daemon = fake_daemon(DaemonScript {
+            reply: Some(Arc::new(move |body, _| {
+                if body["name"] == "role.describe" {
+                    json!({"capabilities": if advertised { vec![capabilities::ACTION_DIGEST_CAPABILITY] } else { vec![] }})
+                } else {
+                    response.clone()
+                }
+            })),
+            ..Default::default()
+        }).await;
+        let transport = daemon.transport().await;
+        let selector = scope_selector(&read_worker_stamp());
+        let reply = transport
+            .plexus("/p", "read-refusal", Some(&selector), request.clone())
+            .await
+            .unwrap();
+        assert_eq!(reply, refusal);
+        let requests: Vec<_> = daemon
+            .requests()
+            .into_iter()
+            .filter(|request| request["name"] == "github_read")
+            .collect();
+        assert_eq!(requests.len(), sends, "{refusal}");
+        assert_eq!(
+            requests[0]["arguments"]["action_digest"].is_string(),
+            advertised
+        );
+        if sends == 2 {
+            assert!(requests[1]["arguments"].get("action_digest").is_none());
+        }
+    }
+}
+
+#[tokio::test]
 async fn action_digest_in_scoped_reservation_stays_outside_the_bot_request() {
     let advertised = Arc::new(Mutex::new(json!({})));
     let description = advertised.clone();
@@ -2369,6 +2429,7 @@ async fn gh_shim_relay_cancellation_after_acquisition_releases_lease() {
         route_request(
             &consumer,
             &task_leases,
+            &Arc::default(),
             subc_protocol::RouteTarget::ToolProvider {
                 module_id: "plexus".into(),
             },
