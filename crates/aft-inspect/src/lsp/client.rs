@@ -4078,6 +4078,24 @@ mod tests {
     }
 
     #[test]
+    fn analysis_progress_waits_through_grace_for_a_late_publication() {
+        let file = std::path::PathBuf::from("checked.py");
+        let mut progress = WorkDoneAnalysis::default();
+        progress.opened(file.clone());
+        let opened_at = Instant::now() - WorkDoneAnalysis::GRACE;
+        progress.opens.get_mut(&file).unwrap().opened_at = opened_at;
+        assert!(!progress.pending(), "no report was published");
+
+        let recent = Some(Instant::now());
+        progress.published(&file, 1, recent);
+        assert!(!progress.certifies(&file, 1, recent));
+        assert!(progress.pending(), "the publication grace has not passed");
+
+        progress.published(&file, 1, Some(opened_at));
+        assert!(!progress.pending(), "the report has now settled");
+    }
+
+    #[test]
     fn analysis_progress_short_run_requires_its_own_post_open_publication() {
         use crate::lsp::analysis_progress::Transition::*;
         let file = PathBuf::from("small.py");

@@ -107,10 +107,34 @@ fn scoped_python_content_after_outside_write_to_project_file() {
 
 #[test]
 fn scoped_python_content_after_apply_patch_with_real_pyright() {
-    let Some(binary) = std::env::var_os("AFT_TEST_PYRIGHT_LANGSERVER") else {
-        eprintln!("skipping real Pyright test: AFT_TEST_PYRIGHT_LANGSERVER not set");
+    let Some(binary) = real_pyright() else {
         return;
     };
+    check_python_clean_after_apply_patch(&binary, false, false);
+}
+
+#[test]
+fn scoped_python_push_after_apply_patch_with_real_pyright() {
+    let Some(binary) = real_pyright() else {
+        return;
+    };
+    check_python_clean_after_apply_patch(&binary, true, false);
+}
+
+#[test]
+fn scoped_python_push_after_apply_patch_with_fake_server() {
+    check_python_clean_after_apply_patch(&fake_server_path(), true, true);
+}
+
+fn real_pyright() -> Option<PathBuf> {
+    let Some(binary) = std::env::var_os("AFT_TEST_PYRIGHT_LANGSERVER") else {
+        eprintln!("skipping real Pyright test: AFT_TEST_PYRIGHT_LANGSERVER not set");
+        return None;
+    };
+    Some(PathBuf::from(binary))
+}
+
+fn check_python_clean_after_apply_patch(binary: &Path, push_only: bool, fake: bool) {
     let (_temp, root) = fixture_project();
     write_file(&root, "pyproject.toml", "[project]\nname = 'fixture'\n");
     write_file(&root, ".gitignore", "/.cortexkit/\n");
@@ -120,9 +144,34 @@ fn scoped_python_content_after_apply_patch_with_real_pyright() {
         scope,
         "first: int = 'wrong'\nsecond: str = 1\nthird: bool = 1\n",
     );
-    let ctx = configured_context_with_diagnostics_timeout(&root, 1500);
-    ctx.lsp()
-        .override_binary(ServerKind::Python, PathBuf::from(binary));
+    let ctx = configured_context_with_diagnostics_timeout(&root, 30_000);
+    {
+        let mut lsp = ctx.lsp();
+        lsp.override_binary(ServerKind::Python, binary.to_path_buf());
+        if fake {
+            lsp.set_extra_env("AFT_FAKE_LSP_CLEAN_AFTER_CHANGE", "1");
+        }
+    }
+    if push_only {
+        ctx.update_config(|config| {
+            config.lsp_servers.push(aft::config::UserServerDef {
+                id: "python".into(),
+                extensions: vec!["py".into()],
+                binary: String::new(),
+                args: Vec::new(),
+                root_markers: vec!["pyproject.toml".into()],
+                env: Default::default(),
+                initialization_options: Some(json!({"disablePullDiagnostics":true})),
+                disabled: false,
+            });
+        });
+        let file = root.join(scope);
+        let config = ctx.config();
+        crate::test_helpers::settled_lsp(&mut ctx.lsp(), |lsp| {
+            lsp.ensure_file_open(&file, &config)
+        })
+        .unwrap();
+    }
 
     let mut before = scoped_diagnostics_inspect(&ctx, "python-before-fix", scope);
     for _ in 0..3 {
@@ -132,7 +181,11 @@ fn scoped_python_content_after_apply_patch_with_real_pyright() {
         before = scoped_diagnostics_inspect(&ctx, "python-before-fix-warm", scope);
     }
     assert_eq!(before["complete"], true, "{before:#}");
-    assert_eq!(before["summary"]["diagnostics"]["errors"], 3, "{before:#}");
+    let initial_errors = if fake { 1 } else { 3 };
+    assert_eq!(
+        before["summary"]["diagnostics"]["errors"], initial_errors,
+        "{before:#}"
+    );
 
     patch_python(
         &ctx,
@@ -140,13 +193,15 @@ fn scoped_python_content_after_apply_patch_with_real_pyright() {
             "*** Begin Patch\n*** Update File: {scope}\n@@\n-first: int = 'wrong'\n-second: str = 1\n-third: bool = 1\n+first: int = 1\n+second: str = 'right'\n+third: bool = True\n*** End Patch"
         ),
     );
-    let mut after = scoped_diagnostics_inspect(&ctx, "python-after-fix", scope);
-    for _ in 0..3 {
-        if after["complete"] == true {
-            break;
-        }
-        after = scoped_diagnostics_inspect(&ctx, "python-after-fix-warm", scope);
+    if push_only {
+        // Let two seconds pass after didChange without draining the queued
+        // push. Inspect still owes the report two seconds after storing it,
+        // in case the server announces a longer analysis run.
+        thread::sleep(Duration::from_millis(2200));
     }
-    assert_eq!(after["complete"], true, "{after:#}");
-    assert_eq!(after["summary"]["diagnostics"]["errors"], 0, "{after:#}");
+    for id in ["python-after-fix", "python-after-fix-warm"] {
+        let after = scoped_diagnostics_inspect(&ctx, id, scope);
+        assert_eq!(after["complete"], true, "{after:#}");
+        assert_eq!(after["summary"]["diagnostics"]["errors"], 0, "{after:#}");
+    }
 }
