@@ -15,8 +15,8 @@ fn tool_relative_missing_path_uses_native_separators() {
     }
 }
 
-fn call(root: &Path, name: &str, args: Value) -> ToolCallResult {
-    let ctx = crate::test_context(
+fn local_context(root: &Path) -> AppContext {
+    crate::test_context(
         Box::new(crate::parser::TreeSitterProvider::new()),
         crate::config::Config {
             project_root: Some(root.to_owned()),
@@ -24,7 +24,11 @@ fn call(root: &Path, name: &str, args: Value) -> ToolCallResult {
             storage_dir: Some(root.join("storage")),
             ..Default::default()
         },
-    );
+    )
+}
+
+fn call(root: &Path, name: &str, args: Value) -> ToolCallResult {
+    let ctx = local_context(root);
     let format = crate::subc_format::FormatContext::from_tool_call(name, &args, root);
     let tool_ctx = ToolCallContext {
         project_root: root.to_owned(),
@@ -88,6 +92,84 @@ fn padded_reply_key_renders_ast_replace_preview_diff() {
         "{}",
         result.text
     );
+}
+
+#[test]
+fn padded_task_id_is_classified_as_an_agent_call_before_native_renaming() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = local_context(dir.path());
+    let mut ctx = ToolCallContext {
+        project_root: dir.path().to_owned(),
+        request_id: "test-status".into(),
+        ..Default::default()
+    };
+    let args = json!({"taskId ": "task-1", "outputMode ": "raw"});
+    let mut trace = PhaseTrace::new(Instant::now());
+    let mut repeat = None;
+    let format = crate::subc_format::FormatContext::default();
+    let prepared = prepare_tool_call_inner(
+        "bash_status",
+        args.clone(),
+        &format,
+        &ctx,
+        &app,
+        Some(&mut trace),
+        Some(&mut repeat),
+    )
+    .unwrap();
+    assert_eq!(
+        trace.caller_or(ToolCallCaller::Plumbing),
+        ToolCallCaller::Agent
+    );
+    assert_eq!(prepared.request().params["task_id"], "task-1");
+    assert!(prepared.reply.agent_visible);
+    assert_eq!(
+        prepared.reply.format_context.bash_output_mode.as_deref(),
+        Some("raw")
+    );
+    assert_eq!(
+        prepared.reply.repeat.unwrap().call.semantic_key,
+        r#"{"outputMode":"raw","taskId":"task-1"}"#
+    );
+
+    ctx.disabled_tools = Some(std::sync::Arc::new(vec!["bash_status".into()]));
+    let refusal = prepare_tool_call("bash_status", args, &format, &ctx, &app, None)
+        .err()
+        .expect("a disabled agent tool must not be handled as native plumbing");
+    assert_eq!(refusal.response.data["code"], "tool_disabled");
+}
+
+#[test]
+fn padded_zoom_batch_keys_supply_the_normalized_reply_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = local_context(dir.path());
+    let ctx = ToolCallContext {
+        project_root: dir.path().to_owned(),
+        request_id: "test-zoom".into(),
+        ..Default::default()
+    };
+    let format = crate::subc_format::FormatContext {
+        worker_session: true,
+        ..Default::default()
+    };
+    let prepared = prepare_tool_call(
+        "zoom",
+        json!({"batch ": r#"[{"target ":"main.rs","symbols":"main"}]"#}),
+        &format,
+        &ctx,
+        &app,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        prepared.request().params["targets"][0]["target_label"],
+        "main.rs"
+    );
+    assert_eq!(
+        prepared.reply.format_context.zoom_target_label.as_deref(),
+        Some("main.rs")
+    );
+    assert!(prepared.reply.format_context.worker_session);
 }
 
 #[test]

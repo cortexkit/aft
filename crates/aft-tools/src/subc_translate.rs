@@ -315,12 +315,16 @@ fn trim_zoom_entry_keys(
 }
 
 /// Normalize the path and option aliases accepted in an agent tool call.
-pub fn normalize_path_arguments(bare_name: &str, args: Value) -> Result<Value, TranslateError> {
-    let mut map = match args {
-        Value::Object(map) => map,
-        _ => return Err(invalid_request("tool arguments must be an object")),
-    };
-    trim_argument_keys(&mut map, format_args!(""), |key| match bare_name {
+pub fn normalize_path_arguments(bare_name: &str, mut args: Value) -> Result<Value, TranslateError> {
+    normalize_tool_arguments(bare_name, &mut args, false)?;
+    Ok(args)
+}
+
+fn trim_tool_argument_keys(
+    bare_name: &str,
+    map: &mut Map<String, Value>,
+) -> Result<(), TranslateError> {
+    trim_argument_keys(map, format_args!(""), |key| match bare_name {
         "edit" => is_edit_root_key(key),
         // These translators pass arguments through to the native command.
         // Do not turn unknown keys into request metadata or other native fields.
@@ -352,19 +356,37 @@ pub fn normalize_path_arguments(bare_name: &str, args: Value) -> Result<Value, T
                 | "once"
         ),
         _ => true,
-    })?;
+    })
+}
+
+pub(crate) fn normalize_tool_arguments(
+    bare_name: &str,
+    args: &mut Value,
+    effective_hashline: bool,
+) -> Result<(), TranslateError> {
+    if bare_name == "edit" && effective_hashline {
+        if let Some(map) = args.as_object_mut() {
+            trim_argument_keys(map, format_args!(""), |key| key == "patch")?;
+        }
+        // The hashline grammar owns its shape errors, including a non-object root.
+        return Ok(());
+    }
+    let map = args
+        .as_object_mut()
+        .ok_or_else(|| invalid_request("tool arguments must be an object"))?;
+    trim_tool_argument_keys(bare_name, map)?;
 
     match bare_name {
         "read" | "write" | "move" => {
-            normalize_path_alias_pair(&mut map, "path", "filePath", false)?;
+            normalize_path_alias_pair(map, "path", "filePath", false)?;
         }
-        "edit" => normalize_edit_arguments(&mut map)?,
-        "zoom" => normalize_zoom_arguments(&mut map, true)?,
+        "edit" => normalize_edit_arguments(map)?,
+        "zoom" => normalize_zoom_arguments(map, true)?,
         "callgraph" => {
-            normalize_path_alias_pair(&mut map, "path", "filePath", false)?;
-            normalize_path_alias_pair(&mut map, "toPath", "toFile", false)?;
+            normalize_path_alias_pair(map, "path", "filePath", false)?;
+            normalize_path_alias_pair(map, "toPath", "toFile", false)?;
         }
-        "safety" => normalize_path_alias_pair(&mut map, "path", "filePath", false)?,
+        "safety" => normalize_path_alias_pair(map, "path", "filePath", false)?,
         "grep" if map.get("path").is_some_and(Value::is_array) => {
             let paths = map["path"].as_array().expect("checked by the guard");
             if paths.is_empty() {
@@ -389,7 +411,16 @@ pub fn normalize_path_arguments(bare_name: &str, args: Value) -> Result<Value, T
         _ => {}
     }
 
-    Ok(Value::Object(map))
+    Ok(())
+}
+
+/// A deferred shell call needs the same key spellings for permission checks,
+/// observation, and dispatch, even though it doesn't use the shared runner.
+pub fn normalize_deferred_shell_argument_keys(args: &mut Value) -> Result<(), TranslateError> {
+    if let Some(map) = args.as_object_mut() {
+        trim_tool_argument_keys("bash", map)?;
+    }
+    Ok(())
 }
 
 fn is_edit_root_key(key: &str) -> bool {
@@ -1303,10 +1334,24 @@ pub fn subc_translate_owned_with_edit_target_probe(
     ctx: TranslateContext,
     edit_target_is_glob: &dyn Fn(&str) -> bool,
 ) -> Result<Translated, TranslateError> {
+    normalize_tool_arguments(bare_name, &mut agent_args, ctx.effective_hashline)?;
+    translate_normalized_arguments(
+        bare_name,
+        agent_args,
+        project_root,
+        ctx,
+        edit_target_is_glob,
+    )
+}
+
+pub(crate) fn translate_normalized_arguments(
+    bare_name: &str,
+    agent_args: Value,
+    project_root: &Path,
+    ctx: TranslateContext,
+    edit_target_is_glob: &dyn Fn(&str) -> bool,
+) -> Result<Translated, TranslateError> {
     if bare_name == "edit" && ctx.effective_hashline {
-        if let Some(map) = agent_args.as_object_mut() {
-            trim_argument_keys(map, format_args!(""), |key| key == "patch")?;
-        }
         return crate::hashline::integration::translate_gate_on_edit(&agent_args)
             .map(|translation| {
                 let Value::Object(mut args) = translation.to_native_args() else {
@@ -1331,7 +1376,6 @@ pub fn subc_translate_owned_with_edit_target_probe(
                 ),
             });
     }
-    let agent_args = normalize_path_arguments(bare_name, agent_args)?;
     match bare_name {
         "bash" => translate_bash(agent_args, project_root),
         "powershell" => translate_powershell(agent_args, project_root),
@@ -5238,7 +5282,7 @@ mod hashline_translation_tests {
             .split("if bare_name == \"edit\" && ctx.effective_hashline")
             .nth(1)
             .unwrap()
-            .split("let agent_args = normalize_path_arguments")
+            .split("match bare_name")
             .next()
             .unwrap();
         assert!(branch.contains("let Value::Object(mut args) = translation.to_native_args()"));

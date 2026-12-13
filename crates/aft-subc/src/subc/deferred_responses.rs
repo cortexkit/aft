@@ -37,6 +37,7 @@ pub(super) enum DeferredSetupOutcome {
         pending: PendingResponse,
         io_budget: crate::bounded_io::Budget,
         surface_downgraded: bool,
+        format_context: crate::subc_format::FormatContext,
         phase_trace: PhaseTrace,
     },
 }

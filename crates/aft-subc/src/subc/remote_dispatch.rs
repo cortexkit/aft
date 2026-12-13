@@ -129,6 +129,7 @@ impl FileTool {
             confinement::with_root(ctx, &tool.context.request_id, || {
                 tool.check(ctx)?;
                 let format = tool.format();
+                let revision_requested = tool.arguments.get("ref").is_some();
                 let prepared = prepare_tool_call(
                     tool.operation,
                     tool.arguments.clone(),
@@ -138,7 +139,7 @@ impl FileTool {
                     None,
                 )
                 .map_err(|failed| failed.response)?;
-                if tool.arguments.get("ref").is_some() {
+                if revision_requested || prepared.request().params.get("ref").is_some() {
                     // Git revision reads can open an ancestor or linked worktree's
                     // object store outside the registered folder.
                     return Err(crate::revision_read::unavailable_remotely(
