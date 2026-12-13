@@ -1,4 +1,5 @@
 use super::{types::*, *};
+use aft_base::catalog_presence::{advertises, is_present, CatalogPresence};
 use serde::Serialize;
 use serde_json::json;
 use std::{
@@ -104,6 +105,8 @@ struct SharedRoute {
 struct OpenedRoute {
     handle: RouteHandle,
     module_id: String,
+    catalog_epoch: u64,
+    presence: Mutex<CatalogPresence>,
     /// Capability checks on the same route share one successful catalog read.
     /// A replacement route checks again before sending a job.
     provided: OnceLock<Arc<[String]>>,
@@ -132,7 +135,34 @@ impl OpenedRoute {
         identity: BindIdentity,
         deadline: Option<Deadline>,
     ) -> Result<Self, CallError> {
-        let module_id = consumer.resolve_provider(CAPABILITY).await?;
+        let catalog_epoch = consumer.current_epoch();
+        let catalog = consumer.catalog_list().await?;
+        let mut claimants: Vec<_> = catalog
+            .modules
+            .into_iter()
+            .filter(|entry| advertises(entry, CAPABILITY))
+            .collect();
+        let module_id = match claimants.as_slice() {
+            [] => {
+                return Err(CallError::CapabilityUnprovided {
+                    capability: CAPABILITY.into(),
+                });
+            }
+            [entry] => entry.module_id.clone(),
+            _ => {
+                let mut claimants: Vec<_> =
+                    claimants.into_iter().map(|entry| entry.module_id).collect();
+                claimants.sort();
+                return Err(CallError::CapabilityAmbiguous {
+                    capability: CAPABILITY.into(),
+                    claimants,
+                });
+            }
+        };
+        let mut presence = CatalogPresence::default();
+        if consumer.current_epoch() == catalog_epoch {
+            presence.update(&mut claimants);
+        }
         let mut options = CallOptions::default();
         if let Some(deadline) = deadline {
             options.timeout = deadline.saturating_duration_since(Deadline::now());
@@ -149,6 +179,8 @@ impl OpenedRoute {
         Ok(Self {
             handle,
             module_id,
+            catalog_epoch,
+            presence: Mutex::new(presence),
             provided: OnceLock::new(),
         })
     }
@@ -412,12 +444,29 @@ impl ExecRemoteClient {
         if let Some(provided) = route.provided.get() {
             return Ok(Arc::clone(provided));
         }
-        let catalog = self.consumer.catalog_list().await?;
+        let mut presence = route.presence.lock().await;
+        if let Some(provided) = route.provided.get() {
+            return Ok(Arc::clone(provided));
+        }
+        let mut catalog = match self.consumer.catalog_list().await {
+            Ok(catalog) => catalog,
+            Err(error) => {
+                *presence = CatalogPresence::default();
+                return Err(error);
+            }
+        };
+        if self.consumer.current_epoch() != route.catalog_epoch {
+            *presence = CatalogPresence::default();
+        }
+        catalog
+            .modules
+            .retain(|entry| entry.module_id == route.module_id);
+        presence.update(&mut catalog.modules);
         let mut listed = false;
         let provided: Arc<[String]> = catalog
             .modules
             .iter()
-            .filter(|module| module.is_running() && module.module_id == route.module_id)
+            .filter(|module| is_present(module))
             .inspect(|_| listed = true)
             .filter_map(|module| module.capabilities.as_ref())
             .flat_map(|capabilities| capabilities.provides.iter().cloned())
@@ -427,6 +476,7 @@ impl ExecRemoteClient {
             // again): it advertises nothing now, and the next check looks again.
             return Ok(provided);
         }
+        *presence = CatalogPresence::default();
         Ok(Arc::clone(route.provided.get_or_init(|| provided)))
     }
 

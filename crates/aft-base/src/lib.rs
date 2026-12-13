@@ -55,6 +55,7 @@ pub mod bash_env;
 pub mod bounded_io;
 pub mod cache_freshness;
 pub mod cache_location;
+pub mod catalog_presence;
 pub mod clock;
 pub mod cold_build_limiter;
 pub mod compress;

@@ -985,6 +985,8 @@ async fn send_loop(connection_file: PathBuf, mut receiver: tokio::sync::mpsc::Re
     use subc_protocol::BindIdentity;
     let writer = SENDER.get().expect("display writer started");
     let mut consumer = None;
+    let mut presence = aft_base::catalog_presence::CatalogPresence::default();
+    let mut catalog_epoch = None;
     while let Some(entry) = next_display_entry(&writer.outbox, &mut receiver).await {
         if consumer.is_none() {
             let options = ConsumerOptions {
@@ -1000,10 +1002,19 @@ async fn send_loop(connection_file: PathBuf, mut receiver: tokio::sync::mpsc::Re
         }
         let mut retry = true;
         if let Some(client) = consumer.as_ref() {
-            // Running display providers may still be warming. Resolve
+            // Present display providers may still be warming. Resolve
             // again for every attempt, even when a prior route was usable.
+            let epoch_before_list = client.current_epoch();
             let module_id = match client.catalog_list().await {
-                Ok(catalog) => {
+                Ok(mut catalog) => {
+                    let epoch = Some(client.current_epoch());
+                    if catalog_epoch != epoch {
+                        presence = Default::default();
+                        catalog_epoch = epoch;
+                    }
+                    if epoch == Some(epoch_before_list) {
+                        presence.update(&mut catalog.modules);
+                    }
                     let display = declared_display(&catalog.modules);
                     if display.is_none() {
                         let present =
@@ -1019,6 +1030,7 @@ async fn send_loop(connection_file: PathBuf, mut receiver: tokio::sync::mpsc::Re
                     display
                 }
                 Err(_) => {
+                    presence = Default::default();
                     count(WriterCatalog);
                     None
                 }

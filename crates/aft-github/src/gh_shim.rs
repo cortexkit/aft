@@ -3299,7 +3299,7 @@ struct RouteHolder {
 
 fn route_holder(entries: &[subc_client_rs::CatalogEntry]) -> RouteHolder {
     select_route_holder(entries.iter().filter_map(|entry| {
-        (entry.is_running()
+        (aft_base::catalog_presence::is_present(entry)
             && entry.roles.iter().any(|role| {
                 matches!(
                     role,

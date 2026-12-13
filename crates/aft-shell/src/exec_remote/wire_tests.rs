@@ -138,6 +138,8 @@ async fn catalog_state_gates_exec_remote_provider_and_route_capabilities() {
     for (state, expected, reads) in [
         (Some("stopped"), false, 3),
         (Some("running"), true, 2),
+        (Some("restarting"), true, 2),
+        (Some("starting"), true, 2),
         (None, true, 2),
     ] {
         let daemon = daemon_with_catalog_states((None, state)).await;
@@ -156,6 +158,36 @@ async fn catalog_state_gates_exec_remote_provider_and_route_capabilities() {
             reads
         );
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn catalog_state_keeps_runon_provider_during_restart_until_stopped() {
+    let daemon = daemon_with_catalog_sequence(&[
+        "running",
+        "restarting",
+        "restarting",
+        "running",
+        "stopped",
+    ])
+    .await;
+    let client = client(&daemon).await;
+    assert!(client.supports_submission_key().await.unwrap());
+    client.reopen_route().await.unwrap();
+    assert!(client.supports_submission_key().await.unwrap());
+    assert!(matches!(
+        client.reopen_route().await,
+        Err(Error::Transport(
+            subc_client_rs::CallError::CapabilityUnprovided { .. }
+        ))
+    ));
+    let log = daemon.log.lock().unwrap();
+    assert_eq!(
+        log.iter()
+            .filter(|(_, body)| body["op"] == "route.open")
+            .count(),
+        2
+    );
 }
 
 /// One submission checks several capabilities of the executor (submission
