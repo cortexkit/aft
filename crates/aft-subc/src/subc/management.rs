@@ -25,7 +25,7 @@ pub(super) struct ManagementIdentity {
     pub(super) stop_session: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
     pub(super) scope: Option<ScopeStamp>,
     pub(super) admission: ManagementAdmission,
-    pub(super) shells_cancel: ShellsRouteLifetime,
+    pub(super) lifetime: ManagementRouteLifetime,
 }
 
 impl ManagementIdentity {
@@ -50,9 +50,9 @@ impl ManagementIdentity {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct ShellsRouteLifetime(pub(super) tokio_util::sync::CancellationToken);
+pub(super) struct ManagementRouteLifetime(pub(super) tokio_util::sync::CancellationToken);
 
-impl Drop for ShellsRouteLifetime {
+impl Drop for ManagementRouteLifetime {
     fn drop(&mut self) {
         self.0.cancel();
     }
