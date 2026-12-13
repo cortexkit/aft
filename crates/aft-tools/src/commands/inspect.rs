@@ -7103,6 +7103,7 @@ mod deferred_terminal_tests {
     };
     mod mixed_scope_deadline_tests {
         use super::*;
+        use crate::lsp::registry::ServerKind;
 
         const FILES: [&str; 3] = ["document/first.rs", "document/second.rs", "reader/tests.rs"];
 
@@ -7295,6 +7296,12 @@ mod deferred_terminal_tests {
             let typescript = checkout.path().join("src/side.ts");
             std::fs::write(&typescript, "export const side = 1;\n").unwrap();
             std::fs::write(checkout.path().join("tsconfig.json"), "{}").unwrap();
+            // Keep TypeScript eligible for diagnostics without letting an
+            // installed server's handshake delay the post-inventory gate.
+            ctx.lsp().override_binary(
+                ServerKind::TypeScript(None),
+                checkout.path().join("missing-typescript-language-server"),
+            );
             req.params["scope"] = serde_json::json!(typescript);
             for after_inventory in [false, true] {
                 let data = cutoff(Arc::clone(&ctx), &req, after_inventory);
