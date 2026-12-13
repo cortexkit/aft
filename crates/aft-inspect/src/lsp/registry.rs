@@ -436,7 +436,7 @@ impl ServerDef {
             project_root.as_deref(),
             approved_folders,
         )?;
-        self.workspace_root_with_mode(&file, Some(boundary), RootPathMode::WalkEntry)
+        self.workspace_root_with_mode(&file, Some(&boundary), RootPathMode::WalkEntry)
     }
 
     pub(crate) fn workspace_root_with_mode(

@@ -67,6 +67,10 @@ fn scoped_rust_diagnostics_follow_live_session_approved_folders() {
     );
     folders.record_approved(&origin, session, &approved);
     ctx.app().publish_project_folder_readers(folders);
+    assert!(
+        ctx.approved_project_folders(session).contains(&approved),
+        "the configured cache root must address the same folder publication"
+    );
     let diagnostics =
         crate::helpers::inspect_retrying_cold_deadline(|| request("after-approval", session));
     let file = diagnostic_path(&crate::helpers::canonicalize_like_product(&file));

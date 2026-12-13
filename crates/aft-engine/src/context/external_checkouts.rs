@@ -23,8 +23,13 @@ pub struct ProjectFolderReaders {
 impl ProjectFolderReaders {
     #[doc(hidden)]
     pub fn record_approved(&mut self, origin: &Path, session: &str, root: &Path) {
+        // Configure can supply a verbatim Windows cache root. Key the
+        // publication the same way the session looks up its approved folders.
         self.approved
-            .entry((origin.to_path_buf(), session.to_owned()))
+            .entry((
+                crate::path_identity::normalize_path(origin),
+                session.to_owned(),
+            ))
             .or_default()
             .push(root.to_path_buf());
     }
