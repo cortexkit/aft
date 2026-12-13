@@ -595,6 +595,37 @@ mod tests {
     }
 
     #[test]
+    fn server_capacity_release_during_admission_preserves_idle_clients() {
+        let fixture = IdleLspFixture::with_manager_without_hover(
+            crate::fake_lsp_test_helper::fake_server_binary,
+            |_| Arc::new(parking_lot::Mutex::new(LspManager::new())),
+        );
+        let mut manager = fixture.lsp();
+        let key = |root: &str| ServerKey {
+            kind: ServerKind::Rust,
+            root: root.into(),
+        };
+        let old = key("retiring-root");
+        let retiring = manager.make_server_capacity(&old, 8, 3).unwrap();
+        manager.capacity_slots.insert(old.clone(), retiring.clone());
+        manager.retire_capacity_slots(Some(&old));
+        let released = Arc::downgrade(&retiring);
+        let retiring = parking_lot::Mutex::new(Some(retiring));
+        manager.set_retry_clock(RetryClock::from_fn(move || {
+            // The warning clock runs after admission counted the retiring slot
+            // but before it decides whether to evict a client.
+            drop(retiring.lock().take());
+            Instant::now()
+        }));
+
+        let next = key("requesting-root");
+        let _ = manager.make_server_capacity(&next, 8, 3);
+        assert!(released.upgrade().is_none(), "the retiring slot was released");
+        assert_eq!(manager.clients.len(), 2, "no second eviction is needed");
+        assert!(manager.make_server_capacity(&next, 8, 3).is_ok());
+    }
+
+    #[test]
     fn server_capacity_waits_only_if_retirement_can_make_room() {
         let mut manager = LspManager::new();
         let key = |root: &str| ServerKey {
