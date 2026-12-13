@@ -154,7 +154,7 @@ def findings_run_88():
     return {'id': 88, 'check_suite_id': 75, 'head_sha': s.get('findings_base', head()),
             'event': 'pull_request_target', 'run_attempt': 1,
             'pull_requests': prs,
-            'status': 'completed', 'conclusion': 'failure'}
+            'status': 'completed', 'conclusion': 'failure', **s.get('findings_run_88_fields', {})}
 if '/actions/runs?check_suite_id=74' in endpoint:
     answer([{'workflow_runs': [findings_run()]}])
 if '/actions/runs?check_suite_id=75' in endpoint:
@@ -648,11 +648,46 @@ class FleetMergeTests(PRFixture):
         self.policy(findings_check="review-findings")
         self.write_state(findings_base=self.base, **state)
 
+    def set_fork_findings(self, conclusion, **run_fields):
+        source_repo = "contributor/repo"
+        self.set_findings(source_repo=source_repo, findings_check_runs=[
+            {"id": 11, "suite": 74, "conclusion": "failure" if conclusion == "success" else "success"},
+            {"id": 12, "suite": 75, "conclusion": conclusion}],
+            findings_run_88_fields={"pull_requests": [], "head_sha": self.git("rev-parse", "HEAD"),
+                                    "head_repository": {"full_name": source_repo},
+                                    "head_branch": self.state["branch"], **run_fields})
+
     def test_findings_already_green_does_not_rerun(self):
         self.set_findings(findings_conclusion="success")
         result = self.merge()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(any("/rerun" in " ".join(call["args"]) for call in self.calls()))
+
+    def test_findings_newer_green_fork_run_without_links_merges(self):
+        self.set_fork_findings("success")
+        result = self.merge()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.merges()), 1)
+        self.assertFalse(any("/rerun" in " ".join(call["args"]) for call in self.calls()))
+
+    def test_findings_newer_red_fork_run_without_links_reruns(self):
+        self.set_fork_findings("failure")
+        result = self.merge()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        reruns = [call["args"][1] for call in self.calls() if "/rerun" in " ".join(call["args"])]
+        self.assertEqual(reruns, ["repos/example/repo/actions/runs/88/rerun"])
+        self.assertEqual(len(self.merges()), 1)
+
+    def test_findings_fork_run_without_links_refuses_mismatched_head(self):
+        for field, value in (("head_repository", {"full_name": "other/repo"}),
+                             ("head_branch", "other-branch"), ("head_sha", "f" * 40)):
+            with self.subTest(field=field):
+                self.set_fork_findings("failure", **{field: value})
+                result = self.merge()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("cannot prove 'review-findings' run 88 belongs to PR #7", result.stderr)
+                self.assertEqual(self.merges(), [])
+                self.assertFalse(any("/rerun" in " ".join(call["args"]) for call in self.calls()))
 
     def test_findings_run_for_another_pr_refuses_with_run_id(self):
         self.set_findings(findings_pr=42)
@@ -721,6 +756,13 @@ class FleetMergeTests(PRFixture):
             {"id": 11, "suite": 74, "conclusion": "success"},
             {"id": 12, "suite": 75, "conclusion": "success"}],
             findings_empty_pr_88=True)
+        result = self.merge()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot prove 'review-findings' run 88 belongs to PR #7", result.stderr)
+        self.assertEqual(self.merges(), [])
+
+    def test_findings_run_linked_to_current_pr_at_another_head_refuses(self):
+        self.set_fork_findings("failure", pull_requests=[{"number": 7, "head": {"sha": "f" * 40}}])
         result = self.merge()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("cannot prove 'review-findings' run 88 belongs to PR #7", result.stderr)
