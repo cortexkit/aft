@@ -985,7 +985,7 @@ async fn send_loop(connection_file: PathBuf, mut receiver: tokio::sync::mpsc::Re
     use subc_protocol::BindIdentity;
     let writer = SENDER.get().expect("display writer started");
     let mut consumer = None;
-    let mut presence = aft_base::catalog_presence::CatalogPresence::default();
+    let mut presence = aft_base::protocol::catalog_presence::CatalogPresence::default();
     let mut catalog_epoch = None;
     while let Some(entry) = next_display_entry(&writer.outbox, &mut receiver).await {
         if consumer.is_none() {

@@ -27,7 +27,7 @@ pub struct CatalogPresence {
 
 impl CatalogPresence {
     /// Project a complete catalog snapshot for discovery. A draining entry can
-    /// repeat the last HELLO's declarations without its verification metadata.
+    /// repeat the last running entry's declarations without its verification metadata.
     pub fn update(&mut self, entries: &mut [CatalogEntry]) {
         let mut previous = std::mem::take(&mut self.running);
         for entry in entries {
@@ -36,7 +36,7 @@ impl CatalogPresence {
             } else if is_present(entry) {
                 let last = previous.remove(&entry.module_id).filter(|last| {
                     // A transitional entry normally has neither identity field.
-                    // If one is supplied and changed, don't inherit the old HELLO.
+                    // A change in either field identifies a different registration.
                     (entry.incarnation.is_none() || entry.incarnation == last.incarnation)
                         && (entry.spawn.is_none() || entry.spawn == last.spawn)
                         && (entry.module_version.is_none()

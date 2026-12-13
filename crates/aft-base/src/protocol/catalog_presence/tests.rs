@@ -6,13 +6,13 @@ fn sample(body: &str) -> CatalogEntry {
 }
 
 const RUNNING: &str =
-    include_str!("../../fixtures/catalog-state-v1/catalog-list.running.reply.json");
+    include_str!("../../../fixtures/catalog-state-v1/catalog-list.running.reply.json");
 const ACCEPTING: &str =
-    include_str!("../../fixtures/catalog-state-v1/catalog-list.accepting.reply.json");
+    include_str!("../../../fixtures/catalog-state-v1/catalog-list.accepting.reply.json");
 const WARMING: &str =
-    include_str!("../../fixtures/catalog-state-v1/catalog-list.warming.reply.json");
+    include_str!("../../../fixtures/catalog-state-v1/catalog-list.warming.reply.json");
 const REPLACED: &str =
-    include_str!("../../fixtures/catalog-state-v1/catalog-list.replaced.reply.json");
+    include_str!("../../../fixtures/catalog-state-v1/catalog-list.replaced.reply.json");
 
 #[test]
 fn catalog_state_carries_last_running_discovery_through_both_drain_phases() {

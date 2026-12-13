@@ -1,5 +1,5 @@
 use super::{types::*, *};
-use aft_base::catalog_presence::{advertises, is_present, CatalogPresence};
+use aft_base::protocol::catalog_presence::{advertises, is_present, CatalogPresence};
 use serde::Serialize;
 use serde_json::json;
 use std::{

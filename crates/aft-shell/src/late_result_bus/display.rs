@@ -1,5 +1,5 @@
 //! Display wakes share the process-lived bus connection, never the reply path.
-use aft_base::catalog_presence::{advertises, CatalogPresence};
+use aft_base::protocol::catalog_presence::{advertises, CatalogPresence};
 use cortexkit_bus_client::BusClient;
 use cortexkit_role_tool_display::{
     DisplayRecordReady, DISPLAY_RECORD_READY_EVENT, DISPLAY_RECORD_READY_VERSION,

@@ -1627,7 +1627,7 @@ fn catalog_advertises_operations(
     required_operations: &[&str],
 ) -> bool {
     entries.iter().any(|entry| {
-        aft_base::catalog_presence::is_present(entry)
+        aft_base::protocol::catalog_presence::is_present(entry)
             && entry.module_id == SYNAPSE_MODULE_ID
             && entry.roles.iter().any(|role| {
                 matches!(

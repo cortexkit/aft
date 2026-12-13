@@ -110,7 +110,9 @@ pub(super) fn fetch_management(
 fn require_operation(entries: &[CatalogEntry], operation: &str) -> Result<(), ManagementError> {
     let mut modules = entries
         .iter()
-        .filter(|entry| aft_base::catalog_presence::is_present(entry) && entry.module_id == "aft")
+        .filter(|entry| {
+            aft_base::protocol::catalog_presence::is_present(entry) && entry.module_id == "aft"
+        })
         .peekable();
     if modules.peek().is_none() {
         return Err(ManagementError::ModuleNotRunning);
