@@ -850,9 +850,11 @@ pub fn parse_source_with_cached_parser(
 
 pub mod downloaded;
 mod header_cache;
+mod provider_resolution;
 #[cfg(any(test, feature = "test-support"))]
 pub use header_cache::HEADER_PARSE_ON_MISS;
 pub use header_cache::{cached_header_tree, parse_resolved_source};
+pub use provider_resolution::resolve_symbol_with_stored_grammar;
 
 test_support_visibility! {
 fn parse_source_with_parser(path: &Path, source: &str, lang: LangId) -> Result<Tree, AftError> {
@@ -8785,17 +8787,7 @@ fn lexical_declaration_name(source: &str, node: &Node) -> Option<String> {
 
 impl crate::language::LanguageProvider for TreeSitterProvider {
     fn resolve_symbol(&self, file: &Path, name: &str) -> Result<Vec<SymbolMatch>, AftError> {
-        let mut parser = FileParser::with_symbol_cache(self.symbol_cache());
-        let matches = self.resolve_symbol_inner(&mut parser, file, name, 0, &mut HashSet::new())?;
-
-        if matches.is_empty() {
-            Err(AftError::SymbolNotFound {
-                name: name.to_string(),
-                file: file.display().to_string(),
-            })
-        } else {
-            Ok(matches)
-        }
+        provider_resolution::resolve(self, file, name, false)
     }
 
     fn list_symbols(&self, file: &Path) -> Result<Vec<Symbol>, AftError> {

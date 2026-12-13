@@ -2363,6 +2363,8 @@ fn rust_worker_inspect_is_partial_and_never_invokes_cargo_on_path() {
     );
 }
 
+#[path = "inspect_command_test/slot_reuse.rs"]
+mod slot_reuse;
 #[path = "inspect_command_test/worker_capacity.rs"]
 mod worker_capacity;
 
@@ -4582,38 +4584,6 @@ fn configure_content_pull_typescript_lsp(ctx: &AppContext, native: ServerKind) {
 }
 
 #[test]
-fn server_capacity_inspect_is_partial_with_producer_and_file_gaps_then_retries() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = crate::helpers::canonicalize_like_product(temp.path());
-    write_file(&root, "tsconfig.json", "{}");
-    write_file(&root, "broken.ts", "export const value = BROKEN;\n");
-    let native = install_content_pull_native_typescript(&root);
-    let ctx = configured_context(&root);
-    configure_content_pull_typescript_lsp(&ctx, native);
-    ctx.update_config(|config| config.lsp_max_servers = 0);
-    let refused = scoped_diagnostics_inspect(&ctx, "capacity-refused", "broken.ts");
-    assert_eq!(refused["complete"], false, "{refused:#}");
-    assert_eq!(refused["inspect_terminal"], "partial", "{refused:#}");
-    let gaps = refused["gaps"].as_array().unwrap();
-    for code in ["failed_producer", "uncovered_file"] {
-        assert!(
-            gaps.iter()
-                .any(|gap| gap["kind"] == code || gap["code"] == code),
-            "missing {code}: {refused:#}"
-        );
-    }
-    let busy = "All language-server slots are busy. Retry later or narrow the request.";
-    assert!(gaps.iter().any(|gap| gap.to_string().contains(busy)));
-    ctx.update_config(|config| config.lsp_max_servers = 1);
-    let retried = crate::helpers::inspect_retrying_cold_deadline(|| {
-        scoped_diagnostics_inspect(&ctx, "capacity-retry", "broken.ts")
-    });
-    assert_eq!(retried["complete"], true, "{retried:#}");
-    let errors = &retried["summary"]["diagnostics"]["errors"];
-    assert_eq!(errors, 1, "{retried:#}");
-}
-
-#[test]
 fn unscoped_inspect_checks_current_content_after_outside_edits_without_a_watcher() {
     let (_temp, root, file) = external_typescript_fixture();
     fs::write(&file, "export const n: number = BROKEN;\n").unwrap();
@@ -5895,41 +5865,8 @@ fn inspect_command_diagnostics_missing_server_is_a_named_partial_gap() {
         .is_some_and(|reason| !reason.is_empty()));
 }
 
-#[test]
-fn inspect_command_diagnostics_unsupported_file_is_not_returned_as_a_zero_result() {
-    let (_temp_dir, root) = fixture_project();
-    write_file(
-        &root,
-        "Cargo.toml",
-        "[package]\nname = \"diag-no-server\"\n",
-    );
-    write_file(&root, "docs/readme.md", "# Title\n\nsome prose\n");
-    let ctx = configured_context(&root);
-
-    let response = inspect_warm_event_driven(
-        &ctx,
-        json!({
-            "id": "inspect-diagnostics-no-server",
-            "command": "inspect",
-            "sections": ["diagnostics"],
-            "scope": "docs/readme.md",
-        }),
-    );
-
-    // A file no producer applies to is a named coverage gap: incomplete,
-    // never a confident zero result.
-    assert_eq!(response["success"], true, "response: {response:#}");
-    assert_eq!(response["complete"], false);
-    assert!(response["summary"]["diagnostics"]["errors"].is_null());
-    let gap = response["gaps"]
-        .as_array()
-        .and_then(|gaps| gaps.iter().find(|gap| gap["kind"] == "uncovered_file"))
-        .unwrap_or_else(|| panic!("uncovered_file gap missing: {response:#}"));
-    assert_eq!(gap["file"], "docs/readme.md");
-    assert!(gap["reason"]
-        .as_str()
-        .is_some_and(|reason| reason.contains("no LSP producer")));
-}
+#[path = "inspect_command_test/unsupported_diagnostics.rs"]
+mod unsupported_diagnostics;
 
 #[test]
 fn inspect_command_inapplicable_server_is_not_returned_as_a_zero_result() {

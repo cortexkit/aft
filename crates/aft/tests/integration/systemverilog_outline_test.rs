@@ -6,13 +6,20 @@ use serde_json::{json, Value};
 
 use super::helpers::AftProcess;
 
+mod syntax;
+
 fn offline_aft(root: &Path, storage: &Path) -> AftProcess {
-    offline_aft_with_env(root, storage, &[])
+    offline_aft_with_callgraph(root, storage, true)
+}
+
+fn offline_aft_with_callgraph(root: &Path, storage: &Path, callgraph: bool) -> AftProcess {
+    offline_aft_with_env(root, storage, callgraph, &[])
 }
 
 fn offline_aft_with_env(
     root: &Path,
     storage: &Path,
+    callgraph: bool,
     extra_env: &[(&str, &std::ffi::OsStr)],
 ) -> AftProcess {
     let transport = storage.join("missing-downloads");
@@ -26,7 +33,7 @@ fn offline_aft_with_env(
         "id":"configure", "command":"configure", "harness":"opencode",
         "project_root":root, "storage_dir":storage,
         "config":[{"tier":"user","source":storage.join("aft.jsonc"),
-            "doc":json!({"storage":{"cache_dir":null},"indexes":{"semantic":false}}).to_string()}],
+            "doc":json!({"storage":{"cache_dir":null},"indexes":{"semantic":false,"callgraph":callgraph}}).to_string()}],
     }).to_string());
     assert_eq!(config["success"], true, "{config:#}");
     aft
@@ -47,7 +54,8 @@ fn request(aft: &mut AftProcess, name: &str, arguments: Value, retry: bool) -> V
             &json!({"id":id.to_string(), "command":"tool_call", "name":name, "arguments":arguments})
                 .to_string(),
         );
-        if !retry || grammar_gap(&reply).is_none() || Instant::now() >= deadline {
+        let waiting = grammar_gap(&reply).is_some() || reply["code"] == "callgraph_building";
+        if !retry || !waiting || Instant::now() >= deadline {
             return reply;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -218,12 +226,53 @@ fn systemverilog_oversized_sources_are_refused_before_grammar_loading() {
     }
 }
 
+fn systemverilog_storage() -> tempfile::TempDir {
+    let storage = tempfile::tempdir().unwrap();
+    install_systemverilog_fixture(storage.path());
+    storage
+}
+
+#[test]
+#[ignore = "requires AFT_TEST_SYSTEMVERILOG_WASM pointing to the built or published artifact"]
+fn systemverilog_callgraph_reports_missing_extraction() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = systemverilog_storage();
+    let path = root.path().join("example.sv");
+    fs::write(
+        &path,
+        "package example;\nfunction int increment(input int value);\nreturn value + 1;\nendfunction\nfunction int run();\nreturn increment(10);\nendfunction\nendpackage\n",
+    )
+    .unwrap();
+    let mut aft = offline_aft(root.path(), storage.path());
+    for op in [
+        "callers",
+        "impact",
+        "trace_to",
+        "call_tree",
+        "trace_to_symbol",
+    ] {
+        let reply = request(
+            &mut aft,
+            "callgraph",
+            json!({"op":op, "path":path, "symbol":"example::increment", "toSymbol":"example::run"}),
+            true,
+        );
+        assert_eq!(reply["success"], false, "{reply:#}");
+        assert_eq!(reply["complete"], false, "{reply:#}");
+        assert_eq!(reply["code"], "call_extraction_unsupported", "{reply:#}");
+        assert_eq!(reply["language"], "systemverilog", "{reply:#}");
+        assert!(reply.get("total_callers").is_none(), "{reply:#}");
+        assert!(reply["text"].as_str().unwrap().contains(
+            "AFT doesn't extract calls from SystemVerilog files, so their callers are unknown, not zero."
+        ), "{reply:#}");
+    }
+}
+
 #[test]
 #[ignore = "requires AFT_TEST_SYSTEMVERILOG_WASM pointing to the built or published artifact"]
 fn systemverilog_cached_grammar_outlines_and_zooms_the_design_offline() {
     let root = tempfile::tempdir().unwrap();
-    let storage = tempfile::tempdir().unwrap();
-    install_systemverilog_fixture(storage.path());
+    let storage = systemverilog_storage();
     let fixtures = super::test_helpers::manifest_dir().join("tests/fixtures/systemverilog");
     for file in fs::read_dir(fixtures).unwrap() {
         let file = file.unwrap();
@@ -415,8 +464,7 @@ fn systemverilog_cached_grammar_outlines_and_zooms_the_design_offline() {
 #[ignore = "requires AFT_TEST_SYSTEMVERILOG_WASM pointing to the published artifact"]
 fn systemverilog_files_mode_parses_only_rendered_rows_and_names_budget_gaps() {
     let root = tempfile::tempdir().unwrap();
-    let storage = tempfile::tempdir().unwrap();
-    install_systemverilog_fixture(storage.path());
+    let storage = systemverilog_storage();
     for (name, source) in [
         ("visible.v", "module visible; endmodule\n"),
         ("header.svh", "module header; endmodule\n"),
@@ -482,6 +530,7 @@ fn systemverilog_files_mode_parses_only_rendered_rows_and_names_budget_gaps() {
     let mut aft = offline_aft_with_env(
         root.path(),
         storage.path(),
+        true,
         &[(
             "AFT_TEST_OUTLINE_HDL_ROW_TIMEOUT",
             std::ffi::OsStr::new("header.svh"),
@@ -505,6 +554,7 @@ fn systemverilog_files_mode_parses_only_rendered_rows_and_names_budget_gaps() {
     let mut aft = offline_aft_with_env(
         root.path(),
         storage.path(),
+        true,
         &[("AFT_TEST_OUTLINE_HDL_BUDGET_MS", std::ffi::OsStr::new("0"))],
     );
     let partial = request(&mut aft, "outline", arguments, false);
@@ -550,6 +600,16 @@ fn systemverilog_detection_reuses_the_index_tree_and_names_actual_timeouts() {
         ],
     );
     assert!(registry.stored().is_err());
+    let attempts = registry.request_count();
+    let check =
+        aft::edit::check_edited_source_syntax(Path::new("missing.sv"), "module m; endmodule");
+    assert_eq!(check.valid, None);
+    assert_eq!(check.skipped_reason, Some("grammar_unavailable"));
+    assert_eq!(
+        registry.request_count(),
+        attempts,
+        "an edit must not request the grammar"
+    );
     let before = metrics();
     assert_eq!(before["complete"], false, "{before:#}");
     assert_eq!(before["files"], 0, "{before:#}");
@@ -679,6 +739,11 @@ fn systemverilog_detection_reuses_the_index_tree_and_names_actual_timeouts() {
         "{error}"
     );
     assert!(!error.to_string().contains("Luau"));
+    let check = downloaded::with_hdl_parse_deadline_for_test(Duration::ZERO, || {
+        aft::edit::check_edited_source_syntax(Path::new("edit-deadline.sv"), "module m; endmodule")
+    });
+    assert_eq!(check.valid, None);
+    assert_eq!(check.skipped_reason, Some("grammar_parse_timeout"));
     let recovered = aft::parser::parse_source_with_cached_parser(
         Path::new("retry.sv"),
         "module retry; endmodule",
@@ -686,6 +751,50 @@ fn systemverilog_detection_reuses_the_index_tree_and_names_actual_timeouts() {
     )
     .unwrap();
     assert!(!recovered.root_node().has_error());
+    // The grammar registry is process-wide and cannot be unloaded, so this
+    // test is the only in-process test that loads it; the reserved-word
+    // regression runs here instead of in a test whose order could load the
+    // grammar before the empty-registry assertion above.
+    assert_reserved_keywords_are_not_identifiers();
+}
+
+/// SystemVerilog keywords are reserved words: in a lex state that expects an
+/// identifier, Tree-sitter re-lexes `begin` as a keyword because the state's
+/// reserved-word set (set id 1 or higher) lists it, and the declaration fails
+/// to parse. Tree-sitter 0.26.7 copied only the first reserved-word set out of
+/// a Wasm grammar's memory and then read the others past the end of that
+/// allocation. The read usually found no match, so `begin` parsed as a
+/// variable name, and on Windows ARM64 it sometimes reached unmapped memory
+/// and ended the process with an access violation. The caller must have loaded
+/// the SystemVerilog grammar into the process-wide registry.
+fn assert_reserved_keywords_are_not_identifiers() {
+    use aft::parser::{parse_source_with_cached_parser, LangId};
+    aft::grammar::registry("systemverilog")
+        .unwrap()
+        .stored()
+        .expect("the caller loads the SystemVerilog grammar first");
+    let parse = |source: &str| {
+        parse_source_with_cached_parser(Path::new("reserved.sv"), source, LangId::SystemVerilog)
+            .unwrap()
+    };
+    for name in ["data_in", "value"] {
+        let source = format!("module m; logic {name}; endmodule\n");
+        let tree = parse(&source);
+        assert!(
+            !tree.root_node().has_error(),
+            "{source}{}",
+            tree.root_node().to_sexp()
+        );
+    }
+    for keyword in ["begin", "end", "module", "assign", "always", "wire"] {
+        let source = format!("module m; logic {keyword}; endmodule\n");
+        let tree = parse(&source);
+        assert!(
+            tree.root_node().has_error(),
+            "reserved word `{keyword}` parsed as an identifier: {}",
+            tree.root_node().to_sexp()
+        );
+    }
 }
 
 fn systemverilog_metrics_scan(root: &Path, sources: &[(&str, &str)]) -> impl Fn() -> Value {

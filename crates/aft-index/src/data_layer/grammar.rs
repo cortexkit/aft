@@ -307,11 +307,13 @@ pub fn response(
     reason: &str,
     path: &std::path::Path,
 ) -> Option<crate::protocol::Response> {
-    let data = GapReply::capture().value(reason, path)?;
+    gap_response(id, GapReply::capture().value(reason, path)?)
+}
+
+pub(super) fn gap_response(id: &str, data: serde_json::Value) -> Option<crate::protocol::Response> {
     let mut response =
         crate::protocol::Response::error(id, data["code"].as_str()?, data["message"].as_str()?);
     response.data = data;
     response.data["complete"] = false.into();
-    response.data["path"] = serde_json::json!(path);
     Some(response)
 }

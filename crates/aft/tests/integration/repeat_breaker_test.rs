@@ -10,6 +10,7 @@ use crate::test_helpers::AftProcess;
 const SESSION: &str = "repeat-breaker-session";
 const TOOL: &str = "bash";
 const STABLE_OUTPUT: &str = "still waiting";
+const IDENTICAL_DIAGNOSIS: &str = "This call has returned the same output several times in a row; it is not returning anything new.";
 pub(super) const DESCRIPTIONS: [&str; 3] = ["first poll", "second poll", "third poll"];
 
 pub(super) fn transport_fixture_arguments(root: &Path, description: &str) -> Value {
@@ -79,8 +80,7 @@ pub(super) fn promoted_bash_arguments(description: &str) -> Value {
     })
 }
 
-/// Rounds 1 and 2 carry no reminder and round 3 names the 3rd call. Counting
-/// any call twice would make round 3 the 6th instead.
+/// Rounds 1 and 2 carry no reminder and round 3 warns without escalating.
 pub(super) fn assert_third_call_steers(label: &str, texts: &[String], identical: bool) {
     assert_eq!(texts.len(), 3, "{label}: {texts:?}");
     for (index, text) in texts.iter().take(2).enumerate() {
@@ -90,7 +90,7 @@ pub(super) fn assert_third_call_steers(label: &str, texts: &[String], identical:
         );
     }
     let expected = if identical {
-        "This is the 3rd identical call"
+        IDENTICAL_DIAGNOSIS
     } else {
         "This is the 3rd call with the same arguments"
     };
@@ -99,6 +99,7 @@ pub(super) fn assert_third_call_steers(label: &str, texts: &[String], identical:
         "{label} third call must steer with {expected:?}: {:?}",
         texts[2]
     );
+    assert!(!texts[2].contains("no further"), "{label}: {texts:?}");
 }
 
 pub(super) fn assert_finished_in_foreground(text: &str) {
@@ -128,17 +129,17 @@ pub(super) fn assert_transport_repeat_sequence_with_diagnostics(
     let diagnostics = || format!("all tool replies: {texts:#?}\n{}", extra_diagnostics());
     assert_eq!(texts.len(), 3, "{}", diagnostics());
     assert!(
-        !texts[0].contains("identical call"),
+        !texts[0].contains("<system-reminder>"),
         "first call: {}",
         diagnostics()
     );
     assert!(
-        !texts[1].contains("identical call"),
+        !texts[1].contains("<system-reminder>"),
         "second call: {}",
         diagnostics()
     );
     assert!(
-        texts[2].contains("This is the 3rd identical call"),
+        texts[2].contains(IDENTICAL_DIAGNOSIS),
         "third call: {}",
         diagnostics()
     );
@@ -152,6 +153,11 @@ pub(super) fn assert_transport_repeat_sequence_with_diagnostics(
         "third call end-turn advice: {}",
         diagnostics()
     );
+    assert!(
+        !texts[2].contains("no further"),
+        "third call must not escalate: {}",
+        diagnostics()
+    );
 }
 
 #[test]
@@ -159,8 +165,7 @@ fn repeat_breaker_transport_diagnostics_only_run_on_failure() {
     let mut texts = vec![
         "first reply".to_string(),
         "second reply".to_string(),
-        "This is the 3rd identical call; use a background task with a watch; end the turn"
-            .to_string(),
+        format!("{IDENTICAL_DIAGNOSIS} If you are waiting, use a background task with a watch and end the turn."),
     ];
     assert_transport_repeat_sequence_with_diagnostics(&texts, || {
         panic!("a passing fixture must not collect diagnostics")
@@ -252,7 +257,7 @@ fn repeat_breaker_words_its_reminder_for_a_worker() {
         ));
     }
     let third = texts[2].clone().expect("third identical call must steer");
-    assert!(third.contains("This is the 3rd identical call"));
+    assert!(third.contains(IDENTICAL_DIAGNOSIS));
     assert_worker_wording(&third);
     let sixth = texts[5]
         .clone()
@@ -351,8 +356,7 @@ fn repeat_breaker_fires_on_third_identical_call_after_thirty_seconds() {
     )
     .expect("third identical call spanning at least 30 seconds must steer");
 
-    assert!(third.contains("This is the 3rd identical call"));
-    assert!(third.contains("in 42s"));
+    assert!(third.contains(IDENTICAL_DIAGNOSIS));
     assert!(third.contains("use a background task with a watch"));
     assert!(third.contains("end the turn"));
 }
@@ -377,7 +381,7 @@ fn repeat_breaker_uses_semantic_key_ignoring_description() {
         } else {
             assert!(result
                 .expect("description changes must not reset the semantic run")
-                .contains("3rd identical call"));
+                .contains(IDENTICAL_DIAGNOSIS));
         }
     }
 }
@@ -472,7 +476,7 @@ fn repeat_breaker_steers_third_a_across_three_alternating_keys() {
     }
 
     let seventh = seventh.expect("third A must steer despite B and C calls between repeats");
-    assert!(seventh.contains("This is the 3rd identical call"));
+    assert!(seventh.contains(IDENTICAL_DIAGNOSIS));
 }
 
 #[test]
@@ -542,7 +546,7 @@ fn repeat_breaker_mutation_resets_read_observations() {
             start + Duration::from_secs(60),
         )
         .expect("three reads after the mutation must still steer");
-        assert!(third.contains("This is the 3rd identical call"));
+        assert!(third.contains(IDENTICAL_DIAGNOSIS));
     }
 }
 
@@ -650,7 +654,7 @@ fn repeat_breaker_still_steers_read_only_calls() {
             start + Duration::from_secs(40),
         )
         .unwrap_or_else(|| panic!("{tool} {input}: unchanged read-only calls must steer"));
-        assert!(third.contains("This is the 3rd identical call"));
+        assert!(third.contains(IDENTICAL_DIAGNOSIS));
     }
 }
 
@@ -716,7 +720,7 @@ fn repeat_breaker_varying_sleep_commands_do_not_hide_task_polling() {
     }
     assert!(third
         .expect("interleaved sleep commands must not hide status polling")
-        .contains("This is the 3rd identical call"));
+        .contains(IDENTICAL_DIAGNOSIS));
 }
 
 #[test]
@@ -756,7 +760,7 @@ fn repeat_breaker_groups_execution_knob_changes_under_one_semantic_key() {
 
     assert!(third
         .expect("execution-knob changes must not split the bash command key")
-        .contains("This is the 3rd identical call"));
+        .contains(IDENTICAL_DIAGNOSIS));
 }
 
 #[test]
@@ -781,7 +785,7 @@ fn repeat_breaker_requires_wall_clock_span() {
         start + Duration::from_secs(30),
     )
     .expect("fourth call at 30 seconds must steer");
-    assert!(fourth.contains("4th identical call"));
+    assert!(fourth.contains(IDENTICAL_DIAGNOSIS));
 }
 
 #[test]
@@ -813,7 +817,7 @@ fn repeat_breaker_tracks_a_key_across_unrelated_calls() {
         start + Duration::from_secs(62),
     )
     .expect("an unrelated tool must not reset the bash key");
-    assert!(third.contains("This is the 3rd identical call"));
+    assert!(third.contains(IDENTICAL_DIAGNOSIS));
 }
 
 #[test]
@@ -854,7 +858,7 @@ fn repeat_breaker_expires_a_key_after_ten_minutes_idle() {
         start + Duration::from_secs(15 + 9 * 60),
     )
     .expect("a key idle for less than ten minutes must retain its count")
-    .contains("This is the 3rd identical call"));
+    .contains(IDENTICAL_DIAGNOSIS));
 }
 
 #[test]
@@ -887,7 +891,7 @@ fn repeat_breaker_evicts_the_oldest_of_sixty_five_live_keys() {
         start + Duration::from_secs(79),
     )
     .expect("the oldest of sixty-four keys must retain its count")
-    .contains("This is the 3rd identical call"));
+    .contains(IDENTICAL_DIAGNOSIS));
 
     let evicted = RepeatBreaker::default();
     assert!(observe(&evicted, &oldest, STABLE_OUTPUT, start).is_none());
@@ -946,7 +950,7 @@ fn repeat_breaker_discards_occurrences_beyond_the_record_cap() {
         start + Duration::from_secs(269),
     )
     .expect("all three oldest-key calls fit in a 256-record ring")
-    .contains("This is the 3rd identical call"));
+    .contains(IDENTICAL_DIAGNOSIS));
 
     let evicted = RepeatBreaker::default();
     assert!(observe(&evicted, &oldest, STABLE_OUTPUT, start).is_none());
@@ -1238,6 +1242,6 @@ fn repeat_breaker_escalates_from_sixth_call() {
     }
 
     let sixth = sixth.expect("sixth identical call must escalate");
-    assert!(sixth.contains("This is the 6th identical call"));
+    assert!(sixth.contains(IDENTICAL_DIAGNOSIS));
     assert!(sixth.contains("The turn must end now with no further tool call"));
 }

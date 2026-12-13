@@ -30,6 +30,7 @@ use crate::response_finalize::{DispatchOutcome, PendingResponse};
 mod opened_checks;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use opened_checks::after_authorization_for_test;
+mod raw_text;
 mod unranged;
 
 const DEFAULT_LIMIT: u32 = 2000;
@@ -1169,7 +1170,7 @@ fn handle_registered_artifact_read(req: &RawRequest, bytes: Vec<u8>) -> Response
         (!missing_lines).then_some(lines_read),
     );
     let truncated = missing_lines || !clipped_lines.is_empty();
-    Response::success(
+    let mut response = Response::success(
         &req.id,
         serde_json::json!({
             "content": output,
@@ -1182,7 +1183,9 @@ fn handle_registered_artifact_read(req: &RawRequest, bytes: Vec<u8>) -> Response
             "read_output_tail": read_output_tail,
             "byte_size": byte_size,
         }),
-    )
+    );
+    raw_text::attach_bytes(req, content.as_bytes(), &mut response);
+    response
 }
 
 pub(crate) fn is_github_read_target(file: &str) -> bool {
@@ -1310,13 +1313,127 @@ fn github_read_deadline() -> std::time::Instant {
     }
 }
 
+struct GithubCommentRead {
+    guard: crate::hashline::integration::BindingGuard,
+    ordinal: usize,
+}
+
+impl GithubCommentRead {
+    fn capture(req: &RawRequest, ctx: &AppContext, file: &str) -> Option<Self> {
+        let ordinal = parse_resource(file)
+            .ok()?
+            .comment_selector?
+            .single_positive_ordinal()?;
+        let (guard, _) = super::hashline::effective_binding(req, ctx)?;
+        Some(Self { guard, ordinal })
+    }
+
+    fn publish(
+        &self,
+        req: &RawRequest,
+        completion: &GithubReadCompletion,
+    ) -> Option<Result<(usize, crate::hashline::snapshot::TaggedRendering), Response>> {
+        use super::github_comments::{comment_snapshot_key, issue_comment_id};
+        use crate::github_read::{discussion_target_at_ordinal, GithubDiscussionTarget};
+        use crate::hashline::snapshot::{
+            capture_github_comment, ReadPublication, ReadSelection, RenderOptions, UntaggableReason,
+        };
+
+        // Cached pages contain rendered Markdown, not stable IDs and raw bodies.
+        let document = completion.document.as_ref()?;
+        let GithubDiscussionTarget::Comment(comment) =
+            discussion_target_at_ordinal(document, self.ordinal)?
+        else {
+            return None;
+        };
+        let id = issue_comment_id(comment.url.as_deref()?)?;
+        let key = comment_snapshot_key(&document.repository, id);
+        let file = req.params.get("file")?.as_str()?;
+        let (
+            GithubReadSelector::LineRange {
+                start_line,
+                end_line,
+                limit,
+            },
+            _,
+        ) = github_read_selector(req)
+        else {
+            return None;
+        };
+        let end = end_line.unwrap_or_else(|| start_line.saturating_add(limit).saturating_sub(1));
+        let selection = if comment.body.is_empty() && start_line == 1 && end >= 1 {
+            ReadSelection::whole_file()
+        } else {
+            ReadSelection::range(start_line, end)
+        };
+        let options = RenderOptions {
+            reserved_bytes: 10 * 1024,
+            ..Default::default()
+        };
+        match self.guard.with_binding_mut(|binding| {
+            capture_github_comment(
+                binding.snapshots_mut(),
+                &key,
+                file,
+                selection,
+                options,
+                &comment.body,
+            )
+        }) {
+            ReadPublication::Tagged {
+                snapshot,
+                rendering,
+            } => Some(Ok((snapshot.total_lines, rendering))),
+            ReadPublication::Tagless {
+                reason: UntaggableReason::BeyondEof,
+                ..
+            } => {
+                // Check the raw body before falling back to the rendered page,
+                // whose headings use a different line numbering.
+                let total = comment.body.lines().count();
+                (start_line > total).then(|| {
+                    Err(start_past_end_error(
+                        &req.id,
+                        start_line as u64,
+                        total as u32,
+                    ))
+                })
+            }
+            ReadPublication::Tagless { .. } => None,
+        }
+    }
+}
+
 fn github_read_response(
     req: &RawRequest,
     mut completion: GithubReadCompletion,
     start_line: usize,
+    comment_read: Option<&GithubCommentRead>,
 ) -> Response {
-    let (start_line, lines_read, actual_end, truncated) = if let Some(page) = &completion.diff_page
+    let mut tagged = match comment_read
+        .and_then(|read| read.publish(req, &completion))
+        .transpose()
     {
+        Ok(tagged) => tagged,
+        Err(response) => return response,
+    };
+    let (start_line, lines_read, actual_end, truncated) = if let Some((total, rendering)) =
+        &mut tagged
+    {
+        completion.total_lines = *total;
+        completion.content = std::mem::take(&mut rendering.text);
+        let first = rendering
+            .rendered_lines
+            .first()
+            .copied()
+            .unwrap_or(start_line);
+        let last = rendering.rendered_lines.last().copied().unwrap_or(first);
+        let truncated = first > 1
+            || last < *total
+            || rendering.elided_range.is_some()
+            || !rendering.display_truncated_lines.is_empty();
+        (first, rendering.rendered_lines.len(), last, truncated)
+    } else if let Some(page) = &completion.diff_page {
         (
             page.start_line,
             page.lines_read,
@@ -1386,6 +1503,13 @@ fn github_read_response(
         "end_line": actual_end,
         "truncated": truncated,
     });
+    if let Some((_, rendering)) = tagged {
+        data["requested_path"] = Value::String(rendering.requested_path);
+        data["hashline_tag"] = Value::String(rendering.tag);
+        if rendering.elided_range.is_some() {
+            data["read_output_frozen"] = Value::Bool(true);
+        }
+    }
     if let (Some(note), Some(data)) = (completion.freshness.note(), data.as_object_mut()) {
         data.insert(
             "freshness_note".to_string(),
@@ -1499,12 +1623,13 @@ fn fit_github_images(
 }
 
 fn handle_github_read(req: &RawRequest, ctx: &AppContext, file: &str) -> Response {
+    let comment_read = GithubCommentRead::capture(req, ctx, file);
     let (start, start_line) = match start_github_read(req, ctx, file) {
         Ok(start) => start,
         Err(response) => return response,
     };
     match wait_for_github_read(start) {
-        Ok(completion) => github_read_response(req, completion, start_line),
+        Ok(completion) => github_read_response(req, completion, start_line, comment_read.as_ref()),
         Err(error) => Response::error(&req.id, error.code(), error.to_string()),
     }
 }
@@ -1593,13 +1718,19 @@ pub fn build_read_outcome(req: RawRequest, ctx: &AppContext) -> DispatchOutcome 
     else {
         return DispatchOutcome::Immediate(handle_read(&req, ctx));
     };
+    let comment_read = GithubCommentRead::capture(&req, ctx, &file);
     let (start, start_line) = match start_github_read(&req, ctx, &file) {
         Ok(start) => start,
         Err(response) => return DispatchOutcome::Immediate(response),
     };
     let pending = match start {
         GithubReadStart::Immediate(completion) => {
-            return DispatchOutcome::Immediate(github_read_response(&req, completion, start_line));
+            return DispatchOutcome::Immediate(github_read_response(
+                &req,
+                completion,
+                start_line,
+                comment_read.as_ref(),
+            ));
         }
         GithubReadStart::Deferred(pending) => pending,
     };
@@ -1608,10 +1739,18 @@ pub fn build_read_outcome(req: RawRequest, ctx: &AppContext) -> DispatchOutcome 
     let session_id = req.session().to_string();
     if let Some(completion) = pending.try_complete() {
         return DispatchOutcome::Immediate(match completion {
-            Ok(completion) => github_read_response(&req, completion, start_line),
+            Ok(completion) => {
+                github_read_response(&req, completion, start_line, comment_read.as_ref())
+            }
             Err(error) => Response::error(&req.id, error.code(), error.to_string()),
         });
     }
+
+    // The transport can reconfigure the session while a deferred read waits.
+    // Reacquire the binding only when publishing, so reconfiguration never
+    // has to wait on a guard held by its own response loop.
+    let tag_comment = comment_read.is_some();
+    drop(comment_read);
 
     // The deferred route has the same deadline as a blocking wait: once it
     // passes, the late answer (the cached copy, or pending) is given, and the
@@ -1625,7 +1764,7 @@ pub fn build_read_outcome(req: RawRequest, ctx: &AppContext) -> DispatchOutcome 
         session_id,
         "read".to_string(),
         receiver,
-        move |_, result| {
+        move |ctx, result| {
             let completion = match result {
                 Ok(completion) => completion,
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -1639,7 +1778,12 @@ pub fn build_read_outcome(req: RawRequest, ctx: &AppContext) -> DispatchOutcome 
                 }
             };
             Some(match completion {
-                Ok(completion) => github_read_response(&req, completion, start_line),
+                Ok(completion) => {
+                    let comment_read = tag_comment
+                        .then(|| GithubCommentRead::capture(&req, ctx, &file))
+                        .flatten();
+                    github_read_response(&req, completion, start_line, comment_read.as_ref())
+                }
                 Err(error) => Response::error(&req.id, error.code(), error.to_string()),
             })
         },
@@ -2170,8 +2314,11 @@ fn handle_read_local(
         IMAGE_PROCESSING_DELAY.with(|value| value.set(image_delay));
         let mut captured = None;
         let mut size = None;
-        let response =
+        let mut response =
             handle_read_path(&owned_req, &path, capture_source, &mut captured, &mut size);
+        if let PreparedPathRead::Response(response) = &mut response {
+            raw_text::attach(&owned_req, &path, response);
+        }
         #[cfg(test)]
         let observations = (
             crate::hashline::snapshot::SOURCE_READS.with(|reads| reads.get()),
@@ -2828,7 +2975,12 @@ fn handle_streaming_range_read(
     if scan_gap {
         read_output_tail.get_or_insert(output.len());
         if missing_lines || clipped_lines.is_empty() {
-            output.push_str(&format!("\nshown {lines_read} of at least {observed_lines} examined lines (line or response scan budget) · narrow: startLine/endLine; {scanned_bytes} bytes scanned\n"));
+            output.push('\n');
+            output.push_str(&scan_budget_note(
+                lines_read as usize,
+                observed_lines as usize,
+                scanned_bytes,
+            ));
         } else {
             output.push_str(&format!(
                 "Examined at least {observed_lines} lines; {scanned_bytes} bytes scanned.\n"
@@ -2855,6 +3007,12 @@ fn handle_streaming_range_read(
     }
 
     Response::success(&req.id, data)
+}
+
+/// The line a ranged read ends with when its scan or response budget stopped
+/// it before the requested range ended.
+fn scan_budget_note(shown: usize, examined: usize, scanned_bytes: usize) -> String {
+    format!("shown {shown} of at least {examined} examined lines (line or response scan budget) · narrow: startLine/endLine; {scanned_bytes} bytes scanned\n")
 }
 
 fn append_clipped_line_notice(
@@ -3139,22 +3297,22 @@ mod tests {
             document_gap,
         };
 
-        let cut = github_read_response(
-            &request,
-            completion(
-                "line one\n... (output truncated at 50KB, use start_line/end_line to read sections)\n",
-                true,
-                false,
-            ),
-            1,
-        );
+        let cut = github_read_response(&request, completion(
+            "line one\n... (output truncated at 50KB, use start_line/end_line to read sections)\n",
+            true,
+            false,
+        ), 1, None);
         assert_eq!(cut.data["complete"], false);
         assert_eq!(cut.data["truncated"], true);
         assert_eq!(cut.data["lines_read"], 1);
         assert_eq!(cut.data["end_line"], 1);
 
-        let gap =
-            github_read_response(&request, completion("line one\nline two\n", false, true), 1);
+        let gap = github_read_response(
+            &request,
+            completion("line one\nline two\n", false, true),
+            1,
+            None,
+        );
         assert_eq!(gap.data["complete"], false);
         assert_eq!(gap.data["lines_read"], 2);
 
@@ -3162,6 +3320,7 @@ mod tests {
             &request,
             completion("line one\nline two\n", false, false),
             1,
+            None,
         );
         assert_eq!(whole.data["complete"], true);
     }
@@ -3194,14 +3353,14 @@ mod tests {
             document_gap: false,
         };
 
-        let response = github_read_response(&request, completion(3), 3);
+        let response = github_read_response(&request, completion(3), 3, None);
         assert!(!response.success, "{:?}", response.data);
         assert_eq!(response.data["code"], "invalid_range");
         let message = response.data["message"].as_str().unwrap();
         assert!(message.contains("(2 lines)"), "{message}");
 
         // The last line itself is still an ordinary page.
-        let response = github_read_response(&request, completion(2), 2);
+        let response = github_read_response(&request, completion(2), 2, None);
         assert!(response.success);
         assert_eq!(response.data["content"], "line two\n");
         assert_eq!(response.data["end_line"], 2);
@@ -3234,6 +3393,7 @@ mod tests {
                 document_gap: false,
             },
             1,
+            None,
         );
 
         assert!(response.success);
@@ -3292,12 +3452,12 @@ mod tests {
             page_cut_by_size: false,
             document_gap: false,
         };
-        let legacy = github_read_response(&request, completion(), 1);
+        let legacy = github_read_response(&request, completion(), 1, None);
         assert!(legacy.success);
         assert_eq!(legacy.data["attachments"].as_array().unwrap().len(), 8);
         assert_eq!(legacy.data["content"], "canonical text\n");
         let _budget = crate::context::call_context::enter(true);
-        let bounded = github_read_response(&request, completion(), 1);
+        let bounded = github_read_response(&request, completion(), 1, None);
         assert!(bounded.success, "{:?}", bounded.data);
         let attached = bounded.data["attachments"].as_array().unwrap();
         assert_eq!(attached.len(), 2);
@@ -3350,9 +3510,9 @@ mod tests {
             page_cut_by_size: false,
             document_gap: false,
         };
-        assert!(github_read_response(&request, completion(), 1).success);
+        assert!(github_read_response(&request, completion(), 1, None).success);
         let _budget = crate::context::call_context::enter(true);
-        let response = github_read_response(&request, completion(), 1);
+        let response = github_read_response(&request, completion(), 1, None);
         assert!(!response.success);
         assert_eq!(response.data["code"], "response_too_large");
         assert!(response.data["message"]
@@ -3388,7 +3548,7 @@ mod tests {
         let _io = crate::bounded_io::enter(Some(crate::bounded_io::Budget::after(
             Duration::from_millis(1),
         )));
-        let response = github_read_response(&request, completion, 1);
+        let response = github_read_response(&request, completion, 1, None);
         assert!(response.success);
         assert!(response.data["attachments"].as_array().unwrap().is_empty());
         assert_eq!(
@@ -3544,7 +3704,9 @@ mod tests {
         let mut unchanged = read();
         observe(&mut unchanged, 80);
         assert!(
-            unchanged.text.contains("3rd identical call"),
+            unchanged
+                .text
+                .contains("This call has returned the same output"),
             "{}",
             unchanged.text
         );
@@ -4748,7 +4910,7 @@ mod github_deferred_deadline_tests {
         };
         let assert_response = |completion: GithubReadCompletion, freshness, expected_complete| {
             assert_eq!(completion.freshness, freshness);
-            let response = github_read_response(&req, completion, 1);
+            let response = github_read_response(&req, completion, 1, None);
             assert!(response.success, "{:?}", response.data);
             assert_eq!(response.data["truncated"], false);
             assert_eq!(response.data["complete"], expected_complete);

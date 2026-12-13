@@ -1,1 +1,0 @@
-- When a zoom misses, AFT names where the symbol is defined (#1823, thanks @gaojunran).

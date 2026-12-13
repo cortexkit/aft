@@ -74,7 +74,7 @@ pub(super) struct Script {
 
 pub(super) const QUOTED_ARGV_TIME: &str = "'time'";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ShellSyntax {
     Bash,
     Bun,
@@ -281,6 +281,21 @@ pub(super) fn inspect(
         last.input_placeholder = true;
     }
     result.unreadable |= inspect_launcher(name, &args, &mut result, time_keyword).is_err();
+    result
+}
+
+/// Inspect argv that another shell has already parsed. The caller supplies the
+/// executable's normalized basename and passes only known literal arguments.
+#[cfg(any(windows, test))]
+pub(super) fn inspect_argv(name: &str, args: &[String], names: ExecutableNames) -> Delegation {
+    let mut result = Delegation {
+        environment_ignores_case: names.environment_ignores_case(),
+        ..Delegation::default()
+    };
+    if let Some(name) = launcher_name(name) {
+        let args: Vec<_> = args.iter().map(|arg| Word::from_literal(arg)).collect();
+        result.unreadable |= inspect_launcher(name, &args, &mut result, false).is_err();
+    }
     result
 }
 

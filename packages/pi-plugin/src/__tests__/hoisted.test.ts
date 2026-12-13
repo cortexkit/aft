@@ -269,7 +269,12 @@ describe("hoisted tool adapters", () => {
 
     expect(calls[0].command).toBe("tool_call");
     expect(calls[0].params.name).toBe("read");
-    expect(toolArgs(calls[0])).toEqual({ filePath: "src/app.ts", offset: 5, limit: 3 });
+    expect(toolArgs(calls[0])).toEqual({
+      filePath: "src/app.ts",
+      offset: 5,
+      limit: 3,
+      raw_text: true,
+    });
     expect(ranged.content[0].text).not.toContain("Use offset/limit");
 
     const unbounded = (await executeTool(tools.get("read")!, { path: "src/app.ts" })) as {
@@ -306,7 +311,7 @@ describe("hoisted tool adapters", () => {
     expect(result.content[0].text).toContain("full bash output");
     expect(calls).toHaveLength(2);
     expect(calls[0].command).toBe("bash_artifact_owned");
-    expect(toolArgs(calls[1])).toEqual({ filePath: artifactPath });
+    expect(toolArgs(calls[1])).toEqual({ filePath: artifactPath, raw_text: true });
   });
 
   test("read accepts filePath as a compatibility alias and rejects unequal dual spelling", async () => {
@@ -325,7 +330,7 @@ describe("hoisted tool adapters", () => {
     // prepareArguments hook still accepts filePath before execution.
     expect(schemaAccepts(readTool.parameters, { filePath: "alias.ts" })).toBe(false);
     await executeTool(readTool, { filePath: "alias.ts" });
-    expect(toolArgs(calls[0])).toEqual({ filePath: "alias.ts" });
+    expect(toolArgs(calls[0])).toEqual({ filePath: "alias.ts", raw_text: true });
 
     expect(schemaAccepts(readTool.parameters, { path: "canonical.ts" })).toBe(true);
     expect(schemaHasProperty(readTool.parameters, "filePath")).toBe(false);
@@ -1134,6 +1139,65 @@ describe("file: URL path arguments", () => {
 });
 
 describe("GitHub resource mutation permissions", () => {
+  test.each([true, false])("hashline comment edit honors confirmation (%s)", async (approve) => {
+    const root = await tempRoot();
+    const { api, tools } = makeMockApi();
+    const address = "pr://owner/repo/7/comments/1";
+    const patch = `[${address}#ABCD]\nPUT 1:\n+after`;
+    const body = "after\nsecond line";
+    const sequence: string[] = [];
+    const { bridge, calls } = makeMockBridge((command) => {
+      if (command === "hashline_preflight") {
+        sequence.push("preflight");
+        return { success: true, affected_paths: [address], mv_destinations: [] };
+      }
+      expect(command).toBe("edit");
+      if (calls.at(-1)?.params.preview === true) {
+        sequence.push("preview");
+        return { success: true, preview_diff: body, text: "preview" };
+      }
+      sequence.push("apply");
+      return { success: true, text: "Comment edited." };
+    });
+    registerHoistedTools(
+      api,
+      makePluginContext(bridge, {
+        config: { edit_mode: "hashline", github: { read: true, write: true } },
+        hashlineEffective: true,
+      }),
+      {
+        hoistRead: false,
+        hoistWrite: false,
+        hoistEdit: true,
+        hoistGrep: false,
+        restrictToProjectRoot: true,
+      },
+    );
+    const extCtx = {
+      ...makeExtContext(root, "comment-session"),
+      hasUI: true,
+      ui: {
+        confirm: async (title: string, preview: string) => {
+          expect(title).toBe("Edit GitHub comment?");
+          expect(preview).toBe(body);
+          sequence.push("confirm");
+          return approve;
+        },
+      },
+    } as ReturnType<typeof makeExtContext>;
+
+    const edit = executeTool(tools.get("edit")!, { patch }, extCtx);
+    if (approve) {
+      await edit;
+    } else {
+      await expect(edit).rejects.toThrow("GitHub comment was not edited.");
+    }
+    expect(sequence).toEqual(["preflight", "preview", "confirm", ...(approve ? ["apply"] : [])]);
+    expect(calls.map((call) => call.params.session_id)).toEqual(
+      Array(approve ? 3 : 2).fill("comment-session"),
+    );
+  });
+
   test("write shows the exact body before publishing and denial sends nothing", async () => {
     const { api, tools } = makeMockApi();
     const { bridge, calls } = makeMockBridge(() => ({ success: true, text: "published" }));

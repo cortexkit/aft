@@ -95,6 +95,10 @@ fn hlsl_outline_and_zoom_with_a_staged_grammar() {
         // Test the commands with a ready grammar, without timing its cold compilation.
         crate::grammar::registry("hlsl").unwrap().stored().unwrap();
 
+        let written = ask(&ctx, "write", json!({"file":"copy.hlsl", "content":SHADER}));
+        assert!(written.success, "{:?}", written.data);
+        assert_eq!(written.data["syntax_valid"], true, "{:?}", written.data);
+
         let outline = ask(&ctx, "outline", json!({"file": shader}));
         assert!(outline.success, "{:?}", outline.data);
         let text = outline.data["text"].as_str().unwrap();

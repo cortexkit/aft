@@ -1261,6 +1261,31 @@ fn scratch_read_parent_of_inner_scratch_name_cannot_escape() {
 
 #[cfg(unix)]
 #[test]
+fn outline_leaf_scratch_exception_does_not_follow_replaced_root() {
+    let (directory, ctx, scratch, _scope) = scratch_read_context();
+    let file = scratch.join("scratch.rs");
+    let allowed = ctx
+        .validate_discovered_outline_path("policy-test", "policy-session", &file)
+        .unwrap();
+    assert_eq!(allowed, file);
+    let denied = ctx
+        .validate_discovered_outline_path("policy-test", "foreign-session", &file)
+        .unwrap_err();
+    assert_eq!(denied.data["code"], "access_ask_required", "{denied:?}");
+
+    let outside = directory.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("scratch.rs"), "outside secret\n").unwrap();
+    std::fs::remove_dir_all(&scratch).unwrap();
+    std::os::unix::fs::symlink(&outside, &scratch).unwrap();
+    let denied = ctx
+        .validate_discovered_outline_path("policy-test", "policy-session", &file)
+        .unwrap_err();
+    assert_eq!(denied.data["code"], "access_ask_required", "{denied:?}");
+}
+
+#[cfg(unix)]
+#[test]
 fn scratch_read_replaced_root_symlink_is_refused() {
     let (directory, ctx, scratch, _scope) = scratch_read_context();
     let file = scratch.join("scratch.rs");
