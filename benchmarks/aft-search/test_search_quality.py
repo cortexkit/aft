@@ -345,11 +345,13 @@ class ApprovedSplitLossTests(unittest.TestCase):
     DESCRIPTOR = {"slice_class": "ranking", "targeted_mechanism": "none", "kind": "paging"}
     DIFF_PATHS = ["crates/aft/src/commands/semantic_search.rs"]
 
-    def documents(self, split_rank: int, prose_rank: int = 4) -> tuple[dict, dict]:
+    def documents(
+        self, split_rank: int, prose_rank: int = 4, *,
+        query: str = "what does the subc module wait for before exiting after shutdown",
+    ) -> tuple[dict, dict]:
         manifest, _, score = synthetic_documents()
         manifest["schema"] = "aft-search-real-query-manifest-v1"
         shape = {"pinned_shape": "split", "answer_kind": "concept", "split_kind": "R2"}
-        query = "what does the subc module wait for before exiting after shutdown"
         pattern = "Error|Result"
         manifest["rows"].append(dict(manifest["rows"][0], episode_id=self.EPISODE,
                                      query=query, pattern=pattern, opened_file=self.ANSWER, **shape))
@@ -415,6 +417,11 @@ class ApprovedSplitLossTests(unittest.TestCase):
                 result = self.gate(manifest, score)
                 self.assertEqual(result.exit_code, 2)
                 self.assertEqual(result.reasons, (f"approved_split_loss_shape_mismatch:{self.EPISODE}:manifest.{field}",))
+
+    def test_rerecorded_query_cannot_reuse_the_approved_floor(self) -> None:
+        result = self.gate(*self.documents(7, query="what pending work does the subc module drain before shutdown"))
+        self.assertEqual(result.exit_code, 2)
+        self.assertEqual(result.reasons, (f"approved_split_loss_shape_mismatch:{self.EPISODE}:manifest.query",))
 
     def test_approved_row_cannot_be_skipped_as_joined(self) -> None:
         manifest, score = self.documents(7)

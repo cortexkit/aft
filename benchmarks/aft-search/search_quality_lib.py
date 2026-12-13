@@ -1614,6 +1614,7 @@ APPROVED_SPLIT_LOSSES = {
             "pinned_shape": "split",
             "split_kind": "R2",
             "answer_kind": "concept",
+            "query": "what does the subc module wait for before exiting after shutdown",
             "pattern": "Error|Result",
             "opened_file": "crates/aft/src/subc/mod.rs",
         },
