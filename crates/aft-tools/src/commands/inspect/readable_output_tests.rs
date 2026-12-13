@@ -244,6 +244,42 @@ fn whole_repo_inspect_preview_orders_errors_and_warnings_before_findings_and_gap
 }
 
 #[test]
+fn inspect_python_checker_progress_is_distinct_from_startup() {
+    for (reason, wording) in [
+        (
+            "server startup is in progress",
+            "the checker is still starting",
+        ),
+        (
+            "analysis_progress_pending: the server has not completed analysis after didOpen",
+            "the checker is still analyzing",
+        ),
+        (
+            "still indexing after 2.5s; retry aft_inspect after the server settles",
+            "the checker is still analyzing",
+        ),
+        ("producer has not settled", "the checker gave no answer"),
+        (
+            "document pull not ready after registration",
+            "the checker gave no answer",
+        ),
+    ] {
+        let mut payloads = fresh_payloads_for_all_categories();
+        payloads.insert(
+            InspectCategory::Diagnostics,
+            diagnostics(Vec::new(), vec![failure("python", reason, &["tool.py"])]),
+        );
+        let outcome = header_response(&payloads, &Sections::summary_only());
+        let text = outcome.data["text"].as_str().unwrap();
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with(&format!("- Python errors: 1 file; {wording}."))),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn inspect_gap_wording_rolls_up_languages_without_rendering_internal_reasons() {
     let mut payloads = fresh_payloads_for_all_categories();
     let limit = "server not ready: All language-server slots are busy.";

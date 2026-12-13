@@ -18,7 +18,7 @@ fn patch_python(ctx: &AppContext, patch: String) {
     );
 }
 
-fn check_python_after_write(binary: &Path, fake: bool, ignored: bool, patch: bool) {
+fn check_fake_python_after_write(ignored: bool, patch: bool) {
     let (_temp, root) = fixture_project();
     write_file(&root, "pyproject.toml", "[project]\nname = 'fixture'\n");
     write_file(&root, ".gitignore", "/notes/\n");
@@ -31,13 +31,11 @@ fn check_python_after_write(binary: &Path, fake: bool, ignored: bool, patch: boo
     let ctx = configured_context_with_diagnostics_timeout(&root, 10_000);
     {
         let mut lsp = ctx.lsp();
-        lsp.override_binary(ServerKind::Python, binary.to_path_buf());
-        if fake {
-            lsp.set_extra_env("AFT_FAKE_LSP_DYNAMIC_PULL", "1");
-            lsp.set_extra_env("AFT_FAKE_LSP_DISABLE_PUSH", "1");
-            lsp.set_extra_env("AFT_FAKE_LSP_PULL_FROM_CONTENT", "1");
-            lsp.set_extra_env("AFT_FAKE_LSP_STALE_RESULT_ON_CHANGE", "1");
-        }
+        lsp.override_binary(ServerKind::Python, fake_server_path());
+        lsp.set_extra_env("AFT_FAKE_LSP_DYNAMIC_PULL", "1");
+        lsp.set_extra_env("AFT_FAKE_LSP_DISABLE_PUSH", "1");
+        lsp.set_extra_env("AFT_FAKE_LSP_PULL_FROM_CONTENT", "1");
+        lsp.set_extra_env("AFT_FAKE_LSP_STALE_RESULT_ON_CHANGE", "1");
     }
     patch_python(
         &ctx,
@@ -49,11 +47,7 @@ fn check_python_after_write(binary: &Path, fake: bool, ignored: bool, patch: boo
                 .collect::<String>()
         ),
     );
-    let mut before = scoped_diagnostics_inspect(&ctx, "python-before-write", scope);
-    if !fake && before["complete"] == false {
-        // The real server can replace its diagnostic registration during startup.
-        before = scoped_diagnostics_inspect(&ctx, "python-before-write-warm", scope);
-    }
+    let before = scoped_diagnostics_inspect(&ctx, "python-before-write", scope);
     assert_eq!(before["complete"], true, "{before:#}");
     assert_eq!(before["summary"]["diagnostics"]["errors"], 2, "{before:#}");
 
@@ -77,32 +71,23 @@ fn check_python_after_write(binary: &Path, fake: bool, ignored: bool, patch: boo
     }
     assert_eq!(fs::read_to_string(&file).unwrap(), FIXED);
     let after = scoped_diagnostics_inspect(&ctx, "python-after-write", scope);
-    if fake || after["complete"] == true {
-        assert_eq!(after["complete"], true, "{after:#}");
-        assert_eq!(after["summary"]["diagnostics"]["errors"], 0, "{after:#}");
-    } else {
-        assert!(
-            uncovered_files(&after)
-                .iter()
-                .any(|(file, _)| file == scope),
-            "{after:#}"
-        );
-    }
+    assert_eq!(after["complete"], true, "{after:#}");
+    assert_eq!(after["summary"]["diagnostics"]["errors"], 0, "{after:#}");
 }
 
 #[test]
 fn scoped_python_content_after_apply_patch_to_ignored_file() {
-    check_python_after_write(&fake_server_path(), true, true, true);
+    check_fake_python_after_write(true, true);
 }
 
 #[test]
 fn scoped_python_content_after_outside_write_to_ignored_file() {
-    check_python_after_write(&fake_server_path(), true, true, false);
+    check_fake_python_after_write(true, false);
 }
 
 #[test]
 fn scoped_python_content_after_outside_write_to_project_file() {
-    check_python_after_write(&fake_server_path(), true, false, false);
+    check_fake_python_after_write(false, false);
 }
 
 #[test]

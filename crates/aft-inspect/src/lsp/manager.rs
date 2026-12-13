@@ -474,29 +474,6 @@ enum DocumentPullState {
     Registered(provider_pulls::RegisteredPulls),
 }
 
-impl DocumentPull {
-    /// Wait for the server's reply. Needs no manager access, so call it with
-    /// the manager lock released; [`LspManager::finish_document_pull`] then
-    /// stores the result.
-    pub(crate) fn wait(mut self) -> Self {
-        let state = std::mem::replace(
-            &mut self.state,
-            DocumentPullState::Done(PullFileOutcome::PullNotSupported),
-        );
-        self.state = match state {
-            DocumentPullState::InFlight {
-                request,
-                wait_until,
-            } => DocumentPullState::Replied(
-                request.wait(wait_until.saturating_duration_since(Instant::now())),
-            ),
-            DocumentPullState::Registered(pulls) => DocumentPullState::Registered(pulls.wait()),
-            settled => settled,
-        };
-        self
-    }
-}
-
 /// Pull a file's diagnostics from every server that supports it, holding the
 /// language-server manager lock only to open the document and send the
 /// requests, and again to store the replies; never while servers work.
