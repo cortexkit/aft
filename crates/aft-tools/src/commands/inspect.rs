@@ -70,11 +70,11 @@ struct InspectRequestDeadline {
 }
 
 impl InspectRequestDeadline {
-    fn for_request(req: &RawRequest, config: &crate::config::Config) -> Self {
+    fn for_request(req: &RawRequest, config: &Config) -> Self {
         Self::for_request_at(req, config, Instant::now())
     }
 
-    fn for_request_at(_req: &RawRequest, config: &crate::config::Config, started: Instant) -> Self {
+    fn for_request_at(_req: &RawRequest, config: &Config, started: Instant) -> Self {
         Self::new_at(
             inspect_request_timeout(config).min(INSPECT_REQUEST_CAP),
             INSPECT_TERMINAL_MARGIN,
