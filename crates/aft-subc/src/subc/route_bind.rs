@@ -876,7 +876,7 @@ pub(super) async fn handle_control_request(
                                 operator_app,
                                 scope,
                                 admission,
-                                shells_cancel: ShellsRouteLifetime::default(),
+                                lifetime: ManagementRouteLifetime::default(),
                             },
                             corr: frame.header.corr,
                         },
