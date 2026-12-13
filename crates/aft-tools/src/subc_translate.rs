@@ -5286,7 +5286,7 @@ mod padded_argument_key_tests {
         let translated = subc_translate_owned(
             "edit",
             json!({
-                " filePath ": "edit.json",
+                " path ": "edit.json",
                 "edits ": r#"[{"oldText  ":"before"," newText":"after"}]"#,
             }),
             Path::new("/project"),

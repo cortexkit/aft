@@ -1218,6 +1218,17 @@
     },
     {
       "path": "crates/aft-tools/src/subc_translate.rs",
+      "line": 310,
+      "column": 38,
+      "token": "filePath",
+      "text": "\"target\" | \"path\" | \"filePath\" | \"url\" | \"symbol\" | \"symbols\"",
+      "location": "line 310, column 38",
+      "ordinal": 1,
+      "class": "rust-compatibility",
+      "reason": "Zoom batch argument normalization recognizes the legacy target alias before translating the entry."
+    },
+    {
+      "path": "crates/aft-tools/src/subc_translate.rs",
       "line": 258,
       "column": 58,
       "token": "filePath",
