@@ -7,7 +7,7 @@ pub(super) const RAN_REMOTELY_NOTE: &str = "ran remotely on ck-motor";
 #[cfg(unix)]
 pub(super) const NEVER_STARTED_NOTE: &str = "command never started on ck-motor";
 
-pub(super) fn remote_refusal_heading(job_id: Option<uuid::Uuid>) -> String {
+pub(super) fn remote_refusal_heading(job_id: Option<crate::exec_remote::types::Uuid>) -> String {
     job_id.map_or_else(
         || "remote executor refused before start".into(),
         |job_id| format!("remote executor refused before start (job {job_id})"),
