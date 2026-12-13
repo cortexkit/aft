@@ -381,13 +381,12 @@ const READ_ONLY_ACTION_TUPLES: &[&str] = &[
     "cache list",
 ];
 /// Commands that may pass through to upstream `gh` even when the repository
-/// they name has no bot binding. The check for unbound targets is a safe list:
-/// anything not listed here or in `READ_ONLY_ACTION_TUPLES` (and not a `gh api`
-/// read) is refused on an unbound target, including verbs and subcommands this
-/// build does not know, so one added to a future `gh` cannot slip through under
-/// the operator's login. Every entry is exact: `verb subcommand`, or a bare
-/// `verb` for a command that takes no subcommand, matched as the shim reads
-/// the first two positional words (`command_head`).
+/// they name has no bot binding. The shim allows the tuples listed here,
+/// in `READ_ONLY_ACTION_TUPLES`, or in `local_text::UNBOUND_TUPLES`, plus
+/// `gh api` reads. New upstream verbs are not trusted automatically.
+/// Each entry is exact: `verb subcommand`, or a bare `verb` for a command
+/// that takes no subcommand. `command_head` reads the first two positional
+/// words to build the tuple.
 ///
 /// Not listed, on purpose: `extension exec` and any extension or alias invoked
 /// by name. Both run code the shim cannot inspect (an extension is a program,
