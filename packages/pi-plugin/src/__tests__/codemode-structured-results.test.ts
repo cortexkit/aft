@@ -385,10 +385,7 @@ describe("grep and aft_search structured results", () => {
       output_byte_capped: false,
     };
     const { tools } = hoisted(
-      (_command, params) => {
-        const { offset } = params.arguments as Record<string, unknown>;
-        return offset === 2 ? second : first;
-      },
+      (_command, params) => (params.offset === 2 ? second : first),
       { grep: true },
     );
     const tool = tools.get("grep")!;
@@ -446,7 +443,7 @@ describe("grep and aft_search structured results", () => {
         matches: [],
         total_matches: 0,
         rendered_matches: 0,
-        no_files_matched_scope: (params.arguments as Record<string, unknown>).include === "*.zzz",
+        no_files_matched_scope: params.include === "*.zzz",
       }),
       { grep: true },
     );
