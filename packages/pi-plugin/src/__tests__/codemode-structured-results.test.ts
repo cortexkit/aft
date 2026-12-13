@@ -16,9 +16,9 @@ import { registerSemanticTool } from "../tools/semantic.js";
 import {
   BASH_OUTPUT_SCHEMA,
   GREP_OUTPUT_SCHEMA,
+  grepStructuredContent,
   READ_OUTPUT_SCHEMA,
   SEARCH_OUTPUT_SCHEMA,
-  grepStructuredContent,
 } from "../tools/structured-results.js";
 import type { PluginContext } from "../types.js";
 import {
@@ -384,10 +384,9 @@ describe("grep and aft_search structured results", () => {
       lines_truncated: 1,
       output_byte_capped: false,
     };
-    const { tools } = hoisted(
-      (_command, params) => (params.offset === 2 ? second : first),
-      { grep: true },
-    );
+    const { tools } = hoisted((_command, params) => (params.offset === 2 ? second : first), {
+      grep: true,
+    });
     const tool = tools.get("grep")!;
     markNested();
     const a = await run(tool, { pattern: "needle" });
