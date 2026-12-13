@@ -374,6 +374,39 @@ fn fixture_logs(directory: &Path) -> String {
     logs
 }
 
+/// Poll until `path` holds complete JSON, tolerating a partial write in progress.
+///
+/// Result files used to be written directly, so a reader that only checked `exists()`
+/// could open the target while bytes were still in flight. They are now published
+/// atomically (sibling temp file then rename); keep polling until the file parses
+/// anyway, so a partial file retries instead of panicking, and a timeout reports
+/// the last read or parse error with the fixture logs.
+async fn wait_for_json_result(path: &Path, home: &Path, context: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let mut last_error = String::from("file never appeared");
+    loop {
+        match std::fs::read(path) {
+            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                Ok(value) => return value,
+                Err(error) => {
+                    last_error =
+                        format!("parse {} ({} bytes): {error}", path.display(), bytes.len());
+                }
+            },
+            Err(error) => {
+                last_error = format!("read {}: {error}", path.display());
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{context}:\nlast error: {last_error}\n{}\n{}",
+            fixture_logs(&home.join("logs")),
+            std::fs::read_to_string(home.join("runner-transport.log")).unwrap_or_default()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 #[cfg(all(
     target_os = "linux",
     feature = "test-scope-owner",
@@ -1213,16 +1246,7 @@ async fn runner_notice_real_daemon_scoped_carrier_authority() {
     std::fs::write(config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
     let _daemon = HermeticDaemon::start(&home).await;
     let result_path = home.join("runner-outcomes.json");
-    let deadline = Instant::now() + Duration::from_secs(45);
-    while !result_path.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "runner transport timed out:\n{}",
-            fixture_logs(&home.join("logs"))
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let result: Value = serde_json::from_slice(&std::fs::read(result_path).unwrap()).unwrap();
+    let result = wait_for_json_result(&result_path, &home, "runner transport timed out").await;
     for name in ["denied", "denied_again"] {
         assert_eq!(result[name]["outcome"], "final", "{result}");
         assert_eq!(result[name]["class"], "RouteOpen", "{result}");
@@ -1297,17 +1321,7 @@ async fn runner_notice_real_daemon_recovers_concrete_harnesses_without_model() {
     std::fs::write(config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
     let _daemon = HermeticDaemon::start(&home).await;
     let result_path = home.join("runner-outcomes.json");
-    let deadline = Instant::now() + Duration::from_secs(45);
-    while !result_path.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "runner alias recovery timed out:\n{}\n{}",
-            fixture_logs(&home.join("logs")),
-            std::fs::read_to_string(home.join("runner-transport.log")).unwrap_or_default()
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let result: Value = serde_json::from_slice(&std::fs::read(result_path).unwrap()).unwrap();
+    let result = wait_for_json_result(&result_path, &home, "runner alias recovery timed out").await;
     assert_eq!(result["waited_for_harness"], true);
     let received = std::fs::read_to_string(home.join("runner-received.jsonl")).unwrap();
     let records: Vec<Value> = received
@@ -1386,16 +1400,7 @@ async fn vault_transports_real_daemon_keep_implicit_aft_principal_and_scope() {
     std::fs::write(config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
     let _daemon = HermeticDaemon::start(&home).await;
     let result_path = home.join("identity-outcomes.json");
-    let deadline = Instant::now() + Duration::from_secs(45);
-    while !result_path.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "vault transport timed out:\n{}",
-            fixture_logs(&home.join("logs"))
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let result: Value = serde_json::from_slice(&std::fs::read(result_path).unwrap()).unwrap();
+    let result = wait_for_json_result(&result_path, &home, "vault transport timed out").await;
     let aft = json!({"kind":"reserved", "module_id":"aft"});
     for name in ["secret", "manifest"] {
         assert_eq!(result[name]["result"]["principal"], aft, "{result}");
@@ -1483,16 +1488,12 @@ async fn basal_flow_head_read_capture_uses_real_route_open() {
     std::fs::write(home.join("basal-flow-read.start"), b"ready").unwrap();
 
     let result = home.join("basal-flow-read.result");
-    let deadline = Instant::now() + Duration::from_secs(45);
-    while !result.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "Basal did not complete the captured requests:\n{}",
-            fixture_logs(&home.join("logs"))
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let results: Value = serde_json::from_slice(&std::fs::read(result).unwrap()).unwrap();
+    let results = wait_for_json_result(
+        &result,
+        &home,
+        "Basal did not complete the captured requests",
+    )
+    .await;
     for (name, bytes) in [
         ("head-script", script.as_slice()),
         ("head-manifest", manifest.as_slice()),
