@@ -973,6 +973,10 @@ fn scan_at_depth(
             // checked by both readers already require write access.
             if !function_call {
                 for folder in super::folder_options::write_folders(head, &words) {
+                    if folder == super::folder_options::FolderWord::Unreadable {
+                        unreadable = true;
+                        continue;
+                    }
                     for cwd in tracked.bases() {
                         let mut report = |path: &Path| {
                             push_external_path(

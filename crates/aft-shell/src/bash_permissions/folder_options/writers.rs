@@ -312,9 +312,6 @@ fn sqlite(words: &[&str]) -> Vec<FolderWord> {
         decode_literal_word(raw)
             .is_some_and(|word| matches!(word.as_str(), "-readonly" | "--readonly"))
     });
-    if read_only {
-        return Vec::new();
-    }
     let database = first(operands(
         &Spec {
             long_values: &[
@@ -341,31 +338,65 @@ fn sqlite(words: &[&str]) -> Vec<FolderWord> {
         .into_iter()
         .filter_map(|database| {
             let FolderWord::Raw(raw) = &database else {
-                return Some(database);
+                return (!read_only).then_some(database);
             };
             let Some(text) = decode_literal_word(raw) else {
-                return Some(database);
+                return (!read_only).then_some(database);
             };
             if text.is_empty() || text == ":memory:" {
                 return None;
             }
-            // A `file:` URI names its path before `?`; `mode=ro` and
-            // `immutable=1` open it read-only.
             let Some(uri) = text.strip_prefix("file:") else {
-                return Some(database);
+                return (!read_only).then_some(database);
             };
-            let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
-            let read_only = query
-                .split('&')
-                .any(|pair| matches!(pair, "mode=ro" | "immutable=1"));
-            let path = path
-                .strip_prefix("//localhost")
-                .or_else(|| path.strip_prefix("//"))
-                .unwrap_or(path);
-            (!read_only && !path.is_empty())
+            let Some((path, uri_read_only)) = sqlite_uri(uri) else {
+                return Some(FolderWord::Unreadable);
+            };
+            (!read_only && !uri_read_only && !path.is_empty())
                 .then(|| FolderWord::Raw(super::super::indirect::quote(path)))
         })
         .collect()
+}
+
+/// SQLite decodes escapes before deciding what path and options to use. Check
+/// only literal paths with a local authority and options known not to redirect
+/// the open, even when the caller says the database will be read-only.
+fn sqlite_uri(uri: &str) -> Option<(&str, bool)> {
+    if uri.contains(['%', '#']) {
+        return None;
+    }
+    let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
+    let path = if let Some(authority_and_path) = path.strip_prefix("//") {
+        if authority_and_path.starts_with('/') && !authority_and_path.starts_with("//") {
+            authority_and_path
+        } else {
+            let local = authority_and_path.strip_prefix("localhost")?;
+            if !local.starts_with('/') || local.starts_with("//") {
+                return None;
+            }
+            local
+        }
+    } else {
+        path
+    };
+    let mut mode = None;
+    let mut cache = None;
+    let mut immutable = None;
+    if !query.is_empty() {
+        for pair in query.split('&') {
+            let (key, value) = pair.split_once('=')?;
+            let seen = match (key, value) {
+                ("mode", "ro" | "rw" | "rwc" | "memory") => &mut mode,
+                ("cache", "private" | "shared") => &mut cache,
+                ("immutable", "0" | "1") => &mut immutable,
+                _ => return None,
+            };
+            if seen.replace(value).is_some() {
+                return None;
+            }
+        }
+    }
+    Some((path, mode == Some("ro") || immutable == Some("1")))
 }
 
 /// `ar KEY [POSITION] [COUNT] ARCHIVE [MEMBER…]` writes ARCHIVE when KEY

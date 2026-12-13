@@ -502,7 +502,7 @@ mod tests {
             .map(|folder| match folder {
                 FolderWord::Raw(raw) => raw,
                 FolderWord::Chain(words) => words.join(" | "),
-                FolderWord::Unknown => "?".to_owned(),
+                FolderWord::Unknown | FolderWord::Unreadable => "?".to_owned(),
                 FolderWord::Parent(raw) => format!("{raw}/.."),
             })
             .collect()

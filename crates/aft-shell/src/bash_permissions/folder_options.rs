@@ -35,6 +35,8 @@ pub(super) enum FolderWord {
     Chain(Vec<String>),
     /// A value the scan can't separate from its option word.
     Unknown,
+    /// The program may interpret the operand in a way the scan cannot model.
+    Unreadable,
     /// The folder holding the file a shell word names, which need not exist:
     /// `split` writes files whose names start with that word.
     Parent(String),
@@ -48,7 +50,7 @@ pub(super) fn target(folder: &FolderWord, cwd: Option<&Path>) -> PathArgTarget {
     let words = match folder {
         FolderWord::Raw(raw) => std::slice::from_ref(raw),
         FolderWord::Chain(words) => words.as_slice(),
-        FolderWord::Unknown => return PathArgTarget::RelativeToUnknown,
+        FolderWord::Unknown | FolderWord::Unreadable => return PathArgTarget::RelativeToUnknown,
         FolderWord::Parent(raw) => return parent_target(raw, cwd),
     };
     let mut base = cwd.map(Path::to_path_buf);
@@ -391,12 +393,16 @@ fn join(base: Option<FolderWord>, value: FolderWord) -> FolderWord {
     let mut words = match base {
         FolderWord::Raw(raw) => vec![raw],
         FolderWord::Chain(words) => words,
-        FolderWord::Unknown | FolderWord::Parent(_) => return FolderWord::Unknown,
+        FolderWord::Unknown | FolderWord::Unreadable | FolderWord::Parent(_) => {
+            return FolderWord::Unknown
+        }
     };
     match value {
         FolderWord::Raw(raw) => words.push(raw),
         FolderWord::Chain(more) => words.extend(more),
-        FolderWord::Unknown | FolderWord::Parent(_) => return FolderWord::Unknown,
+        FolderWord::Unknown | FolderWord::Unreadable | FolderWord::Parent(_) => {
+            return FolderWord::Unknown
+        }
     }
     FolderWord::Chain(words)
 }
@@ -710,7 +716,7 @@ mod tests {
             .map(|folder| match folder {
                 FolderWord::Raw(raw) => raw,
                 FolderWord::Chain(words) => words.join(" | "),
-                FolderWord::Unknown => "?".to_owned(),
+                FolderWord::Unknown | FolderWord::Unreadable => "?".to_owned(),
                 FolderWord::Parent(raw) => format!("{raw}/.."),
             })
             .collect()

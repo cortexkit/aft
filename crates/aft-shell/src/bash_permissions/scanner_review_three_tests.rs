@@ -354,6 +354,14 @@ fn common_writers_report_the_files_they_write() {
         ("sqlite3", "sqlite3 /usr/db 'select 1'"),
         ("sqlite3-option", "sqlite3 -cmd '.mode csv' /usr/db"),
         ("sqlite3-uri", "sqlite3 'file:/usr/db?cache=shared' .tables"),
+        (
+            "sqlite3-uri-local",
+            "sqlite3 'file://localhost/usr/db' .tables",
+        ),
+        (
+            "sqlite3-uri-empty-authority",
+            "sqlite3 'file:///usr/db' .tables",
+        ),
         ("fallocate", "fallocate -l 1M /usr/x"),
         ("mknod", "mknod /usr/x p"),
         ("ar", "ar rcs /usr/lib.a f"),
@@ -411,6 +419,8 @@ fn sqlite_uris_with_unmodeled_paths_require_exact_approval() {
         "sqlite3 'file:db?vfs=testvfs' .tables",
         "sqlite3 'file:db?modeof=other.db' .tables",
         "sqlite3 -readonly 'file:db?vfs=testvfs' .tables",
+        "sqlite3 'file://remote/db' .tables",
+        "sqlite3 'file:db?mode=ro&mode=rwc' .tables",
     ] {
         let asks = scan(line);
         assert!(unreadable(&asks), "{line}: {asks:?}");
