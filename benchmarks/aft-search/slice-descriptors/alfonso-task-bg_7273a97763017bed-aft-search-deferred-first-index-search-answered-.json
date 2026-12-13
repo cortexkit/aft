@@ -1,0 +1,7 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["crates/aft/tests/integration/tool_call_parity_test.rs"],
+  "note": "Test-only synchronization in the path-fenced semantic_search directory. Production search behavior and ranking are unchanged."
+}
