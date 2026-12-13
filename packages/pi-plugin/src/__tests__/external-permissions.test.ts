@@ -48,6 +48,32 @@ function restrictedContext(bridge: BinaryBridge): PluginContext {
 const BLOCK_MESSAGE = /is outside the project\. This call cannot ask for access\.$/;
 
 describe("AFT external-directory isolation", () => {
+  test("outside_project: refuse honors an engine-confirmed saved write grant", async () => {
+    const { api, tools } = makeMockApi();
+    const target = join(projectRoot, "..", "saved.txt");
+    const { bridge, calls } = makeMockBridge((command, params) => {
+      if (command === "outside_grant_covers") {
+        return {
+          success: true,
+          covered: params.path === target && params.operation === "write" && params.kind === "file",
+        };
+      }
+      return { success: true, text: "ok" };
+    });
+    const ctx = restrictedContext(bridge);
+    registerPiToolSurface(api, ctx, resolvePiToolSurface(ctx.config), "pi");
+    const confirm = mock(async () => true);
+    const extCtx = Object.assign(makeExtContext(projectRoot), {
+      hasUI: true,
+      mode: "tui",
+      ui: { confirm },
+    });
+
+    await executeTool(tools.get("write")!, { path: target, content: "updated" }, extCtx);
+    expect(calls.map((call) => call.command)).toEqual(["outside_grant_covers", "tool_call"]);
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
   for (const outside_project of ["refuse", "ask", "allow"] as const) {
     test(`outside_project=${outside_project} on an outside file never prompts in preflight`, async () => {
       const { api, tools } = makeMockApi();

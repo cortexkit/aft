@@ -1167,6 +1167,37 @@ describe("permission audit regressions", () => {
     expect(calls.map((call) => call.command)).toContain("read");
   });
 
+  test("outside_project: refuse honors an engine-confirmed saved read grant", async () => {
+    const { project, external } = await makeProjectAndExternalDirs();
+    const target = path.join(external, "saved.txt");
+    const askCalls: AskCall[] = [];
+    const context = createSdkContext(project, recordingAsk(askCalls));
+    const { calls, tools } = createHarness(
+      (ctx) =>
+        hoistedTools({
+          ...ctx,
+          config: { ...ctx.config, file_access: { outside_project: "refuse" } },
+        }),
+      (command, params) => {
+        if (command === "bash_artifact_owned") return { success: true, owned: false };
+        if (command === "outside_grant_covers") {
+          return {
+            success: true,
+            covered:
+              params.path === target && params.operation === "read" && params.kind === "file",
+          };
+        }
+        return { success: true, text: "granted contents" };
+      },
+    );
+
+    expect(String(await tools.read.execute({ filePath: target }, context))).toContain(
+      "granted contents",
+    );
+    expect(calls.map((call) => call.command)).toContain("outside_grant_covers");
+    expect(askCalls.some((ask) => ask.permission === "external_directory")).toBe(false);
+  });
+
   test("outside_project: refuse denies a worktree path outside the session directory", async () => {
     const { project } = await makeProjectAndExternalDirs();
     const askCalls: AskCall[] = [];
