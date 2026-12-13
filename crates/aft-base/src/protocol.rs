@@ -141,6 +141,21 @@ pub struct BashLongRunningFrame {
     pub session_id: String,
     pub command: String,
     pub elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_timing: Option<BashRemoteTiming>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum BashRemoteTiming {
+    Queued {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        position: Option<u32>,
+    },
+    Running {
+        queued_ms: u64,
+        running_ms: u64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -450,6 +465,7 @@ impl BashLongRunningFrame {
             session_id: session_id.into(),
             command: command.into(),
             elapsed_ms,
+            remote_timing: None,
         }
     }
 }
