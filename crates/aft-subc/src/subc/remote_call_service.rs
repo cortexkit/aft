@@ -344,7 +344,7 @@ impl Service {
         let is_admitted = admitted_scope.is_some();
         let principal = principal_label(&identity.principal);
         let binding = binding.clone();
-        let route_cancel = identity.shells_cancel.0.clone();
+        let route_cancel = identity.lifetime.0.clone();
         let Some(request_cancel) =
             self.register_request(&frame, identity.stop_session.clone(), &body)
         else {
