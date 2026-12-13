@@ -284,16 +284,11 @@ fn pattern_watch_survives_registry_teardown_and_rehydrate() {
         .replay_session_inner(storage, "session", None)
         .unwrap();
 
-    let matches = pattern_match_frames(&replay_frames);
-    assert!(
-        matches.iter().any(|frame| {
-            frame.task_id == task_id
-                && frame.reason == "pattern_match"
-                && frame.match_text == "READY"
-                && frame.context == "READY\n"
-        }),
-        "rehydrate should deliver gap match: {matches:?}"
-    );
+    let task = replayed.task_for_session(&task_id, "session").unwrap();
+    let matched = scan_until_watch_frame(&replayed, &task, &replay_frames, "the gap match", |frame| {
+        frame.reason == "pattern_match" && frame.match_text == "READY"
+    });
+    assert_eq!(matched.context, "READY\n");
 }
 
 #[test]
@@ -693,6 +688,7 @@ fn held_regex_match_survives_a_restart_and_is_reported_once() {
     let dir = tempfile::tempdir().unwrap();
     let storage = dir.path();
     let (registry, _db, frames) = registry_with_db_and_frames(storage);
+    let _reap = KillTasksOnDrop::new(registry.clone());
     let task_id = registry
         .spawn(
             SpawnPlan::Unsandboxed,
@@ -743,7 +739,9 @@ fn held_regex_match_survives_a_restart_and_is_reported_once() {
     };
     // The command pauses mid-line: READY may still become READYING.
     append(b"boot\nREADY");
-    registry.scan_task_watch_output(&task);
+    scan_until_watch_frame(&registry, &task, &frames, "the substring match", |frame| {
+        frame.reason == "pattern_match" && frame.match_text == "EAD"
+    });
     assert_eq!(texts(&frames), vec!["EAD".to_string()]);
     registry.ack_completions_for_session(Some("session"), std::slice::from_ref(&task_id));
 
@@ -762,7 +760,13 @@ fn held_regex_match_survives_a_restart_and_is_reported_once() {
         "the restart reported a match on a line still being written"
     );
     append(b"\n");
-    replayed.scan_task_watch_output(&task);
+    scan_until_watch_frame(
+        &replayed,
+        &task,
+        &replay_frames,
+        "the completed regex line",
+        |frame| frame.reason == "pattern_match" && frame.match_text == "READY",
+    );
     replayed.scan_task_watch_output(&task);
     assert_eq!(
         texts(&replay_frames),
@@ -776,6 +780,7 @@ fn pattern_watch_gap_match_between_teardown_and_rehydrate_delivers_once() {
     let dir = tempfile::tempdir().unwrap();
     let storage = dir.path();
     let (registry, _db, frames) = registry_with_db_and_frames(storage);
+    let _reap = KillTasksOnDrop::new(registry.clone());
     let task_id = registry
         .spawn(
             SpawnPlan::Unsandboxed,
@@ -821,6 +826,10 @@ fn pattern_watch_gap_match_between_teardown_and_rehydrate_delivers_once() {
         .replay_session_inner(storage, "session", None)
         .unwrap();
 
+    let task = replayed.task_for_session(&task_id, "session").unwrap();
+    scan_until_watch_frame(&replayed, &task, &replay_frames, "the gap match", |frame| {
+        frame.reason == "pattern_match" && frame.match_text == "GAP-HIT"
+    });
     let matches: Vec<_> = pattern_match_frames(&replay_frames)
         .into_iter()
         .filter(|frame| frame.task_id == task_id && frame.reason == "pattern_match")
@@ -843,7 +852,10 @@ fn pattern_watch_gap_match_between_teardown_and_rehydrate_delivers_once() {
 fn each_line_pending_snapshots_merge_and_partial_line_survives_restart() {
     let dir = tempfile::tempdir().unwrap();
     let storage = dir.path();
-    let (registry, db, frames) = registry_with_db_and_frames(storage);
+    let (registry, db, _) = registry_with_db_and_frames(storage);
+    let _reap = KillTasksOnDrop::new(registry.clone());
+    // Let the test drive scans on both sides of the simulated restart.
+    registry.inner.watchdog_started.store(true, Ordering::SeqCst);
     let task_id = registry
         .spawn(
             SpawnPlan::Unsandboxed,
@@ -869,12 +881,19 @@ fn each_line_pending_snapshots_merge_and_partial_line_survives_restart() {
         )
         .unwrap();
     let task = registry.task_for_session(&task_id, "session").unwrap();
-    let mut output = std::fs::OpenOptions::new()
-        .append(true)
-        .open(&task.paths.stdout)
-        .unwrap();
-    output.write_all(b"ERROR a\nER").unwrap();
-    registry.scan_task_watch_output(&task);
+    append_each_line_output(&task.paths.stdout, b"ERROR a\nER");
+    let pending = |registry: &BgTaskRegistry| {
+        registry
+            .pending_pattern_matches_for_session("session")
+            .into_iter()
+            .find(|frame| frame.task_id == task_id && frame.watch_id == watch_id)
+            .and_then(|frame| frame.batch)
+    };
+    let first = scan_until_watch_observed(&registry, &task, "the first pending batch", || {
+        pending(&registry)
+    });
+    assert_eq!(first.lines.len(), 1, "{first:?}");
+    assert_eq!(first.lines[0].text, "ERROR a");
     let row = crate::db::bash_watches::get_bash_pattern_watch(
         &db.lock().unwrap(),
         "opencode",
@@ -887,72 +906,79 @@ fn each_line_pending_snapshots_merge_and_partial_line_survives_restart() {
     assert!(row.each_line);
     assert_eq!(row.stdout_offset, 8, "resume before the unfinished line");
     registry.clear_task_watch_state(&task_id);
-    registry
-        .inner
-        .shutdown
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    output.write_all(b"ROR b\n").unwrap();
+    append_each_line_output(&task.paths.stdout, b"ROR b\n");
     let (replayed, _, replay_frames) = registry_with_db_and_frames(storage);
+    replayed.inner.watchdog_started.store(true, Ordering::SeqCst);
     replayed
         .replay_session_inner(storage, "session", None)
         .unwrap();
-    let matches = pattern_match_frames(&replay_frames);
-    let latest = matches
-        .iter()
-        .rev()
-        .find(|frame| frame.task_id == task_id && frame.batch.is_some())
-        .unwrap();
-    let batch = latest.batch.as_ref().unwrap();
-    assert_eq!(
-        batch.lines.len(),
-        2,
-        "{batch:?}; original pushes: {:?}",
-        pattern_match_frames(&frames)
-    );
+    let replay_notice = pattern_match_frames(&replay_frames)
+        .into_iter()
+        .find(|frame| frame.task_id == task_id && frame.watch_id == watch_id)
+        .and_then(|frame| frame.batch)
+        .expect("replay should deliver the saved pending batch");
+    assert!(replay_notice.snapshot);
+    assert_eq!(replay_notice.pending_id, first.pending_id);
+    let replayed_task = replayed.task_for_session(&task_id, "session").unwrap();
+    // Replay can re-push the saved batch before a scan sees the rest of the
+    // line. Later live pushes carry only new rows; the pending snapshot merges them.
+    let batch = scan_until_watch_observed(&replayed, &replayed_task, "the merged snapshot", || {
+        pending(&replayed).filter(|batch| batch.lines.len() >= 2)
+    });
+    assert_eq!(batch.lines.len(), 2, "{batch:?}");
+    assert!(batch.snapshot);
+    assert_eq!(batch.pending_id, first.pending_id);
+    assert!(batch.version.unwrap() > first.version.unwrap());
     assert_eq!(batch.lines[0].text, "ERROR a");
     assert_eq!(batch.lines[1].text, "ERROR b");
     assert_eq!(batch.lines[1].offset, 8);
     let mut page = b"page text\n".repeat(6000);
     page.extend_from_slice(b"page final\n");
-    let from = output.metadata().unwrap().len();
-    output.write_all(&page).unwrap();
+    let from = fs::metadata(&task.paths.stdout).unwrap().len();
+    append_each_line_output(&task.paths.stdout, &page);
     let masked = registry.masked_status_page(&task_id, TaskArtifact::Stdout, from, &page);
     assert_eq!(masked.lines().count(), 6001);
     assert!(masked.ends_with("page final\n"));
 }
 
-/// Scan until a replayed watch delivers its pending match.
-///
-/// Right after a replay a scan can return without emitting and without
-/// advancing the cursors (its early returns never persist a cursor), and
-/// production's watchdog then rescans the same bytes on its next pass. A
-/// test that scans exactly once turns that delay into a false negative.
-/// Retry briefly: a watch that never delivers still fails, with the scan
-/// state attached.
-fn scan_until_new_match(
-    live: &BgTaskRegistry,
-    live_task: &Arc<BgTask>,
-    live_frames: &Mutex<Vec<PushFrame>>,
-) -> BashPatternMatchFrame {
-    let seen = pattern_match_frames(live_frames).len();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+/// Retry scans like the watchdog does when a capture is temporarily unreadable.
+fn scan_until_watch_observed<T>(
+    registry: &BgTaskRegistry,
+    task: &Arc<BgTask>,
+    expected: &str,
+    mut observe: impl FnMut() -> Option<T>,
+) -> T {
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        live.scan_task_watch_output(live_task);
-        let mut current = pattern_match_frames(live_frames);
-        if current.len() > seen {
-            return current.pop().unwrap();
+        registry.scan_task_watch_output(task);
+        if let Some(observed) = observe() {
+            return observed;
         }
         if std::time::Instant::now() >= deadline {
             panic!(
-                "replayed watch delivered no match: active={} running={} cursors={:?} frames={}",
-                live.active_watch_count(&live_task.task_id),
-                live_task.is_running(),
-                live.watch_stream_cursors(&live_task.task_id),
-                pattern_match_frames(live_frames).len(),
+                "{}: timed out waiting for {expected}: active={} running={} cursors={:?}",
+                task.task_id,
+                registry.active_watch_count(&task.task_id),
+                task.is_running(),
+                registry.watch_stream_cursors(&task.task_id),
             );
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+fn scan_until_watch_frame(
+    registry: &BgTaskRegistry,
+    task: &Arc<BgTask>,
+    frames: &Mutex<Vec<PushFrame>>,
+    expected: &str,
+    matches: impl Fn(&BashPatternMatchFrame) -> bool,
+) -> BashPatternMatchFrame {
+    scan_until_watch_observed(registry, task, expected, || {
+        pattern_match_frames(frames)
+            .into_iter()
+            .find(|frame| frame.task_id == task.task_id && matches(frame))
+    })
 }
 
 /// A running task with an each-line watch is reloaded by a fresh registry
@@ -986,7 +1012,13 @@ fn each_line_rows_after_restart_preview_or_name_the_output_file() {
         let _reap_replayed = KillTasksOnDrop::new(replayed.clone());
         append_each_line_output(&task.paths.stdout, b"READY 03b92ca085 failed\n");
         let reloaded = replayed.task_for_session(&task.task_id, "session").unwrap();
-        let matched = scan_until_new_match(&replayed, &reloaded, &frames);
+        let matched = scan_until_watch_frame(
+            &replayed,
+            &reloaded,
+            &frames,
+            "the replayed line",
+            |frame| frame.batch.as_ref().is_some_and(|batch| batch.has_matches()),
+        );
         assert_eq!(matched.watch_id, watch, "secrets={secrets}");
         let row = &matched.batch.as_ref().unwrap().lines[0];
         if secrets {
@@ -1060,8 +1092,13 @@ fn each_line_once_warning_stays_armed_through_ack_and_restart() {
             let mut noise = vec![b'x'; super::super::watch_lines::MAX_LINE_BYTES + 1];
             noise.push(b'\n');
             append_each_line_output(&task.paths.stdout, &noise);
-            registry.scan_task_watch_output(&task);
-            let warning = pattern_match_frames(&frames).pop().unwrap();
+            let warning = scan_until_watch_frame(
+                &registry,
+                &task,
+                &frames,
+                "the long-line warning",
+                |frame| frame.watch_id == watch && frame.batch.is_some(),
+            );
             assert_eq!(
                 registry.active_watch_count(&task.task_id),
                 1,
@@ -1118,7 +1155,16 @@ fn each_line_once_warning_stays_armed_through_ack_and_restart() {
             let _reap_live = KillTasksOnDrop::new(live.clone());
             append_each_line_output(&task.paths.stdout, b"READY after warning\n");
             let live_task = live.task_for_session(&task.task_id, "session").unwrap();
-            let matched = scan_until_new_match(&live, &live_task, &live_frames);
+            let matched = scan_until_watch_frame(
+                &live,
+                &live_task,
+                &live_frames,
+                "the line after the warning",
+                |frame| {
+                    frame.watch_id == watch
+                        && frame.batch.as_ref().is_some_and(|batch| batch.has_matches())
+                },
+            );
             assert_eq!(
                 matched.batch.as_ref().unwrap().lines[0].text,
                 "READY after warning"
@@ -1293,8 +1339,9 @@ fn each_line_ack_version_survives_daemon_restart_before_and_after_ack() {
         let (registry, task, frames, watch) = each_line_running_fixture(dir.path());
         let _reap = KillTasksOnDrop::new(registry.clone());
         append_each_line_output(&task.paths.stdout, b"READY a\n");
-        registry.scan_task_watch_output(&task);
-        let first = pattern_match_frames(&frames).pop().unwrap();
+        let first = scan_until_watch_frame(&registry, &task, &frames, "the stdout line", |frame| {
+            frame.watch_id == watch && frame.batch.is_some()
+        });
         let pending_id = first.batch.as_ref().unwrap().pending_id.clone().unwrap();
         if acknowledge_first {
             assert!(registry
@@ -1318,7 +1365,18 @@ fn each_line_ack_version_survives_daemon_restart_before_and_after_ack() {
         }
         let replayed_task = replayed.task_for_session(&task.task_id, "session").unwrap();
         append_each_line_output(&task.paths.stderr, b"READY b\n");
-        let newest = scan_until_new_match(&replayed, &replayed_task, &replay_frames);
+        let newest = scan_until_watch_frame(
+            &replayed,
+            &replayed_task,
+            &replay_frames,
+            "the stderr line",
+            |frame| {
+                frame.watch_id == watch
+                    && frame.batch.as_ref().is_some_and(|batch| {
+                        batch.lines.iter().any(|line| line.stream == "stderr")
+                    })
+            },
+        );
         assert!(
             newest.match_offset > first.match_offset,
             "acknowledged first: {acknowledge_first}"
@@ -1442,6 +1500,7 @@ fn pattern_watch_acked_match_does_not_redeliver_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let storage = dir.path();
     let (registry, db, frames) = registry_with_db_and_frames(storage);
+    let _reap = KillTasksOnDrop::new(registry.clone());
     let task_id = registry
         .spawn(
             SpawnPlan::Unsandboxed,
@@ -1472,14 +1531,9 @@ fn pattern_watch_acked_match_does_not_redeliver_after_restart() {
         .unwrap()
         .write_all(b"READY\n")
         .unwrap();
-    registry.scan_task_watch_output(&task);
-    let delivered = pattern_match_frames(&frames);
-    assert!(
-        delivered
-            .iter()
-            .any(|frame| frame.task_id == task_id && frame.match_text == "READY"),
-        "live path should deliver match: {delivered:?}"
-    );
+    scan_until_watch_frame(&registry, &task, &frames, "the live match", |frame| {
+        frame.match_text == "READY"
+    });
     // Ack via the same lane completions use.
     assert!(registry
         .ack_completions_for_session(Some("session"), std::slice::from_ref(&task_id))

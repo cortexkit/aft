@@ -1,8 +1,11 @@
 use super::*;
+use crate::inspect::diagnostics_category::UNSUPPORTED_DIAGNOSTICS_REASON_CODE;
 
 pub(in super::super) fn language(id: &str) -> String {
     match id {
         "rust" | "rust-analyzer" => "Rust",
+        "json" => "JSON",
+        "plaintext" => "Plain text",
         "typescript" | "typescript-native" => "TypeScript",
         "javascript" => "JavaScript",
         "biome" => "JavaScript/JSON lint",
@@ -26,6 +29,7 @@ pub(in super::super) fn language(id: &str) -> String {
         "zls" => "Zig",
         "tinymist" => "Typst",
         "kotlin-ls" => "Kotlin",
+        "slang-server" => "SystemVerilog",
         "texlab" => "LaTeX",
         "terraform-ls" => "Terraform",
         "" => "Diagnostics",
@@ -59,6 +63,7 @@ enum Cause<'a> {
     Off,
     NoWorkspace(&'a str),
     DidNotFinish,
+    OutsideProject,
 }
 
 fn classify<'a>(kind: &str, code: &str, reason: &'a str) -> Cause<'a> {
@@ -68,6 +73,7 @@ fn classify<'a>(kind: &str, code: &str, reason: &'a str) -> Cause<'a> {
             return Cause::Worker
         }
         ("applicability_pending", _) => return Cause::FindingLanguages,
+        ("uncovered_file", OUTSIDE_PROJECT_REASON_CODE) => return Cause::OutsideProject,
         _ => {}
     }
     if code == "rust_analyzer_capacity_exhausted" || has("rust_analyzer_capacity_exhausted:") {
@@ -146,6 +152,7 @@ struct DiagnosticGapGroup<'a> {
 
 pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {
     let mut groups = BTreeMap::<Cause<'_>, DiagnosticGapGroup<'_>>::new();
+    let mut unsupported = BTreeMap::<&str, BTreeSet<&str>>::new();
     for gap in rows(value, "gaps") {
         let kind = gap["kind"].as_str().unwrap_or_default();
         let source = if kind == "uncovered_file" {
@@ -158,6 +165,13 @@ pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {
             .or_else(|| gap["reason"].as_str())
             .unwrap_or_default();
         let code = source["reason_code"].as_str().unwrap_or_default();
+        if code == UNSUPPORTED_DIAGNOSTICS_REASON_CODE {
+            unsupported
+                .entry(source["language"].as_str().unwrap_or("unknown"))
+                .or_default()
+                .extend(gap["file"].as_str());
+            continue;
+        }
         let cause = classify(kind, code, reason);
         let starting = cause == Cause::Starting;
         let group = groups.entry(cause).or_default();
@@ -173,7 +187,15 @@ pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {
             files.extend(gap["file"].as_str());
         }
     }
-    if groups.is_empty() {
+    let has_unsupported = push_unsupported_languages(
+        unsupported
+            .into_iter()
+            .map(|(language, files)| (language, files.len()))
+            .collect(),
+        "Diagnostics",
+        out,
+    );
+    if groups.is_empty() && !has_unsupported {
         groups
             .entry(Cause::NoAnswer)
             .or_default()
@@ -238,12 +260,9 @@ pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {
                         "language"
                     }
                 ),
-                RETRY_MINUTE.into(),
+                String::new(),
             ),
-            Cause::Limit => (
-                "too many language servers were busy".into(),
-                RETRY_MINUTE.into(),
-            ),
+            Cause::Limit => ("too many language servers were busy".into(), String::new()),
             Cause::Starting => ("the checker is still starting".into(), retry(estimate_ms)),
             Cause::Missing => {
                 let reason = if labels.len() == 1 {
@@ -264,6 +283,7 @@ pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {
                 format!("no project file (such as {marker}) was found for them"),
                 String::new(),
             ),
+            Cause::OutsideProject => (OUTSIDE_PROJECT_REASON.into(), String::new()),
             other => {
                 let mut gap = match other {
                     Cause::Worker => Gap::new(Rank::Diagnostics, "Rust compile errors aren't checked in worker sessions; run cargo check on a build server for them.".into()),
@@ -295,10 +315,22 @@ pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {
             "weren't"
         };
         let punctuation = if files == 0 { ":" } else { ";" };
+        let headline_explanation = if cause == Cause::OutsideProject {
+            let checker = if only_language.is_some() {
+                "checker"
+            } else {
+                "checkers"
+            };
+            format!("; AFT runs the {names} {checker} only inside it")
+        } else {
+            String::new()
+        };
         out.push(Gap {
             rank: Rank::Diagnostics,
             files,
-            headline: format!("{subject} {verb} checked for errors ({reason}).{suffix}"),
+            headline: format!(
+                "{subject} {verb} checked for errors ({reason}{headline_explanation}).{suffix}"
+            ),
             line: format!("{prefix}{punctuation} {reason}.{suffix}"),
         });
     }

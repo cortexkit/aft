@@ -50,10 +50,11 @@ impl TransportKind {
 #[derive(Clone, Debug, Default)]
 pub struct DisplayFileBytes {
     pub requested_path: String,
-    pub before: Vec<u8>,
+    pub before: Option<Vec<u8>>,
     pub after: Option<Vec<u8>>,
     pub remove_file: bool,
     pub move_from: Option<String>,
+    pub unconfirmed: Option<(FileClassification, MutationState)>,
 }
 
 /// Inputs required to render a mutation (or preview) response for hosts.
@@ -319,28 +320,31 @@ pub fn build_display_metadata(
     let mut files = Vec::with_capacity(display_files.len());
     let mut budget = DiffBudget::new(2);
     for file in display_files {
-        let before = String::from_utf8_lossy(&file.before);
-        let after = if file.remove_file {
-            String::new()
+        let (entry_type, patch, additions, deletions) = if file.unconfirmed.is_some() {
+            ("update", Some(String::new()), 0, 0)
         } else {
-            file.after
-                .as_ref()
-                .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
-                .unwrap_or_default()
+            let before = String::from_utf8_lossy(file.before.as_deref().unwrap_or_default());
+            let after = if file.remove_file {
+                String::new()
+            } else {
+                file.after
+                    .as_ref()
+                    .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                    .unwrap_or_default()
+            };
+            let entry_type = if file.move_from.is_some() {
+                "move"
+            } else if file.remove_file {
+                "delete"
+            } else if file.before.is_none() && file.after.is_some() {
+                "add"
+            } else {
+                "update"
+            };
+            let patch = budget.render(&file.requested_path, &before, &after);
+            let (additions, deletions) = line_diff_counts(&before, &after);
+            (entry_type, patch, additions, deletions)
         };
-        let entry_type = if file.move_from.is_some() {
-            "move"
-        } else if file.remove_file
-            || (file.after.as_ref().is_some_and(|a| a.is_empty()) && !file.before.is_empty())
-        {
-            "delete"
-        } else if file.before.is_empty() && file.after.as_ref().is_some_and(|a| !a.is_empty()) {
-            "add"
-        } else {
-            "update"
-        };
-        let patch = budget.render(&file.requested_path, &before, &after);
-        let (additions, deletions) = line_diff_counts(&before, &after);
         let mut entry = json!({
             "filePath": absolutize(project_root, &file.requested_path),
             "relativePath": relativize(project_root, &file.requested_path),
@@ -349,7 +353,10 @@ pub fn build_display_metadata(
             "additions": additions,
             "deletions": deletions,
         });
-        if let Some(src) = &file.move_from {
+        if let Some((classification, mutation_state)) = file.unconfirmed {
+            entry["classification"] = json!(classification.as_str());
+            entry["mutation_state"] = json!(mutation_state.as_str());
+        } else if let Some(src) = &file.move_from {
             entry["movePath"] = json!(src);
             // Spec: MV displays the destination diff and names the source.
             entry["sourcePath"] = json!(src);
@@ -440,8 +447,8 @@ fn adapt_for_transport(mut payload: Value, transport: TransportKind) -> Value {
     payload
 }
 
-/// Build display-file rows from a transaction envelope when callers already hold
-/// baseline/final bytes on each [`FileOutcome`].
+/// Build display rows with the original bytes of paths that existed and the final
+/// bytes from each [`FileOutcome`]. An empty baseline is not a missing path.
 pub fn display_files_from_envelope(
     envelope: &TransactionEnvelope,
     baselines: &[(String, Vec<u8>)],
@@ -452,61 +459,44 @@ pub fn display_files_from_envelope(
         .collect();
 
     let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < envelope.files.len() {
-        let file = &envelope.files[i];
-        match file.role {
-            FileRole::MvDestination => {
-                let source = envelope
-                    .files
-                    .get(i + 1)
-                    .filter(|f| f.role == FileRole::MvSource);
-                let before = baseline_map
-                    .get(file.requested_path.as_str())
-                    .map(|b| b.to_vec())
-                    .unwrap_or_default();
-                out.push(DisplayFileBytes {
-                    requested_path: file.requested_path.clone(),
-                    before,
-                    after: file.final_bytes.clone(),
-                    remove_file: false,
-                    move_from: source.map(|s| s.requested_path.clone()),
-                });
-                if source.is_some() {
-                    i += 2;
-                    continue;
-                }
-            }
-            FileRole::MvSource => {
-                // Source-only row without a preceding destination is unusual;
-                // still emit a delete-style entry so hosts see the path.
-                let before = baseline_map
-                    .get(file.requested_path.as_str())
-                    .map(|b| b.to_vec())
-                    .unwrap_or_default();
-                out.push(DisplayFileBytes {
-                    requested_path: file.requested_path.clone(),
-                    before,
-                    after: None,
-                    remove_file: file.remove_file,
-                    move_from: None,
-                });
-            }
-            FileRole::Primary => {
-                let before = baseline_map
-                    .get(file.requested_path.as_str())
-                    .map(|b| b.to_vec())
-                    .unwrap_or_default();
-                out.push(DisplayFileBytes {
-                    requested_path: file.requested_path.clone(),
-                    before,
-                    after: file.final_bytes.clone(),
-                    remove_file: file.remove_file,
-                    move_from: None,
-                });
-            }
+    // Preview uses the applied classifications for planned changes, but leaves
+    // their mutation state unmutated because it never writes to disk.
+    let displays_change = |file: &FileOutcome| {
+        file.classification.is_applied_star()
+            && (envelope.preview || file.mutation_state == MutationState::Applied)
+    };
+    let mut outcomes = envelope.files.iter().peekable();
+    while let Some(file) = outcomes.next() {
+        if !displays_change(file) {
+            out.push(DisplayFileBytes {
+                requested_path: file.requested_path.clone(),
+                unconfirmed: Some((file.classification, file.mutation_state)),
+                ..Default::default()
+            });
+            continue;
         }
-        i += 1;
+
+        // A destination can be written even if source removal fails. Only
+        // combine the two outcomes into a move row if both changes succeeded.
+        let move_from = if file.role == FileRole::MvDestination
+            && outcomes
+                .peek()
+                .is_some_and(|source| source.role == FileRole::MvSource && displays_change(source))
+        {
+            outcomes.next().map(|source| source.requested_path.clone())
+        } else {
+            None
+        };
+        out.push(DisplayFileBytes {
+            requested_path: file.requested_path.clone(),
+            before: baseline_map
+                .get(file.requested_path.as_str())
+                .map(|b| b.to_vec()),
+            after: file.final_bytes.clone(),
+            remove_file: file.remove_file,
+            move_from,
+            unconfirmed: None,
+        });
     }
     out
 }

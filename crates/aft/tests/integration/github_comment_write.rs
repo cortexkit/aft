@@ -27,6 +27,10 @@ if [ "$1 $2" = "issue comment" ]; then
   exit 0
 fi
 if [ "$1 $2" = "issue view" ]; then
+  if [ -f "$AFT_GITHUB_ISSUE_JSON" ]; then
+    cat "$AFT_GITHUB_ISSUE_JSON"
+    exit 0
+  fi
   printf '%s\n' '{"number":7,"title":"Fixture issue","state":"OPEN","body":"body","url":"https://github.com/owner/repo/issues/7","comments":[{"author":{"login":"aft-bot"},"body":"exact body with stale target","createdAt":"2026-09-10T12:00:00Z","updatedAt":"2026-09-10T12:00:00Z","url":"https://github.com/owner/repo/issues/7#issuecomment-901"}]}'
   exit 0
 fi
@@ -67,6 +71,7 @@ struct Fixture {
     stdin: PathBuf,
     edit_argv: PathBuf,
     edit_stdin: PathBuf,
+    issue_json: PathBuf,
     state: PathBuf,
     home: PathBuf,
     xdg_config: PathBuf,
@@ -123,6 +128,7 @@ impl Fixture {
             stdin: root.path().join("stdin.log"),
             edit_argv: root.path().join("edit-argv.log"),
             edit_stdin: root.path().join("edit-stdin.log"),
+            issue_json: root.path().join("issue.json"),
             state: root.path().join("shim-state"),
             home: root.path().join("home"),
             xdg_config: root.path().join("xdg-config"),
@@ -136,6 +142,10 @@ impl Fixture {
     }
 
     fn spawn(&self, refuse: bool) -> AftProcess {
+        self.spawn_mode(refuse, false)
+    }
+
+    fn spawn_mode(&self, refuse: bool, hashline: bool) -> AftProcess {
         let mut envs = vec![
             ("PATH", self.path.as_os_str()),
             ("HOME", self.home.as_os_str()),
@@ -147,26 +157,51 @@ impl Fixture {
             ("AFT_GITHUB_WRITE_STDIN", self.stdin.as_os_str()),
             ("AFT_GITHUB_EDIT_ARGV", self.edit_argv.as_os_str()),
             ("AFT_GITHUB_EDIT_STDIN", self.edit_stdin.as_os_str()),
+            ("AFT_GITHUB_ISSUE_JSON", self.issue_json.as_os_str()),
         ];
         if refuse {
             envs.push(("AFT_GITHUB_WRITE_REFUSE", std::ffi::OsStr::new("1")));
         }
         let mut aft = AftProcess::spawn_with_env(&envs);
-        let configured = aft.send(
-            &json!({
-                "id": "configure-github-write",
-                "command": "configure",
-                "harness": "runner",
-                "project_root": self.project,
-                "cortexkit_user_config_path": self.user_config,
-            })
-            .to_string(),
-        );
+        let mut configure = json!({
+            "id": "configure-github-write",
+            "command": "configure",
+            "harness": if hashline { "pi" } else { "runner" },
+            "project_root": self.project,
+            "cortexkit_user_config_path": self.user_config,
+        });
+        if hashline {
+            configure["session_id"] = json!("github-write-session");
+            configure["edit_slot_survives"] = json!(true);
+            configure["config"] = json!([{
+                    "tier": "project",
+                    "source": self.project.join(".cortexkit/aft.jsonc"),
+                    "doc": json!({ "edit_mode": "hashline" }).to_string(),
+            }]);
+        }
+        let configured = aft.send(&configure.to_string());
         assert_eq!(
             configured["success"], true,
             "configure failed: {configured:#}"
         );
         aft
+    }
+
+    fn set_issue_comment(&self, id: u64, body: &str) {
+        fs::write(
+            &self.issue_json,
+            json!({
+                "number": 7, "title": "Fixture issue", "state": "OPEN", "body": "issue body",
+                "url": "https://github.com/owner/repo/issues/7",
+                "comments": [{
+                    "author": { "login": "aft-bot" }, "body": body,
+                    "url": format!("https://github.com/owner/repo/issues/7#issuecomment-{id}"),
+                    "createdAt": "2026-09-10T12:00:00Z",
+                }],
+            })
+            .to_string(),
+        )
+        .expect("write live issue fixture");
     }
 }
 
@@ -469,6 +504,15 @@ fn edit_tool_call_patches_the_addressed_comment_when_write_is_on() {
     let mut aft = fixture.spawn(false);
     let before = project_entries(&fixture.project);
 
+    let read = tool_call(
+        &mut aft,
+        "github-standard-read",
+        "read",
+        json!({ "path": COMMENT_ADDRESS }),
+    );
+    assert_eq!(read["success"], true, "{read:#}");
+    assert!(read.get("hashline_tag").is_none(), "{read:#}");
+
     let response = tool_call(
         &mut aft,
         "github-edit-tool-call",
@@ -496,6 +540,304 @@ fn edit_tool_call_patches_the_addressed_comment_when_write_is_on() {
         r#"{"body":"exact body with fresh target"}"#
     );
     assert_eq!(project_entries(&fixture.project), before);
+    assert!(aft.shutdown().success());
+}
+
+const COMMENT_ADDRESS: &str = "issue://owner/repo/7/comments/1";
+const COMMENT_BODY: &str = "untouched\nstale target\nlast";
+
+fn hashline_comment_call(
+    aft: &mut AftProcess,
+    id: &str,
+    name: &str,
+    arguments: serde_json::Value,
+    preview: bool,
+) -> serde_json::Value {
+    aft.send(
+        &json!({
+            "id": id, "command": "tool_call", "session_id": "github-write-session",
+            "edit_slot_survives": true, "name": name, "arguments": arguments, "preview": preview,
+        })
+        .to_string(),
+    )
+}
+
+fn read_comment_tag(aft: &mut AftProcess) -> String {
+    let read = hashline_comment_call(
+        aft,
+        "hashline-comment-read",
+        "read",
+        json!({ "path": COMMENT_ADDRESS }),
+        false,
+    );
+    assert_eq!(read["success"], true, "{read:#}");
+    let tag = read["hashline_tag"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing comment tag: {read:#}"));
+    let text = read["text"].as_str().expect("read text");
+    assert!(
+        text.starts_with(&format!(
+            "[{COMMENT_ADDRESS}#{tag}]\n1:untouched\n2:stale target\n3:last\n"
+        )),
+        "{text:?}"
+    );
+    assert_eq!(read["total_lines"], 3, "{read:#}");
+    tag.to_string()
+}
+
+#[test]
+fn hashline_comment_read_previews_and_edits_through_the_governed_shim() {
+    let fixture = Fixture::new(json!({ "write": true, "read": true }));
+    fixture.set_issue_comment(901, COMMENT_BODY);
+    let local = fixture.project.join("issue:/owner/repo/7/comments/1");
+    fs::create_dir_all(local.parent().unwrap()).unwrap();
+    fs::write(&local, "local decoy").unwrap();
+    let mut aft = fixture.spawn_mode(false, true);
+    let before = project_entries(&fixture.project);
+    let tag = read_comment_tag(&mut aft);
+    let patch = format!("[{COMMENT_ADDRESS}#{tag}]\nPUT 2:\n+fresh target\n[{COMMENT_ADDRESS}#{tag}]\nPUT 3:\n+new last");
+    let args = json!({ "patch": patch });
+
+    let preflight = hashline_comment_call(
+        &mut aft,
+        "comment-preflight",
+        "hashline_preflight",
+        args.clone(),
+        false,
+    );
+    assert_eq!(
+        preflight["affected_paths"],
+        json!([COMMENT_ADDRESS]),
+        "{preflight:#}"
+    );
+    let preview = hashline_comment_call(&mut aft, "comment-preview", "edit", args.clone(), true);
+    assert_eq!(preview["success"], true, "{preview:#}");
+    assert_eq!(preview["preview_diff"], "untouched\nfresh target\nnew last");
+    assert!(!fixture.edit_argv.exists(), "preview reached gh PATCH");
+
+    let response = hashline_comment_call(&mut aft, "comment-apply", "edit", args, false);
+    assert_eq!(response["success"], true, "{response:#}");
+    assert_eq!(
+        response["comment_url"],
+        "https://github.com/owner/repo/issues/7#issuecomment-901"
+    );
+    assert_eq!(
+        fs::read_to_string(&fixture.edit_argv).unwrap(),
+        "api\n--method\nPATCH\nrepos/owner/repo/issues/comments/901\n--input\n-\n"
+    );
+    let sent: serde_json::Value =
+        serde_json::from_slice(&fs::read(&fixture.edit_stdin).unwrap()).unwrap();
+    assert_eq!(sent, json!({"body": "untouched\nfresh target\nnew last"}));
+    assert_eq!(fs::read_to_string(local).unwrap(), "local decoy");
+    assert_eq!(project_entries(&fixture.project), before);
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn hashline_comment_read_refuses_a_range_past_the_body() {
+    let fixture = Fixture::new(json!({ "read": true }));
+    fixture.set_issue_comment(901, COMMENT_BODY);
+    let mut aft = fixture.spawn_mode(false, true);
+    read_comment_tag(&mut aft);
+
+    let response = hashline_comment_call(
+        &mut aft,
+        "comment-past-body",
+        "read",
+        json!({ "path": COMMENT_ADDRESS, "startLine": 4, "endLine": 4 }),
+        false,
+    );
+    assert_eq!(response["success"], false, "{response:#}");
+    assert_eq!(response["code"], "invalid_range", "{response:#}");
+    assert_eq!(
+        response["message"],
+        "invalid_range: startLine 4 is past the end of the file (3 lines); no lines selected. Use a start line between 1 and 3.",
+        "{response:#}"
+    );
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn hashline_comment_no_change_commits_named_register_without_sending_a_patch() {
+    let fixture = Fixture::new(json!({ "write": true, "read": true }));
+    fixture.set_issue_comment(901, "a\n");
+    let mut aft = fixture.spawn_mode(false, true);
+    let read = hashline_comment_call(
+        &mut aft,
+        "comment-register-read",
+        "read",
+        json!({ "path": COMMENT_ADDRESS }),
+        false,
+    );
+    let tag = read["hashline_tag"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing comment tag: {read:#}"));
+    let round_trip =
+        json!({ "patch": format!("[{COMMENT_ADDRESS}#{tag}]\nCUT 1 @clip\nPUT 0 @clip") });
+    let paste = json!({ "patch": format!("[{COMMENT_ADDRESS}#{tag}]\nPUT >1 @clip") });
+
+    let preview = hashline_comment_call(
+        &mut aft,
+        "comment-register-preview",
+        "edit",
+        round_trip.clone(),
+        true,
+    );
+    assert_eq!(preview["success"], true, "{preview:#}");
+    let preview_paste = hashline_comment_call(
+        &mut aft,
+        "comment-register-preview-paste",
+        "edit",
+        json!({ "patch": format!("[{COMMENT_ADDRESS}#{tag}]\nPUT 1 @clip") }),
+        true,
+    );
+    assert_eq!(preview_paste["success"], false, "{preview_paste:#}");
+    assert_eq!(preview_paste["stage"], "register", "{preview_paste:#}");
+
+    let response =
+        hashline_comment_call(&mut aft, "comment-register-save", "edit", round_trip, false);
+    assert_eq!(response["success"], true, "{response:#}");
+    assert!(
+        !fixture.edit_argv.exists(),
+        "unchanged body reached gh PATCH"
+    );
+
+    let response = hashline_comment_call(&mut aft, "comment-register-paste", "edit", paste, false);
+    assert_eq!(response["success"], true, "{response:#}");
+    let sent: serde_json::Value =
+        serde_json::from_slice(&fs::read(&fixture.edit_stdin).unwrap()).unwrap();
+    assert_eq!(sent, json!({"body": "a\na\n"}));
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn hashline_comment_stale_tag_or_changed_ordinal_identity_never_sends_a_patch() {
+    let fixture = Fixture::new(json!({ "write": true, "read": true }));
+    fixture.set_issue_comment(901, COMMENT_BODY);
+    let mut aft = fixture.spawn_mode(false, true);
+    let before = project_entries(&fixture.project);
+    let tag = read_comment_tag(&mut aft);
+    let args = json!({ "patch": format!("[{COMMENT_ADDRESS}#{tag}]\nPUT 2:\n+must not clobber") });
+
+    let preview = hashline_comment_call(
+        &mut aft,
+        "comment-stale-preview",
+        "edit",
+        args.clone(),
+        true,
+    );
+    assert_eq!(preview["success"], true, "{preview:#}");
+    fixture.set_issue_comment(901, "untouched\nupdated elsewhere\nlast");
+    let response =
+        hashline_comment_call(&mut aft, "comment-stale-apply", "edit", args.clone(), false);
+    assert_eq!(response["success"], false, "{response:#}");
+    assert_eq!(response["code"], "hashline_stale_tag", "{response:#}");
+
+    // The ordinal now points at another comment, even though its body matches the read exactly.
+    fixture.set_issue_comment(902, COMMENT_BODY);
+    let response = hashline_comment_call(&mut aft, "comment-reordered", "edit", args, false);
+    assert_eq!(response["success"], false, "{response:#}");
+    assert_eq!(response["code"], "hashline_unknown_tag", "{response:#}");
+    assert!(!fixture.edit_argv.exists(), "a stale edit reached gh PATCH");
+    assert!(!fixture.edit_stdin.exists());
+    assert_eq!(project_entries(&fixture.project), before);
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn hashline_comment_refuses_file_operations_and_unread_lines_before_writing() {
+    let fixture = Fixture::new(json!({ "write": true, "read": true }));
+    fixture.set_issue_comment(901, COMMENT_BODY);
+    let mut aft = fixture.spawn_mode(false, true);
+    let before = project_entries(&fixture.project);
+    let read = hashline_comment_call(
+        &mut aft,
+        "comment-line-2",
+        "read",
+        json!({
+            "path": COMMENT_ADDRESS, "startLine": 2, "endLine": 2,
+        }),
+        false,
+    );
+    assert_eq!(read["success"], true, "{read:#}");
+    assert_eq!(read["lines_read"], 1, "{read:#}");
+    assert_eq!(read["start_line"], 2, "{read:#}");
+    assert!(
+        read["text"]
+            .as_str()
+            .unwrap()
+            .contains("\n2:stale target\n"),
+        "{read:#}"
+    );
+    let tag = read["hashline_tag"].as_str().expect("ranged comment tag");
+
+    for (index, (body, code)) in [
+        ("PUT 1:\n+unseen", "hashline_unseen_line"),
+        ("REM", "invalid_request"),
+        ("MV local.txt", "invalid_request"),
+        (
+            "PUT 2:\n+valid\n[local.txt#ABCD]\nPUT 1:\n+mixed",
+            "invalid_request",
+        ),
+        (
+            "PUT 2:\n+valid\n[issue://7/comments/2#ABCD]\nPUT 1:\n+mixed",
+            "invalid_request",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let response = hashline_comment_call(
+            &mut aft,
+            &format!("comment-invalid-{index}"),
+            "edit",
+            json!({ "patch": format!("[{COMMENT_ADDRESS}#{tag}]\n{body}") }),
+            false,
+        );
+        assert_eq!(response["success"], false, "{response:#}");
+        assert_eq!(response["code"], code, "{response:#}");
+    }
+    assert!(!fixture.edit_argv.exists());
+    assert!(!fixture.edit_stdin.exists());
+    assert_eq!(project_entries(&fixture.project), before);
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn hashline_comment_keeps_github_gates_and_bot_ownership_refusal() {
+    let fixture = Fixture::new(json!({ "write": false, "read": false }));
+    let mut aft = fixture.spawn_mode(false, true);
+    let read = hashline_comment_call(
+        &mut aft,
+        "comment-read-off",
+        "read",
+        json!({ "path": COMMENT_ADDRESS }),
+        false,
+    );
+    assert_eq!(read["success"], false, "{read:#}");
+    assert_eq!(read["code"], "gh_read_disabled", "{read:#}");
+    let args = json!({ "patch": format!("[{COMMENT_ADDRESS}#ABCD]\nPUT 2:\n+refused") });
+    let response = hashline_comment_call(&mut aft, "comment-write-off", "edit", args, false);
+    assert_eq!(response["success"], false, "{response:#}");
+    assert_eq!(response["code"], "github_write_disabled", "{response:#}");
+    assert!(!fixture.edit_argv.exists());
+    assert!(aft.shutdown().success());
+
+    let fixture = Fixture::new(json!({ "write": true, "read": true }));
+    fixture.set_issue_comment(901, COMMENT_BODY);
+    let mut aft = fixture.spawn_mode(true, true);
+    let tag = read_comment_tag(&mut aft);
+    let args = json!({ "patch": format!("[{COMMENT_ADDRESS}#{tag}]\nPUT 2:\n+refused") });
+    let response = hashline_comment_call(&mut aft, "comment-not-ours", "edit", args, false);
+    assert_eq!(response["success"], false, "{response:#}");
+    assert_eq!(response["code"], "gh_shim_refused", "{response:#}");
+    assert!(
+        response["message"]
+            .as_str()
+            .unwrap()
+            .contains("bot cannot edit this comment"),
+        "{response:#}"
+    );
     assert!(aft.shutdown().success());
 }
 

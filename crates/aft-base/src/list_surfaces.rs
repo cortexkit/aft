@@ -238,7 +238,7 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
             ReasonEntry {
                 reason: Reason::Walk,
                 kind: ReasonKind::Bounding,
-                predicate_name: "bounded_walk_search_envelope, fallback_search_envelope, walk_hit_limit, execute_fallback_mode, ExternalFallbackBody, external_fallback_response, external_exact::sweep, walk_truncated",
+                predicate_name: "bounded_walk_search_envelope, fallback_search_envelope, walk_hit_limit, execute_fallback_mode, handle_external_unindexed_fallback, ExternalFallbackBody, external_fallback_response, external_exact::sweep, walk_truncated",
             },
             ReasonEntry {
                 reason: Reason::Depth,
@@ -432,7 +432,7 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
         reasons: &[ReasonEntry {
             reason: Reason::Cap,
             kind: ReasonKind::Selecting,
-            predicate_name: "attach_findings_page, attach_diagnostics_page, generated_details_for, test_only_details_for, uncovered_files_details_for, topk_limiting, write_skipped_files, filter_payload_for_scope, SKIPPED_FILES_LIMIT, attach_complexity_size_skips",
+            predicate_name: "attach_findings_page, attach_diagnostics_page, generated_details_for, test_only_details_for, attach_diagnostic_coverage_page, topk_limiting, write_skipped_files, filter_payload_for_scope, SKIPPED_FILES_LIMIT, attach_complexity_size_skips",
         }],
     },
     SurfaceEntry {
@@ -463,6 +463,12 @@ pub struct ExclusionEntry {
 
 /// Exclusions from the registry-free discovery scan with non-empty written reasons.
 pub static EXCLUSIONS: &[ExclusionEntry] = &[
+    ExclusionEntry {
+        file: "inspect/scoped_diagnostics_sweep.rs",
+        enclosing_item: "sweep_scoped_files_in_pass",
+        location_or_primitive: ".take(SCOPED_SWEEP_FILE_CAP)",
+        reason: "The sweep limits which files it opens, not which results it returns. Unexamined files remain named coverage gaps.",
+    },
     ExclusionEntry {
         file: "commands/inspect.rs",
         enclosing_item: "assert_timeout, walk_with_expired_phase_deadline_reports_real_truncation",
@@ -1584,6 +1590,12 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         enclosing_item: "scan, push",
         location_or_primitive: "bounded unranged text window",
         reason: "retains only the text prefix needed to render the output window; the read response discloses content truncation and reports the exact line count",
+    },
+    ExclusionEntry {
+        file: "commands/read/raw_text.rs",
+        enclosing_item: "take_line",
+        location_or_primitive: "single-line byte budget cut",
+        reason: "cuts the bytes of one selected line that alone exceeds the raw text budget and appends the read's existing size note; no files or result records are removed from a list",
     },
     ExclusionEntry {
         file: "commands/lsp_diagnostics.rs",

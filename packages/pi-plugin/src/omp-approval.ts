@@ -179,6 +179,7 @@ export interface HashlinePatchSection {
 /**
  * The sections of a hashline patch, in patch order: each `[path#TAG]` section
  * header with the `MV` destinations that follow it (grammar: docs/hashline.md).
+ * The last `#` in the header separates the tag from the path.
  * Lines are classified in the engine parser's order (envelope, header,
  * directive, `+` body row), so every path the engine would act on is listed. It
  * extracts targets and does not validate the rest of the grammar, so it may
@@ -198,7 +199,7 @@ export function hashlinePatchSections(patch: string): HashlinePatchSection[] | u
     if (trimmed === "*** Begin Patch" || trimmed === "*** End Patch") continue;
     if (trimmed.length >= 2 && trimmed.startsWith("[") && trimmed.endsWith("]")) {
       const inner = trimmed.slice(1, -1);
-      const hash = inner.indexOf("#");
+      const hash = inner.lastIndexOf("#");
       if (hash <= 0) return undefined;
       sections.push({ path: inner.slice(0, hash), moves: [] });
       continue;

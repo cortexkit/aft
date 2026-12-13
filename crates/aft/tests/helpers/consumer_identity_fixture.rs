@@ -196,14 +196,11 @@ async fn run_aft(fixture: &Path, connection: &Path) {
     let manifest = aft::secret::transport::manifest_latest_for_test(connection)
         .await
         .unwrap();
-    std::fs::write(
-        fixture.join("identity-outcomes.json"),
-        serde_json::to_vec(&json!({
-            "secret":serde_json::from_slice::<Value>(&secret).unwrap(),
-            "manifest":serde_json::from_slice::<Value>(&manifest).unwrap(),
-        }))
-        .unwrap(),
-    )
+    let bytes = serde_json::to_vec(&json!({
+        "secret":serde_json::from_slice::<Value>(&secret).unwrap(),
+        "manifest":serde_json::from_slice::<Value>(&manifest).unwrap(),
+    }))
     .unwrap();
+    super::publish_json_atomic(fixture, "identity-outcomes.json", &bytes);
     serving.await.unwrap();
 }

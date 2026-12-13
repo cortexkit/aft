@@ -184,6 +184,115 @@ fn lsp_inspect_reports_missing_pyright_binary() {
 }
 
 #[test]
+fn lsp_inspect_slang_server_missing_means_systemverilog_was_not_checked() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("top.sv");
+    std::fs::write(&file, "module top; endmodule\n").unwrap();
+    let path = empty_path();
+    let mut aft = AftProcess::spawn_with_env(&[("PATH", path.as_os_str())]);
+    let config = aft.configure(dir.path());
+    assert_eq!(config["success"], true, "{config:#}");
+
+    let lsp =
+        aft.send(&json!({"id":"missing-slang", "command":"lsp_inspect", "file":file}).to_string());
+    assert_eq!(lsp["success"], true, "{lsp:#}");
+    let servers = lsp["matching_servers"].as_array().unwrap();
+    assert_eq!(servers.len(), 1, "{lsp:#}");
+    assert_eq!(servers[0]["id"], "slang-server");
+    assert_eq!(servers[0]["binary_source"], "not_found");
+    assert_eq!(servers[0]["spawn_status"], "binary_not_installed");
+
+    let inspect = aft.send(&json!({"id":"inspect-missing-slang", "command":"inspect", "scope":file, "sections":["diagnostics"]}).to_string());
+    assert_eq!(inspect["success"], true, "{inspect:#}");
+    let text = inspect["text"].as_str().unwrap();
+    assert!(text.contains("SystemVerilog wasn't checked for errors (no SystemVerilog language server is installed)."), "{inspect:#}");
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn lsp_inspect_slang_server_push_diagnostics_reach_inspect_and_edits() {
+    use std::{ffi::OsStr, fs};
+
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("workspace");
+    fs::create_dir_all(root.join(".slang")).unwrap();
+    fs::write(root.join(".slang/server.json"), "{}").unwrap();
+    let file = root.join("top.sv");
+    fs::write(
+        &file,
+        "module top;\n  wire before_edit;\n  assign before_edit = 1;\nendmodule\n",
+    )
+    .unwrap();
+
+    let bin = dir.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let binary = bin.join(format!("slang-server{}", std::env::consts::EXE_SUFFIX));
+    link_cached_path(&fake_server_path(), &binary).unwrap();
+    let methods = dir.path().join("methods.log");
+    let mut aft = AftProcess::spawn_with_env(&[
+        ("PATH", bin.as_os_str()),
+        ("AFT_FAKE_LSP_UNVERSIONED_PUSH", OsStr::new("1")),
+        ("AFT_FAKE_LSP_METHOD_LOG", methods.as_os_str()),
+    ]);
+    let config = aft.configure(&root);
+    assert_eq!(config["success"], true, "{config:#}");
+
+    let inspect = aft.send(&json!({"id":"inspect-slang", "command":"inspect", "scope":file, "sections":["diagnostics"]}).to_string());
+    assert_eq!(inspect["success"], true, "{inspect:#}");
+    assert_eq!(inspect["inspect_terminal"], "fresh", "{inspect:#}");
+    assert_eq!(
+        inspect["summary"]["diagnostics"]["errors"], 1,
+        "{inspect:#}"
+    );
+    assert!(
+        inspect["details"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["message"] == "test diagnostic error"),
+        "{inspect:#}"
+    );
+
+    // Scoped inspect need not leave the document open. Navigation opens it
+    // interactively so the edit exercises didChange rather than didOpen.
+    let definition = aft.send(&json!({"id":"definition-slang", "command":"lsp_goto_definition", "file":file, "line":3, "character":10}).to_string());
+    assert_eq!(definition["success"], true, "{definition:#}");
+    assert_eq!(definition["definitions"][0]["line"], 1, "{definition:#}");
+    let references = aft.send(&json!({"id":"references-slang", "command":"lsp_find_references", "file":file, "line":2, "character":10, "include_declaration":false}).to_string());
+    assert_eq!(references["success"], true, "{references:#}");
+    assert_eq!(references["references"][0]["line"], 3, "{references:#}");
+
+    let edit = aft.send(&json!({"id":"edit-slang", "command":"edit_match", "file":file, "match":"wire before_edit;", "replacement":"wire after_edit;", "diagnostics":true, "wait_ms":2000}).to_string());
+    assert_eq!(edit["success"], true, "{edit:#}");
+    assert_eq!(edit["lsp_complete"], true, "{edit:#}");
+    assert_eq!(
+        edit["lsp_diagnostics"][0]["message"], "test diagnostic after change",
+        "{edit:#}"
+    );
+    assert!(aft.shutdown().success());
+
+    let methods = fs::read_to_string(methods).unwrap();
+    assert!(
+        methods
+            .lines()
+            .any(|method| method == "textDocument/didChange"),
+        "{methods}"
+    );
+    assert!(
+        !methods.lines().any(|method| matches!(
+            method,
+            "textDocument/diagnostic"
+                | "workspace/diagnostic"
+                | "textDocument/formatting"
+                | "textDocument/rangeFormatting"
+                | "textDocument/rangesFormatting"
+                | "textDocument/onTypeFormatting"
+        )),
+        "{methods}"
+    );
+}
+
+#[test]
 fn lsp_inspect_reports_custom_server_ok_with_diagnostics() {
     let dir = tempdir().unwrap();
     let root = dir.path().join("workspace");

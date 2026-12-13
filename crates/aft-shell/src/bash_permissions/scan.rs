@@ -13,7 +13,7 @@ use super::{arity, PermissionAsk, PermissionKind};
 mod operands;
 use operands::{copy_path, copy_tar_reader, file_operands, symbolic_link_path};
 
-const FILE_COMMANDS: &[&str] = &[
+pub(super) const FILE_COMMANDS: &[&str] = &[
     "rm", "cp", "mv", "mkdir", "touch", "chmod", "chown", "chgrp", "cat", "cd", "source", ".",
     "install", "rmdir", "unlink", "shred", "truncate", "mkfifo",
 ];
@@ -23,6 +23,10 @@ const LINK_MAKERS: &[&str] = &["ln", "link"];
 const CWD_COMMANDS: &[&str] = &["cd", "pushd", "popd"];
 pub const UNKNOWN_CWD_PERMISSION_REASON: &str =
     "Working directory is unknown; approve this exact command.";
+/// Native file commands whose path arguments are only read. A command that
+/// can modify, move or delete its arguments never gets a read exemption.
+#[cfg(any(windows, test, feature = "test-support"))]
+pub(super) const READ_ONLY_FILE_COMMANDS: &[&str] = &["cat"];
 
 /// Decides whether reading one resolved out-of-root path needs no
 /// external-directory ask. The hoisted bash tool passes the background-task
@@ -30,7 +34,7 @@ pub const UNKNOWN_CWD_PERMISSION_REASON: &str =
 /// its own task output files (which live under the AFT storage root, outside
 /// every project) without a prompt whose "always allow" could never match the
 /// next task's freshly named directory.
-type ReadExemption<'a> = &'a dyn Fn(&Path) -> bool;
+pub(super) type ReadExemption<'a> = &'a dyn Fn(&Path) -> bool;
 
 #[derive(Debug, Clone)]
 struct Part {
@@ -80,8 +84,8 @@ pub fn scan_with_cwd(
 /// path must equal a registered artifact of a task owned by this session.
 /// There is no `bash-tasks` prefix rule, so other sessions' artifacts and
 /// unregistered files next to an artifact still ask. The exemption covers
-/// only read-only uses (`cat` arguments and `<` input redirects); every other
-/// out-of-root path in the command still produces its own ask.
+/// only read-only uses, such as Bash's `cat` arguments and `<` input redirects
+/// or PowerShell's modeled read operands. Writes still produce their own asks.
 pub fn scan_with_cwd_for_session(
     command: &str,
     ctx: &dyn PermissionScanHost,
@@ -117,7 +121,8 @@ pub fn scan_with_cwd_for_session_and_launch_env(
     let Some(project_root) = ctx.config().project_root.clone() else {
         return Vec::new();
     };
-    if !safe_locale {
+    let syntax = launch_shell_syntax();
+    if !safe_locale && matches!(syntax, Some(LaunchSyntax::Posix(_))) {
         return vec![parse_failed_ask(true)];
     }
     let registry = ctx.bash_background();
@@ -127,16 +132,24 @@ pub fn scan_with_cwd_for_session_and_launch_env(
         &project_root,
         cwd,
         Some(&owned_artifact),
-        launch_shell_syntax(),
+        syntax,
         ExecutableNames::HOST,
         launch_names,
         may_use_cdpath || inherited_cdpath(launch_names),
     )
 }
 
-/// The grammar of the shell that runs a bash tool command, or `None` when
-/// that shell is not one the Bash rules describe.
-fn launch_shell_syntax() -> Option<ShellSyntax> {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum LaunchSyntax {
+    Posix(ShellSyntax),
+    #[cfg(any(windows, test, feature = "test-support"))]
+    PowerShell {
+        legacy: bool,
+    },
+}
+
+/// The grammar of the shell that runs a bash tool command, if supported.
+fn launch_shell_syntax() -> Option<LaunchSyntax> {
     #[cfg(windows)]
     {
         windows_launch_syntax(&crate::windows_shell::bash_tool_candidates(
@@ -145,24 +158,28 @@ fn launch_shell_syntax() -> Option<ShellSyntax> {
     }
     #[cfg(not(windows))]
     {
-        Some(default_shell_syntax())
+        Some(LaunchSyntax::Posix(default_shell_syntax()))
     }
 }
 
 /// The grammar of the preferred Windows shell. The command can only launch
-/// in that shell. PowerShell and cmd don't use Bash grammar, and ksh and zsh
-/// read some words differently, so only bash, sh and dash get these rules.
-#[cfg(any(windows, test))]
+/// in that shell. Use the PowerShell reader for pwsh and Windows PowerShell;
+/// cmd and unsupported POSIX variants do not share either scanner's grammar.
+#[cfg(any(windows, test, feature = "test-support"))]
 pub(super) fn windows_launch_syntax(
     candidates: &[crate::windows_shell::WindowsShell],
-) -> Option<ShellSyntax> {
-    let crate::windows_shell::WindowsShell::Posix(path) = candidates.first()? else {
-        return None;
+) -> Option<LaunchSyntax> {
+    use crate::windows_shell::WindowsShell;
+    let path = match candidates.first()? {
+        WindowsShell::Pwsh => return Some(LaunchSyntax::PowerShell { legacy: false }),
+        WindowsShell::Powershell => return Some(LaunchSyntax::PowerShell { legacy: true }),
+        WindowsShell::Cmd => return None,
+        WindowsShell::Posix(path) => path,
     };
     let name = path.file_name()?.to_str()?;
     match program_name(name, ExecutableNames::WINDOWS).as_ref() {
-        "bash" => Some(ShellSyntax::Bash),
-        "sh" | "dash" => Some(ShellSyntax::Posix),
+        "bash" => Some(LaunchSyntax::Posix(ShellSyntax::Bash)),
+        "sh" | "dash" => Some(LaunchSyntax::Posix(ShellSyntax::Posix)),
         _ => None,
     }
 }
@@ -177,13 +194,24 @@ pub(super) fn scan_in_launch_shell(
     project_root: &Path,
     cwd: &Path,
     read_exemption: Option<ReadExemption<'_>>,
-    syntax: Option<ShellSyntax>,
+    syntax: Option<LaunchSyntax>,
     names: ExecutableNames,
     launch_names: Option<&HashSet<String>>,
     cdpath: bool,
 ) -> Vec<PermissionAsk> {
-    let Some(syntax) = syntax else {
-        return vec![parse_failed_ask(true)];
+    let syntax = match syntax {
+        None => return vec![parse_failed_ask(true)],
+        Some(LaunchSyntax::Posix(syntax)) => syntax,
+        #[cfg(any(windows, test, feature = "test-support"))]
+        Some(LaunchSyntax::PowerShell { legacy }) => {
+            return super::powershell::policy::permission_asks(
+                command,
+                project_root,
+                cwd,
+                legacy,
+                read_exemption,
+            );
+        }
     };
     scan_with_cdpath(
         command,
@@ -194,6 +222,23 @@ pub(super) fn scan_in_launch_shell(
         names,
         launch_names,
         cdpath,
+    )
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn scan_as_powershell_for_test(
+    command: &str,
+    project_root: &Path,
+) -> Vec<PermissionAsk> {
+    scan_in_launch_shell(
+        command,
+        project_root,
+        project_root,
+        None,
+        windows_launch_syntax(&[crate::windows_shell::WindowsShell::Pwsh]),
+        ExecutableNames::WINDOWS,
+        None,
+        false,
     )
 }
 
@@ -1332,7 +1377,7 @@ fn scan_at_depth(
 /// The fail-closed ask: one bash ask for `*`. `unreadable` marks a command
 /// the scanner could not parse; a parsed command with no command word (a
 /// bare redirect or assignment) gets the same ask without the mark.
-fn parse_failed_ask(unreadable: bool) -> PermissionAsk {
+pub(super) fn parse_failed_ask(unreadable: bool) -> PermissionAsk {
     PermissionAsk {
         kind: PermissionKind::Bash,
         patterns: vec!["*".to_string()],
@@ -3877,7 +3922,7 @@ fn redirect_operation(input_only: bool) -> AccessOperation {
     }
 }
 
-fn push_external_path(
+pub(super) fn push_external_path(
     asks: &mut Vec<PermissionAsk>,
     seen: &mut HashSet<String>,
     project_root: &Path,
@@ -3936,7 +3981,11 @@ fn within(path: &Path, root: &Path) -> bool {
     }
 }
 
-fn push_ask(asks: &mut Vec<PermissionAsk>, seen: &mut HashSet<String>, ask: PermissionAsk) {
+pub(super) fn push_ask(
+    asks: &mut Vec<PermissionAsk>,
+    seen: &mut HashSet<String>,
+    ask: PermissionAsk,
+) {
     let key = format!("{:?}:{:?}:{:?}", ask.kind, ask.patterns, ask.always);
     if seen.insert(key) {
         asks.push(ask);

@@ -56,6 +56,31 @@ fn impact(
 }
 
 #[test]
+fn callgraph_formats_same_family_coverage_gap_only_for_readable_members() {
+    use crate::protocol::Response;
+    use serde_json::json;
+
+    let (_temp, view) = fixture(&[
+        ("lib.c", "int target(void) { return 1; }\n"),
+        ("bridge.m", "int bridge(void) { return 2; }\n"),
+    ]);
+    let baseline = json!({"file":"lib.c","symbol":"target","callers":[],"total_callers":0});
+    let mut redacted = Response::success("cg", baseline.clone());
+    coverage::disclose(&mut redacted, &view, &[Path::new("lib.c")], |_| false);
+    assert_eq!(redacted.data, baseline);
+
+    let mut admitted = Response::success("cg", baseline);
+    coverage::disclose(&mut admitted, &view, &[Path::new("lib.c")], |path| {
+        path == "bridge.m"
+    });
+    let rendered = crate::subc_format::format_callgraph("callers", &admitted.data, false);
+    assert_eq!(
+        rendered.lines().next(),
+        Some("AFT doesn't extract calls from Objective-C files, so their callers are unknown, not zero.")
+    );
+}
+
+#[test]
 fn callgraph_formatter_shows_a_count_without_denied_paths() {
     use crate::protocol::Response;
     use crate::subc_format::{format_response_with_context, FormatContext};

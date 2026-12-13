@@ -70,6 +70,7 @@ import {
   unmarkTaskWaiting,
 } from "../bg-notifications.js";
 import { remoteRunsOffered, resolveBashConfig, toolEnabled } from "../config.js";
+import { isNestedToolCall } from "../nested-calls.js";
 import { isPiWorkerSession } from "../session-kind.js";
 import { clearSyncWatchAbort, isSyncWatchAborted } from "../sync-watch-abort.js";
 import type { PluginContext } from "../types.js";
@@ -87,6 +88,12 @@ import {
   withOutsidePermissionOperation,
 } from "./_shared.js";
 import { asString, collapsibleResult, type RenderResultOptionsLike } from "./render-helpers.js";
+import {
+  BASH_OUTPUT_SCHEMA,
+  bashFinishedContent,
+  bashStartedContent,
+  withStructuredContent,
+} from "./structured-results.js";
 
 /** Only the UI preview is bounded; the final response still carries the complete output. */
 export function appendBashStreamTail(previous: string, chunk: string): string {
@@ -599,6 +606,47 @@ function piPowerShellAskText(command: string): string {
   return `PowerShell commands are conservatively approved one at a time because AFT's POSIX shell scanner cannot safely interpret PowerShell syntax.\n\nExact command:\n${command}`;
 }
 
+/**
+ * Wait for a script's bash task to finish after AFT handed it back still
+ * running, then return its terminal status with the structured output. The
+ * wait marks the task as consumed so its completion is not also announced to
+ * the model. Returns `undefined` when the call is cancelled first; the task
+ * then stays an ordinary background task.
+ */
+async function waitForNestedBash(
+  ctx: PluginContext,
+  bridge: AftProjectTransport,
+  extCtx: ExtensionContext,
+  taskId: string,
+  signal: AbortSignal | undefined,
+): Promise<Record<string, unknown> | undefined> {
+  const sessionID = resolveSessionId(extCtx);
+  markTaskWaiting(sessionID, taskId);
+  const startedAt = watchClock.now();
+  try {
+    for (;;) {
+      if (signal?.aborted) {
+        unmarkTaskWaiting(sessionID, taskId);
+        return undefined;
+      }
+      const status = await callBashBridge(
+        bridge,
+        "bash_status",
+        { task_id: taskId, structured_output: true },
+        extCtx,
+      );
+      if (isTerminalStatus(status.status)) {
+        await markBgCompletionDelivered({ ctx, directory: extCtx.cwd, sessionID }, taskId);
+        return status;
+      }
+      await watchClock.sleep(watchPollDelayMs(Math.round(watchClock.now() - startedAt)), signal);
+    }
+  } catch (error) {
+    unmarkTaskWaiting(sessionID, taskId);
+    throw error;
+  }
+}
+
 async function callBashWithPermissionLoop(
   bridge: AftProjectTransport,
   params: Record<string, unknown>,
@@ -761,7 +809,8 @@ export function registerBashTool(
         isPowerShell,
       );
     },
-    async execute(_toolCallId, params: Static<typeof BashParams>, signal, onUpdate, extCtx) {
+    outputSchema: BASH_OUTPUT_SCHEMA,
+    async execute(toolCallId, params: Static<typeof BashParams>, signal, onUpdate, extCtx) {
       if (params.escape_sandbox !== undefined && !escapeOffered()) {
         throw new Error(ESCAPE_SANDBOX_UNAVAILABLE);
       }
@@ -826,7 +875,13 @@ export function registerBashTool(
         );
       }
       const blockToCompletion = backgroundDisabled || requestedWait || workerForcedForeground;
-      const effectiveBackground = !blockToCompletion && (rawRequestedBackground || requestedPty);
+      // A script's bash call (a code-mode script, say) expects a finished
+      // result with an exit code, so it runs to completion unless the script
+      // explicitly asked for a background task.
+      const nested = isNestedToolCall(toolCallId);
+      const nestedForeground = nested && !rawRequestedBackground && !requestedPty;
+      const runToCompletion = blockToCompletion || nestedForeground;
+      const effectiveBackground = !runToCompletion && (rawRequestedBackground || requestedPty);
       const isWorker = isPiWorkerSession(extCtx);
       // AFT hands every blocking call back at bash.worker_wait_max_ms with
       // the command still running. The bridge's reply timeout must allow
@@ -878,8 +933,11 @@ export function registerBashTool(
                 pty_rows: ptyRows,
                 pty_cols: ptyCols,
                 foreground_orchestrate: true,
-                block_to_completion: blockToCompletion,
+                block_to_completion: runToCompletion,
                 wait: requestedWait,
+                // The finished reply also carries the combined output for
+                // the structured result (see structured-results.ts).
+                structured_output: true,
                 sandbox: params.sandbox,
                 escape_sandbox: params.escape_sandbox,
                 ...(isPowerShell ? { shell: "powershell" } : {}),
@@ -890,7 +948,7 @@ export function registerBashTool(
               extCtx,
               {
                 transportTimeoutMs: orchestratedTransportTimeoutMs(
-                  blockToCompletion,
+                  runToCompletion,
                   requestedWait,
                   timeout,
                   foregroundWaitMs,
@@ -1002,15 +1060,33 @@ export function registerBashTool(
 
       const taskId = response.task_id as string | undefined;
       if (isLiveBackgroundTaskReply(response)) {
+        // A script's call that reached AFT's blocking-wait limit (or a remote
+        // hand-back) is still waited out here, so the script gets the result.
+        const finished = nestedForeground
+          ? await waitForNestedBash(ctx, bridge, extCtx, response.task_id, signal)
+          : undefined;
+        if (finished) {
+          return withStructuredContent(
+            bashResult(String(finished.output_preview ?? ""), {
+              exit_code: finished.exit_code as number | undefined,
+              duration_ms: finished.duration_ms as number | undefined,
+              task_id: response.task_id,
+            }),
+            bashFinishedContent(finished),
+          );
+        }
         trackBgTask(resolveSessionId(extCtx), response.task_id);
         // The Rust engine words this hand-off text for the caller's role
         // (worker_session, which callBridge adds to every request). It cannot
         // assume the host has bash_watch, so a worker is told here how to
         // wait on the task it now holds.
         const handOff = (response.output as string | undefined) ?? "";
-        return bashResult(
-          isWorker ? handOff + workerBackgroundTaskNote(response.task_id, "task_id") : handOff,
-          { task_id: response.task_id },
+        return withStructuredContent(
+          bashResult(
+            isWorker ? handOff + workerBackgroundTaskNote(response.task_id, "task_id") : handOff,
+            { task_id: response.task_id },
+          ),
+          bashStartedContent(response.task_id),
         );
       }
 
@@ -1024,11 +1100,14 @@ export function registerBashTool(
       };
 
       const output = (response.output as string | undefined) ?? "";
-      return bashResult(
-        usedHostFallback || isPowerShell
-          ? output
-          : withBashHints(output, bridgeCommand, aftSearchRegistered, extCtx.cwd, workdir),
-        details,
+      return withStructuredContent(
+        bashResult(
+          usedHostFallback || isPowerShell
+            ? output
+            : withBashHints(output, bridgeCommand, aftSearchRegistered, extCtx.cwd, workdir),
+          details,
+        ),
+        bashFinishedContent(response),
       );
     },
     renderCall(args, theme, context) {

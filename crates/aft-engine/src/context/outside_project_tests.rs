@@ -439,6 +439,64 @@ fn outside_project_still_checks_known_writes_on_an_unreadable_shell_line() {
     }));
 }
 
+#[test]
+fn outside_project_distinguishes_powershell_reads_and_writes() {
+    use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
+    use crate::bash_permissions::PermissionKind;
+
+    let f = Fixture::new();
+    let _temp = access_policy::temp::override_roots_for_test(Vec::new());
+    let _route = access_policy::ask_route_guard(Some(consent()));
+    let root = f.target.with_file_name("project");
+    let target = f.target.canonicalize().unwrap();
+    let db = crate::db::open(&f.ctx.storage_dir().join("aft.db")).unwrap();
+    let key = ScopeKey {
+        owner: "test-owner".into(),
+        scope_ref: "head".into(),
+        epoch: 1,
+    };
+    access_grants::register_scope(&db, &key, None, &f.ctx.config()).unwrap();
+    access_grants::insert(
+        &db,
+        &key,
+        &AccessGrant {
+            path: target.clone(),
+            kind: GrantKind::File,
+            operation: AccessOperation::Read,
+        },
+    )
+    .unwrap();
+    f.ctx.set_db(Arc::new(Mutex::new(db)));
+    let _scope = access_policy::scope_guard(Some(key));
+
+    for setting in [OutsideProject::Refuse, OutsideProject::Allow] {
+        f.set(setting);
+        for (command, operation) in [
+            ("Get-Content ../outside.txt", AccessOperation::Read),
+            ("Set-Content ../outside.txt fixture", AccessOperation::Write),
+        ] {
+            let mut asks = aft_shell::test_bridge::scan_as_powershell(command, &root);
+            let targets: Vec<_> = asks.iter().flat_map(|ask| &ask.targets).collect();
+            assert_eq!(targets.len(), 1, "{command}: {asks:?}");
+            assert_eq!(targets[0].path, target, "{command}");
+            assert_eq!(targets[0].operation, operation, "{command}");
+
+            let result = f.ctx.filter_bash_outside_asks("outside", &mut asks, true);
+            if setting == OutsideProject::Refuse && operation == AccessOperation::Write {
+                assert_eq!(result.unwrap_err().data["code"], "path_outside_root");
+            } else {
+                result.unwrap();
+                let [ask] = asks.as_slice() else {
+                    panic!("expected only a command ask for {command} under {setting:?}: {asks:?}");
+                };
+                assert_eq!(ask.kind, PermissionKind::Bash);
+                assert!(!ask.unreadable);
+                assert_eq!(ask.patterns[0], command);
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn outside_project_keeps_copy_budget_asks_under_every_setting() {
