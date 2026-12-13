@@ -275,14 +275,12 @@ pub(super) fn long_running_frame_with_session(
     session_id: &str,
     elapsed_ms: u64,
 ) -> PushFrame {
-    PushFrame::BashLongRunning(BashLongRunningFrame {
-        launching_identity: None,
-        frame_type: "bash_long_running",
-        task_id: task_id.to_string(),
-        session_id: session_id.to_string(),
-        command: format!("sleep {elapsed_ms}"),
+    PushFrame::BashLongRunning(BashLongRunningFrame::new(
+        task_id,
+        session_id,
+        format!("sleep {elapsed_ms}"),
         elapsed_ms,
-    })
+    ))
 }
 
 pub(super) fn pattern_match_frame(session_id: &str) -> PushFrame {
