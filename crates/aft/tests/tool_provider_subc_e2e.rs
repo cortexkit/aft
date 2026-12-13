@@ -390,7 +390,7 @@ async fn wait_for_json_result(path: &Path, home: &Path, context: &str) -> Value 
             Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
                 Ok(value) => return value,
                 Err(error) => {
-                    last_error = Some(format!(
+                    last_error.replace(format!(
                         "parse {} ({} bytes): {error}",
                         path.display(),
                         bytes.len()
@@ -398,7 +398,7 @@ async fn wait_for_json_result(path: &Path, home: &Path, context: &str) -> Value 
                 }
             },
             Err(error) => {
-                last_error = Some(format!("read {}: {error}", path.display()));
+                last_error.replace(format!("read {}: {error}", path.display()));
             }
         }
         assert!(
