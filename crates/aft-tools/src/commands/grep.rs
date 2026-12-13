@@ -378,7 +378,7 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             && result.index_read_gaps.is_empty(),
         "no_files_matched_scope": !scope_has_files,
         "skipped_foreign_mounts": result.skipped_foreign_mounts,
-        "matches": output.page.iter().map(|m| match_to_json(m)).collect::<Vec<_>>(),
+        "matches": output.matches_json(),
         "rendered_matches": output.rendered,
         "offset": offset,
         "output_byte_capped": output.rendered < output.page.len(),
@@ -912,6 +912,7 @@ pub(crate) struct GrepPageOutput<'a> {
     pub text: String,
     /// The page's rows in display order, before the byte budget applied.
     pub page: Vec<&'a GrepMatch>,
+    row_texts: RowTexts,
     /// Rows of `page` that fit the byte budget and were printed.
     pub rendered: usize,
     pub lines_truncated: usize,
@@ -923,6 +924,26 @@ pub(crate) struct GrepPageOutput<'a> {
     /// Matching lines counted, not printed, and the files holding them.
     pub counted_matches: usize,
     pub counted_files: Vec<(String, usize, ContentKind)>,
+}
+
+impl GrepPageOutput<'_> {
+    fn matches_json(&self) -> Vec<serde_json::Value> {
+        self.page
+            .iter()
+            .map(|m| {
+                let mut row = match_to_json(m);
+                if line_text_was_cut(&m.line_text) {
+                    row["line_truncated"] = serde_json::Value::Bool(true);
+                    let text = self.row_texts.text(m);
+                    // The renderer uses the original prefix when no window is available.
+                    if text != m.line_text {
+                        row["line_window"] = serde_json::Value::from(text);
+                    }
+                }
+                row
+            })
+            .collect()
+    }
 }
 
 /// Lay out one page of a grep result: decide which files print their lines
@@ -1114,6 +1135,7 @@ pub(crate) fn grep_page_output<'a>(
     GrepPageOutput {
         text: sections.join("\n\n"),
         page,
+        row_texts: texts,
         rendered,
         lines_truncated,
         next_offset,

@@ -51,6 +51,7 @@ const GrepMatch = Type.Object({
   line: Type.Number(),
   column: Type.Number(),
   line_text: Type.String(),
+  line_window: Type.Optional(Type.String()),
   match_text: Type.String(),
   line_truncated: Type.Optional(Type.Boolean()),
   match_truncated: Type.Optional(Type.Boolean()),
@@ -64,8 +65,13 @@ export const GREP_OUTPUT_SCHEMA = Type.Object({
   files_with_matches: Type.Optional(Type.Number()),
   complete: Type.Optional(Type.Boolean()),
   truncated: Type.Optional(Type.Boolean()),
-  lines_truncated: Type.Optional(Type.Boolean()),
+  lines_truncated: Type.Optional(Type.Number()),
   output_byte_capped: Type.Optional(Type.Boolean()),
+  no_files_matched_scope: Type.Optional(Type.Boolean()),
+  counted_matches: Type.Optional(Type.Number()),
+  counted_files: Type.Optional(
+    Type.Array(Type.Object({ file: Type.String(), lines: Type.Number(), kind: Type.String() })),
+  ),
 });
 
 const NullableNumber = Type.Union([Type.Number(), Type.Null()]);
@@ -138,8 +144,21 @@ function pickWithList(response: Record<string, unknown>, schema: TObject, list: 
   return picked;
 }
 
-/** `grep`'s reply fields for a script: the full match rows, paging and completeness. */
+/** `grep`'s reply fields for a script: the match rows covered by the cursor and their metadata. */
 export function grepStructuredContent(response: Record<string, unknown>): Record<string, unknown> {
+  const { matches, output_byte_capped, rendered_matches } = response;
+  if (
+    output_byte_capped === true &&
+    Array.isArray(matches) &&
+    typeof rendered_matches === "number" &&
+    Number.isInteger(rendered_matches) &&
+    rendered_matches >= 0 &&
+    rendered_matches <= matches.length
+  ) {
+    // The backend sends candidate rows, but advances the cursor by the rendered prefix.
+    const page = { ...response, matches: matches.slice(0, rendered_matches) };
+    return pickWithList(page, GREP_OUTPUT_SCHEMA, "matches");
+  }
   return pickWithList(response, GREP_OUTPUT_SCHEMA, "matches");
 }
 
