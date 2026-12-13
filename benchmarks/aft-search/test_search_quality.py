@@ -346,7 +346,7 @@ class ApprovedSplitLossTests(unittest.TestCase):
     DIFF_PATHS = ["crates/aft/src/commands/semantic_search.rs"]
 
     def documents(
-        self, split_rank: int, prose_rank: int = 4, *,
+        self, split_rank: int, prose_rank: int = 4, *, joined: bool = False,
         query: str = "what does the subc module wait for before exiting after shutdown",
     ) -> tuple[dict, dict]:
         manifest, _, score = synthetic_documents()
@@ -356,19 +356,24 @@ class ApprovedSplitLossTests(unittest.TestCase):
         manifest["rows"].append(dict(manifest["rows"][0], episode_id=self.EPISODE,
                                      query=query, pattern=pattern, opened_file=self.ANSWER, **shape))
         prose_request = dict(score["rows"][0]["request"], query=query)
-        split_request = dict(prose_request, pattern=pattern)
+        if joined:
+            pattern_request = dict(prose_request, query=f"{query} {pattern}")
+        else:
+            pattern_request = dict(prose_request, pattern=pattern)
         split_paths = [f"other/{i}.rs" for i in range(split_rank - 1)] + [self.ANSWER]
         prose_paths = [f"other/{i}.rs" for i in range(prose_rank - 1)] + [self.ANSWER]
         score["rows"].append(dict(
-            score["rows"][0], episode_id=self.EPISODE, input_form="split", **shape,
-            request=split_request, requests=[split_request], ranked_paths=split_paths,
+            score["rows"][0], episode_id=self.EPISODE, input_form="joined" if joined else "split", **shape,
+            request=pattern_request, requests=[pattern_request], ranked_paths=split_paths,
             retrieval_depth=len(split_paths), metrics=row_metrics(split_paths, self.ANSWER),
             prose_only={"requests": [prose_request], "ranked_paths": prose_paths,
                         "metrics": row_metrics(prose_paths, self.ANSWER)},
             # The predicate must use measured metrics, not this reported delta.
             paired_mrr_delta=0.0,
         ))
-        score["capability"].update(pattern_declared=True, pattern_probe="invalid_pattern")
+        score["capability"].update(
+            pattern_declared=not joined, pattern_probe="ignored_pattern" if joined else "invalid_pattern",
+        )
         return manifest, score
 
     def gate(self, manifest: dict, score: dict):
@@ -419,14 +424,20 @@ class ApprovedSplitLossTests(unittest.TestCase):
                 self.assertEqual(result.reasons, (f"approved_split_loss_shape_mismatch:{self.EPISODE}:manifest.{field}",))
 
     def test_rerecorded_query_cannot_reuse_the_approved_floor(self) -> None:
-        result = self.gate(*self.documents(7, query="what pending work does the subc module drain before shutdown"))
-        self.assertEqual(result.exit_code, 2)
-        self.assertEqual(result.reasons, (f"approved_split_loss_shape_mismatch:{self.EPISODE}:manifest.query",))
+        query = "what pending work does the subc module drain before shutdown"
+        for joined in (False, True):
+            with self.subTest(joined=joined):
+                result = self.gate(*self.documents(7, joined=joined, query=query))
+                self.assertEqual(result.exit_code, 2)
+                self.assertEqual(result.reasons, (f"approved_split_loss_shape_mismatch:{self.EPISODE}:manifest.query",))
 
-    def test_approved_row_cannot_be_skipped_as_joined(self) -> None:
-        manifest, score = self.documents(7)
-        score["capability"].update(pattern_declared=False, pattern_probe="ignored_pattern")
-        score["rows"][-1]["input_form"] = "joined"
+    def test_approved_row_is_not_judged_as_split_when_engine_ignores_pattern(self) -> None:
+        result = self.gate(*self.documents(8, joined=True))
+        self.assertEqual((result.exit_code, result.reasons), (0, ()))
+
+    def test_approved_row_cannot_be_skipped_as_joined_without_ignored_pattern_probe(self) -> None:
+        manifest, score = self.documents(7, joined=True)
+        del score["capability"]["pattern_probe"]
         result = self.gate(manifest, score)
         self.assertEqual(result.exit_code, 2)
         self.assertEqual(result.reasons, (f"approved_split_loss_shape_mismatch:{self.EPISODE}:score.input_form",))

@@ -1627,6 +1627,8 @@ def validate_approved_split_losses(manifest: Mapping[str, Any], score: Mapping[s
     full_manifest = manifest.get("schema") == "aft-search-real-query-manifest-v1"
     manifest_rows = {row.get("episode_id"): row for row in manifest.get("rows", [])}
     score_rows = {row.get("episode_id"): row for row in score.get("rows", [])}
+    not_applicable = split_rows_not_applicable(score)
+    skipped = set(not_applicable["rows"]) if not_applicable else set()
     for episode_id, approval in APPROVED_SPLIT_LOSSES.items():
         # A synthetic fixture may cover a subset; the full manifest may not
         # drop an approved row without a corresponding policy review.
@@ -1642,7 +1644,8 @@ def validate_approved_split_losses(manifest: Mapping[str, Any], score: Mapping[s
         for field in ("pinned_shape", "split_kind", "answer_kind"):
             if measured.get(field) != expected[field]:
                 raise InputFault(f"approved_split_loss_shape_mismatch:{episode_id}:score.{field}")
-        if measured.get("input_form") != "split":
+        form = measured.get("input_form")
+        if form != "split" and not (form == "joined" and episode_id in skipped):
             raise InputFault(f"approved_split_loss_shape_mismatch:{episode_id}:score.input_form")
 
 
