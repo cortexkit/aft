@@ -88,11 +88,7 @@ async fn unknown_digest_field_reserves_again_and_rechecks_the_send_gate() {
     });
 
     let answer = fixture.post(true, "digest-downgrade").await;
-    assert_eq!(
-        answer.data["result"]["status"], "completed",
-        "{:?}",
-        answer.data
-    );
+    assert_eq!(answer.data["status"], "completed", "{:?}", answer.data);
     let reservations = reservations.lock().unwrap();
     assert_eq!(reservations.len(), 2);
     assert_eq!(
