@@ -30,6 +30,8 @@ struct SavedRoot {
     hops: BTreeSet<OsString>,
     routed: BTreeSet<OsString>,
     capped: bool,
+    #[serde(default)]
+    git: Option<GitBaseline>,
 }
 
 pub(super) fn new_archive(dir: &PinnedDir) -> io::Result<File> {
@@ -162,6 +164,7 @@ impl SavedRoot {
             hops: encode_paths(&scan.hops),
             routed: encode_paths(&scan.routed),
             capped: scan.capped,
+            git: scan.git.clone(),
         })
     }
 
@@ -177,6 +180,7 @@ impl SavedRoot {
             hops: self.hops.into_iter().map(PathBuf::from).collect(),
             routed: self.routed.into_iter().map(PathBuf::from).collect(),
             capped: self.capped,
+            git: self.git,
         }
     }
 }

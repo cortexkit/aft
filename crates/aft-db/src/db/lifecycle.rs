@@ -585,6 +585,7 @@ pub struct TrackedConnection {
     page_size: u64,
     wal_hook: Arc<WalHookState>,
     background_close: AtomicBool,
+    compression_fold_revision: u64,
     /// Key this connection is filed under in [`crate::db::file_identity`],
     /// resolved at open time because the database file may be gone by close.
     /// `None` for connections with no file of their own, such as in-memory ones.
@@ -655,6 +656,17 @@ pub(crate) fn sqlite_open_path(path: &Path) -> std::borrow::Cow<'_, Path> {
 }
 
 impl TrackedConnection {
+    pub(super) fn compression_fold_revision(&self) -> u64 {
+        self.compression_fold_revision
+    }
+
+    // SQLite's data_version only sees commits made by other connections.
+    pub(super) fn note_compression_folds(&mut self, folded: usize) {
+        if folded != 0 {
+            self.compression_fold_revision = self.compression_fold_revision.wrapping_add(1);
+        }
+    }
+
     pub fn open(path: &Path, store: SqliteStore) -> rusqlite::Result<Self> {
         Self::open_attributed(path, store, path.display().to_string())
     }
@@ -795,6 +807,7 @@ impl TrackedConnection {
             page_size,
             wal_hook,
             background_close: AtomicBool::new(false),
+            compression_fold_revision: 0,
             file_identity_key,
         };
         #[cfg(target_os = "macos")]
@@ -1034,6 +1047,7 @@ impl Drop for TrackedConnection {
                 page_size: self.page_size,
                 wal_hook: Arc::clone(&self.wal_hook),
                 background_close: AtomicBool::new(false),
+                compression_fold_revision: self.compression_fold_revision,
                 file_identity_key: self.file_identity_key.take(),
             };
             super::deferred_checkpoint::close(move || {

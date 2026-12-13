@@ -186,17 +186,20 @@ fn transient_failures_retry_while_the_backoff_and_an_attempt_fit() {
 fn transient_failures_do_not_retry_when_the_backoff_and_an_attempt_do_not_fit() {
     let storage = tempfile::tempdir().unwrap();
     let (address, accepted) = hang_up_server();
-    // 3.6 s of budget leaves a 0.6 s fetch deadline: less than the first
-    // backoff plus one useful attempt.
-    let (result, elapsed) = fetch_within(
-        Duration::from_millis(3_600),
+    let scope = timing::begin();
+    // At most 1.1 s is left after the reserves, less than the 200 ms
+    // backoff plus the 1 s minimum for a retry.
+    let (result, _) = fetch_within(
+        Duration::from_millis(4_100),
         &url(address, "/closed.md"),
         storage.path(),
         local(),
     );
-    assert!(result.is_err());
+    let error = result.expect_err("the server closed the connection without answering");
+    assert_eq!(error.code(), "url_fetch_failed", "{error}");
+    let times = scope.finish().expect("the fetch was counted");
+    assert_eq!(times.retries, 0, "{times:?}");
     assert_eq!(accepted.load(Ordering::SeqCst), 1);
-    assert!(elapsed < Duration::from_millis(600), "{elapsed:?}");
 }
 
 fn stalled_lookup() -> HostLookup {
@@ -515,27 +518,35 @@ fn a_silent_server_gets_the_headers_limit_and_no_retry() {
 
 #[test]
 fn a_stalled_connect_ends_at_the_connect_limit() {
-    let storage = tempfile::tempdir().unwrap();
     let address = serve(|_, _stream| thread::sleep(SERVER_STALL));
+    let target = url(address, "/unreachable.md");
     let options = UrlFetchOptions {
         connect_delay: Some(SERVER_STALL),
         ..local()
     };
-    // A 14 s budget leaves an 11 s fetch deadline: the 10 s connect limit ends the first attempt,
-    // and the second does not fit in what is left.
-    let (result, elapsed) = fetch_within(
-        Duration::from_secs(14),
-        &url(address, "/unreachable.md"),
-        storage.path(),
-        options,
-    );
-    let error = result.expect_err("a connect that never finishes must fail");
+    let progress = Arc::new(ConnectProgress::default());
+    let client = build_client(&options, Arc::default(), Arc::clone(&progress), false, None)
+        .expect("build test client");
+    // Send once with the 15 s request timeout and use the full 20 s fetch
+    // deadline to classify the error. This leaves room for the 10 s connect
+    // limit to fire without relying on a tight budget to suppress retries.
+    // See `transient_failures_do_not_retry_when_the_backoff_and_an_attempt_do_not_fit`
+    // for the retry budget guard.
+    let deadline = FetchDeadline::for_current_call();
+    let started = Instant::now();
+    let error = client
+        .get(&target)
+        .timeout(HEADERS_TIMEOUT)
+        .send()
+        .expect_err("a connect that never finishes must fail");
+    let elapsed = started.elapsed();
+    assert!(error.is_timeout() && error.is_connect(), "{error:?}");
+    assert!(progress.connect_pending(), "connection setup did not stall");
+    let phase = timed_out_phase(&error, &progress);
+    let error = send_failure(error, Some(phase), &deadline, &target, None);
     assert_eq!(error.phase(), Some(FetchPhase::Connect), "{error}");
     assert!(error.to_string().contains("10000ms limit"), "{error}");
-    assert!(
-        elapsed >= CONNECT_TIMEOUT && elapsed < Duration::from_secs(11),
-        "{elapsed:?}"
-    );
+    assert!(elapsed >= CONNECT_TIMEOUT, "{elapsed:?}");
 }
 
 #[test]

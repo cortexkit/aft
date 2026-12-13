@@ -774,6 +774,40 @@ pub fn pin_cache_path(path: &Path) -> io::Result<Option<CachePath>> {
     Ok(Some(CachePath { root, relative }))
 }
 
+/// Pin a cache child without following a link at the final entry.
+pub fn pin_cache_child_directory(path: &Path) -> io::Result<PinnedDir> {
+    pin_cache_child_directory_impl(path, false)
+}
+
+/// Pin a cache child for verified reads, allowing a link only at the final
+/// entry. Open files without following links and verify their bytes before use.
+pub fn pin_cache_child_directory_for_verified_read(path: &Path) -> io::Result<PinnedDir> {
+    pin_cache_child_directory_impl(path, true)
+}
+
+fn pin_cache_child_directory_impl(path: &Path, follow_leaf: bool) -> io::Result<PinnedDir> {
+    let (Some(parent_path), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::Error::other("cache directory requires a child name"));
+    };
+    // Admit the parent independently of the leaf: a link at the leaf must
+    // not choose which registered cache root is used for admission.
+    let access = pin_cache_path(parent_path)?;
+    let parent = match &access {
+        Some(access) => access.directory(false)?,
+        None => PinnedDir::repair_open_path(parent_path)?,
+    };
+    match parent.repair_child(name) {
+        Ok(directory) => {
+            if let Some(access) = access {
+                directory.repair_check_boundary(&access.root, &[])?;
+            }
+            Ok(directory)
+        }
+        Err(error) if follow_leaf => parent.follow_directory_link(name, error),
+        Err(error) => Err(error),
+    }
+}
+
 pub fn check_cache_access(path: &Path) -> io::Result<Option<PathBuf>> {
     let Some(access) = pin_cache_path(path)? else {
         return Ok(None);
@@ -943,10 +977,9 @@ fn pin_storage_root(storage: &Path) -> io::Result<PinnedDir> {
 }
 /// How long preparation waits for a conflicting exclusive hold on a root's
 /// use lock (cache cleanup takes one briefly) before reporting the root busy.
-#[cfg(not(any(test, feature = "test-support")))]
+/// Tests use the same wait: with a shorter one, a test that frees the lock
+/// after a short sleep can miss the window on a slow Windows runner.
 const USE_LOCK_WAIT: Duration = Duration::from_secs(2);
-#[cfg(any(test, feature = "test-support"))]
-const USE_LOCK_WAIT: Duration = Duration::from_millis(400);
 
 fn take_shared_pinned(root: PinnedDir) -> io::Result<Arc<CacheLease>> {
     let file = open_use_lock(&root).map_err(|error| {

@@ -139,7 +139,9 @@ maybeDescribe("e2e bridge transport resilience (Pi)", () => {
       compressed: false,
     });
     expect(commandCollision.success).toBe(true);
-    expect(commandCollision.status).toBe("running");
+    // The task can finish before the spawn reply is built on a fast runner, so
+    // the reply may already say completed; bash_status below reads its output.
+    expect(["running", "completed"]).toContain(String(commandCollision.status));
     let status: Record<string, unknown> = {};
     const started = Date.now();
     while (Date.now() - started < 5_000) {
