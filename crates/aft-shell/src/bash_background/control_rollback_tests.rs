@@ -586,6 +586,51 @@ fn quarantined_entry(f: &Fixture, original: &str) -> PathBuf {
     entry.path()
 }
 
+fn quarantine_external_git_entry(create_entry: &str) -> (Fixture, PathBuf) {
+    let mut f = Fixture::new();
+    let approved = f._temp.path().join("approved");
+    fs::create_dir(&approved).unwrap();
+    f.extra_write_roots.push(approved.clone());
+
+    let id = f.start(
+        &format!(
+            "set -e; git init --bare --quiet --template= ../approved/ordinary; {create_entry}"
+        ),
+        SandboxMode::Standard,
+        false,
+        Duration::from_secs(10),
+    );
+    let done = f.wait(&id);
+    let git = approved.join(".git");
+    assert_eq!(done.exit_code, Some(0), "{done:?}");
+    assert!(
+        fs::symlink_metadata(&git).is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
+        "new .git entry was left in place: {done:?}"
+    );
+    assert_eq!(
+        done.output_preview.trim(),
+        format!("{UNDO_LINE} {}.", git.display())
+    );
+    assert!(approved.join("ordinary/config").is_file());
+    assert!(approved.join("ordinary/HEAD").is_file());
+    let saved = quarantined_entry(&f, ".git");
+    (f, saved)
+}
+
+#[test]
+fn project_control_rollback_quarantines_external_git_symlink() {
+    let (_fixture, saved) = quarantine_external_git_entry("ln -s ordinary ../approved/.git");
+    assert_eq!(fs::read_link(saved).unwrap(), Path::new("ordinary"));
+}
+
+#[test]
+fn project_control_rollback_quarantines_external_git_worktree_pointer() {
+    let (_fixture, saved) =
+        quarantine_external_git_entry("printf '%s\\n' 'gitdir: ordinary' > ../approved/.git");
+    assert!(fs::symlink_metadata(&saved).unwrap().is_file());
+    assert_eq!(fs::read(saved).unwrap(), b"gitdir: ordinary\n");
+}
+
 #[test]
 fn project_control_rollback_replay_preserves_existing_git_and_quarantines_new_hooks() {
     let mut f = Fixture::new();
