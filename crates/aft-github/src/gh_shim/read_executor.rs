@@ -185,6 +185,13 @@ pub(super) fn decode_reply(request: &WireRequest, value: &Value) -> Result<ReadR
                     .and_then(|outcome| outcome.get("transmission"))
             })
             .and_then(Value::as_str);
+        if code == crate::gh_shim_relay::ACTION_DIGEST_UNSUPPORTED {
+            return Err(if transmission == Some("not_sent") {
+                ReadError::Refused(format!("read_dispatch_failed: the GitHub read was not sent, and trying again won't help ({code})"))
+            } else {
+                malformed(code, "unexpected transmission")
+            });
+        }
         let message = error["message"]
             .as_str()
             .or_else(|| {

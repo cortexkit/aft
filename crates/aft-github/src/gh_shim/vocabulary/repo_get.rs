@@ -1,0 +1,137 @@
+use serde_json::Value;
+
+pub(super) fn selected_kind<'a>(kinds: &'a [Value], arguments: &Value) -> Option<&'a str> {
+    let (owner, repo) = arguments["repository"].as_str()?.split_once('/')?;
+    let suffix = arguments["args"]["path"].as_str()?;
+    let path = format!("repos/{owner}/{repo}/{suffix}");
+    let segments = path.split('/').map(decode).collect::<Option<Vec<_>>>()?;
+    let query = &arguments["args"]["query"];
+    let mut matched = kinds.iter().filter(|kind| {
+        kind["class"] == "read"
+            && kind["requests"].as_array().is_some_and(|requests| {
+                requests.iter().any(|request| {
+                    let rest = &request["rest"];
+                    rest["host"] == "api.github.com"
+                        && rest["method"] == "GET"
+                        && rest.get("body").is_none()
+                        && rest["path"]
+                            .as_str()
+                            .is_some_and(|template| path_matches(template, &segments))
+                        && query_matches(rest.get("query"), query)
+                })
+            })
+    });
+    let id = matched.next()?["kind"].as_str()?;
+    matched.next().is_none().then_some(id)
+}
+
+fn decode(segment: &str) -> Option<String> {
+    let segment = aft_base::percent_decode::percent_decode(segment)?;
+    (!segment.is_empty()
+        && !matches!(segment.as_str(), "." | "..")
+        && !segment
+            .bytes()
+            .any(|byte| matches!(byte, b'/' | b'\\') || byte.is_ascii_control()))
+    .then_some(segment)
+}
+
+fn path_matches(template: &str, segments: &[String]) -> bool {
+    let Some(template) = template.strip_prefix('/') else {
+        return false;
+    };
+    let mut parts = template.split('/').peekable();
+    let mut segments = segments.iter();
+    while let Some(part) = parts.next() {
+        if part
+            .strip_prefix('{')
+            .and_then(|part| part.strip_suffix("*}"))
+            .is_some()
+        {
+            let tail = segments.as_slice();
+            return parts.peek().is_none()
+                && !tail.is_empty()
+                && tail.iter().all(|segment| segment.len() <= 255)
+                && tail.iter().map(String::len).sum::<usize>() + tail.len() - 1 <= 1024;
+        }
+        if !segments
+            .next()
+            .is_some_and(|segment| segment_matches(part, segment))
+        {
+            return false;
+        }
+    }
+    segments.next().is_none()
+}
+
+fn segment_matches(part: &str, segment: &str) -> bool {
+    match part {
+        "{owner}" => {
+            let (owner, suffix) = segment.split_once('_').unwrap_or((segment, ""));
+            owner.len() <= 39
+                && owner
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphanumeric)
+                && owner
+                    .as_bytes()
+                    .last()
+                    .is_some_and(u8::is_ascii_alphanumeric)
+                && owner
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                && (!segment.contains('_')
+                    || !suffix.is_empty()
+                        && suffix.len() <= 16
+                        && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+        }
+        "{repo}" => {
+            segment.len() <= 100
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        }
+        "{number}" => positive_decimal(segment, 2_147_483_647),
+        "{id}" => positive_decimal(segment, 9_007_199_254_740_991),
+        "{sha}" => {
+            matches!(segment.len(), 40 | 64)
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        }
+        "{name}" => segment.len() <= 255,
+        literal => literal == segment,
+    }
+}
+
+fn positive_decimal(segment: &str, max: u64) -> bool {
+    !segment.starts_with('0')
+        && segment.bytes().all(|byte| byte.is_ascii_digit())
+        && segment
+            .parse::<u64>()
+            .is_ok_and(|value| (1..=max).contains(&value))
+}
+
+fn query_matches(rule: Option<&Value>, query: &Value) -> bool {
+    let Some(rule) = rule else { return true };
+    let Some(fields) = rule.as_object() else {
+        return false;
+    };
+    if fields
+        .keys()
+        .any(|key| !matches!(key.as_str(), "required" | "optional" | "forbidden"))
+    {
+        return false;
+    }
+    let keys = |field: &str| rule[field].as_array().into_iter().flatten();
+    keys("required").all(|key| key.as_str().is_some_and(|key| query.get(key).is_some()))
+        && query
+            .as_object()
+            .into_iter()
+            .flat_map(|query| query.keys())
+            .all(|key| {
+                !keys("forbidden").any(|field| field == key.as_str())
+                    && keys("required")
+                        .chain(keys("optional"))
+                        .any(|field| field == key.as_str())
+            })
+}

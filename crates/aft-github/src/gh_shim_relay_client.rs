@@ -224,6 +224,7 @@ enum RefusalActor {
 // steps, so phase-dependent codes must not promise that nothing reached GitHub.
 // Read-only gates stop before writes; sent-step evidence still takes precedence.
 const REFUSAL_EXPLANATIONS: &[(&str, &str, &str, GithubReach, RefusalActor)] = &[
+    (crate::gh_shim_relay::ACTION_DIGEST_UNSUPPORTED, "", "This request action or shape is not supported.", GithubReach::Never, RefusalActor::Operator),
     ("agent_grant_absent", "", "The agent has no grant for this write.", GithubReach::Maybe, RefusalActor::Operator),
     ("agent_grant_excludes_request", "", "The agent's grant does not cover this request.", GithubReach::Never, RefusalActor::Operator),
     ("agent_handle_unknown", "", "The agent's GitHub bot handle is unknown.", GithubReach::Never, RefusalActor::Operator),

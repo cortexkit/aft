@@ -45,6 +45,7 @@ mod cache_delete;
 mod captured_dispatch;
 mod enable_gate;
 mod environment_admin;
+pub(crate) mod governed_state;
 mod manifest_acceptance;
 use manifest_acceptance::{load_verified_manifest, manifest_acceptance_lock, resolve_manifest};
 mod manifest_guard;
@@ -52,6 +53,8 @@ mod manifest_guard;
 use manifest_guard::api_refusal_subject;
 use manifest_guard::unclassified_refusal_text;
 mod state_paths;
+#[cfg(test)]
+use state_paths::gh_shim_state_dir_from;
 use state_paths::StatePaths;
 pub mod manifest_sync;
 mod manifest_wire;
@@ -69,6 +72,7 @@ pub mod trust_root;
 mod v22_rows;
 mod v23_queue;
 mod variable_rows;
+pub(crate) mod vocabulary;
 mod worker_reads;
 mod workflow_approval;
 
@@ -952,12 +956,19 @@ fn run_with_native(
     let initial_manifest = manifest_guard.initial();
     let invalid_manifest_problem = initial_manifest.invalid_problem().cloned();
     if let ManifestResolution::Regressed { manifest, problem } = initial_manifest {
-        match read_identity(args, manifest, &paths, &RelayContext::from_process()) {
+        let relay = RelayContext::from_process();
+        match read_identity(args, manifest, &paths, &relay) {
             Ok(Some(true)) => {
                 return refuse(
                     RefusalCode::ManifestRegressed,
                     "worker reads require a valid signed manifest; repair the installed manifest",
                 )
+            }
+            Err(_) if worker_reads::refuse_unavailable_identity(&paths, &relay) => {
+                return refuse(
+                    RefusalCode::GovernanceUnavailable,
+                    GOVERNANCE_UNAVAILABLE_TEXT,
+                );
             }
             Err(_) | Ok(Some(false) | None) => {}
         }
@@ -1302,6 +1313,14 @@ where
                     paths,
                     now,
                     delegate_to_upstream,
+                );
+            }
+            if !vocabulary::available() {
+                return refuse_governance_unavailable(
+                    paths,
+                    agent_binding,
+                    now,
+                    GOVERNANCE_UNAVAILABLE_TEXT,
                 );
             }
             // An API row is addressed by endpoint rather than by subcommand and
@@ -2537,46 +2556,6 @@ fn write_last_probe_silently(paths: &StatePaths, probe: &LastProbeReport) {
 
 fn read_last_probe(paths: &StatePaths) -> Option<LastProbeReport> {
     serde_json::from_slice(&fs::read(&paths.last_probe).ok()?).ok()
-}
-
-/// Resolve the one process-state directory used by every gh-shim reader and
-/// writer. The dedicated absolute override is for embedding callers and tests;
-/// otherwise the ladder is XDG state-home, then `$HOME/.local/state`.
-///
-/// This is a deliberate divergence from the daemon's storage ladder, and it
-/// must stay one: the shim is not the supervised module. It runs inside the
-/// agent's child process with the operator's environment, and every placed
-/// artifact of the governance protocol - the signed routing manifest, the
-/// version high-water that refuses rollbacks, the rung cache, the bypass
-/// audit - lives at this path on every governed seat, written there by the
-/// activation ceremony. Moving the rung silently would start every seat with
-/// an empty state directory: no manifest reads as "unmanifested", which is
-/// transparent passthrough under the operator's own credentials, so bot
-/// speech would post as the operator fleet-wide with nothing refusing.
-fn gh_shim_state_dir_from(
-    dedicated_override: Option<&OsStr>,
-    xdg_state_home: Option<&OsStr>,
-    home: Option<&OsStr>,
-) -> PathBuf {
-    if let Some(path) = dedicated_override
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-    {
-        return path;
-    }
-    xdg_state_home
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| {
-            home.filter(|value| !value.is_empty())
-                .map(|home| PathBuf::from(home).join(".local/state"))
-        })
-        .unwrap_or_else(std::env::temp_dir)
-        .join("cortexkit")
-        .join("aft")
-        .join("gh-shim")
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

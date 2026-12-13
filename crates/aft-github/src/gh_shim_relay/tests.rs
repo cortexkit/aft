@@ -1650,6 +1650,203 @@ async fn read_bulk_selection_follows_each_routes_live_advertisement() {
     }
 }
 
+#[tokio::test]
+async fn action_digest_read_routing_uses_only_advertised_singleton_digests() {
+    let advertised = Arc::new(Mutex::new(json!({})));
+    let description = advertised.clone();
+    let daemon = fake_daemon(DaemonScript {
+        reply: Some(Arc::new(move |body, _| {
+            if body["name"] == "role.describe" {
+                description.lock().unwrap().clone()
+            } else {
+                json!({"result":{"sent":true}})
+            }
+        })),
+        ..Default::default()
+    })
+    .await;
+    let transport = daemon.transport().await;
+    let selector = scope_selector(&read_worker_stamp());
+    for (caps, path, digest, bulk) in [
+        (
+            vec![capabilities::ACTION_DIGEST_CAPABILITY],
+            "issues/42",
+            Some("f1b5b722c455cee2c8a00420c04c6bbe34751fb3545ba470f3a6721d8293d0fb"),
+            false,
+        ),
+        (
+            vec![capabilities::ACTION_DIGEST_CAPABILITY, READ_BULK_CAPABILITY],
+            "",
+            Some("a287d5850f77faa962b925b23092270ded62651ea4d76c24c558427b5680fe9e"),
+            true,
+        ),
+        (
+            vec![capabilities::ACTION_DIGEST_CAPABILITY],
+            "unsupported/path",
+            None,
+            false,
+        ),
+        (vec![], "unsupported/path", None, false),
+    ] {
+        let rejects = !caps.is_empty() && digest.is_none();
+        *advertised.lock().unwrap() = json!({"capabilities":caps});
+        let mut request = read_params("unused")["request"].clone();
+        request["args"]["path"] = json!(path);
+        let parsed = serde_json::from_value(request).unwrap();
+        let call = read_call(&parsed, false);
+        let before = daemon.requests().len();
+        let reply = transport
+            .plexus("/p", "read-digest-session", Some(&selector), call.clone())
+            .await
+            .unwrap();
+        let all_requests = daemon.requests();
+        let sent = &all_requests[before..];
+        assert_eq!(sent[0]["name"], "role.describe");
+        if rejects {
+            assert_eq!(sent.len(), 1, "unmatched read reached Service Connections");
+            assert_eq!(reply["error"]["code"], ACTION_DIGEST_UNSUPPORTED);
+            assert_eq!(reply["error"]["transmission"], "not_sent");
+        } else {
+            assert_eq!(sent.len(), 2);
+            assert_eq!(reply["result"]["sent"], true);
+            let args = if bulk {
+                assert_eq!(sent[1]["method"], READ_BULK_OPERATION);
+                &sent[1]["params"]
+            } else {
+                assert_eq!(sent[1]["name"], "github_read");
+                &sent[1]["arguments"]
+            };
+            assert_eq!(args["action"], "github.repo.get");
+            assert_eq!(args["action_digest"].as_str(), digest);
+            if digest.is_none() {
+                assert_eq!(
+                    serde_json::to_vec(&sent[1]).unwrap(),
+                    serde_json::to_vec(&call).unwrap()
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn action_digest_in_scoped_reservation_stays_outside_the_bot_request() {
+    let advertised = Arc::new(Mutex::new(json!({})));
+    let description = advertised.clone();
+    let daemon = fake_daemon(DaemonScript {
+        reply: Some(Arc::new(move |body, _| {
+            if body["name"] == "role.describe" {
+                description.lock().unwrap().clone()
+            } else {
+                json!({"result":{"sent":true}})
+            }
+        })),
+        ..Default::default()
+    })
+    .await;
+    let transport = daemon.transport().await;
+    let legacy = github_call(
+        json!({"op":"bot_request", "request_nonce":"nonce", "expect":{"repo_binding_generation":1}, "request":{"action":"issue comment","number":42,"body":"hello"}}),
+    );
+    for (index, digest) in [
+        Some("050bff41fb2c09da3e0554b5d32d0ce0c3b865a568cfaea81eba4a20d079619c"),
+        None,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        *advertised.lock().unwrap() = if digest.is_some() {
+            json!({"capabilities":[capabilities::ACTION_DIGEST_CAPABILITY]})
+        } else {
+            json!({})
+        };
+        let slot = transport
+            .reserve_scoped(
+                "/p",
+                "write-digest-session",
+                &delegating_stamp(),
+                legacy.clone(),
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let reply = slot.send().unwrap().response().await.unwrap();
+        assert_eq!(reply["result"]["sent"], true);
+        let sent = daemon.requests();
+        assert_eq!(sent[index * 2]["name"], "role.describe");
+        let mut actual = sent[index * 2 + 1].clone();
+        let digest_field = actual["arguments"]
+            .as_object_mut()
+            .unwrap()
+            .remove("action_digest");
+        assert_eq!(digest_field.as_ref().and_then(Value::as_str), digest);
+        assert_eq!(
+            serde_json::to_vec(&actual).unwrap(),
+            serde_json::to_vec(&legacy).unwrap()
+        );
+    }
+    let log = daemon.log.lock().unwrap();
+    for channels in log.request_channels.chunks_exact(2) {
+        assert_eq!(
+            channels[0], channels[1],
+            "probe and write must share the route"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bound_bot_observation_survives_relay_restart_and_empty_binding_read() {
+    let response = Arc::new(Mutex::new(
+        json!({"result":{"repo_binding_generation":1,"bindings":[]}}),
+    ));
+    let bindings = response.clone();
+    let daemon = fake_daemon(DaemonScript {
+        reply: Some(Arc::new(move |_, _| bindings.lock().unwrap().clone())),
+        ..Default::default()
+    })
+    .await;
+    let root = daemon._dir.path().join("governance-state");
+    let marker = root.join("ever-governed");
+    let mut transport = daemon.transport().await;
+    transport.governed_state_root = Some(root.clone());
+    transport
+        .plexus(
+            "/p",
+            "binding-session",
+            None,
+            agent_bindings_call("agent-x"),
+        )
+        .await
+        .unwrap();
+    assert!(!marker.exists());
+    *response.lock().unwrap() = json!({"result":{"repo_binding_generation":2,"bindings":[
+        {"agent_id":"agent-x","repository":"cortexkit/aft","app_handle_id":"app-x"}
+    ]}});
+    transport
+        .plexus(
+            "/p",
+            "binding-session",
+            None,
+            agent_bindings_call("agent-x"),
+        )
+        .await
+        .unwrap();
+    assert!(marker.is_file());
+    drop(transport);
+    *response.lock().unwrap() = json!({"result":{"repo_binding_generation":3,"bindings":[]}});
+    let mut transport = daemon.transport().await;
+    transport.governed_state_root = Some(root);
+    transport
+        .plexus(
+            "/p",
+            "binding-session",
+            None,
+            agent_bindings_call("agent-x"),
+        )
+        .await
+        .unwrap();
+    assert!(marker.is_file());
+}
+
 #[test]
 fn read_relay_uses_github_read_and_the_ticket_scope_without_identity_fields() {
     let ticket = crate::gh_shim_ticket::ScopedTicket::issue("ses-read", "read-call", "/p");

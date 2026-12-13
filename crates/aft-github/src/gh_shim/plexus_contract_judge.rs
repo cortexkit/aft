@@ -35,6 +35,9 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+#[path = "vocabulary/write_action.rs"]
+mod write_action;
+
 /// The envelope fields the gh shim stamps on every `gh.route` request,
 /// whatever its kind (`map` lines 69-80). They describe the wire and the
 /// caller and never become GitHub arguments, so the closed-shape kinds accept
@@ -291,7 +294,6 @@ pub fn judge(request: &Value) -> Result<&'static str, String> {
             return Err(forbidden(field));
         }
     }
-    let action = object.get("action").and_then(Value::as_str);
     let verb = object.get("verb").and_then(Value::as_str);
     // `map` lines 183-197: the `pr ready` verb shape is closed at the top,
     // the undo flag must be a real boolean, and the number must be present.
@@ -314,36 +316,8 @@ pub fn judge(request: &Value) -> Result<&'static str, String> {
     // `map` lines 198-247: the action/verb/edit_last vocabulary. The catalog
     // action and pre-dispatch reads come from the effects table in Plexus, so
     // a matched kind the table does not know refuses as unmapped here too.
-    let edit_last = object.get("edit_last").and_then(Value::as_bool) == Some(true);
-    let kind: &'static str = match (action, verb, edit_last) {
-        (Some("issue comment" | "pr comment"), _, true) => "comment_edit_last",
-        (Some("issue comment" | "pr comment"), _, _) => "comment",
-        (Some("pr review"), _, _) => "pr_review",
-        (Some("issue reaction" | "pr reaction"), _, _) => "reaction",
-        (Some("issue create"), _, _) => "issue_create",
-        (Some("pr create"), _, _) => "pr_create",
-        (Some("issue edit"), _, _) => "issue_edit",
-        (Some("pr edit"), _, _) => "pr_edit",
-        (Some("pr enqueue"), _, _) => "pr_enqueue",
-        (Some("pr dequeue"), _, _) => "pr_dequeue",
-        (Some("api:POST:/repos/*/*/pulls/*/comments/*/replies"), _, _) => "review_reply",
-        (Some("graphql resolvereviewthread"), _, _) => "resolve_thread",
-        (Some("graphql unresolvereviewthread"), _, _) => "unresolve_thread",
-        (Some("api:POST:/repos/*/*/stacks"), _, _) => "stack_create",
-        (Some("api:POST:/repos/*/*/stacks/*/add"), _, _) => "stack_add",
-        (Some("api:POST:/repos/*/*/stacks/*/unstack"), _, _) => "stack_unstack",
-        (Some("api:PATCH:/repos/*/*/issues/comments/*"), _, _) => "comment_edit",
-        (_, Some("issue close" | "pr close"), _) => "close",
-        (_, Some("issue reopen" | "pr reopen"), _) => "reopen",
-        (_, Some("pr ready"), _) => {
-            if object.get("undo") == Some(&Value::Bool(true)) {
-                "pr_draft"
-            } else {
-                "pr_ready"
-            }
-        }
-        _ => return Err("request_kind_unmapped".into()),
-    };
+    let kind =
+        write_action::from_request(request).ok_or_else(|| "request_kind_unmapped".to_string())?;
     if !REQUEST_KINDS.contains(&kind) {
         return Err("request_kind_unmapped".into());
     }

@@ -159,27 +159,68 @@ fn authorized_tuple(tuple: &str) -> &str {
 }
 
 pub(super) fn candidate(args: &[OsString], manifest: &Manifest, platform: &str) -> bool {
-    if manifest.manifest_version < 20
-        || enable_gate::operator_disabled()
+    manifest.manifest_version >= 20
+        && reviewed_tuple(args).is_some_and(|tuple| {
+            manifest.worker_reads.iter().any(|row| {
+                row.tuple() == authorized_tuple(&tuple)
+                    && platform_matches(row.platform(), platform)
+            })
+        })
+}
+
+fn reviewed_tuple(args: &[OsString]) -> Option<String> {
+    if enable_gate::operator_disabled()
         || args.iter().any(|arg| arg.to_str().is_none())
         || args
             .iter()
             .any(|arg| matches!(arg.to_str(), Some("--help" | "-h")))
     {
-        return false;
+        return None;
     }
-    let Some(tuple) = tuple(args) else {
-        return false;
-    };
-    let tuple = authorized_tuple(&tuple);
+    let command = tuple(args)?;
+    let tuple = authorized_tuple(&command);
     if tuple == "api" && !api_read_candidate(args) {
-        return false;
+        return None;
     }
-    TUPLES.contains(&tuple)
-        && manifest
-            .worker_reads
-            .iter()
-            .any(|row| row.tuple() == tuple && platform_matches(row.platform(), platform))
+    TUPLES.contains(&tuple).then_some(command)
+}
+
+fn ticket_present(relay: &RelayContext) -> bool {
+    relay
+        .ticket
+        .as_ref()
+        .is_some_and(|ticket| !ticket.is_empty())
+}
+
+pub(super) fn refuse_unavailable_identity(paths: &StatePaths, relay: &RelayContext) -> bool {
+    let signals = native_guard::ShellSignals::from_process();
+    governed_state::governed(&paths.root)
+        && (relay.worker_broker.is_some()
+            || signals.sandboxed
+            || signals.worker_marked
+            || ticket_present(relay))
+}
+
+pub(super) fn refuse_without_manifest(args: &[OsString], paths: &StatePaths) -> Option<i32> {
+    if !matches!(current_platform(), "linux" | "macos")
+        || !governed_state::governed(&paths.root)
+        || reviewed_tuple(args).is_none()
+    {
+        return None;
+    }
+    let relay = RelayContext::from_process();
+    let signals = native_guard::ShellSignals::from_process();
+    if relay.worker_broker.is_some()
+        || signals.sandboxed
+        || signals.worker_marked
+        || (ticket_present(&relay) && !matches!(lookup(paths, &relay), Ok(Some(false) | None)))
+    {
+        return Some(refuse(
+            RefusalCode::GovernanceUnavailable,
+            GOVERNANCE_UNAVAILABLE_TEXT,
+        ));
+    }
+    None
 }
 
 pub(super) fn identity_for_command(
@@ -295,6 +336,12 @@ pub(super) fn dispatch(
         Ok(Some(false) | None) => return None,
         Err(text) => {
             let signals = native_guard::ShellSignals::from_process();
+            if refuse_unavailable_identity(paths, &relay) {
+                return Some(refuse(
+                    RefusalCode::GovernanceUnavailable,
+                    GOVERNANCE_UNAVAILABLE_TEXT,
+                ));
+            }
             if relay.worker_broker.is_some() || signals.sandboxed || signals.worker_marked {
                 // A failed identity lookup does not change a read into native gh.
                 return Some(refuse(
@@ -305,6 +352,12 @@ pub(super) fn dispatch(
             return None;
         }
         Ok(Some(true)) => {}
+    }
+    if !vocabulary::available() {
+        return Some(refuse(
+            RefusalCode::GovernanceUnavailable,
+            GOVERNANCE_UNAVAILABLE_TEXT,
+        ));
     }
     let repository = match relay_client::worker_repository(&relay) {
         Ok(repository) => repository,
