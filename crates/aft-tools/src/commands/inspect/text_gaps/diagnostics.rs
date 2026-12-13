@@ -62,6 +62,7 @@ enum Cause<'a> {
     Off,
     NoWorkspace(&'a str),
     DidNotFinish,
+    OutsideProject,
 }
 
 fn classify<'a>(kind: &str, code: &str, reason: &'a str) -> Cause<'a> {
@@ -71,6 +72,7 @@ fn classify<'a>(kind: &str, code: &str, reason: &'a str) -> Cause<'a> {
             return Cause::Worker
         }
         ("applicability_pending", _) => return Cause::FindingLanguages,
+        ("uncovered_file", OUTSIDE_PROJECT_REASON_CODE) => return Cause::OutsideProject,
         _ => {}
     }
     if code == "rust_analyzer_capacity_exhausted" || has("rust_analyzer_capacity_exhausted:") {
@@ -280,6 +282,7 @@ pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {
                 format!("no project file (such as {marker}) was found for them"),
                 String::new(),
             ),
+            Cause::OutsideProject => (OUTSIDE_PROJECT_REASON.into(), String::new()),
             other => {
                 let mut gap = match other {
                     Cause::Worker => Gap::new(Rank::Diagnostics, "Rust compile errors aren't checked in worker sessions; run cargo check on a build server for them.".into()),
@@ -311,10 +314,22 @@ pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {
             "weren't"
         };
         let punctuation = if files == 0 { ":" } else { ";" };
+        let headline_explanation = if cause == Cause::OutsideProject {
+            let checker = if only_language.is_some() {
+                "checker"
+            } else {
+                "checkers"
+            };
+            format!("; AFT runs the {names} {checker} only inside it")
+        } else {
+            String::new()
+        };
         out.push(Gap {
             rank: Rank::Diagnostics,
             files,
-            headline: format!("{subject} {verb} checked for errors ({reason}).{suffix}"),
+            headline: format!(
+                "{subject} {verb} checked for errors ({reason}{headline_explanation}).{suffix}"
+            ),
             line: format!("{prefix}{punctuation} {reason}.{suffix}"),
         });
     }

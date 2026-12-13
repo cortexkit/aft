@@ -866,6 +866,19 @@ pub fn promote_bash(
     capped_worker_wait: bool,
 ) -> Response {
     let worker_session = wait_limit_caller.is_worker();
+    // The cap can expire between checking the remote and generic deadlines.
+    // Use the remote handback even then so the caller still gets the job phase.
+    if capped_worker_wait && ctx.bash_background().is_remote_task(task_id, session_id) {
+        return handback_remote_bash(
+            ctx,
+            task_id,
+            session_id,
+            request_id,
+            remote_block_handback_ms(timeout, Some(wait_window_ms)),
+            worker_session,
+            bash_watch_available,
+        );
+    }
     let response = match ctx.bash_background().promote_typed(task_id, session_id) {
         Ok(_) if capped_worker_wait => {
             if worker_session {

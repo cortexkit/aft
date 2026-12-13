@@ -16,7 +16,7 @@ use crate::config::{
 };
 use crate::lsp::client::RustCheckState;
 use crate::lsp::completed_rust_check::SavedCheck;
-use crate::lsp::diagnostics::{DiagnosticSeverity, StoredDiagnostic};
+use crate::lsp::diagnostics::{DiagnosticSeverity, StoredDiagnostic, NO_CURRENT_DIAGNOSTIC_REPORT};
 use crate::lsp::manager::{
     language_id_for_extension, ApplicableServerFailure, LspManager, NotApplicableServer,
     ServerAttemptResult,
@@ -57,6 +57,10 @@ pub const CURRENT_CONTENT_UNVERIFIED_REASON: &str =
 const NO_DIAGNOSTICS_PRODUCER_REASON: &str = "no LSP producer is registered for this file type";
 #[doc(hidden)]
 pub const UNSUPPORTED_DIAGNOSTICS_REASON_CODE: &str = "language_unsupported";
+#[doc(hidden)]
+pub const OUTSIDE_PROJECT_REASON_CODE: &str = "outside_project_folders";
+#[doc(hidden)]
+pub const OUTSIDE_PROJECT_REASON: &str = "outside this session's project folder";
 
 #[doc(hidden)]
 pub enum InspectProducerWaitGap {
@@ -175,6 +179,7 @@ struct CoverageCause {
     /// no producer applies.
     root: Option<PathBuf>,
     reason: String,
+    reason_code: Option<&'static str>,
 }
 
 impl CoverageCause {
@@ -183,6 +188,7 @@ impl CoverageCause {
             producer: None,
             root: None,
             reason: reason.to_string(),
+            reason_code: None,
         }
     }
 
@@ -191,6 +197,7 @@ impl CoverageCause {
             producer: Some(server_id(key)),
             root: Some(key.root.clone()),
             reason,
+            reason_code: None,
         }
     }
 
@@ -605,28 +612,12 @@ fn collect_diagnostics_category(
         .collect();
     if scoped.is_none() {
         let lsp = manager.lock();
-        for (key, file) in lsp.unverified_diagnostic_files() {
-            if !accepts(&key)
-                || !file.starts_with(&snapshot.project_root)
-                || sweep.as_ref().is_some_and(|sweep| {
-                    matches!(
-                        sweep.requested_reports.get(&(file.clone(), key.clone())),
-                        Some(Ok(_))
-                    )
-                })
-            {
-                continue;
-            }
-            collection.scope_coverage_gaps.push(ScopedCoverageGap {
-                file,
-                reason: CURRENT_CONTENT_UNVERIFIED_REASON,
-                cause: CoverageCause {
-                    producer: Some(server_id(&key)),
-                    root: Some(key.root),
-                    reason: CURRENT_CONTENT_UNVERIFIED_REASON.into(),
-                },
-            });
-        }
+        collection.record_unscoped_unverified_files(
+            &snapshot.project_root,
+            lsp.unverified_diagnostic_files(),
+            sweep.as_ref(),
+            accepts,
+        );
         // An opened document with no publication is unknown too. A report with
         // no document version must never turn that absence into checked-clean.
         for file in &warm_files {
@@ -1473,6 +1464,40 @@ impl DiagnosticsCollection {
         });
     }
 
+    fn record_unscoped_unverified_files(
+        &mut self,
+        project_root: &Path,
+        files: impl IntoIterator<Item = (ServerKey, PathBuf, bool)>,
+        sweep: Option<&ScopedSweep>,
+        accepts: impl Fn(&ServerKey) -> bool,
+    ) {
+        for (key, file, check_failed) in files {
+            if !accepts(&key) || !file.starts_with(project_root) {
+                continue;
+            }
+            let reason = if check_failed {
+                // A failed check can replace a report collected earlier in the
+                // sweep. Neither that report nor an idle server covers the file.
+                self.authoritative_empty_producers.remove(&server_id(&key));
+                NO_CURRENT_DIAGNOSTIC_REPORT
+            } else if sweep.is_some_and(|sweep| {
+                matches!(
+                    sweep.requested_reports.get(&(file.clone(), key.clone())),
+                    Some(Ok(_))
+                )
+            }) {
+                continue;
+            } else {
+                CURRENT_CONTENT_UNVERIFIED_REASON
+            };
+            self.scope_coverage_gaps.push(ScopedCoverageGap {
+                file,
+                reason,
+                cause: CoverageCause::for_producer(&key, reason.into()),
+            });
+        }
+    }
+
     /// Name every scoped file that no producer has authoritatively analyzed.
     /// The global `server_ran` signal is per-root, not per-file, so without
     /// this check a scoped request for a file nothing ever analyzed would
@@ -1501,6 +1526,17 @@ impl DiagnosticsCollection {
         };
         let mut tsconfig_membership = TsconfigMembershipCache::new();
         for file in candidates {
+            let failed = manager.lock().failed_diagnostic_producer(file, |key| {
+                batch_keys.is_none_or(|keys| keys.contains(key))
+            });
+            if let Some(key) = failed {
+                self.scope_coverage_gaps.push(ScopedCoverageGap {
+                    file: file.clone(),
+                    reason: NO_CURRENT_DIAGNOSTIC_REPORT,
+                    cause: CoverageCause::for_producer(&key, NO_CURRENT_DIAGNOSTIC_REPORT.into()),
+                });
+                continue;
+            }
             if self.saved_files.contains_key(file) {
                 let gaps = self.saved_file_gaps(
                     snapshot,
@@ -1541,6 +1577,7 @@ impl DiagnosticsCollection {
                                 producer: Some(server_id(key)),
                                 root: Some(key.root.clone()),
                                 reason: reason.clone(),
+                                reason_code: None,
                             },
                         });
                     }
@@ -1572,6 +1609,7 @@ impl DiagnosticsCollection {
                                 reason
                             }
                         },
+                        reason_code: None,
                     },
                 });
                 continue;
@@ -1596,6 +1634,7 @@ impl DiagnosticsCollection {
                         producer: Some(server_id(key)),
                         root: Some(key.root.clone()),
                         reason: reason.clone(),
+                        reason_code: None,
                     },
                 });
                 continue;
@@ -1724,18 +1763,30 @@ impl DiagnosticsCollection {
         batch_keys: Option<&HashSet<ServerKey>>,
     ) -> Option<CoverageCause> {
         let config = &snapshot.config;
+        let project_root = config
+            .project_root
+            .as_deref()
+            .unwrap_or(&snapshot.project_root);
+        let servers = servers_for_file(file, config);
+        if let Some(server) = servers.first().filter(|_| {
+            !file.starts_with(&snapshot.project_root)
+                && servers
+                    .iter()
+                    .all(|server| server.kind.is_project_bounded())
+        }) {
+            return Some(CoverageCause {
+                producer: Some(server.kind.id_str().to_string()),
+                root: None,
+                reason: OUTSIDE_PROJECT_REASON.to_string(),
+                reason_code: Some(OUTSIDE_PROJECT_REASON_CODE),
+            });
+        }
         let manager = ctx.lsp_manager();
         let lsp = manager.lock();
         let mut best: Option<(u8, CoverageCause)> = None;
-        for def in servers_for_file(file, config) {
+        for def in servers {
             let producer = def.kind.id_str().to_string();
-            let root = def.workspace_root_for_file_with_project_root(
-                file,
-                config
-                    .project_root
-                    .as_deref()
-                    .or(Some(snapshot.project_root.as_path())),
-            );
+            let root = def.workspace_root_for_file_with_project_root(file, Some(project_root));
             let (rank, reason) = match &root {
                 None => (
                     4,
@@ -1763,6 +1814,7 @@ impl DiagnosticsCollection {
                         producer: Some(producer),
                         root,
                         reason,
+                        reason_code: None,
                     },
                 ));
             }
@@ -1969,7 +2021,9 @@ impl DiagnosticsCollection {
                     "reason": gap.cause.reason,
                 },
             });
-            if gap.reason == NO_DIAGNOSTICS_PRODUCER_REASON {
+            if let Some(code) = gap.cause.reason_code {
+                row["cause"]["reason_code"] = code.into();
+            } else if gap.reason == NO_DIAGNOSTICS_PRODUCER_REASON {
                 let language = aft_base::lang_id::language_by_extension(&gap.file)
                     .map(language_name)
                     .unwrap_or_else(|| {
@@ -2169,8 +2223,6 @@ const RUNNING_WITHOUT_REPORT: &str = "running, but has not published diagnostics
 
 const UNANSWERED_DIAGNOSTICS_REQUEST: &str =
     "the reporting LSP server has not answered the diagnostics request for this file";
-const NO_CURRENT_DIAGNOSTIC_REPORT: &str =
-    "no LSP producer has a current diagnostic report for this file";
 
 /// The cause the scoped sweep recorded for an uncovered file: past the file
 /// cap, or opened without a report before the budget ran out.
@@ -2182,6 +2234,7 @@ fn sweep_cause(sweep: &ScopedSweep, file: &Path) -> Option<CoverageCause> {
             reason: format!(
                 "not examined: a scoped inspect opens at most {SCOPED_SWEEP_FILE_CAP} files; narrow the scope"
             ),
+            reason_code: None,
         });
     }
     sweep
@@ -2191,6 +2244,7 @@ fn sweep_cause(sweep: &ScopedSweep, file: &Path) -> Option<CoverageCause> {
             producer: Some(server_id(key)),
             root: Some(key.root.clone()),
             reason: reason.clone(),
+            reason_code: None,
         })
 }
 
@@ -2325,6 +2379,43 @@ mod payload_count_tests {
     }
 
     #[test]
+    fn unscoped_failed_check_takes_precedence_over_the_sweeps_earlier_success() {
+        let snapshot = snapshot();
+        let key = ServerKey {
+            kind: ServerKind::Python,
+            root: snapshot.project_root.clone(),
+        };
+        let broken = snapshot.project_root.join("broken.py");
+        let stale = snapshot.project_root.join("stale.py");
+        let mut sweep = super::ScopedSweep::default();
+        for file in [&broken, &stale] {
+            sweep
+                .requested_reports
+                .insert((file.clone(), key.clone()), Ok(Vec::new()));
+        }
+        let mut collection = DiagnosticsCollection::default();
+        collection
+            .authoritative_empty_producers
+            .insert("python".into());
+        collection.record_unscoped_unverified_files(
+            &snapshot.project_root,
+            [(key.clone(), broken, true), (key, stale, false)],
+            Some(&sweep),
+            |_| true,
+        );
+
+        let report = collection.into_payload(&snapshot);
+        let gaps = report["gaps"].as_array().expect("diagnostic gaps");
+        assert_eq!(gaps.len(), 1, "{report:#}");
+        assert_eq!(gaps[0]["file"], "broken.py", "{report:#}");
+        assert_eq!(report["complete"], false, "{report:#}");
+        assert!(
+            report["by_producer"]["python"]["errors"].is_null(),
+            "{report:#}"
+        );
+    }
+
+    #[test]
     fn scoped_coverage_marks_only_files_without_applicable_producers_unsupported() {
         let ctx = crate::inspect::test_support::DiagnosticsFixture::default();
         let temp = tempfile::tempdir().unwrap();
@@ -2455,6 +2546,7 @@ mod payload_count_tests {
                     producer: Some(super::server_id(key)),
                     root: Some(key.root.clone()),
                     reason: super::CURRENT_CONTENT_UNVERIFIED_REASON.into(),
+                    reason_code: None,
                 },
             });
         }
@@ -2513,6 +2605,7 @@ mod payload_count_tests {
                 producer: Some(super::server_id(&rust)),
                 root: Some(rust.root.clone()),
                 reason: super::CURRENT_CONTENT_UNVERIFIED_REASON.into(),
+                reason_code: None,
             },
         });
         collected.apply_saved_check(&rust, check, Some(&[file]), |_| false);
@@ -3274,6 +3367,7 @@ mod payload_count_tests {
                 producer: Some("rust".into()),
                 root: Some(PathBuf::from("/repo")),
                 reason: "rust-analyzer is unavailable".into(),
+                reason_code: None,
             },
         });
 

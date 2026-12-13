@@ -249,6 +249,18 @@ pub enum ServerKind {
 }
 
 impl ServerKind {
+    pub(super) fn pyright_diagnostic_source(&self) -> Option<&'static str> {
+        match self {
+            Self::Python => Some("Pyright"),
+            Self::Custom(id) if id.as_ref() == "basedpyright" => Some("basedpyright"),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_project_bounded(&self) -> bool {
+        matches!(self, Self::Rust | Self::Python | Self::Ty)
+    }
+
     pub fn id_str(&self) -> &str {
         match self {
             Self::TypeScript(_) => "typescript",
@@ -417,10 +429,7 @@ impl ServerDef {
             }
         }
 
-        let bounded_to_project = matches!(
-            self.kind,
-            ServerKind::Rust | ServerKind::Python | ServerKind::Ty
-        );
+        let bounded_to_project = self.kind.is_project_bounded();
         let nearest =
             match self.nearest_marker_root(file_path, project_root, bounded_to_project, mode) {
                 Some(nearest) => nearest,
@@ -916,6 +925,25 @@ pub fn builtin_servers() -> Vec<ServerDef> {
 /// Find all server definitions that handle a given file path.
 pub fn servers_for_file(path: &Path, config: &Config) -> Vec<ServerDef> {
     servers_for_file_with_mode(path, config, RootPathMode::Resolve)
+}
+
+/// Extensions for which every enabled server's root policy rejects files
+/// outside the project. Return the first matching kind for diagnostic labels.
+/// This checks only policy, without probing for markers, SDKs or binaries.
+#[doc(hidden)]
+pub fn project_bounded_server_extensions(config: &Config) -> HashMap<String, ServerKind> {
+    let resolver = WalkServerResolver::new(config, RootPathMode::Resolve);
+    resolver
+        .extensions
+        .into_iter()
+        .filter_map(|(extension, indices)| {
+            let first = *indices.first()?;
+            indices
+                .iter()
+                .all(|&index| resolver.servers[index].kind.is_project_bounded())
+                .then(|| (extension, resolver.servers[first].kind.clone()))
+        })
+        .collect()
 }
 
 pub(crate) fn servers_for_file_with_mode(
@@ -1860,12 +1888,13 @@ fn strings(values: &[&str]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     use super::{
-        biome_includes, builtin_servers, is_config_file_path, resolve_lsp_binary, servers_for_file,
-        ServerDef, ServerKind, BIOME_PARSES,
+        biome_includes, builtin_servers, is_config_file_path, project_bounded_server_extensions,
+        resolve_lsp_binary, servers_for_file, ServerDef, ServerKind, BIOME_PARSES,
     };
     use crate::config::{Config, UserServerDef};
 
@@ -2858,6 +2887,40 @@ mod tests {
         let kinds = matching_kinds("/tmp/file.typ", &config);
         assert!(kinds.contains(&ServerKind::Tinymist));
         assert!(kinds.contains(&ServerKind::Custom(Arc::from("tinymist-fork"))));
+    }
+
+    #[test]
+    fn project_bounded_extensions_respect_checker_configuration() {
+        let defaults = project_bounded_server_extensions(&Config::default());
+        assert_eq!(
+            defaults,
+            HashMap::from([
+                ("rs".into(), ServerKind::Rust),
+                ("py".into(), ServerKind::Python),
+                ("pyi".into(), ServerKind::Python),
+            ])
+        );
+
+        let config = Config {
+            disabled_lsp: ["python".into()].into_iter().collect(),
+            experimental_lsp_ty: true,
+            lsp_servers: vec![UserServerDef {
+                id: "custom-rust".into(),
+                extensions: vec!["RS".into()],
+                binary: "custom-rust".into(),
+                root_markers: vec!["Cargo.toml".into()],
+                ..UserServerDef::default()
+            }],
+            ..Config::default()
+        };
+        let policies = project_bounded_server_extensions(&config);
+        assert_eq!(
+            policies,
+            HashMap::from([
+                ("py".into(), ServerKind::Ty),
+                ("pyi".into(), ServerKind::Ty),
+            ])
+        );
     }
 
     #[test]

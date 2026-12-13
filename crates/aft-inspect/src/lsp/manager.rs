@@ -27,7 +27,8 @@ use crate::lsp::client::{
     FLYCHECK_PUBLISH_SETTLE,
 };
 use crate::lsp::diagnostics::{
-    from_lsp_diagnostics, DiagnosticEntry, DiagnosticsStore, StoredDiagnostic,
+    from_lsp_diagnostics, has_pyright_checker_failure, DiagnosticEntry, DiagnosticsStore,
+    StoredDiagnostic, NO_CURRENT_DIAGNOSTIC_REPORT,
 };
 use crate::lsp::document::{
     file_content_hash, read_file_content, DiskSnapshot, DocumentStore, SynchronizedText,
@@ -799,19 +800,19 @@ pub struct PullWorkspaceResult {
     pub supports_workspace: bool,
 }
 
-/// A workspace request keeps the exact result IDs sent to the server because
+/// A workspace request keeps the sent result IDs and their content hashes because
 /// another push or pull can replace the live cache while the lock is released.
 pub(crate) struct PendingWorkspacePull {
     watched_epoch: (ServerInstanceId, u64),
     request: crate::lsp::client::PendingLspRequest,
-    previous_result_ids: HashMap<PathBuf, String>,
+    previous_result_ids: HashMap<PathBuf, (String, [u8; 32])>,
 }
 
 /// The reply retains its request's cache identities through the unlocked wait.
 pub(crate) struct WorkspacePullReply {
     watched_epoch: Option<(ServerInstanceId, u64)>,
     reply: Result<serde_json::Value, LspError>,
-    previous_result_ids: HashMap<PathBuf, String>,
+    previous_result_ids: HashMap<PathBuf, (String, [u8; 32])>,
 }
 
 impl PendingWorkspacePull {
@@ -4795,6 +4796,12 @@ impl LspManager {
     ) -> PullFileOutcome {
         match report {
             lsp_types::DocumentDiagnosticReportKind::Full(full) => {
+                if has_pyright_checker_failure(&key.kind, &full.items) {
+                    self.diagnostics.record_failed_check(key, canonical_path);
+                    return PullFileOutcome::RequestFailed {
+                        reason: NO_CURRENT_DIAGNOSTIC_REPORT.into(),
+                    };
+                }
                 let result_id = full.result_id;
                 let stored =
                     from_lsp_diagnostics(canonical_path.to_path_buf(), full.items, &key.kind);
@@ -4823,9 +4830,9 @@ impl LspManager {
                 // The server says the previous resultId is still valid for the
                 // current document. That is only usable if we already have a
                 // report for this exact server/file; an initial `unchanged`
-                // response cannot prove freshness. A stale watcher entry is
-                // acceptable here because the pull response itself proves the
-                // cached diagnostics still describe the now-synced file.
+                // response cannot prove freshness. For an open document, the
+                // request only offers a previous result for the same text;
+                // an unchanged response can revalidate those cached rows.
                 if let Some(previous) = previous_report {
                     let authoritative = self.clients.get(key).map_or(true, |client| {
                         !client.diagnostics_are_provisional() || client.uses_analysis_progress()
@@ -5276,11 +5283,11 @@ impl LspManager {
             .collect()
     }
 
-    pub(crate) fn unverified_diagnostic_files(&self) -> Vec<(ServerKey, PathBuf)> {
+    pub(crate) fn unverified_diagnostic_files(&self) -> Vec<(ServerKey, PathBuf, bool)> {
         self.diagnostics
             .reports()
             .filter(|(key, file, entry)| !self.report_matches_current_content(key, file, entry))
-            .map(|(key, file, _)| (key.clone(), file.to_path_buf()))
+            .map(|(key, file, entry)| (key.clone(), file.to_path_buf(), entry.check_failed))
             .collect()
     }
 
@@ -5886,7 +5893,8 @@ impl LspManager {
             diagnostic_count
         );
         let key = ServerKey { kind: server, root };
-        let stored = self.receive_diagnostic_push(&key, &file, publish_params, receive_order)?;
+        let (stored, check_failed) =
+            self.receive_diagnostic_push(&key, &file, publish_params, receive_order)?;
         if self
             .clients
             .get(&key)
@@ -5894,7 +5902,8 @@ impl LspManager {
         {
             return None;
         }
-        if self.discard_duplicate_closed_push(&key, &file, &stored, Instant::now()) {
+        if !check_failed && self.discard_duplicate_closed_push(&key, &file, &stored, Instant::now())
+        {
             return None;
         }
         let from_receive_order = version.is_none();
@@ -5916,7 +5925,8 @@ impl LspManager {
                 }
             }
         }
-        if self.is_late_close_reply(&key, &file, version.is_some(), stored.is_empty()) {
+        let diagnostics_empty = stored.is_empty() && !check_failed;
+        if self.is_late_close_reply(&key, &file, version.is_some(), diagnostics_empty) {
             if key.kind == ServerKind::Rust
                 && self.rust_check_state(&key) != RustCheckState::Current
             {
@@ -5932,7 +5942,7 @@ impl LspManager {
             );
             return None;
         }
-        if self.is_inspect_close_clearing(&key, &file, stored.is_empty()) {
+        if self.is_inspect_close_clearing(&key, &file, diagnostics_empty) {
             if key.kind == ServerKind::Rust
                 && self.rust_check_state(&key) != RustCheckState::Current
             {
@@ -5948,6 +5958,12 @@ impl LspManager {
                 diagnostic_count
             );
             return None;
+        }
+        if check_failed {
+            self.diagnostics.record_failed_check(&key, &file);
+            self.note_accepted_push_receipt(&key, &file, receive_order);
+            self.queue_publish_document_pull(&key, &file);
+            return Some(file);
         }
         if key.kind == ServerKind::Rust && self.server_supports_pull(&key) {
             // Ignore close clears for the merge cache too, unless a new check
@@ -6083,36 +6099,6 @@ impl LspManager {
         }
         self.close_answering_servers.insert(key.clone());
         true
-    }
-
-    /// True when this publish is the late reply to a scoped inspect's
-    /// `didClose` for a document AFT has since reopened (see
-    /// `late_close_replies`), and must not be stored. A versioned publish
-    /// describes the reopened document, so the reply is no longer expected:
-    /// the server sends it before anything about the reopened document. The
-    /// first unversioned publish is taken as the reply; only an empty one is
-    /// ignored, because a non-empty one is real news about the file, as it is
-    /// for a closed document.
-    fn is_late_close_reply(
-        &mut self,
-        key: &ServerKey,
-        file: &Path,
-        versioned: bool,
-        diagnostics_empty: bool,
-    ) -> bool {
-        if self.late_close_replies.is_empty()
-            || self
-                .late_close_replies
-                .remove(&(key.clone(), file.to_path_buf()))
-                .is_none()
-        {
-            return false;
-        }
-        if versioned {
-            return false;
-        }
-        self.close_answering_servers.insert(key.clone());
-        diagnostics_empty
     }
 
     /// AFT is opening or editing a document. A scoped inspect's close of it
@@ -11620,7 +11606,10 @@ mod current_content_diagnostics_tests {
                 "version={version:?}"
             );
             assert!(!manager.has_authoritative_report_for_file(&file));
-            assert_eq!(manager.unverified_diagnostic_files(), vec![(key, file)]);
+            assert_eq!(
+                manager.unverified_diagnostic_files(),
+                vec![(key, file, false)]
+            );
         }
     }
 
