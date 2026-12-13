@@ -599,7 +599,7 @@ fn windows_posix_attributes_survive_metadata_guard_in_place() {
     assert_no_temporary(dir.path());
 }
 
-const POSIX_NOT_FOUND_LIMIT: Duration = Duration::from_secs(1);
+const POSIX_NAME_GAP_LIMIT: Duration = Duration::from_secs(1);
 
 // On hosted NTFS, traces of successful POSIX replacements showed one racing
 // open hit the deleted old file and return ERROR_ACCESS_DENIED. Other opens
@@ -617,7 +617,7 @@ fn windows_posix_concurrent_reader_has_bounded_name_gaps() {
         concurrent_reader_observes_whole_files(Fault::None, Method::PosixRename);
     assert!(
         streaks.all_recovered_within_limit(),
-        "not all missed-open streaks ended with a whole read within {POSIX_NOT_FOUND_LIMIT:?}"
+        "not all missed-open streaks ended with a whole read within {POSIX_NAME_GAP_LIMIT:?}"
     );
     assert!(
         reads - missing > missing,
@@ -639,20 +639,14 @@ fn windows_posix_unsupported_concurrent_reader_observes_whole_files() {
     }
 }
 
-fn open_concurrent_reader(
+fn open_legacy_concurrent_reader(
     path: &Path,
-    method: Method,
     retries_by_code: &mut std::collections::BTreeMap<u32, usize>,
 ) -> io::Result<File> {
     // Legacy Windows replacement does not promise that a racing open succeeds.
     // An open during delete-pending can report access denied even with delete
     // sharing, and a sharing violation is also possible on this path.
-    let budget = if method == Method::MoveFile {
-        Duration::from_secs(30)
-    } else {
-        Duration::from_millis(25)
-    };
-    let deadline = Instant::now() + budget;
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let result = File::open(path);
         let Some(code) = result.as_ref().err().and_then(io::Error::raw_os_error) else {
@@ -661,8 +655,10 @@ fn open_concurrent_reader(
         let code = code as u32;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero()
-            || !(matches!(code, ERROR_ACCESS_DENIED | ERROR_DELETE_PENDING)
-                || method == Method::MoveFile && code == ERROR_SHARING_VIOLATION)
+            || !matches!(
+                code,
+                ERROR_ACCESS_DENIED | ERROR_DELETE_PENDING | ERROR_SHARING_VIOLATION
+            )
         {
             return result;
         }
@@ -672,18 +668,27 @@ fn open_concurrent_reader(
 }
 
 #[derive(Default)]
-struct NotFoundStreaks {
+struct NameGapStreaks {
     started_at: Option<Instant>,
     count: usize,
     longest_closed: Duration,
 }
 
-impl NotFoundStreaks {
-    fn record_missed_open(&mut self, now: Instant) {
+impl NameGapStreaks {
+    fn record_failed_open(&mut self, now: Instant, error: &io::Error) -> bool {
+        // Match the product's retryable open errors for a previously seen file.
+        // Observe the first failure directly instead of hiding it behind retries.
+        if !matches!(
+            error.raw_os_error().map(|code| code as u32),
+            Some(ERROR_FILE_NOT_FOUND | ERROR_ACCESS_DENIED | ERROR_DELETE_PENDING)
+        ) {
+            return false;
+        }
         if self.started_at.is_none() {
             self.started_at = Some(now);
             self.count += 1;
         }
+        true
     }
 
     fn record_whole_read(&mut self, now: Instant) {
@@ -694,7 +699,7 @@ impl NotFoundStreaks {
 
     fn can_wait_for_recovery(&self, now: Instant) -> bool {
         self.started_at
-            .is_some_and(|started_at| now - started_at < POSIX_NOT_FOUND_LIMIT)
+            .is_some_and(|started_at| now - started_at < POSIX_NAME_GAP_LIMIT)
     }
 
     fn longest_observed(&self, now: Instant) -> Duration {
@@ -703,20 +708,25 @@ impl NotFoundStreaks {
     }
 
     fn all_recovered_within_limit(&self) -> bool {
-        self.started_at.is_none() && self.longest_closed <= POSIX_NOT_FOUND_LIMIT
+        self.started_at.is_none() && self.longest_closed <= POSIX_NAME_GAP_LIMIT
     }
 }
 
 #[test]
-fn windows_posix_concurrent_reader_tracks_not_found_streaks() {
+fn windows_posix_concurrent_reader_tracks_name_gap_streaks() {
+    let denied = io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32);
+    let missing = io::Error::from_raw_os_error(ERROR_FILE_NOT_FOUND as i32);
+    let pending = io::Error::from_raw_os_error(ERROR_DELETE_PENDING as i32);
+    let sharing = io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION as i32);
     let start = Instant::now();
-    let mut streaks = NotFoundStreaks::default();
+    let mut streaks = NameGapStreaks::default();
     streaks.record_whole_read(start);
+    assert!(!streaks.record_failed_open(start, &sharing));
     assert_eq!(streaks.count, 0);
 
-    streaks.record_missed_open(start);
+    assert!(streaks.record_failed_open(start, &denied));
     let second_miss = start + Duration::from_millis(750);
-    streaks.record_missed_open(second_miss);
+    assert!(streaks.record_failed_open(second_miss, &missing));
     assert_eq!(streaks.count, 1);
     assert_eq!(
         streaks.longest_observed(second_miss),
@@ -731,9 +741,9 @@ fn windows_posix_concurrent_reader_tracks_not_found_streaks() {
     assert!(!streaks.can_wait_for_recovery(start + Duration::from_secs(1)));
 
     let start = start + Duration::from_secs(2);
-    streaks.record_missed_open(start);
+    assert!(streaks.record_failed_open(start, &pending));
     streaks.record_whole_read(start + Duration::from_micros(1_000_001));
-    streaks.record_missed_open(start + Duration::from_secs(2));
+    assert!(streaks.record_failed_open(start + Duration::from_secs(2), &missing));
     let end = start + Duration::from_millis(2_050);
     streaks.record_whole_read(end);
     assert_eq!(streaks.count, 3);
@@ -744,10 +754,42 @@ fn windows_posix_concurrent_reader_tracks_not_found_streaks() {
     assert!(!streaks.all_recovered_within_limit());
 }
 
+#[test]
+fn windows_posix_concurrent_reader_counts_a_delete_pending_name_as_a_gap() {
+    use windows_sys::Win32::Storage::FileSystem::{FileDispositionInfo, FILE_DISPOSITION_INFO};
+
+    let (_dir, path) = fixture();
+    let handle = OpenOptions::new().access_mode(DELETE).open(&path).unwrap();
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // Legacy disposition leaves the name delete-pending while the handle is held.
+    // SAFETY: the live handle has delete access and the buffer matches the info class.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            handle.as_raw_handle(),
+            FileDispositionInfo,
+            (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+            std::mem::size_of_val(&disposition) as u32,
+        )
+    };
+    assert_ne!(ok, 0, "{}", io::Error::last_os_error());
+    let error = File::open(&path).unwrap_err();
+    assert!(
+        matches!(
+            error.raw_os_error().map(|code| code as u32),
+            Some(ERROR_ACCESS_DENIED | ERROR_DELETE_PENDING)
+        ),
+        "expected a delete-pending open refusal, got {error}"
+    );
+    let mut streaks = NameGapStreaks::default();
+    assert!(streaks.record_failed_open(Instant::now(), &error));
+    assert_eq!(streaks.count, 1);
+    assert!(!streaks.all_recovered_within_limit());
+}
+
 fn concurrent_reader_observes_whole_files(
     fault: Fault,
     method: Method,
-) -> (usize, usize, NotFoundStreaks) {
+) -> (usize, usize, NameGapStreaks) {
     use std::io::Read;
     use std::sync::mpsc::{channel, sync_channel};
 
@@ -771,7 +813,7 @@ fn concurrent_reader_observes_whole_files(
         let (old, new) = (old.clone(), new.clone());
         std::thread::spawn(move || {
             let mut missing = 0;
-            let mut streaks = NotFoundStreaks::default();
+            let mut streaks = NameGapStreaks::default();
             let mut missing_codes = std::collections::BTreeMap::new();
             let mut retries_by_code = std::collections::BTreeMap::new();
             let mut reads = 0;
@@ -781,7 +823,12 @@ fn concurrent_reader_observes_whole_files(
             while !stop.load(Ordering::Acquire)
                 || method == Method::PosixRename && streaks.can_wait_for_recovery(Instant::now())
             {
-                let result = open_concurrent_reader(&path, method, &mut retries_by_code)
+                let opened = if method == Method::MoveFile {
+                    open_legacy_concurrent_reader(&path, &mut retries_by_code)
+                } else {
+                    File::open(&path)
+                };
+                let result = opened
                     .map_err(|error| ("open", error))
                     .and_then(|mut file| {
                         let mut content = Vec::with_capacity(old.len());
@@ -800,18 +847,18 @@ fn concurrent_reader_observes_whole_files(
                             streaks.record_whole_read(Instant::now());
                         }
                     }
-                    Err((stage, error))
-                        if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) =>
-                    {
+                    Err((stage, error)) => {
+                        let missed = if method == Method::PosixRename {
+                            stage == "open" && streaks.record_failed_open(Instant::now(), &error)
+                        } else {
+                            error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32)
+                        };
+                        assert!(missed, "reader {stage}: {error}");
                         missing += 1;
-                        if stage == "open" {
-                            streaks.record_missed_open(Instant::now());
-                        }
                         *missing_codes
                             .entry((stage, error.raw_os_error()))
                             .or_insert(0usize) += 1;
                     }
-                    Err((stage, error)) => panic!("reader {stage}: {error}"),
                 }
                 reads += 1;
                 // Accept the pause only after closing the read handle. Stay
@@ -875,7 +922,7 @@ fn concurrent_reader_observes_whole_files(
         read_result.unwrap();
     LAST_REASON.with(|reason| {
         eprintln!(
-            "concurrent-reader reads={reads} missing={missing} not_found_streaks={} longest_not_found_streak_us={longest_streak_us} not_found_streak_open={} missing_by_stage_and_os_code={missing_codes:?} open_retries_by_os_code={retries_by_code:?} last_writer_reason={}",
+            "concurrent-reader reads={reads} missing={missing} name_gap_streaks={} longest_name_gap_streak_us={longest_streak_us} name_gap_streak_open={} missing_by_stage_and_os_code={missing_codes:?} open_retries_by_os_code={retries_by_code:?} last_writer_reason={}",
             streaks.count,
             streaks.started_at.is_some(),
             reason.borrow(),
