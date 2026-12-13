@@ -812,6 +812,7 @@ fn workspace_reply(
             .diagnostics
             .result_ids_for_server(key)
             .into_iter()
+            .map(|(file, id, hash)| (file, (id, hash)))
             .collect(),
     }
 }
@@ -1016,6 +1017,78 @@ fn workspace_pull_preserves_versions_and_refreshes_unchanged_reports() {
         !manager.diagnostics.entries_for_file(&file)[0]
             .1
             .from_document_pull
+    );
+}
+
+fn workspace_unchanged_fixture() -> (tempfile::TempDir, LspManager, ServerKey, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let key = key(&canonicalize_for_lsp(tmp.path()).unwrap());
+    let file = key.root.join("lib.rs");
+    std::fs::write(&file, "fn old_text() {}\n").unwrap();
+    let mut manager = LspManager::new();
+    let mut client = lifecycle_fake_client_with_env(
+        &manager,
+        &key,
+        [
+            ("AFT_FAKE_LSP_PULL", "1"),
+            ("AFT_FAKE_LSP_WORKSPACE", "1"),
+            ("AFT_FAKE_LSP_WS_UNCHANGED", "1"),
+        ],
+    );
+    client.set_rust_analyzer_quiescent(true);
+    manager.clients.insert(key.clone(), client);
+    manager.sync_document_version_for_test(&key, &file, 7);
+    let reply = workspace_reply(
+        &manager,
+        &key,
+        json!({"items": [{
+            "uri": uri_for_path(&file).unwrap(), "version": 7, "kind": "full", "resultId": "old",
+            "items": [{
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+                "severity": 1, "message": "diagnostic from old text"
+            }]
+        }]}),
+    );
+    manager.finish_workspace_pull(&key, reply).unwrap();
+    assert!(manager.has_authoritative_report_for_file(&file));
+    (tmp, manager, key, file)
+}
+
+#[test]
+fn workspace_pull_omits_result_id_after_outside_write() {
+    let (_tmp, mut manager, key, file) = workspace_unchanged_fixture();
+    std::fs::write(&file, "fn fixed_text() {}\n").unwrap();
+    // The fake server echoes unchanged items only for result IDs it receives.
+    let result = manager.pull_workspace_diagnostics(&key, None).unwrap();
+    assert!(
+        result.complete && result.files_reported.is_empty(),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn workspace_pull_rejects_unchanged_after_document_sync_in_flight() {
+    let (_tmp, mut manager, key, file) = workspace_unchanged_fixture();
+    let pending = manager.begin_workspace_pull(&key).unwrap().unwrap();
+    let reply = pending.wait(Duration::from_secs(5));
+    assert_eq!(
+        reply.reply.as_ref().unwrap()["items"][0]["resultId"],
+        "next-old"
+    );
+
+    std::fs::write(&file, "fn fixed_text() {}\n").unwrap();
+    manager.invalidate_diagnostic_content(&key, &file);
+    // The fake server puts version 99 on its unchanged replies. Simulate an
+    // edit syncing that version before the manager consumes the reply.
+    manager.sync_document_version_for_test(&key, &file, 99);
+    let result = manager.finish_workspace_pull(&key, reply).unwrap();
+    assert!(
+        !manager.has_authoritative_report_for_file(&file),
+        "{result:?}"
+    );
+    assert!(
+        !result.complete && result.files_reported.is_empty(),
+        "{result:?}"
     );
 }
 
