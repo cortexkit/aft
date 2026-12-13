@@ -509,13 +509,22 @@ fn gh_shim_governed_latch_refuses_bot_commands_across_restarts() {
     assert_eq!(run(&write, true).status.code(), Some(73));
     assert_eq!(run(&read, true).status.code(), Some(73));
 
-    write_fresh_manifest(&state, unix_seconds());
+    write_fresh_manifest_from_fixture(
+        &state,
+        unix_seconds(),
+        include_str!("fixtures/gh_shim/v20-manifest.json"),
+        20,
+    );
     assert_eq!(run(&["--version"], false).status.code(), Some(73));
     let marker = root.join("ever-governed");
     assert!(
         marker.is_file(),
         "accepting a signed manifest must latch governance"
     );
+    let read_with_manifest = run(&read, true);
+    assert_eq!(read_with_manifest.status.code(), Some(86));
+    assert!(String::from_utf8_lossy(&read_with_manifest.stderr)
+        .contains("gh_shim_governance_unavailable"));
     for entry in fs::read_dir(&root).unwrap().map(Result::unwrap) {
         if entry.path() != marker {
             if entry.file_type().unwrap().is_dir() {

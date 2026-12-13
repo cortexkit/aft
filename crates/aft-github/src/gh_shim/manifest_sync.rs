@@ -148,11 +148,15 @@ static HEALTH: Mutex<Health> = Mutex::new(Health {
 
 #[doc(hidden)]
 pub fn health() -> Value {
+    health_at(&StatePaths::process_root())
+}
+
+fn health_at(root: &Path) -> Value {
     let mut health = HEALTH
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    health.governed = super::governed_state::governed(&StatePaths::process_root());
+    health.governed = super::governed_state::governed(root);
     serde_json::to_value(health).unwrap_or(Value::Null)
 }
 

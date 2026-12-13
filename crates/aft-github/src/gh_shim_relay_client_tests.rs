@@ -730,6 +730,23 @@ fn refusal_explanation_table_covers_bot_request_codes() {
     }
 }
 
+#[test]
+fn digest_mismatch_uses_existing_unsupported_action_text() {
+    let code = crate::gh_shim_relay::ACTION_DIGEST_UNSUPPORTED;
+    let facts =
+        RefusalFacts::from_reply(&json!({"transmission":"not_sent", "retry_same_nonce": false}));
+    let text = refusal_text("Plexus", code, &facts, None);
+    assert!(
+        text.contains("This request action or shape is not supported. Nothing reached GitHub."),
+        "{text}"
+    );
+    assert!(
+        text.contains("An operator must fix the setup, grants, or policy."),
+        "{text}"
+    );
+    assert!(!text.contains("Rerunning"), "{text}");
+}
+
 /// Every refusal code in the vendored Plexus reply vectors has its own
 /// explanation. Without one the shim falls back to saying it doesn't know the
 /// code and that whether anything reached GitHub is unknown, even when the

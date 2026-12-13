@@ -224,7 +224,6 @@ enum RefusalActor {
 // steps, so phase-dependent codes must not promise that nothing reached GitHub.
 // Read-only gates stop before writes; sent-step evidence still takes precedence.
 const REFUSAL_EXPLANATIONS: &[(&str, &str, &str, GithubReach, RefusalActor)] = &[
-    (crate::gh_shim_relay::ACTION_DIGEST_UNSUPPORTED, "", "This request action or shape is not supported.", GithubReach::Never, RefusalActor::Operator),
     ("agent_grant_absent", "", "The agent has no grant for this write.", GithubReach::Maybe, RefusalActor::Operator),
     ("agent_grant_excludes_request", "", "The agent's grant does not cover this request.", GithubReach::Never, RefusalActor::Operator),
     ("agent_handle_unknown", "", "The agent's GitHub bot handle is unknown.", GithubReach::Never, RefusalActor::Operator),
@@ -328,8 +327,16 @@ impl RefusalFacts {
 }
 
 fn refusal_text(origin: &str, code: &str, facts: &RefusalFacts, budget_ms: Option<u64>) -> String {
+    let prefix = code_prefix(code);
+    let digest_refusal =
+        prefix == crate::gh_shim_relay::ACTION_DIGEST_UNSUPPORTED && facts.not_sent;
+    let explanation_code = if digest_refusal {
+        "request_kind_unmapped"
+    } else {
+        prefix
+    };
     let explanation = REFUSAL_EXPLANATIONS.iter().find(|(name, selector, ..)| {
-        *name == code_prefix(code)
+        *name == explanation_code
             && (selector.is_empty()
                 || selector.split_once('=').is_some_and(|(key, value)| {
                     detail_field(code_detail(code), key)
@@ -340,7 +347,7 @@ fn refusal_text(origin: &str, code: &str, facts: &RefusalFacts, budget_ms: Optio
     if let Some(message) = facts
         .detail_message
         .as_deref()
-        .filter(|_| origin == "Plexus")
+        .filter(|_| origin == "Plexus" && !digest_refusal)
     {
         text.push_str(message);
     } else if let Some((_, _, sentence, _, _)) = explanation {
@@ -381,7 +388,11 @@ fn refusal_text(origin: &str, code: &str, facts: &RefusalFacts, budget_ms: Optio
             .collect();
         text.push_str(&format!(" Already-sent write steps: {}.", steps.join(", ")));
     }
-    let actor = explanation.map(|(_, _, _, _, actor)| *actor);
+    let actor = if digest_refusal {
+        Some(RefusalActor::Operator)
+    } else {
+        explanation.map(|(_, _, _, _, actor)| *actor)
+    };
     if let Some(actor) = actor {
         text.push_str(match actor {
             RefusalActor::Agent => " The agent must change the request.",

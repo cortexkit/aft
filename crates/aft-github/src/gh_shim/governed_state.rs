@@ -1,4 +1,4 @@
-use super::{manifest_guard::manifest_state_was_provisioned, state_paths, StatePaths};
+use super::{manifest_guard::manifest_was_accepted, state_paths, StatePaths};
 use serde_json::Value;
 use std::{fs, io, path::Path};
 
@@ -13,7 +13,7 @@ pub(super) fn is_set(root: &Path) -> bool {
 }
 
 pub(super) fn governed(root: &Path) -> bool {
-    let evidence = |root| is_set(root) || manifest_state_was_provisioned(root);
+    let evidence = |root| is_set(root) || manifest_was_accepted(root);
     evidence(root) || evidence(&state_paths::default_root())
 }
 

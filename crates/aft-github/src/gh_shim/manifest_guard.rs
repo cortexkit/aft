@@ -176,21 +176,33 @@ impl<'a> ManifestGuard<'a> {
     }
 }
 
-pub(super) fn manifest_state_was_provisioned(root: &Path) -> bool {
+fn manifest_state_was_provisioned(root: &Path) -> bool {
     [
         "gh-routing-manifest.json",
         trust_root::FILE_NAME,
         trust_root::HIGH_WATER,
+    ]
+    .iter()
+    .any(|name| artifact_present(root, name))
+        || manifest_was_accepted(root)
+}
+
+pub(super) fn manifest_was_accepted(root: &Path) -> bool {
+    [
         "last-valid-manifest.json",
         "manifest-version-high-water.json",
     ]
     .iter()
-    .any(|name| match std::fs::symlink_metadata(root.join(name)) {
+    .any(|name| artifact_present(root, name))
+}
+
+fn artifact_present(root: &Path, name: &str) -> bool {
+    match std::fs::symlink_metadata(root.join(name)) {
         Ok(_) => true,
         // An unreadable record cannot establish that the machine was never
         // provisioned. Only absence permits that fallback.
         Err(error) => error.kind() != io::ErrorKind::NotFound,
-    })
+    }
 }
 
 #[cfg(test)]

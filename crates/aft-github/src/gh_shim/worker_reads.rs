@@ -210,9 +210,11 @@ pub(super) fn refuse_without_manifest(args: &[OsString], paths: &StatePaths) -> 
     }
     let relay = RelayContext::from_process();
     let signals = native_guard::ShellSignals::from_process();
+    if signals.sandboxed || signals.worker_marked {
+        // The native guard already prevents these shells from falling back.
+        return None;
+    }
     if relay.worker_broker.is_some()
-        || signals.sandboxed
-        || signals.worker_marked
         || (ticket_present(&relay) && !matches!(lookup(paths, &relay), Ok(Some(false) | None)))
     {
         return Some(refuse(
@@ -336,17 +338,17 @@ pub(super) fn dispatch(
         Ok(Some(false) | None) => return None,
         Err(text) => {
             let signals = native_guard::ShellSignals::from_process();
-            if refuse_unavailable_identity(paths, &relay) {
-                return Some(refuse(
-                    RefusalCode::GovernanceUnavailable,
-                    GOVERNANCE_UNAVAILABLE_TEXT,
-                ));
-            }
             if relay.worker_broker.is_some() || signals.sandboxed || signals.worker_marked {
                 // A failed identity lookup does not change a read into native gh.
                 return Some(refuse(
                     RefusalCode::GovernanceUnavailable,
                     &format!("gh read failed: {text}"),
+                ));
+            }
+            if ticket_present(&relay) && governed_state::governed(&paths.root) {
+                return Some(refuse(
+                    RefusalCode::GovernanceUnavailable,
+                    GOVERNANCE_UNAVAILABLE_TEXT,
                 ));
             }
             return None;

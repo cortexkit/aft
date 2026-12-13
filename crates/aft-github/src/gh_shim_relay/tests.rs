@@ -1077,8 +1077,10 @@ async fn production_transport_opens_a_delegating_stamps_route_under_its_scope() 
         opens[0]
     );
     let requests = daemon.requests();
-    assert_eq!(requests.len(), 1);
-    assert!(requests[0]["arguments"].get("assertion").is_none());
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["name"], "role.describe");
+    assert_eq!(requests[1]["arguments"]["op"], "bot_request");
+    assert!(requests[1]["arguments"].get("assertion").is_none());
     let closes = daemon.closes(1).await;
     assert_eq!(
         closes.len(),
@@ -1153,7 +1155,11 @@ async fn a_write_after_a_scope_close_relays_the_daemons_typed_refusal() {
     assert_eq!(opens.len(), 2, "one open per write: {opens:?}");
     assert!(opens.iter().all(is_scoped_open), "{opens:?}");
     assert_eq!(
-        daemon.requests().len(),
+        daemon
+            .requests()
+            .iter()
+            .filter(|body| body["arguments"]["op"] == "bot_request")
+            .count(),
         1,
         "the refused write was never sent"
     );
@@ -2320,6 +2326,13 @@ async fn published_sdk_reservation_does_not_send_until_committed_and_releases_on
     let relay = GhRelay {
         transport: daemon.transport().await,
     };
+    let writes = || {
+        daemon
+            .requests()
+            .into_iter()
+            .filter(|body| body["arguments"]["op"] == "bot_request")
+            .collect::<Vec<_>>()
+    };
     let body = github_call(
         json!({"op":"bot_request","request_nonce":"reserved-before-send","request":{"action":"issue comment"}}),
     );
@@ -2334,13 +2347,13 @@ async fn published_sdk_reservation_does_not_send_until_committed_and_releases_on
         .await
         .expect("published SUBC 0.32.7 must reserve rather than return guard_unsupported");
     assert!(
-        daemon.requests().is_empty(),
+        writes().is_empty(),
         "reserving a writer slot must not enqueue the mutation"
     );
     assert_eq!(daemon.opens()[0]["scope"]["scope_epoch"], 7);
     drop(reservation);
     assert_eq!(daemon.closes(1).await.len(), 1);
-    assert!(daemon.requests().is_empty());
+    assert!(writes().is_empty());
     let sent = ManualSocketClock::new()
         .wait(relay.reserve_bot(
             "/project",
@@ -2351,13 +2364,14 @@ async fn published_sdk_reservation_does_not_send_until_committed_and_releases_on
         ))
         .await
         .unwrap();
-    assert!(daemon.requests().is_empty());
+    assert!(writes().is_empty());
     let queued = sent.send().unwrap();
     let reply = queued.response().await.unwrap();
     assert_eq!(facade_reply(&reply)["result"]["status"], "completed");
-    assert_eq!(daemon.requests().len(), 1);
+    let writes = writes();
+    assert_eq!(writes.len(), 1);
     assert_eq!(
-        daemon.requests()[0]["arguments"]["request_nonce"],
+        writes[0]["arguments"]["request_nonce"],
         "reserved-committed"
     );
     assert_eq!(daemon.closes(2).await.len(), 2);

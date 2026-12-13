@@ -267,7 +267,11 @@ pub(super) async fn fake_daemon(script: DaemonScript) -> FakeDaemon {
                                 if let Some(first) = held.take() {
                                     deferred.push(first);
                                 }
-                                if script.end_scope_after_first_write && scoped && !scope_ended {
+                                if script.end_scope_after_first_write
+                                    && scoped
+                                    && !scope_ended
+                                    && body["arguments"]["op"] == "bot_request"
+                                {
                                     scope_ended = true;
                                     replies.push(
                                         Frame::build(
