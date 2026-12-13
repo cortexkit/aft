@@ -1110,7 +1110,7 @@ async fn runon_completion_reports_an_accepted_job_refusal_once() {
         Some(launch(daemon.connection().clone())),
         serde_json::json!({
             "command": "printf must-not-run",
-            "runon": "linux,8c,12gb",
+            "runon": "linux",
             "background": true,
             "compressed": false,
         }),
@@ -1120,7 +1120,7 @@ async fn runon_completion_reports_an_accepted_job_refusal_once() {
     let done = terminal(ctx.bash_background(), task_id).await;
     assert_eq!(done.info.status, BgTaskStatus::Failed);
     assert_eq!(done.exit_code, None);
-    assert_eq!(done.remote_inputs_captured, Some(true));
+    assert_eq!(done.remote_inputs_captured, Some(true), "{done:?}");
 
     let job_id = id().to_string();
     let expected = format!("runon refused: remote refused: unreachable; command was not run; retry on the same platform; remote job {job_id}");
