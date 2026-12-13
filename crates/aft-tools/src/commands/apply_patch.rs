@@ -1894,15 +1894,15 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(
-            response["success"], false,
+            response["success"], true,
             "{response}; entries: {entries:?}"
         );
         assert_eq!(
-            response["failures"][0]["error"],
-            "move: source and destination are the same file"
+            entries,
+            [std::ffi::OsString::from("note.txt")],
+            "{response}"
         );
-        assert_eq!(entries, [std::ffi::OsString::from("Note.txt")]);
-        assert_eq!(fs::read_to_string(source).unwrap(), "old\n");
+        assert_eq!(fs::read_to_string(dest).unwrap(), "new\n");
     }
 
     #[cfg(windows)]
