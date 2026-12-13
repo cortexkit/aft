@@ -1,3 +1,4 @@
+use crate::access_policy::project_controls::{git_controls, GIT_ENTRY, GIT_INFO};
 use crate::sandbox_profile::SandboxProfile;
 use aft_base::policy_path::contains_resolved;
 use std::path::{Path, PathBuf};
@@ -13,8 +14,19 @@ pub(super) fn add(
         root.join(".cortexkit/aft.jsonc"),
         root.join(".cortexkit/aft/filters"),
     ]);
-    if !root.ancestors().any(|parent| parent.join(".git").exists()) {
-        return Ok(());
+    let local_git = root.join(GIT_ENTRY);
+    if !local_git.exists() {
+        // Protect the default controls even when Git has not been initialized
+        // here or the writable folder sits inside another checkout.
+        profile.write_deny.extend(git_controls(&local_git));
+        profile.write_deny.push(local_git.join(GIT_INFO));
+        if !root
+            .ancestors()
+            .skip(1)
+            .any(|parent| parent.join(GIT_ENTRY).exists())
+        {
+            return Ok(());
+        }
     }
     let git_dirs = query(
         root,

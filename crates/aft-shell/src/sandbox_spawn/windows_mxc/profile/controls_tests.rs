@@ -136,6 +136,41 @@ fn mxc_profile_linked_worktree_keeps_its_git_grants_inside_the_main_checkout_den
 }
 
 #[test]
+fn mxc_profile_protects_absent_git_controls_in_project_and_approved_roots() {
+    let fixture = tempfile::tempdir().unwrap();
+    let base = fixture.path();
+    let project = base.join("project");
+    let approved = base.join("approved");
+    for root in [&project, &approved] {
+        fs::create_dir(root).unwrap();
+        assert!(!root.join(".git").exists());
+    }
+    let project = project.canonicalize().unwrap();
+    let approved = approved.canonicalize().unwrap();
+    let profile = compile(base, project.clone(), vec![approved.clone()]);
+
+    let mut missing = Vec::new();
+    for root in [project, approved] {
+        assert!(profile.writable_roots.contains(&root), "{root:?}");
+        for control in [
+            ".git/config",
+            ".git/config.worktree",
+            ".git/hooks",
+            ".git/info",
+        ] {
+            let path = root.join(control);
+            if !profile.write_deny.contains(&path) {
+                missing.push(path);
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "missing Git control denies: {missing:?}"
+    );
+}
+
+#[test]
 fn mxc_profile_scans_configured_write_folders_for_worker_and_git_controls() {
     let fixture = tempfile::tempdir().unwrap();
     let base = fixture.path();
@@ -174,6 +209,8 @@ fn mxc_profile_scans_configured_write_folders_for_worker_and_git_controls() {
         allowed.join(".mcp.json"),
         allowed.join(".vscode"),
         allowed.join(".cortexkit/aft.jsonc"),
+        allowed.join(".git/config"),
+        allowed.join(".git/hooks"),
         allowed.join("custom-hooks"),
         external.join(".git/hooks"),
     ] {
