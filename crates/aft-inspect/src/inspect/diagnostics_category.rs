@@ -3001,29 +3001,43 @@ mod payload_count_tests {
     fn external_reports_are_collected_only_for_the_requested_files() {
         let ctx = crate::inspect::test_support::DiagnosticsFixture::default();
         let external = tempfile::tempdir().unwrap();
-        let outside = external.path().join("selected.rs");
-        let unrelated = external.path().join("unrelated.rs");
+        let root = crate::path_identity::canonicalize_normalized(external.path());
+        let outside = root.join("selected.rs");
+        let unrelated = root.join("unrelated.rs");
+        let key = ServerKey {
+            kind: ServerKind::Rust,
+            root: root.clone(),
+        };
         for file in [&outside, &unrelated] {
             std::fs::write(file, "pub fn f() {}\n").unwrap();
             let mut diagnostic = collection().diagnostics.remove(0).diagnostic;
             diagnostic.file = file.clone();
-            ctx.lsp()
-                .diagnostics_store_mut_for_test()
-                .publish_with_kind(ServerKind::Rust, file.clone(), vec![diagnostic]);
+            ctx.lsp().diagnostics_store_mut_for_test().publish(
+                key.clone(),
+                file.clone(),
+                vec![diagnostic],
+            );
             ctx.lsp().certify_diagnostic_content_for_test(file);
         }
         let files = [outside.clone()];
+        let mut approved = snapshot();
+        approved.approved_project_folders.push(root);
         let scoped =
-            super::collect_warm_working_set(&ctx, &snapshot(), &[], None, Some(&files), None, &[]);
+            super::collect_warm_working_set(&ctx, &approved, &[], None, Some(&files), None, &[]);
         assert_eq!(scoped.diagnostics.len(), 1);
         assert_eq!(scoped.diagnostics[0].diagnostic.file, outside);
         assert_eq!(scoped.producer_reports.len(), 1);
         assert_eq!(scoped.producer_reports[0].1, outside);
 
-        let unscoped =
-            super::collect_warm_working_set(&ctx, &snapshot(), &[], None, None, None, &[]);
+        let unscoped = super::collect_warm_working_set(&ctx, &approved, &[], None, None, None, &[]);
         assert!(unscoped.diagnostics.is_empty());
         assert!(unscoped.producer_reports.is_empty());
+
+        approved.approved_project_folders.clear();
+        let revoked =
+            super::collect_warm_working_set(&ctx, &approved, &[], None, Some(&files), None, &[]);
+        assert!(revoked.diagnostics.is_empty());
+        assert!(revoked.producer_reports.is_empty());
     }
 
     #[test]
@@ -3085,15 +3099,21 @@ mod payload_count_tests {
         std::fs::write(&file, "pub fn f() {}\n").unwrap();
         let mut diagnostic = collection().diagnostics.remove(0).diagnostic;
         diagnostic.file = file.clone();
+        let key = ServerKey {
+            kind: ServerKind::Rust,
+            root: real.clone(),
+        };
         ctx.lsp()
             .diagnostics_store_mut_for_test()
-            .publish_with_kind(ServerKind::Rust, file.clone(), vec![diagnostic]);
+            .publish(key, file.clone(), vec![diagnostic]);
         ctx.lsp().certify_diagnostic_content_for_test(&file);
 
         let files = [alias.join("selected.rs")];
         assert_ne!(files[0], file);
+        let mut approved = snapshot();
+        approved.approved_project_folders.push(real);
         let scoped =
-            super::collect_warm_working_set(&ctx, &snapshot(), &[], None, Some(&files), None, &[]);
+            super::collect_warm_working_set(&ctx, &approved, &[], None, Some(&files), None, &[]);
         assert_eq!(scoped.diagnostics.len(), 1);
         assert_eq!(scoped.diagnostics[0].diagnostic.file, file);
         assert_eq!(scoped.producer_reports[0].1, file);
