@@ -1768,18 +1768,20 @@ mod tests {
     }
 
     #[test]
-    fn patch_syntax_rollback_conflict_preserves_later_bytes_and_move_source() {
+    fn patch_syntax_rollback_conflict_preserves_later_bytes() {
         for with_move in [false, true] {
             let temp = tempfile::tempdir().unwrap();
             let source = temp.path().join("before.ts");
-            let destination = temp.path().join("after.ts");
+            let destination = temp.path().join("BEFORE.ts");
             let target = if with_move { &destination } else { &source };
             let original = "const value = 1;\n";
             let invalid = "const value = {;\n";
             let later = "const value = 2;\n";
             fs::write(&source, original).unwrap();
-            if with_move {
-                fs::write(&destination, "const previous = 0;\n").unwrap();
+            // A move to a new file does not run syntax rollback. A case-only
+            // move on a case-insensitive volume still edits existing bytes.
+            if with_move && !destination.exists() {
+                continue;
             }
             let ctx = crate::test_context(
                 Box::new(crate::parser::TreeSitterProvider::new()),
@@ -1791,7 +1793,7 @@ mod tests {
                 },
             );
             let move_directive = if with_move {
-                "*** Move to: after.ts\n"
+                "*** Move to: BEFORE.ts\n"
             } else {
                 ""
             };
@@ -1815,7 +1817,12 @@ mod tests {
                 );
             assert_eq!(fs::read_to_string(target).unwrap(), later);
             if with_move {
-                assert_eq!(fs::read_to_string(&source).unwrap(), original);
+                let names: Vec<_> = fs::read_dir(temp.path())
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                assert!(names.iter().any(|name| name == "BEFORE.ts"));
+                assert!(!names.iter().any(|name| name == "before.ts"));
                 assert_eq!(response["success"], false, "{response}");
                 assert_eq!(
                     response["failures"][0]["rollback_skipped_reason"],
@@ -1823,7 +1830,7 @@ mod tests {
                 );
                 assert_eq!(
                     response["failures"][0]["error"],
-                    "move: destination changed before syntax rollback; source was not removed"
+                    "move: destination changed before syntax rollback"
                 );
             } else {
                 assert_eq!(response["success"], true, "{response}");
