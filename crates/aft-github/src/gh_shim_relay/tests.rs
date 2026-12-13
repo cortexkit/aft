@@ -1754,7 +1754,7 @@ async fn action_digest_in_scoped_reservation_stays_outside_the_bot_request() {
         json!({"op":"bot_request", "request_nonce":"nonce", "expect":{"repo_binding_generation":1}, "request":{"action":"issue comment","number":42,"body":"hello"}}),
     );
     for (index, digest) in [
-        Some("050bff41fb2c09da3e0554b5d32d0ce0c3b865a568cfaea81eba4a20d079619c"),
+        Some("050bff41fb2c09da3e0554b5d32d0de0c3b865a568cfaea81eba4a20d079619c"),
         None,
     ]
     .into_iter()
