@@ -762,6 +762,8 @@ fn captured_policy_undeclared_command_does_not_claim_to_be_a_write() {
         Some(OsStr::new("1")),
     );
     for raw in [
+        &["config", "list"][..],
+        &["alias", "list"][..],
         &["variable", "get", "REQUIRES_CORE", "-R", "cortexkit/aft"][..],
         &["run", "rerun", "123", "--failed", "--repo", "cortexkit/aft"][..],
     ] {

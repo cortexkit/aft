@@ -53,6 +53,7 @@ use manifest_guard::api_refusal_subject;
 use manifest_guard::unclassified_refusal_text;
 mod state_paths;
 use state_paths::StatePaths;
+mod local_text;
 pub mod manifest_sync;
 mod manifest_wire;
 mod native_guard;
@@ -425,11 +426,8 @@ const UNBOUND_SAFE_COMMANDS: &[&str] = &[
     "attestation verify",
     "extension list",
     "extension search",
-    // Local machine only. `auth status` without a token flag reports which
-    // account is logged in. `config` and `alias` edit the operator's local
-    // gh configuration; managing an alias does not run it. `completion`
-    // prints a shell script (the shell name reads as its subcommand), and
-    // `help` and `version` print text. None of them sends a write to GitHub.
+    // `auth status` reports the login; `config` and `alias` manage local gh
+    // settings. None of these commands writes to GitHub.
     "auth status",
     "config get",
     "config set",
@@ -439,47 +437,6 @@ const UNBOUND_SAFE_COMMANDS: &[&str] = &[
     "alias set",
     "alias delete",
     "alias import",
-    "completion",
-    "completion bash",
-    "completion zsh",
-    "completion fish",
-    "completion powershell",
-    "version",
-    // `help` alone, or `help <command or topic>`: the word names what to
-    // describe, and help never runs it.
-    "help",
-    "help alias",
-    "help api",
-    "help attestation",
-    "help auth",
-    "help browse",
-    "help cache",
-    "help codespace",
-    "help completion",
-    "help config",
-    "help environment",
-    "help exit-codes",
-    "help extension",
-    "help formatting",
-    "help gist",
-    "help gpg-key",
-    "help issue",
-    "help label",
-    "help mintty",
-    "help org",
-    "help pr",
-    "help project",
-    "help reference",
-    "help release",
-    "help repo",
-    "help ruleset",
-    "help run",
-    "help search",
-    "help secret",
-    "help ssh-key",
-    "help status",
-    "help variable",
-    "help workflow",
     // Local git work on a copy: cloning and checking out a pull request
     // fetch from GitHub and write only to the local disk.
     "repo clone",
@@ -854,6 +811,9 @@ fn run_with_native(
     }
     let manifest_guard = manifest_guard::ManifestGuard::new(&paths);
     let mut delegate = |args: &[OsString]| native_dispatch(Some(&manifest_guard), args);
+    if local_text::for_captured_head(args) {
+        return delegate(args);
+    }
     if let Some(status) = cache_delete::dispatch(args, &paths, &manifest_guard, &mut delegate) {
         return status;
     }
@@ -1723,6 +1683,7 @@ fn is_unbound_safe(args: &[OsString]) -> bool {
     }
     READ_ONLY_ACTION_TUPLES.contains(&tuple.as_str())
         || UNBOUND_SAFE_COMMANDS.contains(&tuple.as_str())
+        || local_text::UNBOUND_TUPLES.contains(&tuple.as_str())
 }
 
 /// How a `gh auth` command touches the operator's credentials.
