@@ -537,6 +537,14 @@ fn gh_shim_governed_latch_refuses_bot_commands_across_restarts() {
     let refused = run(&write, true);
     assert_eq!(refused.status.code(), Some(86));
     assert!(String::from_utf8_lossy(&refused.stderr).contains("gh_shim_manifest_unavailable: GitHub writes are refused because this machine's signed routing manifest is missing or invalid"));
+    let worker_read = shim_command(
+        &read, &project, &config, &state, &home, &upstream, &recorder,
+    )
+    .env_remove("AFT_GH_SHIM_TICKET")
+    .env("AFT_GH_SHIM_WORKER", "1")
+    .output()
+    .expect("spawn a worker read after restart");
+    assert_eq!(worker_read.status.code(), Some(86));
     assert!(
         !recorder.exists(),
         "bot commands went through the operator's gh"

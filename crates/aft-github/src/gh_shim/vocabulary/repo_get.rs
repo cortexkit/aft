@@ -115,8 +115,12 @@ fn positive_decimal(segment: &str, max: u64) -> bool {
             .is_ok_and(|value| (1..=max).contains(&value))
 }
 
-fn query_matches(_class: &str, rule: Option<&Value>, query: &Value) -> bool {
-    let Some(rule) = rule else { return true };
+fn query_matches(class: &str, rule: Option<&Value>, query: &Value) -> bool {
+    let Some(rule) = rule else {
+        return class == "read"
+            || query.is_null()
+            || query.as_object().is_some_and(|fields| fields.is_empty());
+    };
     let Some(fields) = rule.as_object() else {
         return false;
     };

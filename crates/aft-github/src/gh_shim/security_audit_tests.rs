@@ -1312,11 +1312,7 @@ fn audit_worker_read_still_reaches_the_broker() {
     let seen = seen.lock().unwrap().clone();
     assert_eq!(
         seen,
-        vec![
-            "gh_shim.session_context",
-            "gh_shim.session_context",
-            "gh_shim.read_request"
-        ],
+        vec!["gh_shim.session_context", "gh_shim.read_request"],
         "a worker read must authenticate its session and read through the broker"
     );
     server.join().unwrap();
