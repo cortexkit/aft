@@ -1,0 +1,9 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "note": "The shared translator accepts known keys with surrounding whitespace, including aft_search arguments. Canonical search requests still map to the same native arguments; retrieval, scoring, and rendering are unchanged."
+}

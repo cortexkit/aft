@@ -34,12 +34,36 @@ fn call(root: &Path, name: &str, args: Value) -> ToolCallResult {
     let dispatch = |req: RawRequest, ctx: &AppContext| match req.command.as_str() {
         "read" => crate::commands::read::handle_read(&req, ctx),
         "write" => crate::commands::write::handle_write(&req, ctx),
+        "batch" => crate::commands::batch::handle_batch(&req, ctx),
         "grep" => crate::commands::grep::handle_grep(&req, ctx),
         other => panic!("unexpected command: {other}"),
     };
     let ToolCallOutcome::Unary(result) =
         run_tool_call(name, args, &format, &tool_ctx, &ctx, &dispatch, None, None);
     result
+}
+
+#[test]
+fn tool_edit_applies_batch_item_with_a_padded_new_string_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let file = root.join("edit.json");
+    fs::write(&file, r#"{"can_change":[]}"#).unwrap();
+
+    let result = call(
+        &root,
+        "edit",
+        json!({
+            "path": "edit.json",
+            "edits": [{"newString  ": r#""can_change":["Nothing"]"#, "oldString": r#""can_change":[]"#}],
+        }),
+    );
+
+    assert!(result.response.success, "{:?}", result.response);
+    assert_eq!(
+        fs::read_to_string(file).unwrap(),
+        r#"{"can_change":["Nothing"]}"#
+    );
 }
 
 #[cfg(unix)]
