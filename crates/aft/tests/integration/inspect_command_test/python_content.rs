@@ -111,5 +111,42 @@ fn scoped_python_content_after_apply_patch_with_real_pyright() {
         eprintln!("skipping real Pyright test: AFT_TEST_PYRIGHT_LANGSERVER not set");
         return;
     };
-    check_python_after_write(Path::new(&binary), false, true, true);
+    let (_temp, root) = fixture_project();
+    write_file(&root, "pyproject.toml", "[project]\nname = 'fixture'\n");
+    write_file(&root, ".gitignore", "/.cortexkit/\n");
+    let scope = ".cortexkit/scripts/checked.py";
+    write_file(
+        &root,
+        scope,
+        "first: int = 'wrong'\nsecond: str = 1\nthird: bool = 1\n",
+    );
+    let ctx = configured_context_with_diagnostics_timeout(&root, 1500);
+    ctx.lsp()
+        .override_binary(ServerKind::Python, PathBuf::from(binary));
+
+    let mut before = scoped_diagnostics_inspect(&ctx, "python-before-fix", scope);
+    for _ in 0..3 {
+        if before["complete"] == true {
+            break;
+        }
+        before = scoped_diagnostics_inspect(&ctx, "python-before-fix-warm", scope);
+    }
+    assert_eq!(before["complete"], true, "{before:#}");
+    assert_eq!(before["summary"]["diagnostics"]["errors"], 3, "{before:#}");
+
+    patch_python(
+        &ctx,
+        format!(
+            "*** Begin Patch\n*** Update File: {scope}\n@@\n-first: int = 'wrong'\n-second: str = 1\n-third: bool = 1\n+first: int = 1\n+second: str = 'right'\n+third: bool = True\n*** End Patch"
+        ),
+    );
+    let mut after = scoped_diagnostics_inspect(&ctx, "python-after-fix", scope);
+    for _ in 0..3 {
+        if after["complete"] == true {
+            break;
+        }
+        after = scoped_diagnostics_inspect(&ctx, "python-after-fix-warm", scope);
+    }
+    assert_eq!(after["complete"], true, "{after:#}");
+    assert_eq!(after["summary"]["diagnostics"]["errors"], 0, "{after:#}");
 }
