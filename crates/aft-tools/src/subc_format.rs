@@ -5822,6 +5822,21 @@ mod bash_companion_format_tests {
     }
 
     #[test]
+    fn running_bash_status_includes_the_remote_timing_split() {
+        let text = status_text(
+            json!({
+                "task_id": "bash-1",
+                "status": "running",
+                "mode": "pipes",
+                "remote_job_id": "0192a64a-1234-7000-8000-000000000001",
+                "remote_phase_note": "queued 58m 45s, then running 1m 17s; the runner stops it 4200 s after it started",
+            }),
+            None,
+        );
+        assert_eq!(text.lines().next(), Some("Task bash-1: running · remote job 0192a64a-1234-7000-8000-000000000001 · queued 58m 45s, then running 1m 17s; the runner stops it 4200 s after it started"));
+    }
+
+    #[test]
     fn running_bash_status_without_an_assigned_remote_job_keeps_its_header() {
         let text = status_text(
             json!({

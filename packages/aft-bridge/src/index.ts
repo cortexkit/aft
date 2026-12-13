@@ -111,6 +111,7 @@ export {
   mergeWatchLineBatches,
   WATCH_EACH_LINE_NEEDS_BACKGROUND,
 } from "./bash-watch-lines.js";
+export { formatBashRemoteTiming } from "./bash-reminder.js";
 export {
   WatchBatchAdmissions,
   WatchBatchProgress,
