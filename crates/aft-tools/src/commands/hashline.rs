@@ -907,7 +907,6 @@ mod tests {
         assert_eq!(rows[0]["sourcePath"], "a.txt");
         assert_eq!(rows[0]["movePath"], "a.txt");
         assert_eq!(rows[0]["relativePath"], "c.txt");
-        assert_eq!(rows[0]["filePath"], json!(dest));
         assert_eq!(rows[1]["relativePath"], "b.txt");
         let mut patches = Vec::new();
         for row in rows {

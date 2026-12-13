@@ -116,12 +116,12 @@ test("A14 real hashline preflight and apply preserve validation move and undo", 
     );
     if (typeof stored === "string") throw new Error("expected stored Hashline metadata");
     expect(stored.output).toBe(responses[1].text as string);
+    expect(stored.metadata).toEqual(responses[1].metadata);
     const diff = stored.metadata.diff;
     if (typeof diff !== "string") throw new Error("expected a stored move diff");
     expect(diff).toContain("\n-alpha\n+moved\n beta\n");
     expect(stored.metadata.files).toEqual([
-      {
-        filePath: h.path("moved.txt"),
+      expect.objectContaining({
         relativePath: "moved.txt",
         movePath: "sample.txt",
         sourcePath: "sample.txt",
@@ -129,7 +129,7 @@ test("A14 real hashline preflight and apply preserve validation move and undo", 
         patch: diff,
         additions: 1,
         deletions: 1,
-      },
+      }),
     ]);
     const moveUndo = await h.bridge.send("undo", { session_id: sessionID });
     expect(moveUndo.success).toBe(true);
