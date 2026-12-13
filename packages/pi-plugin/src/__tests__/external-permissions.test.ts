@@ -60,7 +60,9 @@ describe("AFT external-directory isolation", () => {
       }
       return { success: true, text: "ok" };
     });
-    const ctx = restrictedContext(bridge);
+    const ctx = makePluginContext(bridge, {
+      config: { disabled_tools: [], file_access: { outside_project: "refuse" } },
+    });
     registerPiToolSurface(api, ctx, resolvePiToolSurface(ctx.config), "pi");
     const confirm = mock(async () => true);
     const extCtx = Object.assign(makeExtContext(projectRoot), {
