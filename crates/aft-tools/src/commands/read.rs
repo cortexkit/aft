@@ -4732,6 +4732,32 @@ mod hashline_wiring_tests {
     }
 
     #[test]
+    fn hashline_raw_text_preserves_plain_range_and_tagged_display() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("sample.txt");
+        std::fs::write(&path, "skip\r\n  alpha\r\nlast").unwrap();
+        let ctx = registered_context(&root);
+        let mut req = request_for(&path);
+        req.params["start_line"] = json!(2);
+        req.params["end_line"] = json!(3);
+
+        let display = handle_read(&req, &ctx);
+        assert!(display.data.get("hashline_raw_text").is_none());
+        req.params["raw_text"] = json!("hashline");
+        let tagged = handle_read(&req, &ctx);
+        assert!(tagged.success, "{tagged:?}");
+        assert_eq!(tagged.data["hashline_raw_text"], "  alpha\r\nlast");
+        assert_eq!(tagged.data["content"], display.data["content"]);
+        assert_eq!(tagged.data["hashline_tag"], display.data["hashline_tag"]);
+        assert!(tagged.data["hashline_tag"].is_string());
+
+        let inactive = handle_read(&req, &context(&root));
+        assert!(inactive.success, "{inactive:?}");
+        assert!(inactive.data.get("hashline_raw_text").is_none());
+    }
+
+    #[test]
     fn unregistered_read_is_byte_identical_to_legacy_rendering() {
         let temp = tempfile::tempdir().expect("tempdir");
         let path = temp.path().join("sample.txt");
