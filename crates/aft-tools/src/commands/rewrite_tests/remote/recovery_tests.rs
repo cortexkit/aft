@@ -1100,6 +1100,76 @@ async fn runon_non_git_workdir_is_refused_by_name_before_dispatch() {
 }
 
 #[tokio::test]
+async fn runon_completion_reports_an_accepted_job_refusal_once() {
+    let daemon = daemon(Script::AcceptedThenRefused, "exec-remote/v1").await;
+    let project = tempfile::tempdir().unwrap();
+    let ctx = restarted_context(project.path());
+    ctx.update_config(|config| config.experimental_bash_background = true);
+    let response = handle_with_policy(
+        &ctx,
+        Some(launch(daemon.connection().clone())),
+        serde_json::json!({
+            "command": "printf must-not-run",
+            "runon": "linux,8c,12gb",
+            "background": true,
+            "compressed": false,
+        }),
+    );
+    assert!(response.success, "{response:?}");
+    let task_id = response.data["task_id"].as_str().unwrap();
+    let done = terminal(ctx.bash_background(), task_id).await;
+    assert_eq!(done.info.status, BgTaskStatus::Failed);
+    assert_eq!(done.exit_code, None);
+    assert_eq!(done.remote_inputs_captured, Some(true));
+
+    let job_id = id().to_string();
+    let expected = format!("runon refused: remote refused: unreachable; command was not run; retry on the same platform; remote job {job_id}");
+    let status = crate::commands::bash_status::handle(
+        &crate::protocol::RawRequest {
+            id: "runon-status".into(),
+            command: "bash_status".into(),
+            session_id: Some("session".into()),
+            lsp_hints: None,
+            params: serde_json::json!({"task_id": task_id}),
+        },
+        &ctx,
+    );
+    assert!(!status.success, "{status:?}");
+    assert_eq!(crate::subc_format::format_response("bash_status", &status, false), expected);
+
+    let frame = |registry: &BgTaskRegistry| {
+        registry
+            .pending_completions_for_session("session")
+            .into_iter()
+            .find(|completion| completion.task_id == task_id)
+            .map(|completion| serde_json::to_value(completion.into_push_frame()).unwrap())
+    };
+    let assert_notice = |frame: &serde_json::Value| {
+        let notice = crate::bash_background::notice_text::completion(frame);
+        assert_eq!(notice.lines().filter(|line| line.trim() == expected).count(), 1, "{notice}");
+        assert_eq!(notice.matches("runon refused:").count(), 1, "{notice}");
+        assert!(!notice.contains("remote executor refused before start"), "{notice}");
+        assert_eq!(notice.matches("retry on the same platform").count(), 1, "{notice}");
+        assert_eq!(notice.matches(&job_id).count(), 1, "{notice}");
+    };
+    let live = wait_for("the live registry must queue the accepted job refusal", || {
+        frame(ctx.bash_background())
+    })
+    .await;
+    assert_notice(&live);
+
+    remote_worker_exited(task_id).await;
+    let restarted = registry();
+    let storage = crate::bash_background::task_storage_dir(&ctx);
+    restarted.replay_session(&storage, "session").unwrap();
+    let replayed = wait_for("the restarted registry must queue the accepted job refusal", || {
+        frame(&restarted)
+    })
+    .await;
+    assert_notice(&replayed);
+}
+
+#[tokio::test]
 async fn runon_completion_masks_and_deduplicates_a_refusal_naming_a_credential() {
     const SECRET: &str = "fixture-query-token";
     const MASKED_QUERY: &str = "?token=<REDACTED_SECRET>";
