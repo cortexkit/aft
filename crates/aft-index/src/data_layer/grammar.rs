@@ -188,6 +188,32 @@ pub(super) fn extract(
     language: &str,
     path: &std::path::Path,
 ) -> Result<aft_store::content::ContentRecord, ManifestJoinError> {
+    extract_with_hdl_parse(source, language, path, None)
+}
+
+pub(super) fn extract_classified(
+    source: &[u8],
+    path: &str,
+    classified: super::content::ClassifiedLanguage,
+) -> Result<aft_store::content::ContentRecord, ManifestJoinError> {
+    let mut record = extract_with_hdl_parse(
+        source,
+        &classified.name,
+        std::path::Path::new(path),
+        classified.hdl_parse,
+    )?;
+    // Without these markers a configuration file's TODOs are reported as
+    // unread; the resolver still reads its bytes.
+    let _ = super::content::add_config_markers(&mut record, path, source);
+    Ok(record)
+}
+
+pub(super) fn extract_with_hdl_parse(
+    source: &[u8],
+    language: &str,
+    path: &std::path::Path,
+    hdl_parse: Option<Result<tree_sitter::Tree, AftError>>,
+) -> Result<aft_store::content::ContentRecord, ManifestJoinError> {
     request(language)?;
     #[cfg(any(test, feature = "test-support"))]
     if extraction_for_test(source) == Some(TestExtraction::Failure) {
@@ -197,7 +223,8 @@ pub(super) fn extract(
         use super::content::SyntaxTree;
         let text =
             std::str::from_utf8(source).map_err(|_| ManifestJoinError::InvalidSourceEncoding)?;
-        let tree = crate::parser::downloaded::parse_hdl(path, text)
+        let tree = hdl_parse
+            .unwrap_or_else(|| crate::parser::downloaded::parse_hdl(path, text))
             .map_err(crate::callgraph_store::join::extraction_error)?;
         super::content::extract_parsed(
             source,
