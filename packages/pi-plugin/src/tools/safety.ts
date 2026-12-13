@@ -249,7 +249,7 @@ export function registerSafetyTool(pi: ExtensionAPI, ctx: PluginContext): void {
           if (filePath) previewReq.file = filePath;
           const preview = await callBridge(bridge, "undo_preview", previewReq, extCtx);
           for (const file of new Set(responsePaths(preview))) {
-            await assertExternalDirectoryPermission(extCtx, file, {
+            await assertExternalDirectoryPermission(ctx, extCtx, file, {
               restrictToProjectRoot,
             });
           }
@@ -261,8 +261,9 @@ export function registerSafetyTool(pi: ExtensionAPI, ctx: PluginContext): void {
             for (const file of checkpointFiles) {
               if (checked.has(file)) continue;
               checked.add(file);
-              await assertExternalDirectoryPermission(extCtx, file, {
+              await assertExternalDirectoryPermission(ctx, extCtx, file, {
                 restrictToProjectRoot,
+                operation: "read",
               });
             }
           }
@@ -275,7 +276,7 @@ export function registerSafetyTool(pi: ExtensionAPI, ctx: PluginContext): void {
           if (files) previewReq.files = files;
           const preview = await callBridge(bridge, "checkpoint_paths", previewReq, extCtx);
           for (const file of new Set(responsePaths(preview))) {
-            await assertExternalDirectoryPermission(extCtx, file, {
+            await assertExternalDirectoryPermission(ctx, extCtx, file, {
               restrictToProjectRoot,
             });
           }
@@ -288,7 +289,9 @@ export function registerSafetyTool(pi: ExtensionAPI, ctx: PluginContext): void {
           // so, as for restore, each saved path the engine says it would
           // remove is checked too before anything is removed.
           const purgeTarget = await resolvePathArg(extCtx.cwd, params.path);
-          await assertExternalDirectoryPermission(extCtx, purgeTarget, { restrictToProjectRoot });
+          await assertExternalDirectoryPermission(ctx, extCtx, purgeTarget, {
+            restrictToProjectRoot,
+          });
           const preview = await callBridge(
             bridge,
             "safety_purge_paths",
@@ -296,7 +299,7 @@ export function registerSafetyTool(pi: ExtensionAPI, ctx: PluginContext): void {
             extCtx,
           );
           for (const file of new Set(responsePaths(preview))) {
-            await assertExternalDirectoryPermission(extCtx, file, {
+            await assertExternalDirectoryPermission(ctx, extCtx, file, {
               restrictToProjectRoot,
             });
           }

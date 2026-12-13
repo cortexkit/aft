@@ -1463,6 +1463,23 @@ impl AccessPolicy {
         self.decide_capability_using(operation, kind, path, FloorView::FileTools)
     }
 
+    /// True only when a saved grant covers the request and policy still allows it.
+    pub fn saved_grant_covers(
+        &self,
+        operation: AccessOperation,
+        kind: GrantKind,
+        path: &Path,
+    ) -> bool {
+        self.scope_grants_denial
+            .or_else(scope_grants_denial)
+            .is_none()
+            && self
+                .grants
+                .iter()
+                .any(|grant| grant.covers_kind(operation, path, kind))
+            && self.decide_capability(operation, kind, path) == AccessDecision::Allow
+    }
+
     fn decide_capability_using(
         &self,
         operation: AccessOperation,

@@ -30,6 +30,7 @@ pub const EXCLUDED_FINALIZATION_COMMANDS: &[&str] = &[
     "bash_wait_detach",
     "bash_regex_match",
     "bash_artifact_owned",
+    "outside_grant_covers",
     "bash_owned_tasks",
     "bash_drain_completions",
     "bash_notify",
@@ -642,6 +643,7 @@ pub fn attach_bg_completions(
             | "bash_wait_detach"
             | "bash_regex_match"
             | "bash_artifact_owned"
+            | "outside_grant_covers"
             | "bash_owned_tasks"
             | "bash_drain_completions"
             | "bash_notify"

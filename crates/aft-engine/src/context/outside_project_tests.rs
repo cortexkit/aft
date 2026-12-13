@@ -497,6 +497,49 @@ fn outside_project_distinguishes_powershell_reads_and_writes() {
     }
 }
 
+#[test]
+fn saved_outside_grant_probe_requires_scope_operation_and_unblocked_path() {
+    use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
+
+    let f = Fixture::new();
+    f.set(OutsideProject::Allow);
+    let _temp = access_policy::temp::override_roots_for_test(Vec::new());
+    let _route = access_policy::ask_route_guard(Some(consent()));
+    let covered = |operation, kind| {
+        f.ctx
+            .saved_outside_grant_covers("outside", &f.target, operation, kind)
+    };
+    assert!(!covered(AccessOperation::Read, GrantKind::File));
+
+    let db = crate::db::open(&f.ctx.storage_dir().join("aft.db")).unwrap();
+    let key = ScopeKey {
+        owner: "test-owner".into(),
+        scope_ref: "head".into(),
+        epoch: 1,
+    };
+    access_grants::register_scope(&db, &key, None, &f.ctx.config()).unwrap();
+    access_grants::insert(
+        &db,
+        &key,
+        &AccessGrant {
+            path: crate::policy_path::policy_path(&f.target),
+            kind: GrantKind::File,
+            operation: AccessOperation::Read,
+        },
+    )
+    .unwrap();
+    f.ctx.set_db(Arc::new(Mutex::new(db)));
+    f.set(OutsideProject::Refuse);
+    assert!(!covered(AccessOperation::Read, GrantKind::File));
+    let _scope = access_policy::scope_guard(Some(key));
+    assert!(covered(AccessOperation::Read, GrantKind::File));
+    assert!(!covered(AccessOperation::Write, GrantKind::File));
+    assert!(!covered(AccessOperation::Read, GrantKind::Subtree));
+    f.ctx
+        .update_config(|config| config.sandbox.read_deny.push(f.target.clone()));
+    assert!(!covered(AccessOperation::Read, GrantKind::File));
+}
+
 #[cfg(unix)]
 #[test]
 fn outside_project_keeps_copy_budget_asks_under_every_setting() {

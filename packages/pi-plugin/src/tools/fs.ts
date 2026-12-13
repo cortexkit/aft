@@ -187,7 +187,7 @@ export function registerFsTools(pi: ExtensionAPI, ctx: PluginContext, surface: F
           for (const file of files) {
             if (checked.has(file)) continue;
             checked.add(file);
-            await assertExternalDirectoryPermission(extCtx, file, { restrictToProjectRoot });
+            await assertExternalDirectoryPermission(ctx, extCtx, file, { restrictToProjectRoot });
           }
 
           const bridge = bridgeFor(ctx, extCtx.cwd);
@@ -255,7 +255,7 @@ export function registerFsTools(pi: ExtensionAPI, ctx: PluginContext, surface: F
           const checked = new Set([filePath, destination]);
           const restrictToProjectRoot = ctx.config.file_access?.outside_project === "refuse";
           for (const file of checked) {
-            await assertExternalDirectoryPermission(extCtx, file, { restrictToProjectRoot });
+            await assertExternalDirectoryPermission(ctx, extCtx, file, { restrictToProjectRoot });
           }
 
           const bridge = bridgeFor(ctx, extCtx.cwd);

@@ -443,8 +443,9 @@ function outsideDirectoryPattern(root: string): string {
 }
 
 /**
- * Enforce `file_access.outside_project: refuse` even if a live config reload
- * has not reached the engine yet. Under `ask` the engine decides which paths
+ * Enforce `file_access.outside_project: refuse` even before the engine sees
+ * a live config reload. The engine can confirm a saved grant without asking.
+ * Under `ask` the engine decides which paths
  * need a prompt; under `allow` it does not ask, so check OpenCode's rules here.
  * Canonicalize first so an in-project symlink cannot hide an outside target.
  *
@@ -459,7 +460,11 @@ export async function assertExternalDirectoryPermission(
   ctx: PluginContext,
   context: ToolContext,
   target: string,
-  options?: { kind?: "file" | "directory"; serverValidatedRead?: boolean },
+  options?: {
+    kind?: "file" | "directory";
+    operation?: "read" | "write";
+    serverValidatedRead?: boolean;
+  },
 ): Promise<string | undefined> {
   if (!target) return undefined;
 
@@ -491,17 +496,23 @@ export async function assertExternalDirectoryPermission(
   }
 
   if (outsideProject === "refuse") {
-    // A session-owned bash artifact lives outside the project by design. Only
-    // a read the server confirms as one of this session's artifacts passes;
-    // every other external read is denied here even if the server's own
-    // restriction is momentarily off (a live config change reaches this
-    // plugin and the server at slightly different times, and each side must
-    // enforce its own refusal).
+    // Neither an engine's general allow decision nor a matching host rule
+    // can stand in for a saved grant while a config reload is in flight.
     if (
       options?.serverValidatedRead === true &&
       (await isSessionOwnedBashArtifact(ctx, context, absoluteTarget))
     ) {
       return undefined;
+    }
+    try {
+      const grant = await callBridge(ctx, context, "outside_grant_covers", {
+        path: resolved,
+        operation: options?.operation ?? (options?.serverValidatedRead ? "read" : "write"),
+        kind: options?.kind === "directory" ? "subtree" : "file",
+      });
+      if (grant.success === true && grant.covered === true) return undefined;
+    } catch {
+      // An unavailable or older bridge cannot confirm a saved grant.
     }
     notifyRestrictBlocked(ctx, context, absoluteTarget);
     return restrictDenialMessage(absoluteTarget);

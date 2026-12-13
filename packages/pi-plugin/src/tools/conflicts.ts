@@ -94,8 +94,9 @@ export function registerConflictsTool(pi: ExtensionAPI, ctx: PluginContext): voi
         const reqParams: Record<string, unknown> = {};
         const path = (params as { path?: unknown })?.path;
         if (typeof path === "string" && path.trim() !== "") {
-          await assertExternalDirectoryPermission(extCtx, path, {
+          await assertExternalDirectoryPermission(ctx, extCtx, path, {
             restrictToProjectRoot: ctx.config.file_access?.outside_project === "refuse",
+            operation: "read",
           });
           reqParams.path = await resolvePathArg(extCtx.cwd, path);
         }

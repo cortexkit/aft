@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::access_policy::{
-    self, AccessDecision, AccessDenial, AccessOperation, AccessPolicy, OutsideRoots,
+    self, AccessDecision, AccessDenial, AccessOperation, AccessPolicy, GrantKind, OutsideRoots,
 };
 use crate::policy_path::{
     canonicalize_with_link_budget, is_link_loop, resolve_read_path, try_policy_path,
@@ -111,6 +111,64 @@ fn still_resolves_to(path: &Path, resolved: &Path) -> bool {
 const PROJECT_CONTROL_CODE: &str = "access_project_control";
 
 impl super::AppContext {
+    /// A preview for plugin prechecks, not a grant or an authorization to run
+    /// the tool. The tool still resolves and checks the path at dispatch.
+    pub fn saved_outside_grant_covers(
+        &self,
+        req_id: &str,
+        path: &Path,
+        operation: AccessOperation,
+        kind: GrantKind,
+    ) -> bool {
+        if !path.is_absolute()
+            || (super::confinement::for_request(req_id) && self.request_force_restrict(req_id))
+        {
+            return false;
+        }
+        let Ok(resolved) =
+            checked_access_paths(req_id, path, path, false, AccessOperation::Read, None)
+        else {
+            return false;
+        };
+        let kind = if kind == GrantKind::File {
+            let Ok(is_directory) = crate::bounded_io::run(&resolved.identity, None, |path| {
+                match std::fs::metadata(path) {
+                    Ok(metadata) => Ok(metadata.is_dir()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                    Err(error) => Err(error),
+                }
+            }) else {
+                return false;
+            };
+            if is_directory {
+                GrantKind::Subtree
+            } else {
+                GrantKind::File
+            }
+        } else {
+            kind
+        };
+        let Ok(policy) = self.shared_access_policy(req_id) else {
+            return false;
+        };
+        if check_read_link_floor(self, req_id, path, &resolved.links, &policy).is_err()
+            || !policy.saved_grant_covers(operation, kind, &resolved.identity)
+        {
+            return false;
+        }
+        // A write may act on the final entry itself (delete or rename), not
+        // just on the referent. Require coverage for both possible identities.
+        if operation == AccessOperation::Write {
+            let Ok(entry) = checked_identity(req_id, path, path, true) else {
+                return false;
+            };
+            if entry != resolved.identity && !policy.saved_grant_covers(operation, kind, &entry) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Apply the file-access setting to named targets of a shell scan.
     /// The scanner's command asks and the sandbox's own rules still apply.
     /// `local_shell` is false for `runon` calls and principals that need the

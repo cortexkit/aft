@@ -255,14 +255,18 @@ async function bridgeSearchPathArg(cwd: string, paths: string[]): Promise<string
 }
 
 /**
- * When `file_access.outside_project` is `refuse`, block targets outside the
- * project before sending the tool call. For `ask` and `allow`, leave the
- * decision to the engine: Pi has no host permission rules to consult here.
+ * Under `refuse`, only an engine-confirmed saved grant passes the precheck.
+ * Under `ask` and `allow`, the engine handles access on the tool call itself.
  */
 export async function assertExternalDirectoryPermission(
-  extCtx: { cwd: string },
+  ctx: PluginContext,
+  extCtx: ExtensionContext,
   target: string,
-  options: { restrictToProjectRoot?: boolean } = {},
+  options: {
+    restrictToProjectRoot?: boolean;
+    operation?: "read" | "write";
+    kind?: "file" | "subtree";
+  } = {},
 ): Promise<void> {
   if (!target) return;
   const expanded = normalizePathInput(target);
@@ -271,12 +275,27 @@ export async function assertExternalDirectoryPermission(
 
   if (options.restrictToProjectRoot === false) return;
 
+  try {
+    const grant = await callBridge(
+      bridgeFor(ctx, extCtx.cwd),
+      "outside_grant_covers",
+      {
+        path: absoluteTarget,
+        operation: options.operation ?? "write",
+        kind: options.kind ?? "file",
+      },
+      extCtx,
+    );
+    if (grant.success === true && grant.covered === true) return;
+  } catch {
+    // An unavailable or older bridge cannot confirm a saved grant.
+  }
   throw new Error(
     `Blocked: '${absoluteTarget}' is outside the project. This call cannot ask for access.`,
   );
 }
 
-/** Allow only Rust-confirmed, exact session-owned artifacts outside a restricted root. */
+/** Also allow Rust-confirmed session-owned artifacts for reads. */
 export async function assertExternalReadPermission(
   ctx: PluginContext,
   extCtx: ExtensionContext,
@@ -299,7 +318,10 @@ export async function assertExternalReadPermission(
   } catch {
     // An unavailable ownership check must not relax the plugin's root restriction.
   }
-  await assertExternalDirectoryPermission(extCtx, absoluteTarget, { restrictToProjectRoot });
+  await assertExternalDirectoryPermission(ctx, extCtx, absoluteTarget, {
+    restrictToProjectRoot,
+    operation: "read",
+  });
 }
 
 // OpenAI-compatible tool calling requires a root JSON Schema object.
@@ -819,7 +841,7 @@ export function registerHoistedTools(
           // original path string in the request so the path the agent receives
           // stays exactly as provided.
           const filePath = await resolvePathArg(extCtx.cwd, filePathArg);
-          await assertExternalDirectoryPermission(extCtx, filePath, {
+          await assertExternalDirectoryPermission(ctx, extCtx, filePath, {
             restrictToProjectRoot: surface.restrictToProjectRoot,
           });
           const bridge = bridgeFor(ctx, extCtx.cwd);
@@ -881,6 +903,7 @@ export function registerHoistedTools(
         }
         for (const target of targets) {
           await assertExternalDirectoryPermission(
+            ctx,
             extCtx,
             await resolvePathArg(extCtx.cwd, target),
             {
@@ -963,7 +986,7 @@ export function registerHoistedTools(
           // original path string in the request so the path the agent receives
           // stays exactly as provided.
           const filePath = await resolvePathArg(extCtx.cwd, filePathArg);
-          await assertExternalDirectoryPermission(extCtx, filePath, {
+          await assertExternalDirectoryPermission(ctx, extCtx, filePath, {
             restrictToProjectRoot: surface.restrictToProjectRoot,
           });
           const bridge = bridgeFor(ctx, extCtx.cwd);

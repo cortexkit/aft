@@ -148,10 +148,13 @@ export function safetyTools(ctx: PluginContext): Record<string, ToolDefinition> 
               const file = expandTilde(rawFile);
               const abs = path.isAbsolute(file) ? file : path.resolve(projectRoot, file);
               const parent = path.dirname(abs);
-              if (uniqueParents.has(parent)) continue;
-              uniqueParents.add(parent);
+              if (ctx.config.file_access?.outside_project !== "refuse") {
+                if (uniqueParents.has(parent)) continue;
+                uniqueParents.add(parent);
+              }
               const denial = await assertExternalDirectoryPermission(ctx, context, abs, {
                 kind: "file",
+                operation: "read",
               });
               if (denial) return permissionDeniedResponse(denial, context);
             }
