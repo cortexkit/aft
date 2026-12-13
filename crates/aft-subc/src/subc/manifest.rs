@@ -685,6 +685,7 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
             vec![super::permissions::LIST_OPERATION.into()],
         )
         .expect("permissions.revoke depends on a declared operation")
+        .confirm_operations(Some(vec![super::permissions::REVOKE_OPERATION.into()]))
         // shells/v1's watch and output replies are streams that stay open
         // until the caller cancels. Declaring them as watches lets the daemon
         // catalog say so, and Callosum relays a phone subscription only to an

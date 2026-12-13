@@ -75,8 +75,6 @@ runs:
       with:
         name: ${{ inputs.platform == 'windows' && runner.arch == 'ARM64' && 'windows-arm64' || inputs.platform }}-nextest-archive
         path: ${{ env.AFT_CI_ARCHIVE_DIR || runner.temp }}
-        # A transfer that passes the artifact digest can still leave a truncated
-        # zstd frame on this runner; test the archive and download again if so.
         verify-zstd: ${{ inputs.platform }}-nextest.tar.zst
 
     - name: Require the installed rust-analyzer
