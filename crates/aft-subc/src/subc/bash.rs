@@ -11349,6 +11349,68 @@ mod grant_path_tests {
     }
 
     #[cfg(unix)]
+    async fn foreground_structured_output_reply(command: &str) -> ToolCallResult {
+        let (_dir, root) = super::super::test_support::test_root("foreground-structured-output");
+        let ctx = super::super::test_support::test_ctx();
+        ctx.update_config(|config| {
+            config.project_root = Some(root.as_path().into());
+            config.sandbox.profile.head = crate::config::SandboxMode::Off;
+        });
+        let executor = Arc::new(Executor::new());
+        executor.register_actor(root.clone(), ctx);
+        let mut replies = deadline_test_call(
+            &executor,
+            &root,
+            |req, ctx| crate::commands::bash::handle(&req, ctx),
+            json!({
+                "command": command,
+                "block_to_completion": true,
+                "compressed": false,
+                "structured_output": true,
+            }),
+        );
+        let result = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+            .await
+            .expect("foreground reply timed out")
+            .expect("completion channel closed")
+            .result
+            .expect("foreground call did not return a result");
+        assert!(result.response.success, "{}", result.text);
+        assert_eq!(
+            result.response.data["status"], "completed",
+            "{}",
+            result.text
+        );
+        assert_eq!(result.response.data["exit_code"], 0);
+        result
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_foreground_structured_output_excludes_task_line() {
+        let result = foreground_structured_output_reply("printf ok").await;
+        assert!(result.text.contains("[task bash-"), "{}", result.text);
+        let structured = &result.response.data["structured_output"];
+        assert_eq!(structured["output"], "ok");
+        assert_eq!(structured["truncated"], false);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_foreground_structured_output_survives_display_cap() {
+        let result = foreground_structured_output_reply("printf 'BEGIN%060000dEND' 0").await;
+        assert_eq!(result.response.data["truncated"], true);
+        assert!(result.text.contains("[task bash-"));
+        let structured = &result.response.data["structured_output"];
+        let output = structured["output"]
+            .as_str()
+            .expect("terminal Subc reply missing structured output");
+        assert_eq!(output.len(), 60_008);
+        assert!(output == format!("BEGIN{}END", "0".repeat(60_000)));
+        assert_eq!(structured["truncated"], false);
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn blocking_bash_still_fences_expired_startup_admission() {
         let (dir, root) = super::super::test_support::test_root("blocking-expired-startup");

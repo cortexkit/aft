@@ -4936,6 +4936,22 @@ mod tests {
     }
 
     #[test]
+    fn bash_foreground_structured_output_preserves_explicit_boolean() {
+        for flag in [true, false] {
+            let translated = subc_translate_owned(
+                "bash",
+                serde_json::json!({"command": "printf ok", "structured_output": flag}),
+                Path::new("/project"),
+            )
+            .expect("bash must translate");
+            assert_eq!(
+                translated.args.get("structured_output"),
+                Some(&Value::Bool(flag))
+            );
+        }
+    }
+
+    #[test]
     fn bash_companion_translation_maps_catalog_keys_and_keeps_native_ones() {
         // Catalog spelling from a model.
         let translated = subc_translate_owned(
