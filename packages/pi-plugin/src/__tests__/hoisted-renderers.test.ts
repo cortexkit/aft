@@ -5,8 +5,16 @@
 /// <reference path="../bun-test.d.ts" />
 
 import { describe, expect, test } from "bun:test";
-import { buildMutationResult, renderMutationCall, renderMutationResult } from "../tools/hoisted.js";
+import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
+import type { Component } from "@earendil-works/pi-tui";
+import {
+  buildMutationResult,
+  registerHoistedTools,
+  renderMutationCall,
+  renderMutationResult,
+} from "../tools/hoisted.js";
 import { makeContext, makeResult, mockTheme, renderToString } from "./render-test-helpers.js";
+import { executeTool, makeMockApi, makeMockBridge, makePluginContext } from "./tool-test-utils.js";
 
 describe("hoisted renderers", () => {
   test("renderMutationCall shows the tool name and path", () => {
@@ -67,6 +75,56 @@ describe("hoisted renderers", () => {
 
     expect(out).toContain("+4/-4, 2 edits");
     expect(out).toContain("diff truncated");
+  });
+
+  test("shows syntax rollback instead of success for both line and symbol edits", async () => {
+    const notice =
+      "Edit rolled back: the change produced invalid syntax, so the file was left unchanged.";
+    const text = `${notice}\n\nLSP diagnostics:\nerror: expected expression`;
+    const { api, tools } = makeMockApi();
+    const { bridge } = makeMockBridge((_command, args) => ({
+      success: true,
+      rolled_back: true,
+      no_op: typeof args.symbol === "string",
+      diff: { before: "const foo = 1;\n", after: "const foo = 1;\n", additions: 0, deletions: 0 },
+      text,
+    }));
+    registerHoistedTools(api, makePluginContext(bridge), {
+      hoistRead: false,
+      hoistWrite: false,
+      hoistEdit: true,
+      hoistGrep: false,
+      restrictToProjectRoot: true,
+    });
+    const tool = tools.get("edit")!;
+    const colors: string[] = [];
+    const theme = {
+      ...mockTheme,
+      fg(color: string, value: string) {
+        colors.push(color);
+        return value;
+      },
+    } as typeof mockTheme;
+
+    for (const mode of [
+      { edits: [{ startLine: 1, endLine: 1, content: "const foo = ;" }] },
+      { symbol: "foo", content: "const foo = ;" },
+    ]) {
+      const args = { path: "src/example.ts", ...mode };
+      const result = (await executeTool(tool, args)) as AgentToolResult<{ rolledBack?: boolean }>;
+      expect(result.content).toEqual([{ type: "text", text }]);
+      expect(result.details.rolledBack).toBe(true);
+      for (const expanded of [false, true]) {
+        const view = tool.renderResult?.(
+          result,
+          { expanded, isPartial: false },
+          theme,
+          makeContext(args),
+        ) as Component;
+        expect(renderToString(view)).toBe(notice);
+      }
+    }
+    expect(colors).not.toContain("success");
   });
 
   test("renderMutationResult collapses large diffs and preserves tiny diffs", () => {

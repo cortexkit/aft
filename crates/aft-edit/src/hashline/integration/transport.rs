@@ -50,7 +50,7 @@ impl TransportKind {
 #[derive(Clone, Debug, Default)]
 pub struct DisplayFileBytes {
     pub requested_path: String,
-    pub before: Vec<u8>,
+    pub before: Option<Vec<u8>>,
     pub after: Option<Vec<u8>>,
     pub remove_file: bool,
     pub move_from: Option<String>,
@@ -323,7 +323,7 @@ pub fn build_display_metadata(
         let (entry_type, patch, additions, deletions) = if file.unconfirmed.is_some() {
             ("update", Some(String::new()), 0, 0)
         } else {
-            let before = String::from_utf8_lossy(&file.before);
+            let before = String::from_utf8_lossy(file.before.as_deref().unwrap_or_default());
             let after = if file.remove_file {
                 String::new()
             } else {
@@ -334,11 +334,9 @@ pub fn build_display_metadata(
             };
             let entry_type = if file.move_from.is_some() {
                 "move"
-            } else if file.remove_file
-                || (file.after.as_ref().is_some_and(|a| a.is_empty()) && !file.before.is_empty())
-            {
+            } else if file.remove_file {
                 "delete"
-            } else if file.before.is_empty() && file.after.as_ref().is_some_and(|a| !a.is_empty()) {
+            } else if file.before.is_none() && file.after.is_some() {
                 "add"
             } else {
                 "update"
@@ -449,8 +447,8 @@ fn adapt_for_transport(mut payload: Value, transport: TransportKind) -> Value {
     payload
 }
 
-/// Build display-file rows from a transaction envelope when callers already hold
-/// baseline/final bytes on each [`FileOutcome`].
+/// Build display rows with the original bytes of paths that existed and the final
+/// bytes from each [`FileOutcome`]. An empty baseline is not a missing path.
 pub fn display_files_from_envelope(
     envelope: &TransactionEnvelope,
     baselines: &[(String, Vec<u8>)],
@@ -493,8 +491,7 @@ pub fn display_files_from_envelope(
             requested_path: file.requested_path.clone(),
             before: baseline_map
                 .get(file.requested_path.as_str())
-                .map(|b| b.to_vec())
-                .unwrap_or_default(),
+                .map(|b| b.to_vec()),
             after: file.final_bytes.clone(),
             remove_file: file.remove_file,
             move_from,
