@@ -120,7 +120,7 @@ pub(crate) fn read_request_digest(arguments: &Value) -> Result<Option<&'static s
     let vocabulary = loaded().ok_or(())?;
     let kind = repo_get::selected_kind(&vocabulary.kinds, arguments).ok_or(())?;
     let action = vocabulary.actions.get(kind).ok_or(())?;
-    if action.effect != Effect::Read || action.definition.as_slice() != [kind] {
+    if action.effect != Effect::Read || !action.definition.iter().any(|member| member == kind) {
         return Err(());
     }
     Ok(Some(action.definition_digest.as_str()))

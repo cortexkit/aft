@@ -1656,7 +1656,7 @@ async fn read_bulk_selection_follows_each_routes_live_advertisement() {
 }
 
 #[tokio::test]
-async fn action_digest_read_routing_uses_only_advertised_singleton_digests() {
+async fn action_digest_read_routing_requires_advertisement_and_uses_the_matching_action() {
     let advertised = Arc::new(Mutex::new(json!({})));
     let description = advertised.clone();
     let daemon = fake_daemon(DaemonScript {
