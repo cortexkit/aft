@@ -48,6 +48,64 @@ async fn agent_selected_bindings_allow_a_subconscious_head_to_post() {
 }
 
 #[tokio::test]
+async fn unknown_digest_field_reserves_again_and_rechecks_the_send_gate() {
+    use aft_engine::test_bridge::bash_remote::{
+        queued_bot_response, reserved_bot_request, QueuedResponseError,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _lock = crate::test_env::process_env_lock();
+    let fixture = Fixture::new(false).await;
+    let reservations = Arc::new(Mutex::new(Vec::new()));
+    let attempts = reservations.clone();
+    let gates = Arc::new(AtomicUsize::new(0));
+    let gate_calls = gates.clone();
+    fixture.partners(|partners| {
+        let reserve = partners.reserve().clone();
+        *partners.reserve_mut() = Arc::new(move |project, session, scope, body| {
+            let first = {
+                let mut attempts = attempts.lock().unwrap();
+                attempts.push(body.clone());
+                attempts.len() == 1
+            };
+            if first {
+                Ok(reserved_bot_request(|| {
+                    Ok(queued_bot_response(async {
+                        // This drives the handoff after transport validation; it is
+                        // not a sample of the provider's wire refusal.
+                        Err(QueuedResponseError::DigestFieldUnknown(
+                            json!({"error":{"code":"invalid_params"}}),
+                        ))
+                    }))
+                }))
+            } else {
+                reserve(project, session, scope, body)
+            }
+        });
+        *partners.before_final_gate_mut() = Some(Arc::new(move || {
+            gate_calls.fetch_add(1, Ordering::SeqCst);
+        }));
+    });
+
+    let answer = fixture.post(true, "digest-downgrade").await;
+    assert_eq!(
+        answer.data["result"]["status"], "completed",
+        "{:?}",
+        answer.data
+    );
+    let reservations = reservations.lock().unwrap();
+    assert_eq!(reservations.len(), 2);
+    assert_eq!(
+        reservations[0], reservations[1],
+        "same nonce, request and binding expectation"
+    );
+    assert_eq!(gates.load(Ordering::SeqCst), 2);
+    let dispatched = fixture.plex.state.lock().unwrap();
+    assert_eq!(dispatched.sends, 1);
+    assert_eq!(dispatched.posts, vec![fixture.params["request"].clone()]);
+}
+
+#[tokio::test]
 async fn agent_selected_bindings_without_a_row_refuse_with_a_specific_detail() {
     let _lock = crate::test_env::process_env_lock();
     let fixture = Fixture::new_with_options(

@@ -16,6 +16,7 @@ pub struct QueuedBotResponse {
 #[derive(Debug)]
 pub enum QueuedResponseError {
     NotSent(Refusal),
+    DigestFieldUnknown(Value),
     Unknown(String),
 }
 

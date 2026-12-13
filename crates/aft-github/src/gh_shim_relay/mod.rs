@@ -1540,6 +1540,9 @@ async fn post_captured_inner(
     };
     let reply = match queued.response().await {
         Ok(reply) => reply,
+        Err(crate::gh_shim_speech::partner::QueuedResponseError::DigestFieldUnknown(reply)) => {
+            reply
+        }
         Err(crate::gh_shim_speech::partner::QueuedResponseError::NotSent(refusal)) => {
             return Ok(RelayReply::task_refused(refusal));
         }
