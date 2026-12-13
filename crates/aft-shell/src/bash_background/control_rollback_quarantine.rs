@@ -71,12 +71,10 @@ impl GitBaseline {
                     result => result,
                 };
                 let result = meta.and_then(|meta| {
-                    if (relative == git_path && meta.is_symlink())
-                        || baseline_parent.is_some_and(|expected| {
-                            !entry_meta(parent, OsStr::new("."))
-                                .is_ok_and(|meta| identity(&meta) == expected)
-                        })
-                    {
+                    if baseline_parent.is_some_and(|expected| {
+                        !entry_meta(parent, OsStr::new("."))
+                            .is_ok_and(|meta| identity(&meta) == expected)
+                    }) {
                         return Err(io::ErrorKind::Interrupted.into());
                     }
                     move_entry(
@@ -130,8 +128,9 @@ fn move_entry(
     {
         return Err(io::ErrorKind::Interrupted.into());
     }
-    // Keep the entire entry in one rename. A cross-device copy followed by
-    // removal could lose edits made during the copy, so leave the source alone.
+    // Rename moves a .git symlink or pointer file itself, not its target. If
+    // the filesystems differ, leave the source alone: copying before removal
+    // could lose concurrent edits.
     rename(parent, name, &dest, &dest_name)
 }
 
