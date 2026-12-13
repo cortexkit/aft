@@ -78,6 +78,9 @@ pub(super) fn rendered_execution_note(metadata: &PersistedTask) -> Option<String
     };
     #[cfg(unix)]
     let note = runon_capture::render_warning(metadata, note);
+    if metadata.status == BgTaskStatus::Completed && metadata.exit_code == Some(0) {
+        return note;
+    }
     match (metadata.memory_policy.as_ref(), note) {
         (Some(policy), Some(note)) => Some(format!("{}\n{note}", policy.note())),
         (Some(policy), None) => Some(policy.note()),
