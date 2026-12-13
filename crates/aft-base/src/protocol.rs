@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+pub mod catalog_presence;
+
 pub const RESULT_FORMAT: &str = "tool-result/v1";
 
 use crate::list_envelope::ListEnvelope;
