@@ -1191,7 +1191,7 @@ describe("permission audit regressions", () => {
       },
     );
 
-    expect(String(await tools.read.execute({ filePath: target }, context))).toContain(
+    expect(JSON.stringify(await tools.read.execute({ filePath: target }, context))).toContain(
       "granted contents",
     );
     expect(calls.map((call) => call.command)).toContain("outside_grant_covers");

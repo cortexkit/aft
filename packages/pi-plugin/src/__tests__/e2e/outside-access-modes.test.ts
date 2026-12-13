@@ -169,7 +169,7 @@ describe.skipIf(!binary.binaryPath)("outside access by session mode (real engine
       ).rejects.toThrow(
         `Blocked: '${outside}' is outside the project. This call cannot ask for access.`,
       );
-      expect(calls).toEqual([]);
+      expect(calls.map((call) => call.command)).toEqual(["outside_grant_covers"]);
       expect(confirm).not.toHaveBeenCalled();
       expect(await readFile(outside, "utf8")).toBe(BODY);
     } finally {

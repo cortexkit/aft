@@ -146,7 +146,10 @@ describe("aft_safety adapter", () => {
       );
       if (outside_project === "refuse") {
         await expect(restore).rejects.toThrow(`'${externalFile}' is outside the project.`);
-        expect(calls.map((call) => call.command)).toEqual(["checkpoint_paths"]);
+        expect(calls.map((call) => call.command)).toEqual([
+          "checkpoint_paths",
+          "outside_grant_covers",
+        ]);
       } else {
         await restore;
         expect(calls.map((call) => call.command)).toEqual(["checkpoint_paths", "tool_call"]);
@@ -222,7 +225,10 @@ describe("aft_safety adapter", () => {
       );
       if (outside_project === "refuse") {
         await expect(purge).rejects.toThrow(`'${externalFile}' is outside the project.`);
-        expect(calls.map((call) => call.command)).toEqual(["safety_purge_paths"]);
+        expect(calls.map((call) => call.command)).toEqual([
+          "safety_purge_paths",
+          "outside_grant_covers",
+        ]);
       } else {
         await purge;
         expect(calls.map((call) => call.command)).toEqual(["safety_purge_paths", "tool_call"]);
@@ -246,7 +252,7 @@ describe("aft_safety adapter", () => {
       );
       if (outside_project === "refuse") {
         await expect(purge).rejects.toThrow(`'${externalDir}' is outside the project.`);
-        expect(calls).toHaveLength(0);
+        expect(calls.map((call) => call.command)).toEqual(["outside_grant_covers"]);
       } else {
         await purge;
         expect(calls.map((call) => call.command)).toEqual(["safety_purge_paths", "tool_call"]);

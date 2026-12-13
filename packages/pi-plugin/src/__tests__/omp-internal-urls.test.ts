@@ -602,6 +602,7 @@ describe("OMP internal URL hand-back", () => {
       );
       expect(s.calls.slice(3).map(({ command, params }) => [command, params.path])).toEqual([
         ["bash_artifact_owned", join(s.root, "../outside with spaces")],
+        ["outside_grant_covers", join(s.root, "../outside with spaces")],
       ]);
     });
   });

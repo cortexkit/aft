@@ -1,8 +1,8 @@
 /**
  * Pi external-directory isolation on AFT tools.
  *
- * With `outside_project: refuse`, Pi blocks ordinary outside paths before
- * dispatch. Read-only tools can still query the engine for exact session-owned
+ * With `outside_project: refuse`, Pi blocks outside paths without a saved
+ * grant before dispatch. Read-only tools also recognize exact session-owned
  * artifacts. With `ask` or `allow`, Pi leaves the decision to the engine.
  */
 
@@ -97,7 +97,7 @@ describe("AFT external-directory isolation", () => {
         await expect(write).rejects.toThrow(
           `Blocked: '${path}' is outside the project. This call cannot ask for access.`,
         );
-        expect(calls).toEqual([]);
+        expect(calls.map((call) => call.command)).toEqual(["outside_grant_covers"]);
       } else {
         await write;
         expect(calls).toHaveLength(1);
@@ -245,14 +245,11 @@ describe("AFT external-directory isolation", () => {
           makeExtContext(projectRoot),
         );
         await expect(execution).rejects.toThrow(BLOCK_MESSAGE);
-        if (entry.toolName === "read" || entry.toolName === "grep") {
-          expect(calls).toHaveLength(1);
-          expect(calls[0]).toMatchObject({
-            command: "bash_artifact_owned",
-          });
-        } else {
-          expect(calls).toHaveLength(0);
-        }
+        const reads = entry.toolName === "read" || entry.toolName === "grep";
+        expect(calls.map((call) => call.command)).toEqual(
+          reads ? ["bash_artifact_owned", "outside_grant_covers"] : ["outside_grant_covers"],
+        );
+        expect(calls.at(-1)?.params.operation).toBe(reads ? "read" : "write");
       }
     }
   });
@@ -322,7 +319,7 @@ describe("session-owned bash artifact reads", () => {
           observations[reader.name] = "allowed";
         } catch (error) {
           observations[reader.name] =
-            error instanceof Error && error.message === BLOCK_MESSAGE ? "blocked" : String(error);
+            error instanceof Error && BLOCK_MESSAGE.test(error.message) ? "blocked" : String(error);
         }
         if (observations[reader.name] === "allowed" && scenario === "own") {
           expect(
@@ -378,6 +375,7 @@ describe("session-owned bash artifact reads", () => {
         makeExtContext(projectRoot, "artifact-owner"),
       ),
     ).rejects.toThrow(BLOCK_MESSAGE);
-    expect(calls).toEqual([]);
+    expect(calls.map((call) => call.command)).toEqual(["outside_grant_covers"]);
+    expect(calls[0].params.operation).toBe("write");
   });
 });
