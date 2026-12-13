@@ -133,12 +133,15 @@ fn hlsl_outline_and_zoom_with_a_staged_grammar() {
                 row["symbols"].as_u64().is_some_and(|count| count > 0),
                 "{row}"
             );
+            // The manifest uses normalized paths, while the fixture's
+            // canonical root has a verbatim prefix on Windows.
+            let expected = crate::path_identity::normalize_path(path);
             assert!(
                 files.data["content_files"]
                     .as_array()
                     .unwrap()
-                    .contains(&json!(path)),
-                "{:?}",
+                    .contains(&json!(expected)),
+                "missing {expected:?} in {:?}",
                 files.data
             );
         }
