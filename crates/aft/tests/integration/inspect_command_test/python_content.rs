@@ -165,12 +165,6 @@ fn check_python_clean_after_apply_patch(binary: &Path, push_only: bool, fake: bo
                 disabled: false,
             });
         });
-        let file = root.join(scope);
-        let config = ctx.config();
-        crate::test_helpers::settled_lsp(&mut ctx.lsp(), |lsp| {
-            lsp.ensure_file_open(&file, &config)
-        })
-        .unwrap();
     }
 
     let mut before = scoped_diagnostics_inspect(&ctx, "python-before-fix", scope);
@@ -187,6 +181,14 @@ fn check_python_clean_after_apply_patch(binary: &Path, push_only: bool, fake: bo
         "{before:#}"
     );
 
+    if push_only {
+        let file = root.join(scope);
+        let config = ctx.config();
+        crate::test_helpers::settled_lsp(&mut ctx.lsp(), |lsp| {
+            lsp.ensure_file_open(&file, &config)
+        })
+        .unwrap();
+    }
     patch_python(
         &ctx,
         format!(
