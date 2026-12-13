@@ -48,7 +48,7 @@ impl Vocabulary {
     fn load(bytes: &[u8]) -> Result<Self, String> {
         let document: Document =
             serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
-        if document.kind != "github-vocabulary/v1" {
+        if document.kind != "github-vocabulary/v1.1" {
             return Err("unexpected GitHub vocabulary format".into());
         }
         let mut kinds = BTreeMap::new();

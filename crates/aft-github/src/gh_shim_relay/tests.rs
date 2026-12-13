@@ -1680,6 +1680,12 @@ async fn action_digest_read_routing_uses_only_advertised_singleton_digests() {
             false,
         ),
         (
+            vec![capabilities::ACTION_DIGEST_CAPABILITY],
+            "actions/jobs/42/logs",
+            Some("328aeab3a08d126b7e46ce23bda9a7af8972141bc2448801d07b17b9776be079"),
+            false,
+        ),
+        (
             vec![capabilities::ACTION_DIGEST_CAPABILITY, READ_BULK_CAPABILITY],
             "",
             Some("a287d5850f77faa962b925b23092270ded62651ea4d76c24c558427b5680fe9e"),
