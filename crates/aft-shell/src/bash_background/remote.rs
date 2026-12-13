@@ -4586,10 +4586,7 @@ impl BgTaskRegistry {
                         .or_else(|| remote.terminal.as_ref().map(|record| record.job_id))
                 });
                 state.metadata.execution_note = Some(if accepted_refusal {
-                    job_id.map_or_else(
-                        || "remote executor refused before start".into(),
-                        |job_id| format!("remote executor refused before start (job {job_id})"),
-                    )
+                    super::completion_preview::remote_refusal_heading(job_id)
                 } else {
                     "runon refused before remote dispatch; command did not run".into()
                 });
