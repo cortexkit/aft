@@ -770,6 +770,66 @@ async fn head_blocking_runon_uses_configured_cap_while_queued() {
 }
 
 #[tokio::test]
+async fn capped_promotion_reports_queued_remote_job() {
+    use crate::commands::bash_orchestrate::{promote_bash, WaitLimitCaller};
+
+    let daemon = daemon(Script::GatedStages { position: 9 }, "exec-remote/v1").await;
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = restarted_context(dir.path());
+    let spawned = handle_with_policy(
+        &ctx,
+        Some(launch(daemon.connection().clone())),
+        serde_json::json!({
+            "command": "uname -s",
+            "runon": "linux",
+            "wait": true,
+            "timeout": 5_000,
+            "foreground_orchestrate": true,
+        }),
+    );
+    assert!(spawned.success, "{spawned:?}");
+    let task_id = spawned.data["task_id"].as_str().unwrap().to_owned();
+    let registry = ctx.bash_background().clone();
+    wait_for("runner acceptance must be processed before promotion", || {
+        registry
+            .remote_progress(&task_id, "session")
+            .filter(|progress| progress.phase == RemotePhase::Queued { position: 9 })
+    })
+    .await;
+
+    // Drive the generic promotion directly, as when the cap expires after
+    // a poll has checked the remote deadline. The runner is still queued.
+    let reply = promote_bash(
+        &ctx,
+        &task_id,
+        "session",
+        Some(5_000),
+        250,
+        "runon",
+        WaitLimitCaller::Primary,
+        false,
+        true,
+    );
+    assert!(reply.success, "{reply:?}");
+    assert_eq!(reply.data["status"], "running", "{reply:?}");
+    assert_eq!(reply.data["remote_phase"], "queued", "{reply:?}");
+    assert_eq!(reply.data["queue_position"], 9, "{reply:?}");
+    assert_eq!(reply.data["remote_job_id"], id().to_string(), "{reply:?}");
+    assert!(
+        reply.data["output"]
+            .as_str()
+            .unwrap()
+            .contains("Phase: queued at position 9"),
+        "{reply:?}"
+    );
+    assert_eq!(runner_cancels(&daemon), 0);
+    tokio::task::spawn_blocking(move || registry.kill(&task_id, "session"))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn head_blocking_runon_uses_configured_cap_before_any_stream_record() {
     assert_blocking_runon_limit_before_acceptance(5_000, Some(250)).await;
 }
