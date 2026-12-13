@@ -254,94 +254,8 @@ fn copy_regular_file_noreplace(source: &Path, destination: &Path) -> MoveOutcome
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn rename_noreplace(source: &Path, destination: &Path) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let path = |path: &Path| {
-        std::ffi::CString::new(path.as_os_str().as_bytes())
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))
-    };
-    let (from_dir, source, to_dir, destination) = if crate::context::confinement::remote_mutation()
-    {
-        let (from, source_name) = crate::edit::remote_links::pin_parent(source)?;
-        let (to, destination_name) = crate::edit::remote_links::pin_parent(destination)?;
-        crate::edit::remote_links::check_at(from.as_raw_fd(), &source_name, source)?;
-        (Some(from), source_name, Some(to), destination_name)
-    } else {
-        (None, path(source)?, None, path(destination)?)
-    };
-    let fd = |dir: &Option<crate::pinned_dir::PinnedDir>| {
-        dir.as_ref().map_or(libc::AT_FDCWD, |dir| dir.as_raw_fd())
-    };
-    // Both NUL-terminated path buffers remain live through the native call.
-    // The raw syscall is used instead of glibc's renameat2() wrapper, which
-    // only exists from glibc 2.28: the release builds Linux binaries against an
-    // older glibc so they run on older distributions, and the wrapper's symbol
-    // fails to link there. The kernel call itself has existed since Linux 3.15.
-    #[cfg(target_os = "linux")]
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            fd(&from_dir),
-            source.as_ptr(),
-            fd(&to_dir),
-            destination.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    #[cfg(target_os = "macos")]
-    let result = if from_dir.is_some() {
-        unsafe {
-            libc::renameatx_np(
-                fd(&from_dir),
-                source.as_ptr(),
-                fd(&to_dir),
-                destination.as_ptr(),
-                libc::RENAME_EXCL,
-            )
-        }
-    } else {
-        unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) }
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
-#[cfg(windows)]
-fn rename_noreplace(source: &Path, destination: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    crate::edit::remote_links::check_path(source)?;
-    let path = |path: &Path| -> std::io::Result<Vec<u16>> {
-        let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
-        if units.contains(&0) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "path contains NUL",
-            ));
-        }
-        units.push(0);
-        Ok(units)
-    };
-    let source = path(source)?;
-    let destination = path(destination)?;
-    // Zero flags forbid replacement and cross-volume copying. Copies instead
-    // use the same staged, exclusive installation as on Unix.
-    let result = unsafe {
-        windows_sys::Win32::Storage::FileSystem::MoveFileExW(
-            source.as_ptr(),
-            destination.as_ptr(),
-            0,
-        )
-    };
-    if result != 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+use crate::edit::case_rename::rename_noreplace;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn rename_noreplace(source: &Path, destination: &Path) -> std::io::Result<()> {
@@ -621,18 +535,7 @@ mod audit_regressions {
     }
 }
 
-fn is_case_only_alias(source: &Path, destination: &Path) -> bool {
-    source.file_name() != destination.file_name()
-        && source
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&destination.to_string_lossy())
-        && std::fs::symlink_metadata(source)
-            .is_ok_and(|metadata| !metadata.file_type().is_symlink())
-        && std::fs::canonicalize(source)
-            .ok()
-            .zip(std::fs::canonicalize(destination).ok())
-            .is_some_and(|(source, destination)| source == destination)
-}
+use crate::edit::case_rename::is_case_only_alias;
 
 fn rename_case_only(source: &Path, destination: &Path) -> MoveOutcome {
     // A private temporary directory avoids collisions and forces the filesystem

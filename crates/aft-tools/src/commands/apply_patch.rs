@@ -373,6 +373,52 @@ fn resolve_hunks(
     Ok((resolved, affected_abs, affected_rel))
 }
 
+fn occupied_move_message(hunk: &ResolvedHunk, dest: &ResolvedPath) -> String {
+    let (source, destination) = match &hunk.hunk {
+        Hunk::Update {
+            path,
+            move_path: Some(move_path),
+            ..
+        } => (path.as_str(), move_path.as_str()),
+        _ => (hunk.source.rel.as_str(), dest.rel.as_str()),
+    };
+    format!("Failed to move {source} to {destination}: file already exists. Nothing was changed; use *** Delete File: first if you mean to replace it.")
+}
+
+fn validate_move_destinations(resolved: &[ResolvedHunk]) -> Result<(), String> {
+    let mut virtual_exists = HashMap::new();
+    for hunk in resolved {
+        let source_key = normalize_resolved_path(hunk.source.abs.clone());
+        match &hunk.hunk {
+            Hunk::Add { .. } => {
+                virtual_exists.insert(source_key, true);
+            }
+            Hunk::Delete { .. } => {
+                virtual_exists.insert(source_key, false);
+            }
+            Hunk::Update { .. } => {
+                let Some(dest) = &hunk.move_dest else {
+                    continue;
+                };
+                let dest_key = normalize_resolved_path(dest.abs.clone());
+                let occupied = virtual_exists.get(&dest_key).copied().unwrap_or_else(|| {
+                    !fs::symlink_metadata(&dest.abs)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                });
+                if occupied && !edit::case_rename::is_case_only_alias(&hunk.source.abs, &dest.abs) {
+                    if source_key == dest_key && !is_symlink_leaf(&hunk.source.abs) {
+                        return Err("move: source and destination are the same file".into());
+                    }
+                    return Err(occupied_move_message(hunk, dest));
+                }
+                virtual_exists.insert(source_key, false);
+                virtual_exists.insert(dest_key, true);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn line_count(content: &str) -> usize {
     if content.is_empty() {
         return 0;
@@ -450,8 +496,9 @@ fn write_patched_file(
     created_in_call: bool,
     write_warnings: &mut Vec<String>,
     admission: &PatchAdmission,
+    exclusive_create: bool,
 ) -> Result<PatchedFile, String> {
-    let existed = path.exists();
+    let existed = !exclusive_create && path.exists();
     let original = if existed {
         Some(
             edit::mutation::read_regular_text(path)
@@ -475,11 +522,17 @@ fn write_patched_file(
     // A file this patch created has nothing from before the call to protect:
     // it is never rolled back, and its final content is syntax-checked once
     // after every hunk has run (see `created_file_syntax_checks`).
-    let written = edit::write_format_validate_admitted(
+    let config = ctx.config();
+    let write = if exclusive_create {
+        edit::create_format_validate_admitted
+    } else {
+        edit::write_format_validate_admitted
+    };
+    let written = write(
         tool_policy,
         path,
         content,
-        edit::WriteConfig::for_target(&ctx.config()),
+        edit::WriteConfig::for_target(&config),
         params,
         created_in_call,
         &|| admission.written(path),
@@ -487,7 +540,9 @@ fn write_patched_file(
     let mut write_result = match written {
         Ok(result) => result,
         Err(error) => {
-            restore_pre_write_state(path, existed, original.as_deref());
+            if !exclusive_create {
+                restore_pre_write_state(path, existed, original.as_deref());
+            }
             if snapshot_taken {
                 discard_latest_backup(ctx, req, op_id, path);
                 backed_paths.remove(path);
@@ -825,6 +880,7 @@ fn apply_add(
         true,
         write_warnings,
         admission,
+        false,
     )?;
     Ok(AppliedHunkResult {
         index: 0,
@@ -932,6 +988,7 @@ fn apply_update(
             target_created_in_call,
             write_warnings,
             admission,
+            false,
         )?;
         Ok(AppliedHunkResult {
             index: 0,
@@ -961,26 +1018,36 @@ fn apply_move_update(
     write_warnings: &mut Vec<String>,
     admission: &PatchAdmission,
 ) -> Result<AppliedHunkResult, UpdateFailure> {
-    let dest_existed = dest.abs.exists();
-    if dest_existed
-        && !is_symlink_leaf(&resolved.source.abs)
-        && fs::canonicalize(&resolved.source.abs)
-            .ok()
-            .zip(fs::canonicalize(&dest.abs).ok())
-            .is_some_and(|(source, dest)| source == dest)
+    let source = &resolved.source.abs;
+    let case_only = edit::case_rename::is_case_only_alias(source, &dest.abs);
+    if !case_only
+        && !fs::symlink_metadata(&dest.abs)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
     {
-        return Err("move: source and destination are the same file"
+        return Err("move: destination is no longer absent; file was not moved"
             .to_string()
             .into());
     }
-    let dest_snapshot = if dest_existed {
-        Some(
-            edit::mutation::read_regular_text(&dest.abs)
-                .map_err(|error| format!("move: failed to read destination snapshot: {error}"))?,
-        )
+    // Paths differing only by case share one original backup, not a backup
+    // plus a tombstone that would delete the restored file on undo.
+    let case_source_snapshot = if case_only {
+        let snapshot = snapshot_for_write_once(
+            req,
+            ctx,
+            source,
+            op_id,
+            true,
+            "patch: case-only move source backup",
+            backed_paths,
+        )?;
+        if let Err(error) = edit::case_rename::rename(source, &dest.abs) {
+            return Err(format!("move: could not change filename casing: {error}").into());
+        }
+        snapshot
     } else {
-        None
+        false
     };
+    let case_dest_marked = case_only && backed_paths.insert(dest.abs.clone());
 
     let written = match write_patched_file(
         tool_policy,
@@ -994,25 +1061,33 @@ fn apply_move_update(
         dest_created_in_call,
         write_warnings,
         admission,
+        !case_only,
     ) {
         Ok(outcome) => outcome,
         Err(error) => {
-            if !dest_existed && dest.abs.exists() {
-                let _ = edit::remote_links::unlink(&dest.abs);
+            if case_only {
+                edit::case_rename::rename(&dest.abs, source)
+                    .map_err(|restore| format!("{error}; could not restore filename: {restore}"))?;
+                if case_dest_marked {
+                    backed_paths.remove(&dest.abs);
+                }
+                if case_source_snapshot {
+                    discard_latest_backup(ctx, req, op_id, source);
+                    backed_paths.remove(source);
+                }
             }
             return Err(error.into());
         }
     };
     if let Some(reason) = written.rollback_skipped_reason {
         return Err(UpdateFailure {
-            message: "move: destination changed before syntax rollback; source was not removed"
-                .to_string(),
+            message: "move: destination changed before syntax rollback".to_string(),
             rollback_skipped_reason: Some(reason),
         });
     }
     let dest_snapshot_taken = written.snapshot_taken;
 
-    let source_snapshot_taken = if backed_paths.contains(&resolved.source.abs) {
+    let source_snapshot_taken = if case_only || backed_paths.contains(source) {
         false
     } else {
         if let Err(error) = edit::auto_backup(
@@ -1027,8 +1102,6 @@ fn apply_move_update(
                 ctx,
                 op_id,
                 &dest.abs,
-                dest_existed,
-                dest_snapshot.as_deref(),
                 dest_snapshot_taken,
                 backed_paths,
             );
@@ -1044,7 +1117,12 @@ fn apply_move_update(
         true
     };
 
-    if let Err(error) = edit::remote_links::unlink(&resolved.source.abs) {
+    let source_unlink = if case_only {
+        Ok(())
+    } else {
+        edit::remote_links::unlink(source)
+    };
+    if let Err(error) = source_unlink {
         if source_snapshot_taken {
             discard_latest_backup(ctx, req, op_id, &resolved.source.abs);
             backed_paths.remove(&resolved.source.abs);
@@ -1054,8 +1132,6 @@ fn apply_move_update(
             ctx,
             op_id,
             &dest.abs,
-            dest_existed,
-            dest_snapshot.as_deref(),
             dest_snapshot_taken,
             backed_paths,
         );
@@ -1089,17 +1165,10 @@ fn rollback_move_destination(
     ctx: &AppContext,
     op_id: &str,
     dest: &Path,
-    dest_existed: bool,
-    dest_snapshot: Option<&str>,
     dest_snapshot_taken: bool,
     backed_paths: &mut HashSet<PathBuf>,
 ) -> Result<(), String> {
-    if dest_existed {
-        if let Some(snapshot) = dest_snapshot {
-            edit::remote_links::restore(dest, snapshot.as_bytes())
-                .map_err(|error| error.to_string())?;
-        }
-    } else if dest.exists() {
+    if dest.exists() {
         edit::remote_links::unlink(dest).map_err(|error| error.to_string())?;
     }
     // Recovery data is only expendable after the destination is restored.
@@ -1387,6 +1456,9 @@ fn apply_patch(
         Ok(admission) => admission,
         Err(error) => return Response::error(&req.id, error.code(), error.to_string()),
     };
+    if let Err(message) = validate_move_destinations(resolved) {
+        return Response::error(&req.id, "invalid_request", message);
+    }
     let tool_policy = &crate::sandbox_spawn::ToolLaunchPolicy::for_request(ctx);
 
     let op_id = crate::backup::new_op_id();
@@ -2000,6 +2072,9 @@ pub fn handle_apply_patch(req: &RawRequest, ctx: &AppContext) -> Response {
     };
 
     if edit::wants_preview(params) {
+        if let Err(message) = validate_move_destinations(&resolved) {
+            return Response::error(&req.id, "invalid_request", message);
+        }
         return build_preview_response(req, &resolved, affected_abs, affected_rel);
     }
 

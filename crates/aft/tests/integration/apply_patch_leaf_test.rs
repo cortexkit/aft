@@ -566,6 +566,12 @@ fn apply_patch_move_case_only_rename_is_undoable() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     write_file(root, "source.txt", "before\n");
+    if std::env::var_os("AFT_REQUIRE_CASE_INSENSITIVE_TEST_VOLUME").is_some() {
+        assert!(
+            root.join("SOURCE.txt").exists(),
+            "test volume must be case insensitive"
+        );
+    }
     let mut aft = configured_aft(root);
     let patch = r#"*** Begin Patch
 *** Update File: source.txt
