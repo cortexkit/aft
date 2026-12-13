@@ -3,6 +3,7 @@ import type { BashWatchLineBatch } from "@cortexkit/aft-bridge";
 import {
   type AftProjectTransport,
   type BashAckTarget,
+  type BashLongRunningPayload,
   type BgNudgeRef,
   bashAckKey,
   bashAckRequest,
@@ -10,6 +11,7 @@ import {
   bashAckTargetFromKey,
   bashAckTargets,
   bashPatternAckTarget,
+  formatBashRemoteTiming,
   formatUnknownPtyExit,
   formatWatchLineBatch,
   mergeWatchLineBatches,
@@ -81,11 +83,7 @@ export interface PatternMatchEntry {
   ackCompletionOnDelivery?: boolean;
 }
 
-export interface BgLongRunningReminder {
-  task_id: string;
-  session_id: string;
-  command: string;
-  elapsed_ms: number;
+export interface BgLongRunningReminder extends Omit<BashLongRunningPayload, "type"> {
   mode?: "pipes" | "pty" | string;
 }
 
@@ -1663,7 +1661,7 @@ export function formatLongRunningReminder(reminders: readonly BgLongRunningRemin
   const bullets = reminders
     .map(
       (reminder) =>
-        `- ${reminder.task_id} still running after ${formatDurationMs(reminder.elapsed_ms)}: ${shorten(reminder.command, 120)}`,
+        `- ${reminder.task_id} still running after ${formatDurationMs(reminder.elapsed_ms)}${formatBashRemoteTiming(reminder.remote_timing, formatDurationMs)}: ${shorten(reminder.command, 120)}`,
     )
     .join("\n");
   return `<system-reminder>\n[BACKGROUND BASH STILL RUNNING]\n${bullets}\nUse bash_status({ taskId: "..." }) to inspect output or bash_kill({ taskId: "..." }) to terminate.\n</system-reminder>`;

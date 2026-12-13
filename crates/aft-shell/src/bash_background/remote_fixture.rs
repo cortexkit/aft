@@ -1274,6 +1274,7 @@ pub(super) fn persist_accepted_with_snapshot_scope(
         granted_network: false,
         accepted: true,
         started: None,
+        execution_observed_at_ms: None,
         job_id: None,
         last_seq: None,
         gap_recovery: None,
