@@ -17,6 +17,7 @@ use lsp_types::{
 pub use super::edit_diagnostics::PostEditWaitOutcome;
 use super::event_ingress::{EventIngress, EventReceiver, EVENT_CAP};
 use super::initialize_cancellation::InitializeCancellation;
+pub(crate) use super::registry::language_id_for_extension;
 use super::typescript_temp::typescript_server_temp_dir;
 use crate::alert_state::AcceptedDiagnosticSnapshot;
 use crate::config::Config;
@@ -40,8 +41,7 @@ use crate::lsp::pull_params::{
     AftWorkspaceDiagnosticRequest,
 };
 use crate::lsp::registry::{
-    is_config_file_path_with_custom, resolve_server_binary, servers_for_file, ServerDef,
-    ServerKind, TeardownMode,
+    is_config_file_path_with_custom, resolve_server_binary, servers_for_file, ServerDef, ServerKind,
 };
 use crate::lsp::roots::ServerKey;
 use crate::lsp::typescript_project::{
@@ -7170,55 +7170,6 @@ pub fn language_id_for_path(path: &Path, source: Option<&str>) -> &'static str {
     )
 }
 
-pub(crate) fn language_id_for_extension(ext: &str) -> &'static str {
-    match ext.to_ascii_lowercase().as_str() {
-        "ts" | "mts" | "cts" => "typescript",
-        "tsx" => "typescriptreact",
-        "js" | "mjs" | "cjs" => "javascript",
-        "jsx" => "javascriptreact",
-        "py" | "pyi" => "python",
-        "rs" => "rust",
-        "go" => "go",
-        "html" | "htm" => "html",
-        "md" | "markdown" | "mdx" | "mkd" | "mkdn" | "mdown" | "mdwn" | "qmd" | "rmd" => "markdown",
-        "vue" => "vue",
-        "svelte" => "svelte",
-        "astro" => "astro",
-        "sh" | "bash" | "zsh" => "shellscript",
-        "yaml" | "yml" => "yaml",
-        "clj" | "cljs" | "cljc" | "edn" => "clojure",
-        "dart" => "dart",
-        "ex" | "exs" => "elixir",
-        "fs" | "fsi" | "fsx" | "fsscript" => "fsharp",
-        "gleam" => "gleam",
-        "hs" | "lhs" => "haskell",
-        "java" => "java",
-        "jl" => "julia",
-        "nix" => "nix",
-        "ml" | "mli" => "ocaml",
-        "php" => "php",
-        "rb" | "rake" | "gemspec" | "ru" => "ruby",
-        "swift" => "swift",
-        "cs" | "csx" => "csharp",
-        "razor" | "cshtml" => "razor",
-        "c" => "c",
-        "cpp" | "cc" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "h++" => "cpp",
-        "lua" => "lua",
-        "zig" | "zon" => "zig",
-        "typ" | "typc" => "typst",
-        "kt" | "kts" => "kotlin",
-        "tex" => "latex",
-        "bib" => "bibtex",
-        "tf" => "terraform",
-        "tfvars" => "terraform-vars",
-        "prisma" => "prisma",
-        "json" => "json",
-        "jsonc" => "jsonc",
-        "dockerfile" => "dockerfile",
-        _ => "plaintext",
-    }
-}
-
 fn log_did_open_sent(key: &ServerKey, file: &Path, language_id: &str, version: i32) {
     slog_info!(
         "lsp_protocol server={} root={} method=textDocument/didOpen event=sent file={} language_id={} version={}",
@@ -7307,7 +7258,7 @@ struct PreparedSpawn {
     instance: ServerInstanceId,
     rust_worker_policy: Arc<RustAnalyzerPolicy>,
     kind: ServerKind,
-    teardown: TeardownMode,
+    teardown: super::registry::TeardownMode,
     /// The installable binary name, used in failure reasons.
     binary_name: String,
     root: PathBuf,
