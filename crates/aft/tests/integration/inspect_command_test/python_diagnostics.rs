@@ -59,6 +59,10 @@ fn unscoped_inspect_names_the_file_after_a_pyright_crash() {
         json!({"id":"project-pyright-crash", "command":"inspect", "sections":["diagnostics"]}),
     );
     assert_pyright_file_unchecked(&project);
+    assert!(
+        project["summary"]["diagnostics"]["by_producer"]["python"]["errors"].is_null(),
+        "{project:#}"
+    );
 }
 
 fn assert_pyright_file_unchecked(response: &Value) {

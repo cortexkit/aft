@@ -5283,11 +5283,11 @@ impl LspManager {
             .collect()
     }
 
-    pub(crate) fn unverified_diagnostic_files(&self) -> Vec<(ServerKey, PathBuf)> {
+    pub(crate) fn unverified_diagnostic_files(&self) -> Vec<(ServerKey, PathBuf, bool)> {
         self.diagnostics
             .reports()
             .filter(|(key, file, entry)| !self.report_matches_current_content(key, file, entry))
-            .map(|(key, file, _)| (key.clone(), file.to_path_buf()))
+            .map(|(key, file, entry)| (key.clone(), file.to_path_buf(), entry.check_failed))
             .collect()
     }
 
@@ -11606,7 +11606,10 @@ mod current_content_diagnostics_tests {
                 "version={version:?}"
             );
             assert!(!manager.has_authoritative_report_for_file(&file));
-            assert_eq!(manager.unverified_diagnostic_files(), vec![(key, file)]);
+            assert_eq!(
+                manager.unverified_diagnostic_files(),
+                vec![(key, file, false)]
+            );
         }
     }
 
