@@ -1145,8 +1145,10 @@ async fn runon_completion_reports_an_accepted_job_refusal_once() {
             .map(|completion| serde_json::to_value(completion.into_push_frame()).unwrap())
     };
     let assert_notice = |frame: &serde_json::Value| {
+        assert_eq!(frame["status_reason"], expected, "{frame}");
         let notice = crate::bash_background::notice_text::completion(frame);
-        assert_eq!(notice.lines().filter(|line| line.trim() == expected).count(), 1, "{notice}");
+        let reason_line = format!("[{expected}]");
+        assert_eq!(notice.lines().filter(|line| line.trim() == reason_line).count(), 1, "{notice}");
         assert_eq!(notice.matches("runon refused:").count(), 1, "{notice}");
         assert!(!notice.contains("remote executor refused before start"), "{notice}");
         assert_eq!(notice.matches("retry on the same platform").count(), 1, "{notice}");

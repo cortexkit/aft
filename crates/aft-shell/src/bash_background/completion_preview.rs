@@ -136,9 +136,9 @@ impl BgCompletion {
             return self;
         };
 
-        // Both the execution note and the status reason can carry the refusal.
-        // Keep the first complete copy in the preview for consumers that don't
-        // display the status reason.
+        // Match against the masked preview before publishing a refusal. Keep a
+        // runner-proven refusal in the status reason alone; keep a pre-dispatch
+        // refusal in the first preview copy alone so preview-only readers see it.
         let mut masked_reason = reason.to_owned();
         registry.mask_completion_text(&metadata.task_id, &mut masked_reason);
         let text = &self.output_preview;
@@ -151,15 +151,15 @@ impl BgCompletion {
                         && (end == text.len() || newline))
                         .then_some((start, end + usize::from(newline)))
                 });
-        if copies.next().is_none() {
+        let Some(first) = copies.next() else {
             // After restart the live secret values may not be available. The
             // comparison is safe, but publishing the reason must fail closed.
             self.status_reason = Some(registry.mask_notice_text(metadata, reason));
             return self;
-        }
+        };
         let mut preview = String::new();
         let mut offset = 0;
-        for (start, end) in copies {
+        for (start, end) in (!pre_dispatch).then_some(first).into_iter().chain(copies) {
             preview.push_str(&text[offset..start]);
             offset = end;
         }
@@ -183,7 +183,7 @@ impl BgCompletion {
                 }
             }
         }
-        self.status_reason = None;
+        self.status_reason = (!pre_dispatch).then_some(masked_reason);
         self
     }
 }
