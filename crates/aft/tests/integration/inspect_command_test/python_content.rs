@@ -181,10 +181,31 @@ fn check_python_clean_after_apply_patch(binary: &Path, push_only: bool, fake: bo
         ),
     );
     if push_only {
-        // Let two seconds pass after didChange without draining the queued
-        // push. Inspect still owes the report two seconds after storing it,
-        // in case the server announces a longer analysis run.
-        thread::sleep(Duration::from_millis(2200));
+        // Record the clean push late enough that it is still provisional
+        // two seconds after didChange. Inspect in that interval.
+        let edited_at = Instant::now();
+        let file = root.join(scope);
+        thread::sleep(Duration::from_secs(1));
+        loop {
+            let mut lsp = ctx.lsp();
+            lsp.drain_events();
+            if lsp.has_diagnostic_report_for_file(&file) {
+                assert!(
+                    !lsp.has_authoritative_report_for_file(&file),
+                    "the current push must still be provisional"
+                );
+                break;
+            }
+            assert!(
+                edited_at.elapsed() < Duration::from_millis(1800),
+                "the server did not publish the current report before the input grace expired"
+            );
+            drop(lsp);
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(
+            (edited_at + Duration::from_millis(2200)).saturating_duration_since(Instant::now()),
+        );
     }
     for id in ["python-after-fix", "python-after-fix-warm"] {
         let after = scoped_diagnostics_inspect(&ctx, id, scope);
