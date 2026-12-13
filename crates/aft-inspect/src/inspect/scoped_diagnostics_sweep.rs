@@ -645,13 +645,16 @@ pub(crate) fn sweep_scoped_files_in_pass(
                     return false;
                 }
                 lsp.has_client(key)
-                    && (!lsp.analysis_progress_certifies_file(key, file)
+                    && (!lsp
+                        .diagnostic_epoch(key, file)
+                        .is_some_and(|epoch| before.is_none_or(|before| epoch > before))
+                        || (!lsp.analysis_progress_certifies_file(key, file)
+                            && lsp
+                                .failed_diagnostic_producer(file, |producer| producer == key)
+                                .is_none())
                         || lsp
                             .push_settles_at(key, file)
-                            .is_some_and(|at| at > through)
-                        || !lsp
-                            .diagnostic_epoch(key, file)
-                            .is_some_and(|epoch| before.is_none_or(|before| epoch > before)))
+                            .is_some_and(|at| at > through))
             });
             let mut checking = Vec::new();
             let mut unreported = Vec::new();

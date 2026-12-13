@@ -16,7 +16,7 @@ use crate::config::{
 };
 use crate::lsp::client::RustCheckState;
 use crate::lsp::completed_rust_check::SavedCheck;
-use crate::lsp::diagnostics::{DiagnosticSeverity, StoredDiagnostic};
+use crate::lsp::diagnostics::{DiagnosticSeverity, StoredDiagnostic, NO_CURRENT_DIAGNOSTIC_REPORT};
 use crate::lsp::manager::{
     language_id_for_extension, ApplicableServerFailure, LspManager, NotApplicableServer,
     ServerAttemptResult,
@@ -1509,6 +1509,17 @@ impl DiagnosticsCollection {
         };
         let mut tsconfig_membership = TsconfigMembershipCache::new();
         for file in candidates {
+            let failed = manager.lock().failed_diagnostic_producer(file, |key| {
+                batch_keys.is_none_or(|keys| keys.contains(key))
+            });
+            if let Some(key) = failed {
+                self.scope_coverage_gaps.push(ScopedCoverageGap {
+                    file: file.clone(),
+                    reason: NO_CURRENT_DIAGNOSTIC_REPORT,
+                    cause: CoverageCause::for_producer(&key, NO_CURRENT_DIAGNOSTIC_REPORT.into()),
+                });
+                continue;
+            }
             if self.saved_files.contains_key(file) {
                 let gaps = self.saved_file_gaps(
                     snapshot,
@@ -2195,8 +2206,6 @@ const RUNNING_WITHOUT_REPORT: &str = "running, but has not published diagnostics
 
 const UNANSWERED_DIAGNOSTICS_REQUEST: &str =
     "the reporting LSP server has not answered the diagnostics request for this file";
-const NO_CURRENT_DIAGNOSTIC_REPORT: &str =
-    "no LSP producer has a current diagnostic report for this file";
 
 /// The cause the scoped sweep recorded for an uncovered file: past the file
 /// cap, or opened without a report before the budget ran out.

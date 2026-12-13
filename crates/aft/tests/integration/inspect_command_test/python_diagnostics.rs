@@ -28,19 +28,44 @@ fn scoped_pyright_internal_error_is_an_uncovered_file() {
     ctx.lsp()
         .set_extra_env("AFT_FAKE_LSP_PYRIGHT_DIAGNOSTIC", "internal-error");
     let response = scoped_diagnostics_inspect(&ctx, "pyright-crash", "broken.py");
+    assert_pyright_file_unchecked(&response);
+}
+
+#[test]
+fn scoped_pyright_pulled_internal_error_is_an_uncovered_file() {
+    let (_dir, ctx, log) = dynamic_python_pull_fixture();
+    {
+        let mut lsp = ctx.lsp();
+        lsp.set_extra_env("AFT_FAKE_LSP_PYRIGHT_DIAGNOSTIC", "internal-error");
+        lsp.set_extra_env("VSCODE_NLS_CONFIG", r#"{"locale":"de"}"#);
+    }
+    let response = scoped_diagnostics_inspect(&ctx, "pyright-pulled-crash", "broken.py");
+    assert_pyright_file_unchecked(&response);
+    let log = std::fs::read_to_string(log).unwrap();
+    assert!(log.contains("pull registered=true"), "{log}");
+    assert!(log.contains(r#"locale={"locale":"en"}"#), "{log}");
+}
+
+fn assert_pyright_file_unchecked(response: &Value) {
     assert_eq!(response["inspect_terminal"], "partial", "{response:#}");
-    assert_eq!(
-        response["summary"]["diagnostics"]["errors"], 0,
+    assert!(
+        response["summary"]["diagnostics"]["errors"].is_null(),
         "{response:#}"
     );
     assert!(
-        !response.to_string().contains("An internal error occurred"),
+        diagnostic_messages_for(response, "broken.py").is_empty(),
         "{response:#}"
     );
     assert!(
-        uncovered_files(&response)
-            .iter()
-            .any(|(file, _)| file == "broken.py"),
+        response["gaps"]
+            .as_array()
+            .is_some_and(|gaps| gaps.iter().any(|gap| {
+                gap["kind"] == "uncovered_file"
+                    && gap["file"] == "broken.py"
+                    && gap["reason"]
+                        == "no LSP producer has a current diagnostic report for this file"
+                    && gap["cause"]["producer"] == "python"
+            })),
         "{response:#}"
     );
 }

@@ -249,6 +249,14 @@ pub enum ServerKind {
 }
 
 impl ServerKind {
+    pub(super) fn pyright_diagnostic_source(&self) -> Option<&'static str> {
+        match self {
+            Self::Python => Some("Pyright"),
+            Self::Custom(id) if id.as_ref() == "basedpyright" => Some("basedpyright"),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_project_bounded(&self) -> bool {
         matches!(self, Self::Rust | Self::Python | Self::Ty)
     }

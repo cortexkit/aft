@@ -1390,6 +1390,12 @@ pub(crate) fn main() -> io::Result<()> {
                             write_json_message(&mut writer, &json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"document diagnostics were not registered"}}))?;
                             continue;
                         }
+                        if std::env::var_os("AFT_FAKE_LSP_PYRIGHT_DIAGNOSTIC").is_some() {
+                            let locale = std::env::var("VSCODE_NLS_CONFIG").unwrap_or_default();
+                            record_pull_event(&format!("locale={locale}"))?;
+                            write_response(&mut writer, id, json!({"kind":"full","resultId":"pyright-result","items":opened_diagnostics()}))?;
+                            continue;
+                        }
                         if open_documents.get(&request_document_uri_string(&params)).is_some_and(|(items, _)| items.as_array().is_some_and(|items| items.is_empty())) {
                             write_response(&mut writer, id, json!({"kind":"full","resultId":"fake-clean-result","items":[]}))?;
                             continue;
