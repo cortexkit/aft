@@ -167,6 +167,13 @@ fn scoped_declaration_search(query: &str) -> Value {
         ("src/names_a.rs", "pub(crate) struct Names {}\n"),
         ("src/names_b.rs", "pub(super) struct Names {}\n"),
         ("src/names_c.rs", "struct Names {}\n"),
+        ("src/case.rs", "pub struct names {}\n"),
+        (
+            "src/copied.rs",
+            "const EXAMPLE: &str = r#\"\nstruct Names {}\n\"#;\n",
+        ),
+        ("src/api.ts", "export interface Palette {}\n"),
+        ("src/view.py", "class Palette:\n    pass\n"),
         ("outside.rs", "pub struct Names {}\n"),
     ] {
         fs::write(project.join(path), source).expect("write source");
@@ -267,6 +274,37 @@ fn scoped_declaration_search_ranks_named_definitions_before_literal_and_near_hit
         !files.contains(&std::ffi::OsStr::new("outside.rs")),
         "{response:#}"
     );
+}
+
+#[test]
+fn scoped_declaration_search_handles_visibility_and_multiple_languages() {
+    for (query, expected) in [
+        ("pub(crate) struct Names", "names_a.rs"),
+        ("interface Palette", "api.ts"),
+        ("class Palette", "view.py"),
+    ] {
+        let response = scoped_declaration_search(query);
+        let results = response["results"].as_array().expect("search results");
+        let exact: Vec<_> = results.iter().filter(|row| row["exact"] == true).collect();
+        assert_eq!(exact.len(), 1, "{response:#}");
+        assert!(
+            exact[0]["file"].as_str().unwrap().ends_with(expected),
+            "{response:#}"
+        );
+        if query.contains("Palette") {
+            // Language keywords can differ without changing the definition name.
+            let mut first: Vec<_> = results[..2]
+                .iter()
+                .map(|row| {
+                    Path::new(row["file"].as_str().unwrap())
+                        .file_name()
+                        .unwrap()
+                })
+                .collect();
+            first.sort_unstable();
+            assert_eq!(first, ["api.ts", "view.py"], "{response:#}");
+        }
+    }
 }
 
 /// Reads one HTTP request from a fake embedding connection. Returns `None`

@@ -1,11 +1,88 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use crate::query_shape::{extract_content_tokens, minimum_content_token_window};
 use crate::search_state::candidate::{CandidateResult, SymbolOffsetRange};
 use crate::search_state::evidence_descriptor::EvidenceDescriptor;
 use crate::search_state::waits::{self, SearchWait};
+
+pub fn is_identifier_char(c: char) -> bool {
+    static XID_CONTINUE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\A\p{XID_Continue}\z").expect("identifier character"));
+    if c.is_ascii() {
+        c.is_ascii_alphanumeric() || matches!(c, '_' | '$')
+    } else {
+        XID_CONTINUE.is_match(c.encode_utf8(&mut [0; 4]))
+    }
+}
+
+pub fn identifier_boundaries(source: &str, start: usize, end: usize) -> bool {
+    !source[..start]
+        .chars()
+        .next_back()
+        .is_some_and(is_identifier_char)
+        && !source[end..].chars().next().is_some_and(is_identifier_char)
+}
+
+/// A definition lookup keeps the declaration name separate from the literal
+/// query: a different visibility or syntax can still declare the same name.
+#[doc(hidden)]
+pub struct DeclarationQuery<'a> {
+    literal: &'a str,
+    pub name: &'a str,
+}
+
+impl<'a> DeclarationQuery<'a> {
+    pub fn new(query: &'a str) -> Option<Self> {
+        let literal = query.trim();
+        let name = crate::search_b2::router::declaration_name(literal)?;
+        Some(Self { literal, name })
+    }
+
+    pub fn verify(&self, path: &Path, text: &str) -> Option<Vec<CandidateResult>> {
+        if !text.contains(self.name) {
+            return None;
+        }
+        // Use the language's parser: a declaration copied into a comment or
+        // a string is literal evidence, not a definition.
+        let definition = (is_definition_source(path)
+            && text
+                .match_indices(self.name)
+                .any(|(start, _)| identifier_boundaries(text, start, start + self.name.len())))
+        .then(|| self.definition_range(path, text))
+        .flatten();
+        let (range, evidence) = if let Some(range) = definition {
+            (Some(range), EvidenceDescriptor::for_definition(true, false))
+        } else {
+            let occurrences = text.matches(self.literal).count();
+            if occurrences == 0 {
+                return None;
+            }
+            (None, EvidenceDescriptor::for_e1(occurrences, true, false))
+        };
+        Some(vec![CandidateResult::new_exact(
+            path.to_owned(),
+            range,
+            evidence,
+        )])
+    }
+
+    fn definition_range(&self, path: &Path, text: &str) -> Option<SymbolOffsetRange> {
+        let mut parser = crate::parser::FileParser::new();
+        let (tree, language) = parser.parse_source_text(path, text).ok()?;
+        let symbol = crate::parser::extract_symbols_from_tree(text, tree, language)
+            .ok()?
+            .into_iter()
+            .filter(|symbol| symbol.name == self.name)
+            .min_by_key(|symbol| (symbol.range.start_line, symbol.range.start_col))?;
+        let line = text
+            .split_inclusive('\n')
+            .nth(symbol.range.start_line as usize)?;
+        let start = line.as_ptr() as usize - text.as_ptr() as usize;
+        Some(SymbolOffsetRange::new(start, start + line.len()))
+    }
+}
 
 /// Exact phrase extraction: strips surrounding single/double quotes if balanced.
 pub fn exact_phrase(query: &str) -> &str {
