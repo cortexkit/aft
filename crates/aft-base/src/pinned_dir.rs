@@ -542,6 +542,31 @@ impl PinnedDir {
         self.repair_child_with_access(name, false)
     }
 
+    // Retry an opened parent's single child as a directory link, without
+    // reopening its ancestors by path. Callers must verify the data they read.
+    pub(crate) fn follow_directory_link(
+        &self,
+        name: &OsStr,
+        no_follow_error: io::Error,
+    ) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            if !repair_leaf_error(&no_follow_error) {
+                return Err(no_follow_error);
+            }
+            self.open_dir_at_with_flags(name, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        }
+        #[cfg(windows)]
+        {
+            if no_follow_error.kind() != io::ErrorKind::InvalidData {
+                return Err(no_follow_error);
+            }
+            let file = windows_relative_repair_file(&self.file, name, RepairOpen::LinkedDirectory)?;
+            validate_directory_handle(&file)?;
+            Ok(Self::from_open_file(file, self.path.join(name), None))
+        }
+    }
+
     fn repair_child_with_access(&self, name: &OsStr, _traversal_only: bool) -> io::Result<Self> {
         let mut components = Path::new(name).components();
         if !matches!(components.next(), Some(std::path::Component::Normal(_)))
@@ -2782,6 +2807,7 @@ fn legacy_delete_disposition_is_reported_as_removed_with_warning() {
 #[derive(Clone, Copy)]
 pub(crate) enum RepairOpen {
     Directory,
+    LinkedDirectory,
     ReadFile,
     DeleteFile,
     Coordination,
@@ -2822,7 +2848,10 @@ pub(crate) fn windows_relative_repair_file(
     };
     let mut handle = std::ptr::null_mut();
     let mut io_status = std::mem::MaybeUninit::<WindowsIoStatusBlock>::uninit();
-    let directory = matches!(operation, RepairOpen::Directory | RepairOpen::NewDirectory);
+    let directory = matches!(
+        operation,
+        RepairOpen::Directory | RepairOpen::LinkedDirectory | RepairOpen::NewDirectory
+    );
     let create = matches!(operation, RepairOpen::Coordination);
     let new = matches!(operation, RepairOpen::NewDirectory | RepairOpen::NewFile);
     let access = GENERIC_READ
@@ -2836,7 +2865,11 @@ pub(crate) fn windows_relative_repair_file(
         };
     let options = FILE_SYNCHRONOUS_IO_NONALERT
         | FILE_OPEN_FOR_BACKUP_INTENT
-        | FILE_OPEN_REPARSE_POINT
+        | if matches!(operation, RepairOpen::LinkedDirectory) {
+            0
+        } else {
+            FILE_OPEN_REPARSE_POINT
+        }
         | if directory {
             FILE_DIRECTORY_FILE
         } else if matches!(operation, RepairOpen::RenameEntry) {
