@@ -870,6 +870,85 @@ mod tests {
     }
 
     #[test]
+    fn hashline_mv_occupied_destination_refuses_entire_request() {
+        let (_temp, root, source, ctx, source_tag) = registered_fixture("source\n");
+        let dest = root.join("dest.txt");
+        let other = root.join("other.txt");
+        fs::write(&dest, "destination\n").unwrap();
+        fs::write(&other, "original\n").unwrap();
+        let mut read = request("read", json!({ "file": other }));
+        read.params["_hashline_requested_path"] = json!("other.txt");
+        let tagged = crate::commands::read::handle_read(&read, &ctx);
+        let other_tag = tagged.data["hashline_tag"].as_str().unwrap();
+        let patch = format!(
+            "[other.txt#{other_tag}]\nPUT 1:\n+changed\n[sample.txt#{source_tag}]\nMV dest.txt"
+        );
+
+        for preview in [true, false] {
+            let response = handle_edit(
+                &request(
+                    "hashline_edit",
+                    json!({ "patch": patch, "preview": preview }),
+                ),
+                &ctx,
+            );
+            assert!(!response.success, "{}", response.data);
+            assert_eq!(response.data["message"], "edit: MV destination already exists: dest.txt. Nothing was changed; remove it first with REM if you mean to replace it.");
+        }
+        assert_eq!(fs::read(&other).unwrap(), b"original\n");
+        assert_eq!(fs::read(&source).unwrap(), b"source\n");
+        assert_eq!(fs::read(&dest).unwrap(), b"destination\n");
+    }
+
+    #[test]
+    fn hashline_mv_after_rem_replaces_destination_and_is_undoable() {
+        let (_temp, root, source, ctx, source_tag) = registered_fixture("source\n");
+        let dest = root.join("dest.txt");
+        fs::write(&dest, "destination\n").unwrap();
+        let mut read = request("read", json!({ "file": dest }));
+        read.params["_hashline_requested_path"] = json!("dest.txt");
+        let tagged = crate::commands::read::handle_read(&read, &ctx);
+        let dest_tag = tagged.data["hashline_tag"].as_str().unwrap();
+        let move_section = format!("[sample.txt#{source_tag}]\nMV dest.txt");
+        let rem_section = format!("[dest.txt#{dest_tag}]\nREM");
+
+        let patch = format!("{move_section}\n{rem_section}");
+        let refused = handle_edit(&request("hashline_edit", json!({ "patch": patch })), &ctx);
+        assert!(!refused.success, "{}", refused.data);
+        assert_eq!(refused.data["message"], "edit: MV destination already exists: dest.txt. Nothing was changed; remove it first with REM if you mean to replace it.");
+        assert_eq!(fs::read(&source).unwrap(), b"source\n");
+        assert_eq!(fs::read(&dest).unwrap(), b"destination\n");
+
+        let patch = format!("{rem_section}\n{move_section}");
+        let response = handle_edit(&request("hashline_edit", json!({ "patch": patch })), &ctx);
+        assert!(response.success, "{}", response.data);
+        assert!(!source.exists());
+        assert_eq!(fs::read(&dest).unwrap(), b"source\n");
+
+        let undo = crate::commands::undo::handle_undo(&request("undo", json!({})), &ctx);
+        assert!(undo.success, "{}", undo.data);
+        assert_eq!(fs::read(&source).unwrap(), b"source\n");
+        assert_eq!(fs::read(&dest).unwrap(), b"destination\n");
+    }
+
+    #[test]
+    fn hashline_mv_case_only_rename() {
+        let (_temp, root, _source, ctx, tag) = registered_fixture("source\n");
+        let patch = format!("[sample.txt#{tag}]\nPUT 1:\n+edited\nMV SAMPLE.txt");
+        let has_entry = |name| {
+            fs::read_dir(&root)
+                .unwrap()
+                .any(|entry| entry.unwrap().file_name() == name)
+        };
+
+        let response = handle_edit(&request("hashline_edit", json!({ "patch": patch })), &ctx);
+        assert!(response.success, "{}", response.data);
+        assert!(has_entry("SAMPLE.txt"));
+        assert!(!has_entry("sample.txt"));
+        assert_eq!(fs::read(root.join("SAMPLE.txt")).unwrap(), b"edited\n");
+    }
+
+    #[test]
     fn mv_duplicate_destinations_reject_before_mutation() {
         let (_temp, root, source, ctx, source_tag) = registered_fixture("source\n");
         let other = root.join("other.txt");

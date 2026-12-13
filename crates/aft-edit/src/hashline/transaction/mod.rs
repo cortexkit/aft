@@ -1713,9 +1713,8 @@ mod tests {
         assert_eq!(fs::read(&a).unwrap(), b"a\n");
     }
 
-    /// A8: MV destination durability before source unlink; both destination shapes.
     #[test]
-    fn a8_mv_new_and_existing_destination_with_undo() {
+    fn mv_to_new_destination_is_undoable() {
         let temp = tempfile::tempdir().unwrap();
         let src = temp.path().join("src.txt");
         let new_dest = temp.path().join("new_dest.txt");
@@ -1770,8 +1769,11 @@ mod tests {
         assert_eq!(restored.op_id, op_id);
         assert_eq!(fs::read(&src).unwrap(), b"move-me\n");
         assert!(!new_dest.exists(), "created destination removed on undo");
+    }
 
-        // Existing destination shape.
+    #[test]
+    fn mv_refuses_occupied_destination_during_planning() {
+        let temp = tempfile::tempdir().unwrap();
         let src2 = temp.path().join("src2.txt");
         let dest2 = temp.path().join("dest2.txt");
         write_file(&src2, b"from\n");
@@ -1801,14 +1803,8 @@ mod tests {
                 baseline_bytes: Some(&dest_bytes),
             }),
         }];
-        let plan2 = plan_transaction(&sections2, &registers, true).unwrap();
-        let mut exec2 = ctx(&mut backups, &mut snapshots, &mut session_regs, true, None);
-        let envelope2 = execute_transaction(plan2, &mut exec2);
-        assert!(envelope2.success);
-        assert_eq!(fs::read(&dest2).unwrap(), b"from\n");
-        assert!(!src2.exists());
-        let restored2 = backups.restore_last_operation(SESSION).unwrap();
-        assert_eq!(restored2.op_id, envelope2.op_id.unwrap());
+        let refusal = plan_transaction(&sections2, &RegisterStore::new(), true).unwrap_err();
+        assert_eq!(refusal.message, "edit: MV destination already exists: dest2.txt. Nothing was changed; remove it first with REM if you mean to replace it.");
         assert_eq!(fs::read(&src2).unwrap(), b"from\n");
         assert_eq!(fs::read(&dest2).unwrap(), b"old-dest\n");
     }

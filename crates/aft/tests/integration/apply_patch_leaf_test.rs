@@ -485,6 +485,121 @@ fn apply_patch_move_happy_path_and_undo_restores_source() {
     assert!(aft.shutdown().success());
 }
 
+#[test]
+fn apply_patch_move_occupied_destination_refuses_entire_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let files = [
+        ("source.txt", "before\n"),
+        ("dest.txt", "keep\n"),
+        ("other.txt", "original\n"),
+    ];
+    for (name, contents) in files {
+        write_file(root, name, contents);
+    }
+    let mut aft = configured_aft(root);
+    let patch = r#"*** Begin Patch
+*** Update File: other.txt
+@@
+-original
++changed
+*** Update File: source.txt
+*** Move to: dest.txt
+@@
+-before
++after
+*** Delete File: dest.txt
+*** End Patch"#;
+
+    for response in [
+        preview(&mut aft, "preview-occupied", patch),
+        apply(&mut aft, "apply-occupied", patch),
+    ] {
+        assert_eq!(response["success"], false, "{response:?}");
+        assert_eq!(response["message"], "Failed to move source.txt to dest.txt: file already exists. Nothing was changed; use *** Delete File: first if you mean to replace it.");
+    }
+    for (name, contents) in files {
+        assert_eq!(fs::read_to_string(root.join(name)).unwrap(), contents);
+    }
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn apply_patch_move_after_delete_replaces_destination_and_is_undoable() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_file(root, "source.txt", "before\n");
+    write_file(root, "dest.txt", "deleted\n");
+    let mut aft = configured_aft(root);
+    let patch = r#"*** Begin Patch
+*** Delete File: dest.txt
+*** Update File: source.txt
+*** Move to: dest.txt
+@@
+-before
++after
+*** End Patch"#;
+
+    let response = apply(&mut aft, "apply-replace", patch);
+    assert_eq!(response["success"], true, "{response:?}");
+    assert_eq!(
+        fs::read_to_string(root.join("dest.txt")).unwrap(),
+        "after\n"
+    );
+    assert!(!root.join("source.txt").exists());
+
+    let undo = aft.send(&json!({ "id": "undo-replace", "command": "undo" }).to_string());
+    assert_eq!(undo["success"], true, "{undo:?}");
+    assert_eq!(
+        fs::read_to_string(root.join("source.txt")).unwrap(),
+        "before\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("dest.txt")).unwrap(),
+        "deleted\n"
+    );
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn apply_patch_move_case_only_rename_is_undoable() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_file(root, "source.txt", "before\n");
+    let mut aft = configured_aft(root);
+    let patch = r#"*** Begin Patch
+*** Update File: source.txt
+*** Move to: SOURCE.txt
+@@
+-before
++after
+*** End Patch"#;
+    let has_entry = |name| {
+        fs::read_dir(root)
+            .unwrap()
+            .any(|entry| entry.unwrap().file_name() == name)
+    };
+
+    let response = apply(&mut aft, "apply-rename-case", patch);
+    assert_eq!(response["success"], true, "{response:?}");
+    assert!(has_entry("SOURCE.txt"));
+    assert!(!has_entry("source.txt"));
+    assert_eq!(
+        fs::read_to_string(root.join("SOURCE.txt")).unwrap(),
+        "after\n"
+    );
+
+    let undo = aft.send(&json!({ "id": "undo-rename-case", "command": "undo" }).to_string());
+    assert_eq!(undo["success"], true, "{undo:?}");
+    assert!(has_entry("source.txt"));
+    assert!(!has_entry("SOURCE.txt"));
+    assert_eq!(
+        fs::read_to_string(root.join("source.txt")).unwrap(),
+        "before\n"
+    );
+    assert!(aft.shutdown().success());
+}
+
 #[cfg(unix)]
 #[test]
 fn restricted_apply_patch_rejects_symlink_delete_without_touching_target() {
