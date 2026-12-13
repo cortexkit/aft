@@ -575,7 +575,7 @@ fn try_spawn_pty(
             .temp_dir()
             .ok_or(super::secrets::PROXY_UNAVAILABLE)?
             .join("secret-ready");
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             if std::fs::read(&ready).ok().as_deref() == Some(b"ready") {
                 let _ = std::fs::remove_file(&ready);
