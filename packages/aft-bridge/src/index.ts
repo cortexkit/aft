@@ -105,13 +105,13 @@ export {
   hostWildcardMatches,
   withBashPermissionLoop,
 } from "./bash-permissions.js";
+export { formatBashRemoteTiming } from "./bash-reminder.js";
 export {
   formatBashOutputPages,
   formatWatchLineBatch,
   mergeWatchLineBatches,
   WATCH_EACH_LINE_NEEDS_BACKGROUND,
 } from "./bash-watch-lines.js";
-export { formatBashRemoteTiming } from "./bash-reminder.js";
 export {
   WatchBatchAdmissions,
   WatchBatchProgress,
