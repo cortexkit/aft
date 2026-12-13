@@ -6178,26 +6178,7 @@ fn restore_regular_file(
     {
         std::fs::remove_file(path)?;
     }
-    // A case-only move records one backup under the original spelling. Undo
-    // must restore that spelling too, including on an in-place content write.
-    let renamed_from = std::fs::canonicalize(path)
-        .ok()
-        .and_then(|actual| Some(path.with_file_name(actual.file_name()?)))
-        .filter(|actual| crate::edit::case_rename::is_case_only_alias(actual, path));
-    if let Some(actual) = &renamed_from {
-        crate::edit::case_rename::rename(actual, path)?;
-    }
-    let write = match crate::edit::atomic_write_source_with_mode(path, content_bytes, mode) {
-        Ok(write) => write,
-        Err(error) => {
-            if let Some(actual) = &renamed_from {
-                crate::edit::case_rename::rename(path, actual).map_err(|rename| {
-                    std::io::Error::other(format!("{error}; could not restore filename: {rename}"))
-                })?;
-            }
-            return Err(error);
-        }
-    };
+    let write = crate::edit::case_rename::restore_source(path, content_bytes, mode)?;
     for warning in write.warnings {
         crate::slog_warn!("undo restore {}: {warning}", path.display());
     }

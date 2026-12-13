@@ -42,6 +42,29 @@ pub fn rename(source: &Path, destination: &Path) -> io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn restore_source(
+    path: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+) -> io::Result<super::SourceWriteOutcome> {
+    // A case-only move records one backup under the original spelling. Undo
+    // must restore that spelling too, including on an in-place content write.
+    let renamed_from = fs::canonicalize(path)
+        .ok()
+        .and_then(|actual| Some(path.with_file_name(actual.file_name()?)))
+        .filter(|actual| is_case_only_alias(actual, path));
+    if let Some(actual) = &renamed_from {
+        rename(actual, path)?;
+    }
+    let result = super::atomic_write_source_with_mode(path, bytes, mode);
+    if let (Err(error), Some(actual)) = (&result, &renamed_from) {
+        rename(path, actual).map_err(|rename| {
+            io::Error::other(format!("{error}; could not restore filename: {rename}"))
+        })?;
+    }
+    result
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
