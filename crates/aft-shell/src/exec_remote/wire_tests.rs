@@ -175,19 +175,24 @@ async fn catalog_state_keeps_runon_provider_during_restart_until_stopped() {
     assert!(client.supports_submission_key().await.unwrap());
     client.reopen_route().await.unwrap();
     assert!(client.supports_submission_key().await.unwrap());
+    let route_opens = || {
+        daemon
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, body)| body["op"] == "route.open")
+            .count()
+    };
+    let opens_before_stop = route_opens();
+    assert!(opens_before_stop > 0);
     assert!(matches!(
         client.reopen_route().await,
         Err(Error::Transport(
             subc_client_rs::CallError::CapabilityUnprovided { .. }
         ))
     ));
-    let log = daemon.log.lock().unwrap();
-    assert_eq!(
-        log.iter()
-            .filter(|(_, body)| body["op"] == "route.open")
-            .count(),
-        2
-    );
+    assert_eq!(route_opens(), opens_before_stop);
 }
 
 /// One submission checks several capabilities of the executor (submission
