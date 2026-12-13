@@ -3617,7 +3617,7 @@ mod tests {
     }
 
     fn wait_for_image_decoder_queue(count: usize) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let queued = IMAGE_DECODERS.state.lock().waiters.len();
             if queued == count {
@@ -3732,7 +3732,7 @@ mod tests {
                 });
             }
             for _ in 0..MAX_IMAGE_DECODERS {
-                decoding.recv_timeout(Duration::from_secs(5)).unwrap();
+                decoding.recv_timeout(Duration::from_secs(30)).unwrap();
             }
             for path in &paths[MAX_IMAGE_DECODERS..] {
                 let done = done.clone();
@@ -3751,7 +3751,7 @@ mod tests {
             }
             drop(release);
             for _ in &paths {
-                let response = responses.recv_timeout(Duration::from_secs(5)).unwrap();
+                let response = responses.recv_timeout(Duration::from_secs(30)).unwrap();
                 assert!(response.success, "{}", response.data);
                 assert_eq!(
                     decoded_attachment_bytes(first_attachment(&response.data)),

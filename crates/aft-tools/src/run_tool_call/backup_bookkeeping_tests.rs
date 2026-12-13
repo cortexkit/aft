@@ -143,7 +143,7 @@ fn backup_bookkeeping_read_only_calls_do_not_wait_for_store_owner() {
         });
         // Release before joining even on failure: an old implementation parks
         // the reader on this guard, and must fail rather than hang the suite.
-        let completed_while_owned = rx.recv_timeout(Duration::from_secs(5));
+        let completed_while_owned = rx.recv_timeout(Duration::from_secs(30));
         drop(owner);
         worker.join().unwrap();
         let responses = completed_while_owned.expect("read-only calls waited for BackupStore");

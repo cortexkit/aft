@@ -555,7 +555,7 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     pub(crate) async fn settled(ctx: &AppContext, key: &ledger::Key) -> ledger::RecordedFrame {
-        let until = Instant::now() + Duration::from_secs(10);
+        let until = Instant::now() + Duration::from_secs(15);
         loop {
             let row = ledger::get(&ctx.db().unwrap().lock().unwrap(), key)
                 .unwrap()

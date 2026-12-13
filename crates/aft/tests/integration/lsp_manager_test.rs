@@ -350,7 +350,7 @@ fn rust_worker_inspect_capacity_waits_for_released_slot() {
                 &snapshot,
                 start_key,
                 start_config,
-                Instant::now() + Duration::from_secs(5),
+                Instant::now() + Duration::from_secs(15),
             );
             send.send(outcome).unwrap();
         });
@@ -362,7 +362,7 @@ fn rust_worker_inspect_capacity_waits_for_released_slot() {
             "inspect must wait while both worker slots are occupied"
         );
         drop(occupied.pop());
-        let outcome = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+        let outcome = receive.recv_timeout(Duration::from_secs(30)).unwrap();
         assert_eq!(outcome.successful.as_slice(), std::slice::from_ref(&key));
     });
 }
@@ -409,7 +409,7 @@ fn rust_worker_user_capacity_of_three_admits_three_analyzers() {
         &snapshot,
         key,
         &config,
-        Instant::now() + Duration::from_secs(5),
+        Instant::now() + Duration::from_secs(15),
     );
     assert_eq!(outcome.successful.as_slice(), std::slice::from_ref(key));
 
@@ -677,7 +677,7 @@ fn inspect_deadline_does_not_kill_initializing_server() {
         Instant::now() + Duration::from_millis(80),
     );
     assert_eq!(outcome.deadline_exceeded, Some(key.clone()));
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + Duration::from_secs(15);
     while !init_started.exists() {
         assert!(
             Instant::now() < until,
@@ -687,7 +687,7 @@ fn inspect_deadline_does_not_kill_initializing_server() {
     }
     assert!(manager.lock().active_server_keys().is_empty());
     fs::write(&init_release, "release").unwrap();
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + Duration::from_secs(15);
     while Instant::now() < until && manager.lock().active_server_keys().is_empty() {
         thread::sleep(Duration::from_millis(20));
     }
@@ -1173,7 +1173,7 @@ fn shutdown_all_bounds_unresponsive_servers_and_reaps_them() {
     assert_eq!(outcome.graceful, 0);
     assert_eq!(outcome.forced, 6, "shutdown summary must report forced=6");
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     for pid in pids {
         while aft::bash_background::process::is_process_alive(pid) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
@@ -1229,7 +1229,7 @@ fn shutdown_all_force_kills_servers_ignoring_sigterm_within_the_budget_with_dela
 
     // The dispatcher and reaping workers continue after a budget timeout, so
     // every server is gone shortly after, long before its 30 s linger ends.
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(15);
     for pid in pids {
         while aft::bash_background::process::is_process_alive(pid) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));

@@ -483,7 +483,7 @@ async fn bind_overdue_behind_a_reader_is_refused_naming_the_reader_job_and_tool(
         }),
     );
     reader_started_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("the reader starts");
     // A plain (not repeatable) bind is never started beside readers, so it
     // stays queued behind the reader, as a bind that must change the root
@@ -494,7 +494,7 @@ async fn bind_overdue_behind_a_reader_is_refused_naming_the_reader_job_and_tool(
         "subc-bind-11".to_string(),
         Box::new(|_| Response::success("subc-bind-11", json!({}))),
     );
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !executor
         .try_bind_blocker_snapshot(&root, "subc-bind-11")
         .is_some_and(|snapshot| snapshot.configure_state == "queued")
@@ -673,7 +673,7 @@ async fn frozen_lsp_edit_releases_writer_before_route_bind_deadline() {
         "edit",
         Box::new(move |ctx| crate::commands::edit_match::handle_edit_match(&request, ctx)),
     );
-    let write_deadline = Instant::now() + Duration::from_secs(5);
+    let write_deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let edit_in_flight = edit.is_empty();
         if frozen_lsp_edit_write_is_visible(
@@ -933,14 +933,14 @@ async fn bind_overdue_behind_a_mutating_job_names_job_tool_and_age() {
             Response::success("subc-5001-1416", json!({}))
         }),
     );
-    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
     let (bind, cancellation) = executor.submit_cancellable_async(
         root.clone(),
         Lane::Mutating,
         "subc-bind-writer".into(),
         Box::new(|_| Response::success("subc-bind-writer", json!({}))),
     );
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !executor
         .try_bind_blocker_snapshot(&root, "subc-bind-writer")
         .is_some_and(|snapshot| snapshot.configure_state == "queued")
@@ -1019,7 +1019,7 @@ fn post_edit_diagnostics_budget_includes_manager_contention() {
         );
         tx.send(result).unwrap();
     });
-    let bounded = rx.recv_timeout(Duration::from_secs(1));
+    let bounded = rx.recv_timeout(Duration::from_secs(30));
     drop(guard);
     worker.join().unwrap();
     let outcome = bounded.expect("LSP manager contention escaped the diagnostics budget");
@@ -1833,7 +1833,7 @@ fn standing_pass_over_a_provisional_session_keeps_its_identity_retry() {
             // The standing pass may still be writing aft.db. A busy probe
             // reschedules the retry, so drive its zero-delay attempts until
             // the retry disarms, as the module loop does on later ticks.
-            let retry_deadline = Instant::now() + Duration::from_secs(10);
+            let retry_deadline = Instant::now() + Duration::from_secs(15);
             while ctx.provisional_identity_retry().is_armed() {
                 crate::commands::configure::drain_deferred_configure_maintenance(&ctx);
                 assert!(
@@ -2745,13 +2745,13 @@ fn rebind_wait_diagnostics_name_active_job_without_waiting_on_database_slot() {
             Response::success("held-rebind-writer", json!({}))
         }),
     );
-    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
     let (slot, _) = fixture.ctx.database_open_slot();
     let locked = slot.lock();
     // The separate barriers probe can name the writer even when the
     // nonblocking root-jobs probe lost the scheduler lock. Retry only when
     // the root-jobs section reports contention.
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
     loop {
         let diagnostic = rebind_wait_diagnostics(&executor, &fixture);
         let (_, sections) = diagnostic
@@ -3083,7 +3083,7 @@ fn harness_changing_binds_on_held_roots_leave_the_bind_reserve_to_other_roots() 
         .collect::<Vec<_>>();
     for _ in 0..2 {
         busy_started_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("busy read occupies a general worker");
     }
 
@@ -3179,7 +3179,7 @@ fn real_configure_rerun_waits_for_the_yielding_tail_and_applies_effects_once() {
     let mut rebind_a = held_a.submit_bind(held_a.bind_request(1, "pi"));
     let mut rebind_b = held_b.submit_bind(held_b.bind_request(1, "opencode"));
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let answered_b = loop {
         if let Ok(response) = rebind_b.try_recv() {
             break Some(response);

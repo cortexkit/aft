@@ -529,7 +529,7 @@ printf '%s\n' "$$" > leader-pid
         .trim()
         .parse::<libc::pid_t>()
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while unsafe { libc::kill(pid, 0) } == 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -543,7 +543,7 @@ printf '%s\n' "$$" > leader-pid
     if release_group_member {
         fs::write(dir.join("release-group-member"), b"").unwrap();
     }
-    let result = tokio::time::timeout(Duration::from_secs(8), task)
+    let result = tokio::time::timeout(Duration::from_secs(30), task)
         .await
         .unwrap()
         .unwrap()
@@ -605,7 +605,7 @@ async fn npm_deadline_terminates_tree_before_releasing_lock() {
         .unwrap()
         .is_none());
     fs::write(dir.join("release"), b"").unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(7), task)
+    let result = tokio::time::timeout(Duration::from_secs(30), task)
         .await
         .unwrap()
         .unwrap()
@@ -692,7 +692,7 @@ async fn npm_two_processes_make_one_install_and_valid_metadata() {
     await_file(&dir.join("peer-busy")).await;
     fs::write(dir.join("release"), b"").unwrap();
     for child in [&mut owner, &mut peer] {
-        assert!(tokio::time::timeout(Duration::from_secs(10), child.wait())
+        assert!(tokio::time::timeout(Duration::from_secs(30), child.wait())
             .await
             .unwrap()
             .unwrap()

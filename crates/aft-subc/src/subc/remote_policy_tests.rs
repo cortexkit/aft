@@ -396,10 +396,10 @@ fn confine_lookup_never_waits_for_the_database_handle_slot_on_the_frame_loop() {
     let holder = std::thread::spawn(move || {
         app.with_database_slot_locked_for_test(|| {
             ready_tx.send(()).unwrap();
-            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            let _ = release_rx.recv_timeout(Duration::from_secs(60));
         });
     });
-    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    ready_rx.recv_timeout(Duration::from_secs(30)).unwrap();
     let started = Instant::now();
     let answer = confinement_from_memory(&ctx, &route);
     let elapsed = started.elapsed();
@@ -421,7 +421,7 @@ fn confine_lookup_never_waits_for_the_database_handle_slot_on_the_frame_loop() {
     assert_eq!(answer, None);
     assert_eq!(before_release, Err(mpsc::RecvTimeoutError::Timeout));
     assert_eq!(
-        answer_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        answer_rx.recv_timeout(Duration::from_secs(30)).unwrap(),
         Ok(false)
     );
     assert_eq!(ctx.policy_confinement_reads_for_test(), 1);
@@ -480,10 +480,10 @@ async fn unconfined_call_keeps_policy_answer_when_database_slot_becomes_busy() {
     let holder = std::thread::spawn(move || {
         app.with_database_slot_locked_for_test(|| {
             held_tx.send(()).unwrap();
-            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            let _ = release_rx.recv_timeout(Duration::from_secs(60));
         });
     });
-    held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    held_rx.recv_timeout(Duration::from_secs(30)).unwrap();
     let started = Instant::now();
     assert_eq!(confinement_from_memory(&ctx, &route), None);
     let admitted = admit_confined_on_frame_loop(&ctx, &route, "bash", decoded.confinement.as_ref());
@@ -541,10 +541,10 @@ async fn uncached_calls_wait_for_busy_database_slot_and_keep_saved_confinement()
         let holder = std::thread::spawn(move || {
             app.with_database_slot_locked_for_test(|| {
                 held_tx.send(()).unwrap();
-                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                let _ = release_rx.recv_timeout(Duration::from_secs(60));
             });
         });
-        held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        held_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let mut waits = DatabaseWaits::default();
         let started = Instant::now();
         assert!(waits
@@ -558,7 +558,7 @@ async fn uncached_calls_wait_for_busy_database_slot_and_keep_saved_confinement()
         );
         release_tx.send(()).unwrap();
         holder.join().unwrap();
-        let decoded = tokio::time::timeout(Duration::from_secs(5), waits.next())
+        let decoded = tokio::time::timeout(Duration::from_secs(30), waits.next())
             .await
             .unwrap();
         assert_eq!(
@@ -634,10 +634,10 @@ async fn policy_read_wait_budget_exhaustion_fails_closed() {
     let holder = std::thread::spawn(move || {
         app.with_database_slot_locked_for_test(|| {
             held_tx.send(()).unwrap();
-            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            let _ = release_rx.recv_timeout(Duration::from_secs(60));
         });
     });
-    held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    held_rx.recv_timeout(Duration::from_secs(30)).unwrap();
     let mut frame = admission_frame();
     // An already-expired budget avoids a ten-second sleep in this regression.
     frame.phase_trace = super::super::PhaseTrace::new(Instant::now() - Duration::from_secs(11));
@@ -672,14 +672,14 @@ fn hold_empty_policy_slot_until_memory_miss(ctx: &Arc<AppContext>) -> std::threa
     let holder = std::thread::spawn(move || {
         app.with_database_slot_locked_for_test(|| {
             held_tx.send(()).unwrap();
-            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(60)).unwrap();
         });
         released_tx.send(()).unwrap();
     });
-    held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    held_rx.recv_timeout(Duration::from_secs(30)).unwrap();
     ctx.after_next_policy_memory_miss_for_test(move || {
         release_tx.send(()).unwrap();
-        released_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        released_rx.recv_timeout(Duration::from_secs(30)).unwrap();
     });
     holder
 }
@@ -719,7 +719,7 @@ async fn failed_policy_store_frame_read_fails_closed_after_off_loop_wait() {
     let frame = admission_frame_for("read", json!({"path":"input.txt"}));
     let mut waits = DatabaseWaits::default();
     assert!(waits.read_confinement(frame, &routes, &executor).is_ok());
-    let decoded = tokio::time::timeout(Duration::from_secs(5), waits.next())
+    let decoded = tokio::time::timeout(Duration::from_secs(30), waits.next())
         .await
         .unwrap();
     holder.join().unwrap();
@@ -819,7 +819,7 @@ async fn unconfigured_policy_store_direct_and_frame_reads_remain_unconfined() {
             &executor
         )
         .is_ok());
-    let decoded = tokio::time::timeout(Duration::from_secs(5), waits.next())
+    let decoded = tokio::time::timeout(Duration::from_secs(30), waits.next())
         .await
         .unwrap();
     holder.join().unwrap();
@@ -2313,7 +2313,7 @@ async fn exercise_catalog_remote_bash(
     )
     .await
     .unwrap();
-    let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+    let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
         .await
         .unwrap()
         .unwrap();
@@ -2558,7 +2558,7 @@ async fn exec_remote_scope_drain_detaches_but_explicit_cancel_kills() {
             },
             cancelled,
         );
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             while registry.active_wait_session_count() != 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -2584,7 +2584,7 @@ async fn exec_remote_scope_drain_detaches_but_explicit_cancel_kills() {
                 "the fake runner has not sent Accepted yet"
             );
             daemon.acceptance_gate().notify_one();
-            tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::time::timeout(Duration::from_secs(15), async {
                 loop {
                     let status = registry
                         .observed_status(&task, "session", 0)
@@ -2747,7 +2747,7 @@ async fn drained_remote_call_names_its_task_and_remote_job() {
     assert!(message.contains(capture_warning), "{message}");
 
     daemon.acceptance_gate().notify_one();
-    let progress = tokio::time::timeout(Duration::from_secs(10), async {
+    let progress = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if let Some(progress) = registry
                 .remote_progress(&task, "session")

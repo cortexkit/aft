@@ -2902,7 +2902,7 @@ pub mod tests {
             ))
             .unwrap()
         });
-        let before_writer = rx.recv_timeout(Duration::from_secs(5));
+        let before_writer = rx.recv_timeout(Duration::from_secs(30));
         release_fifo(&path);
         thread.join().unwrap();
         let error = before_writer

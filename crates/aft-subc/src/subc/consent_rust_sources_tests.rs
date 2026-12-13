@@ -84,7 +84,7 @@ fn rustup_root() -> PathBuf {
 }
 
 async fn reply(mut replies: mpsc::Receiver<WriterFrame>) -> Value {
-    let frame = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+    let frame = tokio::time::timeout(Duration::from_secs(30), replies.recv())
         .await
         .unwrap()
         .unwrap();

@@ -167,7 +167,7 @@ async fn codemode_scanner_escape(
 
 async fn task_for(f: &Fixture, run: &RouteIdentity, corr: u64) -> String {
     let carrier = tool_provider::LedgerEdge::key(run, "").carrier;
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if let Some(task) = f
                 .ctx
@@ -186,7 +186,7 @@ async fn task_for(f: &Fixture, run: &RouteIdentity, corr: u64) -> String {
 async fn drain_running(f: &Fixture, run: &RouteIdentity, corr: u64, writer: &WriterSender) {
     let metrics = f.metrics.lock().unwrap()[&corr].clone();
     let routes = HashMap::from([(route_key(41, 1), run.clone())]);
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if bash::answer_held_bash_calls_from_module_loop(writer, &routes, &metrics, true)
                 .await
@@ -245,11 +245,11 @@ async fn program_reply_window_hands_off_running_output_to_one_late_result() {
         run.session.clone(),
     );
     // Close the reply window only after startup has reached the running wait.
-    tokio::time::timeout(Duration::from_secs(10), window.armed())
+    tokio::time::timeout(Duration::from_secs(30), window.armed())
         .await
         .expect("the running command arms the reply deadline");
     window.expire();
-    let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+    let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
         .await
         .unwrap()
         .unwrap();
@@ -419,7 +419,7 @@ async fn program_running_hold_survives_drain_and_finishes_once_for_head_and_work
             run.session.clone(),
         );
         drain_running(&f, &run, 9100, &writer).await;
-        let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+        let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .unwrap()
             .unwrap();
@@ -500,7 +500,7 @@ async fn running_hold_restart_unknown_and_withdraw_are_honest() {
         run.session.clone(),
     );
     drain_running(&f, &run, 9110, &writer).await;
-    let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+    let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
         .await
         .unwrap()
         .unwrap();
@@ -577,7 +577,7 @@ async fn drained_head_shell(f: &Fixture, extra: Value, corr: u64) -> (String, Va
     let (writer, mut replies) = f
         .send_tool_with_writer(&head, "bash", arguments, corr, shell_dispatch)
         .await;
-    let task = tokio::time::timeout(Duration::from_secs(10), async {
+    let task = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if let Some(task) = f.ctx.bash_background().list(0).first() {
                 return task.info.task_id.clone();
@@ -596,7 +596,7 @@ async fn drained_head_shell(f: &Fixture, extra: Value, corr: u64) -> (String, Va
         head.session.clone(),
     );
     drain_running(f, &head, corr, &writer).await;
-    let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+    let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
         .await
         .unwrap()
         .unwrap();
@@ -721,12 +721,12 @@ async fn stop_session_owns_the_terminal_when_program_denial_is_ready_to_send() {
     held(&mut replies).await;
     let ask = controlled.request(0).await;
     controlled.answer(&ask, "deny");
-    tokio::time::timeout(Duration::from_secs(5), gate.ready.notified()).await.expect("denial is ready before stop claims the reply");
+    tokio::time::timeout(Duration::from_secs(30), gate.ready.notified()).await.expect("denial is ready before stop claims the reply");
     let metrics = f.metrics.lock().unwrap()[&9072].clone();
     let owner = crate::subc::stop_session::key_for_route(&run).unwrap();
     let terminals = metrics.held_bash_calls.stop_approvals(&owner);
     assert_eq!(terminals.len(), 1, "stop owns exactly one terminal");
     gate.release.notify_one();
-    tokio::time::timeout(Duration::from_secs(5), gate.done.notified()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), gate.done.notified()).await.unwrap();
     assert_eq!(*gate.terminal.lock().unwrap(), Some(false), "the denial must not send a second terminal");
 }

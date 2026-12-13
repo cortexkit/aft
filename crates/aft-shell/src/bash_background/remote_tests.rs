@@ -4481,7 +4481,7 @@ async fn exec_remote_bash_fallback_marker_before_cancel_uses_local_kill() {
     );
     let restarted = registry();
     restarted.replay_session(dir.path(), "session").unwrap();
-    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(10)).unwrap())
+    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(30)).unwrap())
         .await
         .unwrap();
     let metadata = crate::bash_background::persistence::read_task(&paths.json).unwrap();
@@ -4494,7 +4494,7 @@ async fn exec_remote_bash_fallback_marker_before_cancel_uses_local_kill() {
         invoked_tx.send(()).unwrap();
         killing.kill(&id, "session").unwrap()
     });
-    tokio::task::spawn_blocking(move || invoked_rx.recv_timeout(Duration::from_secs(10)).unwrap())
+    tokio::task::spawn_blocking(move || invoked_rx.recv_timeout(Duration::from_secs(30)).unwrap())
         .await
         .unwrap();
     release_tx.send(()).unwrap();

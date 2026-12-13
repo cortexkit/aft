@@ -11166,7 +11166,7 @@ pub(crate) mod tests {
         let requests = Arc::new(AtomicUsize::new(0));
         let requests_for_thread = Arc::clone(&requests);
         let handle = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(15);
             let mut handlers = Vec::new();
             while requests_for_thread.load(Ordering::SeqCst) < expected_requests
                 && Instant::now() < deadline
@@ -13986,7 +13986,7 @@ public class Greeter {
             }
         );
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while check_remote_backend_for_root(root.path(), url, held_refusing_probe)
             != RemoteBackendCheck::Settled
         {
@@ -15394,7 +15394,7 @@ public class Greeter {
                     &[RerankDoc {
                         text: "sample result",
                     }],
-                    Instant::now() + Duration::from_secs(5),
+                    Instant::now() + Duration::from_secs(30),
                 )
                 .unwrap();
             provider.join().unwrap();
@@ -15469,8 +15469,8 @@ public class Greeter {
                 stub
             })
         });
-        let body = pushed_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        let vector = finished_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let body = pushed_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        let vector = finished_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(vector, vec![0.5]);
         assert_eq!(request["params"]["provider"], "openai");

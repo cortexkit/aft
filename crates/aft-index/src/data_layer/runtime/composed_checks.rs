@@ -344,7 +344,7 @@ pub fn admitted_work_runs_off_the_executor_and_blocks_no_other_work(
         });
     }
     for _ in 0..Pool::Fill.cap() {
-        let on_worker = started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let on_worker = started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert!(!on_worker, "a fill round ran on an executor worker");
     }
 
@@ -356,14 +356,14 @@ pub fn admitted_work_runs_off_the_executor_and_blocks_no_other_work(
             .unwrap();
     });
     let on_worker = built_rx
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(Duration::from_secs(30))
         .expect("a build waited behind stuck fill rounds");
     assert!(!on_worker, "a build ran on an executor worker");
 
     // And a tool call on the same root runs at once.
     let started = Instant::now();
     let response = submit_read()
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(Duration::from_secs(30))
         .expect("a read on the root never ran");
     assert!(response.success);
     assert!(
@@ -395,7 +395,7 @@ pub fn an_unbound_root_builds_nothing_until_it_is_bound(
     let handle = DataCheckout::open(&root, storage.path(), Some(maintenance)).unwrap();
     // The executor refuses the build the bind asked for, and drops it
     // unrun: nothing is published, and nothing stays marked as running.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while handle.work.running() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }

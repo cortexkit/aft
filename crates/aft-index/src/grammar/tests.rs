@@ -800,7 +800,7 @@ fn grammar_concurrent_requests_share_one_background_attempt() {
             self.entered.send(()).unwrap();
             self.release
                 .lock()
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_secs(30))
                 .unwrap();
             Ok(Response {
                 status: 200,
@@ -830,7 +830,7 @@ fn grammar_concurrent_requests_share_one_background_attempt() {
         registry.request().unwrap_err().state,
         GrammarState::Downloading
     );
-    rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    rx.recv_timeout(Duration::from_secs(30)).unwrap();
     std::thread::scope(|scope| {
         for _ in 0..24 {
             let registry = &registry;

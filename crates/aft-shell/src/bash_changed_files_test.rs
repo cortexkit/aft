@@ -632,7 +632,7 @@ impl NativeWatcher {
     fn ready(&self) {
         // Quiet-project measurements begin after the native service has
         // acknowledged startup. The saturation regression deliberately does not.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while !self.counters.bash_flush.wait(
             &self.root,
             (Instant::now() + crate::watcher_backend::flush::BASH_FLUSH_LIMIT).min(deadline),

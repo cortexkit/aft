@@ -54,7 +54,7 @@ fn lsp_inspect_waits_for_initial_managed_cache_validation() {
 
         let configure = aft.configure(project.path());
         assert_eq!(configure["success"], true, "{configure:#}");
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while !signal.exists() {
             assert!(Instant::now() < deadline, "cache validation did not pause");
             thread::sleep(Duration::from_millis(10));

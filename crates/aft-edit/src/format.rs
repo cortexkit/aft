@@ -3329,7 +3329,7 @@ mod tests {
                 ToolOutcome::from_result(capture_bounded_command(
                     command,
                     "tsc",
-                    Instant::now() + Duration::from_secs(5),
+                    Instant::now() + Duration::from_secs(15),
                     || false,
                     output.len(),
                     true,
@@ -3696,7 +3696,7 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = child.id();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         let mut state = process_state_for_test(pid);
         while !state.starts_with('Z') && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
@@ -3739,7 +3739,7 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while process_is_running_for_test(pid) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }

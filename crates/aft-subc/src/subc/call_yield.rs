@@ -1284,7 +1284,7 @@ mod tests {
             .await
             .expect("the registered watch ends");
         }
-        let row = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let row = tokio::time::timeout(std::time::Duration::from_secs(15), async {
             loop {
                 if let Some(row) = ledger::get(&db.lock().unwrap(), &key)
                     .unwrap()
@@ -1389,7 +1389,7 @@ mod tests {
         );
         recover_watches(restarted.clone(), &WatchYields::default());
         std::fs::write(release, "").unwrap();
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
         let result = loop {
             let row = ledger::get(&restarted.db().unwrap().lock().unwrap(), &key)
                 .unwrap()

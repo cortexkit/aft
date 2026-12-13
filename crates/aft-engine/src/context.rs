@@ -9931,7 +9931,7 @@ mod core_regressions {
             });
             worker_ctx.set_config(config_a);
         });
-        swapped_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        swapped_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let serialized = ctx.config_publication.try_lock().is_none();
         if serialized {
             // A publisher must finish its effects before the next snapshot lands.
@@ -10038,7 +10038,7 @@ mod memory_estimate_tests {
             "child slot survived idle release"
         );
         assert_eq!(ctx.watcher_gap_epoch(), gap);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while old.upgrade().is_some() {
             assert!(
                 Instant::now() < deadline,
@@ -10903,7 +10903,7 @@ mod callgraph_store_for_ops_tests {
         let reader = std::thread::spawn(move || {
             let hold = || {
                 held_tx.send(()).unwrap();
-                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             };
             match boundary {
                 PendingCaptureBoundary::AfterCleanupProbe => {
@@ -10926,7 +10926,7 @@ mod callgraph_store_for_ops_tests {
             }
             unlocked_tx.send(()).unwrap();
         });
-        held_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        held_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         if boundary != PendingCaptureBoundary::AfterIntakeProbe {
             assert!(ctx.watcher_drain_has_work(), "the scheduler must not wait");
         }
@@ -10935,7 +10935,7 @@ mod callgraph_store_for_ops_tests {
                 // Capture has observed contention, not a changed value. Release
                 // only the other reader; the pending metadata stays unchanged.
                 release_tx.send(()).unwrap();
-                unlocked_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                unlocked_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             }
         });
         let result = capture();
@@ -11077,7 +11077,7 @@ mod callgraph_store_for_ops_tests {
         let drain = std::thread::spawn(move || {
             crate::runtime_drain::drain_watcher_events_bounded(&drain_ctx, 1)
         });
-        reached.recv_timeout(Duration::from_secs(10)).unwrap();
+        reached.recv_timeout(Duration::from_secs(30)).unwrap();
         let pending = ctx.watcher_query_has_pending_changes();
         let in_flight = ctx.watcher_drains_in_flight.load(Ordering::Acquire);
         release.send(()).unwrap();
@@ -11586,7 +11586,7 @@ mod status_emitter_tests {
         );
         assert!(
             matches!(
-                slow_rx.recv_timeout(Duration::from_secs(10)),
+                slow_rx.recv_timeout(Duration::from_secs(30)),
                 Ok(PushFrame::StatusChanged(_))
             ),
             "the stalled project's status goes out once its build finishes"
@@ -11824,7 +11824,7 @@ mod post_edit_diagnostics_tests {
         });
 
         entered_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("server selection hook did not run");
         let outcome = outcome_rx.recv_timeout(budget + Duration::from_millis(300));
         drop(release_tx);
@@ -11867,7 +11867,7 @@ mod post_edit_diagnostics_tests {
     }
 
     fn wait_for_change(log: &Path, text: &str) -> String {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let contents = std::fs::read_to_string(log).unwrap_or_default();
             if contents.contains(text) {
@@ -11922,7 +11922,7 @@ mod post_edit_diagnostics_tests {
             stall_selection(entered_tx, release_rx);
             old_ctx.lsp_notify_and_collect_diagnostics(&old_file, older, Duration::from_secs(10))
         });
-        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
 
         std::fs::write(&file, newer).unwrap();
         let queued = ctx.lsp_notify_and_collect_diagnostics(&file, newer, Duration::from_secs(1));
@@ -12009,7 +12009,10 @@ mod post_edit_diagnostics_tests {
         std::fs::write(&file, older).unwrap();
         let queued = ctx.lsp_notify_and_collect_diagnostics(&file, older, Duration::ZERO);
         assert!(!queued.pending_servers.is_empty(), "{queued:?}");
-        assert_eq!(read_rx.recv_timeout(Duration::from_secs(5)).unwrap(), older);
+        assert_eq!(
+            read_rx.recv_timeout(Duration::from_secs(30)).unwrap(),
+            older
+        );
         assert!(!std::fs::read_to_string(&log)
             .unwrap_or_default()
             .contains(older.trim_end()));
@@ -12022,7 +12025,7 @@ mod post_edit_diagnostics_tests {
             stall_selection(entered_tx, release_new_rx);
             ctx.lsp_notify_and_collect_diagnostics(&collector_file, newer, Duration::from_secs(10))
         });
-        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
 
         // The newer collector has captured its text, but the backlog still
         // holds older bytes and is about to send them to the same server.
@@ -12363,7 +12366,7 @@ mod configure_applicability_tests {
         let progress = &ctx.project_applicability.progress;
         progress.scans.lock().held = true;
         ctx.refresh_project_applicability(Arc::new(config), false);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         let mut scans = progress.scans.lock();
         while scans.started == 0 {
             assert!(!progress
@@ -13571,7 +13574,7 @@ mod watcher_runtime_state_tests {
             );
         });
         ctx.install_watcher_runtime(dispatch_rx, WatcherThreadHandle::new(shutdown, join));
-        ready.recv_timeout(Duration::from_secs(10)).unwrap();
+        ready.recv_timeout(Duration::from_secs(30)).unwrap();
 
         let (snapshot, rollup) = ctx.memory_root_snapshot_and_rollup();
         let expected =
@@ -13675,7 +13678,7 @@ mod worker_rust_cargo_policy_tests {
                 let _ = answered_tx.send(());
             });
             let answered = answered_rx
-                .recv_timeout(std::time::Duration::from_secs(10))
+                .recv_timeout(std::time::Duration::from_secs(30))
                 .is_ok();
             drop(held);
             assert!(

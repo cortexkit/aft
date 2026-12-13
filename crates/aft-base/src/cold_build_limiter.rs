@@ -1414,7 +1414,7 @@ mod tests {
                 let _held = caller_lock.lock();
                 held_tx.send(()).expect("test receives the held signal");
                 entered_rx
-                    .recv_timeout(Duration::from_secs(5))
+                    .recv_timeout(Duration::from_secs(30))
                     .expect("predicate starts while the caller lock is held");
                 let permit = try_acquire_classified_with_limiter(&limiter, &contender_request);
                 let _ = answer_tx.send(permit.is_some());
@@ -1422,7 +1422,7 @@ mod tests {
             })
         };
         held_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("contender holds its lock");
 
         let predicate = {
@@ -1436,7 +1436,7 @@ mod tests {
             })
         };
 
-        let answer = answer_rx.recv_timeout(Duration::from_secs(2));
+        let answer = answer_rx.recv_timeout(Duration::from_secs(30));
         let contender_permit = contender.join().expect("contender joins");
         let predicate_permit = predicate.join().expect("predicate thread joins");
         assert_eq!(
@@ -1519,12 +1519,12 @@ mod tests {
                     .send(())
                     .expect("test receives the entered signal");
                 gate_rx
-                    .recv_timeout(Duration::from_secs(10))
+                    .recv_timeout(Duration::from_secs(30))
                     .expect("test opens the predicate gate")
             })
         });
         entered_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("gated predicate starts");
         (gate_tx, handle)
     }

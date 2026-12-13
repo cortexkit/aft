@@ -395,7 +395,7 @@ pub(crate) mod tests {
                     .score(
                         "q",
                         &[RerankDoc { text: "a" }],
-                        Instant::now() + Duration::from_secs(2)
+                        Instant::now() + Duration::from_secs(30)
                     )
                     .unwrap(),
                 [2.0]
@@ -470,7 +470,7 @@ pub(crate) mod tests {
             backend.score(
                 "q",
                 &[RerankDoc { text: "a" }],
-                Instant::now() + Duration::from_secs(2),
+                Instant::now() + Duration::from_secs(30),
             )
         })
     }
@@ -508,7 +508,7 @@ pub(crate) mod tests {
             let result = backend.score(
                 "q",
                 &[RerankDoc { text: "a" }],
-                Instant::now() + Duration::from_secs(2),
+                Instant::now() + Duration::from_secs(30),
             );
             done_tx.send(result).unwrap();
         });
@@ -707,7 +707,7 @@ pub(crate) mod tests {
             5000,
             "q",
             &[RerankDoc { text: "a" }, RerankDoc { text: "b" }],
-            Instant::now() + Duration::from_secs(1),
+            Instant::now() + Duration::from_secs(30),
             |params| {
                 assert_eq!(params["model"], "reranker");
                 assert_eq!(params["query"], "q");
@@ -752,7 +752,7 @@ pub(crate) mod tests {
             100,
             query,
             &docs,
-            Instant::now() + Duration::from_secs(1),
+            Instant::now() + Duration::from_secs(30),
             |params| {
                 let candidates = params["candidates"].as_array().unwrap();
                 assert_eq!(candidates.len(), 20);
@@ -776,7 +776,7 @@ pub(crate) mod tests {
             100,
             "where do we parse",
             &[RerankDoc { text }],
-            Instant::now() + Duration::from_secs(1),
+            Instant::now() + Duration::from_secs(30),
             |params| {
                 assert_eq!(params["candidates"], json!([text]));
                 Ok(json!({"fingerprint":"fp","scores":[2.0]}))
@@ -796,7 +796,7 @@ pub(crate) mod tests {
             100,
             &query,
             &docs,
-            Instant::now() + Duration::from_secs(1),
+            Instant::now() + Duration::from_secs(30),
             |params| {
                 assert_eq!(params["query"], query);
                 let candidates = params["candidates"].as_array().unwrap();

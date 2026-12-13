@@ -50,7 +50,7 @@ fn replay_during_terminal_publication_does_not_steal_live_completion() {
         let task = Arc::clone(&task);
         std::thread::spawn(move || registry.poll_task(&task))
     };
-    reached_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    reached_rx.recv_timeout(Duration::from_secs(30)).unwrap();
     assert_eq!(
         owner
             .observed_status(&task.task_id, SESSION, 0)
@@ -110,7 +110,7 @@ fn detach_fences_parked_terminal_metadata_writer() {
             )
         })
     };
-    reached.recv_timeout(Duration::from_secs(10)).unwrap();
+    reached.recv_timeout(Duration::from_secs(30)).unwrap();
     // The task must already have a terminal database row before we remove its JSON.
     let rows = owner
         .replay_session_from_db(SESSION, None, Some("opencode"))

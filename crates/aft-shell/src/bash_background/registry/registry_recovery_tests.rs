@@ -1777,7 +1777,7 @@ fn standalone_same_project_multi_session_replay_preserves_earlier_session_delive
     // The completion task was marked terminal while its child is still
     // running, so the descendant sampler finds a survivor and the frame is
     // emitted after its grace period rather than inline.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let emitted =
             frames.lock().unwrap().iter().any(

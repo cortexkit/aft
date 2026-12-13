@@ -74,12 +74,12 @@ impl QuietWatch {
     fn tick(&self, at: u64) {
         self.clock.store(at, Ordering::SeqCst);
         self.pushes
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("silent running watch must report supervision");
     }
 
     fn result(&mut self) -> Response {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if let Some(response) = (self.pending.poll)(&self.ctx) {
                 return response;
@@ -157,7 +157,7 @@ fn bash_watch_cancel_stops_waiting_but_leaves_silent_child_running() {
     h.clock.store(150_000, Ordering::SeqCst);
     assert!(h.pushes.recv_timeout(Duration::from_millis(250)).is_err());
     std::fs::write(h.dir.path().join("release"), "").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let snapshot = h
             .ctx

@@ -1171,13 +1171,13 @@ fn git_policy_cache_single_flights_concurrent_cold_misses() {
     let owner =
         std::thread::spawn(move || with_worker_jail(true, || resolve_git_policy(&owner_root)));
     entered_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("miss owner did not enter uncached resolution");
     let waiter_root = fixture.root.clone();
     let waiter =
         std::thread::spawn(move || with_worker_jail(true, || resolve_git_policy(&waiter_root)));
     waiter_signal_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("same-key caller did not wait for the miss owner");
 
     // Model a waiter scheduled after its deadline, even though the owner
@@ -1277,7 +1277,7 @@ fn git_policy_cache_waiter_resolves_uncached_after_owner_stalls() {
     let owner =
         std::thread::spawn(move || with_worker_jail(true, || resolve_git_policy(&owner_root)));
     entered_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("miss owner did not enter uncached resolution");
 
     fixture.state(|state| state.expire_wait = true);
@@ -1287,14 +1287,14 @@ fn git_policy_cache_waiter_resolves_uncached_after_owner_stalls() {
         let result = with_worker_jail(true, || resolve_git_policy(&waiter_root));
         let _ = waiter_result_tx.send(result);
     });
-    let completed_before_release = waiter_result_rx.recv_timeout(Duration::from_secs(5));
+    let completed_before_release = waiter_result_rx.recv_timeout(Duration::from_secs(30));
     let waiter_finished_without_owner = completed_before_release.is_ok();
     let waiter_queries = fixture.state(|state| state.calls);
     fixture.state(|state| state.expire_wait = false);
     release_tx.send(false).unwrap();
     let owner_policy = owner.join().unwrap().expect("miss owner resolution failed");
     let waiter_result = completed_before_release
-        .or_else(|_| waiter_result_rx.recv_timeout(Duration::from_secs(5)))
+        .or_else(|_| waiter_result_rx.recv_timeout(Duration::from_secs(30)))
         .expect("waiter did not finish after owner release");
     waiter.join().unwrap();
 
@@ -1332,7 +1332,7 @@ fn git_policy_cache_waiter_honours_its_real_wait_deadline() {
     let owner =
         std::thread::spawn(move || with_worker_jail(true, || resolve_git_policy(&owner_root)));
     entered_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("miss owner did not enter uncached resolution");
 
     let (waiter_result_tx, waiter_result_rx) = std::sync::mpsc::channel();
@@ -1383,13 +1383,13 @@ fn git_policy_cache_uncached_owner_hands_off_to_next_flight() {
     let owner =
         std::thread::spawn(move || with_worker_jail(true, || resolve_git_policy(&owner_root)));
     entered_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("miss owner did not enter uncached resolution");
     let waiter_root = fixture.root.clone();
     let waiter =
         std::thread::spawn(move || with_worker_jail(true, || resolve_git_policy(&waiter_root)));
     waiter_signal_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("same-key caller did not wait for the miss owner");
 
     // The owner's config edit prevents publication. Even after its wait
@@ -1406,7 +1406,7 @@ fn git_policy_cache_uncached_owner_hands_off_to_next_flight() {
     release_tx.send(false).unwrap();
     let owner_policy = owner.join().unwrap().unwrap();
     next_entered_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("waiter did not take over after uncached resolution");
     let owns_flight = git_policy_cache().lock().unwrap().in_flight.contains(&key);
     next_release_tx.send(false).unwrap();

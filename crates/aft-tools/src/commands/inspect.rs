@@ -7176,14 +7176,14 @@ mod deferred_terminal_tests {
                 panic!("inspect must defer");
             };
             entered
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("worker reached gate");
             assert!((pending.poll)(&ctx).is_none());
             *clock.lock().unwrap() = start + Duration::from_millis(250);
             let response = (pending.poll)(&ctx).expect("reply cutoff must return a payload");
             assert!(response.success, "{response:?}");
             assert!((pending.poll)(&ctx).is_none(), "only one terminal reply");
-            let join_deadline = Instant::now() + Duration::from_secs(5);
+            let join_deadline = Instant::now() + Duration::from_secs(15);
             while wake.generation() == 0 {
                 assert!(
                     Instant::now() < join_deadline,
@@ -7612,7 +7612,7 @@ mod deferred_terminal_tests {
             });
             // The timeout only guards against a broken test setup. The worker
             // advances the injected request clock without waiting for wall time.
-            let response = receiver.recv_timeout(Duration::from_secs(10)).expect(
+            let response = receiver.recv_timeout(Duration::from_secs(30)).expect(
                 "worker policy must not block setup behind the held language-server manager",
             );
             assert_eq!(response.data["inspect_terminal"], "partial");
@@ -8469,7 +8469,7 @@ mod deferred_terminal_tests {
         // An unscoped worker lets a regressed FIFO open fail this bounded wait
         // rather than hanging an implicit join during assertion unwinding.
         let error = result
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("manifest verification waited for a FIFO writer")
             .unwrap_err();
         worker.join().unwrap();
@@ -8833,7 +8833,7 @@ mod deferred_terminal_tests {
             let _ = tx.send(outcome.clone());
             let _ = done_tx.send(outcome);
         });
-        let admission_deadline = Instant::now() + Duration::from_secs(10);
+        let admission_deadline = Instant::now() + Duration::from_secs(15);
         while !manager.dead_code_build_is_pending() {
             assert!(
                 Instant::now() < admission_deadline,

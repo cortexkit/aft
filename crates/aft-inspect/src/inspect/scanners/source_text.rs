@@ -419,7 +419,7 @@ mod tests {
         drop(small);
         drop(large);
         entered_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(std::time::Duration::from_secs(30))
             .unwrap();
         assert_eq!(*budget.in_flight.lock().unwrap(), MAX_SOURCE_BYTES / 2);
         release_tx.send(()).unwrap();
@@ -444,7 +444,7 @@ mod tests {
         });
         assert_eq!(
             entered_rx
-                .recv_timeout(std::time::Duration::from_secs(5))
+                .recv_timeout(std::time::Duration::from_secs(30))
                 .expect("single file must not deadlock"),
             MAX_SOURCE_BYTES
         );

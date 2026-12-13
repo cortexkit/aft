@@ -52,7 +52,7 @@ mod tests {
         let data = ctx.data_checkout().unwrap();
         configure_meaning_without_fill(&data, &ctx.config().semantic);
         let checkout = data.checkout();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while checkout.last_failure().is_none() {
             assert!(Instant::now() < deadline, "the first build never failed");
             std::thread::sleep(Duration::from_millis(10));

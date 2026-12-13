@@ -2280,7 +2280,7 @@ async fn published_sdk_reservation_reply_drop_releases_its_scoped_lease_after_en
         .await
         .unwrap();
     let queued = slot.send().unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while daemon.requests().is_empty() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }

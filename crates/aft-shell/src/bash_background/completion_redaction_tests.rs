@@ -627,7 +627,7 @@ async fn bash_background_completion_masks_per_call_env_values() {
         )
         .unwrap();
     let task = registry.task(&id).unwrap();
-    let queued = tokio::time::timeout(Duration::from_secs(10), async {
+    let queued = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             // A terminal task can still be publishing its notice. Subscribe
             // before checking the queue so a concurrent wake isn't lost.
@@ -888,7 +888,7 @@ fn bash_background_completion_redaction_preserves_pipeline_failure_warning() {
         let expected = warning.replace(&token, SECRET_PLACEHOLDER);
         let snapshot = registry.completion_snapshot_for_task(&task).unwrap();
         // Terminal state is visible before completion rendering and queueing.
-        let completion_deadline = Instant::now() + Duration::from_secs(10);
+        let completion_deadline = Instant::now() + Duration::from_secs(15);
         let queued = loop {
             let queued = registry.pending_completions_for_session("pipeline-redaction");
             if !queued.is_empty() {

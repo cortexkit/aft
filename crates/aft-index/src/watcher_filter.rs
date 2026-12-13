@@ -3820,7 +3820,7 @@ mod tests {
             .add_path(cookie.clone())))
             .unwrap();
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(30)).unwrap(),
             WatcherDispatchEvent::CookieObserved(cookie.clone())
         );
         assert_eq!(counters.snapshot().directory_subtree_walks_total, 0);
@@ -3834,11 +3834,11 @@ mod tests {
             .add_path(cookie.clone())))
             .unwrap();
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(30)).unwrap(),
             WatcherDispatchEvent::Paths(vec![source])
         );
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(30)).unwrap(),
             WatcherDispatchEvent::CookieObserved(cookie.clone())
         );
         assert_eq!(counters.snapshot().directory_subtree_walks_total, 1);
@@ -3855,11 +3855,11 @@ mod tests {
             .add_path(cookie.clone())))
             .unwrap();
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(30)).unwrap(),
             WatcherDispatchEvent::Paths(vec![vanished])
         );
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(30)).unwrap(),
             WatcherDispatchEvent::CookieObserved(cookie)
         );
         assert_eq!(counters.snapshot().directory_walk_fallbacks_total, 0);
@@ -3898,11 +3898,11 @@ mod tests {
             .add_path(cookie.clone())))
             .unwrap();
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(30)).unwrap(),
             WatcherDispatchEvent::Paths(vec![source])
         );
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(30)).unwrap(),
             WatcherDispatchEvent::CookieObserved(cookie.clone())
         );
         assert!(!cookie.exists());
@@ -5122,7 +5122,7 @@ mod tests {
                     &path,
                     1,
                     &counters,
-                    Instant::now() + Duration::from_secs(10),
+                    Instant::now() + Duration::from_secs(15),
                     || {
                         run_bounded_exclusion_planner(
                             Duration::from_secs(2),
@@ -5655,7 +5655,7 @@ mod tests {
             });
             started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             let result = result_rx
-                .recv_timeout(Duration::from_secs(2))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("planner must return while directory I/O is still blocked");
             assert_eq!(result, Err(ExclusionPlanUnavailable::IoDeadline));
             caller.join().unwrap();

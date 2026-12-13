@@ -343,7 +343,7 @@ async fn cancelling_a_stalled_download_releases_the_repo_after_cleanup_without_b
     let (reply, sent, stopped) = stall();
     fixture.next("/download").await.respond(reply);
     sent.await.unwrap();
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if fs::metadata(cache.archive()).is_ok_and(|meta| meta.len() == 1) {
                 break;

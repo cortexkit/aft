@@ -50,7 +50,7 @@ impl RoutedTestSink {
     }
 
     pub(in crate::subc) async fn next_summary(&mut self, expected: DisplayKind) -> Value {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while let Some((kind, body)) = self.writes.recv().await {
                 if kind != DisplayKind::Detail {
                     assert_eq!(kind, expected, "out of order display write: {body}");

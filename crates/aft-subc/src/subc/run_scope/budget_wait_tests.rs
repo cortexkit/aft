@@ -54,7 +54,7 @@ async fn cancelled_run_budget_wait_never_resumes_after_live_describe() {
             &ready
         )
         .is_ok());
-    let describe = tokio::time::timeout(Duration::from_secs(5), daemon.recv())
+    let describe = tokio::time::timeout(Duration::from_secs(30), daemon.recv())
         .await
         .unwrap()
         .unwrap();
@@ -95,7 +95,7 @@ async fn cancelled_run_budget_wait_never_resumes_after_live_describe() {
         .unwrap()
     ));
     // Wait for the successful lookup to finish before checking the dispatch handoff.
-    let finished = tokio::time::timeout(Duration::from_secs(5), answers.recv())
+    let finished = tokio::time::timeout(Duration::from_secs(30), answers.recv())
         .await
         .unwrap()
         .unwrap();

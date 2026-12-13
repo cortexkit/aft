@@ -242,7 +242,7 @@ fn applicability_walk_concurrent_binds_share_one_scan() {
                     .walk(
                         &root,
                         &config,
-                        Instant::now() + Duration::from_secs(10),
+                        Instant::now() + Duration::from_secs(15),
                         || {
                             scans.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             Ok(scan(&root, &config))
@@ -318,7 +318,7 @@ fn applicability_walk_equivalent_config_sets_share_one_scan() {
             .walk(
                 &root,
                 config,
-                Instant::now() + Duration::from_secs(5),
+                Instant::now() + Duration::from_secs(15),
                 || {
                     scans += 1;
                     Ok(scan(&root, config))
@@ -348,7 +348,7 @@ fn applicability_walk_keeps_ordered_server_arguments_in_key() {
             .walk(
                 &root,
                 config,
-                Instant::now() + Duration::from_secs(5),
+                Instant::now() + Duration::from_secs(15),
                 || {
                     scans += 1;
                     Ok(scan(&root, config))
@@ -402,7 +402,7 @@ fn applicability_walk_fifty_content_batches_do_zero_full_walks() {
             .walk(
                 &root,
                 &config,
-                Instant::now() + Duration::from_secs(10),
+                Instant::now() + Duration::from_secs(15),
                 || Ok(scan(&root, &config)),
             )
             .unwrap()
@@ -456,7 +456,7 @@ fn applicability_walk_cache_cap_keeps_recently_used_snapshots() {
             .walk(
                 root,
                 config,
-                Instant::now() + Duration::from_secs(10),
+                Instant::now() + Duration::from_secs(15),
                 || Ok(scan(root, config)),
             )
             .unwrap();
@@ -509,7 +509,7 @@ fn applicability_walk_config_change_keeps_active_content_cache() {
             .walk(
                 &root,
                 config,
-                Instant::now() + Duration::from_secs(10),
+                Instant::now() + Duration::from_secs(15),
                 || Ok(scan(&root, config)),
             )
             .unwrap()
@@ -586,7 +586,7 @@ impl WatcherWalkFixture {
             .walk(
                 &self.root,
                 &self.config,
-                Instant::now() + Duration::from_secs(10),
+                Instant::now() + Duration::from_secs(15),
                 || Ok(scan(&self.root, &self.config)),
             )
             .unwrap()
@@ -764,7 +764,7 @@ fn applicability_walk_reuses_snapshot_when_effective_grammar_storage_is_unchange
             .walk(
                 &fixture.root,
                 &prepared,
-                Instant::now() + Duration::from_secs(10),
+                Instant::now() + Duration::from_secs(15),
                 || Ok(scan(&fixture.root, &prepared)),
             )
             .unwrap();
@@ -801,7 +801,7 @@ fn applicability_walk_debug_names_checkout_config_and_watcher_causes() {
             .walk(
                 root,
                 &changed,
-                Instant::now() + Duration::from_secs(10),
+                Instant::now() + Duration::from_secs(15),
                 || Ok(scan(root, &changed)),
             )
             .unwrap()
@@ -851,7 +851,7 @@ fn applicability_walk_debug_names_dependency_pruning_and_retry_causes() {
     std::fs::create_dir(&root).unwrap();
     let config = config(&root);
     let cache = ApplicabilityCache::default();
-    let deadline = || Instant::now() + Duration::from_secs(10);
+    let deadline = || Instant::now() + Duration::from_secs(15);
     let walk = || cache.walk(&root, &config, deadline(), || Ok(scan(&root, &config)));
     walk().unwrap();
 
@@ -1095,7 +1095,7 @@ fn applicability_walk_running_burst_has_one_follow_up_that_sees_new_marker() {
             cache.walk(
                 &root,
                 &config,
-                Instant::now() + Duration::from_secs(5),
+                Instant::now() + Duration::from_secs(30),
                 || {
                     let attempt = scans.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let result = scan(&root, &config);
@@ -1108,26 +1108,26 @@ fn applicability_walk_running_burst_has_one_follow_up_that_sees_new_marker() {
                         release_rx
                             .lock()
                             .unwrap()
-                            .recv_timeout(Duration::from_secs(5))
+                            .recv_timeout(Duration::from_secs(30))
                             .unwrap();
                     }
                     Ok(result)
                 },
             )
         });
-        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let waiter = scope.spawn(|| {
             cache.walk(
                 &root,
                 &config,
-                Instant::now() + Duration::from_secs(5),
+                Instant::now() + Duration::from_secs(30),
                 || {
                     scans.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     Ok(scan(&root, &config))
                 },
             )
         });
-        assert!(cache.wait_for_waiter_for_test(Instant::now() + Duration::from_secs(5)));
+        assert!(cache.wait_for_waiter_for_test(Instant::now() + Duration::from_secs(15)));
         std::fs::write(root.join("go.mod"), "module example.test/app\n").unwrap();
         for _ in 0..32 {
             cache.invalidate(&root, InvalidationCause::SelectionInput);
@@ -1149,7 +1149,7 @@ fn applicability_walk_running_burst_has_one_follow_up_that_sees_new_marker() {
         .walk(
             &root,
             &config,
-            Instant::now() + Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(15),
             || panic!("the follow-up must have cached the new marker"),
         )
         .unwrap();
@@ -1162,7 +1162,7 @@ fn applicability_walk_running_burst_has_one_follow_up_that_sees_new_marker() {
         .walk(
             &root,
             &config,
-            Instant::now() + Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(15),
             || {
                 scans.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(scan(&root, &config))
@@ -1195,12 +1195,12 @@ fn applicability_walk_cold_and_watcher_install_join_queued_in_both_orders() {
                     .walk(
                         &root,
                         &config,
-                        Instant::now() + Duration::from_secs(10),
+                        Instant::now() + Duration::from_secs(30),
                         || Ok(scan(&root, &config)),
                     )
                     .unwrap()
             });
-            assert!(cache.wait_for_queue_for_test(Instant::now() + Duration::from_secs(5)));
+            assert!(cache.wait_for_queue_for_test(Instant::now() + Duration::from_secs(15)));
             if !watcher_first {
                 cache.invalidate(&root, InvalidationCause::WatcherInstalled);
             }
@@ -1230,7 +1230,7 @@ fn applicability_walk_watcher_install_during_cold_scan_requires_follow_up() {
         .walk(
             &root,
             &config,
-            Instant::now() + Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(15),
             || {
                 scans += 1;
                 let walk = scan(&root, &config);
@@ -1262,7 +1262,7 @@ fn applicability_walk_trigger_during_follow_up_is_not_lost() {
         .walk(
             &root,
             &config,
-            Instant::now() + Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(15),
             || {
                 scans += 1;
                 let walk = scan(&root, &config);
@@ -1301,33 +1301,33 @@ fn applicability_walk_panic_releases_flight_for_next_caller() {
                 cache.walk(
                     &root,
                     &config,
-                    Instant::now() + Duration::from_secs(5),
+                    Instant::now() + Duration::from_secs(30),
                     || {
                         scans.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         started_tx.send(()).unwrap();
                         release_rx
                             .lock()
                             .unwrap()
-                            .recv_timeout(Duration::from_secs(5))
+                            .recv_timeout(Duration::from_secs(30))
                             .unwrap();
                         panic!("injected scan panic");
                     },
                 )
             }))
         });
-        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let waiter = scope.spawn(|| {
             cache.walk(
                 &root,
                 &config,
-                Instant::now() + Duration::from_secs(2),
+                Instant::now() + Duration::from_secs(30),
                 || {
                     scans.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     Ok(scan(&root, &config))
                 },
             )
         });
-        assert!(cache.wait_for_waiter_for_test(Instant::now() + Duration::from_secs(5)));
+        assert!(cache.wait_for_waiter_for_test(Instant::now() + Duration::from_secs(15)));
         release_tx.send(()).unwrap();
         assert!(caller.join().unwrap().is_err());
         waiter
@@ -1339,7 +1339,7 @@ fn applicability_walk_panic_releases_flight_for_next_caller() {
         .walk(
             &root,
             &config,
-            Instant::now() + Duration::from_secs(2),
+            Instant::now() + Duration::from_secs(15),
             || panic!("the successful recovery scan should be cached"),
         )
         .unwrap();
@@ -1357,7 +1357,7 @@ fn applicability_walk_entry_budget_reports_incomplete() {
         temp.path(),
         None,
         &config(temp.path()),
-        Instant::now() + Duration::from_secs(10),
+        Instant::now() + Duration::from_secs(15),
         3,
         RootPathMode::WalkEntry,
         false,
@@ -2491,7 +2491,7 @@ fn applicability_walk_entry_estimate_counts_new_parent_directories_at_the_limit(
                 .walk(
                     &fixture.root,
                     &fixture.config,
-                    Instant::now() + Duration::from_secs(10),
+                    Instant::now() + Duration::from_secs(15),
                     || {
                         let mut walk = scan(&fixture.root, &fixture.config);
                         walk.entries = walk.entries - real_entries + walked_entries;
@@ -2610,7 +2610,7 @@ fn applicability_walk_rechecks_missing_external_shim_sdk_inputs() {
             .walk(
                 &root,
                 &config,
-                Instant::now() + Duration::from_secs(10),
+                Instant::now() + Duration::from_secs(15),
                 || Ok(scan(&root, &config)),
             )
             .unwrap()

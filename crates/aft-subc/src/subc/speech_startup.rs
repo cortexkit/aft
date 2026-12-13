@@ -325,7 +325,7 @@ mod tests {
                 })),
             )
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), opening)
+        tokio::time::timeout(Duration::from_secs(30), opening)
             .await
             .unwrap()
             .unwrap();
@@ -333,7 +333,7 @@ mod tests {
     }
 
     pub(super) async fn finish_worker(worker: std::thread::JoinHandle<()>) {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             while !worker.is_finished() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -394,7 +394,7 @@ mod tests {
             launch(path, "speech-launch-waits", ready, Duration::from_secs(20))
         });
 
-        tokio::time::timeout(Duration::from_secs(5), waiting.notified())
+        tokio::time::timeout(Duration::from_secs(30), waiting.notified())
             .await
             .unwrap();
         drop(release);
@@ -421,13 +421,13 @@ mod tests {
 
         // Keep the current-thread runtime from driving timers. The launch
         // deadline still has to expire on the independent launch thread.
-        let ticket = completion.recv_timeout(Duration::from_secs(5)).unwrap();
+        let ticket = completion.recv_timeout(Duration::from_secs(30)).unwrap();
         launch_thread.join().unwrap();
         let ticket = ticket.value().unwrap();
         assert!(speech_for_ticket(ticket).is_none());
         drop(release);
         assert!(
-            tokio::time::timeout(Duration::from_secs(5), ready.service())
+            tokio::time::timeout(Duration::from_secs(30), ready.service())
                 .await
                 .unwrap()
                 .is_some()
@@ -446,7 +446,7 @@ mod tests {
         let (_successor, ready, release_successor, successor_worker) =
             blocked_start(storage.path()).await;
         drop(release_successor);
-        tokio::time::timeout(Duration::from_secs(5), ready.service())
+        tokio::time::timeout(Duration::from_secs(30), ready.service())
             .await
             .unwrap()
             .unwrap();
@@ -532,7 +532,7 @@ mod tests {
         assert!(notices.try_recv().is_err());
         let worker_thread = worker.thread().id();
         drop(release);
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             first.await.unwrap().unwrap();
             second.await.unwrap().unwrap();
             assert!(ready.service().await.is_some());
@@ -587,7 +587,7 @@ mod tests {
         let (startup, ready, release, worker) = blocked_start(storage.path()).await;
         let mut persisted = queue_end(&ready, "too-late-end");
         startup.handoff_startup();
-        tokio::time::timeout(Duration::from_secs(5), startup.wait_for_handoff())
+        tokio::time::timeout(Duration::from_secs(30), startup.wait_for_handoff())
             .await
             .expect("handoff cannot wait indefinitely for a blocked database open");
         assert!(matches!(

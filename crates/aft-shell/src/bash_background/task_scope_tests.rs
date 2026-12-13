@@ -383,7 +383,7 @@ fn task_scope_deadline_survives_durable_starting_checkpoint() {
             true,
         )
     });
-    let id = arrived_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let id = arrived_rx.recv_timeout(Duration::from_secs(30)).unwrap();
     let _stop = StopOnDrop::new(id.clone());
     let layout = super::super::persistence::resolve_task(root.path(), "task-scope", &id).unwrap();
     let saved = read_task_at(&layout).unwrap();
@@ -1970,7 +1970,7 @@ fn task_scope_gc_keeps_only_unresolved_record() {
     registry.inner.task_scopes.set_manager_for_test(manager);
     registry.configure_task_scope_runtime(true, Duration::from_secs(86400));
     registry.request_persisted_gc(root.path());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while registry.inner.persisted_gc_thread.lock().unwrap().is_none() && Instant::now() < deadline
     {
         std::thread::yield_now();

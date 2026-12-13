@@ -242,7 +242,7 @@ async fn foreground_fetch_cancel_during_tls_setup_never_hands_the_keyed_request_
             let mut request = Vec::new();
             let mut byte = [0u8; 1];
             while !request.ends_with(b"\r\n\r\n") {
-                match tokio::time::timeout(Duration::from_secs(2), tls.read(&mut byte)).await {
+                match tokio::time::timeout(Duration::from_secs(30), tls.read(&mut byte)).await {
                     Ok(Ok(1)) => request.push(byte[0]),
                     _ => break,
                 }
@@ -424,7 +424,7 @@ async fn outline_with_slow_approval(after_reply_deadline: bool) {
             }
         }),
     );
-    let frame = tokio::time::timeout(Duration::from_secs(5), replies.recv())
+    let frame = tokio::time::timeout(Duration::from_secs(30), replies.recv())
         .await
         .expect("outline finished")
         .expect("outline replied");

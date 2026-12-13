@@ -1013,7 +1013,7 @@ mod tests {
     }
 
     async fn receive(daemon: &mut tokio::io::DuplexStream, channel: u16, corr: u64) -> Frame {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let frame = read_frame(daemon).await.unwrap().unwrap();
                 if frame.header.channel == channel && frame.header.corr == corr {

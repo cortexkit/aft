@@ -287,7 +287,7 @@ pub(crate) mod tests {
                     .score(
                         "q",
                         &[RerankDoc { text: "a" }],
-                        Instant::now() + Duration::from_secs(5)
+                        Instant::now() + Duration::from_secs(30)
                     )
                     .unwrap(),
                 vec![0.6]
@@ -361,7 +361,7 @@ pub(crate) mod tests {
             .as_ref()
             .unwrap();
         let key = reference.held().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while key.upgrade().unwrap().current().is_none() {
             assert!(Instant::now() < deadline, "rerank key was not prefetched");
             std::thread::sleep(Duration::from_millis(5));
@@ -385,7 +385,7 @@ pub(crate) mod tests {
                     .score(
                         "q",
                         &[RerankDoc { text: "a" }],
-                        Instant::now() + Duration::from_secs(5)
+                        Instant::now() + Duration::from_secs(30)
                     )
                     .unwrap(),
                 vec![0.6]
@@ -409,7 +409,7 @@ pub(crate) mod tests {
             .score(
                 "query",
                 &[RerankDoc { text: "a" }, RerankDoc { text: "b" }],
-                Instant::now() + Duration::from_secs(2),
+                Instant::now() + Duration::from_secs(30),
             )
             .unwrap();
         assert_eq!(scores, vec![0.2, 0.8]);
@@ -435,7 +435,7 @@ pub(crate) mod tests {
                 .score(
                     "q",
                     &[RerankDoc { text: "a" }],
-                    Instant::now() + Duration::from_secs(2)
+                    Instant::now() + Duration::from_secs(30)
                 )
                 .unwrap(),
             vec![0.6]

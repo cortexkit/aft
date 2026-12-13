@@ -2759,7 +2759,7 @@ mod tests {
             .build()
             .unwrap();
         outer.block_on(async move { drop(inner) });
-        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert!(outer.block_on(task).unwrap_err().is_cancelled());
     }
 

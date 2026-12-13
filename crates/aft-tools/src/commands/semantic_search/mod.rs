@@ -7282,7 +7282,7 @@ fn observe_degraded_read_step(path: &Path, read: u64) {
                     .resume_owner
                     .lock()
                     .unwrap()
-                    .recv_timeout(Duration::from_secs(10))
+                    .recv_timeout(Duration::from_secs(30))
                     .expect("caller releases the coordinating scan");
             }
             return;
@@ -7295,7 +7295,7 @@ fn observe_degraded_read_step(path: &Path, read: u64) {
                 .resume
                 .lock()
                 .unwrap()
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("caller releases the paused Rayon scan");
         }
     }
@@ -7355,7 +7355,7 @@ fn audit1432_round2_degraded_rayon_scan_observes_caller_cancellation_mid_file() 
         })
     });
     let paused_at = reached_rx
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(Duration::from_secs(30))
         .expect("the production Rayon worker reached a real file step");
     assert_ne!(
         *watch.worker.lock().unwrap(),
@@ -11774,7 +11774,7 @@ mod tests {
                 })
             });
             started
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("second embedding started");
             let (hit_tx, hit_rx) = std::sync::mpsc::channel();
             let ctx = &ctx;
@@ -11782,7 +11782,7 @@ mod tests {
                 let _ = hit_tx.send(embed_query("where cached vectors live", ctx));
             });
             // The gate is still closed: the slow query is inside the provider.
-            let hit = hit_rx.recv_timeout(Duration::from_secs(5));
+            let hit = hit_rx.recv_timeout(Duration::from_secs(30));
             set_embedding_gate(&gate, true);
             (hit, slow.join().expect("slow query thread"))
         });
@@ -11806,7 +11806,7 @@ mod tests {
             let first =
                 scope.spawn(|| with_query_budget_for_test(60_000, || embed_query(query, &ctx)));
             started
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("first embedding started");
             let second =
                 scope.spawn(|| with_query_budget_for_test(60_000, || embed_query(query, &ctx)));

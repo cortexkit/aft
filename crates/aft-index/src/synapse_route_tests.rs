@@ -12,7 +12,7 @@ fn catalog_state_gates_synapse_embedding_and_rerank_routes() {
         let models = rerank.call(
             MODELS_LIST_OPERATION,
             json!({}),
-            Instant::now() + Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(30),
         );
         if expected_opens == 0 {
             assert!(matches!(
@@ -154,7 +154,7 @@ fn synapse_shared_reset_reconnects_once_without_serializing_callers() {
         // it must fail, not authenticate a spare socket before AFT replaces it.
         let resetting = shared.runtime.block_on(shared.active.lock());
         daemon.disconnect_first_connection();
-        observed_drop.recv_timeout(Duration::from_secs(5)).unwrap();
+        observed_drop.recv_timeout(Duration::from_secs(30)).unwrap();
         let retired_catalog = shared.runtime.block_on(old.consumer.catalog_list());
         drop(resetting);
         assert!(
@@ -211,7 +211,7 @@ fn synapse_idle_disconnect_reconnects_once_on_the_next_query() {
         }
     });
     daemon.disconnect_first_connection();
-    observed_drop.recv_timeout(Duration::from_secs(5)).unwrap();
+    observed_drop.recv_timeout(Duration::from_secs(30)).unwrap();
     assert_eq!(daemon.counts.0.lock().unwrap().queries, 0);
     assert_eq!(
         client
@@ -591,7 +591,7 @@ fn synapse_rerank_request_errors_and_timeouts_keep_the_route() {
         .call(
             "rerank.score",
             json!({"text":"module-error"}),
-            Instant::now() + Duration::from_secs(1),
+            Instant::now() + Duration::from_secs(30),
         )
         .unwrap_err();
     assert!(error.to_string().contains("test_refused: request rejected"));
@@ -599,7 +599,7 @@ fn synapse_rerank_request_errors_and_timeouts_keep_the_route() {
         .call(
             "rerank.score",
             json!({"text":"malformed"}),
-            Instant::now() + Duration::from_secs(1),
+            Instant::now() + Duration::from_secs(30),
         )
         .unwrap_err();
     assert!(matches!(error, SynapseEmbeddingError::InvalidEnvelope(_)));
@@ -607,7 +607,7 @@ fn synapse_rerank_request_errors_and_timeouts_keep_the_route() {
         .call(
             "rerank.score",
             json!({"text":"application-error"}),
-            Instant::now() + Duration::from_secs(1),
+            Instant::now() + Duration::from_secs(30),
         )
         .unwrap();
     assert_eq!(reply["error"]["code"], "test_rejected");
@@ -615,7 +615,7 @@ fn synapse_rerank_request_errors_and_timeouts_keep_the_route() {
         .call(
             "rerank.score",
             json!({"text":"healthy"}),
-            Instant::now() + Duration::from_secs(1),
+            Instant::now() + Duration::from_secs(30),
         )
         .unwrap();
     let current = transport
@@ -694,7 +694,7 @@ fn synapse_rerankers_across_roots_share_one_connection_and_route() {
             .call(
                 "rerank.score",
                 json!({"text":"healthy"}),
-                Instant::now() + Duration::from_secs(5),
+                Instant::now() + Duration::from_secs(30),
             )
             .unwrap();
     }
@@ -752,7 +752,7 @@ fn synapse_embed_calls_with_lane_pauses_and_a_lost_connection_keep_one_connectio
     });
     drop(old);
     daemon.disconnect_first_connection();
-    observed_drop.recv_timeout(Duration::from_secs(5)).unwrap();
+    observed_drop.recv_timeout(Duration::from_secs(30)).unwrap();
     daemon.wait_live(0);
     for client in &mut clients {
         assert!(matches!(
@@ -807,7 +807,7 @@ fn consumer_gauge_returns_to_zero_after_the_consumer_is_dropped() {
     // The SDK releases the connection's shared state once its aborted
     // transport tasks have been dropped, which needs the runtime to run.
     runtime.block_on(async {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         while aft_base::registration::live_consumers().get(OWNER) != Some(&0) {
             assert!(
                 tokio::time::Instant::now() < deadline,

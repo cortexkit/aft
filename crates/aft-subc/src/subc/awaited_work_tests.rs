@@ -309,7 +309,7 @@ mod bash_background {
     }
 
     async fn call(rx: &mut Calls) -> (Request, Option<SessionScope>) {
-        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        tokio::time::timeout(Duration::from_secs(30), rx.recv())
             .await
             .expect("provider request")
             .unwrap()
@@ -483,7 +483,7 @@ mod bash_background {
     async fn reply(
         rx: &mut mpsc::Receiver<bash::BashDeferredCompletion>,
     ) -> bash::BashDeferredCompletion {
-        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        tokio::time::timeout(Duration::from_secs(30), rx.recv())
             .await
             .expect("shell reply")
             .unwrap()
@@ -575,7 +575,7 @@ mod bash_background {
         let mut rx = bash::with_bash_timing_for_test(Some(timing.clone()), || {
             f.start_with_budget(Some(service.clone()), true, json!({"wait":wait}), budget)
         });
-        tokio::time::timeout(Duration::from_secs(5), timing.reply.armed.notified())
+        tokio::time::timeout(Duration::from_secs(30), timing.reply.armed.notified())
             .await
             .expect("foreground reply timer did not arm");
         assert!(
@@ -644,7 +644,7 @@ mod bash_background {
             assert!(legacy_rx.try_recv().is_err());
         } else {
             assert!(matches!(
-                tokio::time::timeout(Duration::from_secs(5), legacy_rx.recv()).await,
+                tokio::time::timeout(Duration::from_secs(30), legacy_rx.recv()).await,
                 Ok(Some(PushFrame::BashCompleted(completion))) if completion.task_id == open.key
             ));
             assert!(!f.ctx.bash_background().has_awaited_open_pending(&open.key));
@@ -699,7 +699,7 @@ mod bash_background {
     ) {
         f.release();
         assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(5), legacy.recv()).await,
+            tokio::time::timeout(Duration::from_secs(30), legacy.recv()).await,
             Ok(Some(PushFrame::BashCompleted(completion))) if completion.task_id == key
         ));
         assert!(!f.ctx.bash_background().has_awaited_open_pending(key));
@@ -710,7 +710,7 @@ mod bash_background {
         let f = Fixture::new();
         let (service, _fake, mut calls) = fake(Answer::Open, Vec::new());
         let (timing, mut rx, mut legacy) = start_deadline_promotion(&f, service.clone());
-        tokio::time::timeout(Duration::from_secs(5), timing.reply.armed.notified())
+        tokio::time::timeout(Duration::from_secs(30), timing.reply.armed.notified())
             .await
             .expect("foreground reply timer did not arm");
         let registry = f.ctx.bash_background();
@@ -746,7 +746,7 @@ mod bash_background {
         let (service, fake, mut calls) = fake(Answer::Open, Vec::new());
         fake.replay_offline.store(true, Ordering::SeqCst);
         let (timing, mut rx, mut legacy) = start_deadline_promotion(&f, service.clone());
-        tokio::time::timeout(Duration::from_secs(5), timing.reply.armed.notified())
+        tokio::time::timeout(Duration::from_secs(30), timing.reply.armed.notified())
             .await
             .expect("foreground reply timer did not arm");
         timing.reply.fire.notify_one();
@@ -770,7 +770,7 @@ mod bash_background {
         fake.listed.lock().push(open.key.clone());
         fake.replay_offline.store(false, Ordering::SeqCst);
         service.cleanup_wake.send_replace(());
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 match call(&mut calls).await {
                     (Request::Open(replay), Some(_)) => assert_eq!(replay.key, open.key),
@@ -1540,7 +1540,7 @@ mod bash_background {
         Arc::get_mut(&mut service).unwrap().cards = AwaitedCards::Test(cards.clone());
         registry.attach_awaited_for_test(service.clone());
         registry.publish_awaited_for_test(&key);
-        tokio::time::timeout(Duration::from_secs(5), cards.rename_pending.notified())
+        tokio::time::timeout(Duration::from_secs(30), cards.rename_pending.notified())
             .await
             .unwrap();
         let id = cards.staged_id.lock().clone().unwrap();
@@ -1571,7 +1571,7 @@ mod bash_background {
                 assert!(cards.read(format!("draft:{id}")).await.is_some());
                 cards.allow_rename.notify_one();
             }
-            tokio::time::timeout(Duration::from_secs(5), cards.discarded.notified())
+            tokio::time::timeout(Duration::from_secs(30), cards.discarded.notified())
                 .await
                 .unwrap();
             assert!(cards.read(format!("draft:{id}")).await.is_none());

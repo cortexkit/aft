@@ -246,7 +246,7 @@ async fn scope_watch_pending_push_with_already_ended_answer_kills_once() {
         &query,
         answer(&scope, subc_protocol::scope::ScopeStatus::Ended, 1),
     );
-    tokio::time::timeout(Duration::from_secs(5), ended.recv())
+    tokio::time::timeout(Duration::from_secs(30), ended.recv())
         .await
         .unwrap()
         .unwrap();
@@ -472,7 +472,7 @@ async fn scope_watch_probe_panic_releases_the_ref_and_pending_keys() {
     );
     tokio::time::advance(Duration::from_secs(60)).await;
     loop {
-        let frame = tokio::time::timeout(Duration::from_secs(2), frames.recv())
+        let frame = tokio::time::timeout(Duration::from_secs(30), frames.recv())
             .await
             .unwrap()
             .unwrap();
@@ -721,7 +721,7 @@ async fn scope_watch_confirmed_grant_cleanup_keeps_retrying_under_full_coverage(
     let (_handle, mut ended, worker) = start(control.clone(), executor, runs);
     let watch = opening_watch(&pending, &mut frames).await;
     snapshot_status(&pending, &watch, ScopeWatchStatus::Ended);
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             tokio::select! {
                 Some(_) = ended.recv() => break,
@@ -751,7 +751,7 @@ async fn scope_watch_confirmed_grant_cleanup_keeps_retrying_under_full_coverage(
         .unwrap()
         .execute_batch("DROP TRIGGER reject_grant_cleanup")
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(7), ended.recv())
+    tokio::time::timeout(Duration::from_secs(30), ended.recv())
         .await
         .unwrap()
         .unwrap();

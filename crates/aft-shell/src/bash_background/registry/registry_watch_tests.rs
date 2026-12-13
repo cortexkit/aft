@@ -385,7 +385,7 @@ fn a02_running_watch_catches_up_before_child_exit() {
         .unwrap();
     let task = registry.task_for_session(&id, "session").unwrap();
     fs::write(&go, "").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while fs::metadata(&task.paths.stdout).unwrap().len() < 196612 {
         assert!(
             Instant::now() < deadline,

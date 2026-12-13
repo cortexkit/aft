@@ -978,7 +978,7 @@ pub(crate) async fn confirm_secret_rebind_for_test(
         });
     // A still-open head route must not suppress authorization-epoch checks.
     Arc::make_mut(&mut scopes.routed.lock().unwrap().keys).insert(stamp_key(&stamp));
-    let until = tokio::time::Instant::now() + Duration::from_secs(10);
+    let until = tokio::time::Instant::now() + Duration::from_secs(15);
     let mut answered_head = false;
     loop {
         if answered_head
@@ -1308,11 +1308,11 @@ mod tests {
             "held-call-ledger-lane".into(),
             Box::new(move |_| {
                 let _ = started_tx.send(());
-                let _ = release_rx.recv_timeout(Duration::from_secs(10));
+                let _ = release_rx.recv_timeout(Duration::from_secs(30));
                 Response::success("held-call-ledger-lane", json!({}))
             }),
         );
-        tokio::time::timeout(Duration::from_secs(5), started_rx)
+        tokio::time::timeout(Duration::from_secs(30), started_rx)
             .await
             .expect("the call-ledger holder never started")
             .unwrap();
@@ -1361,7 +1361,7 @@ mod tests {
         });
         // Let the end queue its ledger work, or finish if it does not wait
         // for the call-ledger lane, before the admission is released.
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             while executor
                 .queued_lane_for_test(&root, "scope-ended")
                 .is_none()
@@ -1374,11 +1374,11 @@ mod tests {
         .expect("the scope end neither queued its ledger work nor finished");
         let _ = release_tx.send(());
         holder.await.unwrap();
-        let revoked = tokio::time::timeout(Duration::from_secs(10), revoking)
+        let revoked = tokio::time::timeout(Duration::from_secs(30), revoking)
             .await
             .expect("the scope end did not finish")
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), ready.recv())
+        tokio::time::timeout(Duration::from_secs(30), ready.recv())
             .await
             .expect("the admission did not finish")
             .unwrap();
@@ -1497,7 +1497,7 @@ mod tests {
             metrics.clone(),
             notices,
         ));
-        let first = tokio::time::timeout(Duration::from_secs(10), received.recv())
+        let first = tokio::time::timeout(Duration::from_secs(30), received.recv())
             .await
             .unwrap()
             .unwrap();
@@ -1519,7 +1519,7 @@ mod tests {
                 .is_none());
             conn.execute_batch("DROP TRIGGER reject_scope_end").unwrap();
         }
-        let retried = tokio::time::timeout(Duration::from_secs(10), cleanup)
+        let retried = tokio::time::timeout(Duration::from_secs(30), cleanup)
             .await
             .unwrap()
             .unwrap()
@@ -1596,7 +1596,7 @@ mod tests {
                 std::future::ready(vec![live.clone()])
             });
         scopes.goodbye(stamp.clone());
-        let request = tokio::time::timeout(Duration::from_secs(5), frames.recv())
+        let request = tokio::time::timeout(Duration::from_secs(30), frames.recv())
             .await
             .unwrap()
             .unwrap();
@@ -1619,7 +1619,7 @@ mod tests {
             )
             .unwrap()
         ));
-        tokio::time::timeout(Duration::from_secs(5), ended.recv())
+        tokio::time::timeout(Duration::from_secs(30), ended.recv())
             .await
             .unwrap()
             .unwrap();

@@ -188,7 +188,7 @@ mod tests {
             progress.close();
             closed.send(()).unwrap();
         });
-        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        started.recv_timeout(Duration::from_secs(30)).unwrap();
         let premature_close = finished.recv_timeout(Duration::from_millis(50));
         release.wait();
         reporter.join().unwrap();

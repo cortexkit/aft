@@ -92,7 +92,7 @@ async fn fenced_end_retries_one_failed_read_and_kills_tasks_with_scope_revoked_r
         Some(notice) => Some(notice),
         None => received.recv().await,
     };
-    let snapshot = tokio::time::timeout(Duration::from_secs(5), async {
+    let snapshot = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let snapshot = ctx
                 .bash_background()

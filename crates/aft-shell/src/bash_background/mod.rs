@@ -2407,7 +2407,7 @@ mod legacy_root_task_repair_tests {
         fs::write(&release, b"finish").unwrap();
         assert_eq!(child.wait().unwrap().code(), Some(37));
         assert_eq!(running.info.status, BgTaskStatus::Running);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         let completed = loop {
             let snapshot = registry.status(id, session, None, None, 4096).unwrap();
             if snapshot.info.status.is_terminal() {

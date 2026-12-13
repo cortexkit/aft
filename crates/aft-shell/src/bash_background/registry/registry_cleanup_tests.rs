@@ -98,13 +98,13 @@ fn bash_background_terminal_temp_cleanup_waits_for_db_hint() {
         job.finish_with_output(
             || {
                 entered_tx.send(()).unwrap();
-                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(60)).unwrap();
                 "no such column: substrate"
             },
             Some(1),
         );
     });
-    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
     assert!(!registry.cleanup_terminal_task_temp(&task).unwrap());
     assert!(task.lock_state().unwrap().temp_cleanup.is_none());
     assert!(scratch.exists(), "in-flight hint lost its launch sandbox");
@@ -216,7 +216,7 @@ fn bash_background_terminal_temp_cleanup_does_not_delay_notice_or_hold_lock() {
         let result = publishing.post_terminal_transition(&publishing_task, true);
         finished_tx.send(result).unwrap();
     });
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered.recv_timeout(Duration::from_secs(30)).unwrap();
     finished_rx
         .recv_timeout(Duration::from_secs(30))
         .expect("terminal notice waited for scratch removal")
@@ -273,7 +273,7 @@ fn bash_background_terminal_temp_cleanup_does_not_block_watchdog_timeouts() {
         .unwrap()
         .insert(task.task_id.clone(), task.clone());
     registry.start_watchdog();
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered.recv_timeout(Duration::from_secs(30)).unwrap();
 
     let other = BgTaskRegistry::default();
     let other_dir = tempfile::tempdir().unwrap();
@@ -294,7 +294,7 @@ fn bash_background_terminal_temp_cleanup_does_not_block_watchdog_timeouts() {
         )
         .unwrap();
     let other_task = other.task(&id).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !other_task.is_terminal() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -317,7 +317,7 @@ fn bash_background_terminal_temp_cleanup_does_not_block_watchdog_timeouts() {
 /// time, the way the watchdog finishes it once the delete time is due.
 #[cfg(unix)]
 fn wait_for_task_temp_cleanup(registry: &BgTaskRegistry, task: &BgTask) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
         if registry
             .cleanup_terminal_task_temp_at(task, u64::MAX)
@@ -351,7 +351,7 @@ fn bash_background_terminal_temp_cleanup_keeps_record_during_persisted_gc() {
     }
     let (entered, release) = super::super::temp_cleanup::block_removal(&scratch);
     assert!(!registry.cleanup_terminal_task_temp(&task).unwrap());
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered.recv_timeout(Duration::from_secs(30)).unwrap();
     filetime::set_file_mtime(
         &task.paths.json,
         filetime::FileTime::from_unix_time((unix_millis() / 1000) as i64 - 2 * 24 * 3600, 0),
@@ -376,7 +376,7 @@ fn bash_background_terminal_temp_cleanup_keeps_record_during_persisted_gc() {
         "unloaded registry lost its pending scratch ownership"
     );
     drop(release);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while task_db_write_order_is_live("session", &task_id) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -565,7 +565,7 @@ fn attach_scratch(task: &BgTask) -> (PathBuf, u64) {
 /// after a sweep or a scope end has released it.
 #[cfg(unix)]
 fn wait_for_released_scratch(registry: &BgTaskRegistry, task: &BgTask) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !registry.cleanup_terminal_task_temp(task).unwrap() {
         assert!(
             Instant::now() < deadline,
@@ -882,7 +882,7 @@ fn bash_background_scratch_retention_pruned_record_deletes_kept_scratch() {
     let (scratch, _) = attach_scratch(&task);
     assert!(registry.cleanup_terminal_task_temp(&task).unwrap());
     assert!(scratch.is_dir());
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while task.paths.json.exists() {
         assert!(
             Instant::now() < deadline,

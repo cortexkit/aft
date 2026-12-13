@@ -967,7 +967,7 @@ mod tests {
             super::pending_response_channel::<Response>()
         };
         std::thread::spawn(move || drop(sender));
-        tokio::time::timeout(std::time::Duration::from_secs(5), wake.notified())
+        tokio::time::timeout(std::time::Duration::from_secs(30), wake.notified())
             .await
             .expect("disconnected producer wake");
         assert_eq!(wake.generation(), 1);

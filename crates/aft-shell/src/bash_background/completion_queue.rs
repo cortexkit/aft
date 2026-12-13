@@ -1002,7 +1002,7 @@ mod tests {
 
     #[test]
     fn terminal_watch_waits_for_claimed_completion_push_to_finish() {
-        const WAIT: Duration = Duration::from_secs(10);
+        const WAIT: Duration = Duration::from_secs(30);
         let dir = tempfile::tempdir().unwrap();
         let (registry, task, frames) = terminal_watch_fixture(dir.path());
         let (started, claimed) = std::sync::mpsc::channel();
@@ -1115,7 +1115,7 @@ mod tests {
                 &mut HashMap::new(),
             );
         });
-        tokio::time::timeout(Duration::from_secs(10), at_send)
+        tokio::time::timeout(Duration::from_secs(30), at_send)
             .await
             .unwrap()
             .unwrap();

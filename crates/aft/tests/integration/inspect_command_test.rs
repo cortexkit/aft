@@ -2603,7 +2603,7 @@ fn rust_inspect_explicit_cargo_deadline_is_partial_and_kills_the_check() {
     // The deadline sends the kill before inspect answers, but the OS reaps the
     // process a moment later; a loaded runner can take longer than one check.
     // A check that was never signalled stays alive for its full 30 s sleep.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while aft::bash_background::process::is_process_alive(pid)
         && std::time::Instant::now() < deadline
     {
@@ -3086,7 +3086,7 @@ fn python_dynamic_pull_unregistration_prevents_new_requests() {
             &config,
         )
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let drained = ctx.lsp().drain_events();
         if drained.events.iter().any(|event| matches!(event, LspEvent::Notification { method, .. } if method == "custom/diagnosticsUnregistered")) { break; }

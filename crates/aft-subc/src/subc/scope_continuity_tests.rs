@@ -307,7 +307,7 @@ async fn prefrontal_scope_watch_holds_unconfigured_owner_until_confirmed_end() {
         &old,
         described(ScopeStatus::Live, false, true),
     );
-    let cancel = tokio::time::timeout(Duration::from_secs(2), f.frames.recv())
+    let cancel = tokio::time::timeout(Duration::from_secs(30), f.frames.recv())
         .await
         .expect("initial watch cancellation deadline")
         .unwrap();

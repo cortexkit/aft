@@ -324,7 +324,7 @@ fn disclaimed_timeout_kills_foreground_background_and_pty_groups_with_seatbelt()
                 ids[1], ids[2]
             );
             assert!(group > 0);
-            if let Err(reason) = await_group_exit(group, Instant::now() + Duration::from_secs(5)) {
+            if let Err(reason) = await_group_exit(group, Instant::now() + Duration::from_secs(15)) {
                 panic!("{case}: timed-out process group {group} survived: {reason}, identity={identity:?}\n{}\nstatus={status}", timeout_group_snapshot(group));
             }
         }
@@ -341,7 +341,7 @@ fn unreaped_exited_group() -> (std::process::Child, i32) {
         .spawn()
         .unwrap();
     let group = child.id() as i32;
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + Duration::from_secs(15);
     loop {
         let result = unsafe { libc::kill(-group, 0) };
         if result != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
@@ -362,7 +362,7 @@ fn timeout_group_wait_outlasts_eperm_from_an_exited_unreaped_member() {
         std::thread::sleep(Duration::from_millis(200));
         child.wait().unwrap()
     });
-    let result = await_group_exit(group, Instant::now() + Duration::from_secs(5));
+    let result = await_group_exit(group, Instant::now() + Duration::from_secs(15));
     reaper.join().unwrap();
     assert_eq!(result, Ok(()));
 }

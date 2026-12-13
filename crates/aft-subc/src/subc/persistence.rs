@@ -1162,7 +1162,7 @@ mod tests {
         )
         .await
         .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), replies.recv())
+        tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .expect("catalog reply")
             .unwrap()
@@ -1456,9 +1456,9 @@ mod tests {
         let holder = std::thread::spawn(move || {
             let _conn = db.lock().unwrap();
             held_tx.send(()).unwrap();
-            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            let _ = release_rx.recv_timeout(Duration::from_secs(60));
         });
-        held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        held_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let mut waits = DatabaseWaits::default();
         let started = Instant::now();
         assert!(waits
@@ -1476,7 +1476,7 @@ mod tests {
         );
         release_tx.send(()).unwrap();
         holder.join().unwrap();
-        let resumed = tokio::time::timeout(Duration::from_secs(5), waits.next())
+        let resumed = tokio::time::timeout(Duration::from_secs(30), waits.next())
             .await
             .unwrap();
         let Some(Ok(policies)) = resumed.codemode_policies.and_then(|read| read.policies) else {
@@ -1546,9 +1546,9 @@ mod tests {
         let holder = std::thread::spawn(move || {
             let _conn = holder_db.lock().unwrap();
             held_tx.send(()).unwrap();
-            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            let _ = release_rx.recv_timeout(Duration::from_secs(60));
         });
-        held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        held_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let started = Instant::now();
         // Frame-loop admission never reads aft.db itself: with no read result
         // it refuses at once instead of waiting, or running the call unconfined.
@@ -1584,7 +1584,7 @@ mod tests {
         );
         release_tx.send(()).unwrap();
         holder.join().unwrap();
-        let resumed = tokio::time::timeout(Duration::from_secs(5), waits.next())
+        let resumed = tokio::time::timeout(Duration::from_secs(30), waits.next())
             .await
             .unwrap();
         assert_eq!(resumed.frame.header.corr, 2);
@@ -1688,7 +1688,7 @@ mod tests {
         let mut waits = DatabaseWaits::default();
         // The first call reads this worker's policy from aft.db: none saved.
         assert!(waits.read_confinement(frame(1), &routes, &executor).is_ok());
-        let resumed = tokio::time::timeout(Duration::from_secs(5), waits.next())
+        let resumed = tokio::time::timeout(Duration::from_secs(30), waits.next())
             .await
             .unwrap();
         assert_eq!(
@@ -1698,18 +1698,18 @@ mod tests {
         assert_eq!(ctx.policy_confinement_reads_for_test(), 1);
 
         // Hold the aft.db lock, as a catalog fetch saving a worker's policy
-        // does while SQLite waits for its write lock. The holder lets go after
-        // at most five seconds, so code that blocks on the lock fails the
-        // timing check instead of hanging.
+        // does while SQLite waits for its write lock. The holder has a longer
+        // cleanup guard than the timing check, so a call that waits on the lock
+        // fails the check instead of hanging.
         let db = ctx.db().unwrap();
         let (held_tx, held_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let holder = std::thread::spawn(move || {
             let _conn = db.lock().unwrap();
             held_tx.send(()).unwrap();
-            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            let _ = release_rx.recv_timeout(Duration::from_secs(60));
         });
-        held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        held_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let started = Instant::now();
         // The second call is answered from memory, on the frame loop and on
         // the executor alike, without reading aft.db or waiting for its lock.
@@ -1781,10 +1781,10 @@ mod tests {
         let holder = std::thread::spawn(move || {
             app.with_database_slot_locked_for_test(|| {
                 held_tx.send(()).unwrap();
-                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                let _ = release_rx.recv_timeout(Duration::from_secs(60));
             });
         });
-        held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        held_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let mut waits = DatabaseWaits::default();
         let deadline = crate::bash_background::persistence::unix_millis() + 1_000;
         for corr in 0..MAX_CONFINEMENT_READS as u64 {

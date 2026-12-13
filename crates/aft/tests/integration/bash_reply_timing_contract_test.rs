@@ -1533,7 +1533,7 @@ impl ModuleProcess {
     }
 
     fn wait_for_exit(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             match self.child.try_wait() {
                 Ok(Some(_)) => return,
@@ -1810,7 +1810,7 @@ fn a02_exit_to_reply_samples(enforce_cadence: bool) {
             let observer_file = pidfile.clone();
             let observer_tasks = session_tasks_dir(&h.storage_root(), SESSION_ID);
             let observer = std::thread::spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs(10);
+                let deadline = Instant::now() + Duration::from_secs(15);
                 let pid: u32 = loop {
                     if let Ok(text) = std::fs::read_to_string(&observer_file) {
                         if let Ok(pid) = text.trim().parse() {

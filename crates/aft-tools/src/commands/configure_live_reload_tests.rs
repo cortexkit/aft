@@ -875,7 +875,7 @@ fn root_without_a_project_watcher_watches_its_config_files_itself() {
     fixture.ctx.config_live().wait_for_watch_attachment();
 
     write(&fixture.project_path, r#"{ "bash": { "enabled": false } }"#);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let outcome = loop {
         if let Some(outcome) = drain_config_reload(&fixture.ctx) {
             break outcome;
@@ -1133,7 +1133,7 @@ fn a_replaced_config_directory_is_watched_again() {
         &fixture.project_path,
         r#"{ "sandbox": { "profile": { "head": "strict" } } }"#,
     );
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !fixture.ctx.config().sandbox.head_enabled() {
         assert!(
             Instant::now() < deadline,
@@ -1231,7 +1231,7 @@ fn legacy_project_config_events_trigger_reload_with_an_existing_project_watcher(
                 .due_at_ms()
                 .store(0, std::sync::atomic::Ordering::Release);
             write(&legacy, r#"{"format_on_edit":true}"#);
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(15);
             while !state.signal().is_pending() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(20));
             }

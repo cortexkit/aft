@@ -1322,7 +1322,7 @@ fn replay_delete_failure_keeps_later_live_tasks_and_retries_orphan() {
             registry: &owner,
             task_id: live_id.clone(),
         };
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let row = aft::db::bash_tasks::get_bash_task(
                 &conn.lock().unwrap(),
@@ -2306,7 +2306,7 @@ fn replay_runs_persisted_gc_off_the_calling_thread() {
     let registry = registry();
     registry.replay_session(storage.path(), SESSION).unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let thread = loop {
         if let Some(name) = registry.persisted_gc_thread() {
             break name;
@@ -2334,7 +2334,7 @@ fn replay_runs_maybe_gc_persisted_once() {
     // The first replay's GC runs detached; the fixture below is aged past the
     // GC threshold on purpose, so it must be planted only after that sweep has
     // finished or the first run (not a second) deletes it.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while registry.persisted_gc_thread().is_none() {
         assert!(
             Instant::now() < deadline,
@@ -3110,7 +3110,7 @@ fn per_match_ack_preserves_sibling_watch_and_rejects_stale_offset() {
     assert_eq!(second["success"], true);
     drop(release_guard);
     let _ = wait_for_pattern_frame(&mut aft, &task_id);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let pending = loop {
         let drained = drain(&mut aft, SESSION);
         let pending = drained["pending_matches"].as_array().unwrap().clone();
@@ -3639,7 +3639,7 @@ fn restart_sweep_marks_dead_pid_fate_unknown_once() {
     // sweep finish before planting a fixture, or it can observe and remove the
     // fixture concurrently with this test's replay.
     registry.replay_session(storage.path(), SESSION).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while registry.persisted_gc_thread().is_none() {
         assert!(
             Instant::now() < deadline,

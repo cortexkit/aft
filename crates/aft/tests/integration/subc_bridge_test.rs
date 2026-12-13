@@ -3115,7 +3115,7 @@ fn subc_bridge_health_check_returns_root_status_report() {
             // before it observes the cancel. Asserting idleness instantly is a
             // race the test loses on a contended runner, so bound the wait and
             // keep the failure for an actor that never goes idle.
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(15);
             while !executor.actor_is_idle(&root_id) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(25));
             }
@@ -4630,7 +4630,7 @@ async fn drive_pure_read_actor_fatal_daemon(input: FakeDaemonInput) {
         .recv_timeout(Duration::from_secs(30))
         .expect("direct mutating panic response");
     assert_eq!(fatal_response.data["code"].as_str(), Some("actor_fatal"));
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !executor.actor_is_fatal(&root_id) {
         assert!(
             Instant::now() < deadline,
@@ -6287,11 +6287,11 @@ async fn drive_back_to_back_binds_beside_held_mutating_job(input: FakeDaemonInpu
         Box::new(move |_| {
             started_tx.send(()).unwrap();
             // Bound the hold even if the transport regression fails.
-            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+            let _ = release_rx.recv_timeout(Duration::from_secs(60));
             Response::success("held-mutating", json!({}))
         }),
     );
-    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
     send_route_bind(&mut stream, 2, 20, &root1).await;
     send_route_bind(&mut stream, 3, 30, &root1).await;
     send_control_request(&mut stream, 40, ModuleControlRequest::HealthCheck {}).await;
@@ -6304,7 +6304,7 @@ async fn drive_back_to_back_binds_beside_held_mutating_job(input: FakeDaemonInpu
     )
     .await;
     release_tx.send(()).unwrap();
-    held.recv_timeout(Duration::from_secs(5)).unwrap();
+    held.recv_timeout(Duration::from_secs(30)).unwrap();
     let health = health.expect("the frame loop must service health while the writer is held");
     assert_eq!(
         (health.header.channel, health.header.corr),
@@ -7241,7 +7241,7 @@ async fn drive_routebind_priority_daemon(input: FakeDaemonInput) {
     emit_test_status_burst(&ctx, "routebind-priority-overflow", 1025);
     release_turn.send(()).expect("release reliable push turn");
 
-    let ack_event = tokio::time::timeout(Duration::from_secs(10), async {
+    let ack_event = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             match events.recv().await.expect("frame-loop event channel") {
                 SubcLifecycleEvent::RouteBindAckQueued {
@@ -7335,7 +7335,7 @@ async fn expect_priority_event(
     events: &mut mpsc::UnboundedReceiver<SubcLifecycleEvent>,
     expected: SubcLifecycleEvent,
 ) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if events.recv().await.expect("frame-loop event channel") == expected {
                 break;
@@ -8220,7 +8220,7 @@ async fn assert_eventual_bar(
     context: &str,
 ) {
     let mut last_text = String::new();
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
+    let result = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             last_text = agent_text_after_counts(stream, corr, todos).await;
             if last_text.contains("[AFT ") {

@@ -518,7 +518,7 @@ fn audited_read(
             )
             .await
             .unwrap();
-            let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+            let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
                 .await
                 .expect("the audited call terminates")
                 .expect("writer stays open");

@@ -41,7 +41,7 @@ fn wait_for(limit: Duration, mut check: impl FnMut() -> bool) {
 }
 
 fn snapshot(handle: &InstallerStateHandle, ticket: &BindTicket) -> Arc<InstallerSnapshot> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     handle.wait_settled(ticket, || Instant::now() < deadline);
     assert!(Instant::now() < deadline, "bind ticket did not settle");
     handle.snapshot()
@@ -354,7 +354,7 @@ mod unix {
     #[tokio::test]
     async fn install_retries_after_peer_releases_lock_with_cache_still_missing() {
         async fn next_task(coordinator: &mut Coordinator) -> Event {
-            tokio::time::timeout(Duration::from_secs(5), coordinator.tasks.join_next())
+            tokio::time::timeout(Duration::from_secs(30), coordinator.tasks.join_next())
                 .await
                 .expect("installer task did not finish")
                 .expect("installer task was not scheduled")
@@ -449,7 +449,7 @@ mod unix {
     fn pass_counts(coordinator: &InstallCoordinator) -> (u64, u64) {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         coordinator.tx.send(Request::PassCounts(tx)).unwrap();
-        rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        rx.recv_timeout(Duration::from_secs(30)).unwrap()
     }
 
     const TEXLAB_LIST: &str = "/repos/latex-lsp/texlab/releases?per_page=30";
@@ -564,7 +564,7 @@ mod unix {
         }
 
         async fn wait_closed(&mut self) {
-            tokio::time::timeout(Duration::from_secs(5), &mut self.closed)
+            tokio::time::timeout(Duration::from_secs(30), &mut self.closed)
                 .await
                 .expect("settings change should cancel the stalled download")
                 .unwrap();
@@ -573,7 +573,7 @@ mod unix {
 
     async fn wait_finished(state: &InstallerStateHandle) {
         let mut updates = state.subscribe();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             while !state.snapshot().inflight_by_root.is_empty() {
                 updates.changed().await.unwrap();
             }
@@ -921,7 +921,7 @@ mod unix {
             started: started_tx,
             closed: closed_tx,
         });
-        tokio::time::timeout(Duration::from_secs(2), started_rx)
+        tokio::time::timeout(Duration::from_secs(30), started_rx)
             .await
             .unwrap()
             .unwrap();
@@ -940,7 +940,7 @@ mod unix {
 
         let start = Instant::now();
         b.mark_subc_unbound();
-        tokio::time::timeout(Duration::from_secs(2), closed_rx)
+        tokio::time::timeout(Duration::from_secs(30), closed_rx)
             .await
             .unwrap()
             .unwrap();

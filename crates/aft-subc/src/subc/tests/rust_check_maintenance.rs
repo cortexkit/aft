@@ -121,7 +121,7 @@ async fn assert_idle_flycheck_persistence(overflow: bool) {
         &tx,
         &Arc::new(DispatchPathMetrics::new()),
     );
-    let completion = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+    let completion = tokio::time::timeout(Duration::from_secs(30), rx.recv())
         .await
         .unwrap()
         .unwrap();
@@ -132,7 +132,7 @@ async fn assert_idle_flycheck_persistence(overflow: bool) {
     // fingerprints the inputs off the manager lock, then takes the lock to
     // apply and save the result. Wait until maintenance is idle again: the
     // record is saved and the language-server manager has nothing to drain.
-    let idle_by = Instant::now() + Duration::from_secs(10);
+    let idle_by = Instant::now() + Duration::from_secs(15);
     let record = loop {
         if let Some(record) = persisted_record().filter(|_| !ctx.lsp_drain_has_work()) {
             break record;

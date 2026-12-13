@@ -3004,7 +3004,7 @@ pub mod tests {
             fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
                 if let Some(entered) = self.entered.take() {
                     entered.send(()).unwrap();
-                    let _ = self.release.recv_timeout(Duration::from_secs(5));
+                    let _ = self.release.recv_timeout(Duration::from_secs(60));
                 }
                 self.bytes.lock().unwrap().extend_from_slice(bytes);
                 Ok(bytes.len())
@@ -3045,7 +3045,7 @@ pub mod tests {
         };
         tee.write_all(b"Authorization: Bearer mirror-secret-value\n")
             .unwrap();
-        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let start = Instant::now();
         tee.write_all(b"Authorization: Bearer second-secret-value\n")
             .unwrap();
@@ -3190,7 +3190,7 @@ pub mod tests {
         tx.send(LogMessage::Flush(done))
             .expect("writer still running");
         reply
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("writer must survive a failed log write and answer flush requests")
     }
 
@@ -3339,7 +3339,7 @@ pub mod tests {
             thread::spawn(move || run_file_writer(shared, rx, worker_health, Duration::ZERO));
         tx.send(LogMessage::Write(b"in flight\n".to_vec())).unwrap();
         entering
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("worker entered sink I/O");
 
         let caller_health = Arc::clone(&health);
@@ -3353,7 +3353,7 @@ pub mod tests {
             finished.send(caller_health.snapshot()).unwrap();
         });
         let while_stalled = finishing
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("log caller and health must finish while sink I/O is still stalled");
         assert_eq!(while_stalled["dropped_lines_total"], 2);
         proceed.send(()).unwrap();

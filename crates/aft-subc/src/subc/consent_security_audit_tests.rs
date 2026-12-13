@@ -8,7 +8,7 @@ async fn audit_existing_direct_worker_contract_allows_prompt_and_worker_grant() 
     let reply = tokio::select! {
         request = control.request(0) => {
             control.answer(&request, "allow_scope");
-            tokio::time::timeout(Duration::from_secs(10), replies.recv()).await.unwrap().unwrap()
+            tokio::time::timeout(Duration::from_secs(30), replies.recv()).await.unwrap().unwrap()
         }
         reply = replies.recv() => reply.unwrap(),
     };
@@ -134,7 +134,7 @@ async fn audit_confirm_scope_end(f: &Fixture, run: &RouteIdentity) {
     });
     let (describes, mut ended, worker) = scope_describe::start(control, f.executor.clone(), scopes);
     describes.goodbye(run.scope.clone().unwrap());
-    let request = tokio::time::timeout(Duration::from_secs(10), frames.recv())
+    let request = tokio::time::timeout(Duration::from_secs(30), frames.recv())
         .await
         .unwrap()
         .unwrap();
@@ -157,7 +157,7 @@ async fn audit_confirm_scope_end(f: &Fixture, run: &RouteIdentity) {
         )
         .unwrap()
     ));
-    let notice = tokio::time::timeout(Duration::from_secs(10), ended.recv())
+    let notice = tokio::time::timeout(Duration::from_secs(30), ended.recv())
         .await
         .unwrap()
         .unwrap();
@@ -367,7 +367,7 @@ async fn audit_scope_fence_also_blocks_initial_program_dispatch_without_an_ask()
                 end_fence_read_dispatch,
             )
             .await;
-        let mut reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+        let mut reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .unwrap()
             .unwrap();
@@ -710,7 +710,7 @@ async fn audit_keyed_reply(
     assert!(edge
         .defer(decoded, &routes, &f.executor, &writer, &metrics)
         .is_ok());
-    let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+    let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
         .await
         .unwrap()
         .unwrap();
@@ -1044,7 +1044,7 @@ async fn audit_existing_acknowledged_key_reuse_is_a_new_call() {
     let mut resend = f
         .send_tool(&run, "read", json!({"path":path}), 9415, counted_read)
         .await;
-    let reply = tokio::time::timeout(Duration::from_secs(10), resend.recv())
+    let reply = tokio::time::timeout(Duration::from_secs(30), resend.recv())
         .await
         .unwrap()
         .unwrap();

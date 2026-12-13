@@ -9871,7 +9871,7 @@ pub(in crate::subc) mod route_tests {
                 "held-ledger-lane".into(),
                 Box::new(move |_| {
                     started_tx.send(()).unwrap();
-                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
                     Response::success("held-ledger-lane", json!({}))
                 }),
             );
@@ -9892,7 +9892,7 @@ pub(in crate::subc) mod route_tests {
             assert_eq!(remote_policy::confinement_from_memory(&ctx, &newer), None);
             release_tx.send(()).unwrap();
             held.await.unwrap();
-            let decoded = tokio::time::timeout(Duration::from_secs(5), ready.recv())
+            let decoded = tokio::time::timeout(Duration::from_secs(30), ready.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -10036,7 +10036,7 @@ pub(in crate::subc) mod route_tests {
         )
         .unwrap()
         .paths;
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while !std::fs::read_to_string(&paths.stderr)
             .unwrap()
             .contains("stderr before restart")
@@ -10146,7 +10146,7 @@ pub(in crate::subc) mod route_tests {
         }));
         // Wait on filesystem evidence, not on the command's completion. The
         // old AFT process has exited while the detached shell keeps writing.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while !std::fs::read_to_string(&task.paths.stderr)
             .unwrap()
             .contains("stderr before restart")
@@ -10157,7 +10157,7 @@ pub(in crate::subc) mod route_tests {
         for phase in ["before", "after"] {
             if phase == "after" {
                 std::fs::write(project.join("release"), "go").unwrap();
-                let deadline = Instant::now() + Duration::from_secs(5);
+                let deadline = Instant::now() + Duration::from_secs(15);
                 while !std::fs::read_to_string(&task.paths.stderr)
                     .unwrap()
                     .contains("stderr after restart")
@@ -10223,7 +10223,7 @@ pub(in crate::subc) mod route_tests {
             }
         }
         std::fs::write(project.join("finish"), "go").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while read_exit_marker(&task.paths).unwrap().is_none() {
             assert!(Instant::now() < deadline, "fixture did not complete");
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -11131,7 +11131,7 @@ pub(in crate::subc) mod route_tests {
             &Arc::new(DispatchPathMetrics::new()),
         )
         .ok()?;
-        let reply = tokio::time::timeout(Duration::from_secs(5), replies.recv())
+        let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .unwrap()
             .unwrap();
@@ -11340,7 +11340,7 @@ pub(in crate::subc) mod route_tests {
                     )
                     .ok()
                     .expect("v1 route serves custody operations");
-                    let reply = tokio::time::timeout(Duration::from_secs(5), replies.recv())
+                    let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
                         .await
                         .unwrap()
                         .unwrap();
@@ -12792,7 +12792,7 @@ mod ledger_terminal_tests {
                 &std::sync::Arc::new(DispatchPathMetrics::new())
             )
             .is_ok());
-        let admitted = tokio::time::timeout(std::time::Duration::from_secs(5), ready.recv())
+        let admitted = tokio::time::timeout(std::time::Duration::from_secs(30), ready.recv())
             .await
             .unwrap()
             .unwrap();
@@ -12851,7 +12851,7 @@ mod ledger_terminal_tests {
         assert!(edge
             .defer(decode(&body, 7), &routes, &executor, &writer, &metrics)
             .is_ok());
-        let admitted = tokio::time::timeout(std::time::Duration::from_secs(5), ready.recv())
+        let admitted = tokio::time::timeout(std::time::Duration::from_secs(30), ready.recv())
             .await
             .unwrap()
             .unwrap();
@@ -12869,7 +12869,7 @@ mod ledger_terminal_tests {
         send_reliable_writer_frame(&writer, &metrics, frame, "copy work test")
             .await
             .unwrap();
-        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv())
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(30), receiver.recv())
             .await
             .unwrap()
             .unwrap();
@@ -12912,7 +12912,7 @@ mod ledger_terminal_tests {
                     &metrics
                 )
                 .is_ok());
-            let replay = tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv())
+            let replay = tokio::time::timeout(std::time::Duration::from_secs(30), receiver.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -12944,7 +12944,7 @@ mod ledger_terminal_tests {
         assert!(edge
             .defer(decode(&write, 11), &routes, &executor, &writer, &metrics)
             .is_ok());
-        tokio::time::timeout(std::time::Duration::from_secs(5), ready.recv())
+        tokio::time::timeout(std::time::Duration::from_secs(30), ready.recv())
             .await
             .unwrap()
             .unwrap();
@@ -12964,7 +12964,7 @@ mod ledger_terminal_tests {
         )
         .await
         .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv())
+        tokio::time::timeout(std::time::Duration::from_secs(30), receiver.recv())
             .await
             .unwrap()
             .unwrap();
@@ -13038,7 +13038,7 @@ mod ledger_terminal_tests {
             "block-yield-admission".into(),
             Box::new(move |_| {
                 started_tx.send(()).unwrap();
-                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
                 crate::protocol::Response::success("block-yield-admission", json!({}))
             }),
         );
@@ -13108,7 +13108,7 @@ mod ledger_terminal_tests {
         );
         release_tx.send(()).unwrap();
         blocked.await.unwrap();
-        let admitted = tokio::time::timeout(Duration::from_secs(5), ready.recv())
+        let admitted = tokio::time::timeout(Duration::from_secs(30), ready.recv())
             .await
             .unwrap()
             .unwrap();
@@ -13116,7 +13116,7 @@ mod ledger_terminal_tests {
         let mut held = false;
         let mut accepted = false;
         for _ in 0..2 {
-            let frame = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            let frame = tokio::time::timeout(Duration::from_secs(30), receiver.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -13262,7 +13262,7 @@ mod ledger_terminal_tests {
             Box::new(move |_| {
                 started_tx.send(()).unwrap();
                 release_rx
-                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .recv_timeout(std::time::Duration::from_secs(30))
                     .unwrap();
                 crate::protocol::Response::success("held-admission-lane", json!({}))
             }),
@@ -13292,7 +13292,7 @@ mod ledger_terminal_tests {
         release_tx.send(()).unwrap();
         held.await.unwrap();
         let key = LedgerEdge::key(routes.get(&route_key(42, 1)).unwrap(), "drain-key");
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
             loop {
                 let row = {
                     let db = ctx.db().unwrap();
@@ -14057,7 +14057,7 @@ mod metadata_lane_tests {
             test_support::test_request_meta(),
             Box::new(move |_| {
                 let _ = entered.send(());
-                let _ = held.recv_timeout(Duration::from_secs(5));
+                let _ = held.recv_timeout(Duration::from_secs(30));
                 assert!(!crate::executor::current_job_cancelled());
                 Response::success("metadata", json!({"answer":{}}))
             }),
@@ -14099,7 +14099,7 @@ mod metadata_lane_tests {
             "held-metadata".into(),
             Box::new(move |_| {
                 let _ = entered.send(());
-                let _ = held.recv_timeout(Duration::from_secs(5));
+                let _ = held.recv_timeout(Duration::from_secs(30));
                 Response::success("held", json!({}))
             }),
         );

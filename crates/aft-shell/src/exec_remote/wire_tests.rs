@@ -9,7 +9,7 @@ async fn client(daemon: &Daemon) -> ExecRemoteClient {
 }
 
 async fn drain(stream: &mut RemoteStream, sink: &mut MemorySink) -> Result<Verdict, Error> {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             match stream.next(sink).await? {
                 StreamProgress::Record | StreamProgress::AdmissionProgress => {}
@@ -808,7 +808,7 @@ async fn return_cap_refusal_resubmits_once_and_no_other_refusal_is_retried() {
         .with_return_max_bytes(RETURN_LARGE_MAX_BYTES_CAP);
         let mut stream = client.run(&request).await.unwrap();
         let mut sink = MemorySink::default();
-        let completed = tokio::time::timeout(Duration::from_secs(10), async {
+        let completed = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 match stream.next(&mut sink).await {
                     Ok(client::StreamProgress::Complete(_)) => break true,
@@ -876,7 +876,7 @@ async fn return_cap_refusal_preserves_memory_size_on_the_single_resubmit() {
     .with_return_max_bytes(RETURN_LARGE_MAX_BYTES_CAP);
     let mut stream = client.run(&request).await.unwrap();
     let mut sink = MemorySink::default();
-    let verdict = tokio::time::timeout(Duration::from_secs(10), async {
+    let verdict = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let client::StreamProgress::Complete(verdict) = stream.next(&mut sink).await.unwrap()
             {

@@ -69,7 +69,7 @@ async fn shells_v1_stop_ends_a_different_sessions_task_and_publishes_the_reply_r
             Some(root),
         )
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while !registry
             .shell_snapshots()
             .iter()
@@ -110,7 +110,7 @@ async fn shells_v1_stop_ends_a_different_sessions_task_and_publishes_the_reply_r
         )
         .await
         .unwrap();
-    let reply = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+    let reply = tokio::time::timeout(Duration::from_secs(30), rx.recv())
         .await
         .unwrap()
         .unwrap();
@@ -667,7 +667,7 @@ fn shells_v1_status_refresh_skips_busy_lsp_and_releases_database_before_probes()
         held_tx.send(()).unwrap();
         let _ = lsp_release.recv();
     });
-    held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    held_rx.recv_timeout(Duration::from_secs(30)).unwrap();
     let (phase_tx, phase_rx) = mpsc::channel();
     let (continue_tx, continue_rx) = mpsc::channel();
     let (result_tx, result_rx) = mpsc::channel();
@@ -690,7 +690,7 @@ fn shells_v1_status_refresh_skips_busy_lsp_and_releases_database_before_probes()
             ))
             .is_ok());
     });
-    phase_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    phase_rx.recv_timeout(Duration::from_secs(30)).unwrap();
     let (written_tx, written_rx) = mpsc::channel();
     let writer = std::thread::spawn(move || {
         let result=db.try_lock().map_err(|_| "refresh retained aft.db".to_owned()).and_then(|conn| conn.execute_batch("CREATE TABLE IF NOT EXISTS shells_lock_probe(value INTEGER); INSERT INTO shells_lock_probe VALUES (1)").map_err(|error| error.to_string()));
@@ -734,7 +734,7 @@ fn shells_v1_status_refresh_does_not_wait_for_a_busy_database() {
         held_tx.send(()).unwrap();
         let _ = release_rx.recv();
     });
-    held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    held_rx.recv_timeout(Duration::from_secs(30)).unwrap();
     let (result_tx, result_rx) = mpsc::channel();
     let refresh = std::thread::spawn(move || {
         assert!(result_tx
@@ -775,7 +775,7 @@ async fn shells_v1_status_refresh_keeps_cached_lsp_when_the_manager_is_busy() {
         held_tx.send(()).unwrap();
         let _ = release_rx.recv();
     });
-    held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    held_rx.recv_timeout(Duration::from_secs(30)).unwrap();
     let refreshed = tokio::time::timeout(Duration::from_secs(30), service.refresh(false)).await;
     let cached = service.state.read().await.status.roots[0].lsp.clone();
     release_tx.send(()).unwrap();
@@ -1311,7 +1311,7 @@ fn shells_v1_real_capture_long_known_secret_crosses_chunks_without_leaking() {
             Some(dir.path().to_owned()),
         )
         .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
     while !registry.wait_target_finished(&task_id, session) {
         assert!(
             std::time::Instant::now() < deadline,

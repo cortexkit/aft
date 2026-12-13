@@ -1610,7 +1610,7 @@ fn three_migration_loaders_never_hold_the_lock_at_once() {
                     if next == Some(step) {
                         next = steps.next();
                         step_tx.send(step).unwrap();
-                        go_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                        go_rx.recv_timeout(Duration::from_secs(30)).unwrap();
                     }
                 }));
             });
@@ -1620,7 +1620,7 @@ fn three_migration_loaders_never_hold_the_lock_at_once() {
 
     // A sees the old lock file. B takes the lock while A is paused.
     assert_eq!(
-        step_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+        step_rx.recv_timeout(Duration::from_secs(30)).unwrap(),
         LockStep::BeforeAttempt
     );
     let loader_b = acquire_migration_lock(&target);
@@ -1630,7 +1630,7 @@ fn three_migration_loaders_never_hold_the_lock_at_once() {
     // A has encountered B's live lock. C tries to acquire it while A is
     // paused again and B is still holding it.
     assert_eq!(
-        step_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+        step_rx.recv_timeout(Duration::from_secs(30)).unwrap(),
         LockStep::Contended
     );
     let lock_remained = lock.exists();

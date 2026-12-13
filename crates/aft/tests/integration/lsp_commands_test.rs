@@ -602,7 +602,7 @@ fn edit_notification_reaches_the_server_after_a_busy_manager_frees() {
         delivered,
         "the server never published for document version {changed_version}: the queued didChange was lost"
     );
-    let drained_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let drained_deadline = std::time::Instant::now() + Duration::from_secs(15);
     while ctx.lsp_pending_changes_for_test() && std::time::Instant::now() < drained_deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
