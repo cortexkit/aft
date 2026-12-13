@@ -18,6 +18,7 @@ import {
   GREP_OUTPUT_SCHEMA,
   READ_OUTPUT_SCHEMA,
   SEARCH_OUTPUT_SCHEMA,
+  grepStructuredContent,
 } from "../tools/structured-results.js";
 import type { PluginContext } from "../types.js";
 import {
@@ -316,21 +317,26 @@ describe("read structured results", () => {
 
 describe("grep and aft_search structured results", () => {
   const fullLine = `const value = "${"y".repeat(400)}"; // needle`;
+  const fullMatch = {
+    file: "src/a.ts",
+    line: 12,
+    column: 422,
+    line_text: fullLine,
+    match_text: "needle",
+  };
   const grepReply = {
     success: true,
-    text: "src/a.ts\n  12: …needle (display window)\n\nshown 40 of 90 lines (budget) · narrow: offset",
-    matches: [
-      { file: "src/a.ts", line: 12, column: 410, line_text: fullLine, match_text: "needle" },
-    ],
+    text: `src/a.ts\n12: ${fullLine}`,
+    matches: [fullMatch],
     offset: 0,
-    next_offset: 40,
-    total_matches: 90,
+    next_offset: null,
+    total_matches: 1,
     complete: true,
     truncated: false,
-    lines_truncated: true,
-    rendered_matches: 40,
+    lines_truncated: 0,
+    rendered_matches: 1,
     index: { trigram: { status: "ready" } },
-    matches_list_envelope: { shown: 40 },
+    matches_list_envelope: { shown: 1 },
   };
 
   test("a nested grep exposes paging and full match lines; the model text is unchanged", async () => {
@@ -340,17 +346,164 @@ describe("grep and aft_search structured results", () => {
     markNested();
     const result = await run(tool, { pattern: "needle" });
     expect(result.structuredContent).toEqual({
-      matches: [
-        { file: "src/a.ts", line: 12, column: 410, line_text: fullLine, match_text: "needle" },
-      ],
+      matches: [fullMatch],
       offset: 0,
-      next_offset: 40,
-      total_matches: 90,
+      next_offset: null,
+      total_matches: 1,
       complete: true,
       truncated: false,
-      lines_truncated: true,
+      lines_truncated: 0,
     });
     expect(result.content).toEqual([{ type: "text", text: grepReply.text }]);
+  });
+
+  test("a byte-capped grep page and its continuation visit each matching line once", async () => {
+    const clipped = {
+      ...fullMatch,
+      line: 14,
+      column: 701,
+      line_text: `${"z".repeat(500)}… [line truncated]`,
+      line_truncated: true,
+    };
+    const candidates = [fullMatch, { ...fullMatch, line: 13 }, clipped];
+    const first = {
+      ...grepReply,
+      text: `src/a.ts\n12: ${fullLine}\n13: ${fullLine}\n\n(More lines; continue with offset=2.)`,
+      matches: candidates,
+      next_offset: 2,
+      total_matches: 3,
+      rendered_matches: 2,
+      output_byte_capped: true,
+    };
+    const second = {
+      ...grepReply,
+      text: `src/a.ts\n14: ${clipped.line_text}`,
+      matches: [clipped],
+      offset: 2,
+      total_matches: 3,
+      lines_truncated: 1,
+      output_byte_capped: false,
+    };
+    const { tools } = hoisted(
+      (_command, params) => {
+        const { offset } = params.arguments as Record<string, unknown>;
+        return offset === 2 ? second : first;
+      },
+      { grep: true },
+    );
+    const tool = tools.get("grep")!;
+    markNested();
+    const a = await run(tool, { pattern: "needle" });
+    const aPage = a.structuredContent as typeof first;
+    const bPage = (await run(tool, { pattern: "needle", offset: aPage.next_offset }))
+      .structuredContent as typeof second;
+
+    expect([...aPage.matches, ...bPage.matches].map((row) => row.line)).toEqual([12, 13, 14]);
+    expect(aPage).toMatchObject({
+      next_offset: 2,
+      total_matches: 3,
+      output_byte_capped: true,
+      lines_truncated: 0,
+    });
+    expect(bPage).toMatchObject({
+      next_offset: null,
+      total_matches: 3,
+      output_byte_capped: false,
+      lines_truncated: 1,
+    });
+    expect(a.content).toEqual([{ type: "text", text: first.text }]);
+    expect(a.details?.matches).toEqual(candidates);
+  });
+
+  test("grep slices a capped page only for a valid rendered count, including zero", () => {
+    for (const rendered_matches of [undefined, -1, 0.5, 2, "0", Number.NaN]) {
+      expect(
+        grepStructuredContent({ ...grepReply, output_byte_capped: true, rendered_matches }).matches,
+      ).toEqual([fullMatch]);
+    }
+    expect(
+      grepStructuredContent({ ...grepReply, output_byte_capped: false, rendered_matches: 0 })
+        .matches,
+    ).toEqual([fullMatch]);
+    expect(
+      grepStructuredContent({ ...grepReply, output_byte_capped: true, rendered_matches: 0 })
+        .matches,
+    ).toEqual([]);
+  });
+
+  test("the registered grep schema declares the numeric lines_truncated count", () => {
+    const { tools } = hoisted(() => grepReply, { grep: true });
+    const tool = tools.get("grep") as MockToolDef & {
+      outputSchema?: { properties: Record<string, unknown> };
+    };
+    expect(tool.outputSchema?.properties.lines_truncated).toMatchObject({ type: "number" });
+  });
+
+  test("grep distinguishes an empty file scope from searching files with no hits", async () => {
+    const { tools } = hoisted(
+      (_command, params) => ({
+        ...grepReply,
+        matches: [],
+        total_matches: 0,
+        rendered_matches: 0,
+        no_files_matched_scope: (params.arguments as Record<string, unknown>).include === "*.zzz",
+      }),
+      { grep: true },
+    );
+    const tool = tools.get("grep")!;
+    markNested();
+    const noHits = await run(tool, { pattern: "absent", include: "*.txt" });
+    const noFiles = await run(tool, { pattern: "absent", include: "*.zzz" });
+    expect(noHits.structuredContent).toMatchObject({
+      matches: [],
+      complete: true,
+      no_files_matched_scope: false,
+    });
+    expect(noFiles.structuredContent).toMatchObject({
+      matches: [],
+      complete: true,
+      no_files_matched_scope: true,
+    });
+  });
+
+  test("grep exposes counted-only files without adding their lines to matches", async () => {
+    const log = { file: "group/build.log", lines: 12, kind: "log or command output" };
+    const { tools } = hoisted(
+      () => ({
+        ...grepReply,
+        total_matches: 13,
+        files_with_matches: 2,
+        counted_matches: 12,
+        counted_files: [{ ...log, internal: true }],
+      }),
+      { grep: true },
+    );
+    markNested();
+    const result = await run(tools.get("grep")!, { pattern: "needle" });
+    expect(result.structuredContent).toMatchObject({
+      matches: [fullMatch],
+      total_matches: 13,
+      files_with_matches: 2,
+      counted_matches: 12,
+    });
+    expect((result.structuredContent as Record<string, unknown>).counted_files).toEqual([log]);
+  });
+
+  test("grep passes through the optional match window and keeps the original prefix and column", async () => {
+    const row = {
+      ...fullMatch,
+      column: 701,
+      line_text: `${"a".repeat(500)}… [line truncated]`,
+      line_truncated: true,
+      line_window: `…${"a".repeat(493)}needle`,
+    };
+    const { tools } = hoisted(() => ({ ...grepReply, matches: [row], lines_truncated: 1 }), {
+      grep: true,
+    });
+    markNested();
+    const result = await run(tools.get("grep")!, { pattern: "needle" });
+    expect(result.structuredContent).toMatchObject({ lines_truncated: 1 });
+    expect((result.structuredContent as Record<string, unknown>).matches).toEqual([row]);
   });
 
   test("aft_search exposes its ranked rows; the model text is unchanged", async () => {
