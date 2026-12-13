@@ -136,6 +136,7 @@ struct BashTranslatedSettings {
     pty: bool,
     wait: bool,
     block_to_completion: bool,
+    structured_output: bool,
     timeout: Option<u64>,
 }
 
@@ -148,6 +149,7 @@ enum BashSpawnControl {
         storage_dir: PathBuf,
         deadline: Instant,
         block_to_completion: bool,
+        structured_output: bool,
         /// Held-call diagnostics retain the requested blocking mode even if
         /// a deadline returns a still-running task to the caller.
         blocking_intent: bool,
@@ -573,6 +575,7 @@ mod frame_loop_lock_tests {
                 Some(_dir.path().into()),
                 _dir.path().into(),
                 Instant::now(),
+                false,
                 false,
                 None,
                 1,
@@ -1353,6 +1356,10 @@ fn bash_settings_from_translated(args: &serde_json::Map<String, Value>) -> BashT
         wait: args.get("wait").and_then(Value::as_bool).unwrap_or(false),
         block_to_completion: args
             .get("block_to_completion")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        structured_output: args
+            .get("structured_output")
             .and_then(Value::as_bool)
             .unwrap_or(false),
         timeout: args.get("timeout").and_then(Value::as_u64),
@@ -2888,6 +2895,7 @@ fn submit_admitted_bash(
                             // A capped blocking wait detaches at its deadline.
                             block_to_completion: (settings.block_to_completion || settings.wait)
                                 && worker_cap_ms.is_none(),
+                            structured_output: settings.structured_output,
                             blocking_intent: settings.block_to_completion || settings.wait,
                             timeout: settings.timeout,
                             wait_window_ms,
@@ -3324,6 +3332,7 @@ fn submit_admitted_bash(
                 storage_dir,
                 deadline,
                 block_to_completion,
+                structured_output,
                 blocking_intent,
                 timeout,
                 wait_window_ms,
@@ -3377,6 +3386,7 @@ fn submit_admitted_bash(
                     storage_dir,
                     deadline,
                     block_to_completion,
+                    structured_output,
                     timeout,
                     wait_window_ms,
                     detach_on_user_message,
@@ -3822,6 +3832,7 @@ async fn run_deferred_bash_wait(
     storage_dir: PathBuf,
     deadline: Instant,
     block_to_completion: bool,
+    structured_output: bool,
     timeout: Option<u64>,
     wait_window_ms: u64,
     detach_on_user_message: bool,
@@ -4261,9 +4272,17 @@ async fn run_deferred_bash_wait(
                                 reply_budget.now(),
                                 &request_id_for_poll,
                             ) {
-                                crate::commands::bash_orchestrate::BashStep::Done(response) => {
+                                crate::commands::bash_orchestrate::BashStep::Done(mut response) => {
                                     if claim_for_poll.answered_elsewhere() {
                                         return abandon_bash_poll(request_id_for_poll, &mut poll_control_tx);
+                                    }
+                                    if structured_output && response.success {
+                                        crate::commands::bash_orchestrate::attach_structured_output(
+                                            ctx,
+                                            &mut response,
+                                            &task_id_for_poll,
+                                            &session_for_poll,
+                                        );
                                     }
                                     if detach_on_user_message {
                                         ctx.bash_background().end_wait_mode_session(

@@ -1570,6 +1570,12 @@ fn translate_bash(args: Value, project_root: &Path) -> Result<Translated, Transl
         "block_to_completion".to_string(),
         Value::Bool(block_to_completion),
     );
+    if let Some(structured_output) = map_in.get("structured_output") {
+        out.insert(
+            "structured_output".to_string(),
+            Value::Bool(coerce_boolean(structured_output)),
+        );
+    }
 
     if let Some(permissions_granted) = map_in.get("permissions_granted") {
         out.insert(
