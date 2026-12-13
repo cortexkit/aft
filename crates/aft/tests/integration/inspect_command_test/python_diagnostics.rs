@@ -46,6 +46,21 @@ fn scoped_pyright_pulled_internal_error_is_an_uncovered_file() {
     assert!(log.contains(r#"locale={"locale":"en"}"#), "{log}");
 }
 
+#[test]
+fn unscoped_inspect_names_the_file_after_a_pyright_crash() {
+    let (_dir, ctx) = python_progress_fixture(Some("finish"));
+    ctx.lsp()
+        .set_extra_env("AFT_FAKE_LSP_PYRIGHT_DIAGNOSTIC", "internal-error");
+    let scoped = scoped_diagnostics_inspect(&ctx, "warm-pyright-crash", "broken.py");
+    assert_pyright_file_unchecked(&scoped);
+
+    let project = inspect_tool_call(
+        &ctx,
+        json!({"id":"project-pyright-crash", "command":"inspect", "sections":["diagnostics"]}),
+    );
+    assert_pyright_file_unchecked(&project);
+}
+
 fn assert_pyright_file_unchecked(response: &Value) {
     assert_eq!(response["inspect_terminal"], "partial", "{response:#}");
     assert!(
