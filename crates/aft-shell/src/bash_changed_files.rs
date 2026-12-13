@@ -274,6 +274,9 @@ pub struct Capture {
     /// deadline behaviour set an explicit call deadline instead.
     #[cfg(test)]
     render_time_for_test: Duration,
+    /// Bounds the native ordering test without testing production latency.
+    #[cfg(test)]
+    flush_time_for_test: Duration,
 }
 #[derive(Debug)]
 struct GitStart {
@@ -485,6 +488,8 @@ impl Capture {
             diff_delay_for_test: Duration::ZERO,
             #[cfg(test)]
             render_time_for_test: MAX_RENDER_TIME,
+            #[cfg(test)]
+            flush_time_for_test: crate::watcher_backend::flush::BASH_FLUSH_LIMIT,
         })
     }
     #[doc(hidden)]
@@ -517,7 +522,10 @@ impl Capture {
             let cap_to_reply =
                 |deadline| reply_deadline.map_or(deadline, |call| call.min(deadline));
             let deadline = cap_to_reply(started + render_time);
+            #[cfg(not(test))]
             let flush_limit = crate::watcher_backend::flush::BASH_FLUSH_LIMIT;
+            #[cfg(test)]
+            let flush_limit = self.flush_time_for_test;
             let flush_deadline = deadline.min(started + flush_limit);
             #[cfg(all(unix, feature = "test-hooks"))]
             let flush_deadline = if self.extend_marker_wait_for_test {

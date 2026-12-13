@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "The three-deep stacked-train test keeps its one-shot final assertion and now prints the landings record, expected shas, default ref, run count, reruns file size and train refs on failure. No search ranking or runtime changes."
+}

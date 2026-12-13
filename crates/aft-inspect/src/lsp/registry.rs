@@ -250,6 +250,18 @@ pub enum ServerKind {
 }
 
 impl ServerKind {
+    pub(super) fn pyright_diagnostic_source(&self) -> Option<&'static str> {
+        match self {
+            Self::Python => Some("Pyright"),
+            Self::Custom(id) if id.as_ref() == "basedpyright" => Some("basedpyright"),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_project_bounded(&self) -> bool {
+        matches!(self, Self::Rust | Self::Python | Self::Ty)
+    }
+
     pub fn id_str(&self) -> &str {
         match self {
             Self::TypeScript(_) => "typescript",
@@ -419,10 +431,7 @@ impl ServerDef {
             }
         }
 
-        let bounded_to_project = matches!(
-            self.kind,
-            ServerKind::Rust | ServerKind::Python | ServerKind::Ty | ServerKind::SlangServer
-        );
+        let bounded_to_project = self.kind.is_project_bounded();
         let nearest =
             match self.nearest_marker_root(file_path, project_root, bounded_to_project, mode) {
                 Some(nearest) => nearest,
@@ -981,6 +990,25 @@ pub(crate) fn language_id_for_extension(ext: &str) -> &'static str {
         "dockerfile" => "dockerfile",
         _ => "plaintext",
     }
+}
+
+/// Extensions for which every enabled server's root policy rejects files
+/// outside the project. Return the first matching kind for diagnostic labels.
+/// This checks only policy, without probing for markers, SDKs or binaries.
+#[doc(hidden)]
+pub fn project_bounded_server_extensions(config: &Config) -> HashMap<String, ServerKind> {
+    let resolver = WalkServerResolver::new(config, RootPathMode::Resolve);
+    resolver
+        .extensions
+        .into_iter()
+        .filter_map(|(extension, indices)| {
+            let first = *indices.first()?;
+            indices
+                .iter()
+                .all(|&index| resolver.servers[index].kind.is_project_bounded())
+                .then(|| (extension, resolver.servers[first].kind.clone()))
+        })
+        .collect()
 }
 
 pub(crate) fn servers_for_file_with_mode(
@@ -1985,12 +2013,13 @@ fn strings(values: &[&str]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     use super::{
-        biome_includes, builtin_servers, is_config_file_path, resolve_lsp_binary, servers_for_file,
-        ServerDef, ServerKind, BIOME_PARSES,
+        biome_includes, builtin_servers, is_config_file_path, project_bounded_server_extensions,
+        resolve_lsp_binary, servers_for_file, ServerDef, ServerKind, BIOME_PARSES,
     };
     use crate::config::{Config, UserServerDef};
 
@@ -2986,6 +3015,40 @@ mod tests {
     }
 
     #[test]
+    fn project_bounded_extensions_respect_checker_configuration() {
+        let defaults = project_bounded_server_extensions(&Config::default());
+        assert_eq!(
+            defaults,
+            HashMap::from([
+                ("rs".into(), ServerKind::Rust),
+                ("py".into(), ServerKind::Python),
+                ("pyi".into(), ServerKind::Python),
+            ])
+        );
+
+        let config = Config {
+            disabled_lsp: ["python".into()].into_iter().collect(),
+            experimental_lsp_ty: true,
+            lsp_servers: vec![UserServerDef {
+                id: "custom-rust".into(),
+                extensions: vec!["RS".into()],
+                binary: "custom-rust".into(),
+                root_markers: vec!["Cargo.toml".into()],
+                ..UserServerDef::default()
+            }],
+            ..Config::default()
+        };
+        let policies = project_bounded_server_extensions(&config);
+        assert_eq!(
+            policies,
+            HashMap::from([
+                ("py".into(), ServerKind::Ty),
+                ("pyi".into(), ServerKind::Ty),
+            ])
+        );
+    }
+
+    #[test]
     fn test_pattern_a_servers_register_for_their_extensions() {
         let cases: &[(&str, ServerKind)] = &[
             ("/tmp/a.clj", ServerKind::Clojure),
@@ -3056,6 +3119,37 @@ mod tests {
         assert_eq!(server.workspace_root_for_file(&file), root(&design));
         write_file(&nested.join(".slang/server.json"), "{}");
         assert_eq!(server.workspace_root_for_file(&file), root(&nested));
+    }
+
+    #[test]
+    fn slang_server_resolves_a_workspace_outside_the_session_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("session");
+        let external = dir.path().join("external");
+        let file = external.join("design/rtl/top.sv");
+        write_file(&project.join(".slang/server.json"), "{}");
+        write_file(&external.join(".git"), "gitdir: ../worktree-git-dir\n");
+        write_file(&file, "module top; endmodule\n");
+        let config = Config {
+            project_root: Some(project.clone()),
+            ..Config::default()
+        };
+        let server = servers_for_file(&file, &config).remove(0);
+        let expected = |path: &Path| Some(crate::path_identity::canonicalize_normalized(path));
+        assert_eq!(
+            server.workspace_root_for_file_with_project_root(&file, Some(&project)),
+            expected(&external)
+        );
+        let design = external.join("design");
+        write_file(&design.join(".slang/server.json"), "{}");
+        assert_eq!(
+            server.workspace_root_for_file_with_project_root(&file, Some(&project)),
+            expected(&design)
+        );
+        let bounded = project_bounded_server_extensions(&config);
+        for extension in ["sv", "svh", "v", "vh"] {
+            assert!(!bounded.contains_key(extension), "{extension}");
+        }
     }
 
     #[test]

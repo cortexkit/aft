@@ -243,7 +243,11 @@ pub(super) async fn run() {
             )
             .await
             .unwrap();
-        while !fixture.join("runner-outcomes.json").exists() {
+        while serde_json::from_slice::<serde_json::Value>(
+            &std::fs::read(fixture.join("runner-outcomes.json")).unwrap_or_default(),
+        )
+        .is_err()
+        {
             assert!(tokio::time::Instant::now() < deadline);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -298,14 +302,11 @@ pub(super) async fn run() {
             scope("notice-allowed"),
         )
         .await;
-        std::fs::write(
-            fixture.join("runner-outcomes.json"),
-            serde_json::to_vec(
-                &json!({"denied":denied,"denied_again":denied_again,"allowed":accepted}),
-            )
-            .unwrap(),
+        let bytes = serde_json::to_vec(
+            &json!({"denied":denied,"denied_again":denied_again,"allowed":accepted}),
         )
         .unwrap();
+        super::publish_json_atomic(&fixture, "runner-outcomes.json", &bytes);
     }
     serving.await.unwrap().unwrap();
 }
@@ -372,12 +373,9 @@ async fn run_aliases(
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    std::fs::write(
-        fixture.join("runner-outcomes.json"),
-        serde_json::to_vec(
-            &json!({"broca":true,"thalamus":true,"concrete":true,"waited_for_harness":true}),
-        )
-        .unwrap(),
+    let bytes = serde_json::to_vec(
+        &json!({"broca":true,"thalamus":true,"concrete":true,"waited_for_harness":true}),
     )
     .unwrap();
+    super::publish_json_atomic(fixture, "runner-outcomes.json", &bytes);
 }

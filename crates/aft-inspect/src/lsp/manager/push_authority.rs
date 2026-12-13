@@ -115,7 +115,7 @@ impl LspManager {
         file: &Path,
         published: lsp_types::PublishDiagnosticsParams,
         order: Option<u64>,
-    ) -> Option<Vec<StoredDiagnostic>> {
+    ) -> Option<(Vec<StoredDiagnostic>, bool)> {
         let older_receipt = self
             .documents
             .get(key)
@@ -131,7 +131,12 @@ impl LspManager {
             return None;
         }
         let versionless = published.version.is_none();
-        let rows = from_lsp_diagnostics(file.to_path_buf(), published.diagnostics, &key.kind);
+        let check_failed = has_pyright_checker_failure(&key.kind, &published.diagnostics);
+        let rows = if check_failed {
+            Vec::new()
+        } else {
+            from_lsp_diagnostics(file.to_path_buf(), published.diagnostics, &key.kind)
+        };
         self.record_compiler_push(key, file, &rows, order);
         if versionless
             && self
@@ -141,7 +146,49 @@ impl LspManager {
         {
             return None;
         }
-        Some(rows)
+        Some((rows, check_failed))
+    }
+
+    pub(crate) fn failed_diagnostic_producer(
+        &self,
+        file: &Path,
+        accepts: impl Fn(&ServerKey) -> bool,
+    ) -> Option<ServerKey> {
+        let file = normalize_lookup_path(file);
+        self.diagnostics
+            .entries_for_file(&file)
+            .into_iter()
+            .find_map(|(key, entry)| (entry.check_failed && accepts(key)).then(|| key.clone()))
+    }
+
+    /// True when this publish is the late reply to a scoped inspect's
+    /// `didClose` for a document AFT has since reopened (see
+    /// `late_close_replies`), and must not be stored. A versioned publish
+    /// describes the reopened document, so the reply is no longer expected:
+    /// the server sends it before anything about the reopened document. The
+    /// first unversioned publish is taken as the reply; only an empty one is
+    /// ignored, because a non-empty one is real news about the file, as it is
+    /// for a closed document.
+    pub(super) fn is_late_close_reply(
+        &mut self,
+        key: &ServerKey,
+        file: &Path,
+        versioned: bool,
+        diagnostics_empty: bool,
+    ) -> bool {
+        if self.late_close_replies.is_empty()
+            || self
+                .late_close_replies
+                .remove(&(key.clone(), file.to_path_buf()))
+                .is_none()
+        {
+            return false;
+        }
+        if versioned {
+            return false;
+        }
+        self.close_answering_servers.insert(key.clone());
+        diagnostics_empty
     }
 
     pub(super) fn note_accepted_push_receipt(

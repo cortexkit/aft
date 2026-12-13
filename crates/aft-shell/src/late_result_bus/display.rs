@@ -8,6 +8,7 @@ use std::sync::{
     Arc, LazyLock,
 };
 use std::time::Duration;
+use tokio::sync::Notify;
 
 use super::{DisplayPublish, Hooks};
 
@@ -41,6 +42,12 @@ struct ReaderCache {
     notice_capable: bool,
 }
 
+#[doc(hidden)]
+pub struct DisplayReader {
+    pub module_id: String,
+    pub notice_capable: bool,
+}
+
 impl ReaderCache {
     fn invalidate(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
@@ -64,6 +71,26 @@ impl ReaderCache {
             });
         }
     }
+
+    fn for_read(
+        &mut self,
+        refresh: &Notify,
+    ) -> Result<Option<DisplayReader>, subc_protocol::ErrorBody> {
+        match &self.module {
+            None => Err(cortexkit_role_tool_display::not_ready()),
+            Some(None) => {
+                // A new display instance can read before its catalog update arrives.
+                // Invalidate once so concurrent reads share the same refresh.
+                self.invalidate();
+                refresh.notify_one();
+                Ok(None)
+            }
+            Some(Some(module_id)) => Ok(Some(DisplayReader {
+                module_id: module_id.clone(),
+                notice_capable: self.notice_capable,
+            })),
+        }
+    }
 }
 
 pub(super) fn notice_reader() -> Result<Option<String>, subc_protocol::ErrorBody> {
@@ -76,6 +103,7 @@ pub(super) fn notice_reader() -> Result<Option<String>, subc_protocol::ErrorBody
 }
 
 static READER: LazyLock<parking_lot::Mutex<ReaderCache>> = LazyLock::new(Default::default);
+static REFRESH_READER: Notify = Notify::const_new();
 
 pub(super) fn invalidate_reader() {
     READER.lock().invalidate();
@@ -91,6 +119,17 @@ pub(super) fn reader() -> Result<Option<String>, subc_protocol::ErrorBody> {
         .module
         .clone()
         .ok_or_else(cortexkit_role_tool_display::not_ready)
+}
+
+pub(super) fn reader_for_read() -> Result<Option<DisplayReader>, subc_protocol::ErrorBody> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(reader) = TEST_READER.with(|reader| reader.borrow().clone()) {
+        return Ok(reader.map(|module_id| DisplayReader {
+            module_id,
+            notice_capable: false,
+        }));
+    }
+    READER.lock().for_read(&REFRESH_READER)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -143,6 +182,7 @@ pub(super) async fn watch_reader(
                                     Ok(Some(_)) => break true,
                                     _ => break false,
                                 },
+                                _ = REFRESH_READER.notified() => break true,
                                 _ = tokio::time::sleep(Duration::from_secs(5 * 60)) => break true,
                             }
                         };
@@ -257,6 +297,7 @@ fn completed(hooks: &Hooks, id: &str, result: Result<(), &'static str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
 
     #[test]
     fn catalog_state_gates_display_reader_and_notice_capability() {
@@ -318,6 +359,21 @@ mod tests {
     }
 
     #[test]
+    fn display_read_requests_one_refresh_for_a_listed_catalog_without_a_reader() {
+        let refresh = Notify::new();
+        let mut cache = ReaderCache::default();
+        cache.update(0, &[]);
+        assert!(cache.for_read(&refresh).unwrap().is_none());
+        assert_eq!(refresh.notified().now_or_never(), Some(()));
+
+        assert!(matches!(
+            cache.for_read(&refresh),
+            Err(error) if error == cortexkit_role_tool_display::not_ready()
+        ));
+        assert_eq!(refresh.notified().now_or_never(), None);
+    }
+
+    #[test]
     fn notice_records_require_the_discovered_display_server_to_declare_its_token() {
         use cortexkit_role_tool_display::{
             NOTICE_RECORD_DISPLAY_CAPABILITY, TOOL_DISPLAY_CAPABILITY,
@@ -338,7 +394,11 @@ mod tests {
             ],
         );
         assert_eq!(cache.module, Some(Some("display".into())));
-        assert!(!cache.notice_capable);
+        let refresh = Notify::new();
+        let reader = cache.for_read(&refresh).unwrap().unwrap();
+        assert_eq!(reader.module_id, "display");
+        assert!(!reader.notice_capable);
+        assert_eq!(refresh.notified().now_or_never(), None);
         cache.update(
             0,
             &[module(
@@ -346,7 +406,7 @@ mod tests {
                 &[TOOL_DISPLAY_CAPABILITY, NOTICE_RECORD_DISPLAY_CAPABILITY],
             )],
         );
-        assert!(cache.notice_capable);
+        assert!(cache.for_read(&refresh).unwrap().unwrap().notice_capable);
         cache.invalidate();
         assert!(!cache.notice_capable);
     }
