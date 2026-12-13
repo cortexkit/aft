@@ -106,13 +106,7 @@ import { recordSessionCwd, resolveSessionId } from "./tools/_shared.js";
 import type { PluginContext } from "./types.js";
 import { registerWorkflowHints } from "./workflow-hints.js";
 
-type BashLongRunningPayload = {
-  session_id: string;
-  task_id: string;
-  command: string;
-  elapsed_ms: number;
-  mode?: "pipes" | "pty" | string;
-};
+type BashLongRunningPayload = import("./bg-notifications.js").BgLongRunningReminder;
 
 type BashPatternMatchPayload = {
   batch?: import("@cortexkit/aft-bridge").BashWatchLineBatch;
