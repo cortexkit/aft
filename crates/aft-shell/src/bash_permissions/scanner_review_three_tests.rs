@@ -402,6 +402,21 @@ fn common_writers_report_the_files_they_write() {
     assert_rows(&inside, &scan, reads_inside);
 }
 
+#[test]
+fn sqlite_uris_with_unmodeled_paths_require_exact_approval() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    for line in [
+        "sqlite3 'file:%2Fusr%2Ftest.db' .tables",
+        "sqlite3 'file:db?vfs=testvfs' .tables",
+        "sqlite3 'file:db?modeof=other.db' .tables",
+        "sqlite3 -readonly 'file:db?vfs=testvfs' .tables",
+    ] {
+        let asks = scan(line);
+        assert!(unreadable(&asks), "{line}: {asks:?}");
+    }
+}
+
 /// The line reads `/usr/x` and writes nothing outside.
 fn reads_usr_x_only(asks: &[PermissionAsk]) -> bool {
     targets(asks).any(|target| target.path == Path::new("/usr/x"))
