@@ -1,7 +1,13 @@
 {
-  "slice_class": "non_ranking",
+  "slice_class": "engine_unwired",
   "targeted_mechanism": "none",
   "kind": "harness",
-  "fixtures": ["harness-goldens"],
-  "note": "Hashline move syntax, approval, and edit tool text do not change the search schema or behavior."
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs",
+    "crates/aft-tools/src/lib.rs"
+  ],
+  "slices": [
+    "hashline-mv-quoted-destination-and-occupied-move-refusal"
+  ],
+  "note": "The ranking fence hit is crates/aft-tools/src/lib.rs, where only the cfg on the pinned_dir re-export narrows to tests because move_file's case-rename helper moved into aft-edit. Hashline MV accepts a quoted destination (issue #1890) and MV/apply_patch moves refuse an occupied destination (issue #1898). No search code, query routing or ranking rule changes; ranked rows must remain byte-identical to the committed reference."
 }
