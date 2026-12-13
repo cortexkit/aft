@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use crate::access_policy::{
@@ -109,6 +110,15 @@ fn still_resolves_to(path: &Path, resolved: &Path) -> bool {
 }
 
 const PROJECT_CONTROL_CODE: &str = "access_project_control";
+
+fn shell_policy_path(path: &Path) -> Cow<'_, Path> {
+    // Keep the scanner's spelling for permission messages, but compare with
+    // saved grants and denied paths in their Windows policy spelling.
+    #[cfg(windows)]
+    return Cow::Owned(crate::windows_path::normalize_windows_path(path));
+    #[cfg(not(windows))]
+    Cow::Borrowed(path)
+}
 
 impl super::AppContext {
     /// A preview for plugin prechecks, not a grant or an authorization to run
@@ -227,8 +237,11 @@ impl super::AppContext {
                 .filter(|ask| ask.kind == ExternalDirectory)
                 .flat_map(|ask| &ask.targets)
             {
-                if policy.decide_capability(target.operation, target.kind, &target.path)
-                    != AccessDecision::Allow
+                if policy.decide_capability(
+                    target.operation,
+                    target.kind,
+                    &shell_policy_path(&target.path),
+                ) != AccessDecision::Allow
                 {
                     return Err(super::path_error_response(req_id, &target.path, root));
                 }
@@ -245,8 +258,11 @@ impl super::AppContext {
                     return true;
                 }
                 ask.targets.retain(|target| {
-                    policy.decide_resolved(target.operation, &target.path, false)
-                        != AccessDecision::Allow
+                    policy.decide_resolved(
+                        target.operation,
+                        &shell_policy_path(&target.path),
+                        false,
+                    ) != AccessDecision::Allow
                 });
                 !ask.targets.is_empty()
             });

@@ -466,6 +466,12 @@ fn outside_project_distinguishes_powershell_reads_and_writes() {
         },
     )
     .unwrap();
+    #[cfg(windows)]
+    {
+        let saved = access_grants::list(&db, &key).unwrap();
+        assert_eq!(saved[0].path, crate::policy_path::policy_path(&target));
+        assert_ne!(saved[0].path, target, "Windows grant keys are not verbatim");
+    }
     f.ctx.set_db(Arc::new(Mutex::new(db)));
     let _scope = access_policy::scope_guard(Some(key));
 
@@ -485,7 +491,7 @@ fn outside_project_distinguishes_powershell_reads_and_writes() {
             if setting == OutsideProject::Refuse && operation == AccessOperation::Write {
                 assert_eq!(result.unwrap_err().data["code"], "path_outside_root");
             } else {
-                result.unwrap();
+                result.unwrap_or_else(|error| panic!("{command} under {setting:?}: {error:?}"));
                 let [ask] = asks.as_slice() else {
                     panic!("expected only a command ask for {command} under {setting:?}: {asks:?}");
                 };
@@ -495,6 +501,16 @@ fn outside_project_distinguishes_powershell_reads_and_writes() {
             }
         }
     }
+
+    f.ctx
+        .update_config(|config| config.sandbox.read_deny.push(f.target.clone()));
+    let mut asks = aft_shell::test_bridge::scan_as_powershell("Get-Content ../outside.txt", &root);
+    f.ctx
+        .filter_bash_outside_asks("outside", &mut asks, true)
+        .unwrap();
+    assert!(asks
+        .iter()
+        .any(|ask| ask.kind == PermissionKind::ExternalDirectory));
 }
 
 #[test]
