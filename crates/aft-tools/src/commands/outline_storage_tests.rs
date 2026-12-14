@@ -422,9 +422,9 @@ pub fn separator() -> char {
             assert_eq!(work_counters::tree_parses(), before, "{source} was parsed");
             assert_eq!(warm, parsed, "{source}");
 
-            let before = work_counters::cached_parser_parses();
+            let before = work_counters::tree_parses();
             let answer = outline(&ctx, &path);
-            let after = work_counters::cached_parser_parses();
+            let after = work_counters::tree_parses();
             assert_eq!(
                 after,
                 before + 1,
@@ -432,7 +432,7 @@ pub fn separator() -> char {
             );
             let repeated = outline(&ctx, &path);
             assert_eq!(
-                work_counters::cached_parser_parses(),
+                work_counters::tree_parses(),
                 after,
                 "{source}: warm outline parsed again"
             );
