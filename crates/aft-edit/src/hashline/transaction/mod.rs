@@ -1357,6 +1357,102 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn hashline_edit_keeps_backslash_and_directory_result_paths_distinct() {
+        use crate::hashline::integration::{
+            display_files_from_envelope, hashline_preflight, render_mutation_response,
+            MutationRenderInput, TransportKind,
+        };
+        use crate::hashline::syntax::{parse_hashline_patch, resolve_patch_sections};
+
+        for absolute in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let original = b"one\ntwo\nthree\n";
+            let names = [r"u\e.txt", "u/e.txt"];
+            let mut snapshots = SnapshotStore::new();
+            let mut patch = String::new();
+            let mut baselines = Vec::new();
+
+            for (name, replacement) in names.into_iter().zip(["first", "second"]) {
+                let path = root.join(name);
+                write_file(&path, original);
+                let requested = if absolute {
+                    path.to_str().unwrap()
+                } else {
+                    name
+                };
+                let publication = capture_taggable_read(
+                    &mut snapshots,
+                    &path,
+                    requested,
+                    ReadSelection::WholeFile,
+                )
+                .unwrap();
+                let ReadPublication::Tagged { snapshot, .. } = publication else {
+                    panic!("fixture read must publish a tagged snapshot");
+                };
+                patch.push_str(&format!(
+                    "[{requested}#{}]\nPUT 1:\n+{replacement}\n",
+                    snapshot.tag
+                ));
+                baselines.push((requested.to_owned(), original.to_vec()));
+            }
+
+            let preflight = hashline_preflight(&patch, Some(&root)).unwrap();
+            assert_eq!(preflight.affected_rel_paths, names);
+
+            let patch = parse_hashline_patch(&patch).unwrap();
+            let resolved =
+                resolve_patch_sections(&mut snapshots, &patch, |path| Ok(root.join(path))).unwrap();
+            let baseline = Baseline::from_bytes(original.to_vec());
+            let sections = resolved
+                .iter()
+                .map(|section| {
+                    let parsed = &patch.sections[section.section_index];
+                    section_put(
+                        &section.canonical_path,
+                        &parsed.header.requested_path,
+                        &baseline,
+                        &section.snapshot,
+                        &parsed.operations,
+                        &section.operations,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let mut backups = backup_store(&root.join("backups"));
+            let mut registers = RegisterStore::new();
+            let plan = plan_transaction(&sections, &registers, true).unwrap();
+            let envelope = execute_transaction(
+                plan,
+                &mut ctx(&mut backups, &mut snapshots, &mut registers, true, None),
+            );
+            assert!(envelope.complete, "{envelope:?}");
+            assert_eq!(
+                fs::read(root.join(names[0])).unwrap(),
+                b"first\ntwo\nthree\n"
+            );
+            assert_eq!(
+                fs::read(root.join(names[1])).unwrap(),
+                b"second\ntwo\nthree\n"
+            );
+
+            let display = display_files_from_envelope(&envelope, &baselines);
+            let payload = render_mutation_response(MutationRenderInput {
+                envelope: &envelope,
+                display_files: &display,
+                project_root: Some(&root),
+                transport: TransportKind::Pi,
+            });
+            let files = payload["metadata"]["files"].as_array().unwrap();
+            assert_eq!(files.len(), names.len());
+            for (file, name) in files.iter().zip(names) {
+                assert_eq!(file["relativePath"], name);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn hashline_edit_preserves_existing_unix_file_modes() {
         use std::os::unix::fs::PermissionsExt;
 
