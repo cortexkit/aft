@@ -120,7 +120,7 @@ fn callgraph_building_reply_suggests_unresolved_alternatives() {
     let rendered = super::format_response_with_context("callgraph", &response, &ctx);
     assert_eq!(
         rendered.lines().next(),
-        Some("callers: callgraph_building — Call graph is building in the background. Use zoom on the symbol or grep for its name; neither gives a resolved call graph.")
+        Some("callers: callgraph_building — The call graph for this folder is still being built. Retry in about a minute; meanwhile zoom on the symbol or grep for its name, which don't give resolved callers.")
     );
     assert!(!response.success);
     assert_eq!(
