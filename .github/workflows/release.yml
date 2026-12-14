@@ -1475,6 +1475,7 @@ jobs:
           cp artifacts/linux-arm64/aft release-assets/aft-linux-arm64
           for arch in arm64 x64; do
             cp "artifacts/win32-$arch/aft.exe" "release-assets/aft-win32-$arch.exe"
+            cp "artifacts/win32-$arch/aft-mxc-launch.exe" "release-assets/aft-mxc-launch-win32-$arch.exe"
           done
           chmod +x release-assets/aft-*
           # Split debug info (dSYM) for the darwin release binaries, so a

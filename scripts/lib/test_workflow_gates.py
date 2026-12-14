@@ -545,8 +545,8 @@ class InstallerReleaseAssetTests(unittest.TestCase):
         expected = subprocess.check_output([binary, "--version"], text=True).rstrip("\n")
         self.assertEqual(manifest["binaries"], {"ck-aft": {"reports": expected}})
 
-    @unittest.skipUnless(shutil.which("zip") and shutil.which("shasum"), "requires release host ZIP tools")
-    def test_release_workflow_packages_each_windows_launcher_beside_ck_aft(self) -> None:
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("zip", "shasum", "sha256sum")), "requires release host ZIP and checksum tools")
+    def test_release_workflow_publishes_each_windows_launcher_and_checksum(self) -> None:
         steps = workflow_gates.parse_workflow(str(self.root / ".github/workflows/release.yml"))["jobs"]["github-release"]["steps"]
         scripts = {step.get("name"): step.get("run") for step in steps}
         for target in self.TARGETS:
@@ -566,16 +566,21 @@ class InstallerReleaseAssetTests(unittest.TestCase):
         dsym.mkdir()
         (dsym / "aft-darwin-x64-dsym.zip").touch()
 
-        for step in ("Prepare release assets", "Package alpha distribution zips"):
+        for step in ("Prepare release assets", "Package alpha distribution zips", "Generate checksums"):
             result = subprocess.run(["bash", "-e", "-c", scripts[step]], cwd=self.workdir, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
 
+        checksums = set((self.output / "checksums.sha256").read_text().splitlines())
         for arch in ("x64", "arm64"):
             target = f"windows-{arch}"
             with self.subTest(target=target), zipfile.ZipFile(self.stage / f"ck-aft-{target}.zip") as archive:
                 self.assertCountEqual(archive.namelist(), ["ck-aft.exe", "aft-mxc-launch.exe"])
                 self.assertEqual(archive.read("ck-aft.exe"), f"{target} binary".encode())
-                self.assertEqual(archive.read("aft-mxc-launch.exe"), f"{target} launcher".encode())
+                launcher = f"{target} launcher".encode()
+                self.assertEqual(archive.read("aft-mxc-launch.exe"), launcher)
+                name = f"aft-mxc-launch-win32-{arch}.exe"
+                self.assertEqual((self.output / name).read_bytes(), launcher)
+                self.assertIn(f"{hashlib.sha256(launcher).hexdigest()}  {name}", checksums)
 
     def write_sidecar(self, path: Path) -> None:
         digest = hashlib.sha256(path.read_bytes()).hexdigest()

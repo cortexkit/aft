@@ -21,7 +21,7 @@ import {
 import { getAftBinaryCacheDir } from "./cache-paths.js";
 import { acquireDownloadLock, DOWNLOAD_LOCK_NAME } from "./download-lock.js";
 import { ensureBinary, readBinaryVersion } from "./downloader.js";
-import { PLATFORM_ARCH_MAP } from "./platform.js";
+import { MXC_LAUNCHER_NAME, PLATFORM_ARCH_MAP } from "./platform.js";
 import { probeBinaryVersionWithStamp } from "./version-probe.js";
 
 type EnsureBinary = typeof ensureBinary;
@@ -48,10 +48,9 @@ export { readBinaryVersion };
 
 /** Copies into the versioned cache that are still running, keyed by destination. */
 const cacheCopiesInFlight = new Map<string, Promise<string | null>>();
-const mxcLauncherName = "aft-mxc-launch.exe";
 
 function mxcLauncherBeside(binaryPath: string): string {
-  return join(dirname(binaryPath), mxcLauncherName);
+  return join(dirname(binaryPath), MXC_LAUNCHER_NAME);
 }
 
 function isTrustedVersionedBinary(binaryPath: string, version: string, needsLauncher = false) {
@@ -388,7 +387,7 @@ function npmPlatformPackage(ext: string): NpmPlatformPackage | null {
  *    by {@link findBinary} and by the bridge handshake, not here)
  * 1. The versioned cache, accepted only when identity sidecars still match
  *    the files (stat only). Windows npm entries are scoped by architecture
- *    and require the sandbox launcher; the legacy flat cache is a fallback.
+ *    and require `aft-mxc-launch.exe` beside `aft.exe` for the MXC sandbox.
  * 2. The npm platform package `@cortexkit/aft-<platform>`, whose version is
  *    read from its package.json. It is copied into the versioned cache in the
  *    background; until that copy is in place (and recorded), the package's
@@ -471,13 +470,6 @@ function findTrustedBinarySync(
     }
   }
 
-  // The GitHub download of aft.exe and older npm installs use the flat cache.
-  if (ext && pluginVersion) {
-    const cached = versionedBinaryPath(pluginVersion, env, ext);
-    if (isTrustedCachedBinary(cached, pluginVersion)) {
-      return { path: cached, source: "versioned cache" };
-    }
-  }
   return null;
 }
 
@@ -497,7 +489,10 @@ async function findProbedBinary(
   // 1. An unvouched versioned-cache entry. Verified by running it off the
   // host thread; once confirmed, a sidecar is recorded in the background so
   // the next lookup is stat-only.
-  if (pluginVersion) {
+  // Windows cache entries must have identities for both executables. The
+  // bridge resolves its own release by default, so old flat entries for releases
+  // that shipped without a launcher are not needed to boot the new bridge offline.
+  if (pluginVersion && !ext) {
     const cached = versionedBinaryPath(pluginVersion, env, ext);
     if (existsSync(cached)) {
       const usable = await probeBinaryCandidateOffThread(cached, "Cached", pluginVersion, true);

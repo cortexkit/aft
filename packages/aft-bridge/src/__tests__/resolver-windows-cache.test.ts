@@ -7,6 +7,7 @@ import {
   promises as fsPromises,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   utimesSync,
@@ -48,7 +49,12 @@ function writeTrustedFixture(path: string, bytes: string, fixtureVersion = versi
 
 beforeEach(async () => {
   root = mkdtempSync(join(tmpdir(), "aft-windows-cache-test-"));
-  releaseEnv = await acquireEnv({ AFT_BINARY_PATH: undefined, AFT_CACHE_DIR: join(root, "cache") });
+  releaseEnv = await acquireEnv({
+    AFT_BINARY_PATH: undefined,
+    AFT_CACHE_DIR: join(root, "cache"),
+    PATH: "",
+    USERPROFILE: root,
+  });
   Object.defineProperty(process, "platform", { ...platform, value: "win32" });
   Object.defineProperty(process, "arch", { ...arch, value: "arm64" });
   const npmDir = join(root, "npm", "bin");
@@ -124,13 +130,69 @@ test("Windows npm package with no launcher resolves as-is instead of using an in
   expect(existsSync(cachedLauncher)).toBe(false);
 });
 
-test("Windows uses the trusted flat cache as a fallback without a matching npm package", async () => {
+test("Windows GitHub fallback verifies and caches the ARM64 binary and launcher together", async () => {
+  __setNpmPlatformPackageForTests(() => null);
   writeTrustedFixture(flatBinary, "legacy flat binary");
-  __setNpmPlatformPackageForTests(() => ({ binaryPath: npmBinary, version: "9.9.9" }));
-
-  expect(findBinarySync(version)).toBe(flatBinary);
-  await expect(findBinary(version)).resolves.toBe(flatBinary);
+  expect(findBinarySync(version)).toBeNull();
+  const assets = new Map([
+    ["aft-win32-arm64.exe", "GitHub ARM binary"],
+    ["aft-mxc-launch-win32-arm64.exe", "GitHub ARM launcher"],
+  ]);
+  const checksums = [...assets]
+    .map(([name, bytes]) => `${createHash("sha256").update(bytes).digest("hex")}  ${name}\n`)
+    .join("");
+  const fetched: string[] = [];
+  const fetchMock = spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+    const name = String(url).split(`/releases/download/v${version}/`)[1];
+    if (!name) return new Response(null, { status: 404 });
+    fetched.push(name);
+    const bytes = name === "checksums.sha256" ? checksums : assets.get(name);
+    return bytes ? new Response(bytes) : new Response(null, { status: 404 });
+  });
+  try {
+    await expect(findBinary(version)).resolves.toBe(cachedBinary);
+    expect(fetched.sort()).toEqual([...assets.keys(), "checksums.sha256"].sort());
+    expect(readFileSync(cachedBinary, "utf8")).toBe("GitHub ARM binary");
+    expect(readFileSync(cachedLauncher, "utf8")).toBe("GitHub ARM launcher");
+    for (const path of [cachedBinary, cachedLauncher]) {
+      expect(readBinaryIdentity(path)).toMatchObject({
+        version,
+        sha256: createHash("sha256").update(readFileSync(path)).digest("hex"),
+      });
+    }
+    expect(findBinarySync(version)).toBe(cachedBinary);
+  } finally {
+    fetchMock.mockRestore();
+  }
 });
+
+for (const failure of ["absent asset", "missing checksum", "wrong checksum"]) {
+  test(`Windows GitHub fallback does not publish an executable pair with a ${failure}`, async () => {
+    __setNpmPlatformPackageForTests(() => null);
+    const binary = "release ARM binary";
+    const sha256 = (bytes: string) => createHash("sha256").update(bytes).digest("hex");
+    const checksums =
+      `${sha256(binary)}  aft-win32-arm64.exe\n` +
+      (failure === "missing checksum"
+        ? ""
+        : `${sha256("expected launcher")}  aft-mxc-launch-win32-arm64.exe\n`);
+    const fetchMock = spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      if (String(url).endsWith("/checksums.sha256")) return new Response(checksums);
+      if (String(url).endsWith("/aft-win32-arm64.exe")) return new Response(binary);
+      if (String(url).endsWith("/aft-mxc-launch-win32-arm64.exe") && failure !== "absent asset") {
+        return new Response("wrong launcher");
+      }
+      return new Response(null, { status: 404 });
+    });
+    try {
+      await expect(findBinary(version)).rejects.toThrow("Could not find the `aft` binary");
+      expect(findBinarySync(version)).toBeNull();
+      expect(readdirSync(dirname(flatBinary))).toEqual([]);
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+}
 
 test("Windows cache pruning retains a recently used MXC pair but removes an unused older pair", async () => {
   const cacheDir = join(root, "cache", "bin");
@@ -148,7 +210,9 @@ test("Windows cache pruning retains a recently used MXC pair but removes an unus
   writeTrustedFixture(join(dirname(unusedBinary), launcherName), "unused x64 launcher", "1.0.0");
   utimesSync(unusedBinary, old, old);
   for (const newer of ["2.0.0", "3.0.0", "4.0.0"]) {
-    writeTrustedFixture(join(cacheDir, `v${newer}`, "aft.exe"), `binary ${newer}`, newer);
+    const archDir = join(cacheDir, `v${newer}`, "win32-arm64");
+    writeTrustedFixture(join(archDir, "aft.exe"), `binary ${newer}`, newer);
+    writeTrustedFixture(join(archDir, launcherName), `launcher ${newer}`, newer);
   }
 
   await findBinary("4.0.0");
