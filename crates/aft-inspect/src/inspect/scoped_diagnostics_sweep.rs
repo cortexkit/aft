@@ -19,7 +19,10 @@ use super::diagnostics_host::DiagnosticsHost;
 use crate::config::Config;
 use crate::lsp::client::RustCheckState;
 use crate::lsp::diagnostics::StoredDiagnostic;
-use crate::lsp::manager::PullFileOutcome;
+use crate::lsp::manager::{
+    wait_for_server_start, PullFileOutcome, RESTARTED_WHILE_PULLING_REASON,
+    START_IN_PROGRESS_REASON,
+};
 use crate::lsp::registry::{servers_for_file, ServerKind};
 use crate::lsp::roots::{RootPathMode, ServerKey};
 use crate::lsp::tsconfig_membership::TsconfigMembershipCache;
@@ -197,6 +200,66 @@ fn pull_unlocked(
     .then(|| lsp.server_file_diagnostics(key, file))
     .flatten();
     Ok((outcome, diagnostics))
+}
+
+/// The new server's answer for `file`: its diagnostics (`None` when the pull
+/// succeeded but stored no report), or why there is none.
+type Repull = Result<Option<Vec<StoredDiagnostic>>, String>;
+
+/// Restart the server `key` when its checker keeps reporting a crash on `file`
+/// (see `LspManager::restart_after_checker_crash`), then ask the new server.
+/// `None` when no restart was made, so the caller retries as usual.
+fn repull_after_checker_crash(
+    ctx: &dyn DiagnosticsHost,
+    config: &Config,
+    sweep: &mut ScopedSweep,
+    key: &ServerKey,
+    file: &Path,
+    deadline: Instant,
+) -> Option<Repull> {
+    if !ctx
+        .lsp_manager()
+        .lock()
+        .restart_after_checker_crash(key, file, config)
+    {
+        return None;
+    }
+    Some(repull_on_new_server(ctx, sweep, key, file, deadline))
+}
+
+/// Wait for the server that replaced `key` after a checker crash, open
+/// `file` in it (the new process has no open documents), and pull once.
+fn repull_on_new_server(
+    ctx: &dyn DiagnosticsHost,
+    sweep: &mut ScopedSweep,
+    key: &ServerKey,
+    file: &Path,
+    deadline: Instant,
+) -> Repull {
+    let manager = ctx.lsp_manager();
+    if !wait_for_server_start(|| manager.lock(), key, deadline) {
+        return Err(if manager.lock().server_is_starting(key) {
+            START_IN_PROGRESS_REASON.into()
+        } else {
+            NO_PUBLISH_REASON.into()
+        });
+    }
+    match manager
+        .lock()
+        .open_document_for_servers(file, std::slice::from_ref(key))
+    {
+        Ok(opened) if !opened.is_empty() => sweep.opened.push((file.to_path_buf(), opened)),
+        Ok(_) => {}
+        Err(err) => return Err(format!("could not open the file for analysis: {err}")),
+    }
+    match pull_unlocked(ctx, key, file, deadline) {
+        Ok((PullFileOutcome::Full { .. } | PullFileOutcome::Unchanged, diagnostics)) => {
+            Ok(diagnostics)
+        }
+        Ok((PullFileOutcome::RequestFailed { reason }, _)) => Err(reason),
+        Ok((other, _)) => Err(format!("{other:?}")),
+        Err(err) => Err(err.to_string()),
+    }
 }
 
 /// Ask the running `producers` to analyze the scoped `candidates` and wait,
@@ -757,6 +820,30 @@ pub(crate) fn sweep_scoped_files_in_pass(
     // pushes only compiler results. Those cannot settle a cancelled native
     // analysis request: retry it, or leave the file unknown if it fails again.
     for (file, key, epoch_before, first_failure) in retry_pulls {
+        // A pull that ended because a crash restart replaced its server, and a
+        // crash record that restarting the server can clear, are asked of the
+        // new server instead.
+        let in_budget = Instant::now() < deadline && !cancellation_requested();
+        let repulled = if first_failure == RESTARTED_WHILE_PULLING_REASON {
+            Some(if in_budget {
+                repull_on_new_server(ctx, &mut sweep, &key, &file, deadline)
+            } else {
+                Err(START_IN_PROGRESS_REASON.into())
+            })
+        } else if in_budget {
+            repull_after_checker_crash(ctx, config, &mut sweep, &key, &file, deadline)
+        } else {
+            None
+        };
+        if let Some(repulled) = repulled {
+            match repulled {
+                Ok(diagnostics) => pulled.extend(diagnostics.map(|rows| (file, key, rows))),
+                Err(reason) => {
+                    sweep.unanswered.insert(file, (key, reason));
+                }
+            }
+            continue;
+        }
         {
             let mut lsp = manager.lock();
             lsp.drain_events();

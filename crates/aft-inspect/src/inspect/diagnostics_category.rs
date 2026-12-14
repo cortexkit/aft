@@ -1509,19 +1509,19 @@ impl DiagnosticsCollection {
     fn record_unscoped_unverified_files(
         &mut self,
         project_root: &Path,
-        files: impl IntoIterator<Item = (ServerKey, PathBuf, bool)>,
+        files: impl IntoIterator<Item = (ServerKey, PathBuf, Option<&'static str>)>,
         sweep: Option<&ScopedSweep>,
         accepts: impl Fn(&ServerKey) -> bool,
     ) {
-        for (key, file, check_failed) in files {
+        for (key, file, crash) in files {
             if !accepts(&key) || !file.starts_with(project_root) {
                 continue;
             }
-            let reason = if check_failed {
+            let (reason, cause) = if let Some(crash) = crash {
                 // A failed check can replace a report collected earlier in the
                 // sweep. Neither that report nor an idle server covers the file.
                 self.authoritative_empty_producers.remove(&server_id(&key));
-                NO_CURRENT_DIAGNOSTIC_REPORT
+                (NO_CURRENT_DIAGNOSTIC_REPORT, crash)
             } else if sweep.is_some_and(|sweep| {
                 matches!(
                     sweep.requested_reports.get(&(file.clone(), key.clone())),
@@ -1530,12 +1530,15 @@ impl DiagnosticsCollection {
             }) {
                 continue;
             } else {
-                CURRENT_CONTENT_UNVERIFIED_REASON
+                (
+                    CURRENT_CONTENT_UNVERIFIED_REASON,
+                    CURRENT_CONTENT_UNVERIFIED_REASON,
+                )
             };
             self.scope_coverage_gaps.push(ScopedCoverageGap {
                 file,
                 reason,
-                cause: CoverageCause::for_producer(&key, reason.into()),
+                cause: CoverageCause::for_producer(&key, cause.into()),
             });
         }
     }
@@ -1573,10 +1576,11 @@ impl DiagnosticsCollection {
                     && accepts_diagnostics_boundary(snapshot, key, file)
             });
             if let Some(key) = failed {
+                let reason = manager.lock().checker_crash_reason(&key, file);
                 self.scope_coverage_gaps.push(ScopedCoverageGap {
                     file: file.clone(),
                     reason: NO_CURRENT_DIAGNOSTIC_REPORT,
-                    cause: CoverageCause::for_producer(&key, NO_CURRENT_DIAGNOSTIC_REPORT.into()),
+                    cause: CoverageCause::for_producer(&key, reason.into()),
                 });
                 continue;
             }
@@ -2450,7 +2454,14 @@ mod payload_count_tests {
             .insert("python".into());
         collection.record_unscoped_unverified_files(
             &snapshot.project_root,
-            [(key.clone(), broken, true), (key, stale, false)],
+            [
+                (
+                    key.clone(),
+                    broken,
+                    Some(crate::lsp::manager::CHECKER_CRASHED_REASON),
+                ),
+                (key, stale, None),
+            ],
             Some(&sweep),
             |_| true,
         );
@@ -2459,6 +2470,11 @@ mod payload_count_tests {
         let gaps = report["gaps"].as_array().expect("diagnostic gaps");
         assert_eq!(gaps.len(), 1, "{report:#}");
         assert_eq!(gaps[0]["file"], "broken.py", "{report:#}");
+        assert_eq!(
+            gaps[0]["cause"]["reason"],
+            crate::lsp::manager::CHECKER_CRASHED_REASON,
+            "{report:#}"
+        );
         assert_eq!(report["complete"], false, "{report:#}");
         assert!(
             report["by_producer"]["python"]["errors"].is_null(),

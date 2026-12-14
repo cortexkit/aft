@@ -1,6 +1,10 @@
 use super::*;
 use crate::inspect::diagnostics_category::UNSUPPORTED_DIAGNOSTICS_REASON_CODE;
 
+/// What to do about a file the checker crashed on, shown after the cause.
+/// Retrying is not advised: the server repeats its crash record for the file.
+const CHECKER_CRASH_ACTION: &str = "Run pyright on the file directly to check it.";
+
 pub(in super::super) fn language(id: &str) -> String {
     match id {
         "rust" | "rust-analyzer" => "Rust",
@@ -55,6 +59,10 @@ enum Cause<'a> {
     Missing,
     NoAnswer,
     PersistentNoAnswer,
+    /// The checker crashed on the file and keeps reporting that crash.
+    CheckerCrashed,
+    /// The checker crashed on the file again after AFT restarted it.
+    CheckerCrashedAfterRestart,
     StaleLockfile,
     Worker,
     FindingLanguages,
@@ -80,6 +88,10 @@ fn classify<'a>(kind: &str, code: &str, producer: &str, reason: &'a str) -> Caus
     }
     if code == "rust_analyzer_capacity_exhausted" || has("rust_analyzer_capacity_exhausted:") {
         Cause::Busy
+    } else if reason.starts_with("checker_crashed_after_restart:") {
+        Cause::CheckerCrashedAfterRestart
+    } else if reason.starts_with("checker_crashed:") {
+        Cause::CheckerCrashed
     } else if has("All language-server slots are busy") || has("language server limit reached") {
         Cause::Limit
     } else if has("scope_walk_truncated:") {
@@ -275,6 +287,13 @@ pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {
             }
             Cause::NoAnswer => ("the checker gave no answer".into(), RETRY_MINUTE.into()),
             Cause::PersistentNoAnswer => ("the checker gave no answer".into(), String::new()),
+            // The server repeats a crash record until the file changes, so
+            // retrying the same file cannot help.
+            Cause::CheckerCrashed => ("the checker crashed".into(), CHECKER_CRASH_ACTION.into()),
+            Cause::CheckerCrashedAfterRestart => (
+                "the checker crashed, even after a restart".into(),
+                CHECKER_CRASH_ACTION.into(),
+            ),
             Cause::StaleLockfile => (
                 "the checker couldn't load the project (Cargo.lock needs updating)".into(),
                 String::new(),

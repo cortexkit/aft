@@ -29,7 +29,7 @@ use crate::lsp::client::{
 };
 use crate::lsp::diagnostics::{
     from_lsp_diagnostics, has_pyright_checker_failure, DiagnosticEntry, DiagnosticsStore,
-    StoredDiagnostic, NO_CURRENT_DIAGNOSTIC_REPORT,
+    StoredDiagnostic,
 };
 use crate::lsp::document::{
     file_content_hash, read_file_content, DiskSnapshot, DocumentStore, SynchronizedText,
@@ -95,6 +95,10 @@ impl Drop for BackgroundDocumentPullPause {
 }
 
 mod background_document_pulls;
+mod checker_crash_restart;
+#[cfg(test)]
+pub(crate) use checker_crash_restart::CHECKER_CRASHED_REASON;
+pub(crate) use checker_crash_restart::{wait_for_server_start, RESTARTED_WHILE_PULLING_REASON};
 mod composition;
 #[path = "manager/document_change.rs"]
 mod document_change;
@@ -103,8 +107,10 @@ pub use document_change::PostEditNotification;
 mod capacity;
 pub use capacity::InspectCapacity;
 mod file_admission;
+use file_admission::wait_for_startup_outcome;
 pub use file_admission::{
     ensure_diagnostic_servers_for_file_unlocked, ensure_server_for_file_detailed_unlocked,
+    wait_for_pending_startups_unlocked,
 };
 mod inspect_applicability;
 pub(super) use capacity::ServerCapacitySlot;
@@ -1082,6 +1088,8 @@ pub struct LspManager {
     /// Project-wide diagnostic producer expectations survive walks limited to
     /// part of the project: those walks cannot prove an outside producer vanished.
     project_applicability: Option<ApplicableServerSnapshot>,
+    /// Servers restarted because their checker kept reporting a crash.
+    checker_crash_restarts: checker_crash_restart::CheckerCrashRestarts,
 }
 #[cfg(test)]
 thread_local! {
@@ -1339,6 +1347,7 @@ impl LspManager {
             unproven_rust_compiler_reports: HashMap::new(),
             retry_clock: RetryClock::system(),
             project_applicability: None,
+            checker_crash_restarts: Default::default(),
         }
     }
 
@@ -4584,6 +4593,9 @@ impl LspManager {
         if let DocumentPullState::Done(outcome) = state {
             return outcome;
         }
+        if let Some(outcome) = self.pull_on_restarted_instance(watched_epoch) {
+            return outcome;
+        }
         if self.clients.get(&key).is_some_and(LspClient::watched_stale)
             || self.watched_epoch(&key) != watched_epoch
             || self
@@ -4776,7 +4788,7 @@ impl LspManager {
                 if has_pyright_checker_failure(&key.kind, &full.items) {
                     self.diagnostics.record_failed_check(key, canonical_path);
                     return PullFileOutcome::RequestFailed {
-                        reason: NO_CURRENT_DIAGNOSTIC_REPORT.into(),
+                        reason: self.checker_crash_reason(key, canonical_path).into(),
                     };
                 }
                 let result_id = full.result_id;
@@ -5260,11 +5272,20 @@ impl LspManager {
             .collect()
     }
 
-    pub(crate) fn unverified_diagnostic_files(&self) -> Vec<(ServerKey, PathBuf, bool)> {
+    /// Each server's report that no longer describes its file, with the
+    /// reason for a report that records a checker crash.
+    pub(crate) fn unverified_diagnostic_files(
+        &self,
+    ) -> Vec<(ServerKey, PathBuf, Option<&'static str>)> {
         self.diagnostics
             .reports()
             .filter(|(key, file, entry)| !self.report_matches_current_content(key, file, entry))
-            .map(|(key, file, entry)| (key.clone(), file.to_path_buf(), entry.check_failed))
+            .map(|(key, file, entry)| {
+                let crash = entry
+                    .check_failed
+                    .then(|| self.checker_crash_reason(key, file));
+                (key.clone(), file.to_path_buf(), crash)
+            })
             .collect()
     }
 
@@ -7801,46 +7822,6 @@ impl WatchedLifecycleCache {
         }
         echo
     }
-}
-
-/// Wait through spawn and replay until a final startup outcome or the deadline.
-fn wait_for_startup_outcome<G>(
-    lock: impl Fn() -> G,
-    signal: &StartSignal,
-    deadline: Instant,
-) -> Option<ServerAttemptResult>
-where
-    G: std::ops::DerefMut<Target = LspManager>,
-{
-    loop {
-        lock().publish_completed_starts();
-        if let Some(outcome) = signal.outcome.lock().clone() {
-            return Some(outcome);
-        }
-        if !signal.wait_until(deadline) {
-            return None;
-        }
-    }
-}
-
-/// Join existing startups for a workspace diagnostics request without
-/// starting servers for files the request has not opened.
-pub fn wait_for_pending_startups_unlocked<G>(lock: impl Fn() -> G, scope: Option<&Path>) -> bool
-where
-    G: std::ops::DerefMut<Target = LspManager>,
-{
-    let deadline = Instant::now() + super::client::HANDSHAKE_REQUEST_TIMEOUT + INITIALIZE_EXIT_WAIT;
-    let signals: Vec<_> = lock()
-        .starting
-        .iter()
-        .filter(|(key, _)| {
-            scope.is_none_or(|scope| key.root.starts_with(scope) || scope.starts_with(&key.root))
-        })
-        .map(|(_, reservation)| Arc::clone(&reservation.signal))
-        .collect();
-    signals
-        .iter()
-        .all(|signal| wait_for_startup_outcome(&lock, signal, deadline).is_some())
 }
 
 /// Wake waiters if a startup worker unwinds before publishing a result.
@@ -11510,7 +11491,7 @@ mod current_content_diagnostics_tests {
             assert!(!manager.has_authoritative_report_for_file(&file));
             assert_eq!(
                 manager.unverified_diagnostic_files(),
-                vec![(key, file, false)]
+                vec![(key, file, None)]
             );
         }
     }
