@@ -34,7 +34,7 @@ pub(super) fn note_tool_call(meta: &mut RootMeta, route: RouteChannel, now: Inst
 }
 
 #[derive(Default)]
-pub(super) struct ScopeDescriptions {
+pub struct ScopeDescriptions {
     entries: HashMap<ScopeKey, (Instant, Value)>,
     order: VecDeque<ScopeKey>,
     evicted: u64,
@@ -70,11 +70,11 @@ impl ScopeDescriptions {
         }
     }
 
-    pub(super) fn cleanup_health(&self) -> Value {
+    pub fn cleanup_health(&self) -> Value {
         json!({"pending_scopes": self.cleanup_pending.len(), "failed_attempts": self.cleanup_failed_attempts})
     }
 
-    pub(super) fn grant_sweep_health(&self) -> Value {
+    pub fn grant_sweep_health(&self) -> Value {
         let sweep = &self.saved_grant_sweep;
         json!({"scopes_checked": sweep.described, "grants_deleted": sweep.deleted_grants,
             "cant_tell": sweep.indeterminate, "errors": sweep.errors + sweep.timeouts + sweep.database_errors,

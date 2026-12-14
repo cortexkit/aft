@@ -17,7 +17,7 @@ use subc_protocol::{HEADER_LEN, MAX_DELIVERED_FRAME_LEN, MAX_FRAME_BODY_LEN};
 
 pub(super) const CLIENT_REPLY_BODY_LIMIT: usize = MAX_DELIVERED_FRAME_LEN as usize - HEADER_LEN;
 
-pub(super) type WriterSender = mpsc::Sender<WriterFrame>;
+pub type WriterSender = mpsc::Sender<WriterFrame>;
 
 pub(super) struct ToolResponseWriteTrace {
     phase_trace: PhaseTrace,
@@ -142,12 +142,12 @@ pub(super) struct HeldMark {
     pub(super) yielded: bool,
 }
 
-pub(super) struct WriterFrame {
+pub struct WriterFrame {
     /// The route-specific header. Shared Push bodies remain outside this frame.
-    pub(super) frame: Frame,
+    pub frame: Frame,
     body_storage: WriterFrameBody,
     pub(super) tool_response_trace: Option<ToolResponseWriteTrace>,
-    pub(super) held_reply: bool,
+    pub held_reply: bool,
     /// Set with `held_reply` by [`WriterFrame::held`].
     pub(super) held_mark: Option<HeldMark>,
     /// Task facts the ledger proxy captures off-thread for a fast bash reply.
@@ -161,7 +161,7 @@ pub(super) struct WriterFrame {
         tokio::sync::oneshot::Sender<Result<bool, SubcError>>,
     )>,
     ack_completion: Option<super::a0_egress::AckCompletion>,
-    cancelled_calls: Option<Arc<dyn aft_base::pending_notices::NoticeAcknowledgment>>,
+    pub cancelled_calls: Option<Arc<dyn aft_base::pending_notices::NoticeAcknowledgment>>,
 }
 
 impl From<Frame> for WriterFrame {
@@ -502,7 +502,7 @@ impl WriterFrame {
 
     /// The ledger proxy forwards legacy response bytes unchanged. The final
     /// transport writer projects the reply after the ledger has persisted those bytes.
-    pub(super) fn project_tool_result(&mut self) -> Result<(), SubcError> {
+    pub fn project_tool_result(&mut self) -> Result<(), SubcError> {
         self.prepare_tool_result()?;
         if self.frame.header.ty != FrameType::Response {
             return Ok(());
@@ -667,7 +667,7 @@ impl WriterFrame {
         &self.frame
     }
 
-    pub(super) fn body(&self) -> &[u8] {
+    pub fn body(&self) -> &[u8] {
         match &self.body_storage {
             WriterFrameBody::Owned => &self.frame.body,
             WriterFrameBody::SharedPush(body) => body,
@@ -701,15 +701,15 @@ impl WriterFrame {
     }
 }
 
-pub(super) enum WriterEnqueueOutcome {
+pub enum WriterEnqueueOutcome {
     Enqueued,
     Full(WriterFrame),
     Closed,
 }
 
 impl WriterEnqueueOutcome {
-    #[cfg(test)]
-    pub(super) fn is_enqueued(&self) -> bool {
+    #[cfg(any(test, all(unix, feature = "test-hooks")))]
+    pub fn is_enqueued(&self) -> bool {
         matches!(self, Self::Enqueued)
     }
 }
@@ -769,7 +769,7 @@ pub(super) fn try_enqueue_writer_item(
     }
 }
 
-pub(super) fn try_enqueue_writer_frame(
+pub fn try_enqueue_writer_frame(
     tx: &WriterSender,
     metrics: &DispatchPathMetrics,
     frame: Frame,
@@ -1443,7 +1443,7 @@ const LLM_RUNNER_PRINCIPALS: &[&str] = &[
 ];
 
 #[derive(Clone)]
-pub(super) struct ToolResponsePolicy {
+pub struct ToolResponsePolicy {
     pub(super) trust: BindTrust,
     pub(super) tool_result_body: bool,
     pub(super) model_only: bool,
@@ -1542,7 +1542,7 @@ impl From<&super::RouteIdentity> for ToolResponsePolicy {
     }
 }
 
-pub(super) fn build_tool_response_frame(
+pub fn build_tool_response_frame(
     ver: u8,
     route: RouteChannel,
     corr: u64,

@@ -33,7 +33,7 @@ pub(super) const RUN_OWNER_NOT_BOUND: &str = "run_owner_not_bound";
 
 /// Which kind of run a codemode call belongs to, and who it is attributed to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum RunKind {
+pub enum RunKind {
     /// The run acts as `agent_id`, with that agent's head route's access.
     Agent { agent_id: String },
     /// The run acts as a worker, with the worker route's access only.
@@ -44,25 +44,25 @@ pub(super) enum RunKind {
 /// The bind a codemode call takes its access from, located by the parent scope
 /// named in the daemon's authenticated run stamp.
 #[derive(Debug)]
-pub(super) struct RunOwner {
-    pub(super) kind: RunKind,
-    pub(super) run_id: String,
+pub struct RunOwner {
+    pub kind: RunKind,
+    pub run_id: String,
     /// The bind whose access the call runs with: the head agent's route
     /// for an agent run, the worker's own route for a worker run. Authority
     /// keyed by route identity (grant scope, confinement key, frozen worker
     /// params) is read from it, never from the run route.
-    pub(super) owner_route: RouteIdentity,
+    pub owner_route: RouteIdentity,
     /// A saved bind's historical channel must never be used as a live route.
-    pub(super) owner_route_channel: Option<RouteChannel>,
+    pub owner_route_channel: Option<RouteChannel>,
     /// Catalog-attested worker ownership for shell tasks, not spawn authority.
-    pub(super) task_identity: Option<crate::bash_background::TaskIdentity>,
+    pub task_identity: Option<crate::bash_background::TaskIdentity>,
     /// The run route the call arrived on, for audit lines.
-    pub(super) run_route: RouteChannel,
+    pub run_route: RouteChannel,
     /// The run route's own principal. It grants nothing: the call runs with
     /// the owner route's principal. It only names the call-ledger carrier, so
     /// the call's ledger rows are found again by `late_results` and
     /// `tool.withdraw` on the run route, which answer for that principal.
-    pub(super) run_principal: AuthenticatedPrincipal,
+    pub run_principal: AuthenticatedPrincipal,
 }
 
 impl RunOwner {
@@ -91,7 +91,7 @@ pub(super) fn worker_authority_route(identity: &RouteIdentity) -> &RouteIdentity
 }
 
 /// How a request on a route is admitted with respect to codemode runs.
-pub(super) enum Admission {
+pub enum Admission {
     /// Not a codemode tool call: the route's own identity applies.
     Unchanged,
     /// A codemode tool call, to run with this identity built from the owner
@@ -156,8 +156,8 @@ pub(super) fn launches_shell_task(body: Option<&Value>) -> bool {
         .is_some_and(|name| matches!(name, "bash" | "powershell"))
 }
 
-#[cfg(test)]
-pub(super) fn admit(
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn admit(
     routes: &HashMap<RouteChannel, RouteIdentity>,
     route: RouteChannel,
     body: Option<&Value>,
@@ -534,7 +534,7 @@ fn ambiguous_owner(
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct EffectiveSavedPolicy {
+pub struct EffectiveSavedPolicy {
     confined: bool,
     params: Option<Value>,
     task_identity: Option<crate::bash_background::TaskIdentity>,

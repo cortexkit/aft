@@ -6,12 +6,12 @@ use std::{future::Future, pin::Pin};
 pub(super) const CAPABILITY: &str = "card-presence/v1";
 pub(in crate::subc) const FILING_REFUSAL: &str =
     "This action requires an identity check, but the approval service could not request one.";
-pub(in crate::subc) const ANSWER_REFUSAL: &str = "The approval did not include the required identity check. Retry the request to ask for approval with a check.";
+pub const ANSWER_REFUSAL: &str = "The approval did not include the required identity check. Retry the request to ask for approval with a check.";
 pub(super) const ANSWER_CODE: &str = "access_declined";
 
-pub(in crate::subc) type CapabilityFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
+pub type CapabilityFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
 
-pub(in crate::subc) fn required(request: &Value) -> bool {
+pub fn required(request: &Value) -> bool {
     request.get("require_presence").and_then(Value::as_bool) == Some(true)
 }
 

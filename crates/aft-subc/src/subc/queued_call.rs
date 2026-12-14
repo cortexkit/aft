@@ -292,7 +292,7 @@ pub(super) async fn close_admissions(
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Deadline {
+pub struct Deadline {
     at: Instant,
     received_at: Instant,
     unix_ms: u64,

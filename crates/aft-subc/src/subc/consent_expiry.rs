@@ -12,7 +12,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
-pub(super) const IDLE_MS: i64 = 30 * 60 * 1000;
+pub const IDLE_MS: i64 = 30 * 60 * 1000;
 const SWEEP_PERIOD: Duration = Duration::from_secs(60);
 const SWEEP_BUDGET: Duration = Duration::from_secs(5);
 const ROW_LIMIT: i64 = 32;
@@ -164,12 +164,7 @@ pub(super) fn wall_now() -> i64 {
 
 // No reader needs the original creation time. Keep the existing column name
 // and schema so an older AFT can open the same database after a rollback.
-pub(super) fn touch(
-    conn: &Connection,
-    key: &AskKey,
-    call_key: &str,
-    now: i64,
-) -> rusqlite::Result<()> {
+pub fn touch(conn: &Connection, key: &AskKey, call_key: &str, now: i64) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE access_asks SET created_at=MAX(created_at,?6)
          WHERE owner=?1 AND scope_ref=?2 AND epoch=?3 AND args_hash=?4 AND call_key=?5",
@@ -282,7 +277,7 @@ async fn blocking<T: Send + 'static>(
 }
 
 #[derive(Default)]
-pub(super) struct Sweep {
+pub struct Sweep {
     // Page by rowid so live or failing asks at the front cannot starve the
     // remainder. Wrap at the end to retry rows that were skipped or failed.
     cursor: i64,
@@ -293,7 +288,7 @@ pub(super) struct Sweep {
 }
 
 impl Sweep {
-    pub(super) async fn run(
+    pub async fn run(
         &mut self,
         db: &Db,
         transport: Option<&dyn ConsentTransport>,
@@ -432,7 +427,7 @@ mod tests {
     }
 }
 
-pub(in crate::subc) fn start(app: Arc<App>, path: PathBuf) -> watch::Sender<()> {
+pub fn start(app: Arc<App>, path: PathBuf) -> watch::Sender<()> {
     let (running, mut shutdown) = watch::channel(());
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(SWEEP_PERIOD);

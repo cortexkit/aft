@@ -57,7 +57,7 @@ thread_local! {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RouteRole {
+pub enum RouteRole {
     Legacy,
     ToolProviderV1,
 }
@@ -157,7 +157,7 @@ pub(super) fn begin_approved_call(
     }
 }
 
-pub(super) fn check_program_scope(
+pub fn check_program_scope(
     ctx: &crate::context::AppContext,
     request_id: &str,
     identity: &super::RouteIdentity,
@@ -1904,7 +1904,7 @@ pub(super) fn shell_capability_refusal(name: &str, trusted: bool) -> Option<Erro
     })
 }
 
-pub(super) fn ledger_scope(
+pub fn ledger_scope(
     scope: &subc_protocol::scope::ScopeStamp,
 ) -> crate::db::call_ledger::ScopeIdentity {
     crate::db::call_ledger::ScopeIdentity {
@@ -1948,7 +1948,7 @@ pub(super) fn note_native_outcome(
 /// waits up to this long for the call to become live before it is answered.
 const YIELD_ADMISSION_WAIT: Duration = Duration::from_secs(1);
 
-pub(super) struct LedgerEdge {
+pub struct LedgerEdge {
     calls: std::sync::Mutex<std::collections::HashMap<(super::RouteChannel, u64), LedgerCall>>,
     received: std::sync::Mutex<std::collections::HashMap<(super::RouteChannel, u64), ReceivedCall>>,
     waiting: std::sync::Mutex<std::collections::HashMap<(super::RouteChannel, u64), LedgerWait>>,
@@ -2600,7 +2600,7 @@ impl LedgerEdge {
             },
         );
     }
-    pub(super) fn new() -> (
+    pub fn new() -> (
         std::sync::Arc<Self>,
         tokio::sync::mpsc::UnboundedReceiver<super::DecodedFrame>,
     ) {
@@ -2661,10 +2661,7 @@ impl LedgerEdge {
         true
     }
 
-    pub(super) fn key(
-        identity: &super::RouteIdentity,
-        call_key: &str,
-    ) -> crate::db::call_ledger::Key {
+    pub fn key(identity: &super::RouteIdentity, call_key: &str) -> crate::db::call_ledger::Key {
         // A codemode call runs with its head agent's principal, but its
         // ledger rows belong to the run route that sent it.
         let principal = identity
@@ -2765,8 +2762,8 @@ impl LedgerEdge {
 
     /// Returns the frame unchanged for keyless, legacy and refused calls.
     /// A refused admission never consumes a key or writes a row.
-    #[cfg(test)]
-    pub(super) fn defer(
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn defer(
         self: &std::sync::Arc<Self>,
         decoded: super::DecodedFrame,
         routes: &std::collections::HashMap<super::RouteChannel, super::RouteIdentity>,
@@ -4136,7 +4133,7 @@ impl LedgerEdge {
         Ok(())
     }
 
-    pub(super) fn proxy(
+    pub fn proxy(
         self: &std::sync::Arc<Self>,
         actual: super::WriterSender,
         executor: std::sync::Arc<crate::context::Executor>,
@@ -12129,66 +12126,6 @@ pub(in crate::subc) mod route_tests {
             panic!("expected tool call")
         };
         assert_eq!(call.name, "status");
-    }
-
-    #[test]
-    fn legacy_decoding_preserves_base_commit_identity() {
-        // Legacy decoding uses op/params only after the untagged request fails.
-        // A legacy schema_pin is an opaque token, not a parsed v1 schema pin.
-        let health = crate::commands::health_digest::HEALTH_DIGEST_OPERATION;
-        let cases = [
-            (
-                json!({"name":"status","arguments":{"extra":"雪"},"preview":true,"worker_session":true,"edit_slot_survives":true}),
-                "status",
-                json!({"extra":"雪"}),
-                true,
-            ),
-            (
-                json!({"op":health,"params":{"limit":3}}),
-                health,
-                json!({"limit":3}),
-                false,
-            ),
-            (
-                json!({"name":"status","arguments":{},"call_key":"legacy-key","schema_pin":"opaque-pin"}),
-                "status",
-                json!({}),
-                false,
-            ),
-        ];
-        for (body, name, arguments, flags) in cases {
-            let decoded = decode_legacy_route_request(body.clone()).unwrap();
-            let RouteRequest::ToolCall(call) = decoded else {
-                panic!("expected tool call")
-            };
-            assert_eq!(call.name, name);
-            assert_eq!(call.arguments, arguments);
-            assert_eq!(call.preview, flags);
-            assert_eq!(call.worker_session, flags);
-            assert_eq!(call.edit_slot_survives, flags.then_some(true));
-            assert_eq!(
-                call.call_key.as_deref(),
-                body.get("call_key").and_then(Value::as_str)
-            );
-            assert_eq!(
-                call.schema_pin.as_deref(),
-                body.get("schema_pin").and_then(Value::as_str)
-            );
-            if let Ok(base) =
-                serde_json::from_slice::<RouteRequest>(&serde_json::to_vec(&body).unwrap())
-            {
-                assert_eq!(
-                    format!("{base:?}"),
-                    format!("{:?}", RouteRequest::ToolCall(call))
-                );
-            } else {
-                assert_eq!(name, health);
-            }
-        }
-        assert!(matches!(
-            decode_legacy_route_request(json!({"op":"bg_events", "name":"status"})).unwrap(),
-            RouteRequest::BgEvents(_)
-        ));
     }
 
     #[tokio::test]

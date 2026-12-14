@@ -3,16 +3,12 @@
 use crate::bash_background::TaskIdentityAuth;
 
 mod admission;
-pub(super) use admission::submit_deferred_bash;
+pub use admission::submit_deferred_bash;
 
 #[cfg(all(test, unix))]
 #[path = "bash_keepalive_tests.rs"]
 mod keepalive_wait_tests;
-mod program_approval;
-#[cfg(all(test, unix))]
-pub(super) use program_approval::{
-    DenialHandoffGate, ProgramReplyWindowForTest, TEST_DENIAL_HANDOFF,
-};
+pub(super) mod program_approval;
 
 #[path = "bash_handoff.rs"]
 mod retained_handoff;
@@ -42,22 +38,22 @@ pub(super) fn requests_host(tool: &str, arguments: &Value) -> bool {
 }
 
 #[derive(Clone)]
-pub(super) struct BashWaitCancel {
-    pub(super) keepalive: Option<crate::tool_progress::Progress>,
-    pub(super) speech_seed: Option<super::speech_startup::Launch>,
-    pub(super) run_scope: Option<Arc<super::run_scope::RunScope>>,
-    pub(super) scope: Option<subc_protocol::scope::ScopeStamp>,
-    pub(super) late_results: bool,
+pub struct BashWaitCancel {
+    pub keepalive: Option<crate::tool_progress::Progress>,
+    pub speech_seed: Option<super::speech_startup::Launch>,
+    pub run_scope: Option<Arc<super::run_scope::RunScope>>,
+    pub scope: Option<subc_protocol::scope::ScopeStamp>,
+    pub late_results: bool,
     /// The call-ledger carrier to record this call under when it is not the
     /// spawn principal's own id: a codemode program's call runs with its head
     /// agent's principal, but its ledger rows belong to the run route that sent
     /// it, so `late_results` and `tool.withdraw` on that route find them.
-    pub(super) ledger_carrier: Option<String>,
-    pub(super) connection: PersistentCancelSignal,
-    pub(super) route: PersistentCancelSignal,
+    pub ledger_carrier: Option<String>,
+    pub connection: PersistentCancelSignal,
+    pub route: PersistentCancelSignal,
     /// Open while the daemon drains this module; a foreground wait that sees it
     /// detaches its command into a background task and answers at once.
-    pub(super) drain: drain::ModuleDrainWindow,
+    pub drain: drain::ModuleDrainWindow,
 }
 
 impl BashWaitCancel {
@@ -69,7 +65,7 @@ impl BashWaitCancel {
     }
 }
 
-pub(super) struct RouteBashCancel {
+pub struct RouteBashCancel {
     pub(super) token: PersistentCancelSignal,
     pub(super) active_waits: usize,
 }
@@ -80,7 +76,7 @@ pub(super) struct BashElicitationPlan {
     pub(super) grants: Vec<String>,
 }
 
-pub(super) struct BashDeferredCompletion {
+pub struct BashDeferredCompletion {
     route: RouteChannel,
     corr: u64,
     flags: Flags,
@@ -1132,7 +1128,7 @@ fn detach_held_bash_sync(target: drain::BashDetachTarget, cancelled: bool) -> bo
 /// gets the usual `cancelled` error and stops its server-completion command;
 /// older timed waits instead hand the command to the background for later
 /// completion delivery. Returns how many calls were answered.
-pub(super) async fn answer_held_bash_calls_from_module_loop(
+pub async fn answer_held_bash_calls_from_module_loop(
     tx: &WriterSender,
     routes: &HashMap<RouteChannel, RouteIdentity>,
     metrics: &DispatchPathMetrics,
@@ -2117,10 +2113,12 @@ fn submit_admitted_bash(
     startup_started_at: Instant,
     spawn_ctx: Arc<AppContext>,
     retry: Option<(Arc<drain::BashCallClaim>, JobCancellation)>,
-    #[cfg(test)] timing_for_test: Option<Arc<BashTimingForTest>>,
+    #[cfg(any(test, all(unix, feature = "test-hooks")))] timing_for_test: Option<
+        Arc<BashTimingForTest>,
+    >,
 ) {
     let received_at = reply_budget.received_at;
-    #[cfg(test)]
+    #[cfg(any(test, all(unix, feature = "test-hooks")))]
     let spawn_timing_for_test = timing_for_test.clone();
     let run_scope = cancel.run_scope.clone();
     let scope_stamp = cancel.scope.clone();
@@ -2325,7 +2323,7 @@ fn submit_admitted_bash(
                             .unwrap_or(REMOTE_INPUT_CAPTURE_WAIT),
                     )
         });
-    #[cfg(test)]
+    #[cfg(any(test, all(unix, feature = "test-hooks")))]
     let capture_deadline = capture_deadline.map(|deadline| {
         timing_for_test
             .as_ref()
@@ -2719,9 +2717,9 @@ fn submit_admitted_bash(
                                                                            })
                                                                       })
                                                                   };
-                                                                  #[cfg(not(test))]
+                                                                  #[cfg(not(any(test, all(unix, feature = "test-hooks"))))]
                                                                   let response = crate::bash_background::with_schema_pin(schema_pin, run_dispatch);
-                                                                  #[cfg(test)]
+                                                                  #[cfg(any(test, all(unix, feature = "test-hooks")))]
                                                                   let response = with_bash_timing_for_test(spawn_timing_for_test.clone(), || crate::bash_background::with_schema_pin(schema_pin, run_dispatch));
                                                                    let response = refuse_run_permission_ask(response, ask_unavailable);
                                                                    if runon_requested {
@@ -2975,7 +2973,7 @@ fn submit_admitted_bash(
                     probe.bash_foreground_wait(route, corr, capture_phase.label());
                 }
             }
-            #[cfg(test)]
+            #[cfg(any(test, all(unix, feature = "test-hooks")))]
             if let Some(timing) = &timing_for_test {
                 timing.capture_registered.notify_one();
             }
@@ -2999,7 +2997,7 @@ fn submit_admitted_bash(
             biased;
             response = &mut spawn_future => response,
             _ = async {
-                #[cfg(test)]
+                #[cfg(any(test, all(unix, feature = "test-hooks")))]
                 if let Some(timing) = &timing_for_test {
                     return timing.startup.wait().await;
                 }
@@ -3027,7 +3025,7 @@ fn submit_admitted_bash(
                 // reply is the only way to learn what it did. It is normally a
                 // file read or a small edit; give it a short bounded wait.
                 let settled = if outcome == crate::bash_background::StartupOutcome::Inline {
-                    #[cfg(test)]
+                    #[cfg(any(test, all(unix, feature = "test-hooks")))]
                     if let Some(timing) = &timing_for_test {
                         tokio::select! {
                             biased;
@@ -3037,7 +3035,7 @@ fn submit_admitted_bash(
                     } else {
                         reply_budget.timeout_at(reply_budget.cap(reply_budget.now() + INLINE_STARTUP_SETTLE), &mut spawn_future).await.ok()
                     }
-                    #[cfg(not(test))]
+                    #[cfg(not(any(test, all(unix, feature = "test-hooks"))))]
                     reply_budget.timeout_at(reply_budget.cap(reply_budget.now() + INLINE_STARTUP_SETTLE), &mut spawn_future).await.ok()
                 } else if !owns_command && matches!(outcome, crate::bash_background::StartupOutcome::Task(_)) && blocking_cap_ms.is_some() {
                     let wait_deadline = reply_budget.cap(received_at + Duration::from_millis(blocking_cap_ms.unwrap()));
@@ -3431,7 +3429,7 @@ fn submit_admitted_bash(
                     biased;
                     _ = &mut wait_task => {}
                     _ = async {
-                        #[cfg(test)]
+                        #[cfg(any(test, all(unix, feature = "test-hooks")))]
                         if let Some(timing) = &timing_for_test {
                             timing.reply.wait().await;
                             if !timing.reply_uses_clock {
@@ -4934,7 +4932,7 @@ async fn send_bash_fast_handoff(
     .await;
 }
 
-pub(super) async fn handle_bash_deferred_completion(
+pub async fn handle_bash_deferred_completion(
     tx: &WriterSender,
     done: BashDeferredCompletion,
     routes: &HashMap<RouteChannel, RouteIdentity>,
@@ -5120,66 +5118,14 @@ pub(super) fn bash_denied_untrusted_response(request_id: impl Into<String>) -> R
     )
 }
 
-// These gates belong to one call, not the process: parallel tests cannot move
-// another startup's clock or release its deadline.
+#[cfg(any(test, all(unix, feature = "test-hooks")))]
+mod timing_hooks;
 #[cfg(test)]
-#[derive(Default)]
-pub(super) struct BashTestDeadline {
-    pub(super) armed: tokio::sync::Notify,
-    pub(super) fire: tokio::sync::Notify,
-}
-
-#[cfg(test)]
-impl BashTestDeadline {
-    async fn wait(&self) {
-        self.armed.notify_one();
-        self.fire.notified().await;
-    }
-}
-
-#[cfg(test)]
-pub(super) struct BashTimingForTest {
-    commit_time: Instant,
-    capture_wait: Option<Duration>,
-    capture_registered: tokio::sync::Notify,
-    startup: BashTestDeadline,
-    inline_settle: BashTestDeadline,
-    pub(super) reply: BashTestDeadline,
-    reply_uses_clock: bool,
-    committed: tokio::sync::Notify,
-    task_id: std::sync::Mutex<Option<String>>,
-    admission: (std::sync::Mutex<bool>, std::sync::Condvar),
-    result: (std::sync::Mutex<bool>, std::sync::Condvar),
-    dispatch: Option<DispatchFn>,
-    checkpoint: tokio::sync::Notify,
-    finished: tokio::sync::Notify,
-}
-
-#[cfg(test)]
-thread_local! {
-    static BASH_TIMING_FOR_TEST: std::cell::RefCell<Option<Arc<BashTimingForTest>>> = const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-pub(super) fn with_bash_timing_for_test<T>(
-    timing: Option<Arc<BashTimingForTest>>,
-    run: impl FnOnce() -> T,
-) -> T {
-    struct Restore(Option<Arc<BashTimingForTest>>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            BASH_TIMING_FOR_TEST.with(|slot| *slot.borrow_mut() = self.0.take());
-        }
-    }
-    let commit_time = timing.as_ref().map(|timing| timing.commit_time);
-    let _restore = Restore(BASH_TIMING_FOR_TEST.with(|slot| slot.replace(timing)));
-    match commit_time {
-        Some(now) => {
-            aft_engine::test_bridge::bash_remote::with_spawn_commit_time_for_test(now, run)
-        }
-        None => run(),
-    }
-}
+use timing_hooks::BashTestDeadline;
+#[cfg(any(test, all(unix, feature = "test-hooks")))]
+use timing_hooks::BASH_TIMING_FOR_TEST;
+#[cfg(any(test, all(unix, feature = "test-hooks")))]
+pub(super) use timing_hooks::{with_bash_timing_for_test, BashTimingForTest};
 
 #[cfg(all(test, unix))]
 pub(super) async fn assert_deferred_wait_entrypoint_for_test(
@@ -11708,40 +11654,6 @@ mod grant_path_tests {
     }
 
     impl BashTimingForTest {
-        pub(in crate::subc) fn new(commit_time: Instant) -> Arc<Self> {
-            Arc::new(Self {
-                commit_time,
-                capture_wait: None,
-                capture_registered: tokio::sync::Notify::new(),
-                startup: BashTestDeadline::default(),
-                inline_settle: BashTestDeadline::default(),
-                reply: BashTestDeadline::default(),
-                reply_uses_clock: false,
-                committed: tokio::sync::Notify::new(),
-                task_id: Default::default(),
-                admission: Default::default(),
-                result: Default::default(),
-                dispatch: None,
-                checkpoint: tokio::sync::Notify::new(),
-                finished: tokio::sync::Notify::new(),
-            })
-        }
-
-        pub(super) fn release(gate: &(std::sync::Mutex<bool>, std::sync::Condvar)) {
-            *gate.0.lock().unwrap() = true;
-            gate.1.notify_all();
-        }
-
-        pub(super) fn wait(gate: &(std::sync::Mutex<bool>, std::sync::Condvar), label: &str) {
-            let (open, _) = gate
-                .1
-                .wait_timeout_while(gate.0.lock().unwrap(), Duration::from_secs(30), |open| {
-                    !*open
-                })
-                .unwrap();
-            assert!(*open, "{label} gate was not released");
-        }
-
         async fn event(event: &tokio::sync::Notify, label: &str) {
             tokio::time::timeout(Duration::from_secs(30), event.notified())
                 .await

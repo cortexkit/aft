@@ -54,7 +54,7 @@ impl Shared {
 }
 
 #[derive(Clone)]
-pub(super) struct Readiness {
+pub struct Readiness {
     shared: Arc<Shared>,
     generation: Arc<str>,
     #[cfg(test)]
@@ -64,12 +64,13 @@ pub(super) struct Readiness {
 impl Readiness {
     // Only Unix-gated scope-watch and consent tests build a ready connection
     // this way, so a Windows test build would see it as dead code.
-    #[cfg(all(test, unix))]
-    pub(super) fn from_started_service_for_test(service: Arc<service::Service>) -> Self {
+    #[cfg(all(any(test, feature = "test-hooks"), unix))]
+    pub fn from_started_service_for_test(service: Arc<service::Service>) -> Self {
         let generation = service.generation().into();
         Self {
             shared: Arc::new(Shared::new(State::Ready(service, None))),
             generation,
+            #[cfg(test)]
             wait_started: None,
         }
     }
@@ -245,7 +246,7 @@ impl Drop for CompleteOnExit<'_> {
 }
 
 #[derive(Clone)]
-pub(super) struct Launch {
+pub struct Launch {
     pub(super) seed: service::LaunchSeed,
     pub(super) readiness: Option<Readiness>,
 }

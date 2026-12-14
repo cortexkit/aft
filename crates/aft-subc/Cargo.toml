@@ -12,12 +12,22 @@ autotests = false
 [lib]
 name = "aft_subc"
 
+[[test]]
+name = "consent"
+path = "tests/consent/main.rs"
+required-features = ["test-hooks"]
+
+[[test]]
+name = "health_status"
+path = "tests/health_status/main.rs"
+required-features = ["test-hooks"]
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aft_views_lazy_benchmark)', 'cfg(aft_fake_lsp_helper)'] }
 
 [features]
 test-timing-hooks = ["aft-base/test-timing-hooks", "aft-engine/test-timing-hooks"]
-test-hooks = ["aft-base/test-hooks", "aft-db/test-hooks", "aft-engine/test-hooks"]
+test-hooks = ["aft-base/test-hooks", "aft-db/test-hooks", "aft-engine/test-hooks", "aft-engine/test-support", "dep:tempfile"]
 # Lets the facade's test executable exercise runner notice delivery and recovery.
 test-runner-notice-fixtures = []
 
@@ -84,6 +94,7 @@ subc-os = { version = "=0.1.63", features = ["tokio"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
 vt100 = "0.16"
 vte = "0.15"
+tempfile = { version = "3", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

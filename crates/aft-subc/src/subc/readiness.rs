@@ -59,7 +59,7 @@ const SWAP_CANDIDATE_ROLE: &str = "swap_candidate";
 
 /// The daemon op name for the live-root query, as advertised in HelloAck.
 pub(super) const LIVE_ROOTS_OP: &str = "supervisor.live_roots";
-pub(super) const AGENT_COMMANDS_OP: &str = "supervisor.agent_commands";
+pub const AGENT_COMMANDS_OP: &str = "supervisor.agent_commands";
 
 /// One live-root query may not take longer than this even when the budget is
 /// larger, so a daemon that never answers flips a swap candidate quickly too.
@@ -112,7 +112,7 @@ impl SpawnRole {
 
 /// Why a daemon control request did not produce a usable answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum ControlError {
+pub enum ControlError {
     /// The daemon's HelloAck does not list the op, so it cannot serve it.
     NotAdvertised(&'static str),
     /// The daemon answered with a channel-0 Error frame.
@@ -468,7 +468,7 @@ async fn flip_ready_until_accepted(control: &dyn ReadinessControl) -> u32 {
 /// correlation id. The module loop feeds every channel-0 Response and Error
 /// frame through [`PendingControlReplies::resolve`].
 #[derive(Clone, Default)]
-pub(super) struct PendingControlReplies {
+pub struct PendingControlReplies {
     inner: Arc<StdMutex<HashMap<u64, oneshot::Sender<Frame>>>>,
     streams: Arc<StdMutex<HashMap<u64, mpsc::Sender<Frame>>>>,
 }
@@ -496,7 +496,7 @@ impl PendingControlReplies {
 
     /// Deliver a channel-0 reply. Returns false when no request is waiting
     /// for its correlation id (a late reply after a timeout, for example).
-    pub(super) fn resolve(&self, frame: Frame) -> bool {
+    pub fn resolve(&self, frame: Frame) -> bool {
         let mut streams = self
             .streams
             .lock()
@@ -570,9 +570,9 @@ impl Drop for ConfirmWithdrawal<'_> {
 }
 
 /// [`ReadinessControl`] over the module's own daemon connection.
-pub(super) struct DaemonControl {
+pub struct DaemonControl {
     pub(super) writer: WriterSender,
-    pub(super) metrics: Arc<DispatchPathMetrics>,
+    pub metrics: Arc<DispatchPathMetrics>,
     pub(super) speech: std::sync::OnceLock<super::speech_startup::Readiness>,
     negotiated_ver: u8,
     advertised_ops: Vec<String>,
@@ -630,7 +630,7 @@ impl DaemonControl {
         Ok(subscription)
     }
 
-    pub(super) fn new(
+    pub fn new(
         writer: WriterSender,
         metrics: Arc<DispatchPathMetrics>,
         negotiated_ver: u8,
