@@ -388,7 +388,7 @@ impl BgTaskRegistry {
     /// lock, so a replay racing this check either takes over or sees the worker
     /// is free. If no registry has adopted the task, its record is replayable.
     #[cfg(unix)]
-    pub(super) fn release_detached_remote_worker(&self, task: &BgTask) {
+    pub(super) fn release_detached_remote_worker(&self, task: &Arc<BgTask>) {
         let claims = saved_remote_task_claims()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -409,12 +409,23 @@ impl BgTaskRegistry {
                 })
         });
         if let Some(adopter) = adopter {
-            adopter.claim_task_notices(task);
+            let publishes = adopter.claim_task_notices(task);
             if let Err(error) = adopter.resume_remote_task(&task.task_id) {
                 log::warn!(
                     "saved remote task {}: worker handoff failed: {error}",
                     task.task_id
                 );
+            }
+            // Notice publication takes task and completion locks, which must
+            // not nest inside the saved-task claim lock.
+            drop(claims);
+            if publishes {
+                if let Err(error) = adopter.publish_registered_task_notices(task) {
+                    log::warn!(
+                        "saved remote task {}: notice handoff failed: {error}",
+                        task.task_id
+                    );
+                }
             }
         }
     }
