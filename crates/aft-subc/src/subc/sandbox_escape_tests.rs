@@ -917,17 +917,24 @@ async fn sandbox_escape_broca_classic_head_files_one_card_and_preserves_refusals
     assert_eq!(launched[1].requested_tier, RequestedSandboxTier::Native);
     clear_sandbox_spawn_test_seam(&root);
     let ordinary_response = ordinary.response_for_test();
+    // The unit binary cannot re-exec as an AFT sandbox launcher: macOS refuses
+    // the plan as unavailable, and Linux starts the launcher, which rejects its
+    // arguments and exits non-zero. Either way the ordinary call reached the
+    // native plan without a host permission ask.
     if ordinary_response.success {
-        let text = ordinary.text_for_test();
-        assert!(
-            text.as_deref()
-                .is_some_and(|text| text.contains("ordinary")),
-            "{ordinary_response:?} {text:?}"
-        );
+        if ordinary_response.data["exit_code"] == 0 {
+            let text = ordinary.text_for_test();
+            assert!(
+                text.as_deref()
+                    .is_some_and(|text| text.contains("ordinary")),
+                "{ordinary_response:?} {text:?}"
+            );
+        }
     } else {
-        // The unit binary cannot re-exec as an AFT sandbox launcher. Reaching
-        // the native plan still proves the ordinary call did not get a host ask.
-        assert_eq!(ordinary_response.data["code"], "sandbox_unavailable");
+        assert_eq!(
+            ordinary_response.data["code"], "sandbox_unavailable",
+            "{ordinary_response:?}"
+        );
     }
 
     let outside = f.dir.path().join("elsewhere.txt");
