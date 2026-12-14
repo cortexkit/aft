@@ -187,13 +187,16 @@ fn native_principal(root: &Path, session: &str) -> crate::sandbox_spawn::Authent
 }
 
 fn request(command: &str, session: &str, params: Value) -> crate::protocol::RawRequest {
-    serde_json::from_value(json!({
+    let mut request = json!({
         "id": format!("reader-sample-{command}"),
         "command": command,
         "session_id": session,
-        "params": params,
-    }))
-    .unwrap()
+    });
+    request
+        .as_object_mut()
+        .unwrap()
+        .extend(params.as_object().expect("native parameters").clone());
+    serde_json::from_value(request).unwrap()
 }
 
 fn invoke_bash(
