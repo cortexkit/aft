@@ -107,7 +107,7 @@ Use the version you want. Setup pins the version of the CLI that ran it.
 
 **Settings (optional).** AFT reads `~/.config/cortexkit/aft.jsonc` and, per project, `<project>/.cortexkit/aft.jsonc`. Setup adds a `$schema` line and saves your answers to its feature questions there; without setup, AFT uses its defaults. See [Configuration](docs/config.md).
 
-Run `npx @cortexkit/aft@latest doctor` afterwards to check the result.
+Run `npx @cortexkit/aft@0.73.3 doctor` afterwards (the same version as the plugin) to check the result.
 
 ## Uninstall
 
