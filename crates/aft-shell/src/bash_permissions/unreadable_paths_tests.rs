@@ -1,9 +1,13 @@
-use super::{indirect::ShellSyntax, scan::scan_with_syntax};
+use super::{indirect::ShellSyntax, scan::scan_with_syntax, PermissionKind};
 use crate::access_policy::{AccessGrant, AccessOperation};
 use std::path::Path;
 
 fn recovered(command: &str, project: &Path) -> Vec<AccessGrant> {
-    let asks = scan_with_syntax(command, project, project, None, ShellSyntax::Bash);
+    recovered_with_syntax(command, project, ShellSyntax::Bash)
+}
+
+fn recovered_with_syntax(command: &str, project: &Path, syntax: ShellSyntax) -> Vec<AccessGrant> {
+    let asks = scan_with_syntax(command, project, project, None, syntax);
     assert!(asks.iter().any(|ask| ask.unreadable), "{command}: {asks:?}");
     asks.into_iter().flat_map(|ask| ask.targets).collect()
 }
@@ -145,5 +149,98 @@ fn unreadable_paths_do_not_trust_active_aliases_or_locale_strings() {
     ] {
         let targets = recovered(command, project.path());
         assert!(targets.is_empty(), "{command}: {targets:?}");
+    }
+}
+
+#[test]
+fn unreadable_paths_do_not_trust_aliases_in_posix_mode_or_after_eval() {
+    let project = tempfile::tempdir().unwrap();
+    let alias = "alias touch=echo\ntouch /usr/aft-out";
+    let cases = [
+        (format!("set -o posix\n{alias}"), ShellSyntax::Bash),
+        (format!("POSIXLY_CORRECT=1\n{alias}"), ShellSyntax::Bash),
+        (
+            format!("eval 'shopt -s expand_aliases'\n{alias}"),
+            ShellSyntax::Bash,
+        ),
+        (format!("sh -c '{alias}'"), ShellSyntax::Bash),
+        (alias.to_owned(), ShellSyntax::Posix),
+    ];
+    let unexpected: Vec<_> = cases
+        .iter()
+        .filter_map(|(command, syntax)| {
+            let targets = recovered_with_syntax(command, project.path(), *syntax);
+            (!targets.is_empty()).then_some((command, targets))
+        })
+        .collect();
+    assert!(unexpected.is_empty(), "aliased targets: {unexpected:?}");
+}
+
+#[test]
+fn unreadable_paths_keep_targets_in_statements_without_locale_quotes() {
+    let project = tempfile::tempdir().unwrap();
+    for command in [
+        r#"cp f /usr/aft-out; echo $"hi""#,
+        r#"echo $"hi"; cp f /usr/aft-out"#,
+        r#"echo >$"/usr/aft-translated"; echo >/usr/aft-out"#,
+    ] {
+        let targets = recovered(command, project.path());
+        assert_eq!(targets.len(), 1, "{command}: {targets:?}");
+        assert_eq!(targets[0].path, Path::new("/usr/aft-out"), "{command}");
+    }
+}
+
+#[test]
+fn unreadable_paths_keep_targets_after_shopt_queries_and_disables() {
+    let project = tempfile::tempdir().unwrap();
+    for flag in ["-u", "-q"] {
+        let command = format!("shopt {flag} expand_aliases; cp f /usr/aft-out");
+        let targets = recovered(&command, project.path());
+        assert_eq!(targets.len(), 1, "{command}: {targets:?}");
+        assert_eq!(targets[0].path, Path::new("/usr/aft-out"), "{command}");
+    }
+}
+
+#[test]
+fn unreadable_paths_keep_sed_output_names_through_the_newline() {
+    let project = tempfile::tempdir().unwrap();
+    let unexpected: Vec<_> = [
+        ("s/a/b/w /usr/aft-out;p", "/usr/aft-out;p"),
+        ("s/a/b/w /usr/aft-out}\np", "/usr/aft-out}"),
+        ("w /usr/aft-out;p", "/usr/aft-out;p"),
+        ("s/a/b/ew /usr/aft-out", "/usr/aft-out"),
+    ]
+    .into_iter()
+    .filter_map(|(script, path)| {
+        let targets = recovered(&format!("sed -n '{script}' f"), project.path());
+        (!matches!(targets.as_slice(), [target] if target.path == Path::new(path)
+            && target.operation == AccessOperation::Write))
+        .then_some((script, targets))
+    })
+    .collect();
+    assert!(
+        unexpected.is_empty(),
+        "incorrect sed targets: {unexpected:?}"
+    );
+}
+
+#[test]
+fn readable_pushd_follows_the_end_of_options() {
+    let project = tempfile::tempdir().unwrap();
+    for command in ["pushd -- /usr", "pushd '--' /usr"] {
+        let asks = scan_with_syntax(
+            command,
+            project.path(),
+            project.path(),
+            None,
+            ShellSyntax::Bash,
+        );
+        let [ask] = asks.as_slice() else {
+            panic!("expected one outside-directory ask: {command}: {asks:?}");
+        };
+        assert_eq!(ask.kind, PermissionKind::ExternalDirectory);
+        assert!(!ask.unreadable);
+        assert!(matches!(ask.targets.as_slice(), [target]
+            if target.path == Path::new("/usr") && target.operation == AccessOperation::Read));
     }
 }
