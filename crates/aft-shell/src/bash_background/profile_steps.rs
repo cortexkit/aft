@@ -1,10 +1,13 @@
+use std::cell::Cell;
 use std::fmt::Write as _;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use super::{BashStartupStep, CURRENT_SPAWN_RECEIPT};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProfileStep {
+    Plan,
     PinCheck,
     PinRepairWait,
     PinRepair,
@@ -19,9 +22,11 @@ pub(crate) enum ProfileStep {
     Backend,
     Launcher,
     Log,
+    LaunchSetup,
 }
 
 const STEPS: &[(ProfileStep, &str)] = &[
+    (ProfileStep::Plan, "profile_plan"),
     (ProfileStep::PinCheck, "profile_pin_check"),
     (ProfileStep::PinRepairWait, "profile_pin_repair_wait"),
     (ProfileStep::PinRepair, "profile_pin_repair"),
@@ -36,6 +41,7 @@ const STEPS: &[(ProfileStep, &str)] = &[
     (ProfileStep::Backend, "profile_backend"),
     (ProfileStep::Launcher, "profile_launcher"),
     (ProfileStep::Log, "profile_log"),
+    (ProfileStep::LaunchSetup, "profile_launch_setup"),
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -75,7 +81,10 @@ impl ProfileSteps {
             self.pause(now);
         }
         match next {
-            BashStartupStep::Profile => self.resume(now),
+            BashStartupStep::Profile => {
+                self.selected.get_or_insert(ProfileStep::Plan);
+                self.resume(now);
+            }
             // Git policy has its own startup timer. Resume the same profile
             // phase after a Git call, without counting that time twice.
             BashStartupStep::GitPolicy => {}
@@ -116,7 +125,11 @@ fn select(step: Option<ProfileStep>) {
     #[cfg(all(test, target_os = "macos"))]
     MEASURED_STEPS.with_borrow_mut(|steps| {
         if let Some(steps) = steps {
-            steps.select(step, Instant::now());
+            // The standalone profile benchmark stops when the builder returns.
+            steps.select(
+                step.filter(|step| *step != ProfileStep::LaunchSetup),
+                Instant::now(),
+            );
         }
     });
     CURRENT_SPAWN_RECEIPT.with(|slot| {
@@ -153,11 +166,34 @@ pub(crate) fn enter_profile_step(step: ProfileStep) {
     select(Some(step));
 }
 
-pub(crate) struct ProfileStepScope;
+thread_local! {
+    static BUILDING_NATIVE_PROFILE: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) struct ProfileStepScope(bool);
+
+impl ProfileStepScope {
+    pub(crate) fn enter() -> Self {
+        Self(BUILDING_NATIVE_PROFILE.replace(true))
+    }
+}
 
 impl Drop for ProfileStepScope {
     fn drop(&mut self) {
-        select(None);
+        BUILDING_NATIVE_PROFILE.set(self.0);
+        // After building the native profile, shell startup can still block while
+        // preparing the environment or granting access to worker helper programs.
+        enter_profile_step(ProfileStep::LaunchSetup);
+    }
+}
+
+pub(crate) fn note_git_helper_spawned() {
+    if BUILDING_NATIVE_PROFILE.get() {
+        CURRENT_SPAWN_RECEIPT.with_borrow(|slot| {
+            if let Some(receipt) = slot {
+                receipt.profile_git_helpers.fetch_add(1, Ordering::Relaxed);
+            }
+        });
     }
 }
 
@@ -174,45 +210,54 @@ mod tests {
         let at = |ms| start + Duration::from_millis(ms);
         let mut steps = StartupSteps::new(start);
         steps.enter(Profile, at(2));
+        assert_eq!(
+            steps.snapshot(at(3), 0).format_steps(),
+            "admission:2ms,profile:1ms(running),profile_plan:1ms(running),profile_git_helpers:0"
+        );
         steps.profile.select(Some(ProfileStep::PinCheck), at(3));
         steps
             .profile
             .select(Some(ProfileStep::PinRepairWait), at(8));
-        let waiting = steps.snapshot(at(11));
+        let waiting = steps.snapshot(at(11), 0);
         assert_eq!(waiting.current(), Profile);
         assert_eq!(waiting.current().description(), "sandbox profile build");
         assert_eq!(
             waiting.format_steps(),
-            "admission:2ms,profile:9ms(running),profile_pin_check:5ms,profile_pin_repair_wait:3ms(running)"
+            concat!(
+                "admission:2ms,profile:9ms(running),profile_plan:1ms,profile_pin_check:5ms",
+                ",profile_pin_repair_wait:3ms(running),profile_git_helpers:0"
+            )
         );
 
         steps.profile.select(Some(ProfileStep::PinRepair), at(11));
         steps.profile.select(Some(ProfileStep::TaskImage), at(15));
         steps.profile.select(Some(ProfileStep::Body), at(20));
         steps.enter(GitPolicy, at(24));
-        let git = steps.snapshot(at(27));
+        let git = steps.snapshot(at(27), 1);
         assert_eq!(git.current(), GitPolicy);
-        assert!(git.format_steps().ends_with("profile_body:4ms"));
+        assert!(git
+            .format_steps()
+            .ends_with("profile_body:4ms,profile_git_helpers:1"));
 
         steps.enter(Profile, at(30));
         steps
             .profile
             .select(Some(ProfileStep::Canonicalize), at(36));
-        let building = steps.snapshot(at(40));
+        let building = steps.snapshot(at(40), 2);
         assert_eq!(
             building.format_steps(),
             concat!(
                 "admission:2ms,git_policy:6ms,profile:32ms(running)",
-                ",profile_pin_check:5ms,profile_pin_repair_wait:3ms,profile_pin_repair:4ms",
-                ",profile_task_image:5ms,profile_body:10ms,profile_canonicalize:4ms(running)"
+                ",profile_plan:1ms,profile_pin_check:5ms,profile_pin_repair_wait:3ms,profile_pin_repair:4ms",
+                ",profile_task_image:5ms,profile_body:10ms,profile_canonicalize:4ms(running),profile_git_helpers:2"
             )
         );
 
-        steps.profile.select(None, at(42));
+        steps.profile.select(Some(ProfileStep::LaunchSetup), at(42));
         steps.enter(ControlFiles, at(45));
-        assert!(steps
-            .snapshot(at(47))
-            .format_steps()
-            .ends_with("profile_canonicalize:6ms,control_files:2ms(running)"));
+        assert!(steps.snapshot(at(47), 2).format_steps().ends_with(concat!(
+            "profile_canonicalize:6ms,profile_launch_setup:3ms,",
+            "profile_git_helpers:2,control_files:2ms(running)"
+        )));
     }
 }

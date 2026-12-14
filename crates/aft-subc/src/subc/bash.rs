@@ -10676,6 +10676,75 @@ mod grant_path_tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn bash_deadline_warning_names_running_profile_work_and_spawned_git_helpers() {
+        fn hold_during_git_policy(req: RawRequest, ctx: &AppContext) -> Response {
+            use aft_engine::test_bridge::bash_remote::{
+                git_policy_cache_support::{git_ok, with_next_git_spawn_checkpoint, Fixture},
+                sandbox_spawn::install_sandbox_launcher_for_test,
+            };
+
+            let fixture = Fixture::new();
+            let config = ctx.config();
+            let root = config.project_root.as_deref().unwrap();
+            fixture.register_root(root);
+            git_ok(root, &["init", "--quiet"]);
+            let _launcher =
+                install_sandbox_launcher_for_test(root, std::env::current_exe().unwrap());
+            let profile_ctx = super::super::test_support::test_ctx();
+            profile_ctx.update_config(|profile_config| {
+                profile_config.project_root.clone_from(&config.project_root);
+                profile_config.storage_dir.clone_from(&config.storage_dir);
+                profile_config.sandbox.profile.head = crate::config::SandboxMode::Standard;
+                profile_config.github.shim = false;
+                profile_config.git.co_author = "off".into();
+            });
+            with_next_git_spawn_checkpoint(hold_startup_checkpoint, || {
+                running_bash_stub(req, &profile_ctx)
+            })
+        }
+
+        let (response, lines) = crate::logging::capture_log_lines(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let (mut startup, done) = startup_case(hold_during_git_policy, 3_000).await;
+                    let response = done.response_for_test().data.clone();
+                    startup.finish().await;
+                    assert!(!startup.call.dir.path().join("started-command").exists());
+                    response
+                })
+        });
+
+        assert_eq!(response["code"], "bash_start_deadline");
+        let message = response["message"].as_str().unwrap();
+        assert!(message.contains("Git policy discovery"), "{message}");
+        assert!(!message.contains("git_helpers"), "{message}");
+        let warning = lines
+            .iter()
+            .find(|line| line.starts_with("WARN ") && line.contains("bash startup reply deadline"))
+            .expect("startup deadline warning was captured");
+        let steps = warning.split_once("steps=").unwrap().1;
+        let timing = |name| {
+            steps.split(',').find_map(|step| {
+                let (label, duration) = step.split_once(':')?;
+                (label == name).then_some(duration)
+            })
+        };
+        assert!(
+            timing("git_policy").unwrap().ends_with("ms(running)"),
+            "{warning}"
+        );
+        assert!(
+            timing("profile_paths").unwrap().ends_with("ms"),
+            "{warning}"
+        );
+        assert_eq!(timing("profile_git_helpers"), Some("1"), "{warning}");
+    }
+
     #[tokio::test]
     async fn bash_deadline_names_enospc_during_task_directory_creation() {
         let (mut startup, done) = startup_case(disk_full_stub, 1500).await;

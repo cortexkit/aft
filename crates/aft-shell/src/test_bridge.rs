@@ -313,6 +313,7 @@ pub mod git_policy_bench_support {
 #[cfg(unix)]
 pub mod git_policy_cache_support {
     pub use crate::sandbox_spawn::git_policy_cache_fixture::{commit, git_ok, Fixture};
+    pub use crate::sandbox_spawn::git_policy_process::with_next_git_spawn_checkpoint;
 }
 
 pub mod secrets_support {
