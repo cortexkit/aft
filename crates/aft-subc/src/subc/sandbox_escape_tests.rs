@@ -30,6 +30,9 @@ fn escape_worker(f: &Fixture) -> RouteIdentity {
     let worker = identity(&root, Some(stamp));
     access_grants::register(&worker, &f.ctx).unwrap();
     assert!(access_grants::alfonso_worker(&worker));
+    // Model-only replies: a worker's escape must still count as having a
+    // responder (Cingulate asks its shell questions), not as a route without one.
+    assert!(worker.reply_policy().model_only);
     worker
 }
 
@@ -255,6 +258,38 @@ fn head_with_host(f: &Fixture) -> RouteIdentity {
     };
     *principal_id = Some("direct".into());
     assert!(!identity.reply_policy().model_only);
+    identity
+}
+
+/// A classic Model Runner head, bound like the live Broca head: replies are
+/// model-only and the route has no elicitation, so nobody on it can answer a
+/// shell permission question.
+#[cfg(unix)]
+fn broca_head(f: &Fixture) -> RouteIdentity {
+    let root = f.ctx.config().project_root.clone().unwrap();
+    let session = "alfonso:head:agent_broca_fixture";
+    let mut scope = stamp(session, "head", None);
+    scope.attributes.agent_id = Some("agent_broca_fixture".into());
+    let mut identity = identity(&root, Some(scope));
+    let data = Arc::get_mut(&mut identity.0).unwrap();
+    data.harness = "broca".into();
+    data.held_reply = true;
+    data.call_keepalive = true;
+    data.call_yield = true;
+    data.tool_result_body = true;
+    if let AuthenticatedPrincipal::RouteBind {
+        harness,
+        route_channel,
+        ..
+    } = &mut data.spawn_principal
+    {
+        *harness = "broca".into();
+        *route_channel = 10;
+    }
+    assert!(identity.run_owner.is_none());
+    assert!(!identity.consumer_elicitation_capable);
+    assert!(identity.reply_policy().model_only);
+    access_grants::register(&identity, &f.ctx).unwrap();
     identity
 }
 
@@ -769,28 +804,7 @@ async fn sandbox_escape_broca_classic_head_files_one_card_and_preserves_refusals
     assert_eq!(config.sandbox.escape, SandboxEscape::Ask);
     assert!(!config.bash_permissions);
 
-    let session = "alfonso:head:agent_broca_fixture";
-    let mut scope = stamp(session, "head", None);
-    scope.attributes.agent_id = Some("agent_broca_fixture".into());
-    let mut identity = identity(&root, Some(scope));
-    let data = Arc::get_mut(&mut identity.0).unwrap();
-    data.harness = "broca".into();
-    data.held_reply = true;
-    data.call_keepalive = true;
-    data.call_yield = true;
-    data.tool_result_body = true;
-    if let AuthenticatedPrincipal::RouteBind {
-        harness,
-        route_channel,
-        ..
-    } = &mut data.spawn_principal
-    {
-        *harness = "broca".into();
-        *route_channel = 10;
-    }
-    assert!(identity.run_owner.is_none());
-    assert!(!identity.consumer_elicitation_capable);
-    access_grants::register(&identity, &f.ctx).unwrap();
+    let identity = broca_head(&f);
     install_sandbox_spawn_test_seam(root.clone());
 
     let call_key = "broca-first-card";
@@ -997,6 +1011,172 @@ async fn sandbox_escape_broca_classic_head_files_one_card_and_preserves_refusals
         })
         .unwrap();
     assert_eq!(count, 1);
+}
+
+/// Submit one head's bash call with the ask route that tool dispatch installs
+/// for it, and return its reply. Fails if a sandbox escape card is filed first.
+#[cfg(unix)]
+async fn head_bash_reply(
+    f: &Fixture,
+    identity: &RouteIdentity,
+    request_id: &str,
+    arguments: Value,
+) -> super::super::bash::BashDeferredCompletion {
+    let mut completed = {
+        let _ask_route = crate::access_policy::ask_route_guard(Some(
+            access_grants::ask_route_for_call(identity, "bash", &arguments),
+        ));
+        submit_scoped_bash(f, identity, request_id, arguments).0
+    };
+    tokio::select! {
+        done = completed.recv() => done.expect("head bash reply"),
+        card = wait_for_request(&f.fake) => panic!(
+            "{request_id}: a sandbox escape card was filed before the outside-project check: {card}"
+        ),
+    }
+}
+
+/// Every head's sandbox escape keeps the shell scanner, whether or not its
+/// route can answer shell questions. So the outside-project policy refuses, or
+/// asks about, a named write outside the project before any escape card is
+/// filed, with the sandbox not strict and `bash_permissions` off.
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_outside_write_is_asked_or_refused_for_every_head() {
+    use crate::config::OutsideProject;
+
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    f.ctx
+        .update_config(|config| config.sandbox.profile.head = SandboxMode::Credentials);
+    assert!(!f.ctx.config().bash_permissions);
+    let outside = f.dir.path().join("outside-escape-write.txt");
+    let command = format!("printf x > '{}'", outside.display());
+    let arguments = json!({"command": command, "escape_sandbox": "Write outside the project."});
+    for (name, identity) in [("direct", head_with_host(&f)), ("broca", broca_head(&f))] {
+        f.ctx
+            .update_config(|cfg| cfg.file_access.outside_project = OutsideProject::Refuse);
+        let refused = head_bash_reply(
+            &f,
+            &identity,
+            &format!("{name}-outside-refuse"),
+            arguments.clone(),
+        )
+        .await;
+        let response = refused.response_for_test();
+        assert_eq!(
+            response.data["code"], "path_outside_root",
+            "{name}: {response:?}"
+        );
+
+        f.ctx
+            .update_config(|cfg| cfg.file_access.outside_project = OutsideProject::Ask);
+        let asked = head_bash_reply(
+            &f,
+            &identity,
+            &format!("{name}-outside-ask"),
+            arguments.clone(),
+        )
+        .await;
+        let response = asked.response_for_test();
+        assert_eq!(
+            response.data["code"],
+            crate::protocol::ERROR_PERMISSION_REQUIRED,
+            "{name}: {response:?}"
+        );
+        let asks: Vec<crate::bash_permissions::PermissionAsk> =
+            serde_json::from_value(response.data["asks"].clone()).unwrap();
+        // The redirect target's folder is the outside directory being asked about.
+        let outside_dir = f.dir.path().file_name().unwrap().to_string_lossy();
+        assert!(
+            asks.iter().any(|ask| {
+                ask.kind == crate::bash_permissions::PermissionKind::ExternalDirectory
+                    && (ask
+                        .patterns
+                        .iter()
+                        .any(|p| p.contains(outside_dir.as_ref()))
+                        || ask
+                            .targets
+                            .iter()
+                            .any(|t| t.path.ends_with("outside-escape-write.txt")))
+            }),
+            "{name}: {asks:?}"
+        );
+        if name == "broca" {
+            let text = asked.text_for_test().unwrap();
+            assert!(
+                text.starts_with("Permission required to ")
+                    && text.ends_with(
+                        ". This session cannot approve shell permissions. The command was not run."
+                    ),
+                "{text}"
+            );
+        }
+    }
+    assert!(f.fake.calls("consent.request").is_empty());
+    assert!(!outside.exists());
+}
+
+/// An ordinary call does not go through the escape preflight, so the server
+/// does not turn the shell scanner on for it. With the sandbox not strict and
+/// `bash_permissions` off, a write outside the project reaches the native
+/// launch plan with no outside-project ask or refusal, on either kind of head.
+/// This pins today's ordinary behavior; the escape test above covers the
+/// scanner on the escape path.
+#[cfg(unix)]
+#[tokio::test]
+async fn ordinary_head_bash_outside_write_is_not_scanned_outside_strict() {
+    use crate::config::OutsideProject;
+    use crate::sandbox_spawn::{
+        clear_sandbox_spawn_test_seam, install_sandbox_spawn_test_seam,
+        sandbox_spawn_test_observations, RequestedSandboxTier,
+    };
+
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    let root = f.ctx.config().project_root.clone().unwrap();
+    f.ctx
+        .update_config(|config| config.sandbox.profile.head = SandboxMode::Credentials);
+    assert!(!f.ctx.config().bash_permissions);
+    let outside = f.dir.path().join("outside-ordinary-write.txt");
+    let arguments = json!({"command": format!("printf x > '{}'", outside.display()), "wait": true});
+    install_sandbox_spawn_test_seam(root.clone());
+    for (name, identity) in [("direct", head_with_host(&f)), ("broca", broca_head(&f))] {
+        for policy in [OutsideProject::Refuse, OutsideProject::Ask] {
+            f.ctx
+                .update_config(|cfg| cfg.file_access.outside_project = policy);
+            let before = sandbox_spawn_test_observations(&root).len();
+            let done = head_bash_reply(
+                &f,
+                &identity,
+                &format!("{name}-ordinary-{policy:?}"),
+                arguments.clone(),
+            )
+            .await;
+            let response = done.response_for_test();
+            assert_ne!(
+                response.data["code"], "path_outside_root",
+                "{name} {policy:?}: {response:?}"
+            );
+            assert_ne!(
+                response.data["code"],
+                crate::protocol::ERROR_PERMISSION_REQUIRED,
+                "{name} {policy:?}: {response:?}"
+            );
+            let launched = sandbox_spawn_test_observations(&root);
+            assert_eq!(
+                launched.len(),
+                before + 1,
+                "{name} {policy:?}: {response:?}"
+            );
+            assert_eq!(
+                launched[before].requested_tier,
+                RequestedSandboxTier::Native
+            );
+        }
+    }
+    clear_sandbox_spawn_test_seam(&root);
+    assert!(f.fake.calls("consent.request").is_empty());
 }
 
 #[cfg(unix)]
@@ -1386,7 +1566,12 @@ async fn sandbox_escape_allow_audits_a_finished_background_task_and_consumes_the
     assert!(f.fake.calls("consent.request").is_empty());
 
     let approved = AUTO_APPROVED_REQUEST.lock().unwrap().take().unwrap();
-    let replay = actual_bash(approved, &identity, &f.ctx);
+    // A replayed request arrives through the same route, which the server marks
+    // as having nobody to answer shell questions when its replies are model-only.
+    let replay = crate::bash_permissions::with_no_shell_permission_responder(
+        identity.reply_policy().model_only,
+        || actual_bash(approved, &identity, &f.ctx),
+    );
     assert!(!replay.success, "{replay:?}");
     assert_eq!(replay.data["code"], "sandbox_escalation_denied");
     assert_eq!(replay.data["mismatch_class"], "consumed", "{replay:?}");
