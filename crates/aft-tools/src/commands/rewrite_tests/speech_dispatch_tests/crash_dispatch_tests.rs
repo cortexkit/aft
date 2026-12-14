@@ -42,7 +42,7 @@ impl RelayTransport for NoSend {
         _session: &str,
         _scope: Option<&subc_client_rs::ScopeSelector>,
         _body: Value,
-    ) -> Result<Value, TransportError> {
+    ) -> (Result<Value, TransportError>, ActionDigestOutcome) {
         panic!("recovery must not silently send an already-queued attempt")
     }
 }

@@ -279,13 +279,141 @@ fn relay_log_line_carries_session_task_and_nonce_digest_but_no_ticket_or_scope()
     assert!(reply.ok);
     assert_eq!(lines.len(), 1);
     let line = &lines[0];
+    // The fake has no digest capability, so the gate omits the digest.
+    // The log must use the gate's real decision, not a recomputed copy.
     assert_eq!(
         line,
-        &format!("gh_shim relay: op=gh_shim.bot_request session=ses-log task=call-log-7 nonce_digest={} action=issue reaction repository=org/repo path=stamp outcome=completed", blake3::hash(b"nonce-log-42").to_hex())
+        &format!("gh_shim relay: op=gh_shim.bot_request session=ses-log task=call-log-7 nonce_digest={} action=issue reaction repository=org/repo action_digest=omitted reason=capability_absent path=stamp outcome=completed", blake3::hash(b"nonce-log-42").to_hex())
     );
     assert!(!line.contains("nonce-log-42"));
     assert!(!line.contains(&ticket));
     assert!(!line.contains("head-ref-1"));
+}
+
+/// The relay log reports the action-digest send gate's real decision: `sent`
+/// with the 12-hex prefix that was actually added to the wire body, or
+/// `omitted` with the reason no digest was sent. Both the bot-write and the
+/// credential-free read paths use the gate's decision, never a recomputed copy.
+#[test]
+fn relay_log_reports_action_digest_for_bot_and_read_sent_and_omitted() {
+    use crate::gh_shim::vocabulary;
+
+    // Bot write sent: capable fake plus a vendored action inserts the digest.
+    let live = crate::gh_shim_ticket::ScopedTicket::issue("ses-digest-sent", "call-sent", "/p");
+    let transport = FakeTransport::scoped_with_digest();
+    let (reply, lines) = run_with_scopes(
+        &transport,
+        BOT_REQUEST_OPERATION,
+        bot_params(live.value().unwrap(), "nonce-sent"),
+        &scopes_for("ses-digest-sent", Some(delegating_stamp())),
+    );
+    assert!(reply.ok, "{:?}", reply.data);
+    assert_eq!(lines.len(), 1);
+    let calls = transport.calls();
+    assert_eq!(calls.len(), 1);
+    let sent_digest = calls[0].2["arguments"]["action_digest"]
+        .as_str()
+        .expect("capable gate inserts the digest")
+        .to_string();
+    assert_eq!(sent_digest.len(), 64, "full SHA-256 hex digest on the wire");
+    assert!(
+        lines[0].contains(&format!("action_digest=sent prefix={}", &sent_digest[..12])),
+        "{}",
+        lines[0]
+    );
+    // The logged prefix must match the vocabulary digest for this request,
+    // proving the log used the gate's decision.
+    let expected = vocabulary::write_digest(calls[0].2.pointer("/arguments/request").unwrap())
+        .expect("vendored bot action has a digest");
+    assert_eq!(sent_digest, expected);
+    assert!(
+        !lines[0].contains(&sent_digest[12..]),
+        "only the prefix is logged"
+    );
+
+    // Bot write omitted when the provider never advertised the capability.
+    let live = crate::gh_shim_ticket::ScopedTicket::issue("ses-digest-absent", "call-absent", "/p");
+    let transport = FakeTransport::scoped();
+    let (reply, lines) = run_with_scopes(
+        &transport,
+        BOT_REQUEST_OPERATION,
+        bot_params(live.value().unwrap(), "nonce-absent"),
+        &scopes_for("ses-digest-absent", Some(delegating_stamp())),
+    );
+    assert!(reply.ok, "{:?}", reply.data);
+    assert!(transport.calls()[0].2["arguments"]
+        .get("action_digest")
+        .is_none());
+    assert!(
+        lines[0].contains("action_digest=omitted reason=capability_absent"),
+        "{}",
+        lines[0]
+    );
+
+    // Bot write omitted when the vocabulary has no digest for the action,
+    // even though the provider advertises the capability.
+    let live =
+        crate::gh_shim_ticket::ScopedTicket::issue("ses-digest-unknown", "call-unknown", "/p");
+    let transport = FakeTransport::scoped_with_digest();
+    let mut params = bot_params(live.value().unwrap(), "nonce-unknown");
+    params["request"]["action"] = json!("unknown-action-not-for-log");
+    let (reply, lines) = run_with_scopes(
+        &transport,
+        BOT_REQUEST_OPERATION,
+        params,
+        &scopes_for("ses-digest-unknown", Some(delegating_stamp())),
+    );
+    // The write still relays (unknown actions log as `-`), but the digest
+    // gate omits because the vocabulary has no digest for it.
+    assert!(reply.ok, "{:?}", reply.data);
+    assert!(transport.calls()[0].2["arguments"]
+        .get("action_digest")
+        .is_none());
+    assert!(
+        lines[0].contains("action_digest=omitted reason=no_vocabulary_action"),
+        "{}",
+        lines[0]
+    );
+
+    // Read sent: capable fake plus a vendored read inserts the digest.
+    let ticket = crate::gh_shim_ticket::ScopedTicket::issue("ses-read-sent", "read-call", "/p");
+    let transport = FakeTransport::scoped_with_digest();
+    let (reply, lines) = run_with_scopes(
+        &transport,
+        READ_REQUEST_OPERATION,
+        read_params(ticket.value().unwrap()),
+        &scopes_for("ses-read-sent", Some(read_worker_stamp())),
+    );
+    assert!(reply.ok, "{:?}", reply.data);
+    let calls = transport.calls();
+    assert_eq!(calls.len(), 1);
+    let sent_digest = calls[0].2["arguments"]["action_digest"]
+        .as_str()
+        .expect("capable read gate inserts the digest")
+        .to_string();
+    assert!(
+        lines[0].contains(&format!("action_digest=sent prefix={}", &sent_digest[..12])),
+        "{}",
+        lines[0]
+    );
+    // Read omitted when the provider never advertised the capability.
+    let ticket = crate::gh_shim_ticket::ScopedTicket::issue("ses-read-absent", "read-call", "/p");
+    let transport = FakeTransport::scoped();
+    let (reply, lines) = run_with_scopes(
+        &transport,
+        READ_REQUEST_OPERATION,
+        read_params(ticket.value().unwrap()),
+        &scopes_for("ses-read-absent", Some(read_worker_stamp())),
+    );
+    assert!(reply.ok, "{:?}", reply.data);
+    assert!(transport.calls()[0].2["arguments"]
+        .get("action_digest")
+        .is_none());
+    assert!(
+        lines[0].contains("action_digest=omitted reason=capability_absent"),
+        "{}",
+        lines[0]
+    );
 }
 
 #[test]
@@ -1192,8 +1320,8 @@ async fn overlapping_writes_for_one_session_keep_their_shared_route_until_both_f
         result
     };
     let (first, second) = tokio::join!(first, second);
-    assert!(second.is_ok(), "{second:?}");
-    assert!(first.is_ok(), "the first write lost its route: {first:?}");
+    assert!(second.0.is_ok(), "{second:?}");
+    assert!(first.0.is_ok(), "the first write lost its route: {first:?}");
     assert_eq!(daemon.opens().len(), 1, "both writes used one route");
     assert_eq!(daemon.requests().len(), 2);
     assert_eq!(daemon.closes(1).await.len(), 1);
@@ -1619,6 +1747,7 @@ async fn read_bulk_selection_follows_each_routes_live_advertisement() {
         let result = transport
             .plexus("/p", "read-bulk-session", Some(&selector), tool.clone())
             .await
+            .0
             .unwrap();
         assert_eq!(result, expected_reply);
         let requests = daemon.requests();
@@ -1709,6 +1838,7 @@ async fn action_digest_read_routing_requires_advertisement_and_uses_the_matching
         let reply = transport
             .plexus("/p", "read-digest-session", Some(&selector), call.clone())
             .await
+            .0
             .unwrap();
         let all_requests = daemon.requests();
         let sent = &all_requests[before..];
@@ -1803,6 +1933,7 @@ async fn not_sent_invalid_read_retries_without_digest_on_the_same_route() {
             let reply = transport
                 .plexus("/p", "read-downgrade", Some(&selector), tool.clone())
                 .await
+                .0
                 .unwrap();
             assert_eq!(reply, json!({"result":{"sent":true}}), "bulk: {bulk}");
             tokio::time::timeout(Duration::from_secs(3), refresh.notified())
@@ -1894,6 +2025,7 @@ async fn digest_read_downgrade_requires_not_sent_invalid_request_and_is_not_repe
         let reply = transport
             .plexus("/p", "read-refusal", Some(&selector), request.clone())
             .await
+            .0
             .unwrap();
         assert_eq!(reply, refusal);
         let requests: Vec<_> = daemon
@@ -1964,6 +2096,7 @@ async fn action_digest_in_scoped_reservation_stays_outside_the_bot_request() {
                 tokio::time::Instant::now() + Duration::from_secs(5),
             )
             .await
+            .0
             .unwrap();
         let reply = slot.send().unwrap().response().await.unwrap();
         assert_eq!(reply["result"]["sent"], true);
@@ -1975,6 +2108,7 @@ async fn action_digest_in_scoped_reservation_stays_outside_the_bot_request() {
                 legacy.clone(),
             )
             .await
+            .0
             .unwrap();
         assert_eq!(direct["result"]["sent"], true);
         let sent = daemon.requests();
@@ -2017,6 +2151,7 @@ async fn bound_bot_observation_survives_relay_restart_and_empty_binding_read() {
             agent_bindings_call("agent-x"),
         )
         .await
+        .0
         .unwrap();
     assert!(!marker.exists());
     *response.lock().unwrap() = json!({"result":{"repo_binding_generation":2,"bindings":[
@@ -2030,6 +2165,7 @@ async fn bound_bot_observation_survives_relay_restart_and_empty_binding_read() {
             agent_bindings_call("agent-x"),
         )
         .await
+        .0
         .unwrap();
     assert!(marker.is_file());
     drop(transport);
@@ -2044,6 +2180,7 @@ async fn bound_bot_observation_survives_relay_restart_and_empty_binding_read() {
             agent_bindings_call("agent-x"),
         )
         .await
+        .0
         .unwrap();
     assert!(marker.is_file());
 }
@@ -2100,6 +2237,7 @@ async fn assert_legacy_writes(transport: &SubcRelayTransport, daemon: &FakeDaemo
     let slot = transport
         .reserve_scoped("/p", "reserved", &stamp, body.clone(), deadline)
         .await
+        .0
         .unwrap();
     assert_eq!(
         slot.send().unwrap().response().await.unwrap()["result"]["sent"],
@@ -2112,6 +2250,7 @@ async fn assert_legacy_writes(transport: &SubcRelayTransport, daemon: &FakeDaemo
     )
     .await
     .unwrap()
+    .0
     .unwrap();
     assert_eq!(answer["result"]["sent"], true);
     let writes: Vec<_> = daemon
@@ -2145,6 +2284,7 @@ async fn binding_reply_survives_governance_marker_io_failure() {
             agent_bindings_call("agent-x"),
         )
         .await
+        .0
         .unwrap();
     assert_eq!(reply, expected);
 }
@@ -2595,7 +2735,7 @@ async fn validated_head_codemode_is_not_a_worker_write_but_invalid_head_is() {
         let mut params = bot_params("not-used-by-this-admission-unit", "codemode-write");
         params["request"]["metadata"]["agent_id"] = json!("agent-fixture");
         let transport = FakeTransport::scoped();
-        let (answer, _) = bot_request(
+        let (answer, _, _) = bot_request(
             &transport,
             &redeemed,
             Some(&head),
@@ -2642,6 +2782,7 @@ async fn published_sdk_reservation_does_not_send_until_committed_and_releases_on
             tokio::time::Instant::now() + RELAY_CALL_TIMEOUT,
         ))
         .await
+        .0
         .expect("published SUBC 0.32.7 must reserve rather than return guard_unsupported");
     assert!(
         writes().is_empty(),
@@ -2660,6 +2801,7 @@ async fn published_sdk_reservation_does_not_send_until_committed_and_releases_on
             tokio::time::Instant::now() + RELAY_CALL_TIMEOUT,
         ))
         .await
+        .0
         .unwrap();
     assert!(writes().is_empty());
     let queued = sent.send().unwrap();
@@ -2693,6 +2835,7 @@ async fn published_sdk_reservation_names_scoped_route_end_before_any_send() {
             tokio::time::Instant::now() + RELAY_CALL_TIMEOUT,
         ))
         .await
+        .0
         .err()
         .expect("an ended epoch-pinned route cannot reserve a mutation");
     assert_eq!(
@@ -2759,6 +2902,7 @@ async fn published_sdk_reservation_expired_budget_names_timeout_without_enqueuin
             tokio::time::Instant::now() - Duration::from_millis(1),
         )
         .await
+        .0
         .err()
         .unwrap();
     assert_eq!(error.reason, "reservation_timeout");
@@ -2786,6 +2930,7 @@ async fn published_sdk_reservation_reply_drop_releases_its_scoped_lease_after_en
             tokio::time::Instant::now() + RELAY_CALL_TIMEOUT,
         ))
         .await
+        .0
         .unwrap();
     let queued = slot.send().unwrap();
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -2819,6 +2964,7 @@ async fn published_sdk_reservation_old_connection_cleanup_cannot_close_a_replace
             tokio::time::Instant::now() + RELAY_CALL_TIMEOUT,
         ))
         .await
+        .0
         .unwrap();
     // Keep the old socket alive so its GOODBYE proves lease cleanup rather
     // than disappearing with the last consumer when the reservation drops.
@@ -2835,6 +2981,7 @@ async fn published_sdk_reservation_old_connection_cleanup_cannot_close_a_replace
             tokio::time::Instant::now() + RELAY_CALL_TIMEOUT,
         ))
         .await
+        .0
         .unwrap();
     drop(old);
     assert_eq!(
@@ -2874,6 +3021,7 @@ async fn published_sdk_reservation_deadline_bounds_waiting_for_the_consumer_slot
     drop(slot);
     let refusal = result
         .expect("the reservation deadline must bound consumer-slot contention")
+        .0
         .err()
         .expect("no reservation is possible while the consumer slot is locked");
     assert_eq!(
@@ -2908,6 +3056,7 @@ async fn published_sdk_reservation_deadline_bounds_waiting_for_a_route_lease() {
     drop(holders);
     let refusal = result
         .expect("the reservation deadline must bound route-lease contention")
+        .0
         .err()
         .expect("no reservation is possible while route leases are locked");
     assert_eq!(refusal.reason, "reservation_timeout");
@@ -2958,6 +3107,7 @@ async fn published_sdk_reservation_deadline_during_open_retains_cleanup_ownershi
     let refusal = clock
         .wait(&mut result)
         .await
+        .0
         .err()
         .expect("the paused open must not produce a reservation before the deadline");
     pause.resume.notify_one();
@@ -3061,6 +3211,7 @@ async fn governed_write_reply_budget_starts_at_send_and_outlasts_preflight() {
             tokio::time::Instant::now() + Duration::from_millis(500),
         ))
         .await
+        .0
         .unwrap();
     tokio::time::advance(Duration::from_millis(400)).await;
     let queued = slot.send().unwrap();
@@ -3105,6 +3256,7 @@ async fn governed_write_reply_after_lease_budget_is_still_unknown_without_resend
             tokio::time::Instant::now() + Duration::from_millis(500),
         ))
         .await
+        .0
         .unwrap();
     let queued = slot.send().unwrap();
     clock.wait(pause.received.notified()).await;
@@ -3206,7 +3358,7 @@ async fn warming_reservation_is_a_retryable_pre_send_outage_not_a_binding_refusa
     let open_budget = Duration::from_millis(40);
     let transport = SubcRelayTransport::with_consumer(consumer, Some(open_budget));
     let stamp = delegating_stamp();
-    let (result, ()) = clock
+    let (result, _outcome) = clock
         .wait(async {
             tokio::join!(
                 transport.reserve_scoped(
@@ -3227,7 +3379,7 @@ async fn warming_reservation_is_a_retryable_pre_send_outage_not_a_binding_refusa
             )
         })
         .await;
-    let error = match result {
+    let error = match result.0 {
         Ok(_) => panic!("warming cannot admit a write"),
         Err(error) => error,
     };
@@ -3288,6 +3440,7 @@ async fn a_long_reply_budget_does_not_allow_enqueue_after_preflight_expires() {
             tokio::time::Instant::now() + Duration::from_secs(1),
         ))
         .await
+        .0
         .unwrap();
     tokio::time::advance(Duration::from_secs(2)).await;
     let error = slot
@@ -3316,6 +3469,7 @@ async fn real_route_open_policy_refusal_never_acquires_the_outage_retry_marker()
             tokio::time::Instant::now() + Duration::from_secs(1),
         ))
         .await
+        .0
         .err()
         .unwrap();
     assert!(!error.retry_before_send);
@@ -3344,7 +3498,7 @@ async fn shim_binding_version_check_retries_only_a_pre_send_outage_once() {
             Err(unavailable.clone())
         });
         let started = tokio::time::Instant::now();
-        let reply = bindings_read(&transport, &redeemed).await;
+        let (reply, _) = bindings_read(&transport, &redeemed).await;
         if recover {
             assert_eq!(reply, RelayReply::relayed(bindings.clone()));
         } else {
@@ -3365,7 +3519,7 @@ async fn shim_binding_version_check_retries_only_a_pre_send_outage_once() {
         message: "no binding".into(),
     };
     transport.push_plexus(Err(denied.clone()));
-    let reply = bindings_read(&transport, &redeemed).await;
+    let (reply, _) = bindings_read(&transport, &redeemed).await;
     assert_eq!(reply, transport_refusal("plexus", denied));
     assert_eq!(transport.calls().len(), 1);
 }

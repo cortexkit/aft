@@ -1,5 +1,5 @@
 use super::*;
-use crate::gh_shim_relay::{RelayTransport, ScopeSelector, TransportError};
+use crate::gh_shim_relay::{ActionDigestOutcome, RelayTransport, ScopeSelector, TransportError};
 use crate::gh_shim_ticket::{PendingTicket, ScopedTicket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -74,7 +74,7 @@ impl RelayTransport for Transport {
         session: &str,
         scope: Option<&ScopeSelector>,
         body: Value,
-    ) -> Result<Value, TransportError> {
+    ) -> (Result<Value, TransportError>, ActionDigestOutcome) {
         self.calls.fetch_add(1, Ordering::SeqCst);
         assert_eq!(project, "/server/project");
         assert!(session.starts_with("ses-broker-test-"));
@@ -83,7 +83,10 @@ impl RelayTransport for Transport {
         assert_eq!(body["arguments"]["repository"], "cortexkit/aft");
         assert!(body["arguments"].get("principal").is_none());
         self.requests.lock().unwrap().push(body);
-        Ok(json!({"sentinel":"worker-bound-read"}))
+        (
+            Ok(json!({"sentinel":"worker-bound-read"})),
+            ActionDigestOutcome::omitted_not_applicable(),
+        )
     }
     fn opens_scoped_routes(&self) -> bool {
         true
@@ -828,7 +831,7 @@ async fn gh_shim_broker_revocation_discards_in_flight_reply() {
             session: &str,
             scope: Option<&ScopeSelector>,
             body: Value,
-        ) -> Result<Value, TransportError> {
+        ) -> (Result<Value, TransportError>, ActionDigestOutcome) {
             let reply = self.inner.plexus(root, session, scope, body).await;
             self.reached.notify_one();
             self.resume.notified().await;
@@ -1142,9 +1145,12 @@ async fn gh_shim_broker_raw_request_uses_real_signed_manifest_binding() {
             _: &str,
             _: Option<&ScopeSelector>,
             _: Value,
-        ) -> Result<Value, TransportError> {
+        ) -> (Result<Value, TransportError>, ActionDigestOutcome) {
             self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(json!({"sentinel":"signed-worker-read"}))
+            (
+                Ok(json!({"sentinel":"signed-worker-read"})),
+                ActionDigestOutcome::omitted_not_applicable(),
+            )
         }
     }
     let transport = SignedTransport(AtomicUsize::new(0));

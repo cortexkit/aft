@@ -796,9 +796,15 @@ fn audit_repository_snapshot_survives_origin_rewrite_after_ticket_mint() {
             _session: &str,
             _scope: Option<&ScopeSelector>,
             body: Value,
-        ) -> Result<Value, TransportError> {
+        ) -> (
+            Result<Value, TransportError>,
+            crate::gh_shim_relay::ActionDigestOutcome,
+        ) {
             self.0.lock().unwrap().push(body);
-            Ok(json!({"isError":false,"result":{"status":200,"body":[],"next_page":null}}))
+            (
+                Ok(json!({"isError":false,"result":{"status":200,"body":[],"next_page":null}})),
+                crate::gh_shim_relay::ActionDigestOutcome::omitted_not_applicable(),
+            )
         }
         fn opens_scoped_routes(&self) -> bool {
             true
@@ -889,7 +895,10 @@ fn worker_stamp_never_posts_even_without_a_jail_or_with_a_head_route_rebound() {
             _session: &str,
             _scope: Option<&subc_protocol::scope::ScopeSelector>,
             _body: Value,
-        ) -> Result<Value, crate::gh_shim_relay::TransportError> {
+        ) -> (
+            Result<Value, crate::gh_shim_relay::TransportError>,
+            crate::gh_shim_relay::ActionDigestOutcome,
+        ) {
             panic!("worker write reached the provider")
         }
         fn opens_scoped_routes(&self) -> bool {

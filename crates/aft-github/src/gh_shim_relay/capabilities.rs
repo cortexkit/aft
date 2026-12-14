@@ -5,6 +5,12 @@ use subc_client_rs::{CallOptions, CloseRouteOptions, SubcConsumer};
 
 pub(super) const ACTION_DIGEST_CAPABILITY: &str = "plexus:github.action-digest/v1";
 pub(crate) const ACTION_DIGEST_UNSUPPORTED: &str = "action_digest_unsupported";
+pub(crate) const REASON_CAPABILITY_ABSENT: &str = "capability_absent";
+pub(crate) const REASON_NO_VOCABULARY_ACTION: &str = "no_vocabulary_action";
+pub(crate) const REASON_UNSUPPORTED_ACTION: &str = "unsupported_action";
+pub(crate) const REASON_NOT_SENT: &str = "not_sent";
+pub(crate) const REASON_NOT_APPLICABLE: &str = "not_applicable";
+pub(crate) const REASON_PROVIDER_REJECTED: &str = "provider_rejected";
 pub(super) const DESCRIBE: &[u8] = br#"{"name":"role.describe","arguments":{}}"#;
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -17,6 +23,58 @@ struct Discovery {
 
 #[derive(Default)]
 pub(super) struct WriteCapabilities(Mutex<Discovery>);
+
+/// The outcome of the action-digest send gate for one call, for the relay
+/// log. `Sent` carries the 12-hex prefix of the digest that was actually
+/// added to the wire body; the full digest is a hash of the vocabulary
+/// action, so the prefix is safe to log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActionDigestOutcome {
+    Sent { prefix: String },
+    Omitted { reason: &'static str },
+}
+
+impl ActionDigestOutcome {
+    pub fn sent(digest: &str) -> Self {
+        Self::Sent {
+            prefix: digest.get(..12).unwrap_or(digest).to_string(),
+        }
+    }
+
+    pub fn omitted_capability_absent() -> Self {
+        Self::Omitted {
+            reason: REASON_CAPABILITY_ABSENT,
+        }
+    }
+
+    pub fn omitted_no_vocabulary_action() -> Self {
+        Self::Omitted {
+            reason: REASON_NO_VOCABULARY_ACTION,
+        }
+    }
+
+    pub fn omitted_not_sent() -> Self {
+        Self::Omitted {
+            reason: REASON_NOT_SENT,
+        }
+    }
+
+    pub fn omitted_not_applicable() -> Self {
+        Self::Omitted {
+            reason: REASON_NOT_APPLICABLE,
+        }
+    }
+
+    /// The relay log fragment for this outcome, e.g.
+    /// `action_digest=sent prefix=abc123...` or
+    /// `action_digest=omitted reason=capability_absent`.
+    pub fn log_field(&self) -> String {
+        match self {
+            Self::Sent { prefix } => format!("action_digest=sent prefix={prefix}"),
+            Self::Omitted { reason } => format!("action_digest=omitted reason={reason}"),
+        }
+    }
+}
 
 impl WriteCapabilities {
     /// Fetch metadata on an independent route. Writes use legacy bytes until
@@ -93,7 +151,11 @@ impl WriteCapabilities {
         }))
     }
 
-    pub(super) fn prepare_write(&self, consumer: &Arc<SubcConsumer>, body: &mut Value) {
+    pub(super) fn prepare_write(
+        &self,
+        consumer: &Arc<SubcConsumer>,
+        body: &mut Value,
+    ) -> ActionDigestOutcome {
         let enabled = {
             let state = self
                 .0
@@ -101,10 +163,34 @@ impl WriteCapabilities {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.action_digest && state.consumer.ptr_eq(&Arc::downgrade(consumer))
         };
-        if enabled {
-            if let Some(digest) = action_digest(body) {
+        if !enabled {
+            return ActionDigestOutcome::omitted_capability_absent();
+        }
+        if let Some(digest) = action_digest(body) {
+            body["arguments"]["action_digest"] = json!(digest);
+            ActionDigestOutcome::sent(digest)
+        } else {
+            ActionDigestOutcome::omitted_no_vocabulary_action()
+        }
+    }
+
+    /// The read send gate: add `action_digest` to a `github_read` tool-call
+    /// body when the provider advertises the capability and the vocabulary
+    /// maps the read to a digest. Returns the real decision the gate made,
+    /// for the relay log; the caller must not recompute it separately.
+    pub(super) fn prepare_read(body: &mut Value, description: &Value) -> ActionDigestOutcome {
+        if !advertises(description, ACTION_DIGEST_CAPABILITY) {
+            return ActionDigestOutcome::omitted_capability_absent();
+        }
+        match crate::gh_shim::vocabulary::read_request_digest(&body["arguments"]) {
+            Ok(Some(digest)) => {
                 body["arguments"]["action_digest"] = json!(digest);
+                ActionDigestOutcome::sent(digest)
             }
+            Ok(None) => ActionDigestOutcome::omitted_no_vocabulary_action(),
+            Err(()) => ActionDigestOutcome::Omitted {
+                reason: REASON_UNSUPPORTED_ACTION,
+            },
         }
     }
 }

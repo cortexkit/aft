@@ -115,6 +115,7 @@ async fn plexus_read_bulk_replies_use_the_tool_decoder_and_preserve_visible_byte
                     crate::gh_shim_relay::read_call(&request, false),
                 )
                 .await
+                .0
                 .unwrap();
             assert_eq!(&reply, bulk_reply, "{name}, bulk={bulk}");
             assert_eq!(
@@ -293,6 +294,7 @@ async fn plexus_read_bulk_too_large_vector_keeps_the_legacy_tool_retryable() {
     let reply = transport
         .plexus("/p", "size-refusal", None, tool.clone())
         .await
+        .0
         .unwrap();
     assert_eq!(daemon.requests().last(), Some(&tool));
     for transmission in ["sent", "not_sent"] {
