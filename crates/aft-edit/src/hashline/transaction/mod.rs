@@ -209,13 +209,31 @@ impl TransactionEnvelope {
 /// Test and integration fault injection points for Phase 2.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ExecuteFault {
-    BaselineDrift { step: usize },
-    Backup { step: usize },
-    Write { step: usize },
-    Durability { step: usize },
-    SourceUnlink { step: usize },
-    FinalTagUnavailable { step: usize },
-    ValidationFailure { step: usize },
+    BaselineDrift {
+        step: usize,
+    },
+    Backup {
+        step: usize,
+    },
+    Write {
+        step: usize,
+    },
+    #[cfg(test)]
+    CaseOnlyWriteAndRestore {
+        step: usize,
+    },
+    Durability {
+        step: usize,
+    },
+    SourceUnlink {
+        step: usize,
+    },
+    FinalTagUnavailable {
+        step: usize,
+    },
+    ValidationFailure {
+        step: usize,
+    },
 }
 
 /// Runtime handles required to execute (or preview) a plan.
@@ -963,6 +981,15 @@ fn execute_mv(
             crate::edit::case_rename::rename(&mv.source_canonical, &mv.dest_canonical).and_then(
                 |()| {
                     renamed = true;
+                    #[cfg(test)]
+                    if fault_is(
+                        ctx,
+                        ExecuteFault::CaseOnlyWriteAndRestore { step: step_index },
+                    ) {
+                        // Model an in-place write whose own byte rollback also failed.
+                        fs::write(&mv.dest_canonical, b"partial")?;
+                        return Err(io::Error::other("injected write and restore failure"));
+                    }
                     durable_write(&mv.dest_canonical, &mv.final_bytes)
                 },
             )
@@ -992,7 +1019,7 @@ fn execute_mv(
             mv.warnings.extend(write_warnings);
         }
         Err(classification) => {
-            let restore_failed = renamed
+            let filename_restore_failed = renamed
                 && crate::edit::case_rename::rename(&mv.dest_canonical, &mv.source_canonical)
                     .is_err_and(|error| {
                         mv.warnings
@@ -1003,7 +1030,12 @@ fn execute_mv(
             if dest_backup_id.is_some() {
                 discard_mv_undo_entry(ctx, op_id, &mv.dest_canonical);
             }
-            if restore_failed {
+            // Renaming back does not repair bytes left by a failed in-place write.
+            if filename_restore_failed
+                || (renamed
+                    && !fs::read(&mv.source_canonical)
+                        .is_ok_and(|bytes| bytes == mv.source_baseline_bytes))
+            {
                 *journaled |= source_backup_id.is_some();
             } else if source_backup_id.is_some() {
                 discard_mv_undo_entry(ctx, op_id, &mv.source_canonical);
@@ -2089,6 +2121,80 @@ mod tests {
             assert_eq!(fs::read(&source).unwrap(), b"source\n");
             assert!(!dest.exists());
         }
+    }
+
+    #[test]
+    fn hashline_mv_case_only_failed_byte_restore_is_undoable() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("src.txt");
+        let dest = temp.path().join("SRC.txt");
+        let link = temp.path().join("link.txt");
+        let original = b"source\n";
+        write_file(&source, original);
+        if !dest.exists() {
+            assert!(
+                std::env::var_os("AFT_REQUIRE_CASE_INSENSITIVE_TEST_VOLUME").is_none(),
+                "test volume must be case insensitive"
+            );
+            return;
+        }
+        fs::hard_link(&source, &link).unwrap();
+        let snapshot = whole_snapshot(original);
+        let baseline = Baseline::from_bytes(original.to_vec());
+        let operations = [
+            put_text("1", &["replacement"]),
+            Operation::Mv(MvOperation {
+                destination: "SRC.txt".into(),
+                line: 2,
+            }),
+        ];
+        let resolved = [
+            resolve_one(&snapshot, &operations[0]),
+            ResolvedOperation {
+                operation_index: 1,
+                address: ResolvedAddress::WholeFile,
+            },
+        ];
+        let sections = [TransactionSectionInput {
+            canonical_path: &source,
+            requested_path: "src.txt",
+            baseline: &baseline,
+            snapshot: &snapshot,
+            operations: &operations,
+            resolved: &resolved,
+            mv_destination: Some(MvDestinationInput::observe(
+                &source,
+                &source,
+                Some(&dest),
+                "SRC.txt",
+            )),
+        }];
+        let plan = plan_transaction(&sections, &RegisterStore::new(), true).unwrap();
+        let mut backups = backup_store(&temp.path().join("backups"));
+        let result = execute_transaction(
+            plan,
+            &mut ctx(
+                &mut backups,
+                &mut SnapshotStore::new(),
+                &mut RegisterStore::new(),
+                true,
+                Some(ExecuteFault::CaseOnlyWriteAndRestore { step: 0 }),
+            ),
+        );
+
+        assert_eq!(result.stop_reason, Some("failed_write"));
+        assert!(fs::read_dir(temp.path())
+            .unwrap()
+            .any(|entry| entry.unwrap().file_name() == "src.txt"));
+        assert_eq!(fs::read(&source).unwrap(), b"partial");
+        assert_eq!(fs::read(&link).unwrap(), b"partial");
+        let op_id = result.op_id.expect("undo must remain available");
+        assert_eq!(
+            backups.restore_last_operation(SESSION).unwrap().op_id,
+            op_id
+        );
+        assert_eq!(fs::read(&source).unwrap(), original);
+        assert_eq!(fs::read(&link).unwrap(), original);
     }
 
     /// A8: failed source unlink leaves destination applied under shared op_id.
