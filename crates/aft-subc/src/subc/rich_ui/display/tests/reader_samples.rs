@@ -218,6 +218,7 @@ fn invoke_bash(
         crate::commands::bash::handle(&request, &ctx)
     });
     assert!(response.success, "{case}: native bash failed: {response:?}");
+    ctx.bash_background().capture_display_reply(&response.data);
     handler_ready(Some(&f.key), &response);
     reply(&f.key, false, false, None);
     drop(active);
@@ -326,7 +327,7 @@ fn running_case() -> RecordedCase {
         "background":true,
         "compressed":false
     });
-    let (f, ctx, response) = invoke_bash(name, input.clone(), true);
+    let (_f, ctx, response) = invoke_bash(name, input.clone(), true);
     let task = task_id(&response).to_owned();
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut cache = ShellSnapshotCache::default();
