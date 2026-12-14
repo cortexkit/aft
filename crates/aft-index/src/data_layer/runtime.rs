@@ -244,7 +244,7 @@ const PUBLISH_AT: usize = 64;
 const FRESH_VIEW_RECHECK: Duration = Duration::from_secs(1);
 
 // A first call-graph build scans the whole checkout, not just recorded edits.
-// Daemon runners allow 90 seconds of silence; the Broca agent runner caps ordinary calls at 120 seconds.
+// Daemon runners allow 90 seconds of silence; Model Runner caps ordinary calls at 120 seconds.
 const FIRST_CALLGRAPH_READ_WAIT: Duration = Duration::from_secs(60);
 
 /// Also schedule a publication once the call graph has resolved this many
