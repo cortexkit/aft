@@ -169,7 +169,8 @@ export function buildAstSearchSections(payload: unknown, theme: Theme): string[]
   const filesSearched = asNumber(response.files_searched);
   const gaps = asRecords(response.skipped_files).filter((entry) => typeof entry.code === "string");
   const gapLines = gaps.map(
-    (gap) => `  ${asString(gap.file) ?? "unknown file"}: ${asString(gap.reason) ?? "unknown reason"}`,
+    (gap) =>
+      `  ${asString(gap.file) ?? "unknown file"}: ${asString(gap.reason) ?? "unknown reason"}`,
   );
   const header = [
     theme.fg("success", `${totalMatches} match${totalMatches === 1 ? "" : "es"}`),
@@ -181,7 +182,9 @@ export function buildAstSearchSections(payload: unknown, theme: Theme): string[]
 
   const sections = [header];
   if (gaps.length > 0) {
-    sections.push(`${theme.fg("warning", `Incomplete: skipped ${gaps.length} file(s)`)}\n${gapLines.join("\n")}`);
+    sections.push(
+      `${theme.fg("warning", `Incomplete: skipped ${gaps.length} file(s)`)}\n${gapLines.join("\n")}`,
+    );
   }
 
   if (matches.length === 0) {
