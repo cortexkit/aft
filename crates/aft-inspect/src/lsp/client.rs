@@ -1110,6 +1110,9 @@ impl WorkDoneAnalysis {
                     return false;
                 }
                 open.opened_at.elapsed() < Self::GRACE
+                    // A late publication starts its own grace period. Do not
+                    // end the wait while that report is still provisional.
+                    || open.published_at.is_some_and(|at| at.elapsed() < Self::GRACE)
                     || (open.requires_end && open.published_epoch.is_some())
             })
     }
@@ -3060,6 +3063,13 @@ impl LspClient {
         let order = self.writer.send_ordered(json);
         self.note_rust_check_input(order.as_ref().ok().copied());
         let order = order?;
+        crate::slog_info!(
+            "lsp_protocol server={} root={} instance={:?} method=textDocument/didChange event=sent uri={} document_version={version}",
+            self.kind.id_str(),
+            self.root.display(),
+            self.instance,
+            uri.as_str(),
+        );
         // A document change is use: it keeps this server from the per-server
         // idle stop, like every other didOpen/didChange/didSave sender.
         self.last_used_at = Instant::now();
@@ -4062,8 +4072,9 @@ mod tests {
         let file = PathBuf::from("checked.py");
         let mut progress = WorkDoneAnalysis::default();
         progress.opened(file.clone());
-        progress.published(&file, 1, Some(Instant::now()));
-        progress.opens.get_mut(&file).unwrap().opened_at = Instant::now() - WorkDoneAnalysis::GRACE;
+        let opened_at = Instant::now() - WorkDoneAnalysis::GRACE;
+        progress.opens.get_mut(&file).unwrap().opened_at = opened_at;
+        progress.published(&file, 1, Some(opened_at));
         assert_eq!(progress.authority(), "first_publish_no_analysis_progress");
         progress.record("outer".into(), Begin, 0);
         progress.record("inner".into(), Begin, 0);
@@ -4075,6 +4086,24 @@ mod tests {
         progress.opens.get_mut(&file).unwrap().opened_at = Instant::now() - WorkDoneAnalysis::GRACE;
         progress.record("next".into(), Announce, 0);
         assert_eq!(progress.authority(), "analysis_progress_pending");
+    }
+
+    #[test]
+    fn analysis_progress_waits_through_grace_for_a_late_publication() {
+        let file = std::path::PathBuf::from("checked.py");
+        let mut progress = WorkDoneAnalysis::default();
+        progress.opened(file.clone());
+        let opened_at = Instant::now() - WorkDoneAnalysis::GRACE;
+        progress.opens.get_mut(&file).unwrap().opened_at = opened_at;
+        assert!(!progress.pending(), "no report was published");
+
+        let recent = Some(Instant::now());
+        progress.published(&file, 1, recent);
+        assert!(!progress.certifies(&file, 1, recent));
+        assert!(progress.pending(), "the publication grace has not passed");
+
+        progress.published(&file, 1, Some(opened_at));
+        assert!(!progress.pending(), "the report has now settled");
     }
 
     #[test]
