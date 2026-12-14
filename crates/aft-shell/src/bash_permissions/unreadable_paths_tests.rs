@@ -129,7 +129,7 @@ fn unreadable_paths_do_not_place_rsync_receiver_options_on_a_potentially_remote_
         assert!(targets.is_empty(), "{command}: {targets:?}");
     }
     for receiver in [r#""$PWD/dest/""#, r#""$HOME/dest/""#, r#""/$dest/""#] {
-        let command = format!("rsync --temp-dir /usr/aft-tmp f {receiver}");
+        let command = format!("sed -n 'e :' f; rsync --temp-dir /usr/aft-tmp f {receiver}");
         let targets = recovered(&command, project.path());
         assert_eq!(targets[0].path, Path::new("/usr/aft-tmp"), "{command}");
     }

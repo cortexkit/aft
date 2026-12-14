@@ -19,17 +19,28 @@ pub(super) fn fixed(node: Node<'_>, source: &str) -> Option<String> {
     decode_literal_word(text(node, source))
 }
 
-pub(in crate::bash_permissions) fn locale_quote(node: Node<'_>) -> bool {
-    // The grammar can split a locale string glued to a word into `$` and a
-    // plain string. Bash can translate it in either spelling.
-    node.kind() == "translated_string"
-        || (node.kind() == "$"
-            && node
-                .parent()
-                .is_some_and(|parent| parent.kind() == "concatenation")
-            && node
-                .next_sibling()
-                .is_some_and(|next| next.kind() == "string"))
+pub(in crate::bash_permissions) fn locale_quote(node: Node<'_>, source: &str) -> bool {
+    if node.kind() == "translated_string" {
+        return true;
+    }
+    // The grammar can leave the `$` outside the string node when another
+    // word part touches it. Check the original spelling, not its parent node.
+    if node.kind() != "string" {
+        return false;
+    }
+    if source[node.byte_range()].starts_with("$\"") {
+        return true;
+    }
+    let Some((b'$', before)) = source.as_bytes()[..node.start_byte()].split_last() else {
+        return false;
+    };
+    before
+        .iter()
+        .rev()
+        .take_while(|&&byte| byte == b'\\')
+        .count()
+        % 2
+        == 0
 }
 
 pub(super) fn name(text: &str) -> bool {
@@ -214,7 +225,13 @@ impl Checker<'_> {
                 for child in children(node) {
                     match child.kind() {
                         "$" => {
-                            if locale_quote(child) {
+                            // The grammar splits a locale string glued to a word
+                            // into `$` and a plain string. Bash can translate it.
+                            if node.kind() == "concatenation"
+                                && child
+                                    .next_sibling()
+                                    .is_some_and(|next| next.kind() == "string")
+                            {
                                 return None;
                             }
                         }

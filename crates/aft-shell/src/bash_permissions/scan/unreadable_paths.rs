@@ -36,7 +36,10 @@ impl Recovery<'_> {
         depth: usize,
     ) -> Vec<AccessGrant> {
         let nodes = heredoc::preorder(root);
-        if nodes.iter().copied().any(readability::locale_quote) {
+        if nodes
+            .iter()
+            .any(|&node| readability::locale_quote(node, source))
+        {
             return Vec::new();
         }
         let mut targets: Vec<AccessGrant> = Vec::new();
