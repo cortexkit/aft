@@ -58,9 +58,13 @@ How missing formatter/checker/LSP binary warnings are shown after configure. 'to
 
 Tool names that are not registered; every other AFT tool is registered. When absent from the user config it defaults to ["aft_move", "aft_delete"]; an explicit list (including []) replaces that default. Host tool names ('read', 'grep', 'bash', ...) leave the host's own tool in place. Project config may only add names and cannot disable aft_safety or a host tool slot.
 
-## restrict_to_project_root
+## file_access
 
-Restrict file operations to within project root. When true, write-capable commands reject paths outside project_root. Default: false (matches OpenCode built-in behavior).
+**File access.** Settings for how AFT tools access files and folders.
+
+## file_access.outside_project
+
+**Access outside the project.** Choose whether AFT allows access outside the project, asks you, or refuses access. This applies to reads and writes. An existing grant can still permit access, and other safety checks still apply. Default: `ask`.
 
 ## indexes
 
@@ -184,9 +188,11 @@ Pi and OMP tool presentation mode. 'top_level' registers tools with loadMode: es
 
 ## pi.external_access_ask
 
-Plain Pi only: ask before an AFT tool reaches a path outside the project. On (default), Pi's own terminal UI asks; print, JSON and RPC sessions have no screen to ask on and allow it without asking. Off, outside access is allowed without asking. Credentials, AFT's data folder, sandbox.read_deny and restrict_to_project_root: true refuse either way. Does not apply on OMP, where OMP's approval mode (tools.approvalMode) decides through the tools' declared approval tiers. A project config may turn it on, never off.
+Plain Pi only: ask before an AFT tool reaches a path outside the project. On (default), Pi's own terminal UI asks; print, JSON and RPC sessions have no screen to ask on and allow it without asking. Off, outside access is allowed without asking. Credentials, AFT's data folder, sandbox.read_deny and `file_access.outside_project: refuse` refuse either way. Does not apply on OMP, where OMP's approval mode (tools.approvalMode) decides through the tools' declared approval tiers. A project config may turn it on, never off.
 
 ## sandbox
+
+**Command sandbox.** Choose how strictly AFT limits what agent shell commands can read and write.
 
 Verified Alfonso worker shells default to `standard`. Other sessions default to `off`. Untrusted routes always use `strict`.
 
@@ -202,7 +208,25 @@ Additional absolute writable directories. User-scoped only; project config canno
 
 Additional absolute paths sandboxed commands may not read. Project config may add deny entries but cannot remove user or built-in entries.
 
+## sandbox.escape
+
+**Sandbox escape.** Choose whether a sandboxed main agent needs your approval to run a command outside its sandbox. This setting does not apply to workers. Default: `ask`.
+
+Values: `allow`, `ask`. This setting must be at the top level of the user settings file. Changes apply without restarting.
+
+## approvals
+
+**Approvals.** Settings for AFT approval cards.
+
+## approvals.card_check
+
+**Approval card check.** Choose whether to require an identity check when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets. Default: `tap`.
+
+Values: `tap`, `tap_and_check`. This setting must be at the top level of the user settings file.
+
 ## bash
+
+**Shell commands.** Control how agents run shell commands and how AFT handles their output.
 
 Bash runtime configuration (runtime gate + rewrite + compress + background execution and user-only environment defaults). Registration of bash and its companions is controlled by disabled_tools. Replaces `experimental.bash.*`.
 
@@ -217,6 +241,12 @@ Runtime gate for every bash operation, including bash_status/bash_write/bash_wat
 ## bash.compress
 
 Compress bash output via per-tool compressors (git, cargo, npm, bun, pnpm, pytest, tsc, eslint, biome, vitest, prettier, ruff, mypy, go, golangci-lint, playwright, next) plus TOML filter pipeline. Adds `[cmpaft]` marker.
+
+## bash.project_filters
+
+**Project output filters.** Choose whether Bash uses output filters from projects you have not trusted. This setting has no effect when Bash output compression is off. Default: `trusted_only`.
+
+`always` loads the project's output filters even if you have not trusted the project. `trusted_only` loads them only after you trust the project. Without a project root, neither option loads project filters. Set this key only at the top level of your user settings file; project settings and harness overrides are ignored. Changes apply to the next compression without a restart.
 
 ## bash.background
 

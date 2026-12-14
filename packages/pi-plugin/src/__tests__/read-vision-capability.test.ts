@@ -57,6 +57,7 @@ describe("Pi read vision capability", () => {
       "endLine",
       "limit",
       "offset",
+      "with_hashline_tag",
     ]);
     expect(parameters.properties).not.toHaveProperty("vision_capability");
     expect(tool.description).toBe(

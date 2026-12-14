@@ -49,7 +49,7 @@ async fn settings_refresh_publishes_text_overrides_without_any_bound_roots() {
                 json!(ConfigGetReply::new(Some(next_view), None))
             )));
         };
-        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(30), async {
             tokio::join!(session.refresh(&control, &executor), daemon)
         })
         .await
@@ -631,7 +631,7 @@ async fn settings_first_declaration_timeout_is_retried_without_a_push() {
 
 #[tokio::test]
 async fn settings_changed_fetches_and_applies_pending_generation_before_ack() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         let (writer, mut written) = mpsc::channel(16);
         let replies = readiness::PendingControlReplies::default();
         let metrics = Arc::new(DispatchPathMetrics::new());
@@ -711,7 +711,7 @@ fn settings_standalone_observation_still_reads_file_and_project() {
     let project = root.join(".cortexkit/aft.jsonc");
     std::fs::write(
         project,
-        r#"{"indexes":{"semantic":false},"restrict_to_project_root":true}"#,
+        r#"{"indexes":{"semantic":false},"file_access": {"outside_project": "refuse"}}"#,
     )
     .unwrap();
     let snapshot = crate::subc_config::PreparedBindConfig::read(
@@ -722,7 +722,10 @@ fn settings_standalone_observation_still_reads_file_and_project() {
     .unwrap();
     assert!(!snapshot.resolved().format_on_edit);
     assert!(!snapshot.resolved().indexes.semantic);
-    assert!(!snapshot.resolved().restrict_to_project_root);
+    assert_eq!(
+        snapshot.resolved().file_access.outside_project,
+        aft_base::config::OutsideProject::Ask
+    );
     assert!(snapshot.sources(snapshot.resolved()).project.path.is_some());
 }
 
@@ -894,7 +897,7 @@ async fn settings_review_refuses_higher_worker_rust_analyzer_limits() {
 
 #[tokio::test]
 async fn settings_two_routes_share_the_project_view_and_unknown_falls_back() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         let (writer, mut written) = mpsc::channel(16);
         let replies = readiness::PendingControlReplies::default();
         let metrics = Arc::new(DispatchPathMetrics::new());

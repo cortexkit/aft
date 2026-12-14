@@ -676,6 +676,12 @@ def validate_scored_population(manifest: Mapping[str, Any], score: Mapping[str, 
                 f"replay_input_mismatch:{expected_id}:expected={manifest_row.get('include_tests')}/"
                 f"{manifest_row.get('include_tests_source')}:sent={sent}"
             )
+        if "path" in manifest_row:
+            scope = manifest_row["path"]
+            requests = [row.get("request", {}), *row.get("requests", [])]
+            requests.extend(request for plan in row.get("invariance_requests", []) for request in plan)
+            if not isinstance(scope, str) or not scope or any(request.get("path") != scope for request in requests):
+                raise InputFault(f"replay_scope_mismatch:{expected_id}")
         if "pattern" in manifest_row:
             form = row.get("input_form")
             request = row.get("request", {})

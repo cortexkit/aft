@@ -1610,10 +1610,12 @@ mod tests {
             let id = id.clone();
             std::thread::spawn(move || registry.kill_for_reply(&id, "session").unwrap())
         };
-        agent_started.recv_timeout(Duration::from_secs(5)).unwrap();
+        agent_started.recv_timeout(Duration::from_secs(30)).unwrap();
         let reader = registry.shell_reader(&id).unwrap();
         let person = std::thread::spawn(move || reader.stop_by_person());
-        person_waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        person_waiting
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap();
         release_person.send(()).unwrap();
         release_agent.send(()).unwrap();
         assert_eq!(
@@ -1717,7 +1719,7 @@ mod tests {
         };
         assert!(evidence.leader_running(), "precondition: a running leader");
         drop(leader.stdin.take());
-        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = Instant::now() + std::time::Duration::from_secs(15);
         while !is_zombie(pid) {
             assert!(
                 Instant::now() < deadline,

@@ -4,11 +4,9 @@
  * of its text. Older hosts ignore both fields, and the model-facing `content`
  * never changes.
  *
- * `bash` and `read` copy the output schemas of Pi's own tools, including the
- * field descriptions of Pi's bash schema, so a script gets the same shape from
- * AFT's tools. `grep` and `aft_search` declare the fields AFT's reply already
- * carries, as types only: Pi shows these schemas to the model as types, and
- * no new wording is added there.
+ * `bash` and `read` preserve the default result shapes of Pi's own tools.
+ * `grep` and `aft_search` declare the fields AFT's reply already carries as
+ * types only; Pi shows these schemas to the model as types.
  */
 
 import { type TObject, type TSchema, Type } from "typebox";
@@ -35,7 +33,7 @@ const BashStartedOutput = Type.Object({
 
 export const BASH_OUTPUT_SCHEMA = Type.Union([BashFinishedOutput, BashStartedOutput]);
 
-/** Pi's read result (`core/tools/read.ts`): the text, or an image block. */
+/** Pi's text and image results, plus an opt-in Hashline result. */
 export const READ_OUTPUT_SCHEMA = Type.Union([
   Type.String(),
   Type.Object({
@@ -44,6 +42,7 @@ export const READ_OUTPUT_SCHEMA = Type.Union([
     mimeType: Type.String(),
     note: Type.String(),
   }),
+  Type.Object({ text: Type.String(), hashline_tag: Type.String() }),
 ]);
 
 const GrepMatch = Type.Object({
@@ -51,6 +50,7 @@ const GrepMatch = Type.Object({
   line: Type.Number(),
   column: Type.Number(),
   line_text: Type.String(),
+  line_window: Type.Optional(Type.String()),
   match_text: Type.String(),
   line_truncated: Type.Optional(Type.Boolean()),
   match_truncated: Type.Optional(Type.Boolean()),
@@ -64,8 +64,13 @@ export const GREP_OUTPUT_SCHEMA = Type.Object({
   files_with_matches: Type.Optional(Type.Number()),
   complete: Type.Optional(Type.Boolean()),
   truncated: Type.Optional(Type.Boolean()),
-  lines_truncated: Type.Optional(Type.Boolean()),
+  lines_truncated: Type.Optional(Type.Number()),
   output_byte_capped: Type.Optional(Type.Boolean()),
+  no_files_matched_scope: Type.Optional(Type.Boolean()),
+  counted_matches: Type.Optional(Type.Number()),
+  counted_files: Type.Optional(
+    Type.Array(Type.Object({ file: Type.String(), lines: Type.Number(), kind: Type.String() })),
+  ),
 });
 
 const NullableNumber = Type.Union([Type.Number(), Type.Null()]);
@@ -138,8 +143,21 @@ function pickWithList(response: Record<string, unknown>, schema: TObject, list: 
   return picked;
 }
 
-/** `grep`'s reply fields for a script: the full match rows, paging and completeness. */
+/** `grep`'s reply fields for a script: the match rows covered by the cursor and their metadata. */
 export function grepStructuredContent(response: Record<string, unknown>): Record<string, unknown> {
+  const { matches, output_byte_capped, rendered_matches } = response;
+  if (
+    output_byte_capped === true &&
+    Array.isArray(matches) &&
+    typeof rendered_matches === "number" &&
+    Number.isInteger(rendered_matches) &&
+    rendered_matches >= 0 &&
+    rendered_matches <= matches.length
+  ) {
+    // The backend sends candidate rows, but advances the cursor by the rendered prefix.
+    const page = { ...response, matches: matches.slice(0, rendered_matches) };
+    return pickWithList(page, GREP_OUTPUT_SCHEMA, "matches");
+  }
   return pickWithList(response, GREP_OUTPUT_SCHEMA, "matches");
 }
 

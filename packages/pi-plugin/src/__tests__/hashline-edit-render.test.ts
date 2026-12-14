@@ -97,9 +97,9 @@ const EDIT_B: DisplayFile = {
 const MOVE: DisplayFile = {
   path: "new.ts",
   type: "move",
-  hunks: "@@ -0,0 +1 @@\n+keep\n",
+  hunks: "@@ -1,2 +1,2 @@\n-old\n+new\n keep\n",
   additions: 1,
-  deletions: 0,
+  deletions: 1,
   sourcePath: "old.ts",
 };
 
@@ -255,6 +255,49 @@ describe("hashline edit result", () => {
     expect(renderResult(tool, result, false)).toBe("edited src/a.ts and 1 more (+2/-1)");
   });
 
+  test.skipIf(process.platform === "win32")(
+    "keeps a literal backslash distinct from a directory separator in result paths and headings",
+    async () => {
+      const reply = hashlineReply(
+        [
+          ["u\\e.txt", "first"],
+          ["u/e.txt", "second"],
+        ].map(([path, replacement]) => ({
+          ...EDIT_A,
+          path,
+          hunks: `@@ -1,3 +1,3 @@\n-one\n+${replacement}\n two\n three\n`,
+        })),
+      );
+      const { tool, extCtx } = await hashlineEditTool(reply);
+      const result = (await executeTool(
+        tool,
+        { patch: "[u\\e.txt#2543]\nPUT 1:\n+first\n[u/e.txt#2543]\nPUT 1:\n+second\n" },
+        extCtx,
+      )) as AgentToolResult<{ files: { path: string }[]; diff?: string }>;
+
+      expect(result.details.files.map((file) => file.path)).toEqual(["u\\e.txt", "u/e.txt"]);
+      expect(result.details.diff).toBe(
+        [
+          "u\\e.txt (+1/-1)",
+          "-1 one",
+          "+1 first",
+          " 2 two",
+          " 3 three",
+          "u/e.txt (+1/-1)",
+          "-1 one",
+          "+1 second",
+          " 2 two",
+          " 3 three",
+        ].join("\n"),
+      );
+      const headings = renderResult(tool, result, true)
+        .split("\n")
+        .filter((line) => line.endsWith(" (+1/-1)"))
+        .map((line) => line.trimStart());
+      expect(headings).toEqual(["u\\e.txt (+1/-1)", "u/e.txt (+1/-1)"]);
+    },
+  );
+
   test("numbers hunk rows whose content starts with ++ or --", async () => {
     const reply = hashlineReply([
       {
@@ -363,12 +406,12 @@ describe("hashline edit result", () => {
     const { tool } = await hashlineEditTool(reply);
     const result = buildHashlineMutationResult(reply);
 
-    expect(result.details?.diff).toBe("+1 keep");
+    expect(result.details?.diff).toBe("-1 old\n+1 new\n 2 keep");
     expect(result.details?.additions).toBe(1);
-    expect(result.details?.deletions).toBe(0);
+    expect(result.details?.deletions).toBe(1);
     expect(result.details?.firstChangedLine).toBe(1);
     expect(result.details?.files?.[0]?.sourcePath).toBe("old.ts");
-    expect(renderResult(tool, result, true)).toContain("+1 keep");
+    expect(renderResult(tool, result, true)).toContain("+1 new");
   });
 
   test("lists only confirmed no-hunk moves in the expanded view", async () => {

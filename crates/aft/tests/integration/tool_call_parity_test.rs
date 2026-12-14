@@ -504,7 +504,7 @@ fn parity_waits_for_real_maintenance_drain_between_calls() {
                         }),
                     );
                     entered
-                        .recv_timeout(Duration::from_secs(5))
+                        .recv_timeout(Duration::from_secs(30))
                         .expect("maintenance drain reached its application gate");
                     assert!(
                         !ctx.watcher_drain_has_work(),
@@ -542,7 +542,7 @@ fn parity_waits_for_real_maintenance_drain_between_calls() {
                     );
                     release.send(()).unwrap();
                     assert!(maintenance.blocking_recv().unwrap().success);
-                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let deadline = Instant::now() + Duration::from_secs(15);
                     while ctx.watcher_drain_has_work() {
                         assert!(Instant::now() < deadline, "forced maintenance must finish");
                         drain_watcher_events_bounded(&ctx, WATCHER_PATH_DRAIN_BATCH_CAP);

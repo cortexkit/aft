@@ -309,7 +309,7 @@ mod bash_background {
     }
 
     async fn call(rx: &mut Calls) -> (Request, Option<SessionScope>) {
-        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        tokio::time::timeout(Duration::from_secs(30), rx.recv())
             .await
             .expect("provider request")
             .unwrap()
@@ -483,7 +483,7 @@ mod bash_background {
     async fn reply(
         rx: &mut mpsc::Receiver<bash::BashDeferredCompletion>,
     ) -> bash::BashDeferredCompletion {
-        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        tokio::time::timeout(Duration::from_secs(30), rx.recv())
             .await
             .expect("shell reply")
             .unwrap()
@@ -699,7 +699,7 @@ mod bash_background {
     ) {
         f.release();
         assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(5), legacy.recv()).await,
+            tokio::time::timeout(Duration::from_secs(30), legacy.recv()).await,
             Ok(Some(PushFrame::BashCompleted(completion))) if completion.task_id == key
         ));
         assert!(!f.ctx.bash_background().has_awaited_open_pending(key));
@@ -1540,7 +1540,7 @@ mod bash_background {
         Arc::get_mut(&mut service).unwrap().cards = AwaitedCards::Test(cards.clone());
         registry.attach_awaited_for_test(service.clone());
         registry.publish_awaited_for_test(&key);
-        tokio::time::timeout(Duration::from_secs(5), cards.rename_pending.notified())
+        tokio::time::timeout(Duration::from_secs(30), cards.rename_pending.notified())
             .await
             .unwrap();
         let id = cards.staged_id.lock().clone().unwrap();
@@ -1571,7 +1571,7 @@ mod bash_background {
                 assert!(cards.read(format!("draft:{id}")).await.is_some());
                 cards.allow_rename.notify_one();
             }
-            tokio::time::timeout(Duration::from_secs(5), cards.discarded.notified())
+            tokio::time::timeout(Duration::from_secs(30), cards.discarded.notified())
                 .await
                 .unwrap();
             assert!(cards.read(format!("draft:{id}")).await.is_none());

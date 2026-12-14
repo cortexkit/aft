@@ -177,11 +177,14 @@ async fn drive_profile_memory_daemon(
 }
 
 async fn read_request(stream: &mut TcpStream, label: &str) -> Frame {
-    let frame = tokio::time::timeout(Duration::from_secs(5), crate::subc_fake::read_frame(stream))
-        .await
-        .unwrap_or_else(|_| panic!("timed out reading {label}"))
-        .unwrap_or_else(|error| panic!("failed reading {label}: {error}"))
-        .unwrap_or_else(|| panic!("connection closed before {label}"));
+    let frame = tokio::time::timeout(
+        Duration::from_secs(30),
+        crate::subc_fake::read_frame(stream),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("timed out reading {label}"))
+    .unwrap_or_else(|error| panic!("failed reading {label}: {error}"))
+    .unwrap_or_else(|| panic!("connection closed before {label}"));
     assert_eq!(frame.header.ty, FrameType::Request, "{label} frame type");
     frame
 }

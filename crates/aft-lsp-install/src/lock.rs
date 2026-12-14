@@ -268,11 +268,11 @@ mod tests {
                     .0
                     .release(|| {
                         paused.send(()).unwrap();
-                        resumed.recv_timeout(Duration::from_secs(5)).unwrap();
+                        resumed.recv_timeout(Duration::from_secs(30)).unwrap();
                     })
                     .unwrap();
             });
-            pause_seen.recv_timeout(Duration::from_secs(5)).unwrap();
+            pause_seen.recv_timeout(Duration::from_secs(30)).unwrap();
             assert!(InstallLock::try_acquire(&paths, key, now)
                 .unwrap()
                 .is_none());

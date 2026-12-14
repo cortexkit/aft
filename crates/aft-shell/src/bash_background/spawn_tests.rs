@@ -875,22 +875,29 @@ fn agent_commands_local_shell_roots_and_cpu_are_declared_but_internal_children_a
             };
             let task = registry.task(&task_id).unwrap();
             let pid = task.lock_state().unwrap().metadata.child_pid.unwrap();
-            let start = tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    let batch = rx.recv().await.expect("declaration sender stopped");
-                    if let Some(root) = batch.started.into_iter().find(|root| root.pid == pid) {
-                        break root;
+            // A coalesced declaration can arrive after the shell has exited.
+            let kernel_start_time_ms = subc_os::process_start_time_ms(pid)
+                .unwrap_or_else(|| panic!("{mode}: no kernel start time immediately after spawn"));
+            let (start, finished_in_start_batch) =
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    loop {
+                        let batch = rx.recv().await.expect("declaration sender stopped");
+                        if let Some(root) = batch.started.into_iter().find(|root| root.pid == pid) {
+                            let finish = batch.finished.into_iter().find(|root| root.pid == pid);
+                            break (root, finish);
+                        }
                     }
-                }
-            })
-            .await
-            .expect("local shell root was never declared");
+                })
+                .await
+                .expect("local shell root was never declared");
             assert_eq!(
-                Some(start.start_time_ms),
-                subc_os::process_start_time_ms(pid),
+                start.start_time_ms, kernel_start_time_ms,
                 "{mode}: kernel start identity"
             );
-            let finish = tokio::time::timeout(Duration::from_secs(5), async {
+            let finish = tokio::time::timeout(Duration::from_secs(15), async {
+                if let Some(finish) = finished_in_start_batch {
+                    return finish;
+                }
                 loop {
                     registry.reap_child(&task);
                     while let Ok(batch) = rx.try_recv() {

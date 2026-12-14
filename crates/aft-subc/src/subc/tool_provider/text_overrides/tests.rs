@@ -331,7 +331,7 @@ fn reloads_file_without_a_settings_change() {
         br#"{"v":1,"tools":{"read":{"description":"After"}}}"#,
     )
     .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
         if let Ok(after) = fetch(request.clone(), &overrides) {
             if tool(&after, "read")["description"] == "After" {

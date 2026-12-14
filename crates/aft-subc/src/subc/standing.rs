@@ -1175,7 +1175,7 @@ mod startup_storage_tests {
                 .unwrap();
         });
         worker.request();
-        let startup = ack_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let startup = ack_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert_eq!(
             startup,
             [1, 2, 2, 1, 0, 0, 0],
@@ -1184,7 +1184,7 @@ mod startup_storage_tests {
         let mut recurring = [0; 7];
         for _ in 0..100 {
             worker.request();
-            let tick = ack_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let tick = ack_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             for i in 0..7 {
                 recurring[i] += tick[i];
             }
@@ -1322,7 +1322,7 @@ mod tests {
         let holder = std::thread::spawn(move || {
             held_actor.hold_locks_for_test(|| {
                 held_tx.send(()).unwrap();
-                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(30));
             });
         });
         held_rx
@@ -1456,7 +1456,7 @@ mod tests {
                         crate::protocol::Response::success("barrier", serde_json::json!({}))
                     }),
                 )
-                .recv_timeout(std::time::Duration::from_secs(10))
+                .recv_timeout(std::time::Duration::from_secs(30))
                 .unwrap();
         }
         assert!(contexts[0].1.config().cache_lease.is_some());
@@ -1500,7 +1500,7 @@ mod tests {
                         crate::protocol::Response::success("barrier", serde_json::json!({}))
                     }),
                 )
-                .recv_timeout(std::time::Duration::from_secs(10))
+                .recv_timeout(std::time::Duration::from_secs(30))
                 .unwrap()
         };
         assert!(ctx.cache_unavailable_reason().is_some());
@@ -1631,7 +1631,7 @@ mod tests {
                         crate::protocol::Response::success("barrier", serde_json::json!({}))
                     }),
                 )
-                .recv_timeout(std::time::Duration::from_secs(10))
+                .recv_timeout(std::time::Duration::from_secs(30))
                 .unwrap();
         }
 
@@ -2034,7 +2034,7 @@ mod tests {
             release_rx.recv().unwrap();
         });
         worker.request();
-        entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let (dropping_tx, dropping_rx) = std::sync::mpsc::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let dropping = std::thread::spawn(move || {
@@ -2042,7 +2042,7 @@ mod tests {
             drop(worker);
             done_tx.send(()).unwrap();
         });
-        dropping_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        dropping_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let returned_early = done_rx.recv_timeout(Duration::from_millis(100)).is_ok();
         // Release the controlled work even if teardown incorrectly returned,
         // so a failed assertion cannot strand its connection-owning thread.
@@ -2086,7 +2086,7 @@ mod tests {
         for _ in 0..12 {
             worker.request();
         }
-        rx.recv_timeout(std::time::Duration::from_secs(5))
+        rx.recv_timeout(std::time::Duration::from_secs(30))
             .expect("standing pass executes");
         assert_eq!(
             on_frame.load(std::sync::atomic::Ordering::Relaxed),

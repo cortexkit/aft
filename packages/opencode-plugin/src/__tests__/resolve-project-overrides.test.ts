@@ -14,14 +14,13 @@
  * The function's contract (see config.ts doc-comment):
  *   - INCLUDES every field that can legitimately differ per project:
  *     format_on_edit, formatter_timeout_secs, validate_on_edit, formatter,
- *     checker, restrict_to_project_root, indexes, callgraph_chunk_size,
+ *     checker, indexes,
  *     bash.*, experimental.lsp_ty, lsp (project-safe subset),
  *   - Always forwards the resolved `disabled_tools` and `indexes`; a config
  *     without a resolved disabled list is refused rather than defaulted.
  *   - EXCLUDES global per-process state injected at plugin init:
  *     storage_dir, _ort_dylib_dir, harness, bash_permissions.
- *   - Always sets `restrict_to_project_root` (defaulting to false) so the
- *     Rust side doesn't fall back to its own historical default.
+ *   - Always sets the resolved `file_access.outside_project` (defaulting to `ask`).
  */
 
 import { describe, expect, test } from "bun:test";
@@ -35,23 +34,20 @@ const RESOLVED_OUT = {
 };
 
 describe("resolveProjectOverridesForConfigure", () => {
-  test("empty config returns restrict_to_project_root default + graduated bash defaults", () => {
-    // Rust expects restrict_to_project_root; we explicitly set false (parity
-    // with OpenCode built-in tools) so it doesn't fall back to its own default.
-    //
+  test("empty config returns the outside-project default and graduated bash defaults", () => {
     // Post-v0.27.2 graduation: bash is on by default for the implicit
     // `recommended` tool_surface, so `resolveBashConfig` emits true for all
     // three sub-features. They flow through to Rust as flat keys.
     expect(resolveProjectOverridesForConfigure(RESOLVED)).toEqual({
       ...RESOLVED_OUT,
-      restrict_to_project_root: false,
+      file_access: { outside_project: "ask" },
       experimental_bash_rewrite: true,
       experimental_bash_compress: true,
       experimental_bash_background: true,
     });
   });
 
-  test("includes every per-project-overridable field when set", () => {
+  test("includes effective config settings when set", () => {
     const overrides = resolveProjectOverridesForConfigure({
       ...RESOLVED,
       format_on_edit: true,
@@ -59,7 +55,7 @@ describe("resolveProjectOverridesForConfigure", () => {
       validate_on_edit: "syntax",
       formatter: { typescript: "biome" },
       checker: { typescript: "biome" },
-      restrict_to_project_root: true,
+      file_access: { outside_project: "refuse" },
       indexes: { trigram: true, semantic: true, callgraph: false },
       callgraph_chunk_size: 3,
       github: { shim: true, read: false, write: true },
@@ -75,7 +71,7 @@ describe("resolveProjectOverridesForConfigure", () => {
       validate_on_edit: "syntax",
       formatter: { typescript: "biome" },
       checker: { typescript: "biome" },
-      restrict_to_project_root: true,
+      file_access: { outside_project: "refuse" },
       indexes: { trigram: true, semantic: true, callgraph: false },
       github: { shim: true, read: true, write: true },
       experimental_bash_rewrite: true,
@@ -134,7 +130,7 @@ describe("resolveProjectOverridesForConfigure", () => {
     expect(overrides).toEqual({
       ...RESOLVED_OUT,
       format_on_edit: true,
-      restrict_to_project_root: false, // always set
+      file_access: { outside_project: "ask" },
       // Graduated bash defaults are always materialized (see resolveBashConfig).
       experimental_bash_rewrite: true,
       experimental_bash_compress: true,

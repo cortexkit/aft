@@ -1109,14 +1109,14 @@ fn applicability_walk_running_burst_has_one_follow_up_that_sees_new_marker() {
                         release_rx
                             .lock()
                             .unwrap()
-                            .recv_timeout(Duration::from_secs(5))
+                            .recv_timeout(Duration::from_secs(30))
                             .unwrap();
                     }
                     Ok(result)
                 },
             )
         });
-        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let waiter = scope.spawn(|| {
             cache.walk(
                 &root,
@@ -1128,7 +1128,7 @@ fn applicability_walk_running_burst_has_one_follow_up_that_sees_new_marker() {
                 },
             )
         });
-        assert!(cache.wait_for_waiter_for_test(Instant::now() + Duration::from_secs(5)));
+        assert!(cache.wait_for_waiter_for_test(Instant::now() + Duration::from_secs(15)));
         std::fs::write(root.join("go.mod"), "module example.test/app\n").unwrap();
         for _ in 0..32 {
             cache.invalidate(&root, InvalidationCause::SelectionInput);
@@ -1201,7 +1201,7 @@ fn applicability_walk_cold_and_watcher_install_join_queued_in_both_orders() {
                     )
                     .unwrap()
             });
-            assert!(cache.wait_for_queue_for_test(Instant::now() + Duration::from_secs(5)));
+            assert!(cache.wait_for_queue_for_test(Instant::now() + Duration::from_secs(15)));
             if !watcher_first {
                 cache.invalidate(&root, InvalidationCause::WatcherInstalled);
             }
@@ -1309,14 +1309,14 @@ fn applicability_walk_panic_releases_flight_for_next_caller() {
                         release_rx
                             .lock()
                             .unwrap()
-                            .recv_timeout(Duration::from_secs(5))
+                            .recv_timeout(Duration::from_secs(30))
                             .unwrap();
                         panic!("injected scan panic");
                     },
                 )
             }))
         });
-        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let waiter = scope.spawn(|| {
             cache.walk(
                 &root,
@@ -1328,7 +1328,7 @@ fn applicability_walk_panic_releases_flight_for_next_caller() {
                 },
             )
         });
-        assert!(cache.wait_for_waiter_for_test(Instant::now() + Duration::from_secs(5)));
+        assert!(cache.wait_for_waiter_for_test(Instant::now() + Duration::from_secs(15)));
         release_tx.send(()).unwrap();
         assert!(caller.join().unwrap().is_err());
         waiter

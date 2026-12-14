@@ -59,7 +59,6 @@ function expectedBashKeys(combo: Combo): string[] {
   const keys = ["command", "timeout", "workdir", "description"];
   if (combo.background) keys.push("wait", "background", "pty", "ptyRows", "ptyCols");
   if (combo.compress) keys.push("compressed");
-  if (combo.sandbox && process.platform !== "win32") keys.push("sandbox");
   return keys.sort();
 }
 

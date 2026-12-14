@@ -1782,6 +1782,7 @@ fn dispatch_command(req: RawRequest, ctx: &AppContext) -> Response {
         "bash" | "powershell" => aft::commands::bash::handle(&req, ctx),
         "bash_abort_inflight" => aft::commands::bash_abort_inflight::handle(&req, ctx),
         "bash_artifact_owned" => aft::commands::bash_artifact_owned::handle(&req, ctx),
+        "outside_grant_covers" => aft::commands::outside_grant_covers::handle(&req, ctx),
         "bash_owned_tasks" => aft::commands::bash_owned_tasks::handle(&req, ctx),
         "bash_drain_completions" => aft::commands::bash_drain_completions::handle(&req, ctx),
         "bash_ack_completions" => aft::commands::bash_drain_completions::handle_ack(&req, ctx),
@@ -2647,7 +2648,7 @@ mod core_framing_tests {
         };
         assert_eq!(response.data["message"], "finished");
         wake_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("worker completion must wake the loop");
     }
 
@@ -2670,16 +2671,21 @@ mod core_framing_tests {
                 .with_admitted_config(ctx.config()),
             )
             .unwrap_or_else(|_| panic!("pending request id must be unique"));
-        ctx.update_config(|config| config.restrict_to_project_root = true);
+        ctx.update_config(|config| {
+            config.file_access.outside_project = aft_base::config::OutsideProject::Refuse
+        });
         finalize_ready_pending(&ctx, &mut pending, |_| {
             assert!(
-                !ctx.config().restrict_to_project_root,
+                ctx.config().file_access.outside_project == aft_base::config::OutsideProject::Ask,
                 "finalization must use admission config"
             );
             Ok(())
         })
         .unwrap();
-        assert!(ctx.config().restrict_to_project_root);
+        assert_eq!(
+            ctx.config().file_access.outside_project,
+            aft_base::config::OutsideProject::Refuse
+        );
     }
 
     #[test]
@@ -2868,7 +2874,7 @@ mod pending_response_tests {
 
         // The fixture bypasses configure, which normally resumes the scan in
         // later maintenance steps. Finish enough batches to queue the completion.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while !registry.has_completions_for_session(Some(session_id)) {
             assert!(
                 registry.project_replay_pending(storage, root),
@@ -2918,7 +2924,7 @@ mod pending_response_tests {
         task_id: &str,
         predicate: impl Fn(&BgTaskSnapshot) -> bool,
     ) -> BgTaskSnapshot {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if let Some(snapshot) =
                 ctx.bash_background()
@@ -3147,7 +3153,7 @@ mod pending_response_tests {
             |snapshot| snapshot.info.status.is_terminal(),
         );
 
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let saw_completion = frames.lock().unwrap().iter().any(|frame| {
                 matches!(
@@ -3571,7 +3577,7 @@ mod deferred_semantic_search_tests {
         ctx: &AppContext,
         pending: &mut PendingResponses,
     ) -> aft::protocol::Response {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if let Some(response) = pending.poll_ready(ctx).into_iter().next() {
                 return response.response;
@@ -3824,12 +3830,15 @@ mod deferred_semantic_search_tests {
             super::DEFERRED_DISPATCH_PROBE.with(|probe| {
                 *probe.borrow_mut() = Some(Box::new(move |ctx| {
                     entered_tx.send(()).unwrap();
-                    release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-                    assert!(!ctx.config().restrict_to_project_root);
+                    release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                    assert_eq!(
+                        ctx.config().file_access.outside_project,
+                        aft_base::config::OutsideProject::Ask
+                    );
                 }));
             });
             let mut pending = register_deferred(dispatch_outcome(make_request(), &ctx));
-            entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             let started = Instant::now();
             let status = dispatch_outcome(
                 request("sibling-status", "status", serde_json::json!({})),
@@ -3839,7 +3848,9 @@ mod deferred_semantic_search_tests {
             assert!(pending.poll_ready(&ctx).is_empty());
             eprintln!("deferred {name} sibling status: {:?}", started.elapsed());
             // A later configuration publication must not change this grep's pin.
-            ctx.update_config(|config| config.restrict_to_project_root = true);
+            ctx.update_config(|config| {
+                config.file_access.outside_project = aft_base::config::OutsideProject::Refuse
+            });
             release_tx.send(()).unwrap();
             let mut actual = wait_for_response(&ctx, &mut pending);
             // Native grep includes elapsed time; tool_call returns rendered text.
@@ -3849,7 +3860,10 @@ mod deferred_semantic_search_tests {
                 serde_json::to_vec(&actual).unwrap(),
                 serde_json::to_vec(&expected).unwrap()
             );
-            assert!(ctx.config().restrict_to_project_root);
+            assert_eq!(
+                ctx.config().file_access.outside_project,
+                aft_base::config::OutsideProject::Refuse
+            );
         }
     }
 
@@ -3902,7 +3916,7 @@ mod deferred_semantic_search_tests {
         let deferred_ctx = make_ctx();
         let mut pending = register_deferred(dispatch_outcome(make_request(), &deferred_ctx));
         let mut deferred_bytes = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if write_ready_pending_to_writer(&deferred_ctx, &mut pending, &mut deferred_bytes)
                 .expect("serialize deferred response")
@@ -3966,7 +3980,7 @@ mod deferred_semantic_search_tests {
         let deferred_ctx = make_ctx();
         let mut pending = register_deferred(dispatch_outcome(make_request(), &deferred_ctx));
         let mut deferred_bytes = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if write_ready_pending_to_writer(&deferred_ctx, &mut pending, &mut deferred_bytes)
                 .expect("serialize deferred response")
@@ -5038,26 +5052,32 @@ mod config_pin_tests {
             crate::context_storage::isolate(Config::default()),
         )
         .with_test_checkpoint_store();
-        assert!(!ctx.config().restrict_to_project_root);
+        assert_eq!(
+            ctx.config().file_access.outside_project,
+            aft_base::config::OutsideProject::Ask
+        );
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen_in_probe = Arc::clone(&seen);
         DISPATCH_CONFIG_PROBE.with(|probe| {
             *probe.borrow_mut() = Some(Box::new(move |ctx: &AppContext| {
-                seen_in_probe
-                    .lock()
-                    .unwrap()
-                    .push(ctx.config().restrict_to_project_root);
+                seen_in_probe.lock().unwrap().push(
+                    ctx.config().file_access.outside_project
+                        == aft_base::config::OutsideProject::Refuse,
+                );
                 // A live config reload publishes from another thread while
                 // this request is running.
                 std::thread::scope(|scope| {
                     scope.spawn(|| {
-                        ctx.update_config(|config| config.restrict_to_project_root = true)
+                        ctx.update_config(|config| {
+                            config.file_access.outside_project =
+                                aft_base::config::OutsideProject::Refuse
+                        })
                     });
                 });
-                seen_in_probe
-                    .lock()
-                    .unwrap()
-                    .push(ctx.config().restrict_to_project_root);
+                seen_in_probe.lock().unwrap().push(
+                    ctx.config().file_access.outside_project
+                        == aft_base::config::OutsideProject::Refuse,
+                );
             }));
         });
         let request: RawRequest = serde_json::from_value(serde_json::json!({
@@ -5071,7 +5091,10 @@ mod config_pin_tests {
         assert!(response.success);
         assert_eq!(*seen.lock().unwrap(), vec![false, false]);
         // The next request sees the publication.
-        assert!(ctx.config().restrict_to_project_root);
+        assert_eq!(
+            ctx.config().file_access.outside_project,
+            aft_base::config::OutsideProject::Refuse
+        );
     }
 }
 

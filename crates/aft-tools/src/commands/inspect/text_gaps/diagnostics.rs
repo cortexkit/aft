@@ -1,6 +1,10 @@
 use super::*;
 use crate::inspect::diagnostics_category::UNSUPPORTED_DIAGNOSTICS_REASON_CODE;
 
+/// What to do about a file the checker crashed on, shown after the cause.
+/// Retrying is not advised: the server repeats its crash record for the file.
+const CHECKER_CRASH_ACTION: &str = "Run pyright on the file directly to check it.";
+
 pub(in super::super) fn language(id: &str) -> String {
     match id {
         "rust" | "rust-analyzer" => "Rust",
@@ -51,9 +55,14 @@ enum Cause<'a> {
     Busy,
     Limit,
     Starting,
+    Analyzing,
     Missing,
     NoAnswer,
     PersistentNoAnswer,
+    /// The checker crashed on the file and keeps reporting that crash.
+    CheckerCrashed,
+    /// The checker crashed on the file again after AFT restarted it.
+    CheckerCrashedAfterRestart,
     StaleLockfile,
     Worker,
     FindingLanguages,
@@ -66,8 +75,9 @@ enum Cause<'a> {
     OutsideProject,
 }
 
-fn classify<'a>(kind: &str, code: &str, reason: &'a str) -> Cause<'a> {
+fn classify<'a>(kind: &str, code: &str, producer: &str, reason: &'a str) -> Cause<'a> {
     let has = |needle| reason.contains(needle);
+    let pyright = matches!(producer, "python" | "pyright" | "basedpyright");
     match (kind, code) {
         ("cargo_check_disabled_for_worker", _) | (_, "cargo_check_disabled_for_worker") => {
             return Cause::Worker
@@ -78,6 +88,10 @@ fn classify<'a>(kind: &str, code: &str, reason: &'a str) -> Cause<'a> {
     }
     if code == "rust_analyzer_capacity_exhausted" || has("rust_analyzer_capacity_exhausted:") {
         Cause::Busy
+    } else if reason.starts_with("checker_crashed_after_restart:") {
+        Cause::CheckerCrashedAfterRestart
+    } else if reason.starts_with("checker_crashed:") {
+        Cause::CheckerCrashed
     } else if has("All language-server slots are busy") || has("language server limit reached") {
         Cause::Limit
     } else if has("scope_walk_truncated:") {
@@ -91,14 +105,14 @@ fn classify<'a>(kind: &str, code: &str, reason: &'a str) -> Cause<'a> {
         || has("typescript_sync_document_changed:")
     {
         Cause::CurrentFiles
+    } else if has("analysis_progress_pending:") || (pyright && has("still indexing")) {
+        Cause::Analyzing
     } else if kind == "checking_producer"
         || has("still checking:")
         || has("cargo check still running")
-        || has("producer has not settled")
+        || (!pyright && has("producer has not settled"))
         || has("server startup is in progress")
         || has("still indexing")
-        || has("analysis_progress_pending:")
-        || has("document pull not ready after registration")
     {
         Cause::Starting
     } else if let Some(marker) = reason
@@ -172,16 +186,14 @@ pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {
                 .extend(gap["file"].as_str());
             continue;
         }
-        let cause = classify(kind, code, reason);
+        let producer = source["producer"].as_str().unwrap_or_default();
+        let cause = classify(kind, code, producer, reason);
         let starting = cause == Cause::Starting;
         let group = groups.entry(cause).or_default();
         if starting {
             group.estimate_ms = group.estimate_ms.max(cargo_estimate_ms(reason));
         }
-        let files = group
-            .languages
-            .entry(language(source["producer"].as_str().unwrap_or_default()))
-            .or_default();
+        let files = group.languages.entry(language(producer)).or_default();
         files.extend(rows(gap, "affected_files").filter_map(Value::as_str));
         if kind == "uncovered_file" {
             files.extend(gap["file"].as_str());
@@ -264,6 +276,7 @@ pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {
             ),
             Cause::Limit => ("too many language servers were busy".into(), String::new()),
             Cause::Starting => ("the checker is still starting".into(), retry(estimate_ms)),
+            Cause::Analyzing => ("the checker is still analyzing".into(), RETRY_MINUTE.into()),
             Cause::Missing => {
                 let reason = if labels.len() == 1 {
                     format!("no {names} language server is installed")
@@ -274,6 +287,13 @@ pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {
             }
             Cause::NoAnswer => ("the checker gave no answer".into(), RETRY_MINUTE.into()),
             Cause::PersistentNoAnswer => ("the checker gave no answer".into(), String::new()),
+            // The server repeats a crash record until the file changes, so
+            // retrying the same file cannot help.
+            Cause::CheckerCrashed => ("the checker crashed".into(), CHECKER_CRASH_ACTION.into()),
+            Cause::CheckerCrashedAfterRestart => (
+                "the checker crashed, even after a restart".into(),
+                CHECKER_CRASH_ACTION.into(),
+            ),
             Cause::StaleLockfile => (
                 "the checker couldn't load the project (Cargo.lock needs updating)".into(),
                 String::new(),

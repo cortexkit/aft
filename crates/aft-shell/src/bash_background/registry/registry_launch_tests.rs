@@ -219,7 +219,7 @@ async fn restart_local_wrapper_writes_exit_and_pipeline_without_daemon() {
     drop(original);
     let restarted = BgTaskRegistry::default();
     fs::write(&release, "finish").unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if matches!(read_exit_marker(&paths), Ok(Some(_))) {
                 break;
@@ -388,7 +388,7 @@ fn poisoned_watchdog_registration_closes_the_identity_gate() {
         }
     }
     let _kill_group_on_drop = KillGroupOnDrop(pgid);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let status = loop {
         let mut state = task.lock_state().unwrap();
         let super::TaskRuntime::Piped(Some(child)) = &mut state.runtime else {

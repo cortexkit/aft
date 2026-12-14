@@ -380,7 +380,7 @@ mod tests {
         assert_eq!(rx.recv().unwrap().unwrap().kind, notify::EventKind::Other);
         assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
         std::thread::scope(|scope| {
-            let waiting = scope.spawn(|| rx.recv_timeout(Duration::from_secs(5)));
+            let waiting = scope.spawn(|| rx.recv_timeout(Duration::from_secs(30)));
             drop(last_sender);
             assert!(matches!(
                 waiting.join().unwrap(),

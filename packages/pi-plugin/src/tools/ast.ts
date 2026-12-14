@@ -136,20 +136,21 @@ async function resolveAstPaths(
 }
 
 async function assertAstPathsPermission(
+  ctx: PluginContext,
   extCtx: ExtensionContext,
   paths: string[] | undefined,
   restrictToProjectRoot: boolean,
-  readContext?: PluginContext,
+  read = false,
 ): Promise<void> {
   if (paths === undefined || paths.length === 0) return;
   const checked = new Set<string>();
   for (const path of paths) {
     if (checked.has(path)) continue;
     checked.add(path);
-    if (readContext) {
-      await assertExternalReadPermission(readContext, extCtx, path, restrictToProjectRoot);
+    if (read) {
+      await assertExternalReadPermission(ctx, extCtx, path, restrictToProjectRoot);
     } else {
-      await assertExternalDirectoryPermission(extCtx, path, { restrictToProjectRoot });
+      await assertExternalDirectoryPermission(ctx, extCtx, path, { restrictToProjectRoot });
     }
   }
 }
@@ -353,10 +354,11 @@ export function registerAstTools(pi: ExtensionAPI, ctx: PluginContext, surface: 
       ) {
         const paths = await resolveAstPaths(extCtx, params.paths);
         await assertAstPathsPermission(
+          ctx,
           extCtx,
           paths,
-          ctx.config.restrict_to_project_root ?? false,
-          ctx,
+          ctx.config.file_access?.outside_project === "refuse",
+          true,
         );
 
         const bridge = bridgeFor(ctx, extCtx.cwd);
@@ -400,7 +402,12 @@ export function registerAstTools(pi: ExtensionAPI, ctx: PluginContext, surface: 
         extCtx,
       ) {
         const paths = await resolveAstPaths(extCtx, params.paths);
-        await assertAstPathsPermission(extCtx, paths, ctx.config.restrict_to_project_root ?? false);
+        await assertAstPathsPermission(
+          ctx,
+          extCtx,
+          paths,
+          ctx.config.file_access?.outside_project === "refuse",
+        );
 
         const bridge = bridgeFor(ctx, extCtx.cwd);
         const rawArgs: Record<string, unknown> = {

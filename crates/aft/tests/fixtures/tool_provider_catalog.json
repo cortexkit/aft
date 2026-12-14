@@ -16,13 +16,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "41a466e47e282326d85fd56cd238f1c28bf752fc7427d395b494eff559d1b42e",
-      "catalog_digest": "41a466e47e282326d85fd56cd238f1c28bf752fc7427d395b494eff559d1b42e",
+      "generation": "8c8d9522a7197dcd7f09ff13a85eefa0b3da4ed1676a16a464fd3552c3fa91e8",
+      "catalog_digest": "8c8d9522a7197dcd7f09ff13a85eefa0b3da4ed1676a16a464fd3552c3fa91e8",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
+          "schema_digest": "cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e",
           "semantics": 3,
           "modes": [
             "classic",
@@ -63,18 +63,15 @@
                 "description": "Human-readable description shown in UI (5-10 words)",
                 "type": "string"
               },
-              "escape_sandbox": {
-                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
-                "type": "string"
+              "ptyCols": {
+                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 140
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -93,12 +90,6 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 60
-              },
-              "ptyCols": {
-                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 140
               }
             },
             "required": [
@@ -563,13 +554,13 @@
           "capabilities": [
             "code.diagnostics/v1"
           ],
-          "description": "Codebase health inspection that waits for current analysis. FRESH means the reported analysis is current. PARTIAL means some diagnostics are unknown; the header names the analyzer, reason, and retry guidance. INTERRUPTED means the request stopped without a fresh snapshot; retry inspect. PHASE-FAILED means inspection could not finish; address the reported reason and retry, or narrow the scope. `sections` selects drill-down detail. Scoped requests collect diagnostics when sections is omitted or includes 'diagnostics' or 'all'; sections that leave diagnostics out skip diagnostics work. Unscoped requests keep warm diagnostics. Categories marked off are not checked and do not make the header PARTIAL.\n\nUse `scope=` to narrow all findings, counts, and examples to those paths. Cross-boundary duplicates are labeled as groups touching the scope. Scope also limits Rust analyzer startup to the Cargo workspaces owning those paths when diagnostics are requested. Files without an authoritative diagnostic report remain named gaps (complete: false), not a clean result.\n\nUse when: starting work on unfamiliar code, after multi-edit batches to check diagnostics, before a refactor, before review, or to verify cleanup completeness.\n\nTreat `dead_code` as a hint, not proof: reachability is call-based, so symbols reached only via method dispatch or referenced only in type position may be false positives — verify before deleting.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Codebase health inspection that waits for current analysis. FRESH means the reported analysis is current. PARTIAL means some diagnostics are unknown; the header names the analyzer, reason, and retry guidance. INTERRUPTED means the request stopped without a fresh snapshot; retry inspect. PHASE-FAILED means inspection could not finish; address the reported reason and retry, or narrow the scope. `sections` selects drill-down detail. Scoped requests collect diagnostics when sections is omitted or includes 'diagnostics' or 'all'; sections that leave diagnostics out skip diagnostics work. Unscoped requests keep warm diagnostics. Categories marked off are not checked and do not make the header PARTIAL.\n\nUse `scope=` to narrow all findings, counts, and examples to those paths. Cross-boundary duplicates are labeled as groups touching the scope. Scope also limits Rust analyzer startup to the Cargo workspaces owning those paths when diagnostics are requested. Files without an authoritative diagnostic report remain named gaps (complete: false), not a clean result.\n\nWith `scope`, the project-wide checks (`dead_code`, `unused_exports`, `duplicates`, `cycles`, `complexity`) report only a verified earlier project result and never start a new scan; omit `scope` to run them. `cycles` and `unused_exports` check JavaScript and TypeScript only; `dead_code` also checks Rust, Go, C, C++, C# and Zig.\n\nUse when: starting work on unfamiliar code, after multi-edit batches to check diagnostics, before a refactor, before review, or to verify cleanup completeness.\n\nTreat `dead_code` as a hint, not proof: reachability is call-based, so symbols reached only via method dispatch or referenced only in type position may be false positives — verify before deleting.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
             "properties": {
               "sections": {
-                "description": "Categories to include in detailed drill-down (e.g. 'todos' or ['todos', 'dead_code', 'cycles']). Use 'all' for every active category. Omit for summary-only mode. With scope, listing sections without 'diagnostics' (or 'all') skips diagnostics work; omitting sections keeps diagnostics. Other categories are verified regardless of sections.",
+                "description": "Categories to include in detailed drill-down (e.g. 'todos' or ['todos', 'dead_code', 'cycles']). Use 'all' for every active category. Omit for summary-only mode. With scope, listing sections without 'diagnostics' (or 'all') skips diagnostics work; omitting sections keeps diagnostics. Without `scope`, every enabled check runs whatever `sections` lists; with `scope`, only the listed sections are reported.",
                 "anyOf": [
                   {
                     "type": "string"
@@ -1156,13 +1147,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "55b99ebfc7d307ef550f8609c98d4bea86405100eeb3611a9a4e0cee25226aef",
-      "catalog_digest": "55b99ebfc7d307ef550f8609c98d4bea86405100eeb3611a9a4e0cee25226aef",
+      "generation": "26bf8a9937f3f1630cf436cddacf4edc6d63e3a6a3505f6c09795d3da07d5e58",
+      "catalog_digest": "26bf8a9937f3f1630cf436cddacf4edc6d63e3a6a3505f6c09795d3da07d5e58",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
+          "schema_digest": "cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e",
           "semantics": 3,
           "modes": [
             "classic",
@@ -1203,18 +1194,15 @@
                 "description": "Human-readable description shown in UI (5-10 words)",
                 "type": "string"
               },
-              "escape_sandbox": {
-                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
-                "type": "string"
+              "ptyCols": {
+                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 140
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -1233,12 +1221,6 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 60
-              },
-              "ptyCols": {
-                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 140
               }
             },
             "required": [
@@ -1703,13 +1685,13 @@
           "capabilities": [
             "code.diagnostics/v1"
           ],
-          "description": "Codebase health inspection that waits for current analysis. FRESH means the reported analysis is current. PARTIAL means some diagnostics are unknown; the header names the analyzer, reason, and retry guidance. INTERRUPTED means the request stopped without a fresh snapshot; retry inspect. PHASE-FAILED means inspection could not finish; address the reported reason and retry, or narrow the scope. `sections` selects drill-down detail. Scoped requests collect diagnostics when sections is omitted or includes 'diagnostics' or 'all'; sections that leave diagnostics out skip diagnostics work. Unscoped requests keep warm diagnostics. Categories marked off are not checked and do not make the header PARTIAL.\n\nUse `scope=` to narrow all findings, counts, and examples to those paths. Cross-boundary duplicates are labeled as groups touching the scope. Scope also limits Rust analyzer startup to the Cargo workspaces owning those paths when diagnostics are requested. Files without an authoritative diagnostic report remain named gaps (complete: false), not a clean result.\n\nUse when: starting work on unfamiliar code, after multi-edit batches to check diagnostics, before a refactor, before review, or to verify cleanup completeness.\n\nTreat `dead_code` as a hint, not proof: reachability is call-based, so symbols reached only via method dispatch or referenced only in type position may be false positives — verify before deleting.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Codebase health inspection that waits for current analysis. FRESH means the reported analysis is current. PARTIAL means some diagnostics are unknown; the header names the analyzer, reason, and retry guidance. INTERRUPTED means the request stopped without a fresh snapshot; retry inspect. PHASE-FAILED means inspection could not finish; address the reported reason and retry, or narrow the scope. `sections` selects drill-down detail. Scoped requests collect diagnostics when sections is omitted or includes 'diagnostics' or 'all'; sections that leave diagnostics out skip diagnostics work. Unscoped requests keep warm diagnostics. Categories marked off are not checked and do not make the header PARTIAL.\n\nUse `scope=` to narrow all findings, counts, and examples to those paths. Cross-boundary duplicates are labeled as groups touching the scope. Scope also limits Rust analyzer startup to the Cargo workspaces owning those paths when diagnostics are requested. Files without an authoritative diagnostic report remain named gaps (complete: false), not a clean result.\n\nWith `scope`, the project-wide checks (`dead_code`, `unused_exports`, `duplicates`, `cycles`, `complexity`) report only a verified earlier project result and never start a new scan; omit `scope` to run them. `cycles` and `unused_exports` check JavaScript and TypeScript only; `dead_code` also checks Rust, Go, C, C++, C# and Zig.\n\nUse when: starting work on unfamiliar code, after multi-edit batches to check diagnostics, before a refactor, before review, or to verify cleanup completeness.\n\nTreat `dead_code` as a hint, not proof: reachability is call-based, so symbols reached only via method dispatch or referenced only in type position may be false positives — verify before deleting.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
             "properties": {
               "sections": {
-                "description": "Categories to include in detailed drill-down (e.g. 'todos' or ['todos', 'dead_code', 'cycles']). Use 'all' for every active category. Omit for summary-only mode. With scope, listing sections without 'diagnostics' (or 'all') skips diagnostics work; omitting sections keeps diagnostics. Other categories are verified regardless of sections.",
+                "description": "Categories to include in detailed drill-down (e.g. 'todos' or ['todos', 'dead_code', 'cycles']). Use 'all' for every active category. Omit for summary-only mode. With scope, listing sections without 'diagnostics' (or 'all') skips diagnostics work; omitting sections keeps diagnostics. Without `scope`, every enabled check runs whatever `sections` lists; with `scope`, only the listed sections are reported.",
                 "anyOf": [
                   {
                     "type": "string"
@@ -2298,8 +2280,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "080d21e0d582bc8b1597ff54a5c4f4c7336b376d7ec0b5404684660cc4aa8941",
-      "catalog_digest": "080d21e0d582bc8b1597ff54a5c4f4c7336b376d7ec0b5404684660cc4aa8941",
+      "generation": "186f07dcec06233ae051ff36cdb4deda888716926feb896c2bef2540681dab05",
+      "catalog_digest": "186f07dcec06233ae051ff36cdb4deda888716926feb896c2bef2540681dab05",
       "tools": [
         {
           "read_only": true,
@@ -2757,13 +2739,13 @@
           "capabilities": [
             "code.diagnostics/v1"
           ],
-          "description": "Codebase health inspection that waits for current analysis. FRESH means the reported analysis is current. PARTIAL means some diagnostics are unknown; the header names the analyzer, reason, and retry guidance. INTERRUPTED means the request stopped without a fresh snapshot; retry inspect. PHASE-FAILED means inspection could not finish; address the reported reason and retry, or narrow the scope. `sections` selects drill-down detail. Scoped requests collect diagnostics when sections is omitted or includes 'diagnostics' or 'all'; sections that leave diagnostics out skip diagnostics work. Unscoped requests keep warm diagnostics. Categories marked off are not checked and do not make the header PARTIAL.\n\nUse `scope=` to narrow all findings, counts, and examples to those paths. Cross-boundary duplicates are labeled as groups touching the scope. Scope also limits Rust analyzer startup to the Cargo workspaces owning those paths when diagnostics are requested. Files without an authoritative diagnostic report remain named gaps (complete: false), not a clean result.\n\nUse when: starting work on unfamiliar code, after multi-edit batches to check diagnostics, before a refactor, before review, or to verify cleanup completeness.\n\nTreat `dead_code` as a hint, not proof: reachability is call-based, so symbols reached only via method dispatch or referenced only in type position may be false positives — verify before deleting.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Codebase health inspection that waits for current analysis. FRESH means the reported analysis is current. PARTIAL means some diagnostics are unknown; the header names the analyzer, reason, and retry guidance. INTERRUPTED means the request stopped without a fresh snapshot; retry inspect. PHASE-FAILED means inspection could not finish; address the reported reason and retry, or narrow the scope. `sections` selects drill-down detail. Scoped requests collect diagnostics when sections is omitted or includes 'diagnostics' or 'all'; sections that leave diagnostics out skip diagnostics work. Unscoped requests keep warm diagnostics. Categories marked off are not checked and do not make the header PARTIAL.\n\nUse `scope=` to narrow all findings, counts, and examples to those paths. Cross-boundary duplicates are labeled as groups touching the scope. Scope also limits Rust analyzer startup to the Cargo workspaces owning those paths when diagnostics are requested. Files without an authoritative diagnostic report remain named gaps (complete: false), not a clean result.\n\nWith `scope`, the project-wide checks (`dead_code`, `unused_exports`, `duplicates`, `cycles`, `complexity`) report only a verified earlier project result and never start a new scan; omit `scope` to run them. `cycles` and `unused_exports` check JavaScript and TypeScript only; `dead_code` also checks Rust, Go, C, C++, C# and Zig.\n\nUse when: starting work on unfamiliar code, after multi-edit batches to check diagnostics, before a refactor, before review, or to verify cleanup completeness.\n\nTreat `dead_code` as a hint, not proof: reachability is call-based, so symbols reached only via method dispatch or referenced only in type position may be false positives — verify before deleting.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
             "properties": {
               "sections": {
-                "description": "Categories to include in detailed drill-down (e.g. 'todos' or ['todos', 'dead_code', 'cycles']). Use 'all' for every active category. Omit for summary-only mode. With scope, listing sections without 'diagnostics' (or 'all') skips diagnostics work; omitting sections keeps diagnostics. Other categories are verified regardless of sections.",
+                "description": "Categories to include in detailed drill-down (e.g. 'todos' or ['todos', 'dead_code', 'cycles']). Use 'all' for every active category. Omit for summary-only mode. With scope, listing sections without 'diagnostics' (or 'all') skips diagnostics work; omitting sections keeps diagnostics. Without `scope`, every enabled check runs whatever `sections` lists; with `scope`, only the listed sections are reported.",
                 "anyOf": [
                   {
                     "type": "string"
@@ -3351,13 +3333,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "ca3a34f9cd275ea36e51d253f8c3eb5f598c75562f709c42b566bd65ea08d9ac",
-      "catalog_digest": "ca3a34f9cd275ea36e51d253f8c3eb5f598c75562f709c42b566bd65ea08d9ac",
+      "generation": "2600c94cc51ec76e30036d93c455a36924e4f3a4e282e30dc5de6ccbdeabfe7f",
+      "catalog_digest": "2600c94cc51ec76e30036d93c455a36924e4f3a4e282e30dc5de6ccbdeabfe7f",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
+          "schema_digest": "cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e",
           "semantics": 3,
           "modes": [
             "classic",
@@ -3398,18 +3380,15 @@
                 "description": "Human-readable description shown in UI (5-10 words)",
                 "type": "string"
               },
-              "escape_sandbox": {
-                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
-                "type": "string"
+              "ptyCols": {
+                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 140
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -3428,12 +3407,6 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 60
-              },
-              "ptyCols": {
-                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 140
               }
             },
             "required": [
@@ -3850,13 +3823,13 @@
           "capabilities": [
             "code.diagnostics/v1"
           ],
-          "description": "Codebase health inspection that waits for current analysis. FRESH means the reported analysis is current. PARTIAL means some diagnostics are unknown; the header names the analyzer, reason, and retry guidance. INTERRUPTED means the request stopped without a fresh snapshot; retry inspect. PHASE-FAILED means inspection could not finish; address the reported reason and retry, or narrow the scope. `sections` selects drill-down detail. Scoped requests collect diagnostics when sections is omitted or includes 'diagnostics' or 'all'; sections that leave diagnostics out skip diagnostics work. Unscoped requests keep warm diagnostics. Categories marked off are not checked and do not make the header PARTIAL.\n\nUse `scope=` to narrow all findings, counts, and examples to those paths. Cross-boundary duplicates are labeled as groups touching the scope. Scope also limits Rust analyzer startup to the Cargo workspaces owning those paths when diagnostics are requested. Files without an authoritative diagnostic report remain named gaps (complete: false), not a clean result.\n\nUse when: starting work on unfamiliar code, after multi-edit batches to check diagnostics, before a refactor, before review, or to verify cleanup completeness.\n\nTreat `dead_code` as a hint, not proof: reachability is call-based, so symbols reached only via method dispatch or referenced only in type position may be false positives — verify before deleting.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Codebase health inspection that waits for current analysis. FRESH means the reported analysis is current. PARTIAL means some diagnostics are unknown; the header names the analyzer, reason, and retry guidance. INTERRUPTED means the request stopped without a fresh snapshot; retry inspect. PHASE-FAILED means inspection could not finish; address the reported reason and retry, or narrow the scope. `sections` selects drill-down detail. Scoped requests collect diagnostics when sections is omitted or includes 'diagnostics' or 'all'; sections that leave diagnostics out skip diagnostics work. Unscoped requests keep warm diagnostics. Categories marked off are not checked and do not make the header PARTIAL.\n\nUse `scope=` to narrow all findings, counts, and examples to those paths. Cross-boundary duplicates are labeled as groups touching the scope. Scope also limits Rust analyzer startup to the Cargo workspaces owning those paths when diagnostics are requested. Files without an authoritative diagnostic report remain named gaps (complete: false), not a clean result.\n\nWith `scope`, the project-wide checks (`dead_code`, `unused_exports`, `duplicates`, `cycles`, `complexity`) report only a verified earlier project result and never start a new scan; omit `scope` to run them. `cycles` and `unused_exports` check JavaScript and TypeScript only; `dead_code` also checks Rust, Go, C, C++, C# and Zig.\n\nUse when: starting work on unfamiliar code, after multi-edit batches to check diagnostics, before a refactor, before review, or to verify cleanup completeness.\n\nTreat `dead_code` as a hint, not proof: reachability is call-based, so symbols reached only via method dispatch or referenced only in type position may be false positives — verify before deleting.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
             "properties": {
               "sections": {
-                "description": "Categories to include in detailed drill-down (e.g. 'todos' or ['todos', 'dead_code', 'cycles']). Use 'all' for every active category. Omit for summary-only mode. With scope, listing sections without 'diagnostics' (or 'all') skips diagnostics work; omitting sections keeps diagnostics. Other categories are verified regardless of sections.",
+                "description": "Categories to include in detailed drill-down (e.g. 'todos' or ['todos', 'dead_code', 'cycles']). Use 'all' for every active category. Omit for summary-only mode. With scope, listing sections without 'diagnostics' (or 'all') skips diagnostics work; omitting sections keeps diagnostics. Without `scope`, every enabled check runs whatever `sections` lists; with `scope`, only the listed sections are reported.",
                 "anyOf": [
                   {
                     "type": "string"
@@ -4444,13 +4417,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "a8f88ac3c7de4679f653b9fcbdcdd0921bc6e47381aed1e9aa045025c776b3e3",
-      "catalog_digest": "a8f88ac3c7de4679f653b9fcbdcdd0921bc6e47381aed1e9aa045025c776b3e3",
+      "generation": "723d861d6774c244a3e92744d270ed3ab25eb75f55b3abd7337c42bf7de2fc1e",
+      "catalog_digest": "723d861d6774c244a3e92744d270ed3ab25eb75f55b3abd7337c42bf7de2fc1e",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
+          "schema_digest": "cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e",
           "semantics": 3,
           "modes": [
             "classic",
@@ -4491,18 +4464,15 @@
                 "description": "Human-readable description shown in UI (5-10 words)",
                 "type": "string"
               },
-              "escape_sandbox": {
-                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
-                "type": "string"
+              "ptyCols": {
+                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 140
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -4521,12 +4491,6 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 60
-              },
-              "ptyCols": {
-                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 140
               }
             },
             "required": [
@@ -4940,13 +4904,13 @@
           "capabilities": [
             "code.diagnostics/v1"
           ],
-          "description": "Codebase health inspection that waits for current analysis. FRESH means the reported analysis is current. PARTIAL means some diagnostics are unknown; the header names the analyzer, reason, and retry guidance. INTERRUPTED means the request stopped without a fresh snapshot; retry inspect. PHASE-FAILED means inspection could not finish; address the reported reason and retry, or narrow the scope. `sections` selects drill-down detail. Scoped requests collect diagnostics when sections is omitted or includes 'diagnostics' or 'all'; sections that leave diagnostics out skip diagnostics work. Unscoped requests keep warm diagnostics. Categories marked off are not checked and do not make the header PARTIAL.\n\nUse `scope=` to narrow all findings, counts, and examples to those paths. Cross-boundary duplicates are labeled as groups touching the scope. Scope also limits Rust analyzer startup to the Cargo workspaces owning those paths when diagnostics are requested. Files without an authoritative diagnostic report remain named gaps (complete: false), not a clean result.\n\nUse when: starting work on unfamiliar code, after multi-edit batches to check diagnostics, before a refactor, before review, or to verify cleanup completeness.\n\nTreat `dead_code` as a hint, not proof: reachability is call-based, so symbols reached only via method dispatch or referenced only in type position may be false positives — verify before deleting.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Codebase health inspection that waits for current analysis. FRESH means the reported analysis is current. PARTIAL means some diagnostics are unknown; the header names the analyzer, reason, and retry guidance. INTERRUPTED means the request stopped without a fresh snapshot; retry inspect. PHASE-FAILED means inspection could not finish; address the reported reason and retry, or narrow the scope. `sections` selects drill-down detail. Scoped requests collect diagnostics when sections is omitted or includes 'diagnostics' or 'all'; sections that leave diagnostics out skip diagnostics work. Unscoped requests keep warm diagnostics. Categories marked off are not checked and do not make the header PARTIAL.\n\nUse `scope=` to narrow all findings, counts, and examples to those paths. Cross-boundary duplicates are labeled as groups touching the scope. Scope also limits Rust analyzer startup to the Cargo workspaces owning those paths when diagnostics are requested. Files without an authoritative diagnostic report remain named gaps (complete: false), not a clean result.\n\nWith `scope`, the project-wide checks (`dead_code`, `unused_exports`, `duplicates`, `cycles`, `complexity`) report only a verified earlier project result and never start a new scan; omit `scope` to run them. `cycles` and `unused_exports` check JavaScript and TypeScript only; `dead_code` also checks Rust, Go, C, C++, C# and Zig.\n\nUse when: starting work on unfamiliar code, after multi-edit batches to check diagnostics, before a refactor, before review, or to verify cleanup completeness.\n\nTreat `dead_code` as a hint, not proof: reachability is call-based, so symbols reached only via method dispatch or referenced only in type position may be false positives — verify before deleting.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
             "properties": {
               "sections": {
-                "description": "Categories to include in detailed drill-down (e.g. 'todos' or ['todos', 'dead_code', 'cycles']). Use 'all' for every active category. Omit for summary-only mode. With scope, listing sections without 'diagnostics' (or 'all') skips diagnostics work; omitting sections keeps diagnostics. Other categories are verified regardless of sections.",
+                "description": "Categories to include in detailed drill-down (e.g. 'todos' or ['todos', 'dead_code', 'cycles']). Use 'all' for every active category. Omit for summary-only mode. With scope, listing sections without 'diagnostics' (or 'all') skips diagnostics work; omitting sections keeps diagnostics. Without `scope`, every enabled check runs whatever `sections` lists; with `scope`, only the listed sections are reported.",
                 "anyOf": [
                   {
                     "type": "string"
@@ -5535,13 +5499,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "5d8e6b1814f7ea5e7808d542a30a05458978a30b865390461ff26632715ade53",
-      "catalog_digest": "5d8e6b1814f7ea5e7808d542a30a05458978a30b865390461ff26632715ade53",
+      "generation": "eb8a0dc05d013b395532dba9d768e3e4f4c197e842e4da9bed500ce17b832721",
+      "catalog_digest": "eb8a0dc05d013b395532dba9d768e3e4f4c197e842e4da9bed500ce17b832721",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
+          "schema_digest": "cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e",
           "semantics": 3,
           "modes": [
             "classic",
@@ -5582,18 +5546,15 @@
                 "description": "Human-readable description shown in UI (5-10 words)",
                 "type": "string"
               },
-              "escape_sandbox": {
-                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
-                "type": "string"
+              "ptyCols": {
+                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 140
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -5612,12 +5573,6 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 60
-              },
-              "ptyCols": {
-                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 140
               }
             },
             "required": [
@@ -6568,13 +6523,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "08bbb2e29c482cb282a3ce2dfa102ecfe5064fafc41a45199063770cf111dbd9",
-      "catalog_digest": "08bbb2e29c482cb282a3ce2dfa102ecfe5064fafc41a45199063770cf111dbd9",
+      "generation": "a0f8895773154f4cd5a8eb0bafcf547b12af9cb97d80f41334478b93a69c7d67",
+      "catalog_digest": "a0f8895773154f4cd5a8eb0bafcf547b12af9cb97d80f41334478b93a69c7d67",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
+          "schema_digest": "cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e",
           "semantics": 3,
           "modes": [
             "classic",
@@ -6615,18 +6570,15 @@
                 "description": "Human-readable description shown in UI (5-10 words)",
                 "type": "string"
               },
-              "escape_sandbox": {
-                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
-                "type": "string"
+              "ptyCols": {
+                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 140
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -6645,12 +6597,6 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 60
-              },
-              "ptyCols": {
-                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 140
               }
             },
             "required": [
@@ -7598,13 +7544,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "e11d8a132bd114c54ae9876bbdaad1be42a2123e46cab3c83409ea416cdf7082",
-      "catalog_digest": "e11d8a132bd114c54ae9876bbdaad1be42a2123e46cab3c83409ea416cdf7082",
+      "generation": "9db900ffd0b7e187797e5f1c9ca00f5530cf003831bf5d69386a62480e63c416",
+      "catalog_digest": "9db900ffd0b7e187797e5f1c9ca00f5530cf003831bf5d69386a62480e63c416",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
+          "schema_digest": "cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e",
           "semantics": 3,
           "modes": [
             "classic",
@@ -7645,18 +7591,15 @@
                 "description": "Human-readable description shown in UI (5-10 words)",
                 "type": "string"
               },
-              "escape_sandbox": {
-                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
-                "type": "string"
+              "ptyCols": {
+                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 140
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -7675,12 +7618,6 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 60
-              },
-              "ptyCols": {
-                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 140
               }
             },
             "required": [
@@ -8029,13 +7966,13 @@
           "capabilities": [
             "code.diagnostics/v1"
           ],
-          "description": "Codebase health inspection that waits for current analysis. FRESH means the reported analysis is current. PARTIAL means some diagnostics are unknown; the header names the analyzer, reason, and retry guidance. INTERRUPTED means the request stopped without a fresh snapshot; retry inspect. PHASE-FAILED means inspection could not finish; address the reported reason and retry, or narrow the scope. `sections` selects drill-down detail. Scoped requests collect diagnostics when sections is omitted or includes 'diagnostics' or 'all'; sections that leave diagnostics out skip diagnostics work. Unscoped requests keep warm diagnostics. Categories marked off are not checked and do not make the header PARTIAL.\n\nUse `scope=` to narrow all findings, counts, and examples to those paths. Cross-boundary duplicates are labeled as groups touching the scope. Scope also limits Rust analyzer startup to the Cargo workspaces owning those paths when diagnostics are requested. Files without an authoritative diagnostic report remain named gaps (complete: false), not a clean result.\n\nUse when: starting work on unfamiliar code, after multi-edit batches to check diagnostics, before a refactor, before review, or to verify cleanup completeness.\n\nTreat `dead_code` as a hint, not proof: reachability is call-based, so symbols reached only via method dispatch or referenced only in type position may be false positives — verify before deleting.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Codebase health inspection that waits for current analysis. FRESH means the reported analysis is current. PARTIAL means some diagnostics are unknown; the header names the analyzer, reason, and retry guidance. INTERRUPTED means the request stopped without a fresh snapshot; retry inspect. PHASE-FAILED means inspection could not finish; address the reported reason and retry, or narrow the scope. `sections` selects drill-down detail. Scoped requests collect diagnostics when sections is omitted or includes 'diagnostics' or 'all'; sections that leave diagnostics out skip diagnostics work. Unscoped requests keep warm diagnostics. Categories marked off are not checked and do not make the header PARTIAL.\n\nUse `scope=` to narrow all findings, counts, and examples to those paths. Cross-boundary duplicates are labeled as groups touching the scope. Scope also limits Rust analyzer startup to the Cargo workspaces owning those paths when diagnostics are requested. Files without an authoritative diagnostic report remain named gaps (complete: false), not a clean result.\n\nWith `scope`, the project-wide checks (`dead_code`, `unused_exports`, `duplicates`, `cycles`, `complexity`) report only a verified earlier project result and never start a new scan; omit `scope` to run them. `cycles` and `unused_exports` check JavaScript and TypeScript only; `dead_code` also checks Rust, Go, C, C++, C# and Zig.\n\nUse when: starting work on unfamiliar code, after multi-edit batches to check diagnostics, before a refactor, before review, or to verify cleanup completeness.\n\nTreat `dead_code` as a hint, not proof: reachability is call-based, so symbols reached only via method dispatch or referenced only in type position may be false positives — verify before deleting.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
             "properties": {
               "sections": {
-                "description": "Categories to include in detailed drill-down (e.g. 'todos' or ['todos', 'dead_code', 'cycles']). Use 'all' for every active category. Omit for summary-only mode. With scope, listing sections without 'diagnostics' (or 'all') skips diagnostics work; omitting sections keeps diagnostics. Other categories are verified regardless of sections.",
+                "description": "Categories to include in detailed drill-down (e.g. 'todos' or ['todos', 'dead_code', 'cycles']). Use 'all' for every active category. Omit for summary-only mode. With scope, listing sections without 'diagnostics' (or 'all') skips diagnostics work; omitting sections keeps diagnostics. Without `scope`, every enabled check runs whatever `sections` lists; with `scope`, only the listed sections are reported.",
                 "anyOf": [
                   {
                     "type": "string"
@@ -8623,13 +8560,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "f39ff7d77a5b36bd6f8ace22b73b251fdffca0457c9ea46c86b542c0d801d904",
-      "catalog_digest": "f39ff7d77a5b36bd6f8ace22b73b251fdffca0457c9ea46c86b542c0d801d904",
+      "generation": "d978a9ca10a38333cfa8f03f1ff77b63236a5834325f074eb90e812af59b8906",
+      "catalog_digest": "d978a9ca10a38333cfa8f03f1ff77b63236a5834325f074eb90e812af59b8906",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
+          "schema_digest": "cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e",
           "semantics": 3,
           "modes": [
             "classic",
@@ -8670,18 +8607,15 @@
                 "description": "Human-readable description shown in UI (5-10 words)",
                 "type": "string"
               },
-              "escape_sandbox": {
-                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
-                "type": "string"
+              "ptyCols": {
+                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 140
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -8700,12 +8634,6 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 60
-              },
-              "ptyCols": {
-                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 140
               }
             },
             "required": [
@@ -9051,13 +8979,13 @@
           "capabilities": [
             "code.diagnostics/v1"
           ],
-          "description": "Codebase health inspection that waits for current analysis. FRESH means the reported analysis is current. PARTIAL means some diagnostics are unknown; the header names the analyzer, reason, and retry guidance. INTERRUPTED means the request stopped without a fresh snapshot; retry inspect. PHASE-FAILED means inspection could not finish; address the reported reason and retry, or narrow the scope. `sections` selects drill-down detail. Scoped requests collect diagnostics when sections is omitted or includes 'diagnostics' or 'all'; sections that leave diagnostics out skip diagnostics work. Unscoped requests keep warm diagnostics. Categories marked off are not checked and do not make the header PARTIAL.\n\nUse `scope=` to narrow all findings, counts, and examples to those paths. Cross-boundary duplicates are labeled as groups touching the scope. Scope also limits Rust analyzer startup to the Cargo workspaces owning those paths when diagnostics are requested. Files without an authoritative diagnostic report remain named gaps (complete: false), not a clean result.\n\nUse when: starting work on unfamiliar code, after multi-edit batches to check diagnostics, before a refactor, before review, or to verify cleanup completeness.\n\nTreat `dead_code` as a hint, not proof: reachability is call-based, so symbols reached only via method dispatch or referenced only in type position may be false positives — verify before deleting.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Codebase health inspection that waits for current analysis. FRESH means the reported analysis is current. PARTIAL means some diagnostics are unknown; the header names the analyzer, reason, and retry guidance. INTERRUPTED means the request stopped without a fresh snapshot; retry inspect. PHASE-FAILED means inspection could not finish; address the reported reason and retry, or narrow the scope. `sections` selects drill-down detail. Scoped requests collect diagnostics when sections is omitted or includes 'diagnostics' or 'all'; sections that leave diagnostics out skip diagnostics work. Unscoped requests keep warm diagnostics. Categories marked off are not checked and do not make the header PARTIAL.\n\nUse `scope=` to narrow all findings, counts, and examples to those paths. Cross-boundary duplicates are labeled as groups touching the scope. Scope also limits Rust analyzer startup to the Cargo workspaces owning those paths when diagnostics are requested. Files without an authoritative diagnostic report remain named gaps (complete: false), not a clean result.\n\nWith `scope`, the project-wide checks (`dead_code`, `unused_exports`, `duplicates`, `cycles`, `complexity`) report only a verified earlier project result and never start a new scan; omit `scope` to run them. `cycles` and `unused_exports` check JavaScript and TypeScript only; `dead_code` also checks Rust, Go, C, C++, C# and Zig.\n\nUse when: starting work on unfamiliar code, after multi-edit batches to check diagnostics, before a refactor, before review, or to verify cleanup completeness.\n\nTreat `dead_code` as a hint, not proof: reachability is call-based, so symbols reached only via method dispatch or referenced only in type position may be false positives — verify before deleting.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
             "properties": {
               "sections": {
-                "description": "Categories to include in detailed drill-down (e.g. 'todos' or ['todos', 'dead_code', 'cycles']). Use 'all' for every active category. Omit for summary-only mode. With scope, listing sections without 'diagnostics' (or 'all') skips diagnostics work; omitting sections keeps diagnostics. Other categories are verified regardless of sections.",
+                "description": "Categories to include in detailed drill-down (e.g. 'todos' or ['todos', 'dead_code', 'cycles']). Use 'all' for every active category. Omit for summary-only mode. With scope, listing sections without 'diagnostics' (or 'all') skips diagnostics work; omitting sections keeps diagnostics. Without `scope`, every enabled check runs whatever `sections` lists; with `scope`, only the listed sections are reported.",
                 "anyOf": [
                   {
                     "type": "string"
@@ -9642,13 +9570,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "b17aee9e5e5dbd30a66c1f2208bc60d0d4f8e153c0775452bb29f25dd80b3860",
-      "catalog_digest": "b17aee9e5e5dbd30a66c1f2208bc60d0d4f8e153c0775452bb29f25dd80b3860",
+      "generation": "4ebb39530d7713aabebe5f51033074ac919cc4c81d15feff0f22d589660dd5b3",
+      "catalog_digest": "4ebb39530d7713aabebe5f51033074ac919cc4c81d15feff0f22d589660dd5b3",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
+          "schema_digest": "cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e",
           "semantics": 3,
           "modes": [
             "classic",
@@ -9689,18 +9617,15 @@
                 "description": "Human-readable description shown in UI (5-10 words)",
                 "type": "string"
               },
-              "escape_sandbox": {
-                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
-                "type": "string"
+              "ptyCols": {
+                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 140
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -9719,12 +9644,6 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 60
-              },
-              "ptyCols": {
-                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 140
               }
             },
             "required": [
@@ -9735,7 +9654,7 @@
         },
         {
           "name": "powershell",
-          "schema_digest": "da852fe71bf96fc7597ea7236d99a23f311dbd1d32f6ef026259c7140a70fc0a",
+          "schema_digest": "39a2b2afd831ede8062e1a10d522fe75ceda269ee96e761940a05e12d4a95faf",
           "semantics": 1,
           "modes": [
             "classic",
@@ -9771,11 +9690,6 @@
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -10263,13 +10177,13 @@
           "capabilities": [
             "code.diagnostics/v1"
           ],
-          "description": "Codebase health inspection that waits for current analysis. FRESH means the reported analysis is current. PARTIAL means some diagnostics are unknown; the header names the analyzer, reason, and retry guidance. INTERRUPTED means the request stopped without a fresh snapshot; retry inspect. PHASE-FAILED means inspection could not finish; address the reported reason and retry, or narrow the scope. `sections` selects drill-down detail. Scoped requests collect diagnostics when sections is omitted or includes 'diagnostics' or 'all'; sections that leave diagnostics out skip diagnostics work. Unscoped requests keep warm diagnostics. Categories marked off are not checked and do not make the header PARTIAL.\n\nUse `scope=` to narrow all findings, counts, and examples to those paths. Cross-boundary duplicates are labeled as groups touching the scope. Scope also limits Rust analyzer startup to the Cargo workspaces owning those paths when diagnostics are requested. Files without an authoritative diagnostic report remain named gaps (complete: false), not a clean result.\n\nUse when: starting work on unfamiliar code, after multi-edit batches to check diagnostics, before a refactor, before review, or to verify cleanup completeness.\n\nTreat `dead_code` as a hint, not proof: reachability is call-based, so symbols reached only via method dispatch or referenced only in type position may be false positives — verify before deleting.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Codebase health inspection that waits for current analysis. FRESH means the reported analysis is current. PARTIAL means some diagnostics are unknown; the header names the analyzer, reason, and retry guidance. INTERRUPTED means the request stopped without a fresh snapshot; retry inspect. PHASE-FAILED means inspection could not finish; address the reported reason and retry, or narrow the scope. `sections` selects drill-down detail. Scoped requests collect diagnostics when sections is omitted or includes 'diagnostics' or 'all'; sections that leave diagnostics out skip diagnostics work. Unscoped requests keep warm diagnostics. Categories marked off are not checked and do not make the header PARTIAL.\n\nUse `scope=` to narrow all findings, counts, and examples to those paths. Cross-boundary duplicates are labeled as groups touching the scope. Scope also limits Rust analyzer startup to the Cargo workspaces owning those paths when diagnostics are requested. Files without an authoritative diagnostic report remain named gaps (complete: false), not a clean result.\n\nWith `scope`, the project-wide checks (`dead_code`, `unused_exports`, `duplicates`, `cycles`, `complexity`) report only a verified earlier project result and never start a new scan; omit `scope` to run them. `cycles` and `unused_exports` check JavaScript and TypeScript only; `dead_code` also checks Rust, Go, C, C++, C# and Zig.\n\nUse when: starting work on unfamiliar code, after multi-edit batches to check diagnostics, before a refactor, before review, or to verify cleanup completeness.\n\nTreat `dead_code` as a hint, not proof: reachability is call-based, so symbols reached only via method dispatch or referenced only in type position may be false positives — verify before deleting.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
             "properties": {
               "sections": {
-                "description": "Categories to include in detailed drill-down (e.g. 'todos' or ['todos', 'dead_code', 'cycles']). Use 'all' for every active category. Omit for summary-only mode. With scope, listing sections without 'diagnostics' (or 'all') skips diagnostics work; omitting sections keeps diagnostics. Other categories are verified regardless of sections.",
+                "description": "Categories to include in detailed drill-down (e.g. 'todos' or ['todos', 'dead_code', 'cycles']). Use 'all' for every active category. Omit for summary-only mode. With scope, listing sections without 'diagnostics' (or 'all') skips diagnostics work; omitting sections keeps diagnostics. Without `scope`, every enabled check runs whatever `sections` lists; with `scope`, only the listed sections are reported.",
                 "anyOf": [
                   {
                     "type": "string"
@@ -10857,13 +10771,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "fa7fc9dc6d431547e651b79f6d4f1b1dd74c926f59c2553abf9bbaf16652ff5a",
-      "catalog_digest": "fa7fc9dc6d431547e651b79f6d4f1b1dd74c926f59c2553abf9bbaf16652ff5a",
+      "generation": "6bda4607fea68cbb7fb11a8c178b65b7515286fcbc8bd3c8ec2900053fe90561",
+      "catalog_digest": "6bda4607fea68cbb7fb11a8c178b65b7515286fcbc8bd3c8ec2900053fe90561",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
+          "schema_digest": "cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e",
           "semantics": 3,
           "modes": [
             "classic",
@@ -10904,18 +10818,15 @@
                 "description": "Human-readable description shown in UI (5-10 words)",
                 "type": "string"
               },
-              "escape_sandbox": {
-                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
-                "type": "string"
+              "ptyCols": {
+                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 140
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -10934,12 +10845,6 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 60
-              },
-              "ptyCols": {
-                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 140
               }
             },
             "required": [
@@ -10950,7 +10855,7 @@
         },
         {
           "name": "powershell",
-          "schema_digest": "da852fe71bf96fc7597ea7236d99a23f311dbd1d32f6ef026259c7140a70fc0a",
+          "schema_digest": "39a2b2afd831ede8062e1a10d522fe75ceda269ee96e761940a05e12d4a95faf",
           "semantics": 1,
           "modes": [
             "classic",
@@ -10986,11 +10891,6 @@
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -11478,13 +11378,13 @@
           "capabilities": [
             "code.diagnostics/v1"
           ],
-          "description": "Codebase health inspection that waits for current analysis. FRESH means the reported analysis is current. PARTIAL means some diagnostics are unknown; the header names the analyzer, reason, and retry guidance. INTERRUPTED means the request stopped without a fresh snapshot; retry inspect. PHASE-FAILED means inspection could not finish; address the reported reason and retry, or narrow the scope. `sections` selects drill-down detail. Scoped requests collect diagnostics when sections is omitted or includes 'diagnostics' or 'all'; sections that leave diagnostics out skip diagnostics work. Unscoped requests keep warm diagnostics. Categories marked off are not checked and do not make the header PARTIAL.\n\nUse `scope=` to narrow all findings, counts, and examples to those paths. Cross-boundary duplicates are labeled as groups touching the scope. Scope also limits Rust analyzer startup to the Cargo workspaces owning those paths when diagnostics are requested. Files without an authoritative diagnostic report remain named gaps (complete: false), not a clean result.\n\nUse when: starting work on unfamiliar code, after multi-edit batches to check diagnostics, before a refactor, before review, or to verify cleanup completeness.\n\nTreat `dead_code` as a hint, not proof: reachability is call-based, so symbols reached only via method dispatch or referenced only in type position may be false positives — verify before deleting.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Codebase health inspection that waits for current analysis. FRESH means the reported analysis is current. PARTIAL means some diagnostics are unknown; the header names the analyzer, reason, and retry guidance. INTERRUPTED means the request stopped without a fresh snapshot; retry inspect. PHASE-FAILED means inspection could not finish; address the reported reason and retry, or narrow the scope. `sections` selects drill-down detail. Scoped requests collect diagnostics when sections is omitted or includes 'diagnostics' or 'all'; sections that leave diagnostics out skip diagnostics work. Unscoped requests keep warm diagnostics. Categories marked off are not checked and do not make the header PARTIAL.\n\nUse `scope=` to narrow all findings, counts, and examples to those paths. Cross-boundary duplicates are labeled as groups touching the scope. Scope also limits Rust analyzer startup to the Cargo workspaces owning those paths when diagnostics are requested. Files without an authoritative diagnostic report remain named gaps (complete: false), not a clean result.\n\nWith `scope`, the project-wide checks (`dead_code`, `unused_exports`, `duplicates`, `cycles`, `complexity`) report only a verified earlier project result and never start a new scan; omit `scope` to run them. `cycles` and `unused_exports` check JavaScript and TypeScript only; `dead_code` also checks Rust, Go, C, C++, C# and Zig.\n\nUse when: starting work on unfamiliar code, after multi-edit batches to check diagnostics, before a refactor, before review, or to verify cleanup completeness.\n\nTreat `dead_code` as a hint, not proof: reachability is call-based, so symbols reached only via method dispatch or referenced only in type position may be false positives — verify before deleting.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
             "properties": {
               "sections": {
-                "description": "Categories to include in detailed drill-down (e.g. 'todos' or ['todos', 'dead_code', 'cycles']). Use 'all' for every active category. Omit for summary-only mode. With scope, listing sections without 'diagnostics' (or 'all') skips diagnostics work; omitting sections keeps diagnostics. Other categories are verified regardless of sections.",
+                "description": "Categories to include in detailed drill-down (e.g. 'todos' or ['todos', 'dead_code', 'cycles']). Use 'all' for every active category. Omit for summary-only mode. With scope, listing sections without 'diagnostics' (or 'all') skips diagnostics work; omitting sections keeps diagnostics. Without `scope`, every enabled check runs whatever `sections` lists; with `scope`, only the listed sections are reported.",
                 "anyOf": [
                   {
                     "type": "string"
@@ -12074,12 +11974,12 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "c82cdf60e601ff2586158c1da76b225f71bad1aeaf227d4da9678b649271fa79",
-      "catalog_digest": "c82cdf60e601ff2586158c1da76b225f71bad1aeaf227d4da9678b649271fa79",
+      "generation": "350b04a6ca29d9baea5f2dc889f725885a41a1ca52d8714098a9ca981a648f15",
+      "catalog_digest": "350b04a6ca29d9baea5f2dc889f725885a41a1ca52d8714098a9ca981a648f15",
       "tools": [
         {
           "name": "powershell",
-          "schema_digest": "da852fe71bf96fc7597ea7236d99a23f311dbd1d32f6ef026259c7140a70fc0a",
+          "schema_digest": "39a2b2afd831ede8062e1a10d522fe75ceda269ee96e761940a05e12d4a95faf",
           "semantics": 1,
           "modes": [
             "classic",
@@ -12115,11 +12015,6 @@
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -12607,13 +12502,13 @@
           "capabilities": [
             "code.diagnostics/v1"
           ],
-          "description": "Codebase health inspection that waits for current analysis. FRESH means the reported analysis is current. PARTIAL means some diagnostics are unknown; the header names the analyzer, reason, and retry guidance. INTERRUPTED means the request stopped without a fresh snapshot; retry inspect. PHASE-FAILED means inspection could not finish; address the reported reason and retry, or narrow the scope. `sections` selects drill-down detail. Scoped requests collect diagnostics when sections is omitted or includes 'diagnostics' or 'all'; sections that leave diagnostics out skip diagnostics work. Unscoped requests keep warm diagnostics. Categories marked off are not checked and do not make the header PARTIAL.\n\nUse `scope=` to narrow all findings, counts, and examples to those paths. Cross-boundary duplicates are labeled as groups touching the scope. Scope also limits Rust analyzer startup to the Cargo workspaces owning those paths when diagnostics are requested. Files without an authoritative diagnostic report remain named gaps (complete: false), not a clean result.\n\nUse when: starting work on unfamiliar code, after multi-edit batches to check diagnostics, before a refactor, before review, or to verify cleanup completeness.\n\nTreat `dead_code` as a hint, not proof: reachability is call-based, so symbols reached only via method dispatch or referenced only in type position may be false positives — verify before deleting.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Codebase health inspection that waits for current analysis. FRESH means the reported analysis is current. PARTIAL means some diagnostics are unknown; the header names the analyzer, reason, and retry guidance. INTERRUPTED means the request stopped without a fresh snapshot; retry inspect. PHASE-FAILED means inspection could not finish; address the reported reason and retry, or narrow the scope. `sections` selects drill-down detail. Scoped requests collect diagnostics when sections is omitted or includes 'diagnostics' or 'all'; sections that leave diagnostics out skip diagnostics work. Unscoped requests keep warm diagnostics. Categories marked off are not checked and do not make the header PARTIAL.\n\nUse `scope=` to narrow all findings, counts, and examples to those paths. Cross-boundary duplicates are labeled as groups touching the scope. Scope also limits Rust analyzer startup to the Cargo workspaces owning those paths when diagnostics are requested. Files without an authoritative diagnostic report remain named gaps (complete: false), not a clean result.\n\nWith `scope`, the project-wide checks (`dead_code`, `unused_exports`, `duplicates`, `cycles`, `complexity`) report only a verified earlier project result and never start a new scan; omit `scope` to run them. `cycles` and `unused_exports` check JavaScript and TypeScript only; `dead_code` also checks Rust, Go, C, C++, C# and Zig.\n\nUse when: starting work on unfamiliar code, after multi-edit batches to check diagnostics, before a refactor, before review, or to verify cleanup completeness.\n\nTreat `dead_code` as a hint, not proof: reachability is call-based, so symbols reached only via method dispatch or referenced only in type position may be false positives — verify before deleting.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
             "properties": {
               "sections": {
-                "description": "Categories to include in detailed drill-down (e.g. 'todos' or ['todos', 'dead_code', 'cycles']). Use 'all' for every active category. Omit for summary-only mode. With scope, listing sections without 'diagnostics' (or 'all') skips diagnostics work; omitting sections keeps diagnostics. Other categories are verified regardless of sections.",
+                "description": "Categories to include in detailed drill-down (e.g. 'todos' or ['todos', 'dead_code', 'cycles']). Use 'all' for every active category. Omit for summary-only mode. With scope, listing sections without 'diagnostics' (or 'all') skips diagnostics work; omitting sections keeps diagnostics. Without `scope`, every enabled check runs whatever `sections` lists; with `scope`, only the listed sections are reported.",
                 "anyOf": [
                   {
                     "type": "string"
@@ -13202,13 +13097,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "5585652068bd09aba1b3efe7a725a7ce1adf97b9eb26eca1e866902a762eb557",
-      "catalog_digest": "5585652068bd09aba1b3efe7a725a7ce1adf97b9eb26eca1e866902a762eb557",
+      "generation": "8be25b3f56a60b549e91e2b0003da4b78ae5c3cd162c216ad1e6aefc3842604a",
+      "catalog_digest": "8be25b3f56a60b549e91e2b0003da4b78ae5c3cd162c216ad1e6aefc3842604a",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
+          "schema_digest": "cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e",
           "semantics": 3,
           "modes": [
             "classic",
@@ -13249,18 +13144,15 @@
                 "description": "Human-readable description shown in UI (5-10 words)",
                 "type": "string"
               },
-              "escape_sandbox": {
-                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
-                "type": "string"
+              "ptyCols": {
+                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 140
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -13279,12 +13171,6 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 60
-              },
-              "ptyCols": {
-                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 140
               }
             },
             "required": [
@@ -13295,7 +13181,7 @@
         },
         {
           "name": "powershell",
-          "schema_digest": "da852fe71bf96fc7597ea7236d99a23f311dbd1d32f6ef026259c7140a70fc0a",
+          "schema_digest": "39a2b2afd831ede8062e1a10d522fe75ceda269ee96e761940a05e12d4a95faf",
           "semantics": 1,
           "modes": [
             "classic",
@@ -13331,11 +13217,6 @@
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -13775,13 +13656,13 @@
           "capabilities": [
             "code.diagnostics/v1"
           ],
-          "description": "Codebase health inspection that waits for current analysis. FRESH means the reported analysis is current. PARTIAL means some diagnostics are unknown; the header names the analyzer, reason, and retry guidance. INTERRUPTED means the request stopped without a fresh snapshot; retry inspect. PHASE-FAILED means inspection could not finish; address the reported reason and retry, or narrow the scope. `sections` selects drill-down detail. Scoped requests collect diagnostics when sections is omitted or includes 'diagnostics' or 'all'; sections that leave diagnostics out skip diagnostics work. Unscoped requests keep warm diagnostics. Categories marked off are not checked and do not make the header PARTIAL.\n\nUse `scope=` to narrow all findings, counts, and examples to those paths. Cross-boundary duplicates are labeled as groups touching the scope. Scope also limits Rust analyzer startup to the Cargo workspaces owning those paths when diagnostics are requested. Files without an authoritative diagnostic report remain named gaps (complete: false), not a clean result.\n\nUse when: starting work on unfamiliar code, after multi-edit batches to check diagnostics, before a refactor, before review, or to verify cleanup completeness.\n\nTreat `dead_code` as a hint, not proof: reachability is call-based, so symbols reached only via method dispatch or referenced only in type position may be false positives — verify before deleting.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Codebase health inspection that waits for current analysis. FRESH means the reported analysis is current. PARTIAL means some diagnostics are unknown; the header names the analyzer, reason, and retry guidance. INTERRUPTED means the request stopped without a fresh snapshot; retry inspect. PHASE-FAILED means inspection could not finish; address the reported reason and retry, or narrow the scope. `sections` selects drill-down detail. Scoped requests collect diagnostics when sections is omitted or includes 'diagnostics' or 'all'; sections that leave diagnostics out skip diagnostics work. Unscoped requests keep warm diagnostics. Categories marked off are not checked and do not make the header PARTIAL.\n\nUse `scope=` to narrow all findings, counts, and examples to those paths. Cross-boundary duplicates are labeled as groups touching the scope. Scope also limits Rust analyzer startup to the Cargo workspaces owning those paths when diagnostics are requested. Files without an authoritative diagnostic report remain named gaps (complete: false), not a clean result.\n\nWith `scope`, the project-wide checks (`dead_code`, `unused_exports`, `duplicates`, `cycles`, `complexity`) report only a verified earlier project result and never start a new scan; omit `scope` to run them. `cycles` and `unused_exports` check JavaScript and TypeScript only; `dead_code` also checks Rust, Go, C, C++, C# and Zig.\n\nUse when: starting work on unfamiliar code, after multi-edit batches to check diagnostics, before a refactor, before review, or to verify cleanup completeness.\n\nTreat `dead_code` as a hint, not proof: reachability is call-based, so symbols reached only via method dispatch or referenced only in type position may be false positives — verify before deleting.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
             "properties": {
               "sections": {
-                "description": "Categories to include in detailed drill-down (e.g. 'todos' or ['todos', 'dead_code', 'cycles']). Use 'all' for every active category. Omit for summary-only mode. With scope, listing sections without 'diagnostics' (or 'all') skips diagnostics work; omitting sections keeps diagnostics. Other categories are verified regardless of sections.",
+                "description": "Categories to include in detailed drill-down (e.g. 'todos' or ['todos', 'dead_code', 'cycles']). Use 'all' for every active category. Omit for summary-only mode. With scope, listing sections without 'diagnostics' (or 'all') skips diagnostics work; omitting sections keeps diagnostics. Without `scope`, every enabled check runs whatever `sections` lists; with `scope`, only the listed sections are reported.",
                 "anyOf": [
                   {
                     "type": "string"
@@ -14370,13 +14251,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "3d5c094aaaf5d44eefdf1f3412290baee782a220c3326222669e1797304b4b49",
-      "catalog_digest": "3d5c094aaaf5d44eefdf1f3412290baee782a220c3326222669e1797304b4b49",
+      "generation": "fb99be5234f65a114e76a0a7851452d45787c1edaeb7b04db328e493eec007b2",
+      "catalog_digest": "fb99be5234f65a114e76a0a7851452d45787c1edaeb7b04db328e493eec007b2",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
+          "schema_digest": "cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e",
           "semantics": 3,
           "modes": [
             "classic",
@@ -14417,18 +14298,15 @@
                 "description": "Human-readable description shown in UI (5-10 words)",
                 "type": "string"
               },
-              "escape_sandbox": {
-                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
-                "type": "string"
+              "ptyCols": {
+                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 140
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -14447,12 +14325,6 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 60
-              },
-              "ptyCols": {
-                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 140
               }
             },
             "required": [
@@ -14463,7 +14335,7 @@
         },
         {
           "name": "powershell",
-          "schema_digest": "da852fe71bf96fc7597ea7236d99a23f311dbd1d32f6ef026259c7140a70fc0a",
+          "schema_digest": "39a2b2afd831ede8062e1a10d522fe75ceda269ee96e761940a05e12d4a95faf",
           "semantics": 1,
           "modes": [
             "classic",
@@ -14499,11 +14371,6 @@
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -14940,13 +14807,13 @@
           "capabilities": [
             "code.diagnostics/v1"
           ],
-          "description": "Codebase health inspection that waits for current analysis. FRESH means the reported analysis is current. PARTIAL means some diagnostics are unknown; the header names the analyzer, reason, and retry guidance. INTERRUPTED means the request stopped without a fresh snapshot; retry inspect. PHASE-FAILED means inspection could not finish; address the reported reason and retry, or narrow the scope. `sections` selects drill-down detail. Scoped requests collect diagnostics when sections is omitted or includes 'diagnostics' or 'all'; sections that leave diagnostics out skip diagnostics work. Unscoped requests keep warm diagnostics. Categories marked off are not checked and do not make the header PARTIAL.\n\nUse `scope=` to narrow all findings, counts, and examples to those paths. Cross-boundary duplicates are labeled as groups touching the scope. Scope also limits Rust analyzer startup to the Cargo workspaces owning those paths when diagnostics are requested. Files without an authoritative diagnostic report remain named gaps (complete: false), not a clean result.\n\nUse when: starting work on unfamiliar code, after multi-edit batches to check diagnostics, before a refactor, before review, or to verify cleanup completeness.\n\nTreat `dead_code` as a hint, not proof: reachability is call-based, so symbols reached only via method dispatch or referenced only in type position may be false positives — verify before deleting.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Codebase health inspection that waits for current analysis. FRESH means the reported analysis is current. PARTIAL means some diagnostics are unknown; the header names the analyzer, reason, and retry guidance. INTERRUPTED means the request stopped without a fresh snapshot; retry inspect. PHASE-FAILED means inspection could not finish; address the reported reason and retry, or narrow the scope. `sections` selects drill-down detail. Scoped requests collect diagnostics when sections is omitted or includes 'diagnostics' or 'all'; sections that leave diagnostics out skip diagnostics work. Unscoped requests keep warm diagnostics. Categories marked off are not checked and do not make the header PARTIAL.\n\nUse `scope=` to narrow all findings, counts, and examples to those paths. Cross-boundary duplicates are labeled as groups touching the scope. Scope also limits Rust analyzer startup to the Cargo workspaces owning those paths when diagnostics are requested. Files without an authoritative diagnostic report remain named gaps (complete: false), not a clean result.\n\nWith `scope`, the project-wide checks (`dead_code`, `unused_exports`, `duplicates`, `cycles`, `complexity`) report only a verified earlier project result and never start a new scan; omit `scope` to run them. `cycles` and `unused_exports` check JavaScript and TypeScript only; `dead_code` also checks Rust, Go, C, C++, C# and Zig.\n\nUse when: starting work on unfamiliar code, after multi-edit batches to check diagnostics, before a refactor, before review, or to verify cleanup completeness.\n\nTreat `dead_code` as a hint, not proof: reachability is call-based, so symbols reached only via method dispatch or referenced only in type position may be false positives — verify before deleting.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
             "properties": {
               "sections": {
-                "description": "Categories to include in detailed drill-down (e.g. 'todos' or ['todos', 'dead_code', 'cycles']). Use 'all' for every active category. Omit for summary-only mode. With scope, listing sections without 'diagnostics' (or 'all') skips diagnostics work; omitting sections keeps diagnostics. Other categories are verified regardless of sections.",
+                "description": "Categories to include in detailed drill-down (e.g. 'todos' or ['todos', 'dead_code', 'cycles']). Use 'all' for every active category. Omit for summary-only mode. With scope, listing sections without 'diagnostics' (or 'all') skips diagnostics work; omitting sections keeps diagnostics. Without `scope`, every enabled check runs whatever `sections` lists; with `scope`, only the listed sections are reported.",
                 "anyOf": [
                   {
                     "type": "string"
@@ -15536,13 +15403,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "aa44df1f622389a91ed7b95f98f5b182c718afff0919879e6ed9c89cfb54d823",
-      "catalog_digest": "aa44df1f622389a91ed7b95f98f5b182c718afff0919879e6ed9c89cfb54d823",
+      "generation": "d46e25dbd72e6a5ed7452221e56d02b957ba4b6c4f66a12ee1c1b9ff08e4cd6e",
+      "catalog_digest": "d46e25dbd72e6a5ed7452221e56d02b957ba4b6c4f66a12ee1c1b9ff08e4cd6e",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
+          "schema_digest": "cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e",
           "semantics": 3,
           "modes": [
             "classic",
@@ -15583,18 +15450,15 @@
                 "description": "Human-readable description shown in UI (5-10 words)",
                 "type": "string"
               },
-              "escape_sandbox": {
-                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
-                "type": "string"
+              "ptyCols": {
+                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 140
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -15613,12 +15477,6 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 60
-              },
-              "ptyCols": {
-                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 140
               }
             },
             "required": [
@@ -15629,7 +15487,7 @@
         },
         {
           "name": "powershell",
-          "schema_digest": "da852fe71bf96fc7597ea7236d99a23f311dbd1d32f6ef026259c7140a70fc0a",
+          "schema_digest": "39a2b2afd831ede8062e1a10d522fe75ceda269ee96e761940a05e12d4a95faf",
           "semantics": 1,
           "modes": [
             "classic",
@@ -15665,11 +15523,6 @@
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -16644,13 +16497,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "dcf9dcf968c49f41e0a73b7b0cb69e852b06a99b8aa9396fda2374540db340ce",
-      "catalog_digest": "dcf9dcf968c49f41e0a73b7b0cb69e852b06a99b8aa9396fda2374540db340ce",
+      "generation": "9368e42b582871aacd0bc373f18e18de6b36bb3da0e751dcc8bcbfa7b5d98944",
+      "catalog_digest": "9368e42b582871aacd0bc373f18e18de6b36bb3da0e751dcc8bcbfa7b5d98944",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
+          "schema_digest": "cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e",
           "semantics": 3,
           "modes": [
             "classic",
@@ -16691,18 +16544,15 @@
                 "description": "Human-readable description shown in UI (5-10 words)",
                 "type": "string"
               },
-              "escape_sandbox": {
-                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
-                "type": "string"
+              "ptyCols": {
+                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 140
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -16721,12 +16571,6 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 60
-              },
-              "ptyCols": {
-                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 140
               }
             },
             "required": [
@@ -16737,7 +16581,7 @@
         },
         {
           "name": "powershell",
-          "schema_digest": "da852fe71bf96fc7597ea7236d99a23f311dbd1d32f6ef026259c7140a70fc0a",
+          "schema_digest": "39a2b2afd831ede8062e1a10d522fe75ceda269ee96e761940a05e12d4a95faf",
           "semantics": 1,
           "modes": [
             "classic",
@@ -16773,11 +16617,6 @@
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -17749,13 +17588,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "23ab619e69bd1d9163f809adb3791cd3b641e26bbb22fc7540e438f42011d36a",
-      "catalog_digest": "23ab619e69bd1d9163f809adb3791cd3b641e26bbb22fc7540e438f42011d36a",
+      "generation": "44a0e0f7306c153cf64b8118ce1eb72d37ffd2b0092fd2c66c5616a2f9b8b459",
+      "catalog_digest": "44a0e0f7306c153cf64b8118ce1eb72d37ffd2b0092fd2c66c5616a2f9b8b459",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
+          "schema_digest": "cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e",
           "semantics": 3,
           "modes": [
             "classic",
@@ -17796,18 +17635,15 @@
                 "description": "Human-readable description shown in UI (5-10 words)",
                 "type": "string"
               },
-              "escape_sandbox": {
-                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
-                "type": "string"
+              "ptyCols": {
+                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 140
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -17826,12 +17662,6 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 60
-              },
-              "ptyCols": {
-                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 140
               }
             },
             "required": [
@@ -17842,7 +17672,7 @@
         },
         {
           "name": "powershell",
-          "schema_digest": "da852fe71bf96fc7597ea7236d99a23f311dbd1d32f6ef026259c7140a70fc0a",
+          "schema_digest": "39a2b2afd831ede8062e1a10d522fe75ceda269ee96e761940a05e12d4a95faf",
           "semantics": 1,
           "modes": [
             "classic",
@@ -17878,11 +17708,6 @@
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -18254,13 +18079,13 @@
           "capabilities": [
             "code.diagnostics/v1"
           ],
-          "description": "Codebase health inspection that waits for current analysis. FRESH means the reported analysis is current. PARTIAL means some diagnostics are unknown; the header names the analyzer, reason, and retry guidance. INTERRUPTED means the request stopped without a fresh snapshot; retry inspect. PHASE-FAILED means inspection could not finish; address the reported reason and retry, or narrow the scope. `sections` selects drill-down detail. Scoped requests collect diagnostics when sections is omitted or includes 'diagnostics' or 'all'; sections that leave diagnostics out skip diagnostics work. Unscoped requests keep warm diagnostics. Categories marked off are not checked and do not make the header PARTIAL.\n\nUse `scope=` to narrow all findings, counts, and examples to those paths. Cross-boundary duplicates are labeled as groups touching the scope. Scope also limits Rust analyzer startup to the Cargo workspaces owning those paths when diagnostics are requested. Files without an authoritative diagnostic report remain named gaps (complete: false), not a clean result.\n\nUse when: starting work on unfamiliar code, after multi-edit batches to check diagnostics, before a refactor, before review, or to verify cleanup completeness.\n\nTreat `dead_code` as a hint, not proof: reachability is call-based, so symbols reached only via method dispatch or referenced only in type position may be false positives — verify before deleting.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Codebase health inspection that waits for current analysis. FRESH means the reported analysis is current. PARTIAL means some diagnostics are unknown; the header names the analyzer, reason, and retry guidance. INTERRUPTED means the request stopped without a fresh snapshot; retry inspect. PHASE-FAILED means inspection could not finish; address the reported reason and retry, or narrow the scope. `sections` selects drill-down detail. Scoped requests collect diagnostics when sections is omitted or includes 'diagnostics' or 'all'; sections that leave diagnostics out skip diagnostics work. Unscoped requests keep warm diagnostics. Categories marked off are not checked and do not make the header PARTIAL.\n\nUse `scope=` to narrow all findings, counts, and examples to those paths. Cross-boundary duplicates are labeled as groups touching the scope. Scope also limits Rust analyzer startup to the Cargo workspaces owning those paths when diagnostics are requested. Files without an authoritative diagnostic report remain named gaps (complete: false), not a clean result.\n\nWith `scope`, the project-wide checks (`dead_code`, `unused_exports`, `duplicates`, `cycles`, `complexity`) report only a verified earlier project result and never start a new scan; omit `scope` to run them. `cycles` and `unused_exports` check JavaScript and TypeScript only; `dead_code` also checks Rust, Go, C, C++, C# and Zig.\n\nUse when: starting work on unfamiliar code, after multi-edit batches to check diagnostics, before a refactor, before review, or to verify cleanup completeness.\n\nTreat `dead_code` as a hint, not proof: reachability is call-based, so symbols reached only via method dispatch or referenced only in type position may be false positives — verify before deleting.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
             "properties": {
               "sections": {
-                "description": "Categories to include in detailed drill-down (e.g. 'todos' or ['todos', 'dead_code', 'cycles']). Use 'all' for every active category. Omit for summary-only mode. With scope, listing sections without 'diagnostics' (or 'all') skips diagnostics work; omitting sections keeps diagnostics. Other categories are verified regardless of sections.",
+                "description": "Categories to include in detailed drill-down (e.g. 'todos' or ['todos', 'dead_code', 'cycles']). Use 'all' for every active category. Omit for summary-only mode. With scope, listing sections without 'diagnostics' (or 'all') skips diagnostics work; omitting sections keeps diagnostics. Without `scope`, every enabled check runs whatever `sections` lists; with `scope`, only the listed sections are reported.",
                 "anyOf": [
                   {
                     "type": "string"
@@ -18849,13 +18674,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "d54df1fda4b2b7b4d54c6133d2c2b72d9befd36f856ab5954b19f00389100534",
-      "catalog_digest": "d54df1fda4b2b7b4d54c6133d2c2b72d9befd36f856ab5954b19f00389100534",
+      "generation": "a615e8453d453ec1e6beaad06d8597a290ceefe1c788665cb0b48919c930bb66",
+      "catalog_digest": "a615e8453d453ec1e6beaad06d8597a290ceefe1c788665cb0b48919c930bb66",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
+          "schema_digest": "cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e",
           "semantics": 3,
           "modes": [
             "classic",
@@ -18896,18 +18721,15 @@
                 "description": "Human-readable description shown in UI (5-10 words)",
                 "type": "string"
               },
-              "escape_sandbox": {
-                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
-                "type": "string"
+              "ptyCols": {
+                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 140
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -18926,12 +18748,6 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 60
-              },
-              "ptyCols": {
-                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 140
               }
             },
             "required": [
@@ -18942,7 +18758,7 @@
         },
         {
           "name": "powershell",
-          "schema_digest": "da852fe71bf96fc7597ea7236d99a23f311dbd1d32f6ef026259c7140a70fc0a",
+          "schema_digest": "39a2b2afd831ede8062e1a10d522fe75ceda269ee96e761940a05e12d4a95faf",
           "semantics": 1,
           "modes": [
             "classic",
@@ -18978,11 +18794,6 @@
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -19351,13 +19162,13 @@
           "capabilities": [
             "code.diagnostics/v1"
           ],
-          "description": "Codebase health inspection that waits for current analysis. FRESH means the reported analysis is current. PARTIAL means some diagnostics are unknown; the header names the analyzer, reason, and retry guidance. INTERRUPTED means the request stopped without a fresh snapshot; retry inspect. PHASE-FAILED means inspection could not finish; address the reported reason and retry, or narrow the scope. `sections` selects drill-down detail. Scoped requests collect diagnostics when sections is omitted or includes 'diagnostics' or 'all'; sections that leave diagnostics out skip diagnostics work. Unscoped requests keep warm diagnostics. Categories marked off are not checked and do not make the header PARTIAL.\n\nUse `scope=` to narrow all findings, counts, and examples to those paths. Cross-boundary duplicates are labeled as groups touching the scope. Scope also limits Rust analyzer startup to the Cargo workspaces owning those paths when diagnostics are requested. Files without an authoritative diagnostic report remain named gaps (complete: false), not a clean result.\n\nUse when: starting work on unfamiliar code, after multi-edit batches to check diagnostics, before a refactor, before review, or to verify cleanup completeness.\n\nTreat `dead_code` as a hint, not proof: reachability is call-based, so symbols reached only via method dispatch or referenced only in type position may be false positives — verify before deleting.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Codebase health inspection that waits for current analysis. FRESH means the reported analysis is current. PARTIAL means some diagnostics are unknown; the header names the analyzer, reason, and retry guidance. INTERRUPTED means the request stopped without a fresh snapshot; retry inspect. PHASE-FAILED means inspection could not finish; address the reported reason and retry, or narrow the scope. `sections` selects drill-down detail. Scoped requests collect diagnostics when sections is omitted or includes 'diagnostics' or 'all'; sections that leave diagnostics out skip diagnostics work. Unscoped requests keep warm diagnostics. Categories marked off are not checked and do not make the header PARTIAL.\n\nUse `scope=` to narrow all findings, counts, and examples to those paths. Cross-boundary duplicates are labeled as groups touching the scope. Scope also limits Rust analyzer startup to the Cargo workspaces owning those paths when diagnostics are requested. Files without an authoritative diagnostic report remain named gaps (complete: false), not a clean result.\n\nWith `scope`, the project-wide checks (`dead_code`, `unused_exports`, `duplicates`, `cycles`, `complexity`) report only a verified earlier project result and never start a new scan; omit `scope` to run them. `cycles` and `unused_exports` check JavaScript and TypeScript only; `dead_code` also checks Rust, Go, C, C++, C# and Zig.\n\nUse when: starting work on unfamiliar code, after multi-edit batches to check diagnostics, before a refactor, before review, or to verify cleanup completeness.\n\nTreat `dead_code` as a hint, not proof: reachability is call-based, so symbols reached only via method dispatch or referenced only in type position may be false positives — verify before deleting.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
             "properties": {
               "sections": {
-                "description": "Categories to include in detailed drill-down (e.g. 'todos' or ['todos', 'dead_code', 'cycles']). Use 'all' for every active category. Omit for summary-only mode. With scope, listing sections without 'diagnostics' (or 'all') skips diagnostics work; omitting sections keeps diagnostics. Other categories are verified regardless of sections.",
+                "description": "Categories to include in detailed drill-down (e.g. 'todos' or ['todos', 'dead_code', 'cycles']). Use 'all' for every active category. Omit for summary-only mode. With scope, listing sections without 'diagnostics' (or 'all') skips diagnostics work; omitting sections keeps diagnostics. Without `scope`, every enabled check runs whatever `sections` lists; with `scope`, only the listed sections are reported.",
                 "anyOf": [
                   {
                     "type": "string"

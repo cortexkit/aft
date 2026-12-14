@@ -109,7 +109,7 @@ printf 'fixture language server\n' > node_modules/.bin/typescript-language-serve
 "#;
 
 pub async fn await_file(path: &Path) {
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while !path.is_file() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

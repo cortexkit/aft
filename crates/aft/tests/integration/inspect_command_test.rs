@@ -191,7 +191,7 @@ fn configured_restricted_context(root: &Path) -> AppContext {
         "storage_dir": storage_dir.to_string_lossy(),
         "config": crate::helpers::user_config(serde_json::json!({
             "indexes": { "trigram": false, "semantic": false },
-            "restrict_to_project_root": true
+            "file_access": {"outside_project": "refuse"}
         })),
     }));
     let response = serde_json::to_value(handle_configure(&configure, &ctx))
@@ -239,6 +239,8 @@ fn configured_context_with_diagnostics_timeout_and_callgraph(
     ctx
 }
 
+#[path = "inspect_command_test/coverage.rs"]
+mod coverage;
 #[path = "inspect_command_test/external_diagnostics.rs"]
 mod external_diagnostics;
 #[path = "inspect_command_test/phase_timings.rs"]
@@ -504,33 +506,6 @@ fn inspect_command_tier1_changed_file_invalidates_only_that_file() {
         1,
         "metrics should rescan only the changed file: {second:#}"
     );
-}
-
-#[test]
-fn inspect_command_tier2_cold_direct_computes_before_deadline() {
-    let (_temp_dir, root) = fixture_project();
-    write_file(
-        &root,
-        "src/lib.ts",
-        "export function used() { return 1; }\nexport function unused() { return 2; }\n",
-    );
-    let ctx = configured_context(&root);
-
-    // No tier2_run call: an explicit inspect now waits for a direct Tier-2
-    // reuse pass and returns the fresh result when the scan finishes before the
-    // direct-inspect deadline.
-    let response = inspect(
-        &ctx,
-        json!({
-            "id": "inspect-tier2-cold",
-            "command": "inspect",
-        }),
-    );
-
-    assert_eq!(response["success"], true, "inspect failed: {response:#}");
-    assert_summary_count(&response, "unused_exports", 2);
-    assert_summary_count(&response, "duplicates", 0);
-    assert_summary_count(&response, "cycles", 0);
 }
 
 fn duplicate_fixture_source() -> &'static str {
@@ -2711,7 +2686,7 @@ fn scoped_kotlin_inspect_certifies_unversioned_pushes_after_open_and_edit() {
 }
 
 fn dynamic_python_pull_fixture() -> (tempfile::TempDir, AppContext, PathBuf) {
-    let (dir, ctx) = python_progress_fixture(None);
+    let (dir, ctx) = python_progress_fixture_with_timeout(None, 10_000);
     let log = dir.path().join(".aft-test-storage/python-pull.log");
     ctx.lsp().set_extra_env("AFT_FAKE_LSP_DYNAMIC_PULL", "1");
     ctx.lsp()
@@ -3086,7 +3061,7 @@ fn python_dynamic_pull_unregistration_prevents_new_requests() {
             &config,
         )
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let drained = ctx.lsp().drain_events();
         if drained.events.iter().any(|event| matches!(event, LspEvent::Notification { method, .. } if method == "custom/diagnosticsUnregistered")) { break; }

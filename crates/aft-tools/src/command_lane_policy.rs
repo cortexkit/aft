@@ -17,6 +17,7 @@ pub fn command_lane_explicit(command: &str) -> Option<Lane> {
         | "bash_drain_completions"
         | "bash_regex_match"
         | "bash_artifact_owned"
+        | "outside_grant_covers"
         | "bash_owned_tasks"
         | "bash_wait_detach"
         | "db_get_state"

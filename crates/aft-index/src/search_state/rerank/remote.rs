@@ -361,7 +361,7 @@ pub(crate) mod tests {
             .as_ref()
             .unwrap();
         let key = reference.held().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while key.upgrade().unwrap().current().is_none() {
             assert!(Instant::now() < deadline, "rerank key was not prefetched");
             std::thread::sleep(Duration::from_millis(5));

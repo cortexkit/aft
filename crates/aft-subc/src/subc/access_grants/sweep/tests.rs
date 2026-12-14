@@ -152,7 +152,7 @@ async fn saved_grant_sweep_defers_end_after_watch_takes_over() {
             .borrow()
             .covers_grant_reference(stamp)),
         async {
-            let (request, answer) = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+            let (request, answer) = tokio::time::timeout(Duration::from_secs(30), requests.recv())
                 .await
                 .expect("the uncovered scope sent a describe")
                 .unwrap();

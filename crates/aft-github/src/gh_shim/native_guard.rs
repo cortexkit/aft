@@ -135,23 +135,16 @@ pub(super) fn dispatch_with(
     }
 }
 
-pub(super) fn dispatch(
-    args: &[OsString],
-    relay: &RelayContext,
-    signals: ShellSignals,
-    native: impl FnOnce(&[OsString]) -> i32,
-) -> i32 {
-    dispatch_with(args, relay, signals, relay_client::worker_session, native)
-}
-
 pub(super) fn delegate(
     guard: Option<&manifest_guard::ManifestGuard<'_>>,
     args: &[OsString],
+    relay: &relay_client::CommandRelay,
 ) -> i32 {
-    dispatch(
+    dispatch_with(
         args,
-        &RelayContext::from_process(),
+        &relay.relay,
         ShellSignals::from_process(),
+        |_| relay.worker_session(),
         |args| delegate_allowed(guard, args),
     )
 }

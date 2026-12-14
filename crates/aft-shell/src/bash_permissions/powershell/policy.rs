@@ -8,6 +8,7 @@ use super::{
     heads::{self, Head},
     native, paths, scan_with_effects, Command,
 };
+use crate::access_policy::AccessOperation;
 use crate::bash_permissions::{
     arity,
     scan::{
@@ -93,11 +94,10 @@ pub(in crate::bash_permissions) fn permission_asks(
             || (directory_changes == 1 && paths::changes_directory(model)))
         .then_some(cwd.as_path());
         let redirect_cwd = (directory_changes == 0).then_some(cwd.as_path());
-        let (operands, exemption) = if literal_block {
-            (Vec::new(), None)
+        let (operands, operation) = if literal_block {
+            (Vec::new(), AccessOperation::Write)
         } else {
-            let Some(paths) = file_operands(command, canonical, legacy, path_cwd, read_exemption)
-            else {
+            let Some(paths) = file_operands(command, canonical, legacy, path_cwd) else {
                 return vec![parse_failed_ask(true)];
             };
             paths
@@ -105,10 +105,10 @@ pub(in crate::bash_permissions) fn permission_asks(
         let Some(targets) = paths::targets(command, model, path_cwd, redirect_cwd) else {
             return vec![parse_failed_ask(true)];
         };
-        for (path, exemption) in targets
+        for (path, operation) in targets
             .into_iter()
-            .map(|path| (path, None))
-            .chain(operands.into_iter().map(|path| (path, exemption)))
+            .map(|path| (path, AccessOperation::Write))
+            .chain(operands.into_iter().map(|path| (path, operation)))
         {
             // Match Bash's spelling at the permission boundary, without changing
             // how PowerShell's relative operands were resolved. Existing targets
@@ -129,7 +129,14 @@ pub(in crate::bash_permissions) fn permission_asks(
                 }
                 path
             });
-            push_external_path(&mut asks, &mut seen, &root, &path, exemption);
+            push_external_path(
+                &mut asks,
+                &mut seen,
+                &root,
+                &path,
+                operation,
+                read_exemption,
+            );
         }
         if !literal_block {
             push_ask(&mut asks, &mut seen, bash_ask(command, canonical, legacy));
@@ -197,32 +204,33 @@ fn unknown_head(command: &Command) -> bool {
             && !paths::location_function(head))
 }
 
-/// File operands and their exemption, or `None` if the command is unreadable.
-fn file_operands<'a>(
+/// File operands and their access class, or `None` if the command is unreadable.
+fn file_operands(
     command: &Command,
     canonical: &str,
     legacy: bool,
     cwd: Option<&Path>,
-    read_exemption: Option<ReadExemption<'a>>,
-) -> Option<(Vec<PathBuf>, Option<ReadExemption<'a>>)> {
+) -> Option<(Vec<PathBuf>, AccessOperation)> {
     match heads::classify(&command.words[0], canonical, legacy) {
         Head::Cmdlet(cmdlet) => {
             let bindings = cmdlets::bind(cmdlet, command)?;
-            Some((paths::read_targets(&bindings, cwd), read_exemption))
+            Some((paths::read_targets(&bindings, cwd), AccessOperation::Read))
         }
-        Head::Location => (command.words.len() == 1).then_some((Vec::new(), None)),
+        Head::Location => {
+            (command.words.len() == 1).then_some((Vec::new(), AccessOperation::Write))
+        }
         Head::PowerShell => None,
         Head::Native => {
             if runs_unreadable_code(command, canonical, legacy) || native::unreadable(command) {
                 return None;
             }
             let program = program(canonical);
-            let exemption = if READ_ONLY_FILE_COMMANDS.contains(&program.as_str()) {
-                read_exemption
+            let operation = if READ_ONLY_FILE_COMMANDS.contains(&program.as_str()) {
+                AccessOperation::Read
             } else {
-                None
+                AccessOperation::Write
             };
-            Some((paths::native_targets(command, &program, cwd), exemption))
+            Some((paths::native_targets(command, &program, cwd), operation))
         }
     }
 }
@@ -378,6 +386,7 @@ fn bash_ask(command: &Command, canonical: &str, legacy: bool) -> PermissionAsk {
         always,
         reason: None,
         unreadable: false,
+        copy_budget_only: false,
         targets: Vec::new(),
     }
 }

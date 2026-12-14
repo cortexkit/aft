@@ -76,7 +76,7 @@ impl Fixture {
         let root = dir.path().canonicalize().unwrap();
         let mut config = crate::config::Config {
             project_root: Some(root.clone()),
-            restrict_to_project_root: false,
+            file_access: Default::default(),
             storage_dir: Some(root.join("storage")),
             ..Default::default()
         };

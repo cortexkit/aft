@@ -1,3 +1,6 @@
+// Leave time for dispatch and the reply around a 60-second first call-graph build wait.
+const CALLGRAPH_TIMEOUT_MS = 75_000;
+
 /**
  * Per-command transport timeout overrides (milliseconds), shared by every
  * harness adapter AND the bridge's own config clamping.
@@ -13,12 +16,13 @@
  * `semantic_search`, which is this table's value — not the bridge default.
  */
 export const LONG_RUNNING_COMMAND_TIMEOUT_MS: Record<string, number> = {
-  callers: 60_000,
-  callgraph: 60_000,
-  trace_to: 60_000,
-  trace_to_symbol: 60_000,
-  trace_data: 60_000,
-  impact: 60_000,
+  callers: CALLGRAPH_TIMEOUT_MS,
+  callgraph: CALLGRAPH_TIMEOUT_MS,
+  call_tree: CALLGRAPH_TIMEOUT_MS,
+  trace_to: CALLGRAPH_TIMEOUT_MS,
+  trace_to_symbol: CALLGRAPH_TIMEOUT_MS,
+  trace_data: CALLGRAPH_TIMEOUT_MS,
+  impact: CALLGRAPH_TIMEOUT_MS,
   inspect: 60_000,
   grep: 60_000,
   glob: 60_000,

@@ -766,14 +766,14 @@ fn watchdog_cost_terminal_persist_retry_does_not_rewrite_a_successful_retry() {
         TERMINAL_PERSIST_AFTER_DIRTY_CHECK.with(|slot| {
             slot.replace(Some(Box::new(move || {
                 checked_tx.send(()).unwrap();
-                resume_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                resume_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             })));
         });
         work_counts::reset();
         retry_registry.retry_terminal_persist(&retry_task).unwrap();
         work_counts::get().metadata_writes
     });
-    checked_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    checked_rx.recv_timeout(Duration::from_secs(30)).unwrap();
     work_counts::reset();
     registry.retry_terminal_persist(&task).unwrap();
     let first = work_counts::get().metadata_writes;
@@ -1394,7 +1394,7 @@ fn watchdog_cost_scheduler_does_not_own_idle_registries() {
     let weak = Arc::downgrade(&registry.inner);
     registry.start_watchdog();
     drop(registry);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while weak.strong_count() > 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }

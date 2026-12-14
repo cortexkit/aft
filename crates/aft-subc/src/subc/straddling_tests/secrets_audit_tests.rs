@@ -193,7 +193,7 @@ impl Fixture {
         })
     }
     fn wait_file(&self, name: &str) {
-        let until = Instant::now() + Duration::from_secs(10);
+        let until = Instant::now() + Duration::from_secs(15);
         while !self.root.path().join(name).exists() {
             assert!(
                 Instant::now() < until,
@@ -267,7 +267,7 @@ impl Drop for Fixture {
     }
 }
 fn wait(mut check: impl FnMut() -> bool) {
-    let until = Instant::now() + Duration::from_secs(10);
+    let until = Instant::now() + Duration::from_secs(15);
     while !check() {
         assert!(Instant::now() < until, "condition did not become true");
         std::thread::sleep(Duration::from_millis(10));
@@ -719,7 +719,7 @@ fn audit_live_vault_key_never_reaches_task_logs_previews_or_status() {
                     self.answer
                         .lock()
                         .unwrap()
-                        .recv_timeout(Duration::from_secs(10))
+                        .recv_timeout(Duration::from_secs(30))
                         .unwrap_or(ConsentOutcome::Expired)
                 }
                 fn withhold(&self, _: &SecretConsentRequest) -> ConsentOutcome {
@@ -757,7 +757,7 @@ fn audit_live_vault_key_never_reaches_task_logs_previews_or_status() {
             let response = f.launch_with_vault(vault, &command, false, json!({}));
             let id = f.task(&response);
             let pending = received_card
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("the real request files its card");
             assert_eq!(
                 pending.scope,

@@ -238,7 +238,7 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
             ReasonEntry {
                 reason: Reason::Walk,
                 kind: ReasonKind::Bounding,
-                predicate_name: "bounded_walk_search_envelope, fallback_search_envelope, walk_hit_limit, execute_fallback_mode, handle_external_unindexed_fallback, ExternalFallbackBody, external_fallback_response, external_exact::sweep, walk_truncated",
+                predicate_name: "bounded_walk_search_envelope, fallback_search_envelope, walk_hit_limit, execute_fallback_scoped, handle_external_unindexed_fallback, ExternalFallbackBody, external_fallback_response, external_exact::sweep, walk_truncated",
             },
             ReasonEntry {
                 reason: Reason::Depth,
@@ -1596,6 +1596,12 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         enclosing_item: "take_line",
         location_or_primitive: "single-line byte budget cut",
         reason: "cuts the bytes of one selected line that alone exceeds the raw text budget and appends the read's existing size note; no files or result records are removed from a list",
+    },
+    ExclusionEntry {
+        file: "commands/read/raw_text.rs",
+        enclosing_item: "from_hashline_capture",
+        location_or_primitive: "structured text JSON byte budget",
+        reason: "bounds a single text field at whole rows and appends an existing read notice; the tagged display and the published snapshot are unchanged",
     },
     ExclusionEntry {
         file: "commands/lsp_diagnostics.rs",

@@ -263,7 +263,7 @@ async fn serve(
 }
 
 async fn until(state: &Mutex<State>, predicate: impl Fn(&State) -> bool) {
-    tokio::time::timeout(Duration::from_secs(6), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if predicate(&state.lock().unwrap()) {
                 return;

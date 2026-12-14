@@ -549,6 +549,7 @@ mod tests {
     #[test]
     fn head_inspect_cannot_reclaim_a_workers_active_diagnostics_slot() {
         let shared = Arc::new(parking_lot::Mutex::new(ServerCapacity::default()));
+        let (startup_finished_tx, startup_finished_rx) = crossbeam_channel::bounded(2);
         let worker =
             IdleLspFixture::with_manager(crate::fake_lsp_test_helper::fake_server_binary, |_| {
                 let manager = Arc::new(parking_lot::Mutex::new(LspManager::new()));
@@ -559,8 +560,19 @@ mod tests {
                 manager
                     .lock()
                     .note_rust_analyzer_session(RustAnalyzerSession::Worker);
+                manager.lock().startup_finished_hook =
+                    Some(Arc::new(move || startup_finished_tx.send(()).unwrap()));
                 manager
             });
+        // The fixture can publish both clients before the startup threads are
+        // done taking the worker's manager lock. Head admission skips a locked
+        // peer, so wait for both publishers to release it before testing the guard.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        for _ in 0..2 {
+            startup_finished_rx
+                .recv_deadline(deadline)
+                .expect("both startup publishers must finish");
+        }
         let activity = worker.lsp().diagnostics_activity();
         let guard = DiagnosticsActivityGuard::begin(&activity);
         let idle = worker
@@ -666,7 +678,7 @@ mod tests {
         };
         let event = refusal.retiring.expect("retirement can now make room");
         drop(retiring);
-        assert!(event.wait_for_release(Instant::now() + Duration::from_secs(1)));
+        assert!(event.wait_for_release(Instant::now() + Duration::from_secs(15)));
         assert!(manager
             .reserve_server_capacity(&next, 2, 1, true, None)
             .is_ok());

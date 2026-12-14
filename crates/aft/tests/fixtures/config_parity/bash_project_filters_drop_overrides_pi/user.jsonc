@@ -1,0 +1,10 @@
+{
+  "harnesses": {
+    "pi": {
+      "bash": {
+        "project_filters": "always",
+        "compress": false
+      }
+    }
+  }
+}

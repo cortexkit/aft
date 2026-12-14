@@ -201,6 +201,13 @@ pub use crate::bash_background::registry::task_types::{BgTask, BgTaskState, Task
 pub use crate::bash_parse::LITERAL_APPEND_CASES;
 pub use crate::windows_shell::testable_types::{CandidateFailure, PipedAttemptError, WindowsShell};
 
+pub fn scan_as_powershell(
+    command: &str,
+    project_root: &Path,
+) -> Vec<crate::bash_permissions::PermissionAsk> {
+    crate::bash_permissions::scan::scan_as_powershell_for_test(command, project_root)
+}
+
 pub fn spawn_piped_candidates<C>(
     candidates: &[WindowsShell],
     spawn: impl FnMut(&WindowsShell, bool) -> Result<C, PipedAttemptError>,

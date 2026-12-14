@@ -310,7 +310,10 @@ recommended tool surface; experimental flags gate advanced behavior, not the too
 | `compressed` | boolean | Opt in/out of output compression for this call (default true; requires compression flag) |
 | `pty` | boolean | Run in a real PTY for interactive programs. Implies `background: true`. |
 | `ptyRows` / `ptyCols` | number | PTY dimensions (max 60 rows / 140 cols). Soft-ignored on non-PTY calls. |
+| `escape_sandbox` | string | Ask to run this exact command outside the sandbox. It runs without asking when every program it starts is on this project's allowed list; otherwise the person approves it on their devices. Give a one-line reason (160 characters maximum). Not with runon. |
 | `runon` | string | Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add ",net" for outbound internet (offline by default). `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). |
+
+Runner heads and daemon-stamped workers are offered `escape_sandbox` on macOS and Linux when their shell uses a sandbox. The tool list reflects the sandbox level when the session fetches it; a call is still refused if the sandbox has since been turned off. The plugins register their schema using the head's sandbox level; plugin-hosted subagents cannot file approval cards.
 
 Calls admitted under the `worker` catalog preset set `NEXTEST_TEST_THREADS` and `RUST_TEST_THREADS` for local bash children from `../.cargo/alfonso-test-threads` (one decimal integer plus newline), defaulting to 4 when the file is missing, invalid, or above 256; valid values through 256 are preserved. Existing inherited or per-call values take precedence, and shell command prefixes still override them; head sessions and unscoped plugin worker flags receive no defaults, and exec-remote requests never carry these variables.
 
@@ -398,7 +401,7 @@ remote runner (`this session has no remote runner`), the demand is not one AFT k
 (`unknown runner demand`; AFT only runs Linux, macOS, and Windows jobs), an option is malformed (for example,
 `runon "linux,4" is not valid: options are net, a vCPU count like 4c and a whole number of GiB like 16gb, for example "linux,2c,16gb"`),
 or the call also sets `pty: true`, a
-PowerShell shell, or `sandbox: "host"`. On Windows `runon` is refused by name: remote dispatch
+PowerShell shell, or `escape_sandbox`. On Windows `runon` is refused by name: remote dispatch
 needs AFT on macOS or Linux. If no `exec-remote/v1` provider answers, or daemon discovery fails before dispatch,
 the task is refused by name and the command is not run locally. `background: true` works as
 for local commands, and a background remote task re-attaches after a restart.
@@ -1080,8 +1083,8 @@ How it behaves:
   of home are refused for an unindexed plain-folder scan. Use a narrower path or grep with
   path instead.
 
-Under `restrict_to_project_root: true` (and always for untrusted MCP callers), cross-project
-search outside the session's root is denied.
+Under `file_access.outside_project: refuse`, cross-project search outside the session's root
+needs a covering grant. Untrusted MCP callers cannot search outside the session's root.
 
 #### Embedding backends
 
@@ -1200,6 +1203,17 @@ Categories run in two tiers:
   whose inputs are unchanged answers quickly. The status bar does not show their counts. The
   in-memory dead-code graph is released after 10 minutes without a dead-code request; the next
   request builds it again.
+
+With `scope`, the project-wide checks (`dead_code`, `unused_exports`, `duplicates`, `cycles`,
+`complexity`) report only a verified earlier project result and never start a new scan; omit
+`scope` to run them.
+
+| Check | Language coverage |
+|---|---|
+| `cycles`, `unused_exports` | JavaScript and TypeScript only |
+| `dead_code` | JavaScript, TypeScript, Rust, Go, C, C++, CUDA, Metal, Zig, C# |
+| `duplicates` | JavaScript, TypeScript, Python, Rust, Go, C, C++, CUDA, Metal, Zig, C#, YAML, TOML; not Java, Kotlin, Swift, Ruby, PHP, Scala or Lua |
+| `complexity` | Most languages |
 
 Response shape:
 

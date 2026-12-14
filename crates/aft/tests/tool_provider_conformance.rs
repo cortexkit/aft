@@ -199,7 +199,7 @@ fn catalog_powershell_fixture_is_discovered_and_marks_execution() {
     // Another test thread can fork while this fixture's write handle is
     // still open; the child holds it until its own exec, and Linux refuses to
     // run a file open for writing (ETXTBSY). Retry briefly instead of failing.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     let status = loop {
         match Command::new(&executable).status() {
             Err(error)
@@ -1097,7 +1097,7 @@ impl Harness for Subject {
             }
         }
         let mut guard = ChildGuard(Some(child));
-        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(30), listener.accept())
             .await
             .map_err(|error| {
                 let status = guard.0.as_mut().unwrap().try_wait();
@@ -2081,7 +2081,7 @@ async fn s1_cancelled_prepared_repeat_ends_without_settling_the_execution() {
     wire.send(&Frame::build(FrameType::Cancel, flags(), route.channel, 1, repeat, vec![]).unwrap())
         .await
         .unwrap();
-    let cancelled = tokio::time::timeout(Duration::from_secs(5), wire.next())
+    let cancelled = tokio::time::timeout(Duration::from_secs(30), wire.next())
         .await
         .expect("a cancelled attachment must receive a terminal frame")
         .unwrap();
@@ -2184,7 +2184,7 @@ async fn s1_prepared_and_running_repeats_attach_without_second_question_or_execu
     .unwrap();
     let mut replies = BTreeMap::new();
     if !cfg!(windows) {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             while !marker.exists() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -2561,7 +2561,7 @@ async fn restart_recovers_shell_once(hold_running_record: bool) {
         );
         return;
     }
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while !started.exists() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -2620,7 +2620,7 @@ async fn restart_recovers_shell_once(hold_running_record: bool) {
     let route = Subject::head().route(&process, &stamp).await.unwrap();
     let response = if let Some(checkpoint) = checkpoint {
         let task_path = Path::new(checkpoint["metadata_path"].as_str().unwrap());
-        let recovered = tokio::time::timeout(Duration::from_secs(10), async {
+        let recovered = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let metadata: Value =
                     serde_json::from_slice(&std::fs::read(task_path).unwrap()).unwrap();

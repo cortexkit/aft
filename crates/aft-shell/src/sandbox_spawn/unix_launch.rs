@@ -23,9 +23,11 @@ pub(super) fn resolve_unix_sandbox(
     }
 
     if mode != SandboxMode::Off && (worker_jail_active() || !principal_is_first_party(principal)) {
-        // A jailed worker never runs unconfined: neither an unsandboxed tier
-        // nor a host escalation, nor a principal the native launcher refuses.
-        if requested_tier != RequestedSandboxTier::Native {
+        // A worker can leave the sandbox only with a one-shot escape card grant.
+        // The host tier still verifies that grant before returning a spawn plan.
+        let escape_attempt =
+            requested_tier == RequestedSandboxTier::Host && host_escalation.is_some();
+        if requested_tier != RequestedSandboxTier::Native && !escape_attempt {
             return worker_jail_refusal("the command asked to leave the sandbox");
         }
         if !cfg!(unix) {

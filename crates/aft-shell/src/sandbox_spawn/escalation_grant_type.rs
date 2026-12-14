@@ -55,6 +55,7 @@ impl EscalationGrantStore {
 
     /// Even a mismatched invocation burns the grant. Keep the record so
     /// callers can distinguish an attempted replay from an unknown grant.
+    /// An unapproved worker escape remains unspent until its card is answered.
     pub(super) fn check_and_consume(
         &mut self,
         principal: &AuthenticatedPrincipal,
@@ -64,6 +65,9 @@ impl EscalationGrantStore {
         let Some(grant) = self.grants.get_mut(&attempt.grant_id) else {
             return Err(EscalationRefusal::DigestMismatch);
         };
+        if grant.escape_card.approval_missing() {
+            return Err(EscalationRefusal::WrongPrincipal);
+        }
         if grant.consumed {
             return Err(EscalationRefusal::Consumed);
         }

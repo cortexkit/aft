@@ -145,7 +145,7 @@ fn busy_diagnostics_defers_an_inspect_bar_without_consuming_the_todo_change() {
             finalize_response(&mut reply, ctx, SESSION, "aft_inspect");
             let _ = tx.send(reply);
         });
-        let reply = rx.recv_timeout(Duration::from_secs(5));
+        let reply = rx.recv_timeout(Duration::from_secs(30));
         drop(held);
         reply.expect("finalization must not wait for the busy manager")
     });

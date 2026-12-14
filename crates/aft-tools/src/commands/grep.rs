@@ -378,7 +378,7 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             && result.index_read_gaps.is_empty(),
         "no_files_matched_scope": !scope_has_files,
         "skipped_foreign_mounts": result.skipped_foreign_mounts,
-        "matches": output.page.iter().map(|m| match_to_json(m)).collect::<Vec<_>>(),
+        "matches": output.matches_json(),
         "rendered_matches": output.rendered,
         "offset": offset,
         "output_byte_capped": output.rendered < output.page.len(),
@@ -912,6 +912,7 @@ pub(crate) struct GrepPageOutput<'a> {
     pub text: String,
     /// The page's rows in display order, before the byte budget applied.
     pub page: Vec<&'a GrepMatch>,
+    row_texts: RowTexts,
     /// Rows of `page` that fit the byte budget and were printed.
     pub rendered: usize,
     pub lines_truncated: usize,
@@ -923,6 +924,26 @@ pub(crate) struct GrepPageOutput<'a> {
     /// Matching lines counted, not printed, and the files holding them.
     pub counted_matches: usize,
     pub counted_files: Vec<(String, usize, ContentKind)>,
+}
+
+impl GrepPageOutput<'_> {
+    fn matches_json(&self) -> Vec<serde_json::Value> {
+        self.page
+            .iter()
+            .map(|m| {
+                let mut row = match_to_json(m);
+                if line_text_was_cut(&m.line_text) {
+                    row["line_truncated"] = serde_json::Value::Bool(true);
+                    let text = self.row_texts.text(m);
+                    // The renderer uses the original prefix when no window is available.
+                    if text != m.line_text {
+                        row["line_window"] = serde_json::Value::from(text);
+                    }
+                }
+                row
+            })
+            .collect()
+    }
 }
 
 /// Lay out one page of a grep result: decide which files print their lines
@@ -1114,6 +1135,7 @@ pub(crate) fn grep_page_output<'a>(
     GrepPageOutput {
         text: sections.join("\n\n"),
         page,
+        row_texts: texts,
         rendered,
         lines_truncated,
         next_offset,
@@ -2705,6 +2727,22 @@ mod tests {
         let response = handle_grep(&req, &ctx);
         assert!(response.success, "{:?}", response.data);
         assert_eq!(response.data["matches"].as_array().unwrap().len(), 100);
+        let row = &response.data["matches"][0];
+        assert_eq!(row["column"], 601);
+        assert_eq!(row["match_text"], "needle");
+        assert_eq!(
+            row["line_text"],
+            format!("{}… [line truncated]", "x".repeat(500))
+        );
+        assert_eq!(row["line_truncated"], true);
+        let window = row["line_window"].as_str().unwrap();
+        assert!(window.contains("needle"));
+        assert!(window.chars().count() <= 519);
+        assert!(response.data["text"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .any(|line| line.strip_prefix("1: ") == Some(window)));
         let searched = PathBuf::from(response.data["matches"][0]["file"].as_str().unwrap());
         assert_eq!(
             work_probe::file_work(&searched),
@@ -2713,6 +2751,65 @@ mod tests {
                 line_scans: 1
             }
         );
+    }
+
+    #[test]
+    fn grep_keeps_the_truncated_prefix_when_the_window_reread_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().canonicalize().unwrap().join("vanishes.txt");
+        std::fs::write(&file, format!("{}needle\n", "x".repeat(700))).unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(file.parent().unwrap().to_path_buf()),
+                ..Default::default()
+            },
+        );
+        let req = serde_json::from_value(serde_json::json!({
+            "id": "no-window", "command": "grep", "pattern": "needle", "path": file,
+        }))
+        .unwrap();
+        AFTER_SEARCH.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || std::fs::remove_file(file).unwrap()));
+        });
+        let response = handle_grep(&req, &ctx);
+        assert!(response.success, "{:?}", response.data);
+        let row = &response.data["matches"][0];
+        assert_eq!(row["column"], 701);
+        assert_eq!(
+            row["line_text"],
+            format!("{}… [line truncated]", "x".repeat(500))
+        );
+        assert_eq!(response.data["lines_truncated"], 1);
+        assert_eq!(row["line_truncated"], true);
+        assert!(row.get("line_window").is_none());
+    }
+
+    #[test]
+    fn grep_does_not_flag_a_short_line_that_ends_in_the_truncation_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("literal.txt");
+        let line = "a literal needle… [line truncated]";
+        std::fs::write(&file, format!("{line}\n")).unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root),
+                ..Default::default()
+            },
+        );
+        let req = serde_json::from_value(serde_json::json!({
+            "id": "literal-marker", "command": "grep", "pattern": "needle", "path": file,
+        }))
+        .unwrap();
+        let response = handle_grep(&req, &ctx);
+        assert!(response.success, "{:?}", response.data);
+        let row = &response.data["matches"][0];
+        assert_eq!(row["line_text"], line);
+        assert_eq!(response.data["lines_truncated"], 0);
+        assert!(row.get("line_truncated").is_none());
+        assert!(row.get("line_window").is_none());
     }
 
     #[test]

@@ -243,6 +243,10 @@ const PUBLISH_AT: usize = 64;
 /// checks again even without a notification.
 const FRESH_VIEW_RECHECK: Duration = Duration::from_secs(1);
 
+// A first call-graph build scans the whole checkout, not just recorded edits.
+// Daemon runners allow 90 seconds of silence; Model Runner caps ordinary calls at 120 seconds.
+const FIRST_CALLGRAPH_READ_WAIT: Duration = Duration::from_secs(60);
+
 /// Also schedule a publication once the call graph has resolved this many
 /// files again since the publication. An edit to a widely used type re-resolves
 /// hundreds of files whose callers' method calls it reaches, and the engine
@@ -2298,14 +2302,44 @@ impl DataCheckout {
         self.work.catch_up(Publish::WhenMany, true);
     }
 
+    /// The view for a direct call-graph query, with extra time for the first build.
+    #[doc(hidden)]
+    pub fn fresh_callgraph_view(&self) -> Fresh {
+        self.fresh_view(self.callgraph_read_wait())
+    }
+
+    fn callgraph_read_wait(&self) -> Duration {
+        if self
+            .view()
+            .is_some_and(|view| view.status().callgraph_published)
+        {
+            super::query::READ_WAIT
+        } else {
+            FIRST_CALLGRAPH_READ_WAIT
+        }
+    }
+
     /// A view whose call graph covers every recorded change, for a reader
     /// that needs exact answers: refreshes now and waits for it, up to
     /// `wait`. Reports a failure at once when the last build or refresh
     /// failed and nothing is running to replace it.
     #[doc(hidden)]
     pub fn fresh_view(&self, wait: Duration) -> Fresh {
+        self.fresh_view_with(wait, Instant::now, |generation, wait| {
+            self.work
+                .checkout
+                .wait_for_readiness_change(generation, wait);
+        })
+    }
+
+    fn fresh_view_with(
+        &self,
+        wait: Duration,
+        now: impl Fn() -> Instant,
+        mut wait_for_change: impl FnMut(&mut u64, Duration),
+    ) -> Fresh {
         self.request_refresh();
-        let deadline = Instant::now() + wait;
+        let deadline = now() + wait;
         let checkout = &self.work.checkout;
         loop {
             // Take the generation before checking, so a change between the
@@ -2324,17 +2358,17 @@ impl DataCheckout {
                     return Fresh::Failed(failure);
                 }
             }
-            let now = Instant::now();
-            if now >= deadline {
+            let current = now();
+            if current >= deadline {
                 return Fresh::Building;
             }
             // Builds, refreshes, folds, rescans and failures each notify the
             // checkout's readiness when they end or change what it serves.
             // The bounded slice only limits what a missed notification
             // could cost.
-            checkout.wait_for_readiness_change(
+            wait_for_change(
                 &mut generation,
-                (deadline - now).min(FRESH_VIEW_RECHECK),
+                (deadline - current).min(FRESH_VIEW_RECHECK),
             );
         }
     }
@@ -3216,9 +3250,9 @@ pub(crate) mod tests {
                         release_rx.recv().unwrap();
                     })
             });
-            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             scope.spawn(move || done_tx.send(concurrent()).unwrap());
-            let result = done_rx.recv_timeout(Duration::from_secs(2));
+            let result = done_rx.recv_timeout(Duration::from_secs(30));
             release.send(()).unwrap();
             (result, probe.join().unwrap())
         })
@@ -3317,10 +3351,10 @@ pub(crate) mod tests {
         fixture
             .handle
             .rescan_watcher_gap(move |scanned| done_out.send(scanned).unwrap());
-        failed_in.recv_timeout(Duration::from_secs(5)).unwrap();
+        failed_in.recv_timeout(Duration::from_secs(30)).unwrap();
         drop(fixture);
         assert_eq!(
-            done_in.recv_timeout(Duration::from_secs(2)),
+            done_in.recv_timeout(Duration::from_secs(30)),
             Ok(true),
             "the removed checkout still counted toward the open gap"
         );
@@ -3337,7 +3371,7 @@ pub(crate) mod tests {
         fixture
             .handle
             .rescan_watcher_gap(move |scanned| done_tx.send(scanned).unwrap());
-        failure_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        failure_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert!(
             done_rx
                 .recv_timeout(Duration::from_secs(15))
@@ -4155,6 +4189,70 @@ pub(crate) mod tests {
             drop(release);
             assert!(matches!(reader.join().unwrap(), Fresh::Ready(_)));
         });
+    }
+
+    fn callgraph_read_on_paused_clock(
+        checkout: &DataCheckout,
+        mut on_wait: impl FnMut(Duration),
+    ) -> (Fresh, Duration) {
+        let start = Instant::now();
+        let elapsed = std::cell::Cell::new(Duration::ZERO);
+        let result = checkout.fresh_view_with(
+            checkout.callgraph_read_wait(),
+            || start + elapsed.get(),
+            |_, wait| {
+                elapsed.set(elapsed.get() + wait);
+                on_wait(elapsed.get());
+            },
+        );
+        (result, elapsed.get())
+    }
+
+    #[test]
+    fn callgraph_read_answers_when_the_first_build_finishes_at_45_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let mut hold = Some(hold_builds_for_test(&root));
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = 'fixture'\n").unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "fn caller() { callee(); }\nfn callee() {}\n",
+        )
+        .unwrap();
+        let checkout = DataCheckout::open(&root, storage.path(), None).unwrap();
+        assert_eq!(checkout.callgraph_read_wait(), Duration::from_secs(60));
+
+        let (result, elapsed) = callgraph_read_on_paused_clock(&checkout, |elapsed| {
+            if elapsed >= Duration::from_secs(45) && hold.is_some() {
+                drop(hold.take());
+                // Keep the clock paused until the real publication wakes the reader.
+                assert!(matches!(
+                    checkout.fresh_view(Duration::from_secs(10)),
+                    Fresh::Ready(_)
+                ));
+            }
+        });
+        let Fresh::Ready(view) = result else {
+            panic!("initial call graph did not answer at {elapsed:?}");
+        };
+        assert_eq!(elapsed, Duration::from_secs(45));
+        assert_eq!(view.probe_query("callers", "src/lib.rs", "callee"), Ok(1));
+    }
+
+    #[test]
+    fn callgraph_read_refuses_a_held_refresh_at_30_seconds() {
+        let fixture = PublicationFixture::new(QUIET, QUIET);
+        let work = &fixture.handle.work;
+        work.refresh_hold.store(true, Ordering::Release);
+        let _release = ClearOnDrop(Arc::clone(&work.refresh_hold));
+        fixture.add("held_edit", 1);
+        assert!(fixture.pending());
+
+        let (result, elapsed) = callgraph_read_on_paused_clock(&fixture.handle, |_| {});
+        assert!(matches!(result, Fresh::Building));
+        assert_eq!(elapsed, Duration::from_secs(30));
     }
 
     #[test]

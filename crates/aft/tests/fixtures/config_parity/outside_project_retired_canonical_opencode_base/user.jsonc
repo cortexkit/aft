@@ -1,0 +1,6 @@
+{
+  "restrict_to_project_root": true,
+  "file_access": {
+    "outside_project": "allow"
+  }
+}

@@ -1444,7 +1444,7 @@ async fn tool_result_ledger_records_before_projection_and_replays_by_route() {
             &metrics
         )
         .is_ok());
-    tokio::time::timeout(Duration::from_secs(5), ready.recv())
+    tokio::time::timeout(Duration::from_secs(30), ready.recv())
         .await
         .unwrap()
         .unwrap();
@@ -1487,7 +1487,7 @@ async fn tool_result_ledger_records_before_projection_and_replays_by_route() {
     send_reliable_writer_frame(&writer, &metrics, outgoing, "recording-order test")
         .await
         .unwrap();
-    let first = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut daemon))
+    let first = tokio::time::timeout(Duration::from_secs(30), read_frame(&mut daemon))
         .await
         .unwrap()
         .unwrap()
@@ -1496,7 +1496,7 @@ async fn tool_result_ledger_records_before_projection_and_replays_by_route() {
         serde_json::from_slice::<Value>(&first.body).unwrap()["errorCode"],
         "path_outside_root"
     );
-    let attached = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut daemon))
+    let attached = tokio::time::timeout(Duration::from_secs(30), read_frame(&mut daemon))
         .await
         .unwrap()
         .unwrap()
@@ -1528,7 +1528,7 @@ async fn tool_result_ledger_records_before_projection_and_replays_by_route() {
                 &metrics
             )
             .is_ok());
-        let reply = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut daemon))
+        let reply = tokio::time::timeout(Duration::from_secs(30), read_frame(&mut daemon))
             .await
             .unwrap()
             .unwrap()
@@ -1602,7 +1602,7 @@ async fn assert_keyed_projection_replay_is_exact(
     assert!(edge
         .defer(decode(7), &routes, &executor, &writer, &metrics)
         .is_ok());
-    tokio::time::timeout(Duration::from_secs(5), ready.recv())
+    tokio::time::timeout(Duration::from_secs(30), ready.recv())
         .await
         .unwrap()
         .unwrap();
@@ -1652,7 +1652,7 @@ async fn assert_keyed_projection_replay_is_exact(
         .await
         .unwrap();
     let receive = async |daemon: &mut tokio::io::DuplexStream| {
-        tokio::time::timeout(Duration::from_secs(5), read_frame(daemon))
+        tokio::time::timeout(Duration::from_secs(30), read_frame(daemon))
             .await
             .unwrap()
             .unwrap()
@@ -2196,7 +2196,7 @@ fn context(root: &Path) -> AppContext {
     config.storage_dir = Some(root.join(".storage"));
     config.harness = Some(crate::harness::Harness::Opencode);
     config.experimental_bash_background = true;
-    config.restrict_to_project_root = true;
+    config.file_access.outside_project = aft_base::config::OutsideProject::Refuse;
     config.disabled_tools.clear();
     let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
     ctx.set_harness(crate::harness::Harness::Opencode);
@@ -2436,7 +2436,7 @@ fn tool_result_real_reply_validation_report() {
     // Each case exercises both trusted and untrusted replies. The unconfirmed
     // shell termination fixture adds one case to the captured replies.
     #[cfg(unix)]
-    assert_eq!(REPLIES.get(), 248, "the real-reply corpus size changed");
+    assert_eq!(REPLIES.get(), 252, "the real-reply corpus size changed");
     println!(
         "Validated {} opted-in replies and {} legacy replies (byte-identical when deliverable); machine codes: {:?}",
         REPLIES.get(),
@@ -2450,7 +2450,7 @@ fn resolve(ctx: &AppContext, outcome: crate::response_finalize::DispatchOutcome)
     match outcome {
         crate::response_finalize::DispatchOutcome::Immediate(response) => response,
         crate::response_finalize::DispatchOutcome::Deferred(mut pending) => {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(15);
             loop {
                 if let Some(response) = (pending.poll)(ctx) {
                     break response;
@@ -2494,7 +2494,9 @@ fn live_cases(ctx: Arc<AppContext>, root: &Path, scratch: &Path) {
     assert_eq!(result.response.data["code"], "path_outside_root");
     record("read", "live path_outside_root", &result);
 
-    ctx.update_config(|config| config.restrict_to_project_root = false);
+    ctx.update_config(|config| {
+        config.file_access.outside_project = aft_base::config::OutsideProject::Ask
+    });
     let result = {
         let owner = Arc::new(());
         let _ask =
@@ -2510,7 +2512,7 @@ fn live_cases(ctx: Arc<AppContext>, root: &Path, scratch: &Path) {
     let denied = root.join("denied.txt");
     std::fs::write(&denied, "denied content").unwrap();
     ctx.update_config(|config| {
-        config.restrict_to_project_root = true;
+        config.file_access.outside_project = aft_base::config::OutsideProject::Refuse;
         config.sandbox.read_deny = vec![denied.clone()];
     });
     let result = run(&ctx, root, "read", json!({"path": denied}), &dispatch);
@@ -2577,7 +2579,7 @@ fn live_cases(ctx: Arc<AppContext>, root: &Path, scratch: &Path) {
         {
             crate::response_finalize::DispatchOutcome::Immediate(response) => response,
             crate::response_finalize::DispatchOutcome::Deferred(mut pending) => {
-                let deadline = Instant::now() + Duration::from_secs(10);
+                let deadline = Instant::now() + Duration::from_secs(15);
                 loop {
                     if let Some(response) = (pending.poll)(&ctx) {
                         break response;

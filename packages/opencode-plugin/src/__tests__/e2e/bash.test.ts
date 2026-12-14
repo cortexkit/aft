@@ -128,7 +128,7 @@ maybeDescribe("e2e bash command (OpenCode adapter + bridge + Rust)", () => {
         configureParamsFromLegacyOverrides({
           project_root: created.tempDir,
           harness: "opencode",
-          restrict_to_project_root: true,
+          file_access: { outside_project: "refuse" },
           bash_permissions: false,
           storage_dir: join(created.tempDir, ".aft-storage"),
           ...configOverrides,
@@ -148,7 +148,7 @@ maybeDescribe("e2e bash command (OpenCode adapter + bridge + Rust)", () => {
       h.binaryPath,
       { timeoutMs: 20_000, ...bridgeOptions },
       configureParamsFromLegacyOverrides({
-        restrict_to_project_root: true,
+        file_access: { outside_project: "refuse" },
         bash_permissions: false,
         storage_dir: join(h.tempDir, ".aft-storage"),
         harness: "opencode",
@@ -844,7 +844,7 @@ maybeDescribe("e2e bash command (OpenCode adapter + bridge + Rust)", () => {
       configureParamsFromLegacyOverrides({
         project_root: h.tempDir,
         harness: "opencode",
-        restrict_to_project_root: true,
+        file_access: { outside_project: "refuse" },
         bash_permissions: false,
         storage_dir: join(h.tempDir, ".aft-storage"),
         experimental_bash_background: true,

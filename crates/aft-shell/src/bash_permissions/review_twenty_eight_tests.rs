@@ -12,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::review_twenty_four_tests::{failures, reads_inside};
+use super::review_twenty_four_tests::{failures, reads_inside, unknown_cwd};
 use super::{PermissionAsk, PermissionKind};
 
 fn asks(asks: &[PermissionAsk]) -> bool {
@@ -355,21 +355,31 @@ fn sort_checks_compressor_only_in_option_position() {
     let scan = scan_in(&project);
     for line in [
         "sort -k \"$key\" rc",
-        "sort -o \"$out\" rc",
-        "sort -nt \"$sep\" -T \"$dir\" -S \"$size\" rc",
         "sort -nk\"$key\" -oout rc",
-        "sort --key=\"$key\" --output \"$out\" rc",
-        "sort --field-separator \"$sep\" --temporary-directory \"$dir\" --buffer-size \"$size\" rc",
         "sort --sort \"$mode\" --key \"$key\" rc",
         "sort --parallel \"$threads\" --batch-size \"$batch\" rc",
         "sort --files0-from \"$list\" --random-source=\"$seed\"",
         "gsort --random-source \"$seed\" rc",
         "sort -o --compress-program=gzip rc",
         "sort --output --co=gzip rc",
-        "sort -o \"$out\" -- --compress-program=gzip",
     ] {
         let asks = scan(line);
         assert!(reads_inside(&asks), "{line}: {asks:?}");
+        assert!(!asks_command(&asks, "gzip"), "{line}: {asks:?}");
+    }
+    // An output or temporary folder named by an expansion may be anywhere,
+    // so these ask for the exact command; the expansion is still read as
+    // the option's value, never as a compressor.
+    for line in [
+        "sort -o \"$out\" rc",
+        "sort -nt \"$sep\" -T \"$dir\" -S \"$size\" rc",
+        "sort --key=\"$key\" --output \"$out\" rc",
+        "sort --field-separator \"$sep\" --temporary-directory \"$dir\" --buffer-size \"$size\" rc",
+        "sort -o \"$out\" -- --compress-program=gzip",
+    ] {
+        let asks = scan(line);
+        assert!(unknown_cwd(&asks), "{line}: {asks:?}");
+        assert!(!unreadable(&asks), "{line}: {asks:?}");
         assert!(!asks_command(&asks, "gzip"), "{line}: {asks:?}");
     }
     for line in [

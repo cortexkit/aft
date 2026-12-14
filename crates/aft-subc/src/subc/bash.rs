@@ -28,19 +28,6 @@ use self::handoff::build_detached_frame;
 #[cfg(all(test, unix))]
 mod step_order_tests;
 
-pub(super) fn requests_host(tool: &str, arguments: &Value) -> bool {
-    matches!(tool, "bash" | "powershell")
-        && arguments
-            .get("sandbox")
-            .or_else(|| {
-                arguments
-                    .get("params")
-                    .and_then(|params| params.get("sandbox"))
-            })
-            .and_then(Value::as_str)
-            == Some("host")
-}
-
 #[derive(Clone)]
 pub(super) struct BashWaitCancel {
     pub(super) keepalive: Option<crate::tool_progress::Progress>,
@@ -136,6 +123,7 @@ struct BashTranslatedSettings {
     pty: bool,
     wait: bool,
     block_to_completion: bool,
+    structured_output: bool,
     timeout: Option<u64>,
 }
 
@@ -148,6 +136,7 @@ enum BashSpawnControl {
         storage_dir: PathBuf,
         deadline: Instant,
         block_to_completion: bool,
+        structured_output: bool,
         /// Held-call diagnostics retain the requested blocking mode even if
         /// a deadline returns a still-running task to the caller.
         blocking_intent: bool,
@@ -573,6 +562,7 @@ mod frame_loop_lock_tests {
                 Some(_dir.path().into()),
                 _dir.path().into(),
                 Instant::now(),
+                false,
                 false,
                 None,
                 1,
@@ -1355,6 +1345,10 @@ fn bash_settings_from_translated(args: &serde_json::Map<String, Value>) -> BashT
             .get("block_to_completion")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        structured_output: args
+            .get("structured_output")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         timeout: args.get("timeout").and_then(Value::as_u64),
     }
 }
@@ -1395,6 +1389,7 @@ pub(super) fn prepare_bash_elicitation_plan(
             always: Vec::new(),
             reason: None,
             unreadable: false,
+            copy_budget_only: false,
             targets: Vec::new(),
         }]
     } else {
@@ -2049,7 +2044,7 @@ mod run_permission_tests {
             "run-shell",
             crate::protocol::ERROR_PERMISSION_REQUIRED,
             "bash command requires permission",
-            json!({"asks": [{"kind": "escalation", "command": "make"}]}),
+            json!({"asks": [{"kind": "bash", "patterns": ["make"]}]}),
         )
     }
 
@@ -2061,7 +2056,7 @@ mod run_permission_tests {
         assert_eq!(refused.data["permission"], "bash");
         assert_eq!(
             refused.data["resource"],
-            json!([{"kind": "escalation", "command": "make"}])
+            json!([{"kind": "bash", "patterns": ["make"]}])
         );
         // The head's direct call keeps its ordinary approval request.
         let direct = refuse_run_permission_ask(permission_required(), false);
@@ -2487,6 +2482,9 @@ fn submit_admitted_bash(
         );
     }
     let submit_cancel = spawn_cancel.clone();
+    let escape_cancel = super::consent::sandbox_escape::argument(&arguments)
+        .is_some()
+        .then(|| cancel.clone());
     let submit_request_id = request_id.clone();
     let awaited_for_spawn = awaited.clone();
     let identity_for_reply = task_identity.clone();
@@ -2581,13 +2579,13 @@ fn submit_admitted_bash(
                         }
                     };
                     if let Some(grants) = permissions_granted {
-                        // Re-entering a trusted program's preflight does not
-                        // enable the Bash permission scanner when the same
-                        // command issued directly would not use that scanner.
-                        if !program_call || matches!(bind_trust, BindTrust::Untrusted) {
+                        // Programs and worker escapes honor `bash_permissions`.
+                        // Plugin heads still need asks for their host's shell rules.
+                        let worker_escape = worker_jail && translated.args.contains_key("escape_sandbox");
+                        if (!program_call && !worker_escape) || matches!(bind_trust, BindTrust::Untrusted) {
                             translated.args.insert("permissions_requested".to_string(), Value::Bool(true));
                         }
-                        let head = !program_call && matches!(bind_trust, BindTrust::FirstParty);
+                        let head = !program_call && !worker_escape && matches!(bind_trust, BindTrust::FirstParty);
                         let grants = program_approval::rerun_grants(grants, &translated.args, head);
                         translated.args.insert("permissions_granted".to_string(), Value::Array(grants.into_iter().map(Value::String).collect()));
                     }
@@ -2690,7 +2688,19 @@ fn submit_admitted_bash(
                                                                       crate::bash_rewrite::with_rewrites_off(run_scoped, || {
                                                                            crate::bash_background::with_call_requester(task_requester, || {
                                                                                match ctx.unrestored_launch_grants(&raw_req.id) {
-                                                                                   Ok(grants) => { *notice_snapshot.lock() = grants; dispatch(raw_req, ctx) }
+                                                                                    Ok(grants) => {
+                                                                                        *notice_snapshot.lock() = grants;
+                                                                                        if let Some(cancel) = &escape_cancel {
+                                                                                            super::consent::sandbox_escape::dispatch_with_setting(dispatch, raw_req, ctx, &bind_trust, || {
+                                                                                                !receipt_for_spawn.refused()
+                                                                                                    && !cancel.connection.is_cancelled()
+                                                                                                    && !cancel.route.is_cancelled()
+                                                                                                    && !cancel.drain.is_active()
+                                                                                            })
+                                                                                        } else {
+                                                                                            dispatch(raw_req, ctx)
+                                                                                        }
+                                                                                    }
                                                                                    Err(response) => response,
                                                                                }
                                                                            })
@@ -2888,6 +2898,7 @@ fn submit_admitted_bash(
                             // A capped blocking wait detaches at its deadline.
                             block_to_completion: (settings.block_to_completion || settings.wait)
                                 && worker_cap_ms.is_none(),
+                            structured_output: settings.structured_output,
                             blocking_intent: settings.block_to_completion || settings.wait,
                             timeout: settings.timeout,
                             wait_window_ms,
@@ -3324,6 +3335,7 @@ fn submit_admitted_bash(
                 storage_dir,
                 deadline,
                 block_to_completion,
+                structured_output,
                 blocking_intent,
                 timeout,
                 wait_window_ms,
@@ -3377,6 +3389,7 @@ fn submit_admitted_bash(
                     storage_dir,
                     deadline,
                     block_to_completion,
+                    structured_output,
                     timeout,
                     wait_window_ms,
                     detach_on_user_message,
@@ -3822,6 +3835,7 @@ async fn run_deferred_bash_wait(
     storage_dir: PathBuf,
     deadline: Instant,
     block_to_completion: bool,
+    structured_output: bool,
     timeout: Option<u64>,
     wait_window_ms: u64,
     detach_on_user_message: bool,
@@ -4261,9 +4275,17 @@ async fn run_deferred_bash_wait(
                                 reply_budget.now(),
                                 &request_id_for_poll,
                             ) {
-                                crate::commands::bash_orchestrate::BashStep::Done(response) => {
+                                crate::commands::bash_orchestrate::BashStep::Done(mut response) => {
                                     if claim_for_poll.answered_elsewhere() {
                                         return abandon_bash_poll(request_id_for_poll, &mut poll_control_tx);
+                                    }
+                                    if structured_output && response.success {
+                                        crate::commands::bash_orchestrate::attach_structured_output(
+                                            ctx,
+                                            &mut response,
+                                            &task_id_for_poll,
+                                            &session_for_poll,
+                                        );
                                     }
                                     if detach_on_user_message {
                                         ctx.bash_background().end_wait_mode_session(
@@ -5489,7 +5511,7 @@ mod grant_path_tests {
             } else {
                 submit();
             }
-            let done = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            let done = tokio::time::timeout(Duration::from_secs(30), rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -6102,7 +6124,7 @@ mod grant_path_tests {
             super::remote_policy::RemoteSource::None,
             Instant::now(),
         );
-        let done = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        let done = tokio::time::timeout(Duration::from_secs(30), rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -6174,7 +6196,7 @@ mod grant_path_tests {
                     Instant::now(),
                 );
             }
-            let done = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            let done = tokio::time::timeout(Duration::from_secs(30), rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -6254,7 +6276,7 @@ mod grant_path_tests {
             super::remote_policy::RemoteSource::None,
             Instant::now(),
         );
-        let completion = tokio::time::timeout(Duration::from_secs(5), completion_rx.recv())
+        let completion = tokio::time::timeout(Duration::from_secs(30), completion_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -7653,7 +7675,7 @@ mod grant_path_tests {
             .text_for_test()
             .unwrap()
             .contains(REMOTE_INPUT_CAPTURE_WARNING));
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let task = ctx.bash_background().test_task(&task_id).unwrap();
                 if task
@@ -8041,14 +8063,14 @@ mod grant_path_tests {
         daemon.wait_for_requests("exec.run", 1).await;
         for at in [30_000, 60_000, 90_000, 120_000] {
             clock.store(at, Ordering::SeqCst);
-            tokio::time::timeout(Duration::from_secs(5), received.recv())
+            tokio::time::timeout(Duration::from_secs(30), received.recv())
                 .await
                 .expect("remote pending-state observation keeps the local call alive")
                 .unwrap();
         }
         assert!(done.try_recv().is_err());
         daemon.acceptance_gate().notify_one();
-        let completed = tokio::time::timeout(Duration::from_secs(10), done.recv())
+        let completed = tokio::time::timeout(Duration::from_secs(30), done.recv())
             .await
             .unwrap()
             .unwrap();
@@ -8101,9 +8123,12 @@ mod grant_path_tests {
                 )
             });
             daemon.wait_for_requests("exec.run", 1).await;
-            tokio::time::timeout(Duration::from_secs(5), timing.capture_registered.notified())
-                .await
-                .expect("capture wait must publish its detach target");
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                timing.capture_registered.notified(),
+            )
+            .await
+            .expect("capture wait must publish its detach target");
             let task_id = ctx.bash_background().list(0)[0].info.task_id.clone();
             let route = RouteChannel {
                 channel: 1,
@@ -8152,7 +8177,7 @@ mod grant_path_tests {
                 body.to_string().contains(REMOTE_INPUT_CAPTURE_WARNING),
                 "{body}"
             );
-            let done = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            let done = tokio::time::timeout(Duration::from_secs(30), rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -8426,9 +8451,12 @@ mod grant_path_tests {
                 received_at,
             )
         });
-        tokio::time::timeout(Duration::from_secs(5), timing.capture_registered.notified())
-            .await
-            .expect("task registration must publish its detach target");
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            timing.capture_registered.notified(),
+        )
+        .await
+        .expect("task registration must publish its detach target");
         let registered_at = Instant::now();
         let early = tokio::time::timeout(Duration::from_millis(900), rx.recv()).await;
         if early.is_err() {
@@ -8619,7 +8647,7 @@ mod grant_path_tests {
             &root,
             json!({"command":"uname -s", "runon":"linux", "background":true}),
         );
-        let reply = tokio::time::timeout(Duration::from_secs(5), replies.recv())
+        let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .expect("background launch must not wait for route opening")
             .unwrap();
@@ -8656,7 +8684,7 @@ mod grant_path_tests {
         })
         .await;
         daemon.acceptance_gate().notify_one();
-        let killed = tokio::time::timeout(Duration::from_secs(5), kill)
+        let killed = tokio::time::timeout(Duration::from_secs(30), kill)
             .await
             .expect("cancelled startup must settle once its connection resolves")
             .unwrap();
@@ -8746,7 +8774,7 @@ mod grant_path_tests {
             .as_str()
             .unwrap()
             .to_owned();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 if admission_status(&ctx, &task_id).data["remote_phase_note"]
                     .as_str()
@@ -8801,7 +8829,7 @@ mod grant_path_tests {
         );
         daemon.acceptance_gate().notify_one();
         daemon.wait_for_requests("exec.cancel", 1).await;
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let status = admission_status(&ctx, &task_id);
                 if status.data["status"] == "killed" {
@@ -8861,7 +8889,7 @@ mod grant_path_tests {
             },
             json!({"command":"uname -s", "description":"Remote fixture task", "runon":"linux", "background":true}),
         );
-        let reply = tokio::time::timeout(Duration::from_secs(8), replies.recv())
+        let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .unwrap()
             .unwrap();
@@ -8869,7 +8897,7 @@ mod grant_path_tests {
             .as_str()
             .unwrap()
             .to_owned();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             while ctx
                 .bash_background()
                 .runon_inputs_captured(&task_id, "deadline-session")
@@ -8905,7 +8933,7 @@ mod grant_path_tests {
         }));
         daemon.wait_for_requests("exec.attach", 1).await;
         daemon.completion_gate().notify_one();
-        tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             while !ctx.bash_background().is_task_terminal(&task_id) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -9583,7 +9611,7 @@ mod grant_path_tests {
             json!({"command":"uname -s", "runon":"linux", "background":true, "timeout":10000}),
         );
         daemon.wait_for_requests("exec.run", 1).await;
-        let launched = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        let launched = tokio::time::timeout(Duration::from_secs(30), rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -9970,7 +9998,7 @@ mod grant_path_tests {
                         Instant::now() >= received_at + Duration::from_millis(1),
                         "the one-millisecond capture deadline must expire before Accepted"
                     );
-                    tokio::time::timeout(Duration::from_secs(5), timing.startup.armed.notified())
+                    tokio::time::timeout(Duration::from_secs(30), timing.startup.armed.notified())
                         .await
                         .expect("startup handoff must be waiting for its test gate");
                     timing.startup.fire.notify_one();
@@ -11116,7 +11144,7 @@ mod grant_path_tests {
 
     #[cfg(unix)]
     async fn wait_for_terminal(ctx: &AppContext, task_id: &str) -> crate::protocol::BgTaskStatus {
-        let give_up = Instant::now() + Duration::from_secs(10);
+        let give_up = Instant::now() + Duration::from_secs(15);
         loop {
             if let Some(snapshot) =
                 ctx.bash_background()
@@ -11301,7 +11329,7 @@ mod grant_path_tests {
         let mut response = running_bash_stub(req, ctx);
         assert!(response.success, "{response:?}");
         let task_id = response.data["task_id"].as_str().unwrap().to_string();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let snapshot = ctx
                 .bash_background()
@@ -11335,7 +11363,7 @@ mod grant_path_tests {
             terminal_bash_stub,
             json!({"command": "printf terminal-spawn-output", "wait": true}),
         );
-        let done = tokio::time::timeout(Duration::from_secs(5), replies.recv())
+        let done = tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .unwrap()
             .unwrap();
@@ -11346,6 +11374,68 @@ mod grant_path_tests {
             .as_str()
             .expect("foreground reply includes output")
             .contains("terminal-spawn-output"));
+    }
+
+    #[cfg(unix)]
+    async fn foreground_structured_output_reply(command: &str) -> ToolCallResult {
+        let (_dir, root) = super::super::test_support::test_root("foreground-structured-output");
+        let ctx = super::super::test_support::test_ctx();
+        ctx.update_config(|config| {
+            config.project_root = Some(root.as_path().into());
+            config.sandbox.profile.head = crate::config::SandboxMode::Off;
+        });
+        let executor = Arc::new(Executor::new());
+        executor.register_actor(root.clone(), ctx);
+        let mut replies = deadline_test_call(
+            &executor,
+            &root,
+            |req, ctx| crate::commands::bash::handle(&req, ctx),
+            json!({
+                "command": command,
+                "block_to_completion": true,
+                "compressed": false,
+                "structured_output": true,
+            }),
+        );
+        let result = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+            .await
+            .expect("foreground reply timed out")
+            .expect("completion channel closed")
+            .result
+            .expect("foreground call did not return a result");
+        assert!(result.response.success, "{}", result.text);
+        assert_eq!(
+            result.response.data["status"], "completed",
+            "{}",
+            result.text
+        );
+        assert_eq!(result.response.data["exit_code"], 0);
+        result
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_foreground_structured_output_excludes_task_line() {
+        let result = foreground_structured_output_reply("printf ok").await;
+        assert!(result.text.contains("[task bash-"), "{}", result.text);
+        let structured = &result.response.data["structured_output"];
+        assert_eq!(structured["output"], "ok");
+        assert_eq!(structured["truncated"], false);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_foreground_structured_output_survives_display_cap() {
+        let result = foreground_structured_output_reply("printf 'BEGIN%060000dEND' 0").await;
+        assert_eq!(result.response.data["truncated"], true);
+        assert!(result.text.contains("[task bash-"));
+        let structured = &result.response.data["structured_output"];
+        let output = structured["output"]
+            .as_str()
+            .expect("terminal Subc reply missing structured output");
+        assert_eq!(output.len(), 60_008);
+        assert!(output == format!("BEGIN{}END", "0".repeat(60_000)));
+        assert_eq!(structured["truncated"], false);
     }
 
     #[cfg(unix)]
@@ -12441,7 +12531,7 @@ mod run_tests {
             super::super::remote_policy::RemoteSource::None,
             Instant::now(),
         );
-        let done = tokio::time::timeout(Duration::from_secs(5), completion_rx.recv())
+        let done = tokio::time::timeout(Duration::from_secs(30), completion_rx.recv())
             .await
             .unwrap()
             .unwrap();

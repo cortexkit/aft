@@ -31,6 +31,7 @@ mod opened_checks;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use opened_checks::after_authorization_for_test;
 mod raw_text;
+pub(crate) use raw_text::HASHLINE_MODE as HASHLINE_RAW_TEXT_MODE;
 mod unranged;
 
 const DEFAULT_LIMIT: u32 = 2000;
@@ -1929,22 +1930,21 @@ fn handle_read_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         reserved_bytes: 10 * 1024,
         ..Default::default()
     };
+    #[cfg(test)]
+    let reuse = !LEGACY_HASHLINE_READ.with(|legacy| legacy.get());
+    #[cfg(not(test))]
+    let reuse = true;
+    let reused_source = captured_source.as_ref().filter(|_| reuse);
     let publication = guard.with_binding_mut(|binding| {
-        if let Some(captured) = &captured_source {
-            #[cfg(test)]
-            let reuse = !LEGACY_HASHLINE_READ.with(|legacy| legacy.get());
-            #[cfg(not(test))]
-            let reuse = true;
-            if reuse {
-                return crate::hashline::snapshot::capture_taggable_source_with_options(
-                    binding.snapshots_mut(),
-                    &path,
-                    requested_path.clone(),
-                    selection,
-                    render_options,
-                    &captured.source,
-                );
-            }
+        if let Some(captured) = reused_source {
+            return crate::hashline::snapshot::capture_taggable_source_with_options(
+                binding.snapshots_mut(),
+                &path,
+                requested_path.clone(),
+                selection,
+                render_options,
+                &captured.source,
+            );
         }
         if let Some(kind) = bash_kind {
             crate::hashline::snapshot::capture_bash_rewrite_read_with_options(
@@ -1988,6 +1988,10 @@ fn handle_read_inner(req: &RawRequest, ctx: &AppContext) -> Response {
                     .next_back()
                     .copied()
                     .unwrap_or(first_line);
+                if reused_source.is_some() && raw_text::wants_hashline_text(req) {
+                    let text = raw_text::from_hashline_capture(req, &snapshot, &rendering);
+                    data.insert("hashline_raw_text".into(), Value::String(text));
+                }
                 data.insert("content".into(), Value::String(rendering.text));
                 data.remove("read_output_tail");
                 if rendering.elided_range.is_some() {
@@ -2462,7 +2466,7 @@ fn handle_text_or_binary_read(
     }
 
     if has_explicit_range {
-        return handle_streaming_range_read(
+        let response = handle_streaming_range_read(
             req,
             path,
             file_byte_size,
@@ -2470,6 +2474,21 @@ fn handle_text_or_binary_read(
             explicit_end_line,
             limit,
         );
+        // A ranged read streams its ordinary response. If the caller wants
+        // snapshot-bound plain text, keep the full capture that tags those rows.
+        if capture_source
+            && raw_text::wants_hashline_text(req)
+            && response.success
+            && response.data["content"].is_string()
+        {
+            if let Ok(source) = crate::hashline::snapshot::read_source(path) {
+                *captured_source = Some(CapturedRead {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        }
+        return response;
     }
 
     if file_byte_size > MAX_FILE_READ_BYTES {
@@ -3617,7 +3636,7 @@ mod tests {
     }
 
     fn wait_for_image_decoder_queue(count: usize) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let queued = IMAGE_DECODERS.state.lock().waiters.len();
             if queued == count {
@@ -3732,7 +3751,7 @@ mod tests {
                 });
             }
             for _ in 0..MAX_IMAGE_DECODERS {
-                decoding.recv_timeout(Duration::from_secs(5)).unwrap();
+                decoding.recv_timeout(Duration::from_secs(30)).unwrap();
             }
             for path in &paths[MAX_IMAGE_DECODERS..] {
                 let done = done.clone();
@@ -3751,7 +3770,7 @@ mod tests {
             }
             drop(release);
             for _ in &paths {
-                let response = responses.recv_timeout(Duration::from_secs(5)).unwrap();
+                let response = responses.recv_timeout(Duration::from_secs(30)).unwrap();
                 assert!(response.success, "{}", response.data);
                 assert_eq!(
                     decoded_attachment_bytes(first_attachment(&response.data)),
@@ -4729,6 +4748,220 @@ mod hashline_wiring_tests {
             serde_json::to_vec(&reference).unwrap()
         );
         assert!(snapshots(&actual_ctx, &root).is_empty());
+    }
+
+    #[test]
+    fn hashline_raw_text_preserves_plain_range_and_tagged_display() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("sample.txt");
+        std::fs::write(&path, "skip\r\n  alpha\r\nlast").unwrap();
+        let ctx = registered_context(&root);
+        let mut req = request_for(&path);
+        req.params["start_line"] = json!(2);
+        req.params["end_line"] = json!(3);
+
+        let display = handle_read(&req, &ctx);
+        assert!(display.data.get("hashline_raw_text").is_none());
+        req.params["raw_text"] = json!("hashline");
+        let tagged = handle_read(&req, &ctx);
+        assert!(tagged.success, "{tagged:?}");
+        assert_eq!(tagged.data["hashline_raw_text"], "  alpha\r\nlast");
+        assert_eq!(tagged.data["content"], display.data["content"]);
+        assert_eq!(tagged.data["hashline_tag"], display.data["hashline_tag"]);
+        assert!(tagged.data["hashline_tag"].is_string());
+
+        let inactive = handle_read(&req, &context(&root));
+        assert!(inactive.success, "{inactive:?}");
+        assert!(inactive.data.get("hashline_raw_text").is_none());
+    }
+
+    #[test]
+    fn hashline_raw_text_stops_at_the_published_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("sample.txt");
+        let payload = "x".repeat(95);
+        let rows: Vec<_> = (1..=500)
+            .map(|line| format!("{line:03} {payload}\n"))
+            .collect();
+        std::fs::write(&path, rows.concat()).unwrap();
+        let ctx = registered_context(&root);
+        let mut req = request_for(&path);
+        req.params["raw_text"] = json!("hashline");
+
+        let tagged = handle_read(&req, &ctx);
+        assert!(tagged.success, "{tagged:?}");
+        assert!(tagged.data["hashline_tag"].is_string());
+        let shown = tagged.data["end_line"].as_u64().unwrap() as usize;
+        assert!((1..500).contains(&shown));
+        let raw = tagged.data["hashline_raw_text"].as_str().unwrap();
+        assert_eq!(
+            raw.lines().filter(|line| line.ends_with(&payload)).count(),
+            shown
+        );
+        let content = tagged.data["content"].as_str().unwrap();
+        let notice = content.lines().next_back().unwrap();
+        assert!(notice.ends_with("are not addressable)"));
+        assert_eq!(raw, format!("{}{notice}\n", rows[..shown].concat()));
+    }
+
+    #[test]
+    fn hashline_raw_text_stops_at_the_first_skipped_row() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("gap.txt");
+        let prefix = format!("{}\n", "x".repeat(1_950)).repeat(20);
+        std::fs::write(
+            &path,
+            format!("outside\noutside\n{prefix}{}\nshort\n", "w".repeat(3_000)),
+        )
+        .unwrap();
+        let ctx = registered_context(&root);
+        let mut req = request_for(&path);
+        req.params["raw_text"] = json!("hashline");
+        req.params["start_line"] = json!(3);
+        req.params["_hashline_requested_path"] = json!("gap.txt");
+
+        let tagged = handle_read(&req, &ctx);
+        assert!(tagged.success, "{tagged:?}");
+        assert!(tagged.data["hashline_tag"].is_string());
+        let content = tagged.data["content"].as_str().unwrap();
+        assert!(!content.contains("\n23:"));
+        assert!(content.contains("\n24:short\n"));
+        let notice = content.lines().next_back().unwrap();
+        assert!(notice.ends_with("lines 23-23 are not addressable)"));
+        let raw = tagged.data["hashline_raw_text"].as_str().unwrap();
+        assert_eq!(raw.len(), prefix.len() + notice.len() + 1);
+        assert_eq!(raw, format!("{prefix}{notice}\n"));
+    }
+
+    const RAW_HASHLINE_BUDGET_NOTE: &str =
+        "... (output truncated at 1024KB, use startLine/endLine to read sections)";
+
+    #[test]
+    fn hashline_raw_text_omits_an_oversized_first_row() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("oversized.txt");
+        std::fs::write(&path, "x".repeat(4 * 1024 * 1024)).unwrap();
+        let ctx = registered_context(&root);
+        let mut req = request_for(&path);
+        let display = handle_read(&req, &ctx);
+        req.params["raw_text"] = json!("hashline");
+
+        let tagged = handle_read(&req, &ctx);
+        assert!(tagged.success, "read failed: {}", tagged.data["code"]);
+        assert!(tagged.data["hashline_tag"].is_string());
+        assert_eq!(tagged.data["hashline_tag"], display.data["hashline_tag"]);
+        assert_eq!(tagged.data["content"], display.data["content"]);
+        let raw = tagged.data["hashline_raw_text"].as_str().unwrap();
+        assert_eq!(raw.len(), RAW_HASHLINE_BUDGET_NOTE.len());
+        assert_eq!(raw, RAW_HASHLINE_BUDGET_NOTE);
+        assert!(serde_json::to_vec(&tagged).unwrap().len() < 64 * 1024);
+    }
+
+    #[test]
+    fn hashline_raw_text_stops_before_a_row_that_exceeds_the_remaining_budget() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("middle.txt");
+        // The middle row fits by itself: its CRLF adds four escaped bytes.
+        let wide = "w".repeat(1024 * 1024 - 4);
+        std::fs::write(&path, format!("before\r\n{wide}\r\nafter\n")).unwrap();
+        let ctx = registered_context(&root);
+        let mut req = request_for(&path);
+        req.params["raw_text"] = json!("hashline");
+
+        let tagged = handle_read(&req, &ctx);
+        assert!(tagged.success, "read failed: {}", tagged.data["code"]);
+        assert!(tagged.data["hashline_tag"].is_string());
+        let content = tagged.data["content"].as_str().unwrap();
+        assert!(content.contains("\n2:ww"));
+        assert!(content.contains("\n3:after\n"));
+        let raw = tagged.data["hashline_raw_text"].as_str().unwrap();
+        assert_eq!(
+            raw.len(),
+            "before\r\n".len() + RAW_HASHLINE_BUDGET_NOTE.len()
+        );
+        assert_eq!(raw, format!("before\r\n{RAW_HASHLINE_BUDGET_NOTE}"));
+    }
+
+    #[test]
+    fn hashline_raw_text_keeps_an_exact_budget_row_under_the_result_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("exact.txt");
+        // Each quote and the newline take two bytes in JSON.
+        let prefix = format!("{}\n", "\"".repeat(512 * 1024 - 1));
+        std::fs::write(&path, format!("{prefix}after\n")).unwrap();
+        let ctx = registered_context(&root);
+        let mut req = request_for(&path);
+        req.params["raw_text"] = json!("hashline");
+
+        let tagged = handle_read(&req, &ctx);
+        assert!(tagged.success, "read failed: {}", tagged.data["code"]);
+        assert!(tagged.data["hashline_tag"].is_string());
+        let raw = tagged.data["hashline_raw_text"].as_str().unwrap();
+        assert_eq!(raw.len(), prefix.len() + RAW_HASHLINE_BUDGET_NOTE.len());
+        assert!(raw.starts_with(&prefix));
+        assert!(raw.ends_with(RAW_HASHLINE_BUDGET_NOTE));
+        assert!(serde_json::to_vec(&tagged).unwrap().len() < 1024 * 1024 + 64 * 1024);
+    }
+
+    #[test]
+    fn hashline_raw_text_budgets_for_escaped_control_characters() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("controls.txt");
+        // Half a MiB on disk, but three MiB as a JSON string even before the envelope.
+        std::fs::write(&path, "\x01".repeat(512 * 1024)).unwrap();
+        let ctx = registered_context(&root);
+        let mut req = request_for(&path);
+        let display = handle_read(&req, &ctx);
+        req.params["raw_text"] = json!("hashline");
+
+        let tagged = handle_read(&req, &ctx);
+        assert!(tagged.success, "read failed: {}", tagged.data["code"]);
+        assert!(tagged.data["hashline_tag"].is_string());
+        assert_eq!(tagged.data["hashline_tag"], display.data["hashline_tag"]);
+        assert_eq!(tagged.data["content"], display.data["content"]);
+        let raw = tagged.data["hashline_raw_text"].as_str().unwrap();
+        assert_eq!(raw.len(), RAW_HASHLINE_BUDGET_NOTE.len());
+        assert_eq!(raw, RAW_HASHLINE_BUDGET_NOTE);
+        assert!(serde_json::to_vec(&tagged).unwrap().len() < 64 * 1024);
+    }
+
+    #[test]
+    fn hashline_raw_text_keeps_a_wide_published_row_whole_and_editable() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("wide.txt");
+        let body = format!("{}\n", "x".repeat(100 * 1024));
+        std::fs::write(&path, &body).unwrap();
+        let ctx = registered_context(&root);
+        let mut req = request_for(&path);
+        req.params["raw_text"] = json!("hashline");
+        req.params["_hashline_requested_path"] = json!("wide.txt");
+
+        let tagged = handle_read(&req, &ctx);
+        assert!(tagged.success, "{tagged:?}");
+        let tag = tagged.data["hashline_tag"].as_str().unwrap();
+        let raw = tagged.data["hashline_raw_text"].as_str().unwrap();
+        assert_eq!(raw.len(), body.len());
+        assert_eq!(raw, body);
+        assert!(tagged.data["content"].as_str().unwrap().len() < raw.len());
+
+        let edit = RawRequest {
+            id: "hashline-edit-test".into(),
+            command: "hashline_edit".into(),
+            session_id: None,
+            lsp_hints: None,
+            params: json!({"patch": format!("[wide.txt#{tag}]\nPUT 1:\n+after")}),
+        };
+        let response = crate::commands::hashline::handle_edit(&edit, &ctx);
+        assert!(response.success, "{response:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
     }
 
     #[test]

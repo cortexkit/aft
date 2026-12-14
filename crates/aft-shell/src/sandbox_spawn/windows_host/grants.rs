@@ -80,6 +80,7 @@ pub fn mint(
             digest: invocation_digest(invocation),
             expires_at: Instant::now() + ESCALATION_GRANT_TTL,
             consumed: false,
+            escape_card: sandbox_escape::EscapeCardApproval::at_mint(),
             shell,
         },
     );
@@ -98,9 +99,6 @@ pub(in crate::sandbox_spawn) fn resolve(
             message: "sandbox host escalation is unavailable to untrusted principals".to_owned(),
             mismatch_class: Some("wrong_principal"),
         };
-    }
-    if worker_jail_active() {
-        return worker_jail_refusal("the command asked to leave the sandbox");
     }
     if task_kind == SandboxTaskKind::BashPty {
         return SpawnPlan::Refused {
@@ -123,5 +121,70 @@ pub(in crate::sandbox_spawn) fn resolve(
         }) {
         Ok(invocation) => SpawnPlan::WindowsHost(invocation),
         Err(refusal) => escalation_refused(refusal),
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::sandbox_spawn::policy_fixture::SandboxFixture;
+
+    #[test]
+    fn windows_mxc_worker_escape_requires_card_approval_and_cannot_replay() {
+        let ctx = SandboxFixture::new(crate::config::Config::default());
+        let principal = AuthenticatedPrincipal::FirstParty;
+        let root = PathBuf::from(r"C:\project");
+        let shell_path = PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe");
+        let shell = PinnedShell {
+            path: shell_path.clone(),
+            selector: BashShell::Powershell,
+            kind: launch::ShellKind::PowerShell,
+        };
+        let invocation = HostEscalationAttempt {
+            grant_id: String::new(),
+            command: b"pwd".to_vec(),
+            root: root.clone(),
+            cwd: root.clone(),
+            shell_path,
+            environment: ChildEnvironment::new(),
+        };
+        let grant_id =
+            with_worker_jail(true, || mint(&ctx, &principal, &invocation, shell).unwrap());
+        let attempt = HostEscalationAttempt {
+            grant_id,
+            ..invocation
+        };
+
+        let denied = with_worker_jail(true, || {
+            resolve(
+                &ctx,
+                &principal,
+                SandboxTaskKind::BashForeground,
+                Some(&attempt),
+            )
+        });
+        assert_eq!(denied.refusal_mismatch_class(), Some("wrong_principal"));
+
+        with_worker_jail(true, || {
+            crate::sandbox_spawn::sandbox_escape::approve_worker_grant(&ctx, &attempt.grant_id)
+        });
+        let approved = with_worker_jail(true, || {
+            resolve(
+                &ctx,
+                &principal,
+                SandboxTaskKind::BashForeground,
+                Some(&attempt),
+            )
+        });
+        assert!(matches!(approved, SpawnPlan::WindowsHost(_)));
+        let replay = with_worker_jail(true, || {
+            resolve(
+                &ctx,
+                &principal,
+                SandboxTaskKind::BashForeground,
+                Some(&attempt),
+            )
+        });
+        assert_eq!(replay.refusal_mismatch_class(), Some("consumed"));
     }
 }

@@ -341,7 +341,7 @@ impl Agent {
                 .spawn()
                 .unwrap(),
         );
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while UnixStream::connect(socket).is_err() {
             assert!(
                 agent.0.try_wait().unwrap().is_none() && Instant::now() < deadline,

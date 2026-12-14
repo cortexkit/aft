@@ -181,17 +181,21 @@ fn write_publish_diagnostics_versioned(
     )
 }
 
+fn pyright_internal_error() -> Value {
+    json!([{
+        "range": {
+            "start": {"line": 0, "character": 0},
+            "end": {"line": 0, "character": 0}
+        },
+        "severity": 1,
+        "source": "Pyright",
+        "message": "An internal error occurred while type checking file \"broken.py\": TypeError: Cannot read properties of undefined (reading 'isStubFile')"
+    }])
+}
+
 fn opened_diagnostics() -> Value {
     match std::env::var("AFT_FAKE_LSP_PYRIGHT_DIAGNOSTIC").as_deref() {
-        Ok("internal-error") => return json!([{
-            "range": {
-                "start": {"line": 0, "character": 0},
-                "end": {"line": 0, "character": 0}
-            },
-            "severity": 1,
-            "source": "Pyright",
-            "message": "An internal error occurred while type checking file \"broken.py\": TypeError: Cannot read properties of undefined (reading 'isStubFile')"
-        }]),
+        Ok("internal-error") => return pyright_internal_error(),
         Ok("type-error") => return json!([{
             "range": {
                 "start": {"line": 0, "character": 13},
@@ -241,6 +245,9 @@ fn opened_diagnostics() -> Value {
 }
 
 fn changed_diagnostics() -> Value {
+    if std::env::var_os("AFT_FAKE_LSP_CLEAN_AFTER_CHANGE").is_some() {
+        return json!([]);
+    }
     json!([
         {
             "range": {
@@ -792,6 +799,19 @@ pub(crate) fn main() -> io::Result<()> {
     let mut diagnostic_registered = false;
     let mut open_documents: std::collections::BTreeMap<String, (Value, Value)> =
         std::collections::BTreeMap::new();
+    // AFT_FAKE_LSP_PYRIGHT_REOPEN_CRASH=1 models Pyright 1.1.414 after a
+    // document outside its program is closed and opened again: from then on,
+    // until this process exits, every pull for that document answers with
+    // Pyright's stored internal-error record. A new process answers normally.
+    let reopen_crash = std::env::var_os("AFT_FAKE_LSP_PYRIGHT_REOPEN_CRASH").is_some();
+    // AFT_FAKE_LSP_START_LOG=<path>: one line per server process, so a test
+    // can count restarts.
+    if let Some(path) = std::env::var_os("AFT_FAKE_LSP_START_LOG") {
+        let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+        writeln!(log, "start")?;
+    }
+    let mut closed_uris = std::collections::BTreeSet::<String>::new();
+    let mut crashed_uris = std::collections::BTreeSet::<String>::new();
     // The text the client last synced for each open document, so
     // AFT_FAKE_LSP_PULL_FROM_CONTENT=1 can answer a pull from what the server
     // was actually told, as a real language server does.
@@ -1390,6 +1410,11 @@ pub(crate) fn main() -> io::Result<()> {
                             write_json_message(&mut writer, &json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"document diagnostics were not registered"}}))?;
                             continue;
                         }
+                        if crashed_uris.contains(&request_document_uri_string(&params)) {
+                            record_pull_event("pull crash-record")?;
+                            write_response(&mut writer, id, json!({"kind":"full","resultId":"pyright-crash","items":pyright_internal_error()}))?;
+                            continue;
+                        }
                         if std::env::var_os("AFT_FAKE_LSP_PYRIGHT_DIAGNOSTIC").is_some() {
                             let locale = std::env::var("VSCODE_NLS_CONFIG").unwrap_or_default();
                             record_pull_event(&format!("locale={locale}"))?;
@@ -1906,6 +1931,9 @@ pub(crate) fn main() -> io::Result<()> {
                     ) {
                         document_texts.insert(uri.to_string(), text.to_string());
                     }
+                    if let Some(uri) = uri.as_str().filter(|uri| reopen_crash && closed_uris.contains(*uri)) {
+                        crashed_uris.insert(uri.to_string());
+                    }
                     if dynamic_pull {
                         if let Some(uri) = uri.as_str() { open_documents.insert(uri.to_string(), (opened_diagnostics(), version.clone())); }
                         record_pull_event(&format!("open {uri}"))?;
@@ -2169,6 +2197,7 @@ pub(crate) fn main() -> io::Result<()> {
                     if let Some(uri) = uri.as_str() {
                         open_documents.remove(uri);
                         document_texts.remove(uri);
+                        closed_uris.insert(uri.to_string());
                     }
                     write_custom_notification(
                         &mut writer,

@@ -74,9 +74,11 @@ All keys are optional. Example:
   // "syntax" (tree-sitter parse) | "full" (LSP typecheck)
   "validate_on_edit": "syntax",
 
-  // When true, write-capable commands reject paths outside project_root.
-  // Defaults to false to match Pi's built-in behavior.
-  "restrict_to_project_root": false,
+  // Choose whether AFT allows access outside the project ("allow"), asks you
+  // ("ask"), or refuses access ("refuse"). This applies to reads and writes.
+  // An existing grant can still permit access, and other safety checks still
+  // apply. Default: "ask". Set this in user config only.
+  "file_access": { "outside_project": "ask" },
 
   // Background indexes, all on by default. The local semantic backend may
   // download an ONNX runtime and model and use CPU.

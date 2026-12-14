@@ -435,21 +435,18 @@ Omit an optional setting instead of using `null`.
                                         // Measured 2026-09: longer bodies did not improve retrieval.
   },
 
-  // Restrict all file operations to the project root directory.
-  // Default: false. Matches OpenCode's and Pi's native behavior — neither host
-  // hard-rejects out-of-root paths from their built-in tools (OpenCode prompts
-  // the user; Pi just allows). Set to true to enforce a strict project-root
-  // boundary on every AFT tool call. USER-only — strict-allowlist trust
-  // boundary refuses to honor this field from project-level config so a
-  // hostile repository cannot weaken your file boundary.
-  "restrict_to_project_root": false,
+  // Choose whether AFT allows access outside the project ("allow"), asks you
+  // ("ask"), or refuses access ("refuse"). This applies to reads and writes.
+  // An existing grant can still permit access, and other safety checks still
+  // apply. Default: "ask". Set this in user config only.
+  "file_access": { "outside_project": "ask" },
 
   "pi": {
     // Plain Pi: ask in Pi's own terminal UI before an AFT tool reaches a path
     // outside the project. Default: true. Off, outside access is allowed
     // without asking. Print, JSON and RPC sessions have no screen to ask on
     // and never ask. Credentials, AFT's data folder, `sandbox.read_deny` and
-    // `restrict_to_project_root: true` refuse either way. Only user config can
+    // `file_access.outside_project: refuse` refuse either way. Only user config can
     // turn it off; a project config may only turn it on. Not used on OMP,
     // where OMP's own `tools.approvalMode` decides: AFT reports a call that
     // names an outside path as the "exec" tier there.
@@ -869,7 +866,7 @@ The setting is honored only in user config; a project config can't select a prov
 
 When an agent's tool reaches a folder outside what its session may use, AFT asks you through a folder-access card in the CortexKit apps. An answer you save there is kept for that agent or worker until its session ends. Under the daemon, the apps' Permissions pages list these saved answers (one row per folder per agent or worker) and can revoke them. A revoke takes effect at once: the next tool call asks again, and shell commands still running with that folder in their sandbox are stopped and end as `killed (folder access revoked)`. Commands running on a build server (`runon`) work on a copy of the checkout outside this machine's sandbox and are not stopped. Grants saved before AFT recorded grant times show the time of the upgrade instead.
 
-Head agents can use AFT's read-only tools in the main checkout and linked worktrees of their own Git repository without a folder-access card. Protected paths and `restrict_to_project_root: true` still take precedence; writes, shell commands, and other session roles are unchanged.
+Head agents can use AFT's read-only tools in the main checkout and linked worktrees of their own Git repository without a folder-access card. Protected paths and `file_access.outside_project: refuse` still take precedence; writes, shell commands, and other session roles are unchanged.
 
 ## Native command sandbox
 

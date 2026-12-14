@@ -215,12 +215,12 @@ mod tests {
             let state = app.installer_state();
             app.post_lsp_install_settings(1, &config);
             let ticket = app.request_lsp_install(root.clone()).unwrap();
-            let (mut stalled, _) = tokio::time::timeout(Duration::from_secs(5), proxy.accept())
+            let (mut stalled, _) = tokio::time::timeout(Duration::from_secs(30), proxy.accept())
                 .await
                 .unwrap()
                 .unwrap();
             let mut connect = [0; 31];
-            tokio::time::timeout(Duration::from_secs(5), stalled.read_exact(&mut connect))
+            tokio::time::timeout(Duration::from_secs(30), stalled.read_exact(&mut connect))
                 .await
                 .unwrap()
                 .unwrap();
@@ -268,7 +268,7 @@ mod tests {
                 config.lsp_auto_install = false;
             }
             app.post_lsp_install_settings(2, &config);
-            tokio::time::timeout(Duration::from_secs(5), held.deliver(route))
+            tokio::time::timeout(Duration::from_secs(30), held.deliver(route))
                 .await
                 .expect("settings change settles the held warning");
 

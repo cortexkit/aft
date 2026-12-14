@@ -257,7 +257,7 @@ export async function createHarness(
     format_on_edit: false,
     validate_on_edit: "syntax",
     indexes: { trigram: true, semantic: false },
-    restrict_to_project_root: false,
+    file_access: { outside_project: "ask" },
     ...(options.config ?? {}),
   };
 
@@ -288,9 +288,11 @@ export async function createHarness(
     }),
   );
 
+  const hashlineEffective = config.edit_mode === "hashline";
+  if (hashlineEffective) pool.setConfigureOverride("edit_slot_survives", true);
   const bridge = pool.getBridge(tempDir);
   const storageDir = join(tempDir, ".aft-storage");
-  const ctx: PluginContext = { pool, config, storageDir };
+  const ctx: PluginContext = { pool, config, storageDir, hashlineEffective };
 
   const tools = new Map<string, MockToolDef>();
   const api = makeMockApi(tools);

@@ -563,6 +563,8 @@ const ZOOM_AMBIGUITY_MENU = [
   "- `Worker.run` — run(): Promise<void> (lines 9-11)",
 ].join("\n");
 
+const CALLGRAPH_BUILDING_MESSAGE = "The call graph for this folder is still being built. Retry in about a minute; meanwhile zoom on the symbol or grep for its name, which don't give resolved callers.";
+
 const FORMAT_CASES: FormatCase[] = [
   {
     name: "bash_kill_unknown_outcome",
@@ -684,6 +686,24 @@ const FORMAT_CASES: FormatCase[] = [
   { name: "inspect_text_diagnostics", tool_name: "inspect", agent_args: {}, native_response_json: { id: "1", success: true, text: "todos: 2", summary: { diagnostics: { errors: 1, warnings: 2, info: 0, hints: 0 } }, details: { diagnostics: [{ file: "src/main.ts", line: 1, column: 2, severity: "error", message: "boom", source: "tsserver" }] } } },
   { name: "inspect_no_text_fallback", tool_name: "inspect", agent_args: {}, native_response_json: { id: "1", success: true, summary: { diagnostics: { errors: 0, warnings: 1, info: 0, hints: 0 } } } },
   { name: "inspect_duplicate_guard", tool_name: "inspect", agent_args: {}, native_response_json: { id: "1", success: true, text: "summary\nDiagnostics: already rendered", summary: { diagnostics: { errors: 1, warnings: 0, info: 0, hints: 0 } } } },
+  {
+    name: "inspect_scoped_project_check_partial",
+    tool_name: "inspect",
+    agent_args: { scope: "src", sections: "duplicates" },
+    native_response_json: {
+      id: "1", success: true, complete: false, inspect_terminal: "partial",
+      text: "PARTIAL: Duplicates: not checked for this scope; run aft_inspect without scope.\n\nscope: 1 root, 1 file\n\nNot checked:\n- Duplicates: not checked for this scope; run aft_inspect without scope.",
+    },
+  },
+  {
+    name: "inspect_graph_language_coverage",
+    tool_name: "inspect",
+    agent_args: { sections: ["cycles", "unused_exports"] },
+    native_response_json: {
+      id: "1", success: true, complete: true, inspect_terminal: "fresh",
+      text: "FRESH\n\nImport cycles: 0 (JavaScript and TypeScript only)\nUnused exports: 0 (JavaScript and TypeScript only)",
+    },
+  },
   { name: "edit_error_message_only", tool_name: "edit", agent_args: { filePath: "src/main.ts", oldString: "x", newString: "y" }, native_response_json: { id: "1", success: false, code: "invalid_request", message: "edit failed clearly" } },
   { name: "zoom_url_format", tool_name: "zoom", agent_args: { url: "https://example.com/doc", symbols: "Features" }, content_files: [], native_response_json: { id: "1", success: true, text: `https://example.com/doc:5-7 [heading Features]\n\n3: Intro paragraph for the document.\n4: \n5: ## Features\n6: \n7: Feature details live here.\n8: ### Fast Path`, name: "Features", kind: "heading", range: { start_line: 5, end_line: 7 }, content: "## Features\n\nFeature details live here.", context_before: ["Intro paragraph for the document.", ""], context_after: ["### Fast Path"], annotations: { calls_out: [], called_by: [] } } },
   { name: "zoom_single_symbol_callgraph_format", tool_name: "zoom", agent_args: { path: "src/main.ts", symbols: "run", callgraph: true }, content_files: [`${PROJECT_ROOT}/src/main.ts`], native_response_json: { id: "1", success: true, name: "run", kind: "function", range: { start_line: 10, end_line: 12 }, text: `src/main.ts:10-12 [function run]\n\n 9: const value = 1;\n10: function run() {\n11:   helper();\n12: }\n13: run();\n\n──── calls_out\n  helper (line 11) +2\n\n──── called_by (this file)\n  main (line 20)`, content: "function run() {\n  helper();\n}", context_before: ["const value = 1;"], context_after: ["run();"], annotations: { calls_out: [{ name: "helper", line: 11, extra_count: 2 }], called_by: [{ name: "main", line: 20 }] } } },
@@ -704,7 +724,7 @@ const FORMAT_CASES: FormatCase[] = [
   { name: "callgraph_trace_data_format", tool_name: "callgraph", agent_args: { op: "trace_data", filePath: "src/main.ts", symbol: "run", expression: "value" }, native_response_json: { id: "1", success: true, depth_limited: true, hops: [{ variable: "value", flow_type: "origin", symbol: "run", file: `${PROJECT_ROOT}/src/main.ts`, line: 2 }, { variable: "input", flow_type: "param", symbol: "helper", file: `${PROJECT_ROOT}/src/helper.ts`, line: 7, approximate: true, resolved_by: "name_match" }] } },
   { name: "callgraph_symbol_not_found_error", tool_name: "callgraph", agent_args: { op: "callers", filePath: "src/main.ts", symbol: "missing" }, native_response_json: { id: "1", success: false, code: "symbol_not_found", message: "callers: symbol 'missing' not found" } },
   { name: "callgraph_ambiguous_target_error", tool_name: "callgraph", agent_args: { op: "trace_to_symbol", filePath: "src/main.ts", symbol: "run", toSymbol: "leaf" }, native_response_json: { id: "1", success: false, code: "ambiguous_target", message: "trace_to_symbol: target symbol 'leaf' exists in multiple files; pass 'toPath' to disambiguate", candidates: [{ file: `${PROJECT_ROOT}/src/leaf.ts`, line: 3, symbol: "leaf" }, { file: `${PROJECT_ROOT}/src/other_leaf.ts`, line: 9, symbol: "leaf" }] } },
-  { name: "callgraph_building_error", tool_name: "callgraph", agent_args: { op: "callers", filePath: "src/main.ts", symbol: "run" }, native_response_json: { id: "1", success: false, code: "callgraph_building", message: "Call graph is building in the background. Use zoom on the symbol or grep for its name; neither gives a resolved call graph." } },
+  { name: "callgraph_building_error", tool_name: "callgraph", agent_args: { op: "callers", filePath: "src/main.ts", symbol: "run" }, native_response_json: { id: "1", success: false, code: "callgraph_building", message: CALLGRAPH_BUILDING_MESSAGE }, server_text: `callers: callgraph_building — ${CALLGRAPH_BUILDING_MESSAGE}` },
   { name: "inspect_phase_failed_terminal", tool_name: "inspect", agent_args: {}, native_response_json: { id: "1", success: false, inspect_terminal: "phase_failed", completed_phases: [{ id: "stat_verification" }], failure_reason: "inspect_not_fresh", failure_detail: "metrics did not complete", text: "request failed" } },
   { name: "inspect_interrupted_terminal", tool_name: "inspect", agent_args: {}, native_response_json: { id: "1", success: false, inspect_terminal: "interrupted", completed_phases: [{ id: "lsp_quiescence" }], text: "request failed" } },
 ];

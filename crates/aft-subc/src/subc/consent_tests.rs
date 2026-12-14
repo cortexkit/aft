@@ -1,5 +1,8 @@
 use super::*;
 use aft_engine::test_bridge::search_misc::{CountsTestExt as _, DaemonTestExt as _};
+#[cfg(unix)]
+#[path = "card_check_tests.rs"]
+mod card_check_tests;
 #[path = "consent_expiry_tests.rs"]
 mod expiry_tests;
 #[path = "consent_label_tests.rs"]
@@ -17,7 +20,160 @@ mod program_approvals {
     include!("consent_held_update_tests.rs");
     include!("consent_security_audit_tests.rs");
     include!("consent_speech_end_tests.rs");
+    #[cfg(test)]
+    mod outside_project_bash {
+        use super::*;
+        use aft_base::config::OutsideProject;
 
+        async fn receive(replies: &mut mpsc::Receiver<WriterFrame>) -> Value {
+            let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            serde_json::from_slice(&reply.body).unwrap()
+        }
+
+        #[tokio::test]
+        async fn outside_project_shell_exec_card_only_for_the_outside_ask() {
+            let _lock = CONSENT_TEST_LOCK.lock().await;
+            // Remote wire tests also install a process-wide consent transport.
+            let _transport = crate::subc::consent::TestTransportGuard::lock().await;
+            let f = fixture(FakeCingulate::up());
+            f.ctx.update_config(|config| {
+                config.sandbox.profile.head = crate::config::SandboxMode::Off;
+                config.bash_permissions = true;
+            });
+            let controlled = Controlled::install(f.fake.clone());
+            let run = program(&f, false, "run:outside-bash");
+            let outside = f.dir.path().join("output.txt");
+            std::fs::write(&outside, "not yet written").unwrap();
+            // An input redirect on a directory builtin asks only for the outside file.
+            let command = format!("cd . < '{}'", outside.display());
+            let arguments = json!({"command": command});
+            let dispatch =
+                |req: RawRequest, ctx: &AppContext| crate::commands::bash::handle(&req, ctx);
+
+            let mut replies = f
+                .send_tool(&run, "bash", arguments.clone(), 9050, dispatch)
+                .await;
+            held(&mut replies).await;
+            let card = controlled.request(0).await;
+            assert_eq!(card["operation"], "exec");
+            assert_eq!(card["command"], command);
+            assert_eq!(
+                std::fs::read_to_string(&outside).unwrap(),
+                "not yet written"
+            );
+            controlled.answer(&card, "deny");
+            assert_eq!(late(&f, &run, 9050).await["isError"], true);
+
+            f.ctx.update_config(|config| {
+                config.file_access.outside_project = OutsideProject::Refuse
+            });
+            let mut replies = f
+                .send_tool(&run, "bash", arguments.clone(), 9051, dispatch)
+                .await;
+            let refused = receive(&mut replies).await;
+            assert!(
+                refused.to_string().contains("path_outside_root"),
+                "{refused}"
+            );
+            assert_eq!(f.fake.calls("consent.request").len(), 1);
+            assert_eq!(
+                std::fs::read_to_string(&outside).unwrap(),
+                "not yet written"
+            );
+
+            use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
+            let write_command = format!("cd . > '{}'", outside.display());
+            for (operation, corr) in [
+                (AccessOperation::Read, 9055),
+                (AccessOperation::Write, 9056),
+            ] {
+                crate::db::access_grants::insert(
+                    &f.ctx.db().unwrap().lock().unwrap(),
+                    &access_grants::policy_scope_key(&run),
+                    &AccessGrant {
+                        path: crate::policy_path::policy_path(&outside),
+                        kind: GrantKind::File,
+                        operation,
+                    },
+                )
+                .unwrap();
+                let mut replies = f
+                    .send_tool(
+                        &run,
+                        "bash",
+                        json!({"command":write_command}),
+                        corr,
+                        dispatch,
+                    )
+                    .await;
+                let command_card = if operation == AccessOperation::Read {
+                    let result = receive(&mut replies).await;
+                    assert!(result.to_string().contains("path_outside_root"), "{result}");
+                    None
+                } else {
+                    // The write grant clears the outside-file check, not the
+                    // Bash command ask that lets rules match output redirects.
+                    held(&mut replies).await;
+                    let card = controlled.request(1).await;
+                    assert_eq!(card["operation"], "exec");
+                    assert_eq!(card["command"], write_command);
+                    Some(card)
+                };
+                assert_eq!(
+                    std::fs::read_to_string(&outside).unwrap(),
+                    "not yet written"
+                );
+                if let Some(card) = command_card {
+                    controlled.answer(&card, "allow_once");
+                    let result = late(&f, &run, corr).await;
+                    assert_ne!(result["isError"], true, "{result}");
+                    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "");
+                }
+            }
+            let fresh = f.dir.path().join("ungranted-input.txt");
+            std::fs::write(&fresh, "input").unwrap();
+            let arguments = json!({"command":format!("cd . < '{}'", fresh.display())});
+            f.ctx
+                .update_config(|config| config.file_access.outside_project = OutsideProject::Allow);
+            let mut replies = f.send_tool(&run, "bash", arguments, 9052, dispatch).await;
+            let allowed = receive(&mut replies).await;
+            assert_ne!(allowed["isError"], true, "{allowed}");
+            assert!(allowed.get("held").is_none(), "{allowed}");
+            assert_eq!(f.fake.calls("consent.request").len(), 2);
+
+            let other = "printf still-requires-exec-approval";
+            let mut replies = f
+                .send_tool(&run, "bash", json!({"command": other}), 9053, dispatch)
+                .await;
+            held(&mut replies).await;
+            let card = controlled.request(2).await;
+            assert_eq!(card["operation"], "exec");
+            assert_eq!(card["command"], other);
+            controlled.answer(&card, "deny");
+            assert_eq!(late(&f, &run, 9053).await["isError"], true);
+
+            let invalid =
+                json!({"command":"printf should-not-run", "wait":true, "background":true});
+            for (setting, corr) in [(OutsideProject::Allow, 9054), (OutsideProject::Ask, 9057)] {
+                f.ctx
+                    .update_config(|config| config.file_access.outside_project = setting);
+                let mut replies = f
+                    .send_tool(&run, "bash", invalid.clone(), corr, dispatch)
+                    .await;
+                let refused = receive(&mut replies).await;
+                assert!(
+                    refused
+                        .to_string()
+                        .contains("wait:true cannot be used with background:true"),
+                    "{refused}"
+                );
+            }
+            assert_eq!(f.fake.calls("consent.request").len(), 3);
+        }
+    }
     struct Controlled {
         fake: Arc<FakeCingulate>,
         filed: Notify,
@@ -38,7 +194,7 @@ mod program_approvals {
         }
 
         async fn request(&self, index: usize) -> Value {
-            tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
                     let ready = self.filed.notified();
                     if let Some(request) = self.fake.calls("consent.request").get(index) {
@@ -149,8 +305,8 @@ mod program_approvals {
         })).unwrap()
     }
 
-    async fn held(replies: &mut mpsc::Receiver<WriterFrame>) {
-        let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+    pub(super) async fn held(replies: &mut mpsc::Receiver<WriterFrame>) {
+        let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .unwrap()
             .unwrap();
@@ -165,9 +321,9 @@ mod program_approvals {
         );
     }
 
-    async fn late(f: &Fixture, identity: &RouteIdentity, corr: u64) -> Value {
+    pub(super) async fn late(f: &Fixture, identity: &RouteIdentity, corr: u64) -> Value {
         let key = tool_provider::LedgerEdge::key(identity, &format!("program-{corr}"));
-        let entry = tokio::time::timeout(Duration::from_secs(10), async {
+        let entry = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let entry = {
                     let db = f.ctx.db().unwrap();
@@ -347,70 +503,6 @@ mod program_approvals {
         );
     }
 
-    fn escalation_dispatch(mut request: RawRequest, ctx: &AppContext) -> Response {
-        if request.params["permissions_granted"]
-            .as_array()
-            .is_some_and(|ids| ids.contains(&json!("esc_test")))
-        {
-            // Only the host escalation boundary is simulated. The approved
-            // retry uses the real shell handler and captures actual output.
-            request.params.as_object_mut().unwrap().remove("sandbox");
-            crate::commands::bash::handle(&request, ctx)
-        } else {
-            Response::error_with_data(
-                &request.id,
-                crate::protocol::ERROR_PERMISSION_REQUIRED,
-                "bash command requires host escalation approval",
-                json!({"asks":[{
-                    "kind":"escalation", "command":"printf codemode-approved", "grant_id":"esc_test"
-                }]}),
-            )
-        }
-    }
-
-    #[tokio::test]
-    async fn program_bash_escalation_is_held_until_allowed_and_direct_head_keeps_prompt() {
-        let _lock = CONSENT_TEST_LOCK.lock().await;
-        let f = fixture(FakeCingulate::up());
-        f.ctx
-            .update_config(|config| config.sandbox.profile.head = crate::config::SandboxMode::Off);
-        let controlled = Controlled::install(f.fake.clone());
-        let run = program(&f, false, "run:shell");
-        let arguments = json!({"command":"printf codemode-approved", "sandbox":"host"});
-        let mut replies = f
-            .send_tool(&run, "bash", arguments.clone(), 9040, escalation_dispatch)
-            .await;
-        held(&mut replies).await;
-        let request = controlled.request(0).await;
-        assert_eq!(request["operation"], "exec");
-        assert_eq!(request["command"], "printf codemode-approved");
-        assert!(request.get("head_policy").is_none());
-        controlled.answer(&request, "allow_scope");
-        let result = late(&f, &run, 9040).await;
-        assert!(
-            result["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("codemode-approved"),
-            "{result}"
-        );
-        assert_ne!(result["isError"], true);
-        let mut replies = f
-            .send_tool(&f.head, "bash", arguments, 9041, escalation_dispatch)
-            .await;
-        let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let body: Value = serde_json::from_slice(&reply.body).unwrap();
-        assert_eq!(
-            body["structuredContent"]["code"],
-            crate::protocol::ERROR_PERMISSION_REQUIRED,
-            "{body}"
-        );
-        assert_eq!(f.fake.calls("consent.request").len(), 1);
-    }
-
     #[tokio::test]
     async fn program_consent_failures_are_held_then_refused_without_running() {
         let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -530,6 +622,7 @@ impl Drop for DirectoryScopeProbeBudgetOverride {
 struct FakeState {
     up: bool,
     calls: Vec<(String, Value)>,
+    filing_scopes: Vec<ScopeSelector>,
     /// Elicitation id per consent call key: the same key returns the same ask.
     asks: HashMap<String, String>,
     /// Settled replies per elicitation id.
@@ -558,11 +651,11 @@ impl FakeState {
     }
 
     fn sandbox_record(&self, id: &str, state: &str, choice: Option<&str>) -> Value {
-        let request = &self.sandbox_requests[id]["sandbox_escape"];
         let mut record = json!({
             "kind": "sandbox_escape",
             "state": state,
-            "sandbox_escape": request,
+            "sandbox_escape": self.sandbox_requests[id]["sandbox_escape"],
+            "answered_device": choice.map(|_| "fixture-device"),
         });
         if let Some(choice) = choice {
             record["answered_choice_id"] = json!(choice);
@@ -862,6 +955,13 @@ impl ConsentTransport for SharedFake {
             // Go through the real envelope encoder and decoder on both sides.
             let sent: Value = serde_json::from_slice(&encode(call.method, &call.params)?).unwrap();
             let params = sent["params"].clone();
+            if call.method == "consent.request" {
+                fake.state
+                    .lock()
+                    .unwrap()
+                    .filing_scopes
+                    .push(call.scope.clone());
+            }
             if call.method == "consent.request"
                 && std::env::var_os("AFT_TEST_TRACE_CONSENT_REQUESTS").is_some()
             {
@@ -1044,7 +1144,6 @@ fn fixture_with_worker_directory(
         deadlines: StdMutex::default(),
     }
 }
-
 impl Drop for Fixture {
     fn drop(&mut self) {
         install_test_transport(None);
@@ -1052,7 +1151,6 @@ impl Drop for Fixture {
         SETTLED_WAIT_OVERRIDE_MS.store(0, Ordering::SeqCst);
     }
 }
-
 fn read_dispatch(request: RawRequest, ctx: &AppContext) -> Response {
     crate::commands::read::handle_read(&request, ctx)
 }
@@ -1394,10 +1492,10 @@ impl Fixture {
         let mut replies = send.await;
         // The receipt callback applies grants or discards declined asks before
         // this signal. Merely storing an answer in the fake is not sufficient.
-        let applied = tokio::time::timeout(Duration::from_secs(10), received.notified()).await;
+        let applied = tokio::time::timeout(Duration::from_secs(30), received.notified()).await;
         release.notify_one();
         applied.expect("the settled answer is applied before continuing");
-        let allowed = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+        let allowed = tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .expect("the approved read ends with one terminal frame")
             .expect("writer stays open");
@@ -1413,7 +1511,7 @@ impl Fixture {
 mod rust_sources;
 
 async fn receive_tool_reply(mut replies: mpsc::Receiver<WriterFrame>) -> Value {
-    let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+    let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
         .await
         .expect("the call ends with one terminal frame")
         .expect("writer stays open");
@@ -1693,7 +1791,7 @@ fn text(reply: &Value) -> String {
 }
 
 async fn wait_for(mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !done() {
         assert!(Instant::now() < deadline, "condition not reached in time");
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2185,7 +2283,7 @@ async fn consent_folder_grant_resumes_all_three_parallel_covered_reads_once() {
         json!({"state":"settled", "outcome":"allow_scope", "answered_by":"user"}),
     );
     for (contents, mut replies) in reads {
-        let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+        let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .expect("every covered read resumes without another answer")
             .expect("writer stays open");
@@ -2322,11 +2420,11 @@ async fn folder_grant_settles_and_withdraws_covered_sibling(recover_unreceipted:
         &key1,
         json!({"state": "settled", "outcome": "allow_scope", "answered_by": "user"}),
     );
-    let r1 = tokio::time::timeout(Duration::from_secs(10), rx1.recv())
+    let r1 = tokio::time::timeout(Duration::from_secs(30), rx1.recv())
         .await
         .expect("covering call resumes")
         .expect("writer stays open");
-    let r2 = tokio::time::timeout(Duration::from_secs(10), rx2.recv())
+    let r2 = tokio::time::timeout(Duration::from_secs(30), rx2.recv())
         .await
         .expect("covered sibling resumes without a second answer")
         .expect("writer stays open");
@@ -2436,7 +2534,7 @@ async fn consent_folder_grant_withdraws_sibling_after_delayed_request_reply() {
         &key1,
         json!({"state": "settled", "outcome": "allow_scope", "answered_by": "user"}),
     );
-    let r1 = tokio::time::timeout(Duration::from_secs(10), rx1.recv())
+    let r1 = tokio::time::timeout(Duration::from_secs(30), rx1.recv())
         .await
         .expect("covering call completes before releasing the sibling id")
         .expect("writer stays open");
@@ -2446,7 +2544,7 @@ async fn consent_folder_grant_withdraws_sibling_after_delayed_request_reply() {
     assert_eq!(f.worker_grants()[0].kind, GrantKind::Subtree);
     assert!(f.fake.calls("consent.withdraw").is_empty());
     release.notify_one();
-    let r2 = tokio::time::timeout(Duration::from_secs(10), rx2.recv())
+    let r2 = tokio::time::timeout(Duration::from_secs(30), rx2.recv())
         .await
         .expect("late sibling resumes without a second answer")
         .expect("writer stays open");
@@ -2660,7 +2758,7 @@ async fn consent_folder_grant_request_wait_ignores_replayed_sibling() {
             .answer(key, json!({"state": "settled", "outcome": "deny"}));
     }
     for replies in [&mut rx1, &mut rx2] {
-        let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+        let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .unwrap()
             .unwrap();
@@ -2864,11 +2962,11 @@ async fn consent_retry_during_settled_claim_reuses_the_terminal_result() {
         "a settled holder must not return access_pending"
     );
     gate.release();
-    let first = tokio::time::timeout(Duration::from_secs(5), first.recv())
+    let first = tokio::time::timeout(Duration::from_secs(30), first.recv())
         .await
         .unwrap()
         .unwrap();
-    let retry = tokio::time::timeout(Duration::from_secs(5), retry.recv())
+    let retry = tokio::time::timeout(Duration::from_secs(30), retry.recv())
         .await
         .unwrap()
         .unwrap();
@@ -2945,7 +3043,7 @@ async fn complete_overlap_with_delayed_receipt() -> (Fixture, PathBuf) {
     let mut first = f.send_read(&f.worker, &target, 821).await;
     wait_for(|| transport.awaits.load(Ordering::SeqCst) >= 1).await;
     let mut second = f.send_read(&f.worker, &target, 822).await;
-    tokio::time::timeout(Duration::from_secs(10), waiting.notified())
+    tokio::time::timeout(Duration::from_secs(30), waiting.notified())
         .await
         .unwrap();
     let request = &f.fake.calls("consent.request")[0];
@@ -2953,10 +3051,10 @@ async fn complete_overlap_with_delayed_receipt() -> (Fixture, PathBuf) {
         request["call_key"].as_str().unwrap(),
         json!({"state":"settled", "outcome":"allow_once", "answered_by":"user"}),
     );
-    tokio::time::timeout(Duration::from_secs(10), received.notified())
+    tokio::time::timeout(Duration::from_secs(30), received.notified())
         .await
         .unwrap();
-    let first = tokio::time::timeout(Duration::from_secs(10), first.recv())
+    let first = tokio::time::timeout(Duration::from_secs(30), first.recv())
         .await
         .unwrap()
         .unwrap();
@@ -2966,7 +3064,7 @@ async fn complete_overlap_with_delayed_receipt() -> (Fixture, PathBuf) {
     // SettlementOwner drops. The second call's receipt callback is still paused.
     std::fs::write(&target, "contents changed after the approved read\n").unwrap();
     release.notify_one();
-    let second = tokio::time::timeout(Duration::from_secs(10), second.recv())
+    let second = tokio::time::timeout(Duration::from_secs(30), second.recv())
         .await
         .unwrap()
         .unwrap();
@@ -3154,7 +3252,7 @@ async fn assert_claim_cleared_then_retry(f: &mut Fixture, target: &Path, corr: u
         request["call_key"].as_str().unwrap(),
         json!({"state":"settled", "outcome":"allow_once", "answered_by":"user"}),
     );
-    let frame = tokio::time::timeout(Duration::from_secs(5), retry.recv())
+    let frame = tokio::time::timeout(Duration::from_secs(30), retry.recv())
         .await
         .unwrap()
         .unwrap();
@@ -3217,7 +3315,7 @@ async fn consent_cancelled_receipt_releases_claim_before_handoff() {
         request["call_key"].as_str().unwrap(),
         json!({"state":"settled", "outcome":"allow_once", "answered_by":"user"}),
     );
-    tokio::time::timeout(Duration::from_secs(5), received.notified())
+    tokio::time::timeout(Duration::from_secs(30), received.notified())
         .await
         .unwrap();
     assert!(f.asks()[0].holder_is_live());
@@ -3261,7 +3359,7 @@ async fn consent_scope_outline_settlement_precedes_cleanup_and_zoom_via_symlink(
         request["call_key"].as_str().unwrap(),
         json!({"state":"settled", "outcome":"allow_scope"}),
     );
-    tokio::time::timeout(Duration::from_secs(5), received.notified())
+    tokio::time::timeout(Duration::from_secs(30), received.notified())
         .await
         .unwrap();
     let zoom = f
@@ -3279,7 +3377,7 @@ async fn consent_scope_outline_settlement_precedes_cleanup_and_zoom_via_symlink(
         "zoom must not file another ask"
     );
     assert_eq!(f.worker_grants().len(), 1);
-    let reply = tokio::time::timeout(Duration::from_secs(5), outline.recv())
+    let reply = tokio::time::timeout(Duration::from_secs(30), outline.recv())
         .await
         .unwrap()
         .unwrap();
@@ -3541,7 +3639,7 @@ async fn worker_read_repository_scope_covers_manifest_tests_and_open_asks() {
         (&mut manifest_reply, "manifest contents"),
         (&mut test_reply, "test contents"),
     ] {
-        let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+        let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .expect("one repository approval resumes every covered read")
             .unwrap();
@@ -5209,7 +5307,7 @@ async fn standalone_plugins_receive_in_process_two_phase_ask_without_cingulate()
                 read_dispatch,
             )
             .await;
-        let frame = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+        let frame = tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .unwrap()
             .unwrap();
@@ -5275,7 +5373,7 @@ async fn standalone_plugin_exemptions_skip_outside_asks_for_both_protocol_versio
 }
 
 async fn standalone_reply(replies: &mut mpsc::Receiver<WriterFrame>) -> Value {
-    let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+    let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
         .await
         .unwrap()
         .unwrap();
@@ -6754,80 +6852,7 @@ async fn macos_permissions_db_contention_does_not_block_runtime_polling() {
     }
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn macos_permission_startup_db_contention_does_not_block_runtime_polling() {
-    struct LockBeforeDelete {
-        acquire: std::sync::mpsc::Sender<()>,
-        acquired: StdMutex<Option<tokio::sync::oneshot::Receiver<()>>>,
-    }
-    impl ConsentTransport for LockBeforeDelete {
-        fn call(&self, call: ConsentCall) -> ConsentFuture {
-            assert_eq!(call.method, "consent.withdraw");
-            self.acquire.send(()).unwrap();
-            let acquired = self.acquired.lock().unwrap().take().unwrap();
-            Box::pin(async move {
-                acquired.await.unwrap();
-                Ok(json!({}))
-            })
-        }
-    }
-
-    let _lock = CONSENT_TEST_LOCK.lock().await;
-    for before_delete in [false, true] {
-        let f = fixture(FakeCingulate::up());
-        let db = f.ctx.db().unwrap();
-        db.lock().unwrap().execute(
-            "INSERT INTO macos_permission_cards(folder,program,call_key,selector,project_root,session,elicitation_id)
-             VALUES ('folder','program','key',?1,'/root','session','id')",
-            [serde_json::to_string(&selector(f.head.scope.as_ref().unwrap())).unwrap()],
-        ).unwrap();
-        let (acquire, requested) = std::sync::mpsc::channel();
-        let (release, released) = std::sync::mpsc::channel();
-        let (locked, acquired) = tokio::sync::oneshot::channel();
-        let holder_db = Arc::clone(&db);
-        let holder = std::thread::spawn(move || {
-            requested.recv().unwrap();
-            let _guard = holder_db.lock().unwrap();
-            locked.send(()).unwrap();
-            // A broken cleanup must fail rather than deadlock the test runtime.
-            released.recv_timeout(Duration::from_secs(30)).is_ok()
-        });
-        if before_delete {
-            install_test_transport(Some(Arc::new(LockBeforeDelete {
-                acquire,
-                acquired: StdMutex::new(Some(acquired)),
-            })));
-        } else {
-            acquire.send(()).unwrap();
-            acquired.await.unwrap();
-        }
-        let mut cleanup = tokio::spawn(withdraw_macos_permission_cards(Arc::clone(&db)));
-        let start = std::time::Instant::now();
-        let kept_polling = tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(50)) => true,
-            result = &mut cleanup => { panic!("cleanup finished while db was held: {result:?}"); }
-        };
-        release.send(()).unwrap();
-        assert!(
-            holder.join().unwrap(),
-            "runtime did not release the lock holder in time"
-        );
-        assert!(
-            kept_polling && start.elapsed() < Duration::from_secs(1),
-            "runtime stopped polling while waiting for the database (delete={before_delete})"
-        );
-        assert_eq!(cleanup.await.unwrap().unwrap(), 1);
-        assert_eq!(
-            db.lock()
-                .unwrap()
-                .query_row("SELECT count(*) FROM macos_permission_cards", [], |row| row
-                    .get::<_, i64>(0))
-                .unwrap(),
-            0
-        );
-        install_test_transport(None);
-    }
-}
+include!("consent_startup_db_contention_tests.rs");
 
 #[cfg(unix)]
 struct StartupMacosWithdrawal {

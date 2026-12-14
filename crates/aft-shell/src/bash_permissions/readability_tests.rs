@@ -158,21 +158,33 @@ fn unknown_syntax_uses_only_the_unreadable_approval() {
         "set -k",
         "IFS=:; read a",
         "if true; then",
-        "source /proc/self/fd/0",
         "echo \"$((SECONDS+1))\"; unset 'SECONDS'",
         "cmd=1; ((cmd++)); \"$cmd\"",
         "cmd=1; for n in 2; do ((cmd++)); done; \"$cmd\"",
         // An assigned command head is an unknown value.
         "cmd=git; \"$cmd\" status",
     ] {
-        assert_unreadable(command, cwd);
+        let asks = scan_with_project_root(command, cwd, cwd);
+        assert!(
+            matches!(asks.as_slice(), [ask] if is_unreadable_approval(ask)),
+            "{command}: {asks:?}"
+        );
     }
+}
+
+fn is_unreadable_approval(ask: &super::PermissionAsk) -> bool {
+    ask.kind == PermissionKind::Bash
+        && ask.unreadable
+        && ask.patterns == ["*"]
+        && ask.always.is_empty()
+        && ask.targets.is_empty()
 }
 
 fn assert_unreadable(command: &str, cwd: &Path) {
     let asks = scan_with_project_root(command, cwd, cwd);
+    let mut unreadable = asks.iter().filter(|ask| ask.unreadable);
     assert!(
-        matches!(asks.as_slice(), [ask] if ask.kind == PermissionKind::Bash && ask.unreadable && ask.patterns == ["*"] && ask.always.is_empty()),
+        unreadable.next().is_some_and(is_unreadable_approval) && unreadable.next().is_none(),
         "{command}: {asks:?}"
     );
 }

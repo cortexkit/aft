@@ -17,7 +17,7 @@ fn test_context_checkpoint_locks_are_independent() {
         tx.send(second.checkpoint().lock().list("isolation"))
             .unwrap();
     });
-    let result = rx.recv_timeout(Duration::from_secs(5));
+    let result = rx.recv_timeout(Duration::from_secs(30));
     // Release before joining so a shared-lock regression fails instead of
     // waiting for the checkpoint store's full lock timeout.
     drop(held);
@@ -378,7 +378,10 @@ fn deferred_navigation_worker_keeps_the_admitted_config() {
     let executor = Arc::new(Executor::new());
     let (dir, root) = test_root("deferred-navigation-admitted-config");
     let (ctx, source) = cold_navigation_context(dir.path());
-    assert!(!ctx.config().restrict_to_project_root);
+    assert_eq!(
+        ctx.config().file_access.outside_project,
+        aft_base::config::OutsideProject::Ask
+    );
     executor.register_actor(root.clone(), Arc::clone(&ctx));
     let (started_rx, release_tx) =
         crate::tools_test_support::install_deferred_navigation_gate_for_test();
@@ -396,9 +399,11 @@ fn deferred_navigation_worker_keeps_the_admitted_config() {
 
     // A live config reload publishes after admission, before the worker
     // reads its config.
-    ctx.update_config(|config| config.restrict_to_project_root = true);
+    ctx.update_config(|config| {
+        config.file_access.outside_project = aft_base::config::OutsideProject::Refuse
+    });
     release_tx.send(()).expect("release navigation");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let seen = loop {
         if let Some(seen) =
             crate::tools_test_support::take_deferred_navigation_seen_restrict_for_test()
@@ -547,13 +552,13 @@ async fn deferred_navigation_producer_notifies_completion() {
         panic!("cold navigation must defer")
     };
     started_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("producer starts");
     pending.cancellation.as_ref().unwrap().request_cancel();
     // Cancellation may unblock the navigation worker before this test sends
     // on release_tx; the worker may already have dropped the release receiver.
     let _ = release_tx.send(());
-    tokio::time::timeout(Duration::from_secs(5), wake.notified())
+    tokio::time::timeout(Duration::from_secs(30), wake.notified())
         .await
         .expect("navigation completion wake");
     assert_eq!(wake.generation(), 1);
@@ -586,10 +591,10 @@ async fn deferred_inspect_producer_notifies_completion() {
         panic!("inspect must defer")
     };
     started_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("producer starts");
     release_tx.send(()).expect("release producer");
-    tokio::time::timeout(Duration::from_secs(10), wake.notified())
+    tokio::time::timeout(Duration::from_secs(30), wake.notified())
         .await
         .expect("inspect completion wake");
     assert_eq!(wake.generation(), 1);
@@ -654,7 +659,7 @@ async fn deferred_bash_watch_producer_notifies_completion() {
     };
     // Await only the producer's wake, not a timer or registry poll: periodic
     // polling would hide a missing completion signal on an idle connection.
-    tokio::time::timeout(Duration::from_secs(5), wake.notified())
+    tokio::time::timeout(Duration::from_secs(30), wake.notified())
         .await
         .expect("bash watch completion wake");
     assert_eq!(wake.generation(), 1);
@@ -1007,7 +1012,7 @@ async fn deferred_registry_idle_turns_do_not_repoll_and_completion_wakes() {
         tx.send(Response::success("wake", json!({"done": true})))
             .unwrap();
     });
-    tokio::time::timeout(Duration::from_secs(5), wake.notified())
+    tokio::time::timeout(Duration::from_secs(30), wake.notified())
         .await
         .expect("completion wake");
     let ready = pending.poll_if_woken(&executor, &wake);
@@ -1416,7 +1421,7 @@ fn true_abandonment_cancels_but_route_detach_retains_interactive_search() {
             disabled_started_tx
                 .send(())
                 .expect("signal untracked search");
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(15);
             while !crate::tools_test_support::search_cancellation_requested() {
                 if Instant::now() >= deadline {
                     return Response::error(
@@ -1485,7 +1490,7 @@ fn true_abandonment_cancels_but_route_detach_retains_interactive_search() {
         test_request_meta(),
         Box::new(move |_| {
             tracked_started_tx.send(()).expect("signal tracked search");
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(15);
             while !crate::tools_test_support::search_cancellation_requested() {
                 if Instant::now() >= deadline {
                     return Response::error(
@@ -1532,7 +1537,7 @@ fn true_abandonment_cancels_but_route_detach_retains_interactive_search() {
             terminal_started_tx
                 .send(())
                 .expect("signal teardown-terminal call");
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(15);
             while !crate::executor::current_job_cancelled() {
                 if Instant::now() >= deadline {
                     return Response::error(

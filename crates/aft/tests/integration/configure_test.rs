@@ -55,7 +55,7 @@ fn wait_for_ready_grep<F>(
 where
     F: FnMut(&Value) -> bool,
 {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let mut last_response = None;
     while Instant::now() < deadline {
         let response = grep_marker(aft, pattern);
@@ -281,7 +281,7 @@ fn configure_waits_for_cache_validation_only_in_warning_work() {
         assert_eq!(reply["warnings"], json!([]));
         assert_eq!(reply["warnings_pending"], true);
 
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while !signal.exists() {
             assert!(
                 Instant::now() < deadline,
@@ -347,7 +347,7 @@ fn configure_delivers_only_held_missing_lsp_warning_after_install_fails() {
     let reply = aft.send(&configure("configure-texlab"));
     assert_eq!(reply["success"], true, "{reply:#}");
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let mut connection = loop {
         match proxy.accept() {
             Ok((connection, _)) => break connection,

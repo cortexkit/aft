@@ -178,11 +178,11 @@ describe.serial("OpenCode live config reload", () => {
     expect(resolveBashConfig(f.ctx.config).background).toBe(true);
   });
 
-  test("restrict_to_project_root follows a user file edit", async () => {
-    const f = await fixture('{ "restrict_to_project_root": false }');
-    writeFileSync(f.userPath, '{ "restrict_to_project_root": true }');
-    f.reload.reload();
-    expect(f.ctx.config.restrict_to_project_root).toBe(true);
+  test("file_access.outside_project follows a user file edit", async () => {
+    const f = await fixture('{ "file_access": { "outside_project": "ask" } }');
+    writeFileSync(f.userPath, '{ "file_access": { "outside_project": "refuse" } }');
+    expect(f.reload.reload()?.applied).toContain("file_access.outside_project");
+    expect(f.ctx.config.file_access?.outside_project).toBe("refuse");
   });
 
   test("an invalid edit keeps the last valid config and tells the user once", async () => {
@@ -200,22 +200,22 @@ describe.serial("OpenCode live config reload", () => {
   });
 
   test("one invalid value keeps the whole last valid config", async () => {
-    const f = await fixture('{ "restrict_to_project_root": true }');
+    const f = await fixture('{ "file_access": { "outside_project": "refuse" } }');
     writeFileSync(
       f.userPath,
-      '{ "restrict_to_project_root": "yes", "bash": { "watch_sync_max_ms": 1000 } }',
+      '{ "file_access": { "outside_project": "yes" }, "bash": { "watch_sync_max_ms": 1000 } }',
     );
     f.reload.reload();
-    expect(f.ctx.config.restrict_to_project_root).toBe(true);
+    expect(f.ctx.config.file_access?.outside_project).toBe("refuse");
     expect(resolveBashConfig(f.ctx.config).watch_sync_max_ms).toBe(120_000);
-    expect(f.notices[0]).toContain("invalid_security_config:restrict_to_project_root");
+    expect(f.notices[0]).toContain("invalid_security_config:file_access");
   });
 
   test("a deleted user file keeps a security setting", async () => {
-    const f = await fixture('{ "restrict_to_project_root": true }');
+    const f = await fixture('{ "file_access": { "outside_project": "refuse" } }');
     unlinkSync(f.userPath);
     f.reload.reload();
-    expect(f.ctx.config.restrict_to_project_root).toBe(true);
+    expect(f.ctx.config.file_access?.outside_project).toBe("refuse");
     expect(f.notices[0]).toContain("was deleted");
   });
 
@@ -266,9 +266,9 @@ describe.serial("OpenCode live config reload", () => {
   });
 
   test("the project tier still cannot loosen a user-only key", async () => {
-    const f = await fixture('{ "restrict_to_project_root": true }', "{}");
-    writeFileSync(f.projectPath, '{ "restrict_to_project_root": false }');
+    const f = await fixture('{ "file_access": { "outside_project": "refuse" } }', "{}");
+    writeFileSync(f.projectPath, '{ "file_access": { "outside_project": "allow" } }');
     f.reload.reload();
-    expect(f.ctx.config.restrict_to_project_root).toBe(true);
+    expect(f.ctx.config.file_access?.outside_project).toBe("refuse");
   });
 });

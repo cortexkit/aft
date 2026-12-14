@@ -239,7 +239,13 @@ async fn session_reads_outside_grants_and_asks_are_denied_on_the_outer_route() {
         super::super::super::authorization::set_test_manifest_for_test(Some(MANIFEST.to_vec()));
     for kind in ["head", "worker"] {
         for restrict in [false, true] {
-            let f = Fixture::with_config(kind, |config| config.restrict_to_project_root = restrict);
+            let f = Fixture::with_config(kind, |config| {
+                config.file_access.outside_project = if restrict {
+                    aft_base::config::OutsideProject::Refuse
+                } else {
+                    aft_base::config::OutsideProject::Ask
+                }
+            });
             access_grants::register(&f.policy, &f.ctx).unwrap();
             let outside = tempfile::tempdir().unwrap();
             let allowed = outside.path().join("allowed.txt");

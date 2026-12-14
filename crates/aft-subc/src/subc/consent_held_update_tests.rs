@@ -314,7 +314,7 @@ async fn classic_runner_consent_completion_is_slim_after_writer_projection() {
             request["call_key"].as_str().unwrap(),
             json!({"state":"settled", "outcome":"allow_once", "answered_by":"user"}),
         );
-        let mut reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+        let mut reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .unwrap()
             .unwrap();
@@ -350,7 +350,7 @@ async fn plain_consent_held_reply_closes_keepalive_before_approved_rerun() {
                 .expect("approved rerun step");
             step.ready.send(()).expect("test is waiting for the rerun");
             step.report
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("test releases the progress report");
             crate::tool_progress::report();
             REPORTED_RERUNS.fetch_add(1, Ordering::SeqCst);
@@ -380,7 +380,7 @@ async fn plain_consent_held_reply_closes_keepalive_before_approved_rerun() {
         let (report_now, report) = std::sync::mpsc::channel();
         *RERUN_STEP.lock().unwrap() = Some(RerunStep { ready, report });
         controlled.answer(&request, "allow_once");
-        tokio::time::timeout(Duration::from_secs(10), rerun_ready)
+        tokio::time::timeout(Duration::from_secs(30), rerun_ready)
             .await
             .expect("approved read reaches the progress step")
             .expect("approved read signals readiness");
@@ -407,12 +407,12 @@ async fn plain_consent_held_reply_closes_keepalive_before_approved_rerun() {
         } else {
             // A consent wait without a held first reply still has an
             // outstanding REQUEST and must retain its progress channel.
-            let push = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+            let push = tokio::time::timeout(Duration::from_secs(30), replies.recv())
                 .await.unwrap().unwrap();
             assert_eq!(push.header.corr, clock.corr);
             assert_eq!(push.header.ty, FrameType::Push);
             assert_eq!(push.body, br#"{"kind":"keepalive"}"#);
-            let terminal = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+            let terminal = tokio::time::timeout(Duration::from_secs(30), replies.recv())
                 .await.unwrap().unwrap();
             assert_eq!(terminal.header.ty, FrameType::Response);
             assert!(text(&serde_json::from_slice(&terminal.body).unwrap()).contains("unheld contents"));

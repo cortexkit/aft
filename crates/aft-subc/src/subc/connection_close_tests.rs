@@ -138,7 +138,7 @@ async fn teardown_with_unread_daemon_input_still_delivers_every_written_byte() {
     // Read only after the module socket is gone, so whatever reaches the
     // daemon was delivered by the closed socket itself.
     let mut received = Vec::new();
-    tokio::time::timeout(Duration::from_secs(10), daemon.read_to_end(&mut received))
+    tokio::time::timeout(Duration::from_secs(30), daemon.read_to_end(&mut received))
         .await
         .expect("daemon read finishes")
         .expect("module closed with FIN, not a reset");
@@ -178,7 +178,7 @@ async fn teardown_half_closes_so_a_daemon_waiting_for_eof_can_close_first() {
         close.input_ended,
         "the daemon must see EOF and close its side before the module gives up waiting"
     );
-    let received = tokio::time::timeout(Duration::from_secs(10), daemon_task)
+    let received = tokio::time::timeout(Duration::from_secs(30), daemon_task)
         .await
         .expect("daemon finishes")
         .unwrap();

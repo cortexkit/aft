@@ -116,6 +116,10 @@ fn reader_cmdlet_operands_ask_like_bash_cat() {
                 "cat ../outside/secret.txt",
             ),
             ("cat ../outside/secret.txt", "cat ../outside/secret.txt"),
+            (
+                "./cat.exe ../outside/secret.txt",
+                "cat ../outside/secret.txt",
+            ),
             ("type ../outside/secret.txt", "cat ../outside/secret.txt"),
             ("gc ../outside/secret.txt", "cat ../outside/secret.txt"),
             ("ls ../outside", "cat ../outside"),

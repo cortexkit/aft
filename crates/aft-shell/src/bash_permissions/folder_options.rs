@@ -19,7 +19,10 @@ use std::path::Path;
 use super::scan::PathArgTarget;
 use crate::bash_parse::decode_literal_word;
 
+mod awk;
+mod file_writes;
 mod outputs;
+mod writers;
 
 /// A folder named by an option, as the scan should check it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +35,11 @@ pub(super) enum FolderWord {
     Chain(Vec<String>),
     /// A value the scan can't separate from its option word.
     Unknown,
+    /// The program may interpret the operand in a way the scan cannot model.
+    Unreadable,
+    /// The folder holding the file a shell word names, which need not exist:
+    /// `split` writes files whose names start with that word.
+    Parent(String),
 }
 
 /// Where `folder` leads when the shell is in `cwd`. Each word of a chain
@@ -42,7 +50,8 @@ pub(super) fn target(folder: &FolderWord, cwd: Option<&Path>) -> PathArgTarget {
     let words = match folder {
         FolderWord::Raw(raw) => std::slice::from_ref(raw),
         FolderWord::Chain(words) => words.as_slice(),
-        FolderWord::Unknown => return PathArgTarget::RelativeToUnknown,
+        FolderWord::Unknown | FolderWord::Unreadable => return PathArgTarget::RelativeToUnknown,
+        FolderWord::Parent(raw) => return parent_target(raw, cwd),
     };
     let mut base = cwd.map(Path::to_path_buf);
     let mut target = PathArgTarget::None;
@@ -56,6 +65,26 @@ pub(super) fn target(folder: &FolderWord, cwd: Option<&Path>) -> PathArgTarget {
     target
 }
 
+/// Where the folder of the file the shell word `raw` names leads. The
+/// file's own name is dropped before the folder is followed, since a link
+/// by that name is not where the new files go.
+fn parent_target(raw: &str, cwd: Option<&Path>) -> PathArgTarget {
+    let text = match decode_literal_word(raw) {
+        Some(text) => text,
+        None => match super::scan::expanded_text(raw, cwd) {
+            // A pattern's matches may lie in any folder.
+            Ok(text) if text.contains(['*', '?', '[']) => return PathArgTarget::RelativeToUnknown,
+            Ok(text) => text,
+            Err(target) => return target,
+        },
+    };
+    let folder = match text.rfind('/') {
+        Some(slash) => &text[..=slash],
+        None => ".",
+    };
+    super::scan::literal_path_target(folder, cwd)
+}
+
 /// How a tool reads the options that name a folder it writes into.
 #[derive(Default)]
 struct Spec {
@@ -67,6 +96,9 @@ struct Spec {
     /// Short options whose value (attached, or the next word) is something
     /// else.
     values: &'static str,
+    /// Long options whose value (`--name=V` or the next word) is something
+    /// else, so the next word is not an operand.
+    long_values: &'static [&'static str],
     /// Short options with an optional value, which is attached.
     optional: &'static str,
     /// Short options bundle (`-xC DIR`), as getopt reads them.
@@ -156,8 +188,18 @@ fn spec(head: &str) -> Option<Spec> {
         },
         "pip" | "pip3" => Spec {
             short: "tdw",
-            long: &["target", "prefix", "root", "src", "dest", "wheel-dir"],
+            long: &[
+                "target",
+                "prefix",
+                "root",
+                "src",
+                "dest",
+                "wheel-dir",
+                "log",
+                "report",
+            ],
             values: "rcefi",
+            long_values: PIP_VALUES,
             bundles: true,
             abbreviate: true,
             ..Spec::default()
@@ -175,6 +217,11 @@ pub(super) fn write_folders(head: &str, words: &[&str]) -> Vec<FolderWord> {
         return git(words);
     }
     let mut out = outputs::output_paths(head, words);
+    out.extend(file_writes::written_paths(head, words));
+    out.extend(writers::written_paths(head, words));
+    if matches!(head, "pip" | "pip3") {
+        out.extend(pip_cache(words));
+    }
     let Some(spec) = spec(head) else {
         return out;
     };
@@ -213,6 +260,67 @@ pub(super) fn write_folders(head: &str, words: &[&str]) -> Vec<FolderWord> {
         }
     }
     out
+}
+
+const PIP_VALUES: &[&str] = &[
+    "log",
+    "report",
+    "target",
+    "prefix",
+    "root",
+    "src",
+    "dest",
+    "wheel-dir",
+    "proxy",
+    "timeout",
+    "retries",
+    "cert",
+    "client-cert",
+    "trusted-host",
+    "keyring-provider",
+    "python",
+    "index-url",
+    "extra-index-url",
+    "find-links",
+    "requirement",
+    "constraint",
+    "build-constraint",
+    "progress-bar",
+    "resume-retries",
+    "use-feature",
+    "use-deprecated",
+    "exists-action",
+    "cache-dir",
+];
+
+fn pip_cache(words: &[&str]) -> Vec<FolderWord> {
+    let spec = Spec {
+        long: &["cache-dir"],
+        long_values: PIP_VALUES,
+        values: "rifcetdw",
+        bundles: true,
+        abbreviate: true,
+        ..Spec::default()
+    };
+    let mut args = option_words(&spec, words)
+        .map(decode_literal_word)
+        .skip_while(|word| word.as_deref().is_some_and(|word| word.starts_with('-')));
+    let writes = match args.next() {
+        Some(None) => true, // An expansion can select a cache-writing command.
+        Some(Some(command)) if command == "cache" => {
+            matches!(
+                args.next().as_ref().map(Option::as_deref),
+                Some(None | Some("remove" | "purge"))
+            )
+        }
+        Some(Some(command)) => matches!(command.as_str(), "install" | "download" | "wheel"),
+        None => false,
+    };
+    if writes {
+        write_options(&spec, words)
+    } else {
+        Vec::new()
+    }
 }
 
 /// `tar xCf DIR a.tar`: the first word holds option letters without a
@@ -304,6 +412,14 @@ fn read_word(spec: &Spec, raw: &str) -> Found {
             None if !literal && spec.long.iter().any(|option| option.starts_with(long)) => {
                 Found::Attached(FolderWord::Unknown)
             }
+            None if literal
+                && spec.long_values.iter().any(|option| {
+                    *option == long
+                        || (spec.abbreviate && !long.is_empty() && option.starts_with(long))
+                }) =>
+            {
+                Found::SkipNext
+            }
             None => Found::Nothing,
         };
     }
@@ -341,6 +457,27 @@ fn read_word(spec: &Spec, raw: &str) -> Found {
     Found::Nothing
 }
 
+/// Words before `--`, without the separate values of options. A value that
+/// happens to look like a flag must not change the command's mode.
+fn option_words<'a, 'w: 'a>(
+    spec: &'a Spec,
+    words: &'a [&'w str],
+) -> impl Iterator<Item = &'w str> + 'a {
+    let mut words = words.iter().copied();
+    std::iter::from_fn(move || {
+        let word = words.next()?;
+        match read_word(spec, word) {
+            Found::End => return None,
+            Found::Next | Found::SkipNext => {
+                words.next();
+            }
+            Found::Attached(_) | Found::Nothing => {}
+        }
+        Some(word)
+    })
+    .fuse()
+}
+
 /// `value` read from the folder `base` when it is relative. Whether it is
 /// can be told only after bash expands it (`-C "$HOME"`), so the words stay
 /// separate and [`target`] reads them in turn.
@@ -351,12 +488,16 @@ fn join(base: Option<FolderWord>, value: FolderWord) -> FolderWord {
     let mut words = match base {
         FolderWord::Raw(raw) => vec![raw],
         FolderWord::Chain(words) => words,
-        FolderWord::Unknown => return FolderWord::Unknown,
+        FolderWord::Unknown | FolderWord::Unreadable | FolderWord::Parent(_) => {
+            return FolderWord::Unknown
+        }
     };
     match value {
         FolderWord::Raw(raw) => words.push(raw),
         FolderWord::Chain(more) => words.extend(more),
-        FolderWord::Unknown => return FolderWord::Unknown,
+        FolderWord::Unknown | FolderWord::Unreadable | FolderWord::Parent(_) => {
+            return FolderWord::Unknown
+        }
     }
     FolderWord::Chain(words)
 }
@@ -518,6 +659,9 @@ fn git(words: &[&str]) -> Vec<FolderWord> {
     let reads = git_reads(&subcommand, rest);
     if !reads {
         out.extend(folders);
+        if subcommand == "config" {
+            out.extend(write_options(&git_config_options(), rest));
+        }
     }
     // Relative folders are read from the `-C` folder, which is itself one
     // for a subcommand that may write.
@@ -539,21 +683,85 @@ fn git_reads(subcommand: &str, rest: &[&str]) -> bool {
     if GIT_READERS.contains(&subcommand) {
         return true;
     }
-    // A word with an expansion counts as an operand.
-    let words: Vec<String> = rest
-        .iter()
-        .map(|word| decode_literal_word(word).unwrap_or_else(|| "$".to_owned()))
-        .collect();
-    let has = |options: &[&str]| words.iter().any(|word| options.contains(&word.as_str()));
-    let operands = words.iter().filter(|word| !word.starts_with('-')).count();
     match subcommand {
-        "branch" | "tag" => has(&["-l", "--list"]) || operands == 0,
-        "remote" => {
-            operands == 0 || matches!(words.first().map(String::as_str), Some("show" | "get-url"))
+        "branch" | "tag" => {
+            let spec = if subcommand == "branch" {
+                Spec {
+                    values: "u",
+                    long_values: &["set-upstream-to", "format", "sort"],
+                    bundles: true,
+                    ..Spec::default()
+                }
+            } else {
+                Spec {
+                    values: "mFu",
+                    optional: "n",
+                    long_values: &[
+                        "message",
+                        "file",
+                        "local-user",
+                        "cleanup",
+                        "format",
+                        "sort",
+                        "trailer",
+                    ],
+                    bundles: true,
+                    ..Spec::default()
+                }
+            };
+            let flags = option_words(&spec, rest);
+            let lists = flags
+                .filter_map(decode_literal_word)
+                .any(|word| matches!(word.as_str(), "-l" | "--list"));
+            lists
+                || file_writes::operands(&spec, rest).is_empty()
+                    && !option_words(&spec, rest)
+                        .filter_map(decode_literal_word)
+                        .any(|word| {
+                            matches!(
+                                word.as_str(),
+                                "--edit-description"
+                                    | "--unset-upstream"
+                                    | "-u"
+                                    | "--set-upstream-to"
+                            ) || word.starts_with("--set-upstream-to=")
+                                || word.starts_with("-u")
+                        })
         }
-        "stash" | "worktree" => words.first().is_some_and(|word| word == "list"),
-        "config" => has(&["-l", "--list", "--get", "--get-all", "--get-regexp"]),
+        "remote" => {
+            rest.iter()
+                .all(|raw| decode_literal_word(raw).is_some_and(|word| word.starts_with('-')))
+                || matches!(
+                    rest.first()
+                        .and_then(|raw| decode_literal_word(raw))
+                        .as_deref(),
+                    Some("show" | "get-url")
+                )
+        }
+        "stash" | "worktree" => {
+            rest.first()
+                .and_then(|raw| decode_literal_word(raw))
+                .as_deref()
+                == Some("list")
+        }
+        "config" => option_words(&git_config_options(), rest)
+            .map_while(|raw| decode_literal_word(raw).filter(|word| word.starts_with('-')))
+            .any(|word| {
+                matches!(
+                    word.as_str(),
+                    "-l" | "--list" | "--get" | "--get-all" | "--get-regexp"
+                )
+            }),
         _ => false,
+    }
+}
+
+fn git_config_options() -> Spec {
+    Spec {
+        short: "f",
+        long: &["file"],
+        long_values: &["blob", "type", "default", "comment"],
+        ..Spec::default()
     }
 }
 
@@ -670,7 +878,8 @@ mod tests {
             .map(|folder| match folder {
                 FolderWord::Raw(raw) => raw,
                 FolderWord::Chain(words) => words.join(" | "),
-                FolderWord::Unknown => "?".to_owned(),
+                FolderWord::Unknown | FolderWord::Unreadable => "?".to_owned(),
+                FolderWord::Parent(raw) => format!("{raw}/.."),
             })
             .collect()
     }

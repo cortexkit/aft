@@ -14,19 +14,22 @@ const SCOPES: [&str; 3] = ["pairing-A", "pairing-B", "pairing-denied"];
 
 static READS: LazyLock<StdMutex<Vec<String>>> = LazyLock::new(StdMutex::default);
 
-struct Deny(Arc<AtomicU64>);
+struct ReadCards(Arc<AtomicU64>, &'static str);
 
-impl consent::ConsentTransport for Deny {
+impl consent::ConsentTransport for ReadCards {
     fn call(&self, call: consent::ConsentCall) -> consent::ConsentFuture {
         match call.method {
             "consent.request" => {
                 assert_eq!(call.params["operation"], "read");
-                self.0.fetch_add(1, Ordering::Relaxed);
-                Box::pin(async { Ok(json!({"elicitation_id":"acc_refused"})) })
+                let id = self.0.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async move { Ok(json!({"elicitation_id": format!("acc_read_{id}")})) })
             }
-            "consent.await" => Box::pin(async {
-                Ok(json!({"state":"settled", "answered_by":"user", "outcome":"deny"}))
-            }),
+            "consent.await" => {
+                let outcome = self.1;
+                Box::pin(async move {
+                    Ok(json!({"state":"settled", "answered_by":"user", "outcome":outcome}))
+                })
+            }
             _ => panic!("unexpected consent operation: {}", call.method),
         }
     }
@@ -143,7 +146,7 @@ async fn remote_wire_admission_audit_read_and_pairing_custody() {
     let transport = consent::TestTransportGuard::lock().await;
     let _env = crate::test_env::process_env_lock();
     let card_count = Arc::new(AtomicU64::new(0));
-    transport.install(Arc::new(Deny(card_count.clone())));
+    transport.install(Arc::new(ReadCards(card_count.clone(), "deny")));
     READS.lock().unwrap().clear();
     let storage = tempfile::tempdir().unwrap();
     let (_project, root) = test_root("remote-wire-on-b");
@@ -561,6 +564,122 @@ async fn remote_wire_admission_audit_read_and_pairing_custody() {
         assert_eq!(*READS.lock().unwrap(), expected);
         assert_eq!(card_count.load(Ordering::Relaxed), 1);
         daemon.signal(FrameType::Goodbye, 0, corr + 1).await;
+    };
+    let (end, ()) = tokio::join!(module, exercise);
+    end.unwrap();
+}
+
+#[tokio::test]
+async fn outside_project_does_not_change_remote_folder_consent() {
+    use aft_base::config::OutsideProject;
+
+    let transport = consent::TestTransportGuard::lock().await;
+    let _env = crate::test_env::process_env_lock();
+    let cards = Arc::new(AtomicU64::new(0));
+    transport.install(Arc::new(ReadCards(cards.clone(), "allow_once")));
+    let storage = tempfile::tempdir().unwrap();
+    let (_project, root) = test_root("remote-consent-outside-setting");
+    std::fs::write(
+        root.as_path().join("inside.txt"),
+        "registered folder contents",
+    )
+    .unwrap();
+    let outside = storage.path().join("outside.txt");
+    std::fs::write(&outside, "outside the bound folder").unwrap();
+    let app = crate::test_app();
+    app.open_db(&storage.path().join("aft.db")).unwrap();
+    let entries = registry(root.as_path());
+    let executor = Arc::new(Executor::new());
+    let (daemon, stream) = tokio::io::duplex(1024 * 1024);
+    let (read, write) = tokio::io::split(stream);
+    let connection = storage.path().join("connection.json");
+    let module = TEST_REGISTRY.scope(
+        Arc::new(move || entries.clone()),
+        run_module_loop(
+            read,
+            write,
+            &connection,
+            app,
+            executor.clone(),
+            tool_dispatch,
+            Some(bind_config_without_indexes(storage.path())),
+            false,
+            usize::MAX,
+            None,
+            storage.path(),
+            QuiescedLsp::ReapInBackground,
+            None,
+            None,
+            None,
+        ),
+    );
+    let exercise = async {
+        let mut peer = edit_lifetime::Peer::start(daemon).await;
+        let mut local = bind(90, "opencode", Value::Null, root.as_path(), "tool_provider");
+        local["principal"] = json!({"kind":"direct"});
+        reply(peer.call(0, 1, local).await);
+        reply(
+            peer.call(0, 2, remote_bind(3, SCOPES[2], &[HELD, RESULT, YIELD]))
+                .await,
+        );
+        let ctx = executor.actor_context(&root).unwrap();
+        let read = |path: &Path, corr| {
+            request(
+                "read",
+                "head",
+                json!({"path":path}),
+                &format!("read-{corr}"),
+                pin("read", CatalogPreset::Head, false, false, None),
+            )
+        };
+        for (index, setting) in [
+            OutsideProject::Allow,
+            OutsideProject::Ask,
+            OutsideProject::Refuse,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ctx.update_config(|config| config.file_access.outside_project = setting);
+            let count = index as u64;
+            let corr = 10 + count * 3;
+            refusal(
+                peer.call(3, corr, read(&outside, corr)).await,
+                "path_outside_root",
+            );
+            assert_eq!(
+                cards.load(Ordering::Relaxed),
+                count,
+                "preflight under {setting:?}"
+            );
+            let valid = reply(
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    peer.call(3, corr + 1, read(Path::new("inside.txt"), corr + 1)),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "folder call timed out under {setting:?}, {} card requests",
+                        cards.load(Ordering::Relaxed)
+                    )
+                }),
+            );
+            assert!(
+                text(&valid).contains("registered folder contents"),
+                "{setting:?}: {valid}"
+            );
+            refusal(
+                peer.call(3, corr + 2, read(&outside, corr + 2)).await,
+                "path_outside_root",
+            );
+            assert_eq!(
+                cards.load(Ordering::Relaxed),
+                count + 1,
+                "folder card under {setting:?}"
+            );
+        }
+        peer.signal(FrameType::Goodbye, 0, 20).await;
     };
     let (end, ()) = tokio::join!(module, exercise);
     end.unwrap();

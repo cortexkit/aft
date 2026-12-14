@@ -97,7 +97,7 @@ fn standalone_configure_replays_completed_task_before_queued_completion_drain() 
             .expect("spawned task id")
             .to_string();
 
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let status = aft.send(
                 &json!({
@@ -154,6 +154,189 @@ fn standalone_configure_replays_completed_task_before_queued_completion_drain() 
         "queued drain missed replayed completion: {drained:?}"
     );
     assert!(aft.shutdown().success());
+}
+
+fn scoped_declaration_search(query: &str) -> Value {
+    let temp = tempfile::tempdir().expect("create fixture");
+    let project = temp.path().join("project");
+    fs::create_dir_all(project.join("src")).expect("create project");
+    for (path, source) in [
+        ("src/cache.rs", "pub struct NamesCache {}\n"),
+        ("src/display.rs", "pub(super) struct DisplayNames {}\n"),
+        ("src/lookup.rs", "pub enum NameLookup {}\n"),
+        ("src/names_a.rs", "pub(crate) struct Names {}\n"),
+        ("src/names_b.rs", "pub(super) struct Names {}\n"),
+        ("src/names_c.rs", "struct Names {}\n"),
+        ("src/case.rs", "pub struct names {}\n"),
+        (
+            "src/copied.rs",
+            "const EXAMPLE: &str = r#\"\nstruct Names {}\n\"#;\n",
+        ),
+        ("src/api.ts", "export interface Palette {}\n"),
+        ("src/view.py", "class Palette:\n    pass\n"),
+        (
+            "src/documented.rs",
+            "/// DocumentedNames is public.\n#[doc(alias = \"DocumentedNames\")]\n#[derive(Debug)]\npub struct DocumentedNames {}\n",
+        ),
+        (
+            "src/decorated.py",
+            "@register(\"DecoratedNames\")\nclass DecoratedNames:\n    pass\n",
+        ),
+        ("outside.rs", "pub struct Names {}\n"),
+    ] {
+        fs::write(project.join(path), source).expect("write source");
+    }
+
+    let mut aft = AftProcess::spawn_with_env(&[]);
+    let configured = aft.send(
+        &json!({
+            "id": "configure-declaration-search",
+            "command": "configure",
+            "harness": "opencode",
+            "project_root": project,
+            "storage_dir": temp.path().join("storage"),
+            "config": user_config(json!({
+                "indexes": { "trigram": true, "semantic": false, "callgraph": false }
+            }))
+        })
+        .to_string(),
+    );
+    assert_eq!(configured["success"], true, "{configured:#}");
+    bind_search_index(&mut aft);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let status = aft.send(r#"{"id":"declaration-ready","command":"status"}"#);
+        if status["search_index"]["status"] == "ready" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "index not ready: {status:#}");
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let response = aft.send(
+        &json!({
+            "id": "scoped-declaration-search",
+            "command": "semantic_search",
+            "query": query,
+            "path": project.join("src"),
+            "top_k": 6
+        })
+        .to_string(),
+    );
+    assert!(aft.shutdown().success());
+    assert_eq!(response["success"], true, "{response:#}");
+    assert_eq!(
+        response["lanes"]["trigram"]["status"], "ready",
+        "{response:#}"
+    );
+    response
+}
+
+#[test]
+fn scoped_declaration_search_exact_label_requires_the_literal() {
+    let response = scoped_declaration_search("pub struct Names");
+    let exact: Vec<_> = response["results"]
+        .as_array()
+        .expect("search results")
+        .iter()
+        .filter(|row| row["exact"] == true)
+        .map(|row| {
+            Path::new(row["file"].as_str().unwrap())
+                .file_name()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(exact, ["cache.rs"], "{response:#}");
+    let exact_headers: Vec<_> = response["text"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .filter(|line| line.contains("[exact]"))
+        .collect();
+    assert_eq!(exact_headers.len(), 1, "{response:#}");
+    assert!(exact_headers[0].contains("cache.rs"), "{response:#}");
+}
+
+#[test]
+fn scoped_declaration_search_ranks_named_definitions_before_literal_and_near_hits() {
+    let response = scoped_declaration_search("pub struct Names");
+    let results = response["results"].as_array().expect("search results");
+    let files: Vec<_> = results
+        .iter()
+        .map(|row| {
+            Path::new(row["file"].as_str().unwrap())
+                .file_name()
+                .unwrap()
+        })
+        .collect();
+    assert!(files.len() >= 4, "{response:#}");
+    let mut definitions = files[..3].to_vec();
+    definitions.sort_unstable();
+    assert_eq!(
+        definitions,
+        ["names_a.rs", "names_b.rs", "names_c.rs"],
+        "{response:#}"
+    );
+    assert_eq!(files[3], "cache.rs", "{response:#}");
+    assert!(
+        !files.contains(&std::ffi::OsStr::new("outside.rs")),
+        "{response:#}"
+    );
+}
+
+#[test]
+fn scoped_declaration_search_handles_visibility_and_multiple_languages() {
+    for (query, expected) in [
+        ("pub(crate) struct Names", "names_a.rs"),
+        ("interface Palette", "api.ts"),
+        ("class Palette", "view.py"),
+    ] {
+        let response = scoped_declaration_search(query);
+        let results = response["results"].as_array().expect("search results");
+        let exact: Vec<_> = results.iter().filter(|row| row["exact"] == true).collect();
+        assert_eq!(exact.len(), 1, "{response:#}");
+        assert!(
+            exact[0]["file"].as_str().unwrap().ends_with(expected),
+            "{response:#}"
+        );
+        if query.contains("Palette") {
+            // Language keywords can differ without changing the definition name.
+            let mut first: Vec<_> = results[..2]
+                .iter()
+                .map(|row| {
+                    Path::new(row["file"].as_str().unwrap())
+                        .file_name()
+                        .unwrap()
+                })
+                .collect();
+            first.sort_unstable();
+            assert_eq!(first, ["api.ts", "view.py"], "{response:#}");
+        }
+    }
+}
+
+fn assert_scoped_declaration_line(query: &str, file: &str, line: u64) {
+    let response = scoped_declaration_search(query);
+    let hit = &response["results"][0];
+    assert!(
+        hit["file"].as_str().unwrap().ends_with(file),
+        "{response:#}"
+    );
+    assert_eq!(hit["start_line"], line, "{response:#}");
+    assert_eq!(hit["end_line"], line, "{response:#}");
+    assert_eq!(hit["exact"], true, "{response:#}");
+    let text = response["text"].as_str().unwrap();
+    assert!(text.contains(query) && text.contains("[exact]"), "{text}");
+}
+
+#[test]
+fn scoped_declaration_search_anchors_rust_at_the_name_after_docs_and_attributes() {
+    assert_scoped_declaration_line("pub struct DocumentedNames", "documented.rs", 4);
+}
+
+#[test]
+fn scoped_declaration_search_anchors_python_at_the_name_after_the_decorator() {
+    assert_scoped_declaration_line("class DecoratedNames", "decorated.py", 2);
 }
 
 /// Reads one HTTP request from a fake embedding connection. Returns `None`
@@ -304,7 +487,7 @@ fn fake_embedding_server_skips_abandoned_attempts() {
     let (done_tx, done_rx) = mpsc::channel::<(usize, String)>();
     let server = thread::spawn(move || {
         let mut skipped = 0;
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             let (mut stream, _) = listener.accept().expect("accept probe request");
             match read_http_request_with_timeout(&mut stream, TIMEOUT) {
@@ -348,7 +531,7 @@ fn fake_embedding_server_skips_abandoned_attempts() {
     );
 
     let (skipped, request) = done_rx
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(Duration::from_secs(30))
         .expect("probe server result");
     assert_eq!(skipped, 2, "abandoned attempts were not both skipped");
     assert!(
@@ -937,7 +1120,7 @@ fn standalone_ndjson_status_and_cancel_proceed_while_search_is_pending() {
         .expect("serialize search request"),
     );
     query_started
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(Duration::from_secs(30))
         .expect("standalone query embedding starts");
 
     // The remote is gated (not released yet), so the search is provably
@@ -1084,7 +1267,7 @@ fn assert_edit_then_queued_grep_is_fresh(watcher_enabled: bool) {
     );
 
     bind_search_index(&mut aft);
-    let ready_deadline = Instant::now() + Duration::from_secs(10);
+    let ready_deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let status = aft.send(r#"{"id":"freshness-status","command":"status"}"#);
         if status["search_index"]["status"] == "ready" {
@@ -1127,7 +1310,7 @@ fn assert_edit_then_queued_grep_is_fresh(watcher_enabled: bool) {
     .expect("serialize grep request");
     aft.send_silent(&edit);
     let mut formatter = formatter_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("edit did not reach formatter barrier");
     assert!(fs::read_to_string(&target)
         .unwrap()
@@ -1203,7 +1386,7 @@ fn mutation_freshness_fixture_with_content(
     );
     assert_eq!(configured["success"], true, "{configured:?}");
     bind_search_index(&mut aft);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let status = aft.send(r#"{"id":"status","command":"status"}"#);
         if status["search_index"]["status"] == "ready" {

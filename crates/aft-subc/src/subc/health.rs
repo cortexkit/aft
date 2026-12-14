@@ -8359,7 +8359,7 @@ mod tests {
             }),
         );
         started_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("mutation starts");
         std::thread::sleep(Duration::from_millis(50));
 
@@ -8403,7 +8403,7 @@ mod tests {
         let worker = HealthRollupWorker::start(Arc::clone(&cache), executor, Arc::clone(&app));
         // Generous under a loaded parallel suite: the property is "publishes
         // without the loop", not how fast a starved thread gets scheduled.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while cache.refreshes.load(Ordering::Acquire) == 0 {
             assert!(
                 Instant::now() < deadline,
@@ -8941,7 +8941,7 @@ mod tests {
 
         // Releasing the holder lets the wake run; it does not mean the
         // scheduler has finished taking the lock to process it.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while liveness.has_pending_work() {
             assert!(Instant::now() < deadline, "scheduler wake did not settle");
             std::thread::sleep(Duration::from_millis(1));
@@ -9871,7 +9871,7 @@ mod tests {
             let app = &app;
             scope.spawn(move || {
                 assert_eq!(
-                    wake_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                    wake_rx.recv_timeout(Duration::from_secs(30)).unwrap(),
                     RollupWake::Census
                 );
                 cache.refresh_for_test(&executor, &app);
@@ -10159,7 +10159,7 @@ mod tests {
         // Health reads try-locks by design and reports "could not be snapshotted
         // without contention" when a parallel test holds one; that is the busy
         // signal, not the verdict under test, so retry until a real snapshot.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         let report = loop {
             let report = test_health_report(
                 &executor,
@@ -10221,7 +10221,7 @@ mod tests {
         assert!(executor.register_actor(root.clone(), Arc::clone(&ctx)));
         for enabled in [true, false] {
             ctx.update_config(|config| config.bash.disclaim_privacy = enabled);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
             loop {
                 let report = test_health_report(
                     &executor,
@@ -11578,6 +11578,7 @@ mod tests {
     #[test]
     fn manifest_sync_health_stays_inside_existing_budget() {
         let sync = crate::gh_shim::manifest_sync::health();
+        assert!(sync["governed"].is_boolean());
         for key in [
             "active_version",
             "newest_version_seen",

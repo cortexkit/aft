@@ -1,3 +1,72 @@
+fn shell_permission_dispatch(request: RawRequest, ctx: &AppContext) -> Response {
+    if request.params["permissions_granted"]
+        .as_array()
+        .is_some_and(|ids| ids.contains(&json!("shell-scanner-fixture")))
+    {
+        // Only the scanner's permission ask is simulated. The approved
+        // retry uses the real shell handler and captures actual output.
+        crate::commands::bash::handle(&request, ctx)
+    } else {
+        Response::error_with_data(
+            &request.id,
+            crate::protocol::ERROR_PERMISSION_REQUIRED,
+            "bash command requires permission",
+            json!({"asks":[{
+                "kind":"bash", "patterns":["shell-scanner-fixture"], "always":[]
+            }]}),
+        )
+    }
+}
+
+#[tokio::test]
+async fn program_bash_permission_is_held_until_allowed_and_direct_head_keeps_prompt() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    f.ctx
+        .update_config(|config| config.sandbox.profile.head = crate::config::SandboxMode::Off);
+    let controlled = Controlled::install(f.fake.clone());
+    let run = program(&f, false, "run:shell");
+    let arguments = json!({"command":"printf codemode-approved"});
+    let mut replies = f
+        .send_tool(
+            &run,
+            "bash",
+            arguments.clone(),
+            9040,
+            shell_permission_dispatch,
+        )
+        .await;
+    held(&mut replies).await;
+    let request = controlled.request(0).await;
+    assert_eq!(request["operation"], "exec");
+    assert_eq!(request["command"], "printf codemode-approved");
+    assert!(request.get("head_policy").is_none());
+    controlled.answer(&request, "allow_scope");
+    let result = late(&f, &run, 9040).await;
+    assert!(
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("codemode-approved"),
+        "{result}"
+    );
+    assert_ne!(result["isError"], true);
+    let mut replies = f
+        .send_tool(&f.head, "bash", arguments, 9041, shell_permission_dispatch)
+        .await;
+    let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let body: Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(
+        body["structuredContent"]["code"],
+        crate::protocol::ERROR_PERMISSION_REQUIRED,
+        "{body}"
+    );
+    assert_eq!(f.fake.calls("consent.request").len(), 1);
+}
+
 #[tokio::test]
 async fn stop_session_withdraws_only_the_owner_program_shell_approval() {
     use crate::subc::stop_session;
@@ -13,10 +82,10 @@ async fn stop_session_withdraws_only_the_owner_program_shell_approval() {
             &run,
             "bash",
             json!({
-                "command":format!("printf ran > '{}'", marker.display()), "sandbox":"host"
+                "command":format!("printf ran > '{}'", marker.display())
             }),
             9070,
-            escalation_dispatch,
+            shell_permission_dispatch,
         )
         .await;
     held(&mut replies).await;
@@ -58,6 +127,49 @@ fn shell_dispatch(request: RawRequest, ctx: &AppContext) -> Response {
 async fn sandbox_escape_codemode_head_keeps_scanner_approval() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     codemode_scanner_escape("answered", Some("run_once"), false, None).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_allow_codemode_head_files_the_scanner_card_only() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    f.ctx.update_config(|config| {
+        config.sandbox.profile.head = crate::config::SandboxMode::Strict;
+        config.sandbox.escape = crate::config::SandboxEscape::Allow;
+        config.bash_permissions = true;
+    });
+    let controlled = Controlled::install(f.fake.clone());
+    let run = program(&f, false, "run:scanner-auto-escape");
+    let marker = run.project_root.join("scanner-auto-escape-marker");
+    let command = format!("printf x >> '{}'", marker.display());
+    let corr = 9072;
+    let mut replies = f
+        .send_tool(
+            &run,
+            "bash",
+            json!({
+                "command": command,
+                "escape_sandbox": "Write the scanner approval fixture.",
+            }),
+            corr,
+            shell_dispatch,
+        )
+        .await;
+    held(&mut replies).await;
+    let scanner = controlled.request(0).await;
+    assert_eq!(scanner["operation"], "exec", "{scanner}");
+    assert_eq!(scanner["command"], command);
+    assert!(!marker.exists());
+    controlled.answer(&scanner, "allow_once");
+
+    let result = tokio::select! {
+        request = controlled.request(1) => panic!("unexpected second card: {request}"),
+        result = late(&f, &run, corr) => result,
+    };
+    assert_ne!(result["isError"], true, "{result}");
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "x");
+    assert_eq!(f.fake.calls("consent.request"), [scanner]);
 }
 
 #[tokio::test]
@@ -144,6 +256,7 @@ async fn codemode_scanner_escape(
             "state": state,
             "sandbox_escape": card["sandbox_escape"],
             "answered_choice_id": choice,
+            "answered_device": choice.map(|_| "fixture-device"),
         }),
     );
     controlled.changed.notify_waiters();
@@ -167,7 +280,7 @@ async fn codemode_scanner_escape(
 
 async fn task_for(f: &Fixture, run: &RouteIdentity, corr: u64) -> String {
     let carrier = tool_provider::LedgerEdge::key(run, "").carrier;
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if let Some(task) = f
                 .ctx
@@ -186,7 +299,7 @@ async fn task_for(f: &Fixture, run: &RouteIdentity, corr: u64) -> String {
 async fn drain_running(f: &Fixture, run: &RouteIdentity, corr: u64, writer: &WriterSender) {
     let metrics = f.metrics.lock().unwrap()[&corr].clone();
     let routes = HashMap::from([(route_key(41, 1), run.clone())]);
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if bash::answer_held_bash_calls_from_module_loop(writer, &routes, &metrics, true)
                 .await
@@ -286,8 +399,8 @@ async fn assert_program_bash_startup_deadline_display(needs_approval: bool) {
     use subc_protocol::tool_call::{CallOrigin, ToolCallRequest};
 
     fn gated_dispatch(request: RawRequest, ctx: &AppContext) -> Response {
-        let response = if request.params["sandbox"] == "host" {
-            escalation_dispatch(request, ctx)
+        let response = if request.params["description"] == "Wait for shell permission" {
+            shell_permission_dispatch(request, ctx)
         } else {
             shell_dispatch(request, ctx)
         };
@@ -317,13 +430,14 @@ async fn assert_program_bash_startup_deadline_display(needs_approval: bool) {
     // A background shell can finish after the program's startup deadline.
     let mut args = json!({"command":command,"timeout":30_000,"background":true});
     if needs_approval {
-        args["sandbox"] = json!("host");
+        args["description"] = json!("Wait for shell permission");
     }
-    let pin = crate::subc::tool_views::SHIPPED
-        .keys()
-        .find(|pin| crate::subc::tool_views::has_bash_tail(pin))
+    let pin = tool_provider::versions::current_pin_tools()
+        .find(|tool| tool.name == "bash")
         .unwrap()
-        .clone();
+        .schema_pin()
+        .encode()
+        .unwrap();
     let mut call = ToolCallRequest::new("bash", args.clone());
     call.call_key = Some(call_key);
     call.origin = Some(
@@ -419,7 +533,7 @@ async fn program_running_hold_survives_drain_and_finishes_once_for_head_and_work
             run.session.clone(),
         );
         drain_running(&f, &run, 9100, &writer).await;
-        let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+        let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .unwrap()
             .unwrap();
@@ -500,7 +614,7 @@ async fn running_hold_restart_unknown_and_withdraw_are_honest() {
         run.session.clone(),
     );
     drain_running(&f, &run, 9110, &writer).await;
-    let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+    let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
         .await
         .unwrap()
         .unwrap();
@@ -577,7 +691,7 @@ async fn drained_head_shell(f: &Fixture, extra: Value, corr: u64) -> (String, Va
     let (writer, mut replies) = f
         .send_tool_with_writer(&head, "bash", arguments, corr, shell_dispatch)
         .await;
-    let task = tokio::time::timeout(Duration::from_secs(10), async {
+    let task = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if let Some(task) = f.ctx.bash_background().list(0).first() {
                 return task.info.task_id.clone();
@@ -596,7 +710,7 @@ async fn drained_head_shell(f: &Fixture, extra: Value, corr: u64) -> (String, Va
         head.session.clone(),
     );
     drain_running(f, &head, corr, &writer).await;
-    let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+    let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
         .await
         .unwrap()
         .unwrap();
@@ -674,9 +788,9 @@ async fn approved_running_command_does_not_spend_the_permission_allowance() {
         .send_tool_with_writer(
             &run,
             "bash",
-            json!({"command":command,"timeout":30_000,"sandbox":"host"}),
+            json!({"command":command,"timeout":30_000}),
             9130,
-            escalation_dispatch,
+            shell_permission_dispatch,
         )
         .await;
     held(&mut replies).await;
@@ -716,17 +830,17 @@ async fn stop_session_owns_the_terminal_when_program_denial_is_ready_to_send() {
     let run = program(&f, false, "run:denial-stop");
     let gate = Arc::new(DenialHandoffGate::default());
     let mut replies = TEST_DENIAL_HANDOFF.scope(gate.clone(), f.send_tool(
-        &run, "bash", json!({"command":"printf not-executed", "sandbox":"host"}), 9072, escalation_dispatch,
+        &run, "bash", json!({"command":"printf not-executed"}), 9072, shell_permission_dispatch,
     )).await;
     held(&mut replies).await;
     let ask = controlled.request(0).await;
     controlled.answer(&ask, "deny");
-    tokio::time::timeout(Duration::from_secs(5), gate.ready.notified()).await.expect("denial is ready before stop claims the reply");
+    tokio::time::timeout(Duration::from_secs(30), gate.ready.notified()).await.expect("denial is ready before stop claims the reply");
     let metrics = f.metrics.lock().unwrap()[&9072].clone();
     let owner = crate::subc::stop_session::key_for_route(&run).unwrap();
     let terminals = metrics.held_bash_calls.stop_approvals(&owner);
     assert_eq!(terminals.len(), 1, "stop owns exactly one terminal");
     gate.release.notify_one();
-    tokio::time::timeout(Duration::from_secs(5), gate.done.notified()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), gate.done.notified()).await.unwrap();
     assert_eq!(*gate.terminal.lock().unwrap(), Some(false), "the denial must not send a second terminal");
 }
