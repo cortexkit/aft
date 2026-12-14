@@ -1424,6 +1424,9 @@ struct OutlineFileEntry {
     data_doc: bool,
     #[serde(skip)]
     recovery: Option<OutlineRecovery>,
+    // A replan must not retry a failed parse or report the same skip again.
+    #[serde(skip)]
+    parse_failed: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2338,6 +2341,7 @@ fn outline_file_entry(path: &Path, display_root: &Path) -> Option<OutlineFileEnt
         absolute_path: path.to_path_buf(),
         data_doc: !hdl_candidate && is_data_doc_outline_file(path, detected_language),
         recovery: None,
+        parse_failed: false,
     })
 }
 
@@ -2485,7 +2489,7 @@ fn populate_rendered_file_symbols(
         };
         let entry = &mut file_entries[file_id];
         let path = &entry.absolute_path;
-        if entry.symbols.is_some() || downloaded_language(path).is_some() {
+        if entry.symbols.is_some() || entry.parse_failed || downloaded_language(path).is_some() {
             continue;
         }
         if entry.language == "binary" || detect_language(path).is_none() {
@@ -2521,6 +2525,7 @@ fn populate_rendered_file_symbols(
                 );
             }
             Err(error) if outline_error_reason(&error) == "parse_error" => {
+                entry.parse_failed = true;
                 skipped_files.push(SkippedFile::new(&entry.path, "parse_error"));
             }
             Err(_) => entry.symbols = Some(0),
@@ -5998,6 +6003,7 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
                 absolute_path: PathBuf::new(),
                 data_doc: false,
                 recovery: None,
+                parse_failed: false,
             })
             .collect::<Vec<_>>();
         let mut nodes = vec![OutlineDirectoryNode {
@@ -6067,6 +6073,7 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
                 absolute_path: path.clone(),
                 data_doc: false,
                 recovery: None,
+                parse_failed: false,
             })
             .collect::<Vec<_>>();
         let rows = (0..entries.len())
@@ -8854,6 +8861,7 @@ impl<T> Boxed for GenericBox<T> { pub fn boxed(&self) {} }
             absolute_path: PathBuf::from(path),
             data_doc,
             recovery: None,
+            parse_failed: false,
         }
     }
 
