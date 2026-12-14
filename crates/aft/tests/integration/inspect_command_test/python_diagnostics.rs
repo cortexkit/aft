@@ -127,16 +127,43 @@ fn whole_file_patch(scope: &str, before: &str, after: &str) -> String {
 /// with its stored internal-error record. One restart of the server clears it.
 #[test]
 fn scoped_pyright_crash_after_reopen_is_cleared_by_one_restart() {
+    check_reopen_crash_restart(None, false);
+}
+
+/// With every language-server slot taken, the replaced process holds its slot
+/// until it has shut down; the replacement still starts once it is released.
+#[test]
+fn pyright_crash_restart_waits_for_the_replaced_servers_slot() {
+    check_reopen_crash_restart(Some(1), false);
+}
+
+/// Restarting the server for one file clears every report that server
+/// stored. Another file of the same request, answered before the restart,
+/// keeps its answer.
+#[test]
+fn pyright_crash_restart_keeps_other_files_answers_in_the_same_request() {
+    check_reopen_crash_restart(None, true);
+}
+
+fn check_reopen_crash_restart(max_servers: Option<usize>, with_other_file: bool) {
     let (_temp, root) = fixture_project();
     let logs = tempfile::tempdir().unwrap();
     let starts = logs.path().join("python-starts.log");
     write_file(&root, "pyproject.toml", "[project]\nname = 'fixture'\n");
     write_file(&root, ".gitignore", "/.cortexkit/\n");
     let scope = ".cortexkit/designs/before_sessions.py";
+    let other = ".cortexkit/designs/after_sessions.py";
     let broken = "match = None\nvalue = match.group(1)  # BROKEN\n";
     let fixed = "match = None\nvalue = match and match.group(1)\n";
     write_file(&root, scope, broken);
+    write_file(&root, other, "other = 1  # BROKEN\n");
     let ctx = configured_context_with_diagnostics_timeout(&root, 10_000);
+    if let Some(max_servers) = max_servers {
+        ctx.update_config(|config| {
+            config.lsp_max_servers = max_servers;
+            config.lsp_user_max_servers = Some(max_servers);
+        });
+    }
     {
         let mut lsp = ctx.lsp();
         lsp.override_binary(ServerKind::Python, fake_server_path());
@@ -160,11 +187,37 @@ fn scoped_pyright_crash_after_reopen_is_cleared_by_one_restart() {
     );
 
     super::python_content::patch_python(&ctx, whole_file_patch(scope, broken, fixed));
-    let after = scoped_diagnostics_inspect(&ctx, "pyright-reopen-after", scope);
+    // The other file was never opened in the old server, so that server
+    // answers it normally before the crashed file restarts it.
+    let after = if with_other_file {
+        inspect_tool_call(
+            &ctx,
+            json!({
+                "id": "pyright-reopen-after-two-files", "command": "inspect",
+                "scope": [scope, other], "sections": "diagnostics", "topK": 20,
+            }),
+        )
+    } else {
+        scoped_diagnostics_inspect(&ctx, "pyright-reopen-after", scope)
+    };
+    let errors = u64::from(with_other_file);
     assert_eq!(after["inspect_terminal"], "fresh", "{after:#}");
     assert_eq!(after["complete"], true, "{after:#}");
-    assert_eq!(after["summary"]["diagnostics"]["errors"], 0, "{after:#}");
+    assert_eq!(
+        after["summary"]["diagnostics"]["errors"], errors,
+        "{after:#}"
+    );
     assert!(uncovered_files(&after).is_empty(), "{after:#}");
+    assert!(
+        diagnostic_messages_for(&after, scope).is_empty(),
+        "{after:#}"
+    );
+    if with_other_file {
+        assert!(
+            !diagnostic_messages_for(&after, other).is_empty(),
+            "{after:#}"
+        );
+    }
     assert_eq!(log_lines(&starts), 2, "exactly one restart");
 }
 
