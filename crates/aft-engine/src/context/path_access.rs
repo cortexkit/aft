@@ -819,6 +819,37 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn shell_escape_target_check_refuses_recursive_copy_of_protected_descendants() {
+        use crate::bash_permissions::scan::{capture_omitted_targets, scan_with_project_root};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("project");
+        let private = root.join("private");
+        let public = root.join("public");
+        std::fs::create_dir_all(&private).unwrap();
+        std::fs::create_dir_all(&public).unwrap();
+        let blocked = private.join("denied.txt");
+        std::fs::File::create(&blocked).unwrap();
+        let ctx = super::super::AppContext::new(
+            Box::new(crate::language::StubProvider),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                storage_dir: Some(dir.path().join("storage")),
+                ..Default::default()
+            },
+        );
+        ctx.update_config(|cfg| cfg.sandbox.read_deny.push(blocked));
+
+        let command = format!("cp -r '{}' '{}'", private.display(), public.display());
+        let (asks, omitted) =
+            capture_omitted_targets(|| scan_with_project_root(&command, &root, &root));
+        let denied = ctx
+            .check_shell_escape_targets("escape", &asks, &omitted)
+            .expect_err("the recursive source contains a protected descendant");
+        assert_eq!(denied.data["code"], "path_access_denied");
+    }
+
+    #[test]
     fn ordinary_paths_keep_working_through_a_linked_project_parent() {
         let dir = tempfile::tempdir().unwrap();
         let parent = dir.path().canonicalize().unwrap();
