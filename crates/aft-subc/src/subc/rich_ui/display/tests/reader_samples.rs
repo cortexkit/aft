@@ -125,6 +125,7 @@ fn validate_frame(case: &str, bytes: &[u8]) -> DisplayWrite {
         DisplayKind::Record => validate_record(&write.body, &manifest.record_schema),
         DisplayKind::Completion => validate_completion(&write.body, &manifest.record_schema),
         DisplayKind::Detail => validate_detail(&write.body),
+        other => panic!("{case}: unsupported display write kind {other:?}"),
     };
     if let Err(error) = result {
         panic!(
