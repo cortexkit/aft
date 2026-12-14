@@ -1,0 +1,17 @@
+{
+  "tool_name": "inspect",
+  "native_response_json": {
+    "id": "1",
+    "success": true,
+    "complete": false,
+    "inspect_terminal": "partial",
+    "text": "PARTIAL: Duplicates: not checked for this scope; run aft_inspect without scope.\n\nscope: 1 root, 1 file\n\nNot checked:\n- Duplicates: not checked for this scope; run aft_inspect without scope."
+  },
+  "ctx": {
+    "agent_args": {
+      "scope": "src",
+      "sections": "duplicates"
+    },
+    "project_root": "<PROJECT_ROOT>"
+  }
+}

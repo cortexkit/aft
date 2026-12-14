@@ -1,0 +1,19 @@
+{
+  "tool_name": "inspect",
+  "native_response_json": {
+    "id": "1",
+    "success": true,
+    "complete": true,
+    "inspect_terminal": "fresh",
+    "text": "FRESH\n\nImport cycles: 0 (JavaScript and TypeScript only)\nUnused exports: 0 (JavaScript and TypeScript only)"
+  },
+  "ctx": {
+    "agent_args": {
+      "sections": [
+        "cycles",
+        "unused_exports"
+      ]
+    },
+    "project_root": "<PROJECT_ROOT>"
+  }
+}

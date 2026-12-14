@@ -889,34 +889,7 @@ fn handle_inspect_payload(
         }
     }
 
-    if let Some(JobOutcome::Fresh { payload }) = outcomes.get_mut(&InspectCategory::DeadCode) {
-        if payload["status"] != "pending" && payload["off"] != true {
-            let files = observed_stats
-                .map(|stats| {
-                    stats
-                        .0
-                        .iter()
-                        .map(|(path, _, _)| path.clone())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_else(|| {
-                    crate::callgraph::walk_project_files(
-                        &snapshot.project_root,
-                        if crate::data_layer::read_fence::active() {
-                            crate::project_walk::IgnoreFileAccess::Fenced
-                        } else {
-                            crate::project_walk::IgnoreFileAccess::Allowed
-                        },
-                    )
-                    .collect()
-                });
-            let files = files
-                .into_iter()
-                .filter(|file| scope.contains(file))
-                .collect::<Vec<_>>();
-            crate::inspect::job::attach_dead_code_language_coverage(payload, &files);
-        }
-    }
+    attach_project_language_coverage(&mut outcomes, &snapshot, &scope, observed_stats);
     // Dead code and unused exports read the dead-code graph, which this
     // request built or reused. It is released once no request has read it
     // for a while.
@@ -936,9 +909,8 @@ fn handle_inspect_payload(
         refresh_status_bar_counts(ctx, &outcomes);
     }
 
-    // A cache-only scoped request deliberately skips missing or unverified
-    // Tier-2 results. A view scan that actually ran, or an incomplete result
-    // served from cache, still contributes real gaps to request completion.
+    // Preserve the distinction between a skipped project check and a cached
+    // result that has its own gaps. A skipped check is a gap only if requested.
     if scope_was_provided {
         for (category, outcome) in &mut outcomes {
             if category.is_tier2() && !matches!(outcome, JobOutcome::Fresh { .. }) {
@@ -955,11 +927,7 @@ fn handle_inspect_payload(
                     "tier2_unavailable",
                     reason,
                 );
-                // Enabling checkout views requests real scoped Tier-2 analysis.
-                // A missing or stale view is a gap, not an intentional skip.
-                {
-                    payload["not_computed"] = Value::Bool(true);
-                }
+                payload["not_computed"] = Value::Bool(true);
                 *outcome = JobOutcome::Fresh { payload };
             }
         }
@@ -1031,6 +999,63 @@ fn handle_inspect_payload(
     };
     entry::append_inspect_notes(&mut payload, ctx, &runtime_notes);
     Response::success(&req.id, payload)
+}
+
+fn attach_project_language_coverage(
+    outcomes: &mut BTreeMap<InspectCategory, JobOutcome>,
+    snapshot: &InspectSnapshot,
+    scope: &JobScope,
+    observed_stats: Option<&InspectRootStatSnapshot>,
+) {
+    use crate::inspect::job::{
+        attach_dead_code_language_coverage, is_non_js_ts_project_analysis_file,
+    };
+
+    let has_result = |category| {
+        matches!(outcomes.get(&category), Some(JobOutcome::Fresh { payload })
+            if payload["status"] != "pending" && payload["off"] != true)
+    };
+    let dead_code = has_result(InspectCategory::DeadCode);
+    let js_ts_checks = [InspectCategory::Cycles, InspectCategory::UnusedExports];
+    if !dead_code && !js_ts_checks.into_iter().any(has_result) {
+        return;
+    }
+    // Use the scanner's source census, not manifests or files visited only by
+    // the diagnostics walk. The graph results themselves are filtered to scope.
+    let files = if let Some(stats) = observed_stats {
+        stats
+            .0
+            .iter()
+            .map(|(path, _, _)| path.clone())
+            .filter(|path| scope.contains(path))
+            .collect::<Vec<_>>()
+    } else {
+        crate::callgraph::walk_project_files(
+            &snapshot.project_root,
+            if crate::data_layer::read_fence::active() {
+                crate::project_walk::IgnoreFileAccess::Fenced
+            } else {
+                crate::project_walk::IgnoreFileAccess::Allowed
+            },
+        )
+        .filter(|file| scope.contains(file))
+        .collect()
+    };
+    if dead_code {
+        if let Some(JobOutcome::Fresh { payload }) = outcomes.get_mut(&InspectCategory::DeadCode) {
+            attach_dead_code_language_coverage(payload, &files);
+        }
+    }
+    if files
+        .iter()
+        .any(|file| is_non_js_ts_project_analysis_file(file))
+    {
+        for category in js_ts_checks {
+            if let Some(JobOutcome::Fresh { payload }) = outcomes.get_mut(&category) {
+                payload["includes_other_source_languages"] = Value::Bool(true);
+            }
+        }
+    }
 }
 
 fn scoped_in_root_file_count(
@@ -2173,9 +2198,6 @@ pub(crate) fn attach_tool_call_watcher_gap(
 }
 
 fn category_is_incomplete(value: &Value) -> bool {
-    if value.get("not_computed").and_then(Value::as_bool) == Some(true) {
-        return false;
-    }
     value.get("complete").and_then(Value::as_bool) == Some(false)
         || value.get("unavailable").and_then(Value::as_bool) == Some(true)
         || value.get("callgraph_available").and_then(Value::as_bool) == Some(false)
@@ -2227,8 +2249,13 @@ fn incomplete_summary_parts(
     sections: &Sections,
 ) -> Vec<InspectIncompleteReason> {
     let mut groups = Vec::<(String, Vec<String>, bool)>::new();
+    let mut scoped_skips = Vec::new();
     for (category, value) in summary {
         if category == "diagnostics" || !category_is_incomplete(value) {
+            continue;
+        }
+        if value["not_computed"] == true {
+            scoped_skips.push(text_gaps::label(category));
             continue;
         }
         let label = category.replace('_', " ");
@@ -2284,6 +2311,14 @@ fn incomplete_summary_parts(
             retryable: true,
         })
         .collect::<Vec<_>>();
+    if !scoped_skips.is_empty() {
+        parts.push(InspectIncompleteReason {
+            requested: true,
+            diagnostic: false,
+            text: text_gaps::scoped_skip_line(&scoped_skips),
+            retryable: false,
+        });
+    }
     parts.sort_by_key(|part| part.text.len());
     if let Some(causes) = summary
         .get("diagnostics")
@@ -3060,10 +3095,21 @@ fn build_inspect_payload_with_offset(
             continue;
         }
         if payload.get("not_computed").and_then(Value::as_bool) == Some(true) {
+            let requested = sections.includes(*category);
             let mut category_summary = serde_json::json!({
-                "not_computed": true, "complete": true,
+                "not_computed": true, "complete": !requested,
                 "reason": "not computed for scoped inspects; run aft_inspect without scope"
             });
+            if requested {
+                let gap = serde_json::json!({
+                    "kind": "tier2_unavailable", "reason": category_summary["reason"],
+                });
+                category_summary["gaps"] = serde_json::json!([gap]);
+                let mut gap = gap;
+                gap["categories"] = serde_json::json!([category.as_str()]);
+                gaps.push(gap);
+                details.insert(category.as_str().to_string(), Value::Null);
+            }
             for key in ["building", "last_complete"] {
                 if let Some(value) = payload.get(key) {
                     category_summary[key] = value.clone();
@@ -3075,9 +3121,6 @@ fn build_inspect_payload_with_offset(
                 category_summary["background_reason"] = payload["gaps"][0]["reason"].clone();
             }
             summary.insert(category.as_str().to_string(), category_summary);
-            if sections.includes(*category) {
-                details.insert(category.as_str().to_string(), Value::Null);
-            }
             continue;
         }
         if payload.get("unavailable").and_then(Value::as_bool) == Some(true) {
@@ -3591,18 +3634,19 @@ fn render_cycles_category(
         return;
     }
     let count = section.get("count").and_then(Value::as_u64).unwrap_or(0);
+    let coverage = js_ts_coverage_suffix(section);
     if count == 0 {
-        lines.push("Import cycles: 0".to_string());
+        lines.push(format!("Import cycles: 0{coverage}"));
         return;
     }
     let largest = section.get("largest").and_then(Value::as_u64).unwrap_or(0);
     let cycle_word = if count == 1 { "cycle" } else { "cycles" };
     let file_word = if largest == 1 { "file" } else { "files" };
     if section["scope_relation"] == "touches" {
-        lines.push(format!("Import cycles: {count} {cycle_word} touch the scope (largest: {largest} scoped {file_word})"));
+        lines.push(format!("Import cycles: {count} {cycle_word} touch the scope (largest: {largest} scoped {file_word}){coverage}"));
     } else {
         lines.push(format!(
-            "Import cycles: {count} import {cycle_word} (largest: {largest} {file_word})"
+            "Import cycles: {count} import {cycle_word} (largest: {largest} {file_word}){coverage}"
         ));
     }
     let Some(items) = details.get("cycles").and_then(Value::as_array) else {
@@ -3660,6 +3704,14 @@ fn render_cycle_import(import: &Value) -> String {
     }
 }
 
+fn js_ts_coverage_suffix(section: &Value) -> &'static str {
+    if section["includes_other_source_languages"] == true {
+        " (JavaScript and TypeScript only)"
+    } else {
+        ""
+    }
+}
+
 /// Pick the fuller drill-down list when present (sections requested), else the
 /// summary's ranked `top` preview.
 fn category_items<'a>(
@@ -3697,11 +3749,13 @@ fn render_symbol_category(
     let suffix = dead_code_language_suffix(section);
     let generated_suffix = generated_count_suffix(section);
     let excluded = excluded_test_clause(section);
+    let coverage = js_ts_coverage_suffix(section);
     if count == 0 {
-        lines.push(format!("{label}: 0{generated_suffix}{excluded}"));
+        lines.push(format!("{label}: 0{generated_suffix}{excluded}{coverage}"));
     } else {
+        let tail = if coverage.is_empty() { ":" } else { coverage };
         lines.push(format!(
-            "{label}: {count}{suffix}{generated_suffix}{excluded}:"
+            "{label}: {count}{suffix}{generated_suffix}{excluded}{tail}"
         ));
         if let Some(items) = category_items(summary, details, key) {
             for item in items.iter().filter(|item| !item_is_generated(item)) {
@@ -4322,6 +4376,13 @@ fn computed_summary_for(category: InspectCategory, payload: &Value) -> Value {
         if let Some(relation) = payload.get("scope_relation") {
             summary["scope_relation"] = relation.clone();
         }
+    }
+    if matches!(
+        category,
+        InspectCategory::Cycles | InspectCategory::UnusedExports
+    ) && payload["includes_other_source_languages"] == true
+    {
+        summary["includes_other_source_languages"] = Value::Bool(true);
     }
     // Findings withheld from `count` because they live in test files or
     // fixtures; carried through so a reader can see what was left out.
@@ -5899,7 +5960,7 @@ mod fresh_payload_tests {
     }
 
     #[test]
-    fn header_scoped_policy_skips_are_complete_and_disclosed_once() {
+    fn header_scoped_policy_skips_are_partial_when_requested() {
         let mut payloads = fresh_payloads_for_all_categories();
         for category in InspectCategory::active()
             .iter()
@@ -5911,16 +5972,25 @@ mod fresh_payload_tests {
             }));
         }
         let response = header_response(&payloads, &Sections::all());
-        assert_header(&response, "FRESH", true);
-        assert!(response.data.get("gaps").is_none(), "{}", response.data);
-        let text = response.data["text"].as_str().unwrap();
         let notice = "Dead code, Unused exports, Duplicates, Import cycles and Complexity: not checked for this scope; run aft_inspect without scope.";
-        assert_eq!(text.matches(notice).count(), 1, "{text}");
+        assert_header(&response, &format!("PARTIAL: {notice}"), false);
+        assert_eq!(response.data["gaps"].as_array().unwrap().len(), 5);
+        let text = response.data["text"].as_str().unwrap();
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.strip_prefix("- ") == Some(notice))
+                .count(),
+            1,
+            "{text}"
+        );
         assert!(
             !text.contains("Dead code: 0") && !text.contains("Duplicates: 0"),
             "{text}"
         );
-        assert_eq!(response.data["summary"]["dead_code"]["complete"], true);
+        assert_eq!(response.data["summary"]["dead_code"]["complete"], false);
+        let summary = header_response(&payloads, &Sections::summary_only());
+        assert_header(&summary, "FRESH", true);
+        assert!(summary.data.get("gaps").is_none(), "{}", summary.data);
     }
 
     #[test]

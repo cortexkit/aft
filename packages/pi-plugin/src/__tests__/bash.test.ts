@@ -25,7 +25,6 @@ import {
 import { validateToolArguments } from "@earendil-works/pi-ai/utils/validation";
 import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import { Container, Text } from "@earendil-works/pi-tui";
-import { SHELL_REFUSAL_UNKNOWN } from "../../../aft-bridge/src/__tests__/fixtures/bash-permission-refusals.js";
 import {
   __resetBgNotificationStateForTests,
   appendToolResultBgCompletions,
@@ -272,11 +271,7 @@ describe("bash tool adapter", () => {
       description:
         "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
     });
-    if (process.platform === "win32") {
-      expect(properties?.sandbox).toBeUndefined();
-    } else {
-      expect(properties?.sandbox).toMatchObject({ const: "host" });
-    }
+    expect(properties?.sandbox).toBeUndefined();
   });
 
   test("pty param mentions the worker refusal only when subagent_background is off", () => {
@@ -774,7 +769,7 @@ describe("bash tool adapter", () => {
     const properties = (tool: MockToolDef) =>
       (tool.parameters as { properties: Record<string, unknown> }).properties;
     const escapeArgs = { command: "pwd", escape_sandbox: "Use the saved login once" };
-    const extCtx = { cwd: projectRoot, hasUI: false };
+    const extCtx = { cwd: projectRoot, hasUI: true };
 
     if (process.platform === "win32") {
       expect(properties(bash).escape_sandbox).toBeUndefined();
@@ -794,9 +789,19 @@ describe("bash tool adapter", () => {
       powershell.execute("powershell", escapeArgs, undefined, undefined, extCtx),
     ).rejects.toThrow("Sandbox escape is unavailable; the command did not run.");
 
+    await expect(
+      bash.execute("worker", escapeArgs, undefined, undefined, { ...extCtx, hasUI: false }),
+    ).rejects.toThrow(
+      "Sandbox escape needs the person's approval, but this session can't show an approval card. The command did not run.",
+    );
+    const originallyOffered = properties(bash).escape_sandbox;
     ctx.config = { ...ctx.config, sandbox: { profile: { head: "off" } } };
     expect(properties(bash).sandbox).toBeUndefined();
-    expect(properties(bash).escape_sandbox).toBeUndefined();
+    expect(properties(bash).escape_sandbox).toEqual(originallyOffered);
+    registerBashTool(api, ctx);
+    expect(properties(tools.get("bash")!).escape_sandbox).toEqual(originallyOffered);
+    registerBashTool(api, { ...ctx });
+    expect(properties(tools.get("bash")!).escape_sandbox).toBeUndefined();
     await expect(bash.execute("off", escapeArgs, undefined, undefined, extCtx)).rejects.toThrow(
       "Sandbox escape is unavailable; the command did not run.",
     );
@@ -831,7 +836,7 @@ describe("bash tool adapter", () => {
       await expect(
         bash.execute("standalone", validated, undefined, undefined, {
           cwd: projectRoot,
-          hasUI: false,
+          hasUI: true,
         }),
       ).rejects.toThrow("Sandbox escape is unavailable; the command did not run.");
       expect(calls).toHaveLength(0);
@@ -1990,205 +1995,6 @@ describe("bash tool adapter", () => {
 
     expect(result.details.bg_completions).toBeUndefined();
     expect(result.content[0].text).toBe("Main output");
-  });
-
-  test("host escalation prompt shows exact payload and retry carries opaque grant", async () => {
-    const tools = new Map<string, MockToolDef>();
-    const api = makeMockApi(tools);
-    const calls: Array<Record<string, unknown>> = [];
-    const command = "printf 'exact  value'\nprintf done";
-    const cwd = "/tmp/exact cwd";
-    const bridge = {
-      send: async (_name: string, params: Record<string, unknown>) => {
-        calls.push(params);
-        if (calls.length === 1) {
-          return {
-            success: false,
-            code: "permission_required",
-            message: "approval required",
-            asks: [
-              {
-                kind: "escalation",
-                command,
-                cwd,
-                grant_id: "esc_server_minted",
-              },
-            ],
-          };
-        }
-        return { success: true, output: "approved", exit_code: 0 };
-      },
-    } as unknown as BinaryBridge;
-    const confirmations: Array<{ title: string; message: string }> = [];
-    const extCtx: MockExtensionContext = {
-      cwd: projectRoot,
-      hasUI: true,
-      ui: {
-        confirm: async (title, message) => {
-          confirmations.push({ title, message });
-          return true;
-        },
-      },
-    };
-
-    registerBashTool(api, makeMockContext(bridge));
-    const bashTool = tools.get("bash")!;
-    await bashTool.execute(
-      "host-call",
-      { command, workdir: cwd, sandbox: "host" },
-      undefined,
-      undefined,
-      extCtx,
-    );
-
-    expect(confirmations).toEqual([
-      {
-        title: "Run command unsandboxed on host?",
-        message: `This command will run UNSANDBOXED on the host.\n\nExact command:\n${command}\n\nWorking directory:\n${cwd}`,
-      },
-    ]);
-    expect(calls).toHaveLength(2);
-    expect(calls[1]).toMatchObject({
-      command,
-      workdir: cwd,
-      sandbox: "host",
-      permissions_granted: ["esc_server_minted"],
-    });
-  });
-
-  test("permission loop reports host escalation refusal and preserves the denial code without retrying", async () => {
-    const tools = new Map<string, MockToolDef>();
-    const command = "mkdir -p x && rm -rf x";
-    const { bridge, calls } = makeTrackableMockBridge({
-      success: false,
-      code: "permission_required",
-      asks: [
-        {
-          kind: "escalation",
-          command,
-          cwd: projectRoot,
-          grant_id: "esc_denied",
-        },
-      ],
-    });
-    registerBashTool(makeMockApi(tools), makeMockContext(bridge));
-    let approvals = 0;
-    const extCtx: MockExtensionContext = {
-      cwd: projectRoot,
-      hasUI: true,
-      ui: {
-        confirm: async () => {
-          approvals++;
-          return false;
-        },
-      },
-    };
-    const error = await tools
-      .get("bash")!
-      .execute("denied", { command, sandbox: "host" }, undefined, undefined, extCtx)
-      .catch((error) => error);
-    expect(error).toBeInstanceOf(BridgeError);
-    expect(error.message).toBe(
-      `Permission denied for this shell command: one or more of these parts was denied: \`mkdir -p x && rm -rf x @ ${projectRoot}\` (Permission denied: unsandboxed host execution was denied). The parts are checked together, so one denied part denies the whole command; run the allowed parts in a separate call.`,
-    );
-    expect(error.code).toBe("permission_denied");
-    expect(calls).toHaveLength(1);
-    expect(approvals).toBe(1);
-  });
-
-  test("permission loop uses the shared unknown refusal without rule data", async () => {
-    const tools = new Map<string, MockToolDef>();
-    const parts = ["mkdir -p x", "git ls-tree HEAD src"];
-    const { bridge, calls } = makeTrackableMockBridge({
-      success: false,
-      code: "permission_required",
-      asks: parts.map((command, index) => ({
-        kind: "escalation",
-        command,
-        grant_id: `esc_${index}`,
-      })),
-    });
-    registerBashTool(makeMockApi(tools), makeMockContext(bridge));
-    let approvals = 0;
-    const extCtx: MockExtensionContext = {
-      cwd: projectRoot,
-      hasUI: true,
-      ui: {
-        confirm: async () => {
-          approvals++;
-          return false;
-        },
-      },
-    };
-    const error = await tools
-      .get("bash")!
-      .execute(
-        "denied",
-        { command: parts.join(" && "), sandbox: "host" },
-        undefined,
-        undefined,
-        extCtx,
-      )
-      .catch((error) => error);
-    expect(error).toBeInstanceOf(BridgeError);
-    expect(error.message).toBe(
-      SHELL_REFUSAL_UNKNOWN.replace(
-        "Permission denied: shell",
-        "Permission denied: unsandboxed host execution was denied",
-      ),
-    );
-    expect(error.code).toBe("permission_denied");
-    expect(calls).toHaveLength(1);
-    expect(approvals).toBe(1);
-  });
-
-  test("permission loop stops early and names an already granted ask", async () => {
-    const tools = new Map<string, MockToolDef>();
-    let calls = 0;
-    let approvals = 0;
-    const bridge = {
-      send: async () => {
-        calls++;
-        return {
-          success: false,
-          code: "permission_required",
-          asks: [
-            {
-              kind: "escalation",
-              command: "rsync -a source/ worker/",
-              cwd: projectRoot,
-              grant_id: "esc_repeat",
-            },
-          ],
-        };
-      },
-    } as unknown as BinaryBridge;
-    registerBashTool(makeMockApi(tools), makeMockContext(bridge));
-    const extCtx: MockExtensionContext = {
-      cwd: projectRoot,
-      hasUI: true,
-      ui: {
-        confirm: async () => {
-          approvals++;
-          return true;
-        },
-      },
-    };
-    await expect(
-      tools
-        .get("bash")!
-        .execute(
-          "repeat",
-          { command: "rsync -a source/ worker/", sandbox: "host" },
-          undefined,
-          undefined,
-          extCtx,
-        ),
-    ).rejects.toThrow(
-      `escalation rsync -a source/ worker/ @ ${projectRoot} (operation: bash; granted already: yes)`,
-    );
-    expect(calls).toBe(2);
-    expect(approvals).toBe(1);
   });
 
   test("permission_required error throws clear message", async () => {

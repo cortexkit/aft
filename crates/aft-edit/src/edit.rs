@@ -40,6 +40,8 @@ use std::path::Path;
 pub mod delete_tree_win;
 
 #[doc(hidden)]
+pub mod case_rename;
+#[doc(hidden)]
 pub mod remote_links;
 
 use crate::config::Config;
@@ -2542,6 +2544,7 @@ pub fn write_format_validate(
         false,
         None,
         None,
+        false,
     )
 }
 
@@ -2598,6 +2601,7 @@ pub fn write_format_validate_bytes_observed<'a>(
         false,
         Some(locks),
         None,
+        false,
     )
 }
 
@@ -2627,6 +2631,34 @@ pub fn write_format_validate_admitted<'a>(
         created,
         None,
         Some(after_syntax),
+        false,
+    )
+}
+
+/// Like `write_format_validate_admitted`, without replacing a destination that
+/// appeared after the caller checked it.
+#[doc(hidden)]
+pub fn create_format_validate_admitted<'a>(
+    tool_policy: &dyn crate::edit::tool_launcher::ToolLauncher,
+    path: &Path,
+    content: &str,
+    config: impl Into<WriteConfig<'a>>,
+    params: &serde_json::Value,
+    created: bool,
+    after_syntax: &dyn Fn(),
+) -> Result<WriteResult, AftError> {
+    write_format_validate_impl(
+        tool_policy,
+        path,
+        content,
+        config.into(),
+        params,
+        true,
+        None,
+        created,
+        None,
+        Some(after_syntax),
+        true,
     )
 }
 
@@ -2649,13 +2681,16 @@ fn write_format_validate_impl(
     syntax_checked_by_caller: bool,
     file_locks: Option<Vec<mutation::FileLock>>,
     after_syntax: Option<&dyn Fn()>,
+    exclusive_create: bool,
 ) -> Result<WriteResult, AftError> {
     // A file this call creates has no prior content: it cannot be rolled back
     // to anything, so an invalid result is kept and reported through
     // `syntax_error_line` instead. With `syntax_checked_by_caller`, the file
     // was created earlier in the caller's own multi-step operation: it also
     // has no prior content to protect, and the caller checks its syntax.
-    let existed = !syntax_checked_by_caller && (captured_original.is_some() || path.exists());
+    let existed = !exclusive_create
+        && !syntax_checked_by_caller
+        && (captured_original.is_some() || path.exists());
     let pre_write_content = if let Some(source) = captured_original {
         Some(std::borrow::Cow::Borrowed(source))
     } else if existed {
@@ -2681,7 +2716,12 @@ fn write_format_validate_impl(
     let _view_intent = crate::write_intent::record_paths([path]);
     // Step 1: Write
     let write_phase = crate::logging::time_edit_phase(crate::logging::EditPhase::Write);
-    let mut write_warnings = atomic_write_source(path, content.as_bytes())
+    let write = if exclusive_create {
+        atomic_create_source(path, content.as_bytes())
+    } else {
+        atomic_write_source(path, content.as_bytes())
+    };
+    let mut write_warnings = write
         .map_err(|e| AftError::InvalidRequest {
             message: format!("failed to write file: {}", e),
         })?
