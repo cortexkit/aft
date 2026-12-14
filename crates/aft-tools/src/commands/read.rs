@@ -4539,11 +4539,8 @@ mod tests {
         let path = temp.path().join("long-prefix.txt");
         let mut file = fs::File::create(&path).unwrap();
         // The first line uses up the input scan budget before line 10 is reached.
-        std::io::copy(
-            &mut std::io::repeat(b'x').take(MAX_FILE_READ_BYTES + 1),
-            &mut file,
-        )
-        .unwrap();
+        let line = vec![b'x'; usize::try_from(MAX_FILE_READ_BYTES).unwrap() + 1];
+        std::io::Write::write_all(&mut file, &line).unwrap();
         drop(file);
 
         let response = read_response(temp.path(), &path, json!({"start_line": 10}));
