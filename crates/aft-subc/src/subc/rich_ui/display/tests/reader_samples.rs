@@ -296,20 +296,26 @@ fn finish_background(
     let (metadata, layout) = wait_terminal(&ctx, &session, &task);
     let stdout = std::fs::read_to_string(&layout.paths.stdout).unwrap();
     let stderr = std::fs::read_to_string(&layout.paths.stderr).unwrap();
-    let mut display = metadata
-        .display
-        .clone()
-        .expect("background display capture");
-    // Replay the launch-time claim on this thread. A background observer may
-    // already have marked its own delivery attempt, but the sample's sink lives
-    // on the thread that recorded the launch publication.
-    display.attempted = false;
-    bash_terminal(
-        &display,
-        terminal_bodies(&metadata, &stdout, &stderr),
-        &task,
-        metadata.duration_ms,
-    );
+    // A reply that already observed the terminal state has already emitted its
+    // completion. Otherwise replay the launch-time claim on this thread: a
+    // background observer may have marked a delivery attempt, while the
+    // sample's sink lives on the thread that recorded the launch publication.
+    if !publications()
+        .iter()
+        .any(|publication| publication.kind == DisplayKind::Completion)
+    {
+        let mut display = metadata
+            .display
+            .clone()
+            .expect("background display capture");
+        display.attempted = false;
+        bash_terminal(
+            &display,
+            terminal_bodies(&metadata, &stdout, &stderr),
+            &task,
+            metadata.duration_ms,
+        );
+    }
     let frame = completion_frame(&ctx, &task);
     let notice = crate::subc::rich_ui::notices::for_awaited_work(
         ctx.bash_background(),
