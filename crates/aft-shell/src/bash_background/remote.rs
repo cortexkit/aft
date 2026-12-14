@@ -699,6 +699,21 @@ impl ReattachBudget {
     async fn pause(&mut self, job_id: Uuid) -> Result<(), String> {
         let delay = reattach_backoff(self.attempts);
         self.attempts = self.attempts.saturating_add(1);
+        #[cfg(test)]
+        if let Some(clock) = self
+            .clock
+            .clone()
+            .filter(|clock| clock.pauses.get().is_some())
+        {
+            let deadline = clock.now().saturating_add(delay);
+            let mut ticks = clock.ticks.subscribe();
+            clock.pauses.get().unwrap().send_replace(delay);
+            return self
+                .wait(job_id, async {
+                    let _ = ticks.wait_for(|now| *now >= deadline).await;
+                })
+                .await;
+        }
         #[cfg(any(test, feature = "test-support"))]
         if self.clock.is_some() {
             // Paused-clock tests drive only the deadline; keep real pauses short
@@ -5594,6 +5609,9 @@ pub(crate) mod seams;
 #[path = "remote/source_cancel.rs"]
 mod source_cancel;
 
+#[cfg(all(test, unix))]
+#[path = "remote/reattach_tests.rs"]
+mod reattach_tests;
 #[cfg(all(test, unix))]
 #[path = "remote_tests.rs"]
 mod tests;
