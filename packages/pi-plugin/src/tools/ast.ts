@@ -53,6 +53,7 @@ const AstLang = StringEnum(
     "r",
     "objc",
     "nix",
+    "systemverilog",
   ] as const,
   {
     description: "Target language",
@@ -166,6 +167,10 @@ export function buildAstSearchSections(payload: unknown, theme: Theme): string[]
     asNumber(response.files_with_matches) ??
     groupByFile(matches, (match) => asString(match.file)).size;
   const filesSearched = asNumber(response.files_searched);
+  const gaps = asRecords(response.skipped_files).filter((entry) => typeof entry.code === "string");
+  const gapLines = gaps.map(
+    (gap) => `  ${asString(gap.file) ?? "unknown file"}: ${asString(gap.reason) ?? "unknown reason"}`,
+  );
   const header = [
     theme.fg("success", `${totalMatches} match${totalMatches === 1 ? "" : "es"}`),
     theme.fg("accent", `${filesWithMatches} file${filesWithMatches === 1 ? "" : "s"}`),
@@ -174,15 +179,19 @@ export function buildAstSearchSections(payload: unknown, theme: Theme): string[]
     .filter(Boolean)
     .join(" · ");
 
+  const sections = [header];
+  if (gaps.length > 0) {
+    sections.push(`${theme.fg("warning", `Incomplete: skipped ${gaps.length} file(s)`)}\n${gapLines.join("\n")}`);
+  }
+
   if (matches.length === 0) {
-    const sections = [header, theme.fg("muted", "No AST matches found.")];
+    sections.push(theme.fg("muted", "No AST matches found."));
     appendScopeSections(response, sections, theme);
     appendHintSection(response, sections, theme);
     return sections;
   }
 
   const grouped = groupByFile(matches, (match) => asString(match.file));
-  const sections = [header];
   for (const [file, fileMatches] of grouped.entries()) {
     const lines = [theme.fg("accent", shortenPath(file))];
     fileMatches.forEach((match, index) => {
@@ -343,7 +352,7 @@ export function registerAstTools(pi: ExtensionAPI, ctx: PluginContext, surface: 
       name: "ast_grep_search",
       label: "ast search",
       description:
-        "Search code patterns across the filesystem using AST-aware matching. Use `$VAR` to match a single AST node, `$$$` for multiple. Pattern must be a complete, valid code fragment (include braces, params, etc.).",
+        "Search code patterns across the filesystem using AST-aware matching. Use `$VAR` to match a single AST node, `$$$` for multiple. Pattern must be a complete, valid code fragment (include braces, params, etc.). SystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement, such as `assign $LHS = $RHS;`. Lowercase system tasks such as `$display` are literal.",
       parameters: SearchParams,
       async execute(
         _toolCallId: string,
@@ -392,7 +401,7 @@ export function registerAstTools(pi: ExtensionAPI, ctx: PluginContext, surface: 
       name: "ast_grep_replace",
       label: "ast replace",
       description:
-        "Replace code patterns across the filesystem with AST-aware rewriting. Applies by default — pass `dryRun: true` to preview. Use meta-variables in `rewrite` to preserve captured content from the pattern.",
+        "Replace code patterns across the filesystem with AST-aware rewriting. Applies by default — pass `dryRun: true` to preview. Use meta-variables in `rewrite` to preserve captured content from the pattern. SystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.",
       parameters: ReplaceParams,
       async execute(
         _toolCallId: string,

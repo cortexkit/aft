@@ -18,8 +18,8 @@ use super::{legacy_file_path_digests, served_tools, CallerRole, CatalogPreset, S
 const PUBLISH_TOOL_VERSIONS: bool = true;
 const INITIAL: ToolVersion = ToolVersion::new(1, 0, 0);
 const VERSIONS: &[(&str, ToolVersion)] = &[
-    ("ast_replace", INITIAL),
-    ("ast_search", INITIAL),
+    ("ast_replace", ToolVersion::new(1, 1, 0)),
+    ("ast_search", ToolVersion::new(1, 1, 0)),
     ("bash", ToolVersion::new(1, 6, 0)),
     ("bash_kill", INITIAL),
     ("bash_status", INITIAL),

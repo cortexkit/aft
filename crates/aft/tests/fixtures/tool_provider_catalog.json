@@ -16,8 +16,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "41a466e47e282326d85fd56cd238f1c28bf752fc7427d395b494eff559d1b42e",
-      "catalog_digest": "41a466e47e282326d85fd56cd238f1c28bf752fc7427d395b494eff559d1b42e",
+      "generation": "123657aa9b82413cdac65f4d1ecef05862a73aa19a9734849c75ec77c425a6c7",
+      "catalog_digest": "123657aa9b82413cdac65f4d1ecef05862a73aa19a9734849c75ec77c425a6c7",
       "tools": [
         {
           "remote": true,
@@ -714,7 +714,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -724,7 +724,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -748,7 +748,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -781,7 +782,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -791,7 +792,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -819,7 +820,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -1156,8 +1158,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "55b99ebfc7d307ef550f8609c98d4bea86405100eeb3611a9a4e0cee25226aef",
-      "catalog_digest": "55b99ebfc7d307ef550f8609c98d4bea86405100eeb3611a9a4e0cee25226aef",
+      "generation": "b792da6c5b87ad2e40624fb8d25e8dcec57ee40542417e0b950df89043ac4fcb",
+      "catalog_digest": "b792da6c5b87ad2e40624fb8d25e8dcec57ee40542417e0b950df89043ac4fcb",
       "tools": [
         {
           "remote": true,
@@ -1854,7 +1856,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -1864,7 +1866,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -1888,7 +1890,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -1921,7 +1924,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -1931,7 +1934,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -1959,7 +1962,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -2298,8 +2302,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "080d21e0d582bc8b1597ff54a5c4f4c7336b376d7ec0b5404684660cc4aa8941",
-      "catalog_digest": "080d21e0d582bc8b1597ff54a5c4f4c7336b376d7ec0b5404684660cc4aa8941",
+      "generation": "ae621b5c16571a2e951f6a0e0b6bae9f48f0c3931ccc8bd6540bed4782894fa8",
+      "catalog_digest": "ae621b5c16571a2e951f6a0e0b6bae9f48f0c3931ccc8bd6540bed4782894fa8",
       "tools": [
         {
           "read_only": true,
@@ -2908,7 +2912,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -2918,7 +2922,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -2942,7 +2946,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -2975,7 +2980,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -2985,7 +2990,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -3013,7 +3018,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -3351,8 +3357,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "ca3a34f9cd275ea36e51d253f8c3eb5f598c75562f709c42b566bd65ea08d9ac",
-      "catalog_digest": "ca3a34f9cd275ea36e51d253f8c3eb5f598c75562f709c42b566bd65ea08d9ac",
+      "generation": "cfac37eb0391d60d65187f29c69db2dd181815c9b1d9e13569a425816776ab07",
+      "catalog_digest": "cfac37eb0391d60d65187f29c69db2dd181815c9b1d9e13569a425816776ab07",
       "tools": [
         {
           "remote": true,
@@ -4001,7 +4007,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -4011,7 +4017,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -4035,7 +4041,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -4068,7 +4075,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -4078,7 +4085,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -4106,7 +4113,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -4444,8 +4452,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "a8f88ac3c7de4679f653b9fcbdcdd0921bc6e47381aed1e9aa045025c776b3e3",
-      "catalog_digest": "a8f88ac3c7de4679f653b9fcbdcdd0921bc6e47381aed1e9aa045025c776b3e3",
+      "generation": "6019cb92d8cb85c46240c72699e51720c244516486b12c951cf6d98c5d46f181",
+      "catalog_digest": "6019cb92d8cb85c46240c72699e51720c244516486b12c951cf6d98c5d46f181",
       "tools": [
         {
           "remote": true,
@@ -5091,7 +5099,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -5101,7 +5109,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -5125,7 +5133,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -5158,7 +5167,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -5168,7 +5177,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -5196,7 +5205,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -5535,8 +5545,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "5d8e6b1814f7ea5e7808d542a30a05458978a30b865390461ff26632715ade53",
-      "catalog_digest": "5d8e6b1814f7ea5e7808d542a30a05458978a30b865390461ff26632715ade53",
+      "generation": "e680a00b5d76cee4b73db344bd240035afeb806348c762754a0cca10335e3d76",
+      "catalog_digest": "e680a00b5d76cee4b73db344bd240035afeb806348c762754a0cca10335e3d76",
       "tools": [
         {
           "remote": true,
@@ -6125,7 +6135,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -6135,7 +6145,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -6159,7 +6169,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -6192,7 +6203,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -6202,7 +6213,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -6230,7 +6241,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -6568,8 +6580,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "08bbb2e29c482cb282a3ce2dfa102ecfe5064fafc41a45199063770cf111dbd9",
-      "catalog_digest": "08bbb2e29c482cb282a3ce2dfa102ecfe5064fafc41a45199063770cf111dbd9",
+      "generation": "23fd53ea8cdc87539c58410ab6d3a339e0627b3a5da23a8fb01811dd14419c33",
+      "catalog_digest": "23fd53ea8cdc87539c58410ab6d3a339e0627b3a5da23a8fb01811dd14419c33",
       "tools": [
         {
           "remote": true,
@@ -7155,7 +7167,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -7165,7 +7177,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -7189,7 +7201,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -7222,7 +7235,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -7232,7 +7245,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -7260,7 +7273,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -7598,8 +7612,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "e11d8a132bd114c54ae9876bbdaad1be42a2123e46cab3c83409ea416cdf7082",
-      "catalog_digest": "e11d8a132bd114c54ae9876bbdaad1be42a2123e46cab3c83409ea416cdf7082",
+      "generation": "d14b2884ff4cfbdc055d0331277ebfcc456dce5eb8204a15c75000693e5ed06e",
+      "catalog_digest": "d14b2884ff4cfbdc055d0331277ebfcc456dce5eb8204a15c75000693e5ed06e",
       "tools": [
         {
           "remote": true,
@@ -8180,7 +8194,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -8190,7 +8204,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -8214,7 +8228,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -8247,7 +8262,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -8257,7 +8272,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -8285,7 +8300,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -8623,8 +8639,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "f39ff7d77a5b36bd6f8ace22b73b251fdffca0457c9ea46c86b542c0d801d904",
-      "catalog_digest": "f39ff7d77a5b36bd6f8ace22b73b251fdffca0457c9ea46c86b542c0d801d904",
+      "generation": "d8484af2dff85066418590c135efa76d30562d5fd073a99a9219b78976cbef9e",
+      "catalog_digest": "d8484af2dff85066418590c135efa76d30562d5fd073a99a9219b78976cbef9e",
       "tools": [
         {
           "remote": true,
@@ -9202,7 +9218,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -9212,7 +9228,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -9236,7 +9252,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -9269,7 +9286,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -9279,7 +9296,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -9307,7 +9324,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -9642,8 +9660,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "b17aee9e5e5dbd30a66c1f2208bc60d0d4f8e153c0775452bb29f25dd80b3860",
-      "catalog_digest": "b17aee9e5e5dbd30a66c1f2208bc60d0d4f8e153c0775452bb29f25dd80b3860",
+      "generation": "e54046e6b7ca1f49ec8c4eecef602452245038666b1464dc104b4f7e6ffff727",
+      "catalog_digest": "e54046e6b7ca1f49ec8c4eecef602452245038666b1464dc104b4f7e6ffff727",
       "tools": [
         {
           "remote": true,
@@ -10414,7 +10432,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -10424,7 +10442,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -10448,7 +10466,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -10481,7 +10500,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -10491,7 +10510,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -10519,7 +10538,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -10857,8 +10877,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "fa7fc9dc6d431547e651b79f6d4f1b1dd74c926f59c2553abf9bbaf16652ff5a",
-      "catalog_digest": "fa7fc9dc6d431547e651b79f6d4f1b1dd74c926f59c2553abf9bbaf16652ff5a",
+      "generation": "a1d4a40f10cf572b4ee9abe7f5ab6dc52d017ce3ff2868b493543783252bf9c9",
+      "catalog_digest": "a1d4a40f10cf572b4ee9abe7f5ab6dc52d017ce3ff2868b493543783252bf9c9",
       "tools": [
         {
           "remote": true,
@@ -11629,7 +11649,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -11639,7 +11659,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -11663,7 +11683,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -11696,7 +11717,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -11706,7 +11727,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -11734,7 +11755,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -12074,8 +12096,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "c82cdf60e601ff2586158c1da76b225f71bad1aeaf227d4da9678b649271fa79",
-      "catalog_digest": "c82cdf60e601ff2586158c1da76b225f71bad1aeaf227d4da9678b649271fa79",
+      "generation": "27c9c1895cdaf020390cbc03e1276e8b8c38df943c93b27e20c6096777a42d74",
+      "catalog_digest": "27c9c1895cdaf020390cbc03e1276e8b8c38df943c93b27e20c6096777a42d74",
       "tools": [
         {
           "name": "powershell",
@@ -12758,7 +12780,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -12768,7 +12790,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -12792,7 +12814,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -12825,7 +12848,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -12835,7 +12858,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -12863,7 +12886,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -13202,8 +13226,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "5585652068bd09aba1b3efe7a725a7ce1adf97b9eb26eca1e866902a762eb557",
-      "catalog_digest": "5585652068bd09aba1b3efe7a725a7ce1adf97b9eb26eca1e866902a762eb557",
+      "generation": "1c4bb78fefc675e0890bd4918f26e8e4b3a575d29cc44c8244e37b4b22879e30",
+      "catalog_digest": "1c4bb78fefc675e0890bd4918f26e8e4b3a575d29cc44c8244e37b4b22879e30",
       "tools": [
         {
           "remote": true,
@@ -13926,7 +13950,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -13936,7 +13960,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -13960,7 +13984,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -13993,7 +14018,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -14003,7 +14028,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -14031,7 +14056,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -14370,8 +14396,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "3d5c094aaaf5d44eefdf1f3412290baee782a220c3326222669e1797304b4b49",
-      "catalog_digest": "3d5c094aaaf5d44eefdf1f3412290baee782a220c3326222669e1797304b4b49",
+      "generation": "bfb4315b555056ad46eaad4fb83bef937cf4df1e72d94ab1d975bc2654813e0f",
+      "catalog_digest": "bfb4315b555056ad46eaad4fb83bef937cf4df1e72d94ab1d975bc2654813e0f",
       "tools": [
         {
           "remote": true,
@@ -15091,7 +15117,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -15101,7 +15127,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -15125,7 +15151,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -15158,7 +15185,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -15168,7 +15195,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -15196,7 +15223,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -15536,8 +15564,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "aa44df1f622389a91ed7b95f98f5b182c718afff0919879e6ed9c89cfb54d823",
-      "catalog_digest": "aa44df1f622389a91ed7b95f98f5b182c718afff0919879e6ed9c89cfb54d823",
+      "generation": "70284a2a1e0064356c5ded342ace9dd9cb7e770120aefae7c07e54a44aff3425",
+      "catalog_digest": "70284a2a1e0064356c5ded342ace9dd9cb7e770120aefae7c07e54a44aff3425",
       "tools": [
         {
           "remote": true,
@@ -16200,7 +16228,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -16210,7 +16238,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -16234,7 +16262,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -16267,7 +16296,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -16277,7 +16306,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -16305,7 +16334,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -16644,8 +16674,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "dcf9dcf968c49f41e0a73b7b0cb69e852b06a99b8aa9396fda2374540db340ce",
-      "catalog_digest": "dcf9dcf968c49f41e0a73b7b0cb69e852b06a99b8aa9396fda2374540db340ce",
+      "generation": "326003b3ddab93645e7e7e28c56d0031c70ab78065d713564dc01feaf7db36d8",
+      "catalog_digest": "326003b3ddab93645e7e7e28c56d0031c70ab78065d713564dc01feaf7db36d8",
       "tools": [
         {
           "remote": true,
@@ -17305,7 +17335,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -17315,7 +17345,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -17339,7 +17369,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -17372,7 +17403,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -17382,7 +17413,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -17410,7 +17441,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -17749,8 +17781,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "23ab619e69bd1d9163f809adb3791cd3b641e26bbb22fc7540e438f42011d36a",
-      "catalog_digest": "23ab619e69bd1d9163f809adb3791cd3b641e26bbb22fc7540e438f42011d36a",
+      "generation": "f3f5d3cb2568917fd53f7175802f68b338ec7ca7507233aceffefa5fd90d802e",
+      "catalog_digest": "f3f5d3cb2568917fd53f7175802f68b338ec7ca7507233aceffefa5fd90d802e",
       "tools": [
         {
           "remote": true,
@@ -18405,7 +18437,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -18415,7 +18447,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -18439,7 +18471,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -18472,7 +18505,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -18482,7 +18515,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -18510,7 +18543,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -18849,8 +18883,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "d54df1fda4b2b7b4d54c6133d2c2b72d9befd36f856ab5954b19f00389100534",
-      "catalog_digest": "d54df1fda4b2b7b4d54c6133d2c2b72d9befd36f856ab5954b19f00389100534",
+      "generation": "66ecd0ce961d9271fe02d0a458864b36ace0b5439ffa5a709ff33d35fcc5ae6b",
+      "catalog_digest": "66ecd0ce961d9271fe02d0a458864b36ace0b5439ffa5a709ff33d35fcc5ae6b",
       "tools": [
         {
           "remote": true,
@@ -19502,7 +19536,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -19512,7 +19546,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -19536,7 +19570,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -19569,7 +19604,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -19579,7 +19614,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -19607,7 +19642,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {

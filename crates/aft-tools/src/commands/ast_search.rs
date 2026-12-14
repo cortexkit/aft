@@ -4,10 +4,15 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use ast_grep_core::tree_sitter::LanguageExt;
+use ast_grep_core::{Doc, NodeMatch};
 
 use crate::ast_grep_hints::{detect_compile_error_hint, detect_pattern_hint};
 use crate::ast_grep_lang::AstGrepLang;
 use crate::commands::ast_scope::collect_ast_files;
+use crate::commands::ast_scope::language::{
+    hdl_gap, hdl_timeout_gap, hdl_timeout_response, io_error, within_deadline, AstDocument,
+    AstLanguage,
+};
 use crate::context::AppContext;
 use crate::protocol::{RawRequest, Response};
 
@@ -46,14 +51,14 @@ pub fn handle_ast_search(req: &RawRequest, ctx: &AppContext) -> Response {
         }
     };
 
-    let lang = match AstGrepLang::from_str(lang_str) {
+    let lang = match AstLanguage::from_str(lang_str) {
         Some(l) => l,
         None => {
             return Response::error(
                 &req.id,
                 "invalid_request",
                 format!(
-                    "ast_search: unsupported language '{lang_str}'. Supported: typescript, tsx, javascript, python, rust, go, c, cpp, cuda, metal, zig, csharp, solidity, scss, vue, json, java, ruby, kotlin, swift, php, lua, perl, pascal, r, groovy, objc, nix"
+                    "ast_search: unsupported language '{lang_str}'. Supported: typescript, tsx, javascript, python, rust, go, c, cpp, cuda, metal, zig, csharp, solidity, scss, vue, json, java, ruby, kotlin, swift, php, lua, perl, pascal, r, groovy, objc, nix, systemverilog"
                 ),
             );
         }
@@ -94,18 +99,27 @@ pub fn handle_ast_search(req: &RawRequest, ctx: &AppContext) -> Response {
     // The compiled pattern is kept and reused for every file below.
     #[cfg(test)]
     PATTERN_COMPILES.with(|count| count.set(count.get() + 1));
-    let compiled_pattern = match lang.compile_pattern(&pattern) {
-        Ok(compiled) => compiled,
-        Err(err) => {
-            // Attach a hint when the pattern looks like a common mistake. The
-            // hint helps less-capable agents recover from regex-shaped patterns
-            // and language-specific shape gotchas.
-            let mut message = format!("invalid AST pattern: {}", err);
-            if let Some(hint) = detect_compile_error_hint(&pattern, &lang) {
-                message.push_str("\n\n");
-                message.push_str(&hint);
+    let deadline = lang.deadline();
+    let (hdl, compiled_pattern) = if let Some(linked) = lang.linked() {
+        match linked.compile_pattern(&pattern) {
+            Ok(compiled) => (None, compiled),
+            Err(err) => {
+                // Attach a hint when the pattern looks like a common mistake. The
+                // hint helps less-capable agents recover from regex-shaped patterns
+                // and language-specific shape gotchas.
+                let mut message = format!("invalid AST pattern: {}", err);
+                if let Some(hint) = detect_compile_error_hint(&pattern, linked) {
+                    message.push_str("\n\n");
+                    message.push_str(&hint);
+                }
+                return Response::error(&req.id, "invalid_pattern", message);
             }
-            return Response::error(&req.id, "invalid_pattern", message);
+        }
+    } else {
+        match within_deadline(deadline, || lang.compile_hdl(&req.id, ctx, &pattern)) {
+            Ok(Ok((hdl, pattern))) => (Some(hdl), pattern),
+            Ok(Err(response)) => return response,
+            Err(_) => return hdl_timeout_response(&req.id),
         }
     };
 
@@ -116,18 +130,21 @@ pub fn handle_ast_search(req: &RawRequest, ctx: &AppContext) -> Response {
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
     drop(config);
 
-    let scope = match collect_ast_files(
-        &req.id,
-        Some(req.session()),
-        "ast_search",
-        ctx,
-        &project_root,
-        &lang,
-        &paths,
-        &globs,
-    ) {
-        Ok(scope) => scope,
-        Err(resp) => return resp,
+    let scope = match within_deadline(deadline, || {
+        collect_ast_files(
+            &req.id,
+            Some(req.session()),
+            "ast_search",
+            ctx,
+            &project_root,
+            &lang,
+            &paths,
+            &globs,
+        )
+    }) {
+        Ok(Ok(scope)) => scope,
+        Ok(Err(resp)) => return resp,
+        Err(_) => return hdl_timeout_response(&req.id),
     };
 
     use rayon::prelude::*;
@@ -138,6 +155,41 @@ pub fn handle_ast_search(req: &RawRequest, ctx: &AppContext) -> Response {
     };
     let progress = crate::executor::current_job_cancellation();
     let search = |file_path: &std::path::PathBuf, budget: &mut MatchBudget| {
+        if hdl.is_some() {
+            let mut file_budget = *budget;
+            let scan = || {
+                crate::parser::downloaded::check_file_size(file_path)?;
+                let source = crate::parser::read_source(file_path)
+                    .map_err(|error| io_error(file_path, error))?;
+                let document = lang.document(hdl.as_ref(), file_path, &source)?;
+                Ok::<_, crate::error::AftError>(document.map(|document| {
+                    let AstDocument::SystemVerilog(document) = document else {
+                        unreachable!("HDL query")
+                    };
+                    let root = document.root();
+                    collect_matches(
+                        &source,
+                        file_path,
+                        crate::ast_grep_lang::systemverilog::find_matches(&root, &compiled_pattern),
+                        context_lines,
+                        &mut file_budget,
+                    )
+                }))
+            };
+            let outcome = within_deadline(deadline, scan);
+            if let Some(progress) = &progress {
+                progress.report_progress();
+            }
+            return match outcome {
+                Ok(Ok(Some((total, matches)))) => {
+                    *budget = file_budget;
+                    (1, total, matches, None)
+                }
+                Ok(Ok(None)) => (0, 0, Vec::new(), None),
+                Ok(Err(error)) => (0, 0, Vec::new(), Some(hdl_gap(file_path, &error))),
+                Err(_) => (0, 0, Vec::new(), Some(hdl_timeout_gap(file_path))),
+            };
+        }
         let source = match crate::bounded_io::read_to_string(file_path) {
             Ok(s) => s,
             Err(err) => {
@@ -156,7 +208,7 @@ pub fn handle_ast_search(req: &RawRequest, ctx: &AppContext) -> Response {
             &source,
             file_path,
             &compiled_pattern,
-            &lang,
+            lang.linked().expect("linked parser"),
             context_lines,
             budget,
         );
@@ -167,7 +219,7 @@ pub fn handle_ast_search(req: &RawRequest, ctx: &AppContext) -> Response {
     };
     // A single producer owns the opted-in byte budget, retaining a deterministic
     // prefix while still counting every match. Legacy searches keep their parallel path.
-    let per_file: Vec<_> = if bounded {
+    let per_file: Vec<_> = if bounded || lang.is_hdl() {
         scope
             .files
             .iter()
@@ -206,12 +258,14 @@ pub fn handle_ast_search(req: &RawRequest, ctx: &AppContext) -> Response {
     let shown = all_matches.len();
     let complete = skipped_files.is_empty() && !budget.cut;
 
+    let no_files_matched_scope = scope.no_files_matched_scope
+        || (lang.is_hdl() && files_searched == 0 && skipped_files.is_empty());
     let mut payload = serde_json::json!({
         "matches": all_matches,
         "total_matches": total_matches,
         "files_with_matches": files_with_matches,
         "files_searched": files_searched,
-        "no_files_matched_scope": scope.no_files_matched_scope,
+        "no_files_matched_scope": no_files_matched_scope,
         "scope_warnings": scope.scope_warnings,
         "complete": complete,
         "skipped_files": skipped_files,
@@ -234,8 +288,11 @@ pub fn handle_ast_search(req: &RawRequest, ctx: &AppContext) -> Response {
     // the pattern looks like a common mistake (regex syntax, language-specific
     // shape gotcha, today's Rust match-arm `|` trap, etc.). Agents reading
     // `total_matches: 0` as "no work to do" can now see why.
-    if total_matches == 0 && !scope.no_files_matched_scope {
-        if let Some(hint) = detect_pattern_hint(&pattern, &lang) {
+    if total_matches == 0 && !no_files_matched_scope {
+        if let Some(hint) = lang
+            .linked()
+            .and_then(|lang| detect_pattern_hint(&pattern, lang))
+        {
             payload["hint"] = serde_json::Value::String(hint);
         }
     }
@@ -243,7 +300,7 @@ pub fn handle_ast_search(req: &RawRequest, ctx: &AppContext) -> Response {
     Response::success(&req.id, payload)
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct MatchBudget {
     remaining: Option<usize>,
     cut: bool,
@@ -259,13 +316,27 @@ fn search_file_compiled(
 ) -> (usize, Vec<serde_json::Value>) {
     let ast_grep = lang.ast_grep(source);
     let root = ast_grep.root();
+    collect_matches(
+        source,
+        file_path,
+        root.find_all(pattern),
+        context_lines,
+        budget,
+    )
+}
 
+fn collect_matches<'a, D: Doc + 'a>(
+    source: &str,
+    file_path: &Path,
+    node_matches: impl Iterator<Item = NodeMatch<'a, D>>,
+    context_lines: usize,
+    budget: &mut MatchBudget,
+) -> (usize, Vec<serde_json::Value>) {
     let source_lines: Vec<&str> = source.lines().collect();
     let file_str = file_path.display().to_string();
 
     let mut total = 0;
-    let matches = root
-        .find_all(pattern)
+    let matches = node_matches
         .filter_map(|node_match| {
             total += 1;
             if budget.remaining == Some(0) {
