@@ -3083,9 +3083,13 @@ fn match_heading_identity(
     }
 
     if let Some(anchor_query) = query.strip_prefix('#') {
-        // Tier 2: explicit-id match for `#id`. Heading anchors from the provider
-        // and trailing explicit ids (`[#id]` / `{#id}`) identify one heading even when its
-        // stripped title slug collides with another heading's slug.
+        // Tier 2: explicit-id match for `#id`, unioned with the slug fallback.
+        // Heading anchors from the provider and trailing explicit ids
+        // (`[#id]` / `{#id}`) join the slug matches so a duplicated id stays
+        // ambiguous and an explicit id colliding with another heading's text
+        // slug stays ambiguous too. Slug matches that carry a different
+        // explicit id are left out: they already have their own anchor and
+        // must not make another heading's anchor ambiguous.
         let mut matches: Vec<_> = headings
             .iter()
             .filter(|candidate| {
@@ -3107,20 +3111,30 @@ fn match_heading_identity(
                 matches.push(candidate.clone());
             }
         }
-        if !matches.is_empty() {
-            return matches;
-        }
 
         let normalized_query = normalize_heading_label(query);
         let query_slug = slugify_heading_label(&normalized_query);
         if query_slug.is_empty() {
-            return Vec::new();
+            return matches;
         }
-        return headings
+        let explicit_present = !matches.is_empty();
+        for candidate in headings
             .iter()
             .filter(|candidate| heading_identity_has_slug(&candidate.symbol, &query_slug))
-            .cloned()
-            .collect();
+        {
+            if matches.iter().any(|existing| {
+                existing.file == candidate.file && existing.symbol == candidate.symbol
+            }) {
+                continue;
+            }
+            if explicit_present
+                && heading_has_conflicting_explicit_id(candidate, anchors, anchor_query)
+            {
+                continue;
+            }
+            matches.push(candidate.clone());
+        }
+        return matches;
     }
 
     // Tier 2 for queries carrying their own trailing explicit id: when the raw
@@ -3228,6 +3242,32 @@ fn strip_trailing_heading_anchor_suffix(input: &str) -> &str {
 
 fn explicit_heading_anchor_id(name: &str) -> Option<String> {
     split_trailing_explicit_anchor(name).map(|(_, id)| id.to_string())
+}
+
+/// True when a slug candidate carries an explicit anchor id different from the
+/// `#id` query. Such a heading already has its own anchor, so it must not join
+/// the slug fallback and make another heading's anchor ambiguous. Headings
+/// with no explicit id, or whose explicit id equals the query, are kept.
+fn heading_has_conflicting_explicit_id(
+    candidate: &SymbolMatch,
+    anchors: &[HeadingAnchor],
+    anchor_query: &str,
+) -> bool {
+    let trailing = explicit_heading_anchor_id(&candidate.symbol.name);
+    if trailing.as_deref() == Some(anchor_query) {
+        return false;
+    }
+    let mut has_provider_anchor = false;
+    for anchor in anchors.iter().filter(|anchor| {
+        anchor.start_line == candidate.symbol.range.start_line
+            && anchor.start_col == candidate.symbol.range.start_col
+    }) {
+        has_provider_anchor = true;
+        if anchor.id == anchor_query {
+            return false;
+        }
+    }
+    trailing.is_some() || has_provider_anchor
 }
 
 fn qualified_heading_base_name(symbol: &Symbol) -> String {
@@ -5750,6 +5790,75 @@ def local():
                 .contains("other body"),
             "{other:?}"
         );
+    }
+
+    #[test]
+    fn zoom_heading_explicit_anchor_collision_stays_ambiguous() {
+        // Mirrors the HTML integration fixture without needing the daemon: two
+        // headings share one explicit id, and another explicit id collides with
+        // a different heading's text slug. Both `#` lookups must stay ambiguous.
+        fn heading(name: &str, start_line: u32) -> SymbolMatch {
+            SymbolMatch {
+                file: "anchor-collisions.html".to_string(),
+                symbol: Symbol {
+                    name: name.to_string(),
+                    kind: SymbolKind::Heading,
+                    range: Range {
+                        start_line,
+                        start_col: 0,
+                        end_line: start_line,
+                        end_col: 1,
+                    },
+                    signature: None,
+                    scope_chain: Vec::new(),
+                    exported: false,
+                    parent: None,
+                },
+            }
+        }
+
+        let headings = vec![
+            heading("First Duplicate", 1),
+            heading("Second Duplicate", 3),
+            heading("Explicit Owner", 5),
+            heading("Collision", 7),
+        ];
+        let anchors = vec![
+            HeadingAnchor {
+                start_line: 1,
+                start_col: 0,
+                id: "duplicate".to_string(),
+            },
+            HeadingAnchor {
+                start_line: 3,
+                start_col: 0,
+                id: "duplicate".to_string(),
+            },
+            HeadingAnchor {
+                start_line: 5,
+                start_col: 0,
+                id: "collision".to_string(),
+            },
+        ];
+
+        let duplicates = match_heading_identity(&headings, "#duplicate", &anchors);
+        assert_eq!(
+            duplicates.len(),
+            2,
+            "duplicated explicit id must stay ambiguous: {duplicates:?}"
+        );
+        let collisions = match_heading_identity(&headings, "#collision", &anchors);
+        assert_eq!(
+            collisions.len(),
+            2,
+            "explicit id colliding with another heading's slug must stay ambiguous: {collisions:?}"
+        );
+        let names: Vec<&str> = collisions
+            .iter()
+            .map(|candidate| candidate.symbol.name.as_str())
+            .collect();
+        assert!(names.contains(&"Explicit Owner"), "{names:?}");
+        assert!(names.contains(&"Collision"), "{names:?}");
     }
 
     #[test]
