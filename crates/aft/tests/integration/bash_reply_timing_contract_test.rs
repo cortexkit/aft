@@ -437,6 +437,93 @@ fn subc_block_to_completion_answers_timed_out_within_timeout_plus_margin() {
     assert_subc_held_call_times_out("block_to_completion");
 }
 
+#[cfg(target_os = "macos")]
+const TIMEOUT_CLEANUP_LINE: &str = "The command timed out. AFT could not confirm that all child processes stopped; some may still be running.";
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_bash_timeout_stops_a_child_in_its_own_group() {
+    assert_macos_timeout_ancestry(None, &[], false);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_bash_timeout_reports_a_failed_walk_without_signaling_escaped_children() {
+    assert_macos_timeout_ancestry(Some("root"), &["first", "second"], true);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_bash_timeout_with_partial_ancestry_stops_only_the_proven_child() {
+    assert_macos_timeout_ancestry(Some("second"), &["second"], true);
+}
+
+#[cfg(target_os = "macos")]
+fn assert_macos_timeout_ancestry(unreadable: Option<&str>, survivors: &[&str], warn: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = dir.path().join("storage");
+    let script = dir.path().join("escape.py");
+    std::fs::write(&script, include_str!("fixtures/macos_timeout_children.py")).unwrap();
+    let unreadable = unreadable.map(|label| dir.path().join(format!("{label}.pid")));
+    let mut aft = match unreadable {
+        Some(path) => AftProcess::spawn_with_env(&[(
+            "AFT_TEST_MACOS_TIMEOUT_ANCESTRY_UNREADABLE",
+            path.as_os_str(),
+        )]),
+        None => AftProcess::spawn(),
+    };
+    configure(&mut aft, dir.path(), &storage);
+
+    let started = Instant::now();
+    let response = aft.send_with_timeout(
+        &bash_request(
+            "macos-timeout-ancestry",
+            json!({
+                "command": format!("exec /usr/bin/python3 {} {}", shell_quote(&script), shell_quote(dir.path())),
+                "foreground_orchestrate": true,
+                "block_to_completion": true,
+                "timeout": TIMEOUT_MS,
+                "compressed": false,
+            }),
+        ),
+        HANG_CATCH,
+    );
+    assert_eq!(response["status"], "timed_out", "{response:?}");
+    assert_eq!(response["exit_code"], 124, "{response:?}");
+    assert_eq!(response["timed_out"], true, "{response:?}");
+    assert_reply_window("block_to_completion", started.elapsed());
+
+    let labels = ["first", "second"];
+    let parent_pgid = std::fs::read_to_string(dir.path().join("parent.pgid")).unwrap();
+    for label in labels {
+        let pid = std::fs::read_to_string(dir.path().join(format!("{label}.pid"))).unwrap();
+        let pgid = std::fs::read_to_string(dir.path().join(format!("{label}.pgid"))).unwrap();
+        assert_eq!(pid, pgid, "the fixture child did not create its own group");
+        assert_ne!(
+            pgid, parent_pgid,
+            "the child did not escape the original group"
+        );
+    }
+    // A surviving child must answer a challenge issued after the timeout reply;
+    // an unreaped zombie or a reused numeric PID cannot write this marker.
+    std::fs::write(dir.path().join("after-reply"), b"").unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    for label in labels {
+        assert_eq!(
+            dir.path().join(format!("{label}.alive")).exists(),
+            survivors.contains(&label),
+            "unexpected post-timeout state for escaped child {label}: {response:?}"
+        );
+    }
+    let output = response["output"].as_str().unwrap();
+    assert_eq!(
+        output.lines().any(|line| line == TIMEOUT_CLEANUP_LINE),
+        warn,
+        "{response:?}"
+    );
+    assert!(aft.shutdown().success());
+}
+
 fn assert_standalone_held_call_times_out(flag: &str) {
     let dir = tempfile::tempdir().unwrap();
     let storage = dir.path().join("storage");
