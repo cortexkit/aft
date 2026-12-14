@@ -3,6 +3,9 @@ use crate::edit::report_file as file;
 
 #[path = "tests/file_page_samples.rs"]
 mod file_page_samples;
+#[cfg(unix)]
+#[path = "tests/reader_samples.rs"]
+mod reader_samples;
 
 #[test]
 fn display_read_with_no_discovered_server_returns_module_warming() {
