@@ -164,6 +164,7 @@ async fn step_order_normal_foreground_promotion_does_not_release_a_running_shell
             storage_dir,
             received_at - Duration::from_secs(1),
             false,
+            false,
             None,
             1000,
             false,
