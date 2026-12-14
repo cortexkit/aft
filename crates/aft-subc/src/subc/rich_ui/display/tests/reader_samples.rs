@@ -5,12 +5,12 @@
 use super::*;
 use crate::bash_background::persistence::{read_task, resolve_task};
 use crate::bash_background::registry::ShellSnapshotCache;
-use crate::subc::tool_views::{checker, current, notice_view_pins, view, VERSIONED_VIEW_PINS};
+use crate::subc::tool_views::{checker, current, has_bash_tail, notice_view_pins, view, SHIPPED};
 use cortexkit_role_tool_display::schema::{validate_completion, validate_detail, validate_record};
 use cortexkit_role_tool_display::{validate_write, DisplayWrite};
 use occipital_lang::Profile;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 const COMMIT: &str = "aa03bb257aa5eea42c5502919615559ffe7b1d74";
@@ -63,7 +63,7 @@ impl RecordedCase {
             assert_eq!(write.call_key, name, "{name}: call key changed");
             writes.push(RecordedWrite {
                 kind: publication.kind,
-                body: write.body,
+                body: Value::Object(write.body),
                 frame: entry.frame,
             });
         }
@@ -116,8 +116,9 @@ fn validate_frame(case: &str, bytes: &[u8]) -> DisplayWrite {
     assert_eq!(envelope["name"], "display.write", "{case}: wrong request");
     let write: DisplayWrite = serde_json::from_value(envelope["arguments"].clone())
         .unwrap_or_else(|error| panic!("{case}: invalid display.write arguments: {error}"));
-    validate_write(&write, &outbox::ceilings())
-        .unwrap_or_else(|error| panic!("{case}: display store refuses {:?}: {error}", write.kind));
+    validate_write(&write, &outbox::ceilings()).unwrap_or_else(|error| {
+        panic!("{case}: display store refuses {:?}: {error:?}", write.kind)
+    });
     let manifest = view(&write.schema_pin)
         .unwrap_or_else(|| panic!("{case}: no served view for {}", write.schema_pin));
     let result = match write.kind {
@@ -172,7 +173,7 @@ fn native_context(root: &Path) -> Arc<crate::context::AppContext> {
 }
 
 fn native_principal(root: &Path, session: &str) -> crate::sandbox_spawn::AuthenticatedPrincipal {
-    let root = crate::root_identity::ProjectRootId::from_path(root).unwrap();
+    let root = crate::path_identity::ProjectRootId::from_path(root).unwrap();
     let mut route = crate::subc::test_support::route_identity(&root, session);
     let data = Arc::get_mut(&mut route.0).unwrap();
     data.role = crate::subc::tool_provider::RouteRole::ToolProviderV1;
@@ -272,7 +273,7 @@ fn completion_frame(
 fn finish_background(
     case: &'static str,
     tool_input: Value,
-    f: Fixture,
+    _f: Fixture,
     ctx: Arc<crate::context::AppContext>,
     response: crate::protocol::Response,
 ) -> (RecordedCase, crate::subc::rich_ui::notices::PullRecord) {
@@ -407,6 +408,10 @@ fn file_case(
 ) -> RecordedCase {
     let f = fixture_with_call(tool, name, Some(current_pin(tool)), input.clone());
     let root = f._dir.path();
+    if matches!(tool, "edit" | "write") {
+        let target = root.join(input["path"].as_str().unwrap());
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    }
     for (path, contents) in before {
         let path = root.join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -518,22 +523,18 @@ fn read_case() -> RecordedCase {
 
 fn assert_case_shapes(cases: &[RecordedCase]) {
     for case in cases {
-        let kinds: BTreeSet<_> = case.writes.iter().map(|write| write.kind.clone()).collect();
+        let kinds: Vec<String> = case
+            .writes
+            .iter()
+            .map(|write| format!("{:?}", write.kind))
+            .collect();
         match case.name {
-            "bash-running" => assert_eq!(kinds, BTreeSet::from([DisplayKind::Record])),
+            "bash-running" => assert_eq!(kinds, ["Record"]),
             "read-30-lines" => assert!(kinds.is_empty()),
-            "bash-finished" | "bash-failed" | "bash-stopped" => assert_eq!(
-                kinds,
-                BTreeSet::from([
-                    DisplayKind::Record,
-                    DisplayKind::Detail,
-                    DisplayKind::Completion,
-                ])
-            ),
-            _ => assert_eq!(
-                kinds,
-                BTreeSet::from([DisplayKind::Record, DisplayKind::Detail])
-            ),
+            "bash-finished" | "bash-failed" | "bash-stopped" => {
+                assert_eq!(kinds, ["Record", "Detail", "Completion"])
+            }
+            _ => assert_eq!(kinds, ["Record", "Detail"]),
         }
         if !case.writes.is_empty() {
             assert_eq!(
@@ -577,13 +578,16 @@ fn notice_sample(
         name,
         bytes: record.bytes,
         view: joined.view,
-        input: joined.data,
+        input: Value::Object(joined.data),
     }
 }
 
 fn evaluate_all(cases: &[RecordedCase], notices: &[NoticeSample]) -> usize {
     let mut evaluations = 0;
-    for pin in SHIPPED.keys().chain(VERSIONED_VIEW_PINS.iter()) {
+    for (pin, _) in crate::subc::tool_views::bus_snapshot()
+        .iter()
+        .filter(|(pin, _)| !pin.starts_with("nv1:"))
+    {
         let manifest = view(pin).expect("served tool view");
         let tool = manifest.tool.as_ref().expect("tool view metadata");
         let selected: Vec<_> = cases
@@ -629,10 +633,15 @@ fn evaluate_all(cases: &[RecordedCase], notices: &[NoticeSample]) -> usize {
         for notice in notices {
             let sample = json!({"input":notice.input});
             for (slot, profile) in [("row", Profile::ToolRow), ("page", Profile::ToolPage)] {
-                assert_eq!(manifest.template[slot]["catalog"]["digest"], json!(CATALOG));
+                let document = match slot {
+                    "row" => &manifest.template.row,
+                    "page" => &manifest.template.page,
+                    _ => unreachable!(),
+                };
+                assert_eq!(document["catalog"]["digest"], json!(CATALOG));
                 checker::evaluate(
                     &format!("{pin}:{}:{slot}", notice.name),
-                    &manifest.template[slot],
+                    document,
                     &notice_schema,
                     &manifest.notice.data_schema,
                     &sample,
@@ -832,20 +841,15 @@ fn record_aft_provider_views_v2() {
     let evaluations = evaluate_all(&cases, &notices);
 
     let mut replies = BTreeMap::new();
-    for pin in SHIPPED
-        .keys()
-        .chain(VERSIONED_VIEW_PINS.iter())
-        .chain(notice_view_pins())
-    {
-        let reply = crate::subc::tool_views::answer(json!({"pins":[pin]}))
-            .unwrap_or_else(|error| panic!("tool.views refused {pin}: {error:?}"));
+    for (pin, bytes) in crate::subc::tool_views::bus_snapshot() {
+        let reply: Value = serde_json::from_slice(bytes).expect("canonical tool.views answer");
         if let Some(manifest) = view(pin) {
             assert_eq!(reply["views"][pin], json!(manifest), "{pin}: answer drift");
         } else {
             let manifest = crate::subc::rich_ui::notices::view(pin).unwrap();
             assert_eq!(reply["views"][pin], json!(manifest), "{pin}: answer drift");
         }
-        replies.insert(pin.clone(), reply);
+        replies.insert(pin.to_string(), reply);
     }
     let root = output_dir();
     let sums_sha256 = write_sample_set(&root, &replies, &cases, &notices, evaluations);
