@@ -76,6 +76,7 @@ fn capture_response(
             DisplayKind::Record => "record",
             DisplayKind::Completion => "completion",
             DisplayKind::Detail => "detail",
+            kind => panic!("unexpected publication {kind:?}"),
         };
         assert!(sample.get(field).is_none(), "duplicate {field}");
         sample[field] = publication.body;
@@ -188,7 +189,7 @@ fn hashline_display_reports_comment_edits_without_a_project_path() {
             br##"#!/bin/sh
 case "$1 $2" in
   "issue view") printf '%s\n' '{"number":7,"title":"Fixture","state":"OPEN","body":"issue","url":"https://github.com/owner/repo/issues/7","comments":[{"author":{"login":"aft-bot"},"body":"old","url":"https://github.com/owner/repo/issues/7#issuecomment-901","createdAt":"2026-09-10T12:00:00Z"}]}' ;;
-  "api --method") printf '%s\n' '{}' ;;
+  "api --method") cat >/dev/null; printf '%s\n' '{}' ;;
   "api "*) printf '%s\n' '[]' ;;
   *) exit 1 ;;
 esac
