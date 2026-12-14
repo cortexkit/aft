@@ -55,7 +55,7 @@ type Manifest = {
   registration_profile_manifest: {
     profiles: Profile[];
     checked_expected_sets: Record<string, string[]>;
-    host_only_allowlist: Array<{ harness: string; tool: string }>;
+    host_only_allowlist: Array<{ harness: string; tool: string; parameter?: string }>;
   };
   shared_tool_inventory: {
     tools: Array<{ opencode: string; pi: string }>;
@@ -156,7 +156,7 @@ function sorted(values: Iterable<string>): string[] {
 function exceptionNames(harness: "opencode" | "pi"): Set<string> {
   const names = new Set<string>();
   for (const entry of manifest.registration_profile_manifest.host_only_allowlist) {
-    if (entry.harness !== harness) continue;
+    if (entry.harness !== harness || entry.parameter) continue;
     for (const name of entry.tool.split("/")) names.add(name);
   }
   return names;
@@ -304,15 +304,32 @@ function canonicalizeSchema(toolName: string, value: unknown): JsonValue {
 }
 
 function canonicalProjection(
+  harness: "opencode" | "pi",
   name: string,
   definition: { description?: string; args?: Record<string, unknown>; parameters?: unknown },
 ): string {
   // Host-specific field descriptions, wrappers, and compatibility aliases are
   // deliberately outside the shared projection. The top-level tool identity is
   // retained so a profile cannot pass by comparing only a schema intersection.
-  const schema = definition.args
-    ? schemaForOpenCode(definition as { args: Record<string, unknown> })
-    : schemaForPi(definition);
+  const schema = structuredClone(
+    definition.args
+      ? schemaForOpenCode(definition as { args: Record<string, unknown> })
+      : schemaForPi(definition),
+  );
+  const hostOnlyParameters = new Set(
+    manifest.registration_profile_manifest.host_only_allowlist
+      .filter((entry) => entry.harness === harness && entry.tool === name)
+      .flatMap((entry) => (entry.parameter ? [entry.parameter] : [])),
+  );
+  const properties = schema.properties;
+  if (properties && typeof properties === "object" && !Array.isArray(properties)) {
+    for (const parameter of hostOnlyParameters) delete (properties as JsonObject)[parameter];
+  }
+  if (Array.isArray(schema.required)) {
+    schema.required = schema.required.filter(
+      (parameter) => !hostOnlyParameters.has(String(parameter)),
+    );
+  }
   return JSON.stringify({
     name,
     description: name,
@@ -442,8 +459,9 @@ describe("v0.49 production registration profiles", () => {
       const name = inventoryTool.opencode;
       expect(hostOnly.has(name)).toBe(false);
       const piName = inventoryTool.pi;
-      expect(canonicalProjection(name, opencode[name])).toBe(
+      expect(canonicalProjection("opencode", name, opencode[name])).toBe(
         canonicalProjection(
+          "pi",
           piName,
           pi.get(piName) as unknown as { description?: string; parameters?: unknown },
         ),
@@ -451,8 +469,9 @@ describe("v0.49 production registration profiles", () => {
     }
     for (const inventoryTool of manifest.shared_tool_inventory.host_control_tools) {
       const name = inventoryTool.name;
-      expect(canonicalProjection(name, opencode[name])).toBe(
+      expect(canonicalProjection("opencode", name, opencode[name])).toBe(
         canonicalProjection(
+          "pi",
           name,
           pi.get(name) as unknown as { description?: string; parameters?: unknown },
         ),
