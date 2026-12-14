@@ -411,6 +411,15 @@ pub(super) fn run(
     task.remote_worker_running.store(false, Ordering::Release);
     #[cfg(any(test, feature = "test-support"))]
     seams::note_remote_worker_exit(&task.task_id);
+    #[cfg(test)]
+    if let Some(clock) = task
+        .state
+        .lock()
+        .ok()
+        .and_then(|state| seams::reattach_clock(state.metadata.project_root.as_deref()?))
+    {
+        clock.worker_exits.send_modify(|exits| *exits += 1);
+    }
 }
 
 fn finish_runner_error(registry: &BgTaskRegistry, task: &Arc<BgTask>, mut error: String) {

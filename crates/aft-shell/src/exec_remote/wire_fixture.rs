@@ -1662,6 +1662,7 @@ pub enum OutageReplay {
     NotFound,
     Unknown,
     Close,
+    RejectedFrame,
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -1908,6 +1909,9 @@ async fn outage_daemon_with(
                                         replies.push(frame_of(FrameType::StreamEnd, vec![]));
                                     } else if matches!(replay, OutageReplay::NotFound) {
                                         replies.push(reply(FrameType::Error, json!({"code":"job_not_found", "message":"job not found"})));
+                                    } else if matches!(replay, OutageReplay::RejectedFrame) {
+                                        replies.push(frame_of(FrameType::StreamData, b"not JSON".to_vec()));
+                                        replies.push(frame_of(FrameType::StreamEnd, vec![]));
                                     } else if matches!(replay, OutageReplay::Queued | OutageReplay::QueuedWire(_) | OutageReplay::Silent) {
                                         // Attach need not replay Accepted. A queued job may send
                                         // only display progress, or stay quiet until it finishes.
