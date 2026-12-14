@@ -14,7 +14,13 @@ import {
   renderMutationResult,
 } from "../tools/hoisted.js";
 import { makeContext, makeResult, mockTheme, renderToString } from "./render-test-helpers.js";
-import { executeTool, makeMockApi, makeMockBridge, makePluginContext } from "./tool-test-utils.js";
+import {
+  executeTool,
+  makeExtContext,
+  makeMockApi,
+  makeMockBridge,
+  makePluginContext,
+} from "./tool-test-utils.js";
 
 describe("hoisted renderers", () => {
   test("renderMutationCall shows the tool name and path", () => {
@@ -75,6 +81,90 @@ describe("hoisted renderers", () => {
 
     expect(out).toContain("+4/-4, 2 edits");
     expect(out).toContain("diff truncated");
+  });
+
+  test.each([
+    ["default", "issue"],
+    ["default", "pr"],
+    ["hashline", "issue"],
+    ["hashline", "pr"],
+  ])("%s edit shows the saved %s comment diff", async (mode: string, scheme: string) => {
+    const { api, tools } = makeMockApi();
+    const resource = `${scheme}://1/comments/1`;
+    const commentUrl = "https://example.invalid/comment";
+    const text = `${commentUrl}\nComment ordinal: 1\nNotice`;
+    const hashline = mode === "hashline";
+    const args = hashline
+      ? { patch: `[${resource}#2543]\nPUT 1:\n+two` }
+      : { path: resource, edits: [{ oldString: "one", newString: "two" }] };
+    const { bridge, calls } = makeMockBridge((command) => {
+      if (command === "hashline_preflight") {
+        return { success: true, affected_paths: [resource], mv_destinations: [] };
+      }
+      expect(command).toBe("edit");
+      if (calls.at(-1)?.params.preview === true) {
+        return { success: true, preview_diff: "two\n" };
+      }
+      return {
+        success: true,
+        resource,
+        ordinal: 1,
+        comment_url: commentUrl,
+        text,
+        replacements: 1,
+        diff: { before: "one\n", after: "two\n", additions: 1, deletions: 1 },
+        metadata: {
+          diff: `Index: ${resource}\n===================================================================\n--- ${resource}\n+++ ${resource}\n@@ -1 +1 @@\n-one\n+two\n`,
+        },
+      };
+    });
+    registerHoistedTools(
+      api,
+      makePluginContext(bridge, {
+        config: { ...(hashline && { edit_mode: "hashline" }), github: { read: true, write: true } },
+        hashlineEffective: hashline,
+      }),
+      {
+        hoistRead: false,
+        hoistWrite: false,
+        hoistEdit: true,
+        hoistGrep: false,
+        restrictToProjectRoot: true,
+      },
+    );
+    const extCtx = {
+      ...makeExtContext(),
+      hasUI: true,
+      ui: {
+        confirm: async (title: string, body: string) => {
+          expect(title).toBe("Edit GitHub comment?");
+          expect(body).toBe("two\n");
+          return true;
+        },
+      },
+    } as ReturnType<typeof makeExtContext>;
+
+    const tool = tools.get("edit")!;
+    const result = (await executeTool(tool, args, extCtx)) as AgentToolResult<unknown>;
+    expect(result.content).toEqual([{ type: "text", text }]);
+    const savedResult = JSON.parse(JSON.stringify(result));
+    expect(savedResult.details).toMatchObject({
+      additions: 1,
+      deletions: 1,
+      replacements: 1,
+      diff: "-1 one\n+1 two",
+    });
+    for (const expanded of [false, true]) {
+      const view = tool.renderResult?.(
+        savedResult,
+        { expanded, isPartial: false },
+        mockTheme,
+        makeContext(args),
+      ) as Component;
+      const rendered = renderToString(view);
+      expect(rendered).toContain("-1 one");
+      expect(rendered).toContain("+1 two");
+    }
   });
 
   test("shows syntax rollback instead of success for both line and symbol edits", async () => {
