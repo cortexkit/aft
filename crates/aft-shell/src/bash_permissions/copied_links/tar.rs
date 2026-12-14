@@ -19,7 +19,57 @@ struct Tar<'a> {
     extract: bool,
     recursive: bool,
     known_layout: bool,
+    /// `-h`, `--dereference` (GNU) or `-L` (bsdtar): links inside the
+    /// archived trees are followed and the files they lead to archived.
+    dereference: bool,
+    /// Whether every option is one that names no files to archive beyond
+    /// the member operands (`-T`, `--files-from` and unknown options do).
+    known_members: bool,
 }
+
+/// Short options that add no member beyond the operands. A value some of
+/// them take in the next word (`-b 20`, GNU `-H pax`) is read as a member,
+/// which only adds a path to check.
+const MEMBER_SAFE_LETTERS: &str = "AabCcfHhJjkLmOoPpSsUuvXxzZ";
+
+/// Long options that add no member beyond the operands.
+const MEMBER_SAFE_LONG: &[&str] = &[
+    "absolute-names",
+    "append",
+    "auto-compress",
+    "bzip2",
+    "catenate",
+    "concatenate",
+    "create",
+    "dereference",
+    "directory",
+    "exclude",
+    "exclude-caches",
+    "exclude-from",
+    "exclude-vcs",
+    "exclude-vcs-ignores",
+    "extract",
+    "file",
+    "format",
+    "get",
+    "group",
+    "gzip",
+    "lzma",
+    "mode",
+    "mtime",
+    "no-recursion",
+    "numeric-owner",
+    "owner",
+    "preserve-permissions",
+    "same-permissions",
+    "sort",
+    "totals",
+    "transform",
+    "update",
+    "verbose",
+    "xz",
+    "zstd",
+];
 
 impl<'a> Tar<'a> {
     fn parse(args: &'a [String], unquote: &impl Fn(&str) -> String) -> Self {
@@ -31,6 +81,8 @@ impl<'a> Tar<'a> {
             extract: false,
             recursive: true,
             known_layout: true,
+            dereference: false,
+            known_members: true,
         };
         let mut only_members = false;
         let mut args = args.iter().map(String::as_str).enumerate();
@@ -51,6 +103,7 @@ impl<'a> Tar<'a> {
                     Some(_) => raw.strip_prefix(&word[..name.len() + 3]),
                     None => args.next().map(|(_, raw)| raw),
                 };
+                tar.known_members &= MEMBER_SAFE_LONG.contains(&name);
                 match name {
                     "directory" => tar.operands.push(Operand::Directory(value_word())),
                     "file" => tar.stream = value_word().is_some_and(|word| unquote(word) == "-"),
@@ -62,11 +115,17 @@ impl<'a> Tar<'a> {
                         tar.known_layout = false;
                     }
                     "verbose" | "gzip" | "bzip2" | "xz" | "zstd" => {}
+                    "dereference" => {
+                        tar.dereference = true;
+                        tar.known_layout = false;
+                    }
                     _ => tar.known_layout = false,
                 }
             } else {
                 for (offset, option) in word.char_indices().skip(usize::from(!old_style)) {
                     let end = offset + option.len_utf8();
+                    tar.known_members &= MEMBER_SAFE_LETTERS.contains(option);
+                    tar.dereference |= matches!(option, 'h' | 'L');
                     match option {
                         'C' | 'f' => {
                             let value = if old_style || end == word.len() {
@@ -96,17 +155,20 @@ impl<'a> Tar<'a> {
     }
 }
 
+/// Inspect each member a writing tar archives. Returns `false` when its
+/// options may add members the scan can't see (`-T list`), so the trees it
+/// reads are not all known.
 pub(super) fn inspect(
     args: &[String],
     reader: Option<&[String]>,
     cwd: Option<&Path>,
     unquote: &impl Fn(&str) -> String,
     paths: &Paths<'_>,
-    inspect: &mut impl FnMut(&str, Option<&Path>, &dyn Fn(&Path) -> Placement, bool),
-) {
+    inspect: &mut impl FnMut(&str, Option<&Path>, &dyn Fn(&Path) -> Placement, bool, bool),
+) -> bool {
     let tar = Tar::parse(args, unquote);
     if !tar.create && !tar.writes {
-        return;
+        return true;
     }
     let extraction = if tar.create && tar.stream && tar.known_layout {
         reader.and_then(|reader| extraction_folder(reader, cwd, unquote, paths))
@@ -144,9 +206,11 @@ pub(super) fn inspect(
                     Placement::Filesystem(vec![root])
                 },
                 tar.recursive,
+                tar.dereference,
             ),
         }
     }
+    tar.known_members
 }
 
 fn change_folder(folder: Option<&str>, cwd: Option<&Path>, paths: &Paths<'_>) -> Option<PathBuf> {

@@ -1104,6 +1104,90 @@ async fn sandbox_escape_broca_checks_recursive_operands_before_the_card() {
     assert!(public.read_dir().unwrap().next().is_none());
 }
 
+/// A model-only head drops the plain shell ask before its escape card, so
+/// the trees a recursive command reads must be known before the card: a
+/// quoted recursive flag, and links that a recursive copy or reader follows
+/// into a read-denied folder, are refused. A recursive read the scan can't
+/// place keeps an ask instead of reaching the card.
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_broca_refuses_quoted_flags_and_followed_links_before_the_card() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    let identity = broca_head(&f);
+    let root = &identity.project_root;
+    let private = root.join("private");
+    let assets = root.join("assets");
+    let public = root.join("public");
+    for folder in [&private, &assets, &public] {
+        std::fs::create_dir(folder).unwrap();
+    }
+    let denied = private.join("denied.txt");
+    std::fs::write(&denied, "fixture denied by policy").unwrap();
+    std::fs::write(assets.join("logo.txt"), "asset").unwrap();
+    std::os::unix::fs::symlink(&private, assets.join("link")).unwrap();
+    f.ctx.update_config(|cfg| {
+        cfg.sandbox.profile.head = SandboxMode::Credentials;
+        cfg.sandbox.read_deny = vec![denied];
+    });
+    assert!(!f.ctx.config().bash_permissions);
+
+    let arguments = |command: String| json!({"command": command, "escape_sandbox": "Check the sandbox escape policy."});
+    let (private, assets, public) = (
+        private.display().to_string(),
+        assets.display().to_string(),
+        public.display().to_string(),
+    );
+    let archive = format!("{public}/assets.tar");
+    for (id, command) in [
+        ("quoted-grep", format!("grep '-r' pattern '{private}'")),
+        ("quoted-ls", format!("ls \"-R\" '{private}'")),
+        ("scp-link", format!("scp -r '{assets}' '{public}'")),
+        ("grep-link", format!("grep -R pattern '{assets}'")),
+        ("cp-link", format!("cp -RL '{assets}' '{public}'")),
+        ("tar-link", format!("tar -hcf '{archive}' '{assets}'")),
+        ("find-link", format!("find -L '{assets}' -name denied.txt")),
+    ] {
+        let refused = head_bash_reply(&f, &identity, id, arguments(command)).await;
+        let response = refused.response_for_test();
+        assert_eq!(
+            response.data["code"], "path_access_denied",
+            "{id}: {response:?}"
+        );
+    }
+    for (id, command) in [
+        (
+            "expanded-flag",
+            format!("grep \"$FLAG\" pattern '{private}'"),
+        ),
+        (
+            "unknown-option",
+            format!("grep --frobnicate -r pattern '{private}'"),
+        ),
+        ("files-from", format!("tar -T list -cf '{archive}'")),
+    ] {
+        let asked = head_bash_reply(&f, &identity, id, arguments(command)).await;
+        let response = asked.response_for_test();
+        assert_eq!(
+            response.data["code"],
+            crate::protocol::ERROR_PERMISSION_REQUIRED,
+            "{id}: {response:?}"
+        );
+    }
+    assert!(f.fake.calls("consent.request").is_empty());
+
+    // A recursive read that doesn't follow the link still reaches the card.
+    let arguments = arguments(format!("grep -r pattern '{assets}'"));
+    let completed = {
+        let _route = crate::access_policy::ask_route_guard(Some(
+            access_grants::ask_route_for_call(&identity, "bash", &arguments),
+        ));
+        submit_scoped_bash(&f, &identity, "unfollowed-link", arguments).0
+    };
+    decline_escape(&f, 0, completed).await;
+    assert!(Path::new(&public).read_dir().unwrap().next().is_none());
+}
+
 /// Every head's sandbox escape keeps the shell scanner, whether or not its
 /// route can answer shell questions. So the outside-project policy refuses, or
 /// asks about, a named write outside the project before any escape card is
