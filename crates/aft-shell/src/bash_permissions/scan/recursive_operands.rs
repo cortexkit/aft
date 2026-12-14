@@ -132,8 +132,11 @@ pub(super) fn collect(
             let readings = copy_options::readings(head, &decoded).ok_or(Unknown::Tree)?;
             for reading in readings {
                 // The source trees themselves are recorded with the other
-                // operands; only links inside them need a walk here.
-                if !copy_recurses(head, &reading) || !reading.has(&["-L", "--dereference"]) {
+                // operands; only links inside them need a walk here. GNU cp
+                // follows every link with `-L`, and also when it makes hard
+                // links (`-rl`) unless told otherwise; any `-l` counts here.
+                let follows = reading.has(&["-L", "--dereference", "-l", "--link"]);
+                if !copy_recurses(head, &reading) || !follows {
                     continue;
                 }
                 if let Some((_, sources)) = reading.split() {
@@ -146,6 +149,12 @@ pub(super) fn collect(
         "rsync" => {
             let readings = copy_options::readings(head, &decoded).ok_or(Unknown::Tree)?;
             for reading in readings {
+                // `--files-from` reads the files a list names below each
+                // source, recursive or not, and `--remote-option` (`-M`)
+                // passes options the scan doesn't read to the other side.
+                if reading.has(&["--files-from", "--remote-option", "-M"]) {
+                    return Err(Unknown::Tree);
+                }
                 if !copy_recurses(head, &reading) {
                     continue;
                 }
@@ -174,6 +183,9 @@ pub(super) fn collect(
             }
         }
         "zip" | "scp" => {
+            if head == "zip" && decoded.iter().flatten().any(|word| zip_names_unknown(word)) {
+                return Err(Unknown::Tree);
+            }
             // `zip -R` walks the working folder for files matching its
             // patterns.
             let patterns = head == "zip"
@@ -203,6 +215,21 @@ pub(super) fn collect(
         _ => {}
     }
     Ok(())
+}
+
+/// Whether a zip word makes zip archive files the scan can't name: `-@`
+/// (`--names-stdin`) reads names from standard input, `-x@list` and
+/// `-i@list` read patterns from a file, and a shortened long option may be
+/// one of these or a recursive one.
+fn zip_names_unknown(word: &str) -> bool {
+    if let Some(long) = word.strip_prefix("--") {
+        let name = long.split_once('=').map_or(long, |(name, _)| name);
+        return name == "names-stdin"
+            || ["names-stdin", "recurse-paths", "recurse-patterns"]
+                .iter()
+                .any(|full| full.len() > name.len() && full.starts_with(name) && !name.is_empty());
+    }
+    word.starts_with('-') && word.contains('@')
 }
 
 /// Record `target` as a tree accessed with `operation`, and with `follows`
@@ -461,5 +488,73 @@ mod tests {
         assert_eq!(file_command_scope("rm", &["'-r'", "x"]), GrantKind::Subtree);
         assert_eq!(file_command_scope("rm", &["--", "\"$o\""]), GrantKind::File);
         assert_eq!(file_command_scope("rm", &["-f", "x"]), GrantKind::File);
+    }
+
+    /// An option that takes a value takes it, separate or attached, so the
+    /// value is never read as an option that stops the walk, and one tar or
+    /// GNU tool reading a value where another reads a flag counts both ways.
+    #[test]
+    fn option_values_never_hide_the_trees_a_command_walks() {
+        let (_project, root) = linked_project();
+        let (private, other) = (root.join("private"), root.join("other"));
+        for (command, tree) in [
+            // `--no-recursion` is the pattern `--exclude` takes.
+            ("tar -cf out.tar --exclude --no-recursion private", &private),
+            ("tar -c -X --no-recursion -f out.tar private", &private),
+            ("tar cXf --no-recursion out.tar private", &private),
+            // GNU tar stops recursing only for the members after it.
+            ("tar -cf out.tar private --no-recursion", &private),
+            // GNU reads `80` and `3` as values and walks the working folder.
+            ("ls -R -w 80", &root),
+            ("grep -r -C 3 pattern", &root),
+            // BSD grep follows links with `-S`, and GNU cp makes hard links
+            // to what links lead to with `-rl`.
+            ("grep -rS pattern assets", &other),
+            ("cp -rl assets dest", &other),
+        ] {
+            let (asks, targets) =
+                capture_omitted_targets(|| scan_with_project_root(command, &root, &root));
+            assert!(
+                reads_tree(&targets, tree),
+                "{command}: {targets:?} {asks:?}"
+            );
+            assert!(
+                !asks.iter().any(|ask| ask.unreadable),
+                "{command}: {asks:?}"
+            );
+        }
+        // A recursive flag decides alone; the value of `-d` is not needed.
+        let (asks, targets) = capture_omitted_targets(|| {
+            scan_with_project_root("grep -r -d \"$M\" pattern private", &root, &root)
+        });
+        assert!(reads_tree(&targets, &private), "{targets:?}");
+        assert!(!asks.iter().any(|ask| ask.unreadable), "{asks:?}");
+    }
+
+    #[test]
+    fn option_values_the_scan_cannot_read_keep_an_unreadable_ask() {
+        let (_project, root) = linked_project();
+        for command in [
+            // The value decides whether grep walks the folder.
+            "grep -d \"${MODE:-recurse}\" pattern private",
+            "grep --directories=\"$M\" pattern private",
+            "grep --directories \"$M\" pattern private",
+            "grep -d\"$M\" pattern private",
+            // One tar reads the next word as a value, the other as an option.
+            "tar -c -L --no-recursion -f out.tar private",
+            "tar -cLf out.tar private",
+            // Names and options from elsewhere.
+            "zip -r -@ out.zip",
+            "zip -r --names-stdin out.zip",
+            "zip --recurse out.zip assets",
+            "rsync --files-from=list . dest",
+            "rsync -a -M--copy-links assets dest",
+            "find -D tree private -name x",
+            "find -files0-from list -name x",
+        ] {
+            let (asks, _) =
+                capture_omitted_targets(|| scan_with_project_root(command, &root, &root));
+            assert!(asks.iter().any(|ask| ask.unreadable), "{command}: {asks:?}");
+        }
     }
 }

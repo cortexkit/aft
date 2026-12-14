@@ -8,7 +8,8 @@ pub(in super::super) fn is_tar(head: &str) -> bool {
 
 enum Operand<'a> {
     Directory(Option<&'a str>),
-    Member(&'a str),
+    /// A member as written, and whether tar walks it when it is a folder.
+    Member(&'a str, bool),
 }
 
 struct Tar<'a> {
@@ -17,7 +18,6 @@ struct Tar<'a> {
     create: bool,
     writes: bool,
     extract: bool,
-    recursive: bool,
     known_layout: bool,
     /// `-h`, `--dereference` (GNU) or `-L` (bsdtar): links inside the
     /// archived trees are followed and the files they lead to archived.
@@ -27,10 +27,35 @@ struct Tar<'a> {
     known_members: bool,
 }
 
-/// Short options that add no member beyond the operands. A value some of
-/// them take in the next word (`-b 20`, GNU `-H pax`) is read as a member,
-/// which only adds a path to check.
+/// Short options that add no member beyond the operands.
 const MEMBER_SAFE_LETTERS: &str = "AabCcfHhJjkLmOoPpSsUuvXxzZ";
+
+/// Short options that take a value, the rest of the word or else the next
+/// word, in both GNU tar and bsdtar.
+const VALUE_LETTERS: &str = "bCfX";
+
+/// Short options that take a value in one tar and none in the other: GNU's
+/// `-H FORMAT` and `-L LENGTH` are bsdtar's link-following flags, and
+/// bsdtar's `-s PATTERN` is GNU's `--same-order`. A next word that is not
+/// an option reads the same either way, as a member or as a value that the
+/// scan checks as a member, which only adds a path to check.
+const AMBIGUOUS_LETTERS: &str = "HLs";
+
+/// Long options among [`MEMBER_SAFE_LONG`] that take a value, after `=` or
+/// in the next word.
+const VALUED_LONG: &[&str] = &[
+    "directory",
+    "exclude",
+    "exclude-from",
+    "file",
+    "format",
+    "group",
+    "mode",
+    "mtime",
+    "owner",
+    "sort",
+    "transform",
+];
 
 /// Long options that add no member beyond the operands.
 const MEMBER_SAFE_LONG: &[&str] = &[
@@ -79,39 +104,45 @@ impl<'a> Tar<'a> {
             create: false,
             writes: false,
             extract: false,
-            recursive: true,
             known_layout: true,
             dereference: false,
             known_members: true,
         };
         let mut only_members = false;
-        let mut args = args.iter().map(String::as_str).enumerate();
+        // GNU tar reads `--no-recursion` for the members after it only, and
+        // bsdtar for all of them, so each member walks unless it follows one.
+        let mut recursing = true;
+        let mut args = args.iter().map(String::as_str).enumerate().peekable();
         while let Some((index, raw)) = args.next() {
             let word = unquote(raw);
             // Traditional tar bundles options in the first word without a
             // dash. Values for these letters are separate arguments.
             let old_style = index == 0 && !word.starts_with('-');
             if only_members || (!old_style && (!word.starts_with('-') || word == "-")) {
-                tar.operands.push(Operand::Member(raw));
+                tar.operands.push(Operand::Member(raw, recursing));
             } else if word == "--" {
                 only_members = true;
             } else if let Some(long) = word.strip_prefix("--") {
                 let (name, value) = long
                     .split_once('=')
                     .map_or((long, None), |(n, v)| (n, Some(v)));
-                let mut value_word = || match value {
-                    Some(_) => raw.strip_prefix(&word[..name.len() + 3]),
-                    None => args.next().map(|(_, raw)| raw),
-                };
                 tar.known_members &= MEMBER_SAFE_LONG.contains(&name);
+                // Every option that takes a value takes it here, so the next
+                // word is never read as an option of its own: in
+                // `--exclude --no-recursion`, the second word is a pattern.
+                let value = match value {
+                    Some(_) => raw.strip_prefix(&word[..name.len() + 3]),
+                    None if VALUED_LONG.contains(&name) => args.next().map(|(_, raw)| raw),
+                    None => None,
+                };
                 match name {
-                    "directory" => tar.operands.push(Operand::Directory(value_word())),
-                    "file" => tar.stream = value_word().is_some_and(|word| unquote(word) == "-"),
+                    "directory" => tar.operands.push(Operand::Directory(value)),
+                    "file" => tar.stream = value.is_some_and(|word| unquote(word) == "-"),
                     "create" => tar.create = true,
                     "append" | "catenate" | "concatenate" | "update" => tar.writes = true,
                     "extract" | "get" => tar.extract = true,
                     "no-recursion" => {
-                        tar.recursive = false;
+                        recursing = false;
                         tar.known_layout = false;
                     }
                     "verbose" | "gzip" | "bzip2" | "xz" | "zstd" => {}
@@ -126,22 +157,37 @@ impl<'a> Tar<'a> {
                     let end = offset + option.len_utf8();
                     tar.known_members &= MEMBER_SAFE_LETTERS.contains(option);
                     tar.dereference |= matches!(option, 'h' | 'L');
-                    match option {
-                        'C' | 'f' => {
-                            let value = if old_style || end == word.len() {
-                                args.next().map(|(_, raw)| raw)
-                            } else {
-                                raw.strip_prefix(&word[..end])
-                            };
-                            if option == 'C' {
-                                tar.operands.push(Operand::Directory(value));
-                            } else {
-                                tar.stream = value.is_some_and(|word| unquote(word) == "-");
-                            }
-                            if !old_style {
-                                break;
-                            }
+                    if AMBIGUOUS_LETTERS.contains(option) {
+                        tar.known_layout = false;
+                        // One tar reads the words after the letter as its
+                        // value and the other as more options, so an option
+                        // there (`-L --no-recursion`, `-Lf out.tar`) means
+                        // different members to each.
+                        let next_is_option = args
+                            .peek()
+                            .is_some_and(|&(_, next)| unquote(next).starts_with('-'));
+                        if old_style || end != word.len() || next_is_option {
+                            tar.known_members = false;
                         }
+                        continue;
+                    }
+                    if VALUE_LETTERS.contains(option) {
+                        let value = if old_style || end == word.len() {
+                            args.next().map(|(_, raw)| raw)
+                        } else {
+                            raw.strip_prefix(&word[..end])
+                        };
+                        match option {
+                            'C' => tar.operands.push(Operand::Directory(value)),
+                            'f' => tar.stream = value.is_some_and(|word| unquote(word) == "-"),
+                            _ => tar.known_layout = false,
+                        }
+                        if !old_style {
+                            break;
+                        }
+                        continue;
+                    }
+                    match option {
                         'c' => tar.create = true,
                         'A' | 'r' | 'u' => tar.writes = true,
                         'x' => tar.extract = true,
@@ -179,7 +225,7 @@ pub(super) fn inspect(
     for operand in tar.operands {
         match operand {
             Operand::Directory(word) => folder = change_folder(word, folder.as_deref(), paths),
-            Operand::Member(word) => inspect(
+            Operand::Member(word, recursive) => inspect(
                 word,
                 folder.as_deref(),
                 &|_| {
@@ -205,7 +251,7 @@ pub(super) fn inspect(
                     }
                     Placement::Filesystem(vec![root])
                 },
-                tar.recursive,
+                recursive,
                 tar.dereference,
             ),
         }
@@ -239,7 +285,7 @@ fn extraction_folder(
             }
             // A filtered extraction may not restore the links the writer
             // walked. Do not assume it restored the whole tree.
-            Operand::Member(_) => return None,
+            Operand::Member(..) => return None,
         }
     }
     folder
