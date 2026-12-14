@@ -3083,6 +3083,16 @@ fn match_heading_identity(
             .cloned()
             .collect();
 
+        for candidate in headings.iter().filter(|candidate| {
+            explicit_heading_anchor_id(&candidate.symbol.name).as_deref() == Some(anchor_query)
+        }) {
+            if !matches.iter().any(|existing| {
+                existing.file == candidate.file && existing.symbol == candidate.symbol
+            }) {
+                matches.push(candidate.clone());
+            }
+        }
+
         let normalized_query = normalize_heading_label(query);
         let query_slug = slugify_heading_label(&normalized_query);
         if !query_slug.is_empty() {
@@ -3152,26 +3162,137 @@ fn qualified_heading_name(symbol: &Symbol) -> String {
     format!("{}.{}", symbol.scope_chain.join("."), symbol.name)
 }
 
+fn strip_trailing_heading_anchor_suffix(input: &str) -> &str {
+    let mut current = input.trim_end();
+    loop {
+        let stripped = strip_single_trailing_anchor_suffix(current);
+        if stripped.len() == current.len() {
+            return current;
+        }
+        current = stripped.trim_end();
+    }
+}
+
+fn strip_single_trailing_anchor_suffix(input: &str) -> &str {
+    if let Some(without) = strip_trailing_bracket_anchor(input, '[', ']') {
+        return without;
+    }
+    if let Some(without) = strip_trailing_bracket_anchor(input, '{', '}') {
+        return without;
+    }
+    input
+}
+
+fn strip_trailing_bracket_anchor(input: &str, open: char, close: char) -> Option<&str> {
+    if !input.ends_with(close) {
+        return None;
+    }
+    let open_pos = input.rfind(open)?;
+    let inner = input[open_pos + open.len_utf8()..input.len() - close.len_utf8()].trim();
+    let id = inner.strip_prefix('#')?.trim();
+    let id = id.split_whitespace().next().unwrap_or("");
+    if id.is_empty() {
+        return None;
+    }
+    let prefix = input[..open_pos].trim_end();
+    if prefix.is_empty() {
+        return None;
+    }
+    Some(prefix)
+}
+
+fn explicit_heading_anchor_id(name: &str) -> Option<String> {
+    let trimmed = name.trim_end();
+    for (open, close) in [('[', ']'), ('{', '}')] {
+        if !trimmed.ends_with(close) {
+            continue;
+        }
+        let Some(open_pos) = trimmed.rfind(open) else {
+            continue;
+        };
+        let inner = trimmed[open_pos + 1..trimmed.len() - 1].trim();
+        let Some(id) = inner.strip_prefix('#') else {
+            continue;
+        };
+        let id = id.split_whitespace().next().unwrap_or("").trim();
+        if !id.is_empty() {
+            return Some(id.to_string());
+        }
+    }
+    None
+}
+
+fn qualified_heading_base_name(symbol: &Symbol) -> String {
+    if symbol.scope_chain.is_empty() {
+        return strip_trailing_heading_anchor_suffix(&symbol.name).to_string();
+    }
+    let mut parts: Vec<&str> = symbol
+        .scope_chain
+        .iter()
+        .map(|scope| strip_trailing_heading_anchor_suffix(scope))
+        .collect();
+    parts.push(strip_trailing_heading_anchor_suffix(&symbol.name));
+    parts.join(".")
+}
+
+fn normalize_heading_base_label(input: &str) -> String {
+    normalize_heading_label(strip_trailing_heading_anchor_suffix(input))
+}
+
+fn normalize_qualified_heading_base(symbol: &Symbol) -> String {
+    normalize_heading_label(&qualified_heading_base_name(symbol))
+}
+
 fn heading_identity_is_exact(symbol: &Symbol, query: &str) -> bool {
-    symbol.name == query || qualified_heading_name(symbol) == query
+    if symbol.name == query || qualified_heading_name(symbol) == query {
+        return true;
+    }
+    let query_base = strip_trailing_heading_anchor_suffix(query);
+    let symbol_base = strip_trailing_heading_anchor_suffix(&symbol.name);
+    if !symbol_base.is_empty() && (symbol_base == query || symbol_base == query_base) {
+        return true;
+    }
+    let qualified_base = qualified_heading_base_name(symbol);
+    !qualified_base.is_empty() && (qualified_base == query || qualified_base == query_base)
 }
 
 fn heading_identity_is_normalized(symbol: &Symbol, query: &str) -> bool {
-    normalize_heading_label(&symbol.name) == query
+    if normalize_heading_label(&symbol.name) == query
         || normalize_heading_label(&qualified_heading_name(symbol)) == query
+    {
+        return true;
+    }
+    let query_base = normalize_heading_label(strip_trailing_heading_anchor_suffix(query));
+    normalize_heading_base_label(&symbol.name) == query
+        || normalize_qualified_heading_base(symbol) == query
+        || normalize_heading_base_label(&symbol.name) == query_base
+        || normalize_qualified_heading_base(symbol) == query_base
 }
 
 fn heading_identity_is_case_insensitive(symbol: &Symbol, query: &str) -> bool {
-    normalize_heading_label(&symbol.name).to_lowercase() == query
+    if normalize_heading_label(&symbol.name).to_lowercase() == query
         || normalize_heading_label(&qualified_heading_name(symbol)).to_lowercase() == query
+    {
+        return true;
+    }
+    let query_base = normalize_heading_label(strip_trailing_heading_anchor_suffix(query));
+    let query_base = query_base.to_lowercase();
+    normalize_heading_base_label(&symbol.name).to_lowercase() == query
+        || normalize_qualified_heading_base(symbol).to_lowercase() == query
+        || normalize_heading_base_label(&symbol.name).to_lowercase() == query_base
+        || normalize_qualified_heading_base(symbol).to_lowercase() == query_base
 }
 
 fn heading_identity_has_slug(symbol: &Symbol, query_slug: &str) -> bool {
-    slugify_heading_label(&normalize_heading_label(&symbol.name)) == query_slug
+    if slugify_heading_label(&normalize_heading_label(&symbol.name)) == query_slug
         || slugify_heading_label(&normalize_heading_label(&qualified_heading_name(symbol)))
             == query_slug
+    {
+        return true;
+    }
+    slugify_heading_label(&normalize_heading_base_label(&symbol.name)) == query_slug
+        || slugify_heading_label(&normalize_qualified_heading_base(symbol)) == query_slug
 }
-
 fn normalize_heading_label(input: &str) -> String {
     let mut value = collapse_heading_whitespace(&strip_markdown_links(input));
 
@@ -5310,6 +5431,99 @@ def local():
     #[test]
     fn zoom_html_heading_miss_steers_to_ranged_headings() {
         assert_heading_miss_steering("zoom_steering.html");
+    }
+
+    #[test]
+    fn zoom_heading_plain_text_matches_trailing_explicit_id() {
+        let ctx = make_ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("converted.md");
+        let url = "https://example.com/docs";
+        let source = "# What Nuance Live is [#what-it-is]\n\nintro\n\n## FAQ [#faq]\n\nfaq body\n\n## Guide {#guide}\n\nguide body\n";
+        std::fs::write(&path, source).unwrap();
+        let lines = source.lines().collect::<Vec<_>>();
+        let req = make_zoom_request("heading-explicit-id", url, "FAQ", None);
+        let ask = |name: &str| {
+            zoom_one_symbol(
+                &req,
+                &ctx,
+                &path,
+                url,
+                source,
+                &lines,
+                name,
+                0,
+                false,
+                &mut ZoomAnalysisMemo::default(),
+            )
+        };
+
+        for plain in ["FAQ", "What Nuance Live is", "Guide"] {
+            let found = ask(plain);
+            assert!(found.success, "{plain}: {found:?}");
+            assert_eq!(found.data["kind"], "heading", "{plain}");
+        }
+        for anchor in ["#faq", "#what-it-is", "#guide"] {
+            let found = ask(anchor);
+            assert!(found.success, "{anchor}: {found:?}");
+            assert_eq!(found.data["kind"], "heading", "{anchor}");
+        }
+        for full in [
+            "FAQ [#faq]",
+            "What Nuance Live is [#what-it-is]",
+            "Guide {#guide}",
+        ] {
+            let found = ask(full);
+            assert!(found.success, "{full}: {found:?}");
+        }
+
+        // The outline keeps the raw names with their explicit ids.
+        let names: Vec<String> = ctx
+            .provider()
+            .list_symbols(&path)
+            .unwrap()
+            .iter()
+            .map(|symbol| symbol.name.clone())
+            .collect();
+        assert!(names.contains(&"FAQ [#faq]".to_string()), "{names:?}");
+        assert!(
+            names.contains(&"What Nuance Live is [#what-it-is]".to_string()),
+            "{names:?}"
+        );
+        assert!(names.contains(&"Guide {#guide}".to_string()), "{names:?}");
+    }
+
+    #[test]
+    fn zoom_heading_plain_text_keeps_ambiguity_across_explicit_ids() {
+        let ctx = make_ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("converted.md");
+        let url = "https://example.com/docs";
+        let source = "## FAQ [#first]\n\nfirst body\n\n## FAQ [#second]\n\nsecond body\n";
+        std::fs::write(&path, source).unwrap();
+        let lines = source.lines().collect::<Vec<_>>();
+        let req = make_zoom_request("heading-explicit-ambiguous", url, "FAQ", None);
+        let ask = |name: &str| {
+            zoom_one_symbol(
+                &req,
+                &ctx,
+                &path,
+                url,
+                source,
+                &lines,
+                name,
+                0,
+                false,
+                &mut ZoomAnalysisMemo::default(),
+            )
+        };
+
+        let ambiguous = ask("FAQ");
+        assert_eq!(ambiguous.data["kind"], "ambiguous_symbol", "{ambiguous:?}");
+        let first = ask("#first");
+        assert!(first.success, "#first: {first:?}");
+        let second = ask("#second");
+        assert!(second.success, "#second: {second:?}");
     }
 
     #[test]
