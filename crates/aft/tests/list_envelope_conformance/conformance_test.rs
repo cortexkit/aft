@@ -463,7 +463,7 @@ fn producer_bounds_resolve_to_their_real_surfaces_or_internal_exclusions() {
         ),
         (
             "commands/semantic_search/exact_lane.rs",
-            "execute_fallback_mode",
+            "execute_fallback_scoped",
             "payload.results",
         ),
         (

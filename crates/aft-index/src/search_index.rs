@@ -70,6 +70,8 @@ pub enum ExactEvidenceScope {
     /// from the identifier-shaped words of the query (`snake_case`,
     /// `camelCase`, `a::b`).
     DefinitionsMentioning(Vec<String>),
+    /// Definitions of the requested name and case-sensitive literal evidence.
+    Declaration,
 }
 
 #[doc(hidden)]
@@ -508,12 +510,16 @@ impl SearchIndexSnapshot {
     ) -> std::io::Result<Vec<ExactPassMatch>> {
         #[cfg(any(test, feature = "test-support"))]
         let measured_start = Instant::now();
-        let phrase = exact_lane::exact_phrase(query);
+        let declaration = (scope == &ExactEvidenceScope::Declaration)
+            .then(|| exact_lane::DeclarationQuery::new(query))
+            .flatten();
+        let legacy_query = if declaration.is_none() { query } else { "" };
+        let phrase = exact_lane::exact_phrase(legacy_query);
         let norm_phrase = exact_lane::normalize_exact_phrase(phrase);
-        let content_tokens = exact_lane::exact_verification_tokens(query);
-        let literal = crate::search_b2::router::is_hyphenated_literal(query);
+        let content_tokens = exact_lane::exact_verification_tokens(legacy_query);
+        let literal = crate::search_b2::router::is_hyphenated_literal(legacy_query);
         let mut literal_postings = HashMap::new();
-        let member = exact_lane::qualified_member_name(query);
+        let member = exact_lane::qualified_member_name(legacy_query);
 
         let mut candidate_file_ids = BTreeSet::new();
 
@@ -557,13 +563,21 @@ impl SearchIndexSnapshot {
         // hyphenated literal can only match through its own phrase trigrams,
         // so an empty candidate set already proves no file contains it.
         if candidate_file_ids.is_empty()
+            && declaration.is_none()
             && (phrase.len() < 3 || (content_tokens.is_empty() && !literal))
         {
             candidate_file_ids.extend(self.active_file_ids());
         }
 
         let unscoped_candidates = candidate_file_ids.len();
-        if let Some(bound) =
+        if let Some(declaration) = &declaration {
+            // Both a definition and a verbatim declaration head contain the name.
+            candidate_file_ids =
+                match self.files_possibly_containing(declaration.name, &mut literal_postings)? {
+                    Some(ids) => ids.iter().copied().collect(),
+                    None => self.active_file_ids().into_iter().collect(),
+                };
+        } else if let Some(bound) =
             self.exact_evidence_bound(scope, &norm_phrase, &content_tokens, &mut literal_postings)?
         {
             // The evidence bound is built from the query's own words, which a
@@ -629,14 +643,18 @@ impl SearchIndexSnapshot {
             let digest = file.digest();
             files_hashed += 1;
 
-            let verified = exact_lane::verify_cached_exact_matches_in_text_with_member(
-                &file_entry.path,
-                text,
-                digest,
-                &norm_phrase,
-                &content_tokens,
-                member.as_ref().map(|member| member.member.as_str()),
-            );
+            let verified = if let Some(declaration) = &declaration {
+                declaration.verify(&file_entry.path, text)
+            } else {
+                exact_lane::verify_cached_exact_matches_in_text_with_member(
+                    &file_entry.path,
+                    text,
+                    digest,
+                    &norm_phrase,
+                    &content_tokens,
+                    member.as_ref().map(|member| member.member.as_str()),
+                )
+            };
             if verified.is_none() && fresh {
                 // Read only for this check, and it found nothing: later
                 // phases are not expected to want the file.
@@ -688,7 +706,7 @@ impl SearchIndexSnapshot {
         literal_postings: &mut HashMap<String, Option<Vec<u32>>>,
     ) -> std::io::Result<Option<Vec<u32>>> {
         let (keeps_window, declaration_mentions) = match scope {
-            ExactEvidenceScope::All => return Ok(None),
+            ExactEvidenceScope::All | ExactEvidenceScope::Declaration => return Ok(None),
             ExactEvidenceScope::Phrase => (false, None),
             ExactEvidenceScope::PhraseAndWindow => (true, None),
             ExactEvidenceScope::DefinitionsMentioning(tokens) => (true, Some(tokens.as_slice())),

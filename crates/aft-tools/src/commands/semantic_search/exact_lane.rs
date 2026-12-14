@@ -6,10 +6,11 @@ use std::time::{Duration, Instant};
 use super::memo::{
     compute_content_digest, ExactMemoStore, MemoError, MemoKey, ServeOutcome, VerifiedExactSet,
 };
+use super::{request_files, telemetry, HybridResult};
 use crate::commands::data_search::TextIndex;
 use crate::commands::semantic_search::comparator::{score_free_r3_cmp, CandidateResult};
 use crate::commands::semantic_search::generation_token::GenerationToken;
-use crate::commands::semantic_search::plan_table::SearchLaneKind;
+use crate::commands::semantic_search::plan_table::{SearchLaneKind, SearchShape};
 use crate::commands::semantic_search::{LaneExecution, LaneInput, SearchLane};
 pub use crate::search_index::exact_lane::{
     exact_phrase, exact_verification_tokens, is_definition_source, normalize_exact_phrase,
@@ -17,12 +18,111 @@ pub use crate::search_index::exact_lane::{
     verify_exact_matches_in_text, verify_exact_matches_in_text_with_member, QualifiedMember,
 };
 pub(crate) use crate::search_index::exact_lane::{
-    is_qualified_name, prepare_exact_text, verify_cached_exact_matches_in_text_with_member,
+    identifier_boundaries, is_identifier_char, is_qualified_name, prepare_exact_text,
+    verify_cached_exact_matches_in_text_with_member, DeclarationQuery,
 };
 use crate::search_index::{
-    read_search_corpus_file, SearchCorpusEligibility, SearchIndex, SearchIndexSnapshot,
-    DEFAULT_MAX_FILE_SIZE,
+    read_request_corpus_file, read_search_corpus_file, RequestCorpusFile, SearchCorpusEligibility,
+    SearchIndex, SearchIndexSnapshot, DEFAULT_MAX_FILE_SIZE,
 };
+use crate::search_state::waits::{self, SearchWait};
+use crate::symbols::SymbolKind;
+
+pub(super) fn lexical_candidate_exactness(
+    file: &Path,
+    query: &str,
+    content_tokens: &[String],
+) -> (bool, usize, Option<usize>) {
+    let _cost = telemetry::CostPhase::start("lexical_exactness");
+    let files = request_files::current();
+    let Ok(fetched) = waits::timed(SearchWait::FileRead, || {
+        request_files::read_through(files.as_deref(), file, |path| {
+            crate::large_read::counted(
+                crate::large_read::Site::LexicalExactness,
+                super::read_whole_source_file_at(path, crate::large_read::Site::LexicalExactness),
+            )
+        })
+    }) else {
+        return (false, 0, None);
+    };
+    let text = fetched.file.lossy_text();
+    let normalize_cost = telemetry::CostPhase::start("lexical_normalize");
+    let prepared = prepare_exact_text(text, fetched.file.digest());
+    let normalized_text = prepared.normalized();
+    drop(normalize_cost);
+    let normalized_phrase = normalize_exact_phrase(exact_phrase(query));
+    let phrase_count = if normalized_phrase.is_empty() {
+        0
+    } else {
+        normalized_text.matches(&normalized_phrase).count()
+    };
+    if phrase_count > 0 {
+        return (true, phrase_count, Some(1));
+    }
+
+    // The exact lane needs multiple tokens for a window; the lexical lane
+    // also accepts a window containing one content token.
+    if content_tokens.is_empty()
+        || content_tokens
+            .iter()
+            .any(|token| !normalized_text.contains(token))
+    {
+        return (false, 0, None);
+    }
+    if let Some(width) = crate::query_shape::minimum_content_token_window(text, content_tokens) {
+        return (true, 0, Some(width));
+    }
+    (false, 0, None)
+}
+
+/// Internal evidence ranks token windows and declarations. The public label
+/// instead describes the literal query in the returned source location.
+pub(super) fn public_exact(row: &HybridResult, query: &str, shape: SearchShape) -> bool {
+    let query = query.trim();
+    if query.is_empty() || !row.textual_evidence {
+        return false;
+    }
+    let files = request_files::current();
+    let RequestCorpusFile::Eligible { file, .. } = waits::timed(SearchWait::FileRead, || {
+        read_request_corpus_file(files.as_deref(), &row.file, DEFAULT_MAX_FILE_SIZE)
+    }) else {
+        return false;
+    };
+    let Some(source) = file.utf8() else {
+        return false;
+    };
+    let identifier = shape == SearchShape::Identifier
+        || (query.chars().all(is_identifier_char)
+            && query.chars().next().is_some_and(|c| !c.is_numeric()));
+    let located = !matches!(row.kind, SymbolKind::FileSummary) || !row.snippet.is_empty();
+    let (start, end) = if located {
+        let line = row.start_line as usize;
+        let mut newlines = memchr::memchr_iter(b'\n', source.as_bytes());
+        let start = if line == 0 {
+            0
+        } else {
+            let Some(newline) = newlines.nth(line - 1) else {
+                return false;
+            };
+            newline + 1
+        };
+        let end = newlines
+            .nth(row.end_line.saturating_sub(row.start_line) as usize)
+            .unwrap_or(source.len());
+        (start, end)
+    } else {
+        (0, source.len())
+    };
+    source[start..end].match_indices(query).any(|(offset, _)| {
+        !identifier || identifier_boundaries(source, start + offset, start + offset + query.len())
+    })
+}
+
+pub(super) fn declaration_literal_line(path: &Path, query: &str) -> Option<(u32, String)> {
+    let file = super::request_source_file(path).ok()?;
+    let source = file.utf8()?;
+    super::line_at_offset(source, source.find(query.trim())?)
+}
 
 /// Disable the default file-count cutoff; the fallback walk has a time limit.
 pub const DEFAULT_FALLBACK_FILE_LIMIT: usize = usize::MAX;
@@ -162,11 +262,12 @@ impl ExactLane {
             Ok(matches) => matches,
             Err(error) => {
                 let mut fallback = self
-                    .execute_fallback_mode(
+                    .execute_fallback_scoped(
                         project_root,
                         query,
                         include_tests,
                         &FallbackExactOptions::default(),
+                        scope,
                     )
                     .verified_set;
                 let reason = format!(
@@ -214,6 +315,23 @@ impl ExactLane {
         query: &str,
         include_tests: bool,
         options: &FallbackExactOptions,
+    ) -> FallbackExactResult {
+        self.execute_fallback_scoped(
+            project_root,
+            query,
+            include_tests,
+            options,
+            &ExactEvidenceScope::All,
+        )
+    }
+
+    fn execute_fallback_scoped(
+        &self,
+        project_root: &Path,
+        query: &str,
+        include_tests: bool,
+        options: &FallbackExactOptions,
+        scope: &ExactEvidenceScope,
     ) -> FallbackExactResult {
         let file_limit = options.file_limit.unwrap_or(self.fallback_file_limit);
         let result_limit = options.result_limit.unwrap_or(self.fallback_result_limit);
@@ -269,6 +387,9 @@ impl ExactLane {
         let norm_phrase = normalize_exact_phrase(phrase);
         let content_tokens = exact_verification_tokens(query);
         let member = qualified_member_name(query);
+        let declaration = (scope == &ExactEvidenceScope::Declaration)
+            .then(|| DeclarationQuery::new(query))
+            .flatten();
 
         let mut results = Vec::new();
         let mut file_digests = HashMap::new();
@@ -313,13 +434,18 @@ impl ExactLane {
             file_digests.insert(file_path.clone(), digest);
 
             let text = String::from_utf8_lossy(&file.bytes);
-            if let Some(mut candidates) = verify_exact_matches_in_text_with_member(
-                &file_path,
-                &text,
-                &norm_phrase,
-                &content_tokens,
-                member.as_ref().map(|member| member.member.as_str()),
-            ) {
+            let candidates = if let Some(declaration) = &declaration {
+                declaration.verify(&file_path, &text)
+            } else {
+                verify_exact_matches_in_text_with_member(
+                    &file_path,
+                    &text,
+                    &norm_phrase,
+                    &content_tokens,
+                    member.as_ref().map(|member| member.member.as_str()),
+                )
+            };
+            if let Some(mut candidates) = candidates {
                 for candidate in &mut candidates {
                     candidate.evidence.generated = file.generated;
                 }
@@ -465,13 +591,17 @@ impl ExactLane {
         } else {
             GenerationToken::new_with_str(&format!("fallback:{}", snapshot_generation.as_str()))
         };
-        let key = MemoKey::new(
+        let mut key = MemoKey::new(
             project_root,
             super::folder_scope::memo_generation(memo_generation),
             query,
             include_tests,
         )
         .with_evidence_scope(scope.clone());
+        if scope == &ExactEvidenceScope::Declaration {
+            // Case and whitespace distinguish declaration queries and their literals.
+            key.normalized_query = query.trim().to_owned();
+        }
 
         let default_opts = FallbackExactOptions::default();
         let fallback_opts = fallback_options.unwrap_or(&default_opts);
@@ -480,8 +610,13 @@ impl ExactLane {
             if let Some(index) = index {
                 Ok(self.execute_ready_mode_index(index, project_root, query, include_tests, scope))
             } else {
-                let mut fallback =
-                    self.execute_fallback_mode(project_root, query, include_tests, fallback_opts);
+                let mut fallback = self.execute_fallback_scoped(
+                    project_root,
+                    query,
+                    include_tests,
+                    fallback_opts,
+                    scope,
+                );
                 if let Some(disclosure) = &mut fallback.verified_set.bound_disclosure {
                     disclosure.push_str(&format!(
                         "; examined {} directory entries; narrow: path or query",
