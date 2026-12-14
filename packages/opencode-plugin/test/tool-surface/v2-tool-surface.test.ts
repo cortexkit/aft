@@ -177,7 +177,7 @@ describe("OpenCode V2 tool surface", () => {
     expect(hashes).toEqual({
       ...directBase.sha256,
       // Pin reviewed description changes separately from the frozen baseline.
-      aft_inspect: "99f7d7d08625c43d263299fe5a7cbe650015b6c619429b9bacebe97e31488d44",
+      aft_inspect: "df2669d92c1bbf5374f93f883c32503ab2c523a031a0fa6b2de6928aeb7e3eb9",
       aft_search: "b54e9b60c7beb92fa46d667bf9571dc40c3a7db17bc8fcbd7da1d50f792a34f7",
       aft_conflicts: "3ece160b5ff9deb3348ba49db83947d783422ebd45af048acf06aa977439ae99",
       aft_safety: "fb216b0b379bdc10a59160ecc19c8e4c20877a5941d81619f8754dc80766acdc",
