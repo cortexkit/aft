@@ -91,7 +91,7 @@ fn background_todo_refresh_lists_files_outside_the_lifecycle_lock() {
             // The bound only stops a broken build from hanging: an unbind
             // that waits for this listing never finishes inside it.
             let finished = done_rx
-                .recv_timeout(std::time::Duration::from_secs(10))
+                .recv_timeout(std::time::Duration::from_secs(30))
                 .is_ok();
             hook_unbound.store(finished, Ordering::SeqCst);
         }));

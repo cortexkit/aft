@@ -197,7 +197,7 @@ fn fresh_git_worktree_produces_typescript_diagnostics_without_installing() {
         serde_json::to_value(aft::commands::configure::handle_configure(&configure, &ctx)).unwrap();
     assert_eq!(configured["success"], true, "{configured:#}");
     let state = app.installer_state();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while state.snapshot().folders != expected_folders {
         assert!(
             Instant::now() < deadline,

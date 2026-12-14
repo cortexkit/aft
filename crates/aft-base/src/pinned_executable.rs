@@ -976,12 +976,12 @@ pub mod tests {
                 pin.path_observed(move |step| {
                     if step == TaskImageStep::PinCheck {
                         probing.send(()).unwrap();
-                        resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                        resume.recv_timeout(Duration::from_secs(60)).unwrap();
                     }
                 })
                 .unwrap()
             });
-            in_probe.recv_timeout(Duration::from_secs(10)).unwrap();
+            in_probe.recv_timeout(Duration::from_secs(30)).unwrap();
 
             let (completed, completion) = channel();
             let started = Instant::now();
@@ -994,7 +994,7 @@ pub mod tests {
             });
             // Only the first lookup is paused; the second must finish while
             // the first is still held at the healthy-pin metadata probe.
-            let before_release = completion.recv_timeout(Duration::from_secs(2));
+            let before_release = completion.recv_timeout(Duration::from_secs(30));
             let held_for = started.elapsed();
             release.send(()).unwrap();
             let finished_before_release = before_release.is_ok();

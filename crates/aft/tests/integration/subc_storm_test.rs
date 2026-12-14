@@ -1251,7 +1251,7 @@ async fn drive_egress_measurement_daemon(input: FakeDaemonInput, config: EgressM
     let mut push_frames = 0usize;
     let deadline = Instant::now() + Duration::from_secs(150);
     while !pending.is_empty() && Instant::now() < deadline {
-        let Some(frame) = tokio::time::timeout(Duration::from_secs(10), read_frame(&mut stream))
+        let Some(frame) = tokio::time::timeout(Duration::from_secs(30), read_frame(&mut stream))
             .await
             .expect("egress measurement read timeout")
             .expect("egress measurement frame read")

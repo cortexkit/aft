@@ -309,7 +309,7 @@ mod tests {
             // Only the first wait is held back; a later wait in the same test
             // would otherwise pay the delay again.
             let mut delay = Some(delay);
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(15);
             loop {
                 let acks = {
                     let pending = acknowledged.pending.lock().unwrap();

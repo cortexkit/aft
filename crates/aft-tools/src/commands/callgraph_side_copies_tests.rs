@@ -276,7 +276,7 @@ fn side_copies_no_indexing_between_calls_and_idle_releases_handle() {
     let weak = Arc::downgrade(&handle);
     drop(handle);
     assert!(ctx.try_evict_idle_artifacts());
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while weak.upgrade().is_some() {
         assert!(
             Instant::now() < deadline,

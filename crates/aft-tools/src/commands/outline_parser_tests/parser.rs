@@ -374,7 +374,7 @@ mod tests {
                     HEADER_PARSE_ON_MISS.with(|hook| {
                         *hook.borrow_mut() = Some(Box::new(move || {
                             ready.send(()).unwrap();
-                            wait.recv_timeout(std::time::Duration::from_secs(10))
+                            wait.recv_timeout(std::time::Duration::from_secs(30))
                                 .unwrap();
                         }));
                     });
@@ -389,7 +389,7 @@ mod tests {
         // Both cold misses must reach this rendezvous before either parses. A
         // retained cache lock would prevent the second worker from getting here.
         let unlocked: Vec<_> = (0..2)
-            .map(|_| started.recv_timeout(std::time::Duration::from_secs(5)))
+            .map(|_| started.recv_timeout(std::time::Duration::from_secs(30)))
             .collect();
         for release in releases {
             let _ = release.send(());

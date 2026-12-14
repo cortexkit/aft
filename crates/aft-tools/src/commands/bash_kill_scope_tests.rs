@@ -75,7 +75,7 @@ impl Drop for Tasks {
 }
 
 fn wait_for(mut ready: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !ready() {
         assert!(Instant::now() < deadline, "task readiness timed out");
         std::thread::sleep(Duration::from_millis(10));

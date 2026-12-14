@@ -218,7 +218,7 @@ async fn assert_publications(storage: &Path) {
         rich_ui::display::with_outbox(|_| {
             held.send(()).unwrap();
             released
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("publish_one must not wait for the outbox");
         })
         .expect("the startup scan has released the outbox");

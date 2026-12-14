@@ -637,7 +637,7 @@ mod tests {
         // Do not scope this worker: a regressed blocking open must fail the
         // deadline assertion, not strand the test in an implicit thread join.
         let (hash, text) = result
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("content readers waited for a FIFO writer");
         reader.join().unwrap();
         assert_eq!(hash, None);

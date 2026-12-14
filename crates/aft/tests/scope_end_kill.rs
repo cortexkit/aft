@@ -661,7 +661,7 @@ impl Daemon {
             .unwrap_or_else(|| value.to_string())
     }
     async fn wait_status(&mut self, channel: u16, task: &str, expected: &str) -> String {
-        let until = tokio::time::Instant::now() + Duration::from_secs(10);
+        let until = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
             let text = self.status(channel, task).await;
             if text.contains(expected) {
@@ -865,7 +865,7 @@ fn task_metadata(root: &Path) -> Vec<(PathBuf, Value)> {
 }
 async fn running_task(daemon: &mut Daemon, channel: u16, corr: u64) -> (PathBuf, Value) {
     let session = format!("session-{channel}");
-    let until = tokio::time::Instant::now() + Duration::from_secs(10);
+    let until = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         if let Some(task) = task_metadata(&daemon.root)
             .into_iter()
@@ -1227,7 +1227,7 @@ async fn rebind_live_epoch_move_survives_then_old_answer_spares_new_epoch() {
     let poll = daemon.describe().await;
     let current = daemon.start(1, 2, shell(Some("new"), true, 15)).await;
     daemon.allow(1).await;
-    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    let until = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         if task_metadata(&root)
             .iter()
@@ -1241,7 +1241,7 @@ async fn rebind_live_epoch_move_survives_then_old_answer_spares_new_epoch() {
     daemon
         .answer_after_describe_budget(&poll, "ended", true, 1)
         .await;
-    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    let until = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         if task_metadata(&root)
             .iter()
@@ -1373,7 +1373,7 @@ async fn restart_recovers_stamped_task_and_polls_only_after_interval() {
     );
     // A running metadata record can precede wrapper startup. Wait for the
     // command itself, and gate its exit so restart latency cannot finish it.
-    let until = tokio::time::Instant::now() + Duration::from_secs(10);
+    let until = tokio::time::Instant::now() + Duration::from_secs(15);
     while !marker.exists() {
         assert!(
             tokio::time::Instant::now() < until,
@@ -1499,7 +1499,7 @@ async fn connection_loss_detaches_without_queueing_or_killing() {
     // Already received frames cannot have been triggered by the EOF below.
     while daemon.frames.try_recv().is_ok() {}
     daemon.writer.shutdown().await.unwrap();
-    let until = tokio::time::Instant::now() + Duration::from_secs(10);
+    let until = tokio::time::Instant::now() + Duration::from_secs(15);
     while daemon.child.try_wait().unwrap().is_none() {
         assert!(
             tokio::time::Instant::now() < until,

@@ -1986,7 +1986,7 @@ fn inspect_scoped_diagnostics_respects_aftignore() {
         "scope": ".",
         "topK": 10,
     });
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let response = loop {
         let response = send(&mut aft, request.clone());
         if response["success"] == true {

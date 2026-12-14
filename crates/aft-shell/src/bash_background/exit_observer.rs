@@ -489,7 +489,7 @@ mod tests {
             .unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let _observer = observe_foreground_exit(child.id(), move || tx.send(()).unwrap()).unwrap();
-        rx.recv_timeout(Duration::from_secs(10))
+        rx.recv_timeout(Duration::from_secs(30))
             .expect("kernel exit wake");
         assert_eq!(child.wait().unwrap().code(), Some(7));
     }

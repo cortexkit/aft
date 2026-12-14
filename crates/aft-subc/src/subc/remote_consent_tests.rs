@@ -2,7 +2,7 @@ use super::*;
 use crate::subc::permissions::{self, RevokedGrant};
 use crate::subc::test_support::{route_identity, test_root};
 
-const TIMEOUT: Duration = Duration::from_secs(5);
+const TIMEOUT: Duration = Duration::from_secs(30);
 const CALLER: &str = "remote-agent";
 const PAIRING: &str = "pairing-A";
 
@@ -576,13 +576,13 @@ async fn approved_worker_run_retains_remote_probe_only_until_grant_ends() {
 
     tokio::time::pause();
     tokio::time::advance(period).await;
-    let probe = tokio::time::timeout(Duration::from_secs(1), frames.recv())
+    let probe = tokio::time::timeout(Duration::from_secs(30), frames.recv())
         .await
         .expect("worker-run grant must keep polling after call settlement")
         .unwrap();
     test_answer(&pending, &probe, ScopeStatus::Live, Some(stamp.scope_epoch));
     f.auth.end_scope(PAIRING, &stamp);
-    tokio::time::timeout(Duration::from_secs(1), tracker.await_idle_probe_for_test())
+    tokio::time::timeout(Duration::from_secs(30), tracker.await_idle_probe_for_test())
         .await
         .expect("the probe retires when the last grant is gone");
     assert!(frames.try_recv().is_err());

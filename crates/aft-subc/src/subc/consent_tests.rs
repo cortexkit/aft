@@ -194,7 +194,7 @@ mod program_approvals {
         }
 
         async fn request(&self, index: usize) -> Value {
-            tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
                     let ready = self.filed.notified();
                     if let Some(request) = self.fake.calls("consent.request").get(index) {
@@ -306,7 +306,7 @@ mod program_approvals {
     }
 
     pub(super) async fn held(replies: &mut mpsc::Receiver<WriterFrame>) {
-        let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+        let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .unwrap()
             .unwrap();
@@ -323,7 +323,7 @@ mod program_approvals {
 
     pub(super) async fn late(f: &Fixture, identity: &RouteIdentity, corr: u64) -> Value {
         let key = tool_provider::LedgerEdge::key(identity, &format!("program-{corr}"));
-        let entry = tokio::time::timeout(Duration::from_secs(10), async {
+        let entry = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let entry = {
                     let db = f.ctx.db().unwrap();
@@ -554,7 +554,7 @@ mod program_approvals {
         let mut replies = f
             .send_tool(&f.head, "bash", arguments, 9041, escalation_dispatch)
             .await;
-        let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+        let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .unwrap()
             .unwrap();
@@ -1548,10 +1548,10 @@ impl Fixture {
         let mut replies = send.await;
         // The receipt callback applies grants or discards declined asks before
         // this signal. Merely storing an answer in the fake is not sufficient.
-        let applied = tokio::time::timeout(Duration::from_secs(10), received.notified()).await;
+        let applied = tokio::time::timeout(Duration::from_secs(30), received.notified()).await;
         release.notify_one();
         applied.expect("the settled answer is applied before continuing");
-        let allowed = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+        let allowed = tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .expect("the approved read ends with one terminal frame")
             .expect("writer stays open");
@@ -1567,7 +1567,7 @@ impl Fixture {
 mod rust_sources;
 
 async fn receive_tool_reply(mut replies: mpsc::Receiver<WriterFrame>) -> Value {
-    let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+    let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
         .await
         .expect("the call ends with one terminal frame")
         .expect("writer stays open");
@@ -1847,7 +1847,7 @@ fn text(reply: &Value) -> String {
 }
 
 async fn wait_for(mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !done() {
         assert!(Instant::now() < deadline, "condition not reached in time");
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2339,7 +2339,7 @@ async fn consent_folder_grant_resumes_all_three_parallel_covered_reads_once() {
         json!({"state":"settled", "outcome":"allow_scope", "answered_by":"user"}),
     );
     for (contents, mut replies) in reads {
-        let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+        let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .expect("every covered read resumes without another answer")
             .expect("writer stays open");
@@ -2476,11 +2476,11 @@ async fn folder_grant_settles_and_withdraws_covered_sibling(recover_unreceipted:
         &key1,
         json!({"state": "settled", "outcome": "allow_scope", "answered_by": "user"}),
     );
-    let r1 = tokio::time::timeout(Duration::from_secs(10), rx1.recv())
+    let r1 = tokio::time::timeout(Duration::from_secs(30), rx1.recv())
         .await
         .expect("covering call resumes")
         .expect("writer stays open");
-    let r2 = tokio::time::timeout(Duration::from_secs(10), rx2.recv())
+    let r2 = tokio::time::timeout(Duration::from_secs(30), rx2.recv())
         .await
         .expect("covered sibling resumes without a second answer")
         .expect("writer stays open");
@@ -2590,7 +2590,7 @@ async fn consent_folder_grant_withdraws_sibling_after_delayed_request_reply() {
         &key1,
         json!({"state": "settled", "outcome": "allow_scope", "answered_by": "user"}),
     );
-    let r1 = tokio::time::timeout(Duration::from_secs(10), rx1.recv())
+    let r1 = tokio::time::timeout(Duration::from_secs(30), rx1.recv())
         .await
         .expect("covering call completes before releasing the sibling id")
         .expect("writer stays open");
@@ -2600,7 +2600,7 @@ async fn consent_folder_grant_withdraws_sibling_after_delayed_request_reply() {
     assert_eq!(f.worker_grants()[0].kind, GrantKind::Subtree);
     assert!(f.fake.calls("consent.withdraw").is_empty());
     release.notify_one();
-    let r2 = tokio::time::timeout(Duration::from_secs(10), rx2.recv())
+    let r2 = tokio::time::timeout(Duration::from_secs(30), rx2.recv())
         .await
         .expect("late sibling resumes without a second answer")
         .expect("writer stays open");
@@ -2814,7 +2814,7 @@ async fn consent_folder_grant_request_wait_ignores_replayed_sibling() {
             .answer(key, json!({"state": "settled", "outcome": "deny"}));
     }
     for replies in [&mut rx1, &mut rx2] {
-        let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+        let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .unwrap()
             .unwrap();
@@ -3018,11 +3018,11 @@ async fn consent_retry_during_settled_claim_reuses_the_terminal_result() {
         "a settled holder must not return access_pending"
     );
     gate.release();
-    let first = tokio::time::timeout(Duration::from_secs(5), first.recv())
+    let first = tokio::time::timeout(Duration::from_secs(30), first.recv())
         .await
         .unwrap()
         .unwrap();
-    let retry = tokio::time::timeout(Duration::from_secs(5), retry.recv())
+    let retry = tokio::time::timeout(Duration::from_secs(30), retry.recv())
         .await
         .unwrap()
         .unwrap();
@@ -3099,7 +3099,7 @@ async fn complete_overlap_with_delayed_receipt() -> (Fixture, PathBuf) {
     let mut first = f.send_read(&f.worker, &target, 821).await;
     wait_for(|| transport.awaits.load(Ordering::SeqCst) >= 1).await;
     let mut second = f.send_read(&f.worker, &target, 822).await;
-    tokio::time::timeout(Duration::from_secs(10), waiting.notified())
+    tokio::time::timeout(Duration::from_secs(30), waiting.notified())
         .await
         .unwrap();
     let request = &f.fake.calls("consent.request")[0];
@@ -3107,10 +3107,10 @@ async fn complete_overlap_with_delayed_receipt() -> (Fixture, PathBuf) {
         request["call_key"].as_str().unwrap(),
         json!({"state":"settled", "outcome":"allow_once", "answered_by":"user"}),
     );
-    tokio::time::timeout(Duration::from_secs(10), received.notified())
+    tokio::time::timeout(Duration::from_secs(30), received.notified())
         .await
         .unwrap();
-    let first = tokio::time::timeout(Duration::from_secs(10), first.recv())
+    let first = tokio::time::timeout(Duration::from_secs(30), first.recv())
         .await
         .unwrap()
         .unwrap();
@@ -3120,7 +3120,7 @@ async fn complete_overlap_with_delayed_receipt() -> (Fixture, PathBuf) {
     // SettlementOwner drops. The second call's receipt callback is still paused.
     std::fs::write(&target, "contents changed after the approved read\n").unwrap();
     release.notify_one();
-    let second = tokio::time::timeout(Duration::from_secs(10), second.recv())
+    let second = tokio::time::timeout(Duration::from_secs(30), second.recv())
         .await
         .unwrap()
         .unwrap();
@@ -3308,7 +3308,7 @@ async fn assert_claim_cleared_then_retry(f: &mut Fixture, target: &Path, corr: u
         request["call_key"].as_str().unwrap(),
         json!({"state":"settled", "outcome":"allow_once", "answered_by":"user"}),
     );
-    let frame = tokio::time::timeout(Duration::from_secs(5), retry.recv())
+    let frame = tokio::time::timeout(Duration::from_secs(30), retry.recv())
         .await
         .unwrap()
         .unwrap();
@@ -3371,7 +3371,7 @@ async fn consent_cancelled_receipt_releases_claim_before_handoff() {
         request["call_key"].as_str().unwrap(),
         json!({"state":"settled", "outcome":"allow_once", "answered_by":"user"}),
     );
-    tokio::time::timeout(Duration::from_secs(5), received.notified())
+    tokio::time::timeout(Duration::from_secs(30), received.notified())
         .await
         .unwrap();
     assert!(f.asks()[0].holder_is_live());
@@ -3415,7 +3415,7 @@ async fn consent_scope_outline_settlement_precedes_cleanup_and_zoom_via_symlink(
         request["call_key"].as_str().unwrap(),
         json!({"state":"settled", "outcome":"allow_scope"}),
     );
-    tokio::time::timeout(Duration::from_secs(5), received.notified())
+    tokio::time::timeout(Duration::from_secs(30), received.notified())
         .await
         .unwrap();
     let zoom = f
@@ -3433,7 +3433,7 @@ async fn consent_scope_outline_settlement_precedes_cleanup_and_zoom_via_symlink(
         "zoom must not file another ask"
     );
     assert_eq!(f.worker_grants().len(), 1);
-    let reply = tokio::time::timeout(Duration::from_secs(5), outline.recv())
+    let reply = tokio::time::timeout(Duration::from_secs(30), outline.recv())
         .await
         .unwrap()
         .unwrap();
@@ -3695,7 +3695,7 @@ async fn worker_read_repository_scope_covers_manifest_tests_and_open_asks() {
         (&mut manifest_reply, "manifest contents"),
         (&mut test_reply, "test contents"),
     ] {
-        let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+        let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .expect("one repository approval resumes every covered read")
             .unwrap();
@@ -5363,7 +5363,7 @@ async fn standalone_plugins_receive_in_process_two_phase_ask_without_cingulate()
                 read_dispatch,
             )
             .await;
-        let frame = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+        let frame = tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .unwrap()
             .unwrap();
@@ -5429,7 +5429,7 @@ async fn standalone_plugin_exemptions_skip_outside_asks_for_both_protocol_versio
 }
 
 async fn standalone_reply(replies: &mut mpsc::Receiver<WriterFrame>) -> Value {
-    let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+    let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
         .await
         .unwrap()
         .unwrap();

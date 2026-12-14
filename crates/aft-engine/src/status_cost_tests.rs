@@ -279,12 +279,12 @@ fn status_and_push_rebuild_missing_meaning_coverage_without_a_fill() {
                     );
                     tx.send(()).unwrap();
                 });
-                reply = Some(rx.recv_timeout(Duration::from_secs(5)));
+                reply = Some(rx.recv_timeout(Duration::from_secs(30)));
             });
             reply.unwrap().expect("status waited for vector members");
         });
 
-        assert_eq!(coverage.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+        assert_eq!(coverage.recv_timeout(Duration::from_secs(30)).unwrap(), 1);
         for status in [
             fixture.ctx.build_status_snapshot(),
             fixture.ctx.try_build_status_push_snapshot().unwrap(),

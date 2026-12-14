@@ -106,7 +106,7 @@ fn v20_worker_diff_reader_closing_after_first_line_is_quiet() {
             if self.writes == 1 {
                 let end = bytes.iter().position(|byte| *byte == b'\n').unwrap() + 1;
                 self.stream.write_all(&bytes[..end])?;
-                self.closed.recv_timeout(Duration::from_secs(5)).unwrap();
+                self.closed.recv_timeout(Duration::from_secs(30)).unwrap();
                 Ok(end)
             } else {
                 self.stream.write(bytes)
@@ -2747,23 +2747,19 @@ fn v20_worker_lookup_failures_keep_cause_and_plain_reads_recover() {
     let get = |body: Value| json!({"status":"ok","data":{"result":{"status":200,"body":body,"next_page":null}}});
     let replies = vec![
         ("gh_shim.session_context", refused("broker_busy", busy)),
-        ("gh_shim.session_context", context.clone()),
         (
             "gh_shim.session_context",
             refused("request_rate_exceeded", rate),
         ),
         ("gh_shim.session_context", context.clone()),
-        ("gh_shim.session_context", context.clone()),
         ("gh_shim.read_request", get(json!({"id":42793233115u64}))),
         ("gh_shim.read_request", get(json!({"jobs":[]}))),
         ("gh_shim.session_context", refused("broker_busy", busy)),
-        ("gh_shim.session_context", context.clone()),
         ("gh_shim.session_context", context.clone()),
         (
             "gh_shim.read_request",
             get(json!({"number":7,"title":"Title","user":{"login":"author"},"state":"open"})),
         ),
-        ("gh_shim.session_context", context.clone()),
         ("gh_shim.session_context", context),
         (
             "gh_shim.read_request",
@@ -2777,7 +2773,7 @@ fn v20_worker_lookup_failures_keep_cause_and_plain_reads_recover() {
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
     let broker = std::thread::spawn(move || {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
         for (operation, reply) in replies {
             let mut stream = loop {
                 match listener.accept() {

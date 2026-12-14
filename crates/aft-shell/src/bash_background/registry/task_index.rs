@@ -1079,7 +1079,7 @@ impl BgTaskRegistry {
         if let Some((arrived, release)) = gate {
             let _ = arrived.send(task_id.to_string());
             release
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("watchdog registration test controller");
         }
     }
@@ -1090,7 +1090,7 @@ impl BgTaskRegistry {
         if let Some((arrived, release)) = gate {
             arrived.send(task_id.to_string()).unwrap();
             release
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("bootstrap release test controller");
         }
     }

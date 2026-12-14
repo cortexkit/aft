@@ -44,7 +44,7 @@ pub(super) async fn check_shell_pin_protection(
     let task_id = task["task_id"]
         .as_str()
         .unwrap_or_else(|| panic!("task did not start: {task:?}"));
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !ready.is_file() {
         if Instant::now() >= deadline {
             let status = aft

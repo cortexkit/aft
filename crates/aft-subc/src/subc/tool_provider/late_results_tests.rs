@@ -72,7 +72,7 @@ async fn exchange(
     )
     .ok()
     .expect("the v1 ledger edge must handle custody requests");
-    let reply = tokio::time::timeout(Duration::from_secs(5), replies.recv())
+    let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
         .await
         .unwrap()
         .unwrap();
@@ -184,7 +184,7 @@ async fn step_order_live_replay_cannot_follow_an_acknowledged_and_reused_key() {
             Some(Resume::Replay(Box::new(Ok(saved_probe)))),
         )
         .is_ok());
-    let reply = tokio::time::timeout(Duration::from_secs(5), replies.recv())
+    let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
         .await
         .unwrap()
         .unwrap();

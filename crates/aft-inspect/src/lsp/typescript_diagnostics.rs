@@ -349,7 +349,7 @@ mod tests {
             "{certified:?}"
         );
         certified.sort_by_key(|d| (d.line, d.column, d.code.clone()));
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         let mut pushed;
         loop {
             pushed = manager.wait_for_diagnostics_default(

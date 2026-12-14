@@ -1,4 +1,5 @@
-use super::{gh_shim_state_dir_from, trust_root, GH_SHIM_STATE_DIR_ENV};
+use super::{trust_root, GH_SHIM_STATE_DIR_ENV};
+use std::ffi::OsStr;
 use std::path::PathBuf;
 
 #[derive(Clone, Debug)]
@@ -24,11 +25,15 @@ impl StatePaths {
     }
 
     pub(super) fn from_process() -> Self {
-        Self::from_root(gh_shim_state_dir_from(
+        Self::from_root(Self::process_root())
+    }
+
+    pub(super) fn process_root() -> PathBuf {
+        gh_shim_state_dir_from(
             crate::environment::non_empty_os_var(GH_SHIM_STATE_DIR_ENV).as_deref(),
             crate::environment::non_empty_os_var("XDG_STATE_HOME").as_deref(),
             crate::environment::non_empty_os_var("HOME").as_deref(),
-        ))
+        )
     }
 
     pub(super) fn from_root(root: PathBuf) -> Self {
@@ -48,4 +53,42 @@ impl StatePaths {
             root,
         }
     }
+}
+
+pub(super) fn default_root() -> PathBuf {
+    gh_shim_state_dir_from(
+        None,
+        crate::environment::non_empty_os_var("XDG_STATE_HOME").as_deref(),
+        crate::environment::non_empty_os_var("HOME").as_deref(),
+    )
+}
+
+/// Keep the signed manifest and its history in their original state directory:
+/// an absolute shim override, then XDG state-home, then `$HOME/.local/state`.
+/// If the shim loses that history, it can mistake a previously governed computer
+/// for a new one and pass a bot write through to the operator's login.
+pub(super) fn gh_shim_state_dir_from(
+    dedicated_override: Option<&OsStr>,
+    xdg_state_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> PathBuf {
+    if let Some(path) = dedicated_override
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return path;
+    }
+    xdg_state_home
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            home.filter(|value| !value.is_empty())
+                .map(|home| PathBuf::from(home).join(".local/state"))
+        })
+        .unwrap_or_else(std::env::temp_dir)
+        .join("cortexkit")
+        .join("aft")
+        .join("gh-shim")
 }

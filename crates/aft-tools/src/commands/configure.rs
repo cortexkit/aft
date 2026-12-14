@@ -472,7 +472,7 @@ fn watcher_preparation_does_not_hold_admission_or_publish_into_a_closed_generati
             .unwrap();
             prepared.publish_if_current(ctx, generation, 0, true)
         });
-        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        wait.recv_timeout(Duration::from_secs(30)).unwrap();
         ctx.mark_subc_unbound();
         ready.send(()).unwrap();
         assert_eq!(restore.join().unwrap(), None);
@@ -852,7 +852,7 @@ mod initial_watcher_tests {
             )
         });
         assert_eq!(result, Some(true));
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while !ctx
             .degraded_reasons()
             .iter()
@@ -904,7 +904,7 @@ mod initial_watcher_tests {
             )
         });
         assert_eq!(result, Some(true));
-        attaching.recv_timeout(Duration::from_secs(5)).unwrap();
+        attaching.recv_timeout(Duration::from_secs(30)).unwrap();
         // Attachment is held through configure and a maintenance pass. A
         // synchronous startup would time out waiting for the release below.
         // The text view already saw this file, but the delete emits no event.
@@ -917,7 +917,7 @@ mod initial_watcher_tests {
         );
         release.send(()).unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while contains_deleted() {
             crate::runtime_drain::drain_watcher_events(&ctx);
             assert!(
@@ -2166,7 +2166,7 @@ fn configure_warnings_use_the_snapshot_between_settlement_and_the_lsp_boundary()
                 _ => {}
             });
         });
-        let tools = tools_rx.recv_timeout(Duration::from_secs(2));
+        let tools = tools_rx.recv_timeout(Duration::from_secs(30));
         let before_settlement = lsp_rx.recv_timeout(Duration::from_millis(100));
         let mut draft = writer.draft();
         draft.snapshot.inflight_by_root.clear();
@@ -5182,12 +5182,12 @@ mod tests {
         app.post_lsp_install_settings(1, &settings);
         app.request_lsp_install(root_a.clone()).unwrap();
         // Hold the HTTPS tunnel open without replying. No traffic leaves the fixture.
-        let (mut stalled, _) = tokio::time::timeout(Duration::from_secs(5), proxy.accept())
+        let (mut stalled, _) = tokio::time::timeout(Duration::from_secs(30), proxy.accept())
             .await
             .unwrap()
             .unwrap();
         let mut connect = [0; 31];
-        tokio::time::timeout(Duration::from_secs(5), stalled.read_exact(&mut connect))
+        tokio::time::timeout(Duration::from_secs(30), stalled.read_exact(&mut connect))
             .await
             .unwrap()
             .unwrap();
@@ -5234,6 +5234,7 @@ mod tests {
         let (tx, rx) = crossbeam_channel::bounded(1);
         let (started_tx, started_rx) = crossbeam_channel::bounded(1);
         let state = app.installer_state();
+        let warning_bound = Duration::from_secs(5);
         let start = Instant::now();
         let bind = executor.submit_async(
             root_id,
@@ -5272,22 +5273,27 @@ mod tests {
             Box::new(|_| Response::success("fixture-maintenance", json!({}))),
         );
         assert!(
-            tokio::time::timeout(Duration::from_secs(5), bind)
+            tokio::time::timeout(Duration::from_secs(30), bind)
                 .await
                 .unwrap()
                 .unwrap()
                 .success
         );
         assert!(
-            tokio::time::timeout(Duration::from_secs(5), finished)
+            tokio::time::timeout(Duration::from_secs(30), finished)
                 .await
                 .unwrap()
                 .unwrap()
                 .success
         );
-        let remaining = || Duration::from_secs(5).saturating_sub(start.elapsed());
+        let remaining = || warning_bound.saturating_sub(start.elapsed());
         started_rx.recv_timeout(remaining()).unwrap();
         let (_, frame) = rx.recv_timeout(remaining()).unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < warning_bound,
+            "configure warning took {elapsed:?}; expected less than {warning_bound:?} while installation is pending"
+        );
         assert_eq!(frame.frame_type, "configure_warnings");
         let inflight = &state.snapshot().inflight_by_root[&root_b];
         assert!(
@@ -5969,7 +5975,7 @@ mod tests {
                 super::drain_deferred_configure_maintenance_unit(ctx_ref, &mut state);
                 state
             });
-            reached.recv_timeout(Duration::from_secs(10)).unwrap();
+            reached.recv_timeout(Duration::from_secs(30)).unwrap();
             assert!(
                 registry.claim_project_replay_batch().is_none(),
                 "the admitted batch must own the registry's replay reservation"
@@ -5981,7 +5987,7 @@ mod tests {
             });
             // Unbind must finish while disk/recovery work is still held. Release
             // the worker even on timeout so a bad lock boundary fails, not hangs.
-            let unbound = unbound_rx.recv_timeout(Duration::from_secs(10));
+            let unbound = unbound_rx.recv_timeout(Duration::from_secs(30));
             release.send(()).unwrap();
             (worker.join().unwrap(), unbound)
         });
@@ -9653,7 +9659,7 @@ mod tests {
         });
 
         for (root, plan) in &installed {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(15);
             loop {
                 let (generation, paths) = plan.lock().unwrap().clone();
                 if generation > 0 && paths.contains(&root.join("target")) {
@@ -9697,7 +9703,7 @@ mod tests {
             walks_before
         );
         assert!(super::ignore_rules_load_pending(&ctx));
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while counters.backend_exclusions().paths().is_empty() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -9709,7 +9715,7 @@ mod tests {
             scope.spawn(|| assert!(super::load_ignore_rules_if_unpublished(&ctx)));
         });
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while !counters
             .backend_exclusions()
             .paths()

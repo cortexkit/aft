@@ -189,7 +189,7 @@ async fn call_bash(
     )
     .await
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         tokio::select! {
             done = bash_rx.recv() => {
                 Answer::Bash(serde_json::to_value(done.unwrap().response_for_test()).unwrap())

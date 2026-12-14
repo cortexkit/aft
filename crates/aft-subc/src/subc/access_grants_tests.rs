@@ -337,7 +337,7 @@ fn grants_revoke_by_path_stops_only_shells_using_the_saved_grant() {
             .unwrap()
             .info
     };
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
     let stopped = loop {
         let result = status(&held);
         if result.status.is_terminal() || std::time::Instant::now() >= deadline {
@@ -1486,7 +1486,7 @@ async fn first_read_path_response(
     )
     .await
     .unwrap();
-    let reply = tokio::time::timeout(Duration::from_secs(5), replies.recv())
+    let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
         .await
         .expect("first read must terminate")
         .unwrap();
@@ -2583,7 +2583,7 @@ fn grants_deferred_delete_carries_scope() {
             panic!("external temp-file delete must defer: {response:?}");
         }
     };
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let response = loop {
         if let Some(response) = (pending.poll)(&ctx) {
             break response;

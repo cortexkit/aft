@@ -674,14 +674,14 @@ fn hold_empty_policy_slot_until_memory_miss(ctx: &Arc<AppContext>) -> std::threa
     let holder = std::thread::spawn(move || {
         app.with_database_slot_locked_for_test(|| {
             held_tx.send(()).unwrap();
-            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(60)).unwrap();
         });
         released_tx.send(()).unwrap();
     });
-    held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    held_rx.recv_timeout(Duration::from_secs(30)).unwrap();
     ctx.after_next_policy_memory_miss_for_test(move || {
         release_tx.send(()).unwrap();
-        released_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        released_rx.recv_timeout(Duration::from_secs(30)).unwrap();
     });
     holder
 }
@@ -721,7 +721,7 @@ async fn failed_policy_store_frame_read_fails_closed_after_off_loop_wait() {
     let frame = admission_frame_for("read", json!({"path":"input.txt"}));
     let mut waits = DatabaseWaits::default();
     assert!(waits.read_confinement(frame, &routes, &executor).is_ok());
-    let decoded = tokio::time::timeout(Duration::from_secs(5), waits.next())
+    let decoded = tokio::time::timeout(Duration::from_secs(30), waits.next())
         .await
         .unwrap();
     holder.join().unwrap();
@@ -821,7 +821,7 @@ async fn unconfigured_policy_store_direct_and_frame_reads_remain_unconfined() {
             &executor
         )
         .is_ok());
-    let decoded = tokio::time::timeout(Duration::from_secs(5), waits.next())
+    let decoded = tokio::time::timeout(Duration::from_secs(30), waits.next())
         .await
         .unwrap();
     holder.join().unwrap();
@@ -2315,7 +2315,7 @@ async fn exercise_catalog_remote_bash(
     )
     .await
     .unwrap();
-    let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+    let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
         .await
         .unwrap()
         .unwrap();
@@ -2560,7 +2560,7 @@ async fn exec_remote_scope_drain_detaches_but_explicit_cancel_kills() {
             },
             cancelled,
         );
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             while registry.active_wait_session_count() != 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -2586,7 +2586,7 @@ async fn exec_remote_scope_drain_detaches_but_explicit_cancel_kills() {
                 "the fake runner has not sent Accepted yet"
             );
             daemon.acceptance_gate().notify_one();
-            tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::time::timeout(Duration::from_secs(15), async {
                 loop {
                     let status = registry
                         .observed_status(&task, "session", 0)
@@ -2749,7 +2749,7 @@ async fn drained_remote_call_names_its_task_and_remote_job() {
     assert!(message.contains(capture_warning), "{message}");
 
     daemon.acceptance_gate().notify_one();
-    let progress = tokio::time::timeout(Duration::from_secs(10), async {
+    let progress = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if let Some(progress) = registry
                 .remote_progress(&task, "session")

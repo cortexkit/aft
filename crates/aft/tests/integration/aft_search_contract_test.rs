@@ -544,12 +544,14 @@ fn external_absent_cache_degrades_to_lexical_fallback_scan() {
     let storage = tempfile::tempdir().expect("storage");
     let ctx = test_context_with_storage(session_project.path(), storage.path());
 
-    // This test covers the generic scan, so the query has two words. A query
-    // that is one identifier takes the exact identifier sweep instead, which
-    // reads every file and is not degraded (see
-    // external_identifier_without_index_returns_every_source_use_and_no_dump).
+    // A signature fragment exercises the generic scan, rather than the
+    // definition lookup that a bare `fn needle_symbol` would use.
     let response = response_value(handle_semantic_search(
-        &request_with_path("fn needle_symbol", Some("literal"), external_project.path()),
+        &request_with_path(
+            "needle_symbol() ->",
+            Some("literal"),
+            external_project.path(),
+        ),
         &ctx,
     ));
 

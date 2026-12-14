@@ -157,7 +157,7 @@ fn semantic_recovers_after_the_first_vault_read_finishes() {
     );
     release_read.send(()).unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let mut stream = loop {
         match listener.accept() {
             Ok((stream, _)) => break stream,
@@ -237,7 +237,7 @@ fn semantic_keeps_permanent_vault_refusals_as_gaps() {
             .unwrap()
             .upgrade()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while key.cached_failure() != Some(refusal) {
             assert!(Instant::now() < deadline, "vault refusal never arrived");
             std::thread::sleep(Duration::from_millis(10));

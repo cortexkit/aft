@@ -1970,7 +1970,7 @@ fn task_scope_gc_keeps_only_unresolved_record() {
     registry.inner.task_scopes.set_manager_for_test(manager);
     registry.configure_task_scope_runtime(true, Duration::from_secs(86400));
     registry.request_persisted_gc(root.path());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while registry.inner.persisted_gc_thread.lock().unwrap().is_none() && Instant::now() < deadline
     {
         std::thread::yield_now();

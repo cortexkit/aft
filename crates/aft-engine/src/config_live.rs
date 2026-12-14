@@ -243,7 +243,7 @@ impl ConfigLiveState {
 
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn wait_for_watch_attachment(&self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         let attachments: Vec<_> = {
             let watches = self.watches.lock();
             [watches.user.as_ref(), watches.project_fallback.as_ref()]

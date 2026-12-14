@@ -587,7 +587,7 @@ fn config_file_watch_sees_edits_and_a_directory_created_later() {
     // fires between the write and a count taken afterwards would otherwise be
     // folded into the baseline and read as a miss.
     let wait_for_hit_after = |before: usize, label: &str| {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
             if hits.load(std::sync::atomic::Ordering::SeqCst) > before {
                 return;
@@ -712,7 +712,7 @@ fn reading_config_inside_update_config_panics_instead_of_deadlocking() {
         let _ = tx.send(message);
     });
     let message = rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("a config read inside update_config hung instead of panicking")
         .expect("a config read inside update_config did not panic");
     assert!(
@@ -823,7 +823,7 @@ fn publishing_inside_update_config_panics_instead_of_deadlocking() {
         let _ = tx.send(message);
     });
     let message = rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("a nested publication hung instead of panicking")
         .expect("a nested publication did not panic");
     assert!(

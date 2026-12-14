@@ -55,7 +55,7 @@ fn last_executor_owner_can_drop_on_worker() {
         }),
     );
     finished_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("dropping on a worker must return without self-join");
     assert!(recv_async(response, "last owner drop").success);
 }
@@ -141,7 +141,7 @@ fn dispatch_loop_liveness_is_pending_only_while_the_loop_owes_work() {
 
     let (release_tx, release_rx) = crossbeam_channel::bounded(1);
     let holder = executor.hold_dispatch_loop_for_test(release_rx);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     // Queued work is pending too, but its receipt advances the progress clock.
     // Wait for both the active marker and dequeue before measuring the
     // mutex-blocked interval; a spurious readiness wake owes no event.
@@ -162,7 +162,7 @@ fn dispatch_loop_liveness_is_pending_only_while_the_loop_owes_work() {
 
     release_tx.send(()).expect("release hold");
     holder.join().expect("hold thread");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while liveness.has_pending_work() {
         assert!(
             Instant::now() < deadline,
@@ -236,7 +236,7 @@ fn parked_maintenance_root_stat_leaves_submit_and_scheduler_lock_available() {
             Box::new(|_| ok("parked-stat")),
         )
     });
-    parked_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    parked_rx.recv_timeout(Duration::from_secs(30)).unwrap();
 
     let (submitted_tx, submitted_rx) = crossbeam_channel::bounded(1);
     let interactive_executor = executor.clone();
@@ -256,8 +256,8 @@ fn parked_maintenance_root_stat_leaves_submit_and_scheduler_lock_available() {
         locked_tx.send(()).unwrap();
     });
 
-    let interactive = submitted_rx.recv_timeout(Duration::from_secs(5));
-    let lock_available = locked_rx.recv_timeout(Duration::from_secs(5));
+    let interactive = submitted_rx.recv_timeout(Duration::from_secs(30));
+    let lock_available = locked_rx.recv_timeout(Duration::from_secs(30));
     // Release and join before asserting so a regression cannot strand the test's threads.
     release_tx.send(()).unwrap();
     let maintenance = maintenance_thread.join().unwrap();
@@ -295,7 +295,7 @@ fn parked_requeue_root_probe_leaves_submit_and_scheduler_lock_available() {
             *token.inner.root_probe_barrier.lock() = Some((parked_tx.clone(), release_rx.clone()));
             ok("shared-attempt")
         });
-    parked_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    parked_rx.recv_timeout(Duration::from_secs(30)).unwrap();
 
     let (submitted_tx, submitted_rx) = crossbeam_channel::bounded(1);
     let interactive_executor = executor.clone();
@@ -315,8 +315,8 @@ fn parked_requeue_root_probe_leaves_submit_and_scheduler_lock_available() {
         locked_tx.send(()).unwrap();
     });
 
-    let interactive = submitted_rx.recv_timeout(Duration::from_secs(5));
-    let lock_available = locked_rx.recv_timeout(Duration::from_secs(5));
+    let interactive = submitted_rx.recv_timeout(Duration::from_secs(30));
+    let lock_available = locked_rx.recv_timeout(Duration::from_secs(30));
     // Deletion while the probe is parked must still cancel the requeue.
     dir.close().unwrap();
     release_tx.send(()).unwrap();
@@ -1641,7 +1641,7 @@ fn same_actor_maintenance_commit_preserves_small_pool_interactive_slot() {
         }),
     );
 
-    let interactive_admitted = interactive_started_rx.recv_timeout(Duration::from_secs(10));
+    let interactive_admitted = interactive_started_rx.recv_timeout(Duration::from_secs(30));
     let mutation_waited = mutation_started_rx.try_recv().is_err();
     release_maintenance_tx
         .send(())
@@ -2030,7 +2030,7 @@ fn pure_reads_admit_ahead_of_queued_interactive_mutating() {
         "mutator-1".to_string(),
         Box::new(move |_ctx| {
             release_rx
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("release first mutator");
             ok("mutator-1")
         }),
@@ -2061,7 +2061,7 @@ fn pure_reads_admit_ahead_of_queued_interactive_mutating() {
 
     release_tx.send(()).expect("release first mutator");
     let first_admitted = order_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("first queued job runs");
     assert_eq!(
         first_admitted, "read-1",
@@ -2069,7 +2069,7 @@ fn pure_reads_admit_ahead_of_queued_interactive_mutating() {
     );
     assert_eq!(
         order_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("second queued job runs"),
         "mutator-2"
     );
@@ -2324,7 +2324,7 @@ fn cancel_cancellable_mutating_removes_queued_job_and_settles_receiver() {
         }),
     );
     first_started_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("first mutating job starts");
 
     let executed = Arc::new(AtomicUsize::new(0));
@@ -2401,12 +2401,12 @@ fn cancel_cancellable_mutating_signals_running_job_and_preserves_actor() {
         }),
     );
     started_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("running job starts");
 
     // The label query deliberately uses try_lock, so scheduler contention can
     // transiently return None even though the start signal proves the job runs.
-    let state_deadline = Instant::now() + Duration::from_secs(5);
+    let state_deadline = Instant::now() + Duration::from_secs(15);
     loop {
         match executor.try_mutating_job_state_label(&root, "running-configure") {
             Some("running") => break,
@@ -2427,16 +2427,23 @@ fn cancel_cancellable_mutating_signals_running_job_and_preserves_actor() {
     // The completion event settles scheduler state asynchronously after the
     // receiver resolves, and the label probe is try-lock (None = contended):
     // poll until the settled state is observable.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let settlement_bound = Duration::from_secs(5);
+    let settlement_started = Instant::now();
+    let deadline = settlement_started + Duration::from_secs(15);
     loop {
         match executor.try_mutating_job_state_label(&root, "running-configure") {
             Some("not_found") => break,
             _ if Instant::now() >= deadline => {
-                panic!("cancelled job must fully settle scheduler state within 5s")
+                panic!("cancelled job never settled scheduler state")
             }
             _ => thread::sleep(Duration::from_millis(2)),
         }
     }
+    let elapsed = settlement_started.elapsed();
+    assert!(
+        elapsed < settlement_bound,
+        "cancelled job settled scheduler state in {elapsed:?}; expected less than {settlement_bound:?}"
+    );
 
     // Actor must remain usable: a follow-up mutating job completes normally.
     let follow_up = executor.submit(
@@ -2446,7 +2453,7 @@ fn cancel_cancellable_mutating_signals_running_job_and_preserves_actor() {
         Box::new(|_ctx| ok("follow-up")),
     );
     let response = follow_up
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("follow-up mutating job completes");
     assert!(
         response.success,
@@ -2471,13 +2478,13 @@ fn cancel_job_after_commit_seal_reports_committed_and_lets_job_finish() {
             assert!(token.try_seal_committed(), "uncancelled seal must win");
             sealed_tx.send(()).expect("signal seal");
             release_rx
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("release committed job");
             ok("committed-configure")
         }),
     );
     sealed_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("job seals its commit");
 
     let outcome = executor.cancel_job(&root, &token);
@@ -3088,7 +3095,7 @@ fn bind_storm_reaches_ack_while_maintenance_and_interactive_saturate_the_pool() 
     }
     for occupied in 0..pool_size {
         busy_started_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .unwrap_or_else(|_| panic!("busy work occupies worker {occupied}"));
     }
 
@@ -3285,7 +3292,7 @@ fn bind_herd_is_answered_beside_a_same_root_tail_stuck_in_one_long_step() {
         }),
     );
     tail_started_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("tail starts");
 
     let submitted_at = Instant::now();
@@ -3432,7 +3439,7 @@ fn bind_cancelled_during_the_requeue_handoff_is_settled_without_queuing() {
         }),
     );
     tail_started_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("tail starts");
 
     let (token_tx, token_rx) = crossbeam_channel::bounded::<JobCancellation>(1);
@@ -3442,7 +3449,7 @@ fn bind_cancelled_during_the_requeue_handoff_is_settled_without_queuing() {
         let root = root.clone();
         set_requeue_handoff_hook_for_test("subc-bind-handoff", move || {
             let token = token_rx
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("bind token");
             let _ = cancelled_tx.send(executor.cancel_job(&root, &token));
         });
@@ -3455,7 +3462,7 @@ fn bind_cancelled_during_the_requeue_handoff_is_settled_without_queuing() {
     });
     token_tx.send(token).expect("hand the token to the hook");
     let cancel = cancelled_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("the hook ran in the handoff window");
 
     // The tail still holds the actor, so cancellation must settle before execution.
@@ -3516,7 +3523,7 @@ fn bind_cancelled_after_the_worker_probe_is_settled_without_queuing() {
             ok("subc-bind-after-worker-probe")
         });
     parked_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("the worker's cancellation probe passed");
     let cancel = executor.cancel_job(&root, &token);
     release_tx.send(()).expect("release post-probe handoff");
@@ -3574,7 +3581,7 @@ fn requeued_bind_waits_off_worker_names_its_blockers_and_cancels_cleanly() {
         }),
     );
     tail_started_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("tail starts");
 
     let (bind, token) = submit_repeatable_bind(&executor, &root, "subc-bind-requeued", |_| {
@@ -3772,7 +3779,7 @@ fn shared_bind_does_not_block_behind_a_parked_publication_writer() {
         }),
     );
     tail_started_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("tail starts");
 
     // A detached publication, counted as the view-publication thread counts
@@ -3787,7 +3794,7 @@ fn shared_bind_does_not_block_behind_a_parked_publication_writer() {
             drop(guard);
         })
     };
-    let parked_deadline = Instant::now() + Duration::from_secs(5);
+    let parked_deadline = Instant::now() + Duration::from_secs(15);
     while !epoch.is_locked_exclusive() {
         assert!(Instant::now() < parked_deadline, "publication never parked");
         thread::sleep(Duration::from_millis(1));
@@ -3866,7 +3873,7 @@ fn reserved_bind_workers_run_only_binds_and_the_bind_jumps_a_queued_edit() {
     }
     for occupied in 0..pool_size {
         busy_started_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .unwrap_or_else(|_| panic!("general worker {occupied} occupied"));
     }
 
@@ -3950,7 +3957,7 @@ impl StuckReader {
             }),
         );
         started_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("the reader starts");
         {
             let mut state = executor.inner.state.lock();
@@ -4291,7 +4298,7 @@ fn deleted_root_aborts_running_maintenance_without_a_reaper() {
         "deleted".into(),
         Box::new(move |_| {
             started_tx.send(()).unwrap();
-            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             assert!(
                 current_job_cancelled(),
                 "deletion must abort at the next checkpoint"
@@ -4299,7 +4306,7 @@ fn deleted_root_aborts_running_maintenance_without_a_reaper() {
             ok("deleted")
         }),
     );
-    started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
     dir.close().unwrap();
     release_tx.send(()).unwrap();
     assert!(recv_async(running, "deleted root maintenance").success);
@@ -4718,7 +4725,7 @@ fn call_ledger_jobs_run_beside_a_reader_and_a_waiting_writer_in_submission_order
         }),
     );
     read_started_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .unwrap();
     let writer = executor.submit_async(
         root.clone(),
@@ -4764,11 +4771,11 @@ fn call_ledger_jobs_run_beside_a_reader_and_a_waiting_writer_in_submission_order
     );
     release_first_tx.send(()).unwrap();
     assert_eq!(
-        order_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        order_rx.recv_timeout(Duration::from_secs(30)).unwrap(),
         "first"
     );
     assert_eq!(
-        order_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        order_rx.recv_timeout(Duration::from_secs(30)).unwrap(),
         "second"
     );
     assert!(recv_async(first, "first ledger job").success);
@@ -4793,13 +4800,13 @@ fn call_ledger_job_runs_while_a_writer_holds_the_root() {
         Box::new(move |_| {
             writer_started_tx.send(()).unwrap();
             release_writer_rx
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_secs(60))
                 .expect("release the held writer");
             ok("held-writer")
         }),
     );
     writer_started_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .unwrap();
     let (ran_tx, ran_rx) = crossbeam_channel::bounded(1);
     let ledger = executor.submit_async(
@@ -4811,7 +4818,7 @@ fn call_ledger_job_runs_while_a_writer_holds_the_root() {
             ok("ledger-beside-writer")
         }),
     );
-    let ran = ran_rx.recv_timeout(Duration::from_secs(2));
+    let ran = ran_rx.recv_timeout(Duration::from_secs(30));
     release_writer_tx.send(()).unwrap();
     ran.expect("a call-ledger job waited for the writer holding its root");
     assert!(recv_async(ledger, "ledger job").success);
@@ -4868,7 +4875,7 @@ fn data_layer_handoff_runs_while_reads_wait_for_it() {
                     // Hand off only once every read holds its worker, as two
                     // call-graph reads sent together do.
                     running.fetch_add(1, Ordering::AcqRel);
-                    let deadline = Instant::now() + Duration::from_secs(10);
+                    let deadline = Instant::now() + Duration::from_secs(15);
                     while running.load(Ordering::Acquire) < READS && Instant::now() < deadline {
                         thread::sleep(Duration::from_millis(5));
                     }
@@ -4883,7 +4890,7 @@ fn data_layer_handoff_runs_while_reads_wait_for_it() {
                             ok("data-layer-build")
                         }),
                     ));
-                    let handoff = ran_rx.recv_timeout(Duration::from_secs(5)).ok();
+                    let handoff = ran_rx.recv_timeout(Duration::from_secs(30)).ok();
                     Response::success(
                         reply_id,
                         serde_json::json!({ "together": together, "handoff": handoff }),

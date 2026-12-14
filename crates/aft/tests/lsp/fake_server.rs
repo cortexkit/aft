@@ -241,6 +241,9 @@ fn opened_diagnostics() -> Value {
 }
 
 fn changed_diagnostics() -> Value {
+    if std::env::var_os("AFT_FAKE_LSP_CLEAN_AFTER_CHANGE").is_some() {
+        return json!([]);
+    }
     json!([
         {
             "range": {

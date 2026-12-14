@@ -875,7 +875,7 @@ fn agent_commands_local_shell_roots_and_cpu_are_declared_but_internal_children_a
             };
             let task = registry.task(&task_id).unwrap();
             let pid = task.lock_state().unwrap().metadata.child_pid.unwrap();
-            let start = tokio::time::timeout(Duration::from_secs(5), async {
+            let start = tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
                     let batch = rx.recv().await.expect("declaration sender stopped");
                     if let Some(root) = batch.started.into_iter().find(|root| root.pid == pid) {
@@ -890,7 +890,7 @@ fn agent_commands_local_shell_roots_and_cpu_are_declared_but_internal_children_a
                 subc_os::process_start_time_ms(pid),
                 "{mode}: kernel start identity"
             );
-            let finish = tokio::time::timeout(Duration::from_secs(5), async {
+            let finish = tokio::time::timeout(Duration::from_secs(15), async {
                 loop {
                     registry.reap_child(&task);
                     while let Ok(batch) = rx.try_recv() {

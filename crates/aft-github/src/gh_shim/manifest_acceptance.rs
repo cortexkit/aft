@@ -44,6 +44,9 @@ fn accept(
     let envelope: SignedManifest = serde_json::from_slice(&bytes)
         .map_err(|error| ManifestProblem::Invalid(error.to_string()))?;
     let verified = validate_manifest_candidate(paths, &envelope, now, &pin)?;
+    if let Err(error) = governed_state::record(&paths.root) {
+        crate::slog_warn!("gh_shim: could not persist signed-manifest governance: {error}");
+    }
     let manifest = &verified.manifest;
     if manifest.manifest_version > version_high_water(paths) {
         write_version_high_water(paths, manifest.manifest_version);

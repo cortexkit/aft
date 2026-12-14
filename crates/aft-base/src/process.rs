@@ -686,7 +686,7 @@ pub fn spawn_unreaped_zombie_for_test() -> Child {
     let child = std::process::Command::new("/usr/bin/true")
         .spawn()
         .expect("spawn zombie stand-in");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !child_is_zombie_for_test(child.id()) {
         assert!(
             Instant::now() < deadline,

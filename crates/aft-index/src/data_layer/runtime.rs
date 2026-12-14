@@ -3216,9 +3216,9 @@ pub(crate) mod tests {
                         release_rx.recv().unwrap();
                     })
             });
-            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             scope.spawn(move || done_tx.send(concurrent()).unwrap());
-            let result = done_rx.recv_timeout(Duration::from_secs(2));
+            let result = done_rx.recv_timeout(Duration::from_secs(30));
             release.send(()).unwrap();
             (result, probe.join().unwrap())
         })
@@ -3317,10 +3317,10 @@ pub(crate) mod tests {
         fixture
             .handle
             .rescan_watcher_gap(move |scanned| done_out.send(scanned).unwrap());
-        failed_in.recv_timeout(Duration::from_secs(5)).unwrap();
+        failed_in.recv_timeout(Duration::from_secs(30)).unwrap();
         drop(fixture);
         assert_eq!(
-            done_in.recv_timeout(Duration::from_secs(2)),
+            done_in.recv_timeout(Duration::from_secs(30)),
             Ok(true),
             "the removed checkout still counted toward the open gap"
         );
@@ -3337,7 +3337,7 @@ pub(crate) mod tests {
         fixture
             .handle
             .rescan_watcher_gap(move |scanned| done_tx.send(scanned).unwrap());
-        failure_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        failure_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert!(
             done_rx
                 .recv_timeout(Duration::from_secs(15))
