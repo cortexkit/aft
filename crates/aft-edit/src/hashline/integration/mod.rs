@@ -11,6 +11,8 @@ mod preflight;
 mod schema;
 mod transport;
 
+use std::path::{Component, Path};
+
 #[cfg(any(test, feature = "test-support"))]
 pub use transport::build_display_metadata;
 
@@ -38,6 +40,37 @@ pub use transport::{
     transports_preserve_carriers, DisplayFileBytes, MutationRenderInput,
     RejectionTransportContract, TransportKind,
 };
+
+fn relativize(project_root: Option<&Path>, requested: &str) -> String {
+    if aft_base::github_address::is_github_resource_path(requested) {
+        return requested.to_owned();
+    }
+    let path = Path::new(requested);
+    let relative = project_root
+        .filter(|_| path.is_absolute())
+        .and_then(|root| path.strip_prefix(root).ok())
+        .unwrap_or(path);
+
+    // Keep the prefix and root if the requested path could not be made relative.
+    // Join name components without rewriting literal backslashes on Unix.
+    let mut components = relative.components().peekable();
+    let mut display = String::new();
+    if let Some(Component::Prefix(prefix)) = components.peek() {
+        display.push_str(&prefix.as_os_str().to_string_lossy().replace('\\', "/"));
+        components.next();
+    }
+    if matches!(components.peek(), Some(Component::RootDir)) {
+        display.push('/');
+        components.next();
+    }
+    display.push_str(
+        &components
+            .map(|component| component.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/"),
+    );
+    display
+}
 
 #[cfg(test)]
 mod tests {
@@ -505,6 +538,26 @@ After navigation, call `read` on every file and range the patch addresses."
             serde_json::to_vec(&payload["metadata"]).unwrap(),
             serde_json::to_vec(&expected).unwrap()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hashline_edit_result_paths_use_slashes_on_windows() {
+        let root = std::path::Path::new(r"C:\project");
+        for requested in [r"C:\project\a\b.txt", r"a\b.txt"] {
+            let patch = format!("[{requested}#ABCD]\nPUT 1:\n+new\n");
+            let preflight = hashline_preflight(&patch, Some(root)).unwrap();
+            assert_eq!(preflight.affected_rel_paths, ["a/b.txt"]);
+
+            let display = [DisplayFileBytes {
+                requested_path: requested.into(),
+                before: Some(b"old\n".to_vec()),
+                after: Some(b"new\n".to_vec()),
+                ..Default::default()
+            }];
+            let (_, files, _) = build_display_metadata(&display, Some(root));
+            assert_eq!(files[0]["relativePath"], "a/b.txt");
+        }
     }
 
     #[test]

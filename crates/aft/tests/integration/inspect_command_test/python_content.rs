@@ -7,7 +7,7 @@ pub(super) fn python_progress_fixture(mode: Option<&str>) -> (tempfile::TempDir,
 const BROKEN: &str = "def render(ready: bool) -> str:\n    if ready:\n        sheet = 'notes'\n    title = sheet.upper()  # BROKEN\n    return title + sheet  # BROKEN\n";
 const FIXED: &str = "def render(ready: bool) -> str:\n    sheet = ''\n    if ready:\n        sheet = 'notes'\n    title = sheet.upper()\n    return title\n";
 
-fn patch_python(ctx: &AppContext, patch: String) {
+pub(super) fn patch_python(ctx: &AppContext, patch: String) {
     let response = aft::commands::apply_patch::handle_apply_patch(
         &request(json!({"id":"patch-python", "command":"apply_patch", "patch_text": patch})),
         ctx,

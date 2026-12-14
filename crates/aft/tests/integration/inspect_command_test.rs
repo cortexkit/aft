@@ -2686,7 +2686,7 @@ fn scoped_kotlin_inspect_certifies_unversioned_pushes_after_open_and_edit() {
 }
 
 fn dynamic_python_pull_fixture() -> (tempfile::TempDir, AppContext, PathBuf) {
-    let (dir, ctx) = python_progress_fixture(None);
+    let (dir, ctx) = python_progress_fixture_with_timeout(None, 10_000);
     let log = dir.path().join(".aft-test-storage/python-pull.log");
     ctx.lsp().set_extra_env("AFT_FAKE_LSP_DYNAMIC_PULL", "1");
     ctx.lsp()
