@@ -1,7 +1,10 @@
 //! Syntax facts shared by the parser cache and outline renderer.
 
+use super::{fresh_file_stamp, CachedOutline, FileParser};
 use crate::symbols::{Range, Symbol};
 use serde::Serialize;
+use std::path::Path;
+use std::sync::Arc;
 
 /// A single entry in the outline tree.
 ///
@@ -55,10 +58,37 @@ pub struct TestRegion {
 /// freshness key, and a warm outline renders the file without
 /// reading or parsing it. Test includes are resolved at render time, because
 /// they depend on other files and on the caller's read policy.
+#[derive(Default)]
 pub struct OutlineParseFacts {
     pub first_recovery_line: Option<usize>,
     pub test_regions: Vec<TestRegion>,
     pub trait_previews: Vec<(Range, Vec<OutlineEntry>)>,
+}
+
+impl FileParser {
+    /// Fetch the symbols and parse verdict from the same fresh cache entry.
+    /// A recovery tree's symbols can be shown without test regions or Rust
+    /// trait previews; don't parse it again just to find a warning location.
+    pub fn cached_outline_or_symbols(
+        &self,
+        path: &Path,
+        need_structure: bool,
+    ) -> Option<CachedOutline> {
+        let cached = self.symbol_cache.read().ok()?.entries.get(path)?.clone();
+        let has_error = cached.has_error?;
+        let facts = match cached.outline_facts {
+            Some(facts) => facts,
+            None if has_error || !need_structure => Arc::default(),
+            None => return None,
+        };
+        fresh_file_stamp(path, cached.stamp, cached.size, cached.content_hash)?;
+        Some(CachedOutline {
+            symbols: cached.symbols,
+            modules: cached.modules,
+            has_error,
+            facts,
+        })
+    }
 }
 
 impl OutlineParseFacts {
