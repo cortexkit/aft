@@ -75,15 +75,18 @@ impl Fixture {
         if let Some(env_provider) = env_provider {
             config["shell"] = json!({"env_provider": env_provider});
         }
-        let result = aft.send(&json!({
-            "id": "configure-windows-mxc",
-            "command": "configure",
-            "harness": "opencode",
-            "project_root": self.project,
-            "storage_dir": self.storage,
-            "bash_permissions": true,
-            "config": user_config(config),
-        }).to_string());
+        let result = aft.send(
+            &json!({
+                "id": "configure-windows-mxc",
+                "command": "configure",
+                "harness": "opencode",
+                "project_root": self.project,
+                "storage_dir": self.storage,
+                "bash_permissions": true,
+                "config": user_config(config),
+            })
+            .to_string(),
+        );
         assert_eq!(result["success"], true, "{result}");
         aft
     }

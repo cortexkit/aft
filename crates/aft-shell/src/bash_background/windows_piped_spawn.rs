@@ -175,6 +175,45 @@ impl BgTaskRegistry {
         shell_path: PathBuf,
         session_id: String,
         workdir: PathBuf,
+        env: HashMap<String, String>,
+        hard_kill: HardKill,
+        memory_limit_mib: Option<u64>,
+        storage_dir: PathBuf,
+        slot: TaskSlot,
+        notify_on_completion: bool,
+        compressed: bool,
+        project_root: Option<PathBuf>,
+        linux_scope: bool,
+    ) -> Result<String, RegistryError> {
+        self.spawn_with_shell_and_layout(
+            spawn_plan,
+            command,
+            shell,
+            shell_path,
+            session_id,
+            workdir,
+            env,
+            hard_kill,
+            memory_limit_mib,
+            storage_dir,
+            slot,
+            notify_on_completion,
+            compressed,
+            project_root,
+            linux_scope,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::bash_background) fn spawn_with_shell_and_layout(
+        &self,
+        spawn_plan: SpawnPlan,
+        command: &str,
+        shell: BashShell,
+        shell_path: PathBuf,
+        session_id: String,
+        workdir: PathBuf,
         mut env: HashMap<String, String>,
         hard_kill: HardKill,
         memory_limit_mib: Option<u64>,
@@ -184,7 +223,9 @@ impl BgTaskRegistry {
         compressed: bool,
         project_root: Option<PathBuf>,
         _linux_scope: bool,
+        prepared: Option<ResolvedTask>,
     ) -> Result<String, RegistryError> {
+        let prepared_cleanup = prepared.as_ref().map(UncommittedLayout::new);
         let canonical_project_root =
             canonicalized_path(project_root.as_deref().unwrap_or(&workdir));
         self.start_watchdog();
@@ -193,8 +234,14 @@ impl BgTaskRegistry {
         self.check_background_slot_typed(slot, &session_id)?;
 
         let timeout_ms = Some(hard_kill.limit().as_millis() as u64);
-        let task_layout = allocate_task_layout(&storage_dir, &session_id)
-            .map_err(|error| format!("failed to create background task layout: {error}"))?;
+        if let Some(cleanup) = prepared_cleanup {
+            cleanup.disarm();
+        }
+        let task_layout = match prepared {
+            Some(task) => task,
+            None => allocate_task_layout(&storage_dir, &session_id)
+                .map_err(|error| format!("failed to create background task layout: {error}"))?,
+        };
         let layout_cleanup = UncommittedLayout::new(&task_layout);
         crate::pinned_executable::retain_task_environment(&task_layout.paths.io_dir, &mut env)
             .map_err(|error| format!("failed to retain task startup image: {error}"))?;

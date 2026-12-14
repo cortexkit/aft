@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use super::{AuthenticatedPrincipal, RequestedSandboxTier, SandboxHost, SandboxMode, SpawnPlan};
 
 mod profile;
+pub(crate) mod provider;
 mod shells;
 
 pub(super) fn host_shell_candidate() -> Option<&'static crate::windows_shell::WindowsShell> {

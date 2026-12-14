@@ -1341,20 +1341,7 @@ pub fn spawn_with_secrets(
     let mut provider_failure = None;
     let local_provider =
         config.shell.env_provider.is_some() && remote.is_none() && host_escalation.is_none();
-    let prepare_environment = |plan: &mut crate::sandbox_spawn::SpawnPlan,
-                               env: &mut HashMap<String, String>|
-     -> Result<_, String> {
-        let failure = crate::shell_env_provider::apply(
-            config
-                .shell
-                .env_provider
-                .as_ref()
-                .filter(|_| host_escalation.is_none()),
-            plan,
-            &workdir,
-            env,
-            remote.is_some(),
-        );
+    let inject_environment = |env: &mut HashMap<String, String>| -> Result<_, String> {
         crate::agent_child_env::inject(
             config.as_ref(),
             &child_storage_root,
@@ -1387,7 +1374,23 @@ pub fn spawn_with_secrets(
         if !pty && config.bash.linux_scope {
             env.insert(registry::LINUX_SCOPE_ENV.to_string(), "1".to_string());
         }
-        Ok((view, failure))
+        Ok(view)
+    };
+    let prepare_environment = |plan: &mut crate::sandbox_spawn::SpawnPlan,
+                               env: &mut HashMap<String, String>|
+     -> Result<_, String> {
+        let failure = crate::shell_env_provider::apply(
+            config
+                .shell
+                .env_provider
+                .as_ref()
+                .filter(|_| host_escalation.is_none()),
+            plan,
+            &workdir,
+            env,
+            remote.is_some(),
+        );
+        Ok((inject_environment(env)?, failure))
     };
     // With no provider, preserve the original preparation order: profile builders
     // inspect generated hooks and shim files. Providers need those files ready
@@ -1566,8 +1569,51 @@ pub fn spawn_with_secrets(
         host_escalation.as_ref(),
         sandbox_requirement,
     );
-    #[cfg(not(unix))]
-    if local_provider && spawn_plan.refusal_code().is_none() {
+    #[cfg(windows)]
+    let provider_task = if local_provider && spawn_plan.is_native_launcher() {
+        match persistence::allocate_task_layout(&storage_dir, session_id) {
+            Ok(task) => Some(task),
+            Err(error) => {
+                crate::slog_warn!("could not create the MXC provider task layout: {error}");
+                return Response::error(
+                    request_id,
+                    "sandbox_unavailable",
+                    crate::sandbox_spawn::windows_mxc::START_FAILED,
+                );
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    let provider_cleanup = provider_task
+        .as_ref()
+        .map(registry::ProviderTaskCleanup::new);
+    #[cfg(windows)]
+    if let Some(task) = provider_task.as_ref() {
+        let provider = config
+            .shell
+            .env_provider
+            .as_ref()
+            .expect("local provider configured");
+        match crate::shell_env_provider::apply_mxc(
+            provider,
+            &mut spawn_plan,
+            &task.paths,
+            &workdir,
+            &mut env,
+            config.bash.memory_limit_mib,
+        ) {
+            Ok(failure) => provider_failure = failure,
+            Err(error) => return Response::error(request_id, "sandbox_unavailable", error),
+        }
+        match inject_environment(&mut env) {
+            Ok(view) => start_view = view,
+            Err(error) => {
+                return Response::error(request_id, "child_environment_unavailable", error)
+            }
+        }
+    } else if local_provider && spawn_plan.refusal_code().is_none() {
         match prepare_environment(&mut spawn_plan, &mut env) {
             Ok((view, failure)) => {
                 start_view = view;
@@ -1686,7 +1732,16 @@ pub fn spawn_with_secrets(
             config.bash.linux_scope,
         )
     } else {
-        ctx.bash_background().spawn_with_shell_in_slot_typed(
+        #[cfg(not(windows))]
+        let spawn = BgTaskRegistry::spawn_with_shell_in_slot_typed;
+        #[cfg(windows)]
+        let spawn = BgTaskRegistry::spawn_with_shell_and_layout;
+        #[cfg(windows)]
+        if let Some(cleanup) = provider_cleanup {
+            cleanup.disarm();
+        }
+        spawn(
+            ctx.bash_background(),
             spawn_plan,
             command,
             shell,
@@ -1702,6 +1757,8 @@ pub fn spawn_with_secrets(
             compressed,
             project_root,
             config.bash.linux_scope,
+            #[cfg(windows)]
+            provider_task,
         )
     };
     #[cfg(unix)]

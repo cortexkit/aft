@@ -227,6 +227,8 @@ pub(crate) fn apply(
     let provider = provider.filter(|_| !remote)?;
     let (base, private_gradle_home) = base_environment(plan, environment);
     let key = cache_key(provider, cwd, &base, private_gradle_home);
+    #[cfg(windows)]
+    let key = key.filter(|_| !plan.is_native_launcher());
     let hit = key
         .as_ref()
         .and_then(|key| cache().lock().unwrap_or_else(|e| e.into_inner()).get(key));
@@ -243,6 +245,54 @@ pub(crate) fn apply(
             .unwrap_or_else(|e| e.into_inner())
             .insert(key, export.clone());
     }
+    apply_export(export, plan, environment);
+    None
+}
+
+#[cfg(windows)]
+pub(crate) fn apply_mxc(
+    provider: &ShellEnvProvider,
+    plan: &mut SpawnPlan,
+    paths: &crate::bash_background::persistence::TaskPaths,
+    cwd: &Path,
+    environment: &mut HashMap<String, String>,
+    memory_mib: Option<u64>,
+) -> Result<Option<String>, String> {
+    use crate::sandbox_spawn::windows_mxc;
+    clear_request_control(environment);
+    let timeout_ms = provider_timeout_ms(provider);
+    if timeout_ms < 100 {
+        return Ok(Some(failure_line(&Failure::Timeout(timeout_ms))));
+    }
+    // An export obtained under a different profile may include values that
+    // MXC would not allow this provider to read. Do not reuse exports captured
+    // under another profile.
+    let result = windows_mxc::provider::capture(
+        plan,
+        paths,
+        &provider.argv(),
+        cwd,
+        environment,
+        memory_mib,
+        std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms),
+        OUTPUT_LIMIT + 1,
+    )
+    .map_err(|error| {
+        crate::slog_warn!("could not run the Windows sandbox environment provider: {error}");
+        windows_mxc::START_FAILED.to_owned()
+    })?;
+    match result.map_or(Err(Failure::Timeout(timeout_ms)), |result| {
+        parse_result(provider, result)
+    }) {
+        Ok(export) => {
+            apply_export(export, plan, environment);
+            Ok(None)
+        }
+        Err(reason) => Ok(Some(failure_line(&reason))),
+    }
+}
+
+fn apply_export(export: Export, plan: &mut SpawnPlan, environment: &mut HashMap<String, String>) {
     let mut removed = Vec::new();
     for (name, value) in export {
         #[cfg(windows)]
@@ -265,7 +315,6 @@ pub(crate) fn apply(
     }
     encode_removals(environment, removed);
     crate::sandbox_spawn::allow_provider_path(plan, environment.get("PATH").map(String::as_str));
-    None
 }
 
 fn base_environment(
@@ -338,6 +387,12 @@ fn run(
             .map_err(Failure::Spawn)?;
     #[cfg(not(unix))]
     let command = {
+        #[cfg(windows)]
+        if plan.is_native_launcher() {
+            return Err(Failure::Spawn(
+                crate::sandbox_spawn::windows_mxc::START_FAILED.into(),
+            ));
+        }
         let mut command = crate::effective_path::new_command(program).build();
         command.args(args).current_dir(cwd);
         crate::agent_child_env::apply_to_command(&mut command, overrides);
@@ -346,10 +401,7 @@ fn run(
     };
     // Startup admission wins over the configured provider timeout: reserve one
     // second to create the fallback shell before a caller is told nothing ran.
-    let timeout_ms = effective_timeout_ms(
-        provider.timeout_ms,
-        crate::bash_background::provider_startup_remaining(),
-    );
+    let timeout_ms = provider_timeout_ms(provider);
     if timeout_ms < 100 {
         return Err(Failure::Timeout(timeout_ms));
     }
@@ -368,6 +420,13 @@ fn run(
         crate::format::FormatError::Failed { stderr, .. } => Failure::Spawn(stderr),
         other => Failure::Spawn(other.to_string()),
     })?;
+    parse_result(provider, result)
+}
+
+fn parse_result(
+    provider: &ShellEnvProvider,
+    result: crate::format::SubprocessOutcome,
+) -> Result<Export, Failure> {
     if !result.status.success() {
         let stderr = result.stderr.to_lowercase();
         if provider.kind == ShellEnvProviderKind::Mise && stderr.contains("not trusted") {
@@ -395,6 +454,13 @@ fn run(
         return Err(Failure::InvalidOutput("not a JSON object".into()));
     }
     parse_export(result.stdout.as_bytes())
+}
+
+fn provider_timeout_ms(provider: &ShellEnvProvider) -> u64 {
+    effective_timeout_ms(
+        provider.timeout_ms,
+        crate::bash_background::provider_startup_remaining(),
+    )
 }
 
 fn effective_timeout_ms(configured: u64, remaining: Option<std::time::Duration>) -> u64 {

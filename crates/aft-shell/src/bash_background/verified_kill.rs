@@ -270,7 +270,7 @@ pub(super) fn terminate_piped_task(
 }
 
 #[cfg(any(windows, test))]
-fn mxc_stop_confirmed(
+pub(crate) fn mxc_stop_confirmed(
     grace: std::time::Duration,
     request_cancel: impl FnOnce() -> bool,
     mut launcher_alive: impl FnMut() -> bool,

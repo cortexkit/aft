@@ -4,7 +4,8 @@ use crate::bash_background::BashShell;
 use crate::sandbox_profile::SandboxProfile;
 use crate::windows_shell::WindowsShell;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::io::Write;
 
 const NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -67,44 +68,15 @@ fn launch(
     };
     let executable =
         crate::windows_path::normalize_windows_path(&which::which(shell.binary().as_ref())?);
-    let temp = paths.io_dir.join("mxc-temp");
-    std::fs::create_dir(&temp)?;
     let mut profile = profile.clone();
-    profile.temp_dir = temp.canonicalize()?;
-    profile
-        .data_policy
-        .read_allow
-        .push(profile.temp_dir.clone());
-    profile
-        .data_policy
-        .write_allow
-        .push(profile.temp_dir.clone());
+    prepare_temp(&mut profile, paths)?;
     let script_path =
         crate::windows_path::normalize_windows_path(&paths.command.with_extension(match shell {
             WindowsShell::Cmd => "cmd",
             WindowsShell::Pwsh => "ps1",
             _ => "sh",
         }));
-    let mut environment = super::super::isolated_environment_for_plan(plan, env)
-        .ok_or_else(|| io::Error::other("missing sandbox environment"))?;
-    if let Some(ticket) = super::super::memory_only_ticket(env) {
-        environment.insert(
-            crate::gh_shim_paths::GH_SHIM_TICKET_ENV.into(),
-            ticket.into(),
-        );
-    }
-    for key in super::profile::tool_homes::environment_keys() {
-        if let Some(value) = std::env::var_os(key) {
-            environment.entry(key.into()).or_insert(value);
-        }
-    }
-    for key in ["TEMP", "TMP", "TMPDIR"] {
-        environment.insert(
-            key.into(),
-            crate::windows_path::normalize_windows_path(&profile.temp_dir).into_os_string(),
-        );
-    }
-    crate::agent_child_env::gradle_home::use_task_gradle_home(&mut environment, &profile.temp_dir);
+    let mut environment = environment(plan, &profile.temp_dir, env)?;
     let capture_pipes = matches!(shell, WindowsShell::Posix(_));
     if capture_pipes {
         environment.entry("HOME".into()).or_insert_with(|| {
@@ -161,6 +133,87 @@ fn launch(
             command_line.push_str(&quote(&arg));
         }
     }
+    let payload = payload(
+        &profile,
+        command_line,
+        capture_pipes,
+        workdir,
+        environment,
+        memory_mib,
+        &cancel(paths),
+        &paths.exit,
+        &paths.sandbox_unavailable,
+    )?;
+    Ok(start(aft, &payload, || {
+        Ok((
+            Stdio::from(handles.clone_file(TaskArtifact::Stdout)?),
+            Stdio::from(handles.clone_file(TaskArtifact::Stderr)?),
+        ))
+    })?)
+}
+
+pub(super) fn prepare_temp(profile: &mut SandboxProfile, paths: &TaskPaths) -> io::Result<()> {
+    let temp = paths.io_dir.canonicalize()?.join("mxc-temp");
+    if profile.temp_dir != temp {
+        std::fs::create_dir(&temp)?;
+        profile.temp_dir = temp.clone();
+        profile.data_policy.read_allow.push(temp.clone());
+        profile.data_policy.write_allow.push(temp.clone());
+    }
+    // The provider can write inside scratch, but it must not redirect the
+    // shell's scratch grant by replacing the directory with a junction.
+    use std::os::windows::fs::MetadataExt;
+    if std::fs::symlink_metadata(&temp)?.file_attributes() & 0x400 != 0
+        || !std::fs::metadata(&temp)?.is_dir()
+    {
+        return Err(io::Error::other("invalid MXC scratch directory"));
+    }
+    Ok(())
+}
+
+pub(super) fn environment(
+    plan: &SpawnPlan,
+    temp: &Path,
+    env: &HashMap<String, String>,
+) -> io::Result<BTreeMap<OsString, OsString>> {
+    let mut environment = super::super::isolated_environment_for_plan(plan, env)
+        .ok_or_else(|| io::Error::other("missing sandbox environment"))?;
+    if let Some(ticket) = super::super::memory_only_ticket(env) {
+        environment.insert(
+            crate::gh_shim_paths::GH_SHIM_TICKET_ENV.into(),
+            ticket.into(),
+        );
+    }
+    for key in super::profile::tool_homes::environment_keys() {
+        if let Some(value) = std::env::var_os(key) {
+            environment.entry(key.into()).or_insert(value);
+        }
+    }
+    let dos_temp = crate::windows_path::normalize_windows_path(temp);
+    environment.retain(|key, _| {
+        !["TEMP", "TMP", "TMPDIR"]
+            .iter()
+            .any(|name| key.eq_ignore_ascii_case(name))
+    });
+    for key in ["TEMP", "TMP", "TMPDIR"] {
+        environment.insert(key.into(), dos_temp.as_os_str().to_owned());
+    }
+    crate::agent_child_env::gradle_home::use_task_gradle_home(&mut environment, temp);
+    Ok(environment)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn payload(
+    profile: &SandboxProfile,
+    command_line: String,
+    capture_pipes: bool,
+    workdir: &Path,
+    environment: BTreeMap<OsString, OsString>,
+    memory_mib: Option<u64>,
+    cancel: &Path,
+    exit: &Path,
+    failure: &Path,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let environment = environment
         .into_iter()
         .map(|(key, value)| {
@@ -173,44 +226,71 @@ fn launch(
             Ok(format!("{key}={value}"))
         })
         .collect::<io::Result<Vec<_>>>()?;
-    let payload = serde_json::to_vec(&json!({
+    Ok(serde_json::to_vec(&json!({
         "profile": serde_json::to_value(profile)?,
         "command_line": command_line,
         "capture_pipes": capture_pipes,
         "cwd": crate::windows_path::normalize_windows_path(&workdir.canonicalize()?),
         "environment": environment,
         "memory_mib": memory_mib.filter(|&mib| mib > 0),
-        "cancel": cancel(paths),
-        "exit": paths.exit,
-        "failure": paths.sandbox_unavailable,
-    }))?;
+        "cancel": cancel,
+        "exit": exit,
+        "failure": failure,
+    }))?)
+}
+
+fn start(
+    aft: &Path,
+    payload: &[u8],
+    output: impl Fn() -> io::Result<(Stdio, Stdio)>,
+) -> io::Result<std::process::Child> {
+    let mut child = start_process(aft, output)?;
+    let wrote = child.stdin.take().expect("piped stdin").write_all(payload);
+    if let Err(error) = wrote {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+    Ok(child)
+}
+
+pub(super) fn start_provider(aft: &Path, payload: Vec<u8>) -> io::Result<std::process::Child> {
+    let mut child = start_process(aft, || Ok((Stdio::piped(), Stdio::piped())))?;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    // Begin supervision even if the launcher stalls before reading its request.
+    if let Err(error) = std::thread::Builder::new().spawn(move || stdin.write_all(&payload)) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+    Ok(child)
+}
+
+fn start_process(
+    aft: &Path,
+    output: impl Fn() -> io::Result<(Stdio, Stdio)>,
+) -> io::Result<std::process::Child> {
     let start = |flags| -> io::Result<std::process::Child> {
+        let (stdout, stderr) = output()?;
         Command::new(aft)
             .args(["sandbox-launch", "--mxc-stdin"])
             .creation_flags(flags)
             .stdin(Stdio::piped())
-            .stdout(Stdio::from(handles.clone_file(TaskArtifact::Stdout)?))
-            .stderr(Stdio::from(handles.clone_file(TaskArtifact::Stderr)?))
+            .stdout(stdout)
+            .stderr(stderr)
             .spawn()
     };
     let flags = NO_WINDOW | NEW_PROCESS_GROUP;
-    let mut child = start(flags | BREAKAWAY_FROM_JOB).or_else(|error| {
+    start(flags | BREAKAWAY_FROM_JOB).or_else(|error| {
         if error.raw_os_error() == Some(5) {
             start(flags)
         } else {
             Err(error)
         }
-    })?;
-    let wrote = child.stdin.take().expect("piped stdin").write_all(&payload);
-    if let Err(error) = wrote {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(error.into());
-    }
-    Ok(child)
+    })
 }
 
-fn quote(arg: &str) -> String {
+pub(super) fn quote(arg: &str) -> String {
     // The Windows C runtime treats backslashes specially only before quotes.
     let mut quoted = String::from("\"");
     let mut slashes = 0;
