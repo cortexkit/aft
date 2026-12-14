@@ -5,6 +5,7 @@ pub(crate) use crate::data_layer::dead_code_snapshot::{
     CALLGRAPH_PROVENANCE_REEXPORT, CALLGRAPH_PROVENANCE_TREESITTER, DISPATCHED_CALLEE_SEPARATOR,
 };
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -133,6 +134,7 @@ impl JobKey {
 #[derive(Clone)]
 pub struct InspectSnapshot {
     pub project_root: PathBuf,
+    pub approved_project_folders: Vec<PathBuf>,
     pub inspect_dir: PathBuf,
     pub config: Arc<Config>,
     pub symbol_cache: SharedSymbolCache,
@@ -160,12 +162,22 @@ impl InspectSnapshot {
     ) -> Self {
         Self {
             project_root,
+            approved_project_folders: Vec::new(),
             inspect_dir,
             config,
             symbol_cache,
             inspect_writer,
             callgraph_writer,
         }
+    }
+
+    /// Boundary for a normalized file path, or none if no project folder covers it.
+    pub fn diagnostics_project_folder(&self, file: &Path) -> Option<Cow<'_, Path>> {
+        crate::lsp::roots::project_folder_for_file(
+            file,
+            Some(&self.project_root),
+            &self.approved_project_folders,
+        )
     }
 }
 
