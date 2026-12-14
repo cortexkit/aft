@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["crates/aft-subc/src/subc/consent_startup_db_contention_tests.rs"],
+  "note": "Bounds the startup consent cleanup test waits without changing production behavior, search ranking, or routing."
+}
