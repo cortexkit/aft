@@ -1201,6 +1201,17 @@ Categories run in two tiers:
   in-memory dead-code graph is released after 10 minutes without a dead-code request; the next
   request builds it again.
 
+With `scope`, the project-wide checks (`dead_code`, `unused_exports`, `duplicates`, `cycles`,
+`complexity`) report only a verified earlier project result and never start a new scan; omit
+`scope` to run them.
+
+| Check | Language coverage |
+|---|---|
+| `cycles`, `unused_exports` | JavaScript and TypeScript only |
+| `dead_code` | JavaScript, TypeScript, Rust, Go, C, C++, CUDA, Metal, Zig, C# |
+| `duplicates` | JavaScript, TypeScript, Python, Rust, Go, C, C++, CUDA, Metal, Zig, C#, YAML, TOML; not Java, Kotlin, Swift, Ruby, PHP, Scala or Lua |
+| `complexity` | Most languages |
+
 Response shape:
 
 ```jsonc
