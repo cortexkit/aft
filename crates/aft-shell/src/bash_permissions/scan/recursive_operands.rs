@@ -381,13 +381,15 @@ mod tests {
             "tar --dereference -cf out.tar assets",
             "ditto assets dest",
             "find -L assets -name x",
-            "find assets -follow -name x",
             "du -L assets",
             "ls -RL assets",
         ] {
             let (asks, targets) =
                 capture_omitted_targets(|| scan_with_project_root(command, &root, &root));
-            assert!(reads_tree(&targets, &private), "{command}: {targets:?}");
+            assert!(
+                reads_tree(&targets, &private),
+                "{command}: {targets:?} {asks:?}"
+            );
             assert!(reads_tree(&targets, &other), "{command}: {targets:?}");
             // With `tar -h` the scan can't tell where a relative link inside
             // the archived tree lands once extracted, so it already reports
@@ -441,6 +443,8 @@ mod tests {
             "rsync -aL assets dest",
             "rsync -rk assets dest",
             "rsync -r --copy-unsafe-links assets dest",
+            // So is find's `-follow` predicate.
+            "find assets -follow -name x",
         ] {
             let (asks, _) =
                 capture_omitted_targets(|| scan_with_project_root(command, &root, &root));
