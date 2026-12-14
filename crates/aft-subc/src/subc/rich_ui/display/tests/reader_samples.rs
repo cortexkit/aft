@@ -323,46 +323,26 @@ fn running_case() -> RecordedCase {
     let input = json!({
         "command":"printf 'synthetic live output\\n'; sleep 30",
         "description":"Emit synthetic output and wait for the running sample",
-        "background":false,
+        "background":true,
         "compressed":false
     });
-    let f = fixture_with_call("bash", name, Some(current_pin("bash")), input.clone());
-    let ctx = native_context(f._dir.path());
-    let principal = native_principal(f._dir.path(), session);
-    let request = request("bash", session, input.clone());
-    let promoter = {
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(30);
-            let mut cache = ShellSnapshotCache::default();
-            loop {
-                let snapshots = ctx
-                    .bash_background()
-                    .shell_snapshots_cached(&mut cache, |_| true);
-                if let Some(snapshot) = snapshots
-                    .iter()
-                    .find(|snapshot| snapshot.metadata.session_id == session && snapshot.stdout > 0)
-                {
-                    ctx.bash_background()
-                        .promote(&snapshot.metadata.task_id, session)
-                        .expect("promote the live foreground command");
-                    return snapshot.metadata.task_id.clone();
-                }
-                assert!(Instant::now() < deadline, "live output was not captured");
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        })
-    };
-    let active = enter(Some(&f.key));
-    let response = crate::sandbox_spawn::with_authenticated_principal(principal, || {
-        crate::commands::bash::handle(&request, &ctx)
-    });
-    let task = promoter.join().unwrap();
-    assert!(response.success, "running bash failed: {response:?}");
-    assert_eq!(task_id(&response), task);
-    handler_ready(Some(&f.key), &response);
-    reply(&f.key, false, false, None);
-    drop(active);
+    let (f, ctx, response) = invoke_bash(name, input.clone(), true);
+    let task = task_id(&response).to_owned();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut cache = ShellSnapshotCache::default();
+    loop {
+        let snapshots = ctx
+            .bash_background()
+            .shell_snapshots_cached(&mut cache, |_| true);
+        if snapshots
+            .iter()
+            .any(|snapshot| snapshot.metadata.task_id == task && snapshot.stdout > 0)
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "live output was not captured");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let case = RecordedCase::new(name, "bash", input, publications());
     assert_eq!(
         case.body(DisplayKind::Record).unwrap()["phase"],
