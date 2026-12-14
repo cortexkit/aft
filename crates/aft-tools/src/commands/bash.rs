@@ -6,7 +6,9 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::context::AppContext;
-use crate::protocol::{RawRequest, Response, ERROR_PERMISSION_REQUIRED};
+#[cfg(any(unix, test))]
+use crate::protocol::ERROR_PERMISSION_REQUIRED;
+use crate::protocol::{RawRequest, Response};
 
 // Foreground bash no longer has a 30s default kill cap. When `params.timeout`
 // is `None`, the spawn path passes `None` through and the registry applies

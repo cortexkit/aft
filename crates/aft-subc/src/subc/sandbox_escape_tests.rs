@@ -967,7 +967,7 @@ async fn sandbox_escape_broca_classic_head_files_one_card_and_preserves_refusals
     let entry = records::get(&db, card_key).unwrap().unwrap();
     assert_eq!(entry.decision, "run_once");
     assert_eq!(entry.exit_code, Some(0));
-    let count: u64 = db
+    let count: i64 = db
         .query_row("SELECT COUNT(*) FROM sandbox_escape_records", [], |row| {
             row.get(0)
         })
