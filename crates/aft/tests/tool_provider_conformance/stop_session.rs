@@ -299,10 +299,31 @@ async fn stop_session_ends_a_foreground_shell_while_the_call_is_waiting() {
         .await
         .unwrap();
     let ready = dir.path().join("project/foreground-ready");
+    let release = dir.path().join("project/foreground-release");
     let finished = dir.path().join("project/foreground-finished");
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let release_path = std::ffi::CString::new(release.as_os_str().as_bytes()).unwrap();
+    // The CString is NUL-terminated and mkfifo does not retain the pointer.
+    let made = unsafe { libc::mkfifo(release_path.as_ptr(), 0o600) };
+    assert_eq!(
+        made,
+        0,
+        "create foreground release FIFO: {}",
+        std::io::Error::last_os_error()
+    );
+    // Keeping a read end open lets the test release the gate without blocking or
+    // raising SIGPIPE when a successful stop has already removed the shell.
+    let _release_reader = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&release)
+        .unwrap();
     let command = format!(
-        "{}; sleep 30; {}",
+        "{}; read -r _ < '{}'; {}",
         marker_command(&ready),
+        release.display().to_string().replace('\'', "'\\''"),
         marker_command(&finished)
     );
     let mut foreground = route
@@ -323,6 +344,12 @@ async fn stop_session_ends_a_foreground_shell_while_the_call_is_waiting() {
         "{reply}"
     );
     assert_eq!(reply["items"][0]["outcome"], "stopped", "{reply}");
+    use std::io::Write;
+    let mut release_writer = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&release)
+        .unwrap();
+    release_writer.write_all(b"release\n").unwrap();
     foreground.terminal(Duration::from_secs(8)).await;
     assert!(
         !finished.exists(),

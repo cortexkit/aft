@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Gate the foreground stop_session conformance shell on a FIFO released by the test instead of a wall-clock sleep. No search ranking or product runtime changes."
+}
