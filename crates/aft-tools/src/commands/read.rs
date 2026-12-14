@@ -4864,6 +4864,32 @@ mod hashline_wiring_tests {
     }
 
     #[test]
+    fn hashline_raw_text_preserves_continuation_when_no_row_fits_at_offset() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("oversized.txt");
+        let wide = "x".repeat(2 * 1024 * 1024);
+        std::fs::write(&path, format!("{}{wide}\nafter\n", "before\n".repeat(9))).unwrap();
+        let mut req = request_for(&path);
+        req.params["start_line"] = json!(10);
+        req.params["end_line"] = json!(10);
+        let ordinary = handle_read(&req, &context(&root));
+        assert!(ordinary.success);
+        assert_eq!(ordinary.data["lines_read"], 1); // The ordinary display clips the row.
+        assert_eq!(ordinary.data["truncated"], true);
+        assert_eq!(ordinary.data["complete"], false);
+
+        req.params["raw_text"] = json!("hashline");
+        let tagged = handle_read(&req, &registered_context(&root));
+        assert!(tagged.success);
+        assert_eq!(tagged.data["hashline_raw_text"], RAW_HASHLINE_BUDGET_NOTE);
+        assert_eq!(tagged.data["lines_read"], 0);
+        assert_eq!(tagged.data["start_line"], 10);
+        assert_eq!(tagged.data["truncated"], ordinary.data["truncated"]);
+        assert_eq!(tagged.data["complete"], ordinary.data["complete"]);
+    }
+
+    #[test]
     fn hashline_raw_text_stops_before_a_row_that_exceeds_the_remaining_budget() {
         let temp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(temp.path()).unwrap();
