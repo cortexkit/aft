@@ -17,7 +17,7 @@ Unit tests live in the crate that owns the code: `aft-engine`, `aft-tools`,
 |---|---|---|
 | Format | `cargo fmt --all -- --check` | Silent on success. Show `cargo fmt --version` and exit 0. |
 | File size | `python3 scripts/check-file-sizes.py` | `File size check passed`. Run it before every delivery. Never raise a pin: split the file by area. When a pinned file shrinks, lower its pin to the exact new count. |
-| Windows compile | `RUSTFLAGS="-D warnings -A deprecated" cargo check -p agent-file-tools --tests --target x86_64-pc-windows-gnu --features test-hooks` | `Finished` line. Compile-only: it cannot catch Windows runtime failures. |
+| Windows compile | `RUSTFLAGS="-D warnings -A deprecated" cargo check -p agent-file-tools --tests --target x86_64-pc-windows-gnu --features test-hooks` | `Finished` line. Run it with `runon: "linux"`: the Linux job image has the `x86_64-pc-windows-gnu` target and MinGW, and the Windows machine has neither. Compile-only: it cannot catch Windows runtime failures. |
 | Unit (lib) | `cargo test -p agent-file-tools --lib -- <filter>` | `test result: ok. N passed` with N > 0. A filter that matches nothing reports `0 passed`, which is not a pass. |
 | Binary tests | `cargo test -p agent-file-tools --bin aft -- <filter>` | Same as above. Shared infrastructure (locks, leases, capability gates, path identity) breaks fixtures here too. |
 | Integration | `cargo test --features test-hooks -p agent-file-tools --test integration -- <filter>` | Same as above. |

@@ -16,7 +16,7 @@ inputs:
     description: Destination directory
     required: true
   verify-zstd:
-    description: Optional zstd archive filename under path; validate each download before accepting it (requires zstd)
+    description: Optional zstd archive filename under path; verify its producer .size sidecar and zstd frame before accepting each download
     required: false
     default: ""
 runs:
@@ -43,17 +43,26 @@ runs:
       shell: bash
       env:
         ARCHIVE_PATH: ${{ inputs.path }}/${{ inputs.verify-zstd }}
-      run: zstd --test -- "$ARCHIVE_PATH"
+      run: bash scripts/ci-verify-nextest-download.sh "$ARCHIVE_PATH"
 
+    # For verified archives, delete the partial zstd file and its size record
+    # before retrying. Other artifacts can share the destination directory.
     - name: Wait 60 s before retrying the download
+      id: wait-2
       if: ${{ !cancelled() && (steps.attempt-1.outcome == 'failure' || steps.verify-1.outcome == 'failure') }}
       shell: bash
-      run: sleep 60
+      env:
+        ARCHIVE_NAME: ${{ inputs.verify-zstd }}
+        ARCHIVE_PATH: ${{ inputs.path }}/${{ inputs.verify-zstd }}
+      run: |
+        sleep 60
+        if [[ -n "$ARCHIVE_NAME" ]]; then
+          rm -f -- "$ARCHIVE_PATH" "$ARCHIVE_PATH.size"
+        fi
 
-    # A partial earlier extraction is overwritten file by file.
     - name: Download artifact (attempt 2 of 3)
       id: attempt-2
-      if: ${{ !cancelled() && (steps.attempt-1.outcome == 'failure' || steps.verify-1.outcome == 'failure') }}
+      if: ${{ !cancelled() && steps.wait-2.outcome == 'success' }}
       continue-on-error: true
       uses: actions/download-artifact@v4
       with:
@@ -67,17 +76,25 @@ runs:
       shell: bash
       env:
         ARCHIVE_PATH: ${{ inputs.path }}/${{ inputs.verify-zstd }}
-      run: zstd --test -- "$ARCHIVE_PATH"
+      run: bash scripts/ci-verify-nextest-download.sh "$ARCHIVE_PATH"
 
     - name: Wait 120 s before the last download attempt
+      id: wait-3
       if: ${{ !cancelled() && (steps.attempt-2.outcome == 'failure' || steps.verify-2.outcome == 'failure') }}
       shell: bash
-      run: sleep 120
+      env:
+        ARCHIVE_NAME: ${{ inputs.verify-zstd }}
+        ARCHIVE_PATH: ${{ inputs.path }}/${{ inputs.verify-zstd }}
+      run: |
+        sleep 120
+        if [[ -n "$ARCHIVE_NAME" ]]; then
+          rm -f -- "$ARCHIVE_PATH" "$ARCHIVE_PATH.size"
+        fi
 
     # No continue-on-error here: if the last attempt fails, the job fails.
     - name: Download artifact (attempt 3 of 3)
       id: attempt-3
-      if: ${{ !cancelled() && (steps.attempt-2.outcome == 'failure' || steps.verify-2.outcome == 'failure') }}
+      if: ${{ !cancelled() && steps.wait-3.outcome == 'success' }}
       uses: actions/download-artifact@v4
       with:
         name: ${{ env.AFT_CI_ARTIFACT_PREFIX }}${{ inputs.name }}
@@ -89,4 +106,4 @@ runs:
       shell: bash
       env:
         ARCHIVE_PATH: ${{ inputs.path }}/${{ inputs.verify-zstd }}
-      run: zstd --test -- "$ARCHIVE_PATH"
+      run: bash scripts/ci-verify-nextest-download.sh "$ARCHIVE_PATH"

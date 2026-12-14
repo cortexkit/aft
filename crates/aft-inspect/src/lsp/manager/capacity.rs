@@ -271,7 +271,16 @@ impl LspManager {
             .retain(|slot| slot.strong_count() > 0);
         let shared = Arc::clone(&self.capacity);
         let mut capacity = shared.lock();
-        capacity.slots.retain(|slot| slot.strong_count() > 0);
+        // Record retirements while counting slots. A child can exit before the
+        // eviction decision; the full count may already include its freed slot.
+        let mut retirement_pending = !self.retiring_capacity_slots.is_empty();
+        capacity.slots.retain(|slot| {
+            let Some(slot) = slot.upgrade() else {
+                return false;
+            };
+            retirement_pending |= slot.retiring.load(Ordering::Acquire);
+            true
+        });
         capacity
             .managers
             .retain(|manager| manager.strong_count() > 0);
@@ -299,7 +308,9 @@ impl LspManager {
                 })
                 .flatten();
             if retiring.is_none() {
-                self.retire_client_for_admission(&capacity, local_full, request);
+                if !retirement_pending {
+                    self.retire_client_for_admission(&capacity, local_full, request);
+                }
                 if wait_for_retiring {
                     retiring = self.retiring_capacity(
                         &capacity,
@@ -393,7 +404,7 @@ impl LspManager {
         local_full: bool,
         request: Option<AdmissionRequest<'_>>,
     ) {
-        // Don't start another shutdown while a language server is already shutting down.
+        // A server can start shutting down after the capacity count.
         if capacity.slots.iter().any(|slot| {
             slot.upgrade()
                 .is_some_and(|slot| slot.retiring.load(Ordering::Acquire))
@@ -592,6 +603,40 @@ mod tests {
             refusal.retiring.is_some(),
             "an idle worker can now make room"
         );
+    }
+
+    #[test]
+    fn server_capacity_release_during_admission_preserves_idle_clients() {
+        let fixture = IdleLspFixture::with_manager_without_hover(
+            crate::fake_lsp_test_helper::fake_server_binary,
+            |_| Arc::new(parking_lot::Mutex::new(LspManager::new())),
+        );
+        let mut manager = fixture.lsp();
+        let key = |root: &str| ServerKey {
+            kind: ServerKind::Rust,
+            root: root.into(),
+        };
+        let old = key("retiring-root");
+        let retiring = manager.make_server_capacity(&old, 8, 3).unwrap();
+        manager.capacity_slots.insert(old.clone(), retiring.clone());
+        manager.retire_capacity_slots(Some(&old));
+        let released = Arc::downgrade(&retiring);
+        let retiring = parking_lot::Mutex::new(Some(retiring));
+        manager.set_retry_clock(RetryClock::from_fn(move || {
+            // Admission reads the retry clock to rate-limit warnings, after
+            // counting slots but before deciding whether to evict a client.
+            drop(retiring.lock().take());
+            Instant::now()
+        }));
+
+        let next = key("requesting-root");
+        let _ = manager.make_server_capacity(&next, 8, 3);
+        assert!(
+            released.upgrade().is_none(),
+            "the retiring slot was released"
+        );
+        assert_eq!(manager.clients.len(), 2, "no second eviction is needed");
+        assert!(manager.make_server_capacity(&next, 8, 3).is_ok());
     }
 
     #[test]

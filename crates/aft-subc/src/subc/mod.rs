@@ -121,7 +121,7 @@ use installed_routes::{
 };
 mod legacy_root;
 mod management;
-use management::{ManagementIdentity, ShellsRouteLifetime};
+use management::{ManagementIdentity, ManagementRouteLifetime};
 mod metadata_route;
 mod remote_calls;
 use legacy_root::*;
@@ -265,7 +265,7 @@ pub use task_scope_runtime::{run_subc_mode, run_subc_mode_with_registration};
 pub(crate) mod registration;
 pub use registration::AdoptedRegistration;
 
-mod gh_relay_wait;
+mod management_wait;
 
 #[cfg(test)]
 #[path = "../../../aft/tests/helpers/fake_lsp.rs"]

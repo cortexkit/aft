@@ -3808,12 +3808,17 @@ class ArtifactRetryTests(unittest.TestCase):
         ):
             self.assertIn(expected, files)
 
-    def test_download_verification_rejects_a_truncated_zstd_frame(self) -> None:
+    def test_download_verification_checks_producer_size_and_zstd_frame(self) -> None:
         document = workflow_gates.parse_workflow(str(_local_target(DOWNLOAD_RETRY)))
         steps = document["runs"]["steps"]
         verifications = [step for step in steps if str(step.get("id", "")).startswith("verify-")]
         self.assertEqual(len(verifications), 3)
         self.assertEqual([step.get("continue-on-error") for step in verifications], ["true", "true", None])
+        scratch = REPO_ROOT / "target/scratch"
+        scratch.mkdir(parents=True, exist_ok=True)
+        compressed = subprocess.run(["zstd", "-q", "-c"], input=b"nextest test executable" * 1000,
+                                    capture_output=True, check=True).stdout
+        runner_os = {"darwin": "macOS", "win32": "Windows"}.get(sys.platform, "Linux")
         for index, verify in enumerate(verifications, 1):
             with self.subTest(attempt=index):
                 self.assertEqual(verify["id"], f"verify-{index}")
@@ -3822,16 +3827,61 @@ class ArtifactRetryTests(unittest.TestCase):
                 self.assertEqual(verify["env"]["ARCHIVE_PATH"], "${{ inputs.path }}/${{ inputs.verify-zstd }}")
                 self.assertLess(steps.index(next(step for step in steps if step.get("id") == f"attempt-{index}")),
                                 steps.index(verify))
-                with tempfile.TemporaryDirectory() as temp:
+                with tempfile.TemporaryDirectory(dir=scratch) as temp:
                     archive = Path(temp) / "archive with spaces.tar.zst"
-                    compressed = subprocess.run(["zstd", "-q", "-c"], input=b"nextest test executable" * 1000,
-                                                capture_output=True, check=True).stdout
-                    env = dict(os.environ, ARCHIVE_PATH=str(archive))
-                    for payload, valid in ((compressed, True), (compressed[:-1], False)):
+                    sidecar = archive.with_suffix(".zst.size")
+                    env = dict(os.environ, ARCHIVE_PATH=str(archive), RUNNER_OS=runner_os)
+                    for payload, size, error in (
+                        (compressed, None, "Missing archive or producer size record"),
+                        (compressed, len(compressed), None),
+                        (compressed, len(compressed) + 1, "Archive size mismatch"),
+                        (compressed[:-1], len(compressed) - 1, "premature end"),
+                    ):
                         archive.write_bytes(payload)
-                        result = subprocess.run(["bash", "-c", verify["run"]], env=env,
+                        if size is not None:
+                            sidecar.write_text(str(size), encoding="ascii")
+                        result = subprocess.run(["bash", "-c", verify["run"]], env=env, cwd=REPO_ROOT,
                                                 text=True, capture_output=True, check=False)
-                        self.assertEqual(result.returncode == 0, valid, result.stdout + result.stderr)
+                        self.assertEqual(result.returncode == 0, error is None, result.stdout + result.stderr)
+                        if error is not None:
+                            self.assertIn(error, result.stderr)
+
+    def test_download_retries_remove_partial_archive_and_size_only(self) -> None:
+        steps = workflow_gates.parse_workflow(str(_local_target(DOWNLOAD_RETRY)))["runs"]["steps"]
+        waits = [step for step in steps if step.get("name", "").startswith("Wait ")]
+        self.assertEqual(len(waits), 2)
+        scratch = REPO_ROOT / "target/scratch"
+        scratch.mkdir(parents=True, exist_ok=True)
+        for wait in waits:
+            with self.subTest(wait=wait["name"]), tempfile.TemporaryDirectory(dir=scratch) as temp:
+                archive = Path(temp) / "archive with spaces.tar.zst"
+                sidecar = archive.with_suffix(".zst.size")
+                archive.write_bytes(b"partial archive")
+                sidecar.write_text("100", encoding="ascii")
+                other = Path(temp) / "unrelated-artifact.json"
+                other.touch()
+                env = dict(os.environ, ARCHIVE_NAME=archive.name, ARCHIVE_PATH=str(archive))
+                subprocess.run(["bash", "-ec", "sleep() { :; }\n" + wait["run"]], env=env, check=True)
+                self.assertFalse(archive.exists())
+                self.assertFalse(sidecar.exists())
+                self.assertTrue(other.is_file())
+                self.assertEqual(wait["env"]["ARCHIVE_NAME"], "${{ inputs.verify-zstd }}")
+                self.assertEqual(wait["env"]["ARCHIVE_PATH"], "${{ inputs.path }}/${{ inputs.verify-zstd }}")
+
+    def test_nextest_archive_uploads_include_the_producer_size(self) -> None:
+        archives = set()
+        for relative, _, step in self.calls(UPLOAD_RETRY):
+            if relative != ".github/workflows/_unit-suite.yml":
+                continue
+            paths = step["with"]["path"].splitlines()
+            for path in paths:
+                if path.endswith("-nextest.tar.zst"):
+                    archives.add(path.rsplit("/", 1)[-1])
+                    self.assertIn(f"{path}.size", paths)
+        self.assertEqual(archives, {
+            "linux-nextest.tar.zst", "macos-nextest.tar.zst", "macos-libtest-nextest.tar.zst",
+            "macos-bin-nextest.tar.zst", "windows-nextest.tar.zst",
+        })
 
     def test_required_check_artifact_steps_use_the_retrying_actions(self) -> None:
         wrappers = {str(_local_target(action).relative_to(REPO_ROOT)) for action in RETRY_ACTIONS}
@@ -3879,19 +3929,24 @@ class ArtifactRetryTests(unittest.TestCase):
                 self.assertEqual(document["runs"]["using"], "composite")
                 steps = document["runs"]["steps"]
                 transfer_steps = [step for step in steps if not str(step.get("id", "")).startswith("verify-")]
-                kinds = ["attempt" if step.get("uses") == inner else step.get("run") for step in transfer_steps]
+                kinds = ["attempt" if step.get("uses") == inner else step["run"].splitlines()[0]
+                         for step in transfer_steps]
                 self.assertEqual(kinds, ["attempt", "sleep 60", "attempt", "sleep 120", "attempt"])
                 attempts = [step for step in steps if step.get("uses") == inner]
                 self.assertEqual([step["id"] for step in attempts], ["attempt-1", "attempt-2", "attempt-3"])
                 self.assertEqual(attempts[0]["if"], "${{ !cancelled() }}")
                 for index in (1, 2):
                     failure = f"steps.attempt-{index}.outcome == 'failure'"
+                    wait = transfer_steps[2 * index - 1]
                     if action == DOWNLOAD_RETRY:
                         failure = f"({failure} || steps.verify-{index}.outcome == 'failure')"
+                        self.assertEqual(wait["id"], f"wait-{index + 1}")
+                        self.assertNotIn("continue-on-error", wait)
                     retry_if = f"${{{{ !cancelled() && {failure} }}}}"
-                    self.assertEqual(attempts[index]["if"], retry_if)
-                    self.assertEqual(transfer_steps[2 * index - 1]["if"], retry_if)
-                    self.assertEqual(transfer_steps[2 * index - 1]["shell"], "bash")
+                    self.assertEqual(wait["if"], retry_if)
+                    self.assertEqual(wait["shell"], "bash")
+                    download_after_cleanup = f"${{{{ !cancelled() && steps.wait-{index + 1}.outcome == 'success' }}}}"
+                    self.assertEqual(attempts[index]["if"], download_after_cleanup if action == DOWNLOAD_RETRY else retry_if)
                 # Only the last attempt may fail the action: that is what keeps
                 # a missing artifact failing the job.
                 self.assertEqual([step.get("continue-on-error") for step in attempts], ["true", "true", None])

@@ -1,0 +1,12 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "slices": [
+    "linux-worker-git-control-quarantine"
+  ],
+  "note": "Linux worker rollback quarantines newly created Git controls in approved roots outside the worker checkout. No search ranking or routing changes."
+}

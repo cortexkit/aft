@@ -323,7 +323,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
     let mut next_bash_ask_corr: u64 = 1;
     let mut route_bash_cancels: HashMap<RouteChannel, bash::RouteBashCancel> = HashMap::new();
     let active_tool_calls: ActiveToolCalls = Arc::new(StdMutex::new(HashMap::new()));
-    let gh_relay_requests = gh_relay_wait::Requests::default();
+    let management_waits = management_wait::Requests::default();
     let pending_deferred_setups = Arc::new(PendingDeferredSetups::default());
     let (deferred_replies, deferred_reply_task) =
         deferred_reply::Delivery::spawn(&writer_tx, &dispatch_path_metrics, &shutdown);
@@ -1110,6 +1110,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                                 permissions::spawn_request(
                                     &writer_tx, &dispatch_path_metrics, &decoded.frame,
                                     identity, body, &shared_app, &executor, &remote_calls.bash,
+                                    &control, &management_waits, drain_progress.is_some(),
                                 );
                                 continue;
                             }
@@ -1231,7 +1232,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                                 &dispatch_path_metrics,
                                 true,
                                 gh_shim_session::route_scopes(&routes, &speech, storage_dir),
-                                &gh_relay_requests,
+                                &management_waits,
                                 module_drain.is_active(),
                             );
                             Ok(())
@@ -1327,7 +1328,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                         let channel = route_key(frame.header.channel, frame.header.epoch);
                         let corr = frame.header.corr;
                         if remote_calls.cancel(channel, corr) || shells_service.cancel(channel, corr).await { continue; }
-                        if gh_relay_requests.cancel(channel, corr) {
+                        if management_waits.cancel(channel, corr) {
                             continue;
                         }
                         if ledger_edge.cancel(channel, corr) {
@@ -1444,7 +1445,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                                  speech_runtime.handoff_startup();
                                   module_drain.begin(until);
                                   root_quiesce::settle_goodbye_quiesces(tokio::time::Instant::now(), true, &mut live_roots, &pending_binds, &mut root_channels, &executor);
-                                 gh_relay_requests.drain();
+                                 management_waits.drain();
                                 drain_progress = Some(drain::DrainProgress {
                                     until,
                                     quiesced_reported: false,
@@ -1929,6 +1930,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
         }
     };
 
+    management_waits.drain();
     shared_app.publish_project_folder_readers(Default::default());
     drop(claim_lifetime);
     crate::secret::consent::shutdown().await;

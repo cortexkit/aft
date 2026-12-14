@@ -52,6 +52,7 @@ pub fn walk_inspect_area(
     config: &Config,
     deadline: Instant,
     include_tests: bool,
+    approved_folders: &[PathBuf],
 ) -> Result<ApplicabilityWalk, ApplicabilityResolutionError> {
     let mut walk = walk_applicable_area_with_tests(
         project_root,
@@ -59,6 +60,7 @@ pub fn walk_inspect_area(
         config,
         Some(deadline),
         include_tests,
+        approved_folders,
     )?;
     if !include_tests {
         let project_root = crate::path_identity::canonicalize_normalized(project_root);
@@ -102,6 +104,49 @@ pub fn walk_inspect_area(
         });
     }
     Ok(walk)
+}
+
+pub(super) fn walk_applicable_area_with_tests(
+    project_root: &Path,
+    scope_roots: Option<&[PathBuf]>,
+    config: &Config,
+    deadline: Option<Instant>,
+    include_tests: bool,
+    approved_folders: &[PathBuf],
+) -> Result<ApplicabilityWalk, ApplicabilityResolutionError> {
+    let root = crate::path_identity::canonicalize_normalized(project_root);
+    let deadline = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(10));
+    let mut config = config.clone();
+    if let Some(config_root) = &config.project_root {
+        config.project_root = Some(if config_root == project_root {
+            root.clone()
+        } else {
+            crate::path_identity::canonicalize_normalized(config_root)
+        });
+    }
+    let unscoped = scope_roots.is_none_or(|roots| roots.is_empty());
+    // The full-project walk is shared across sessions and always stays local.
+    let approved_folders = if unscoped { &[][..] } else { approved_folders };
+    if config.project_root.is_none() && !approved_folders.is_empty() {
+        config.project_root = Some(root.clone());
+    }
+    let scan = || {
+        walk_applicable_area_uncached(
+            &root,
+            scope_roots,
+            &config,
+            deadline,
+            APPLICABILITY_WALK_ENTRY_LIMIT,
+            crate::lsp::roots::RootPathMode::WalkEntry,
+            include_tests,
+            approved_folders,
+        )
+    };
+    if !include_tests && unscoped {
+        super::super::applicability_cache::shared().walk(&root, &config, deadline, scan)
+    } else {
+        scan()
+    }
 }
 
 /// Check whether a topology change preserves the discovered server set and
@@ -191,6 +236,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scoped_python_uses_the_approved_folder_without_a_project_marker() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::path_identity::canonicalize_normalized(temp.path());
+        let session = root.join("session");
+        let approved = root.join("approved");
+        std::fs::create_dir(&session).unwrap();
+        std::fs::create_dir(&approved).unwrap();
+        std::fs::write(root.join("pyproject.toml"), "[project]\nname = 'parent'\n").unwrap();
+        let file = approved.join("script.py");
+        std::fs::write(&file, "answer = 42\n").unwrap();
+        let config = Config {
+            project_root: Some(session.clone()),
+            ..Config::default()
+        };
+        let candidates = |folders| {
+            walk_inspect_area(
+                &session,
+                Some(std::slice::from_ref(&file)),
+                &config,
+                Instant::now() + Duration::from_secs(5),
+                false,
+                folders,
+            )
+            .unwrap()
+            .candidates
+            .into_iter()
+            .map(|candidate| candidate.key)
+            .collect::<Vec<_>>()
+        };
+        assert!(candidates(&[]).is_empty());
+        assert_eq!(
+            candidates(std::slice::from_ref(&approved)),
+            vec![ServerKey {
+                kind: ServerKind::Python,
+                root: approved.clone()
+            }],
+        );
+    }
+
+    #[test]
     fn inspect_prioritizes_source_counts_and_skips_fixture_only_workspaces() {
         let temp = tempfile::tempdir().unwrap();
         let root = crate::path_identity::canonicalize_normalized(temp.path());
@@ -223,6 +308,7 @@ mod tests {
                 &config,
                 Instant::now() + Duration::from_secs(5),
                 include_tests,
+                &[],
             )
             .unwrap();
             let mut snapshot = manager.classify_applicable_servers(walk, &config);

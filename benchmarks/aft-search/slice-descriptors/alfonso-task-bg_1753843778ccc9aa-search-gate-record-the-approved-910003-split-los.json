@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "kind": "harness",
+  "targeted_mechanism": "none",
+  "fixtures": ["harness-goldens"],
+  "note": "Benchmark policy and tests only; records a reviewed paired MRR floor without changing search ranking or routing."
+}

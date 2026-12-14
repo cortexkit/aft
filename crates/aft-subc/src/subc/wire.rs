@@ -44,6 +44,7 @@ impl ToolResponseWriteTrace {
         channel: u16,
         corr: u64,
     ) -> Self {
+        let caller = phase_trace.caller_or(caller);
         Self {
             phase_trace,
             name,

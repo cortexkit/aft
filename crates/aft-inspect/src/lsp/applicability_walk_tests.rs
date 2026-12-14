@@ -19,6 +19,7 @@ fn scan(root: &Path, config: &Config) -> ApplicabilityWalk {
         200_000,
         RootPathMode::WalkEntry,
         false,
+        &[],
     )
     .unwrap()
 }
@@ -1361,6 +1362,7 @@ fn applicability_walk_entry_budget_reports_incomplete() {
         3,
         RootPathMode::WalkEntry,
         false,
+        &[],
     )
     .unwrap_err();
     assert!(matches!(
@@ -1399,6 +1401,7 @@ fn applicability_walk_incomplete_backoff_reuses_failure_and_caps_retries() {
                         3,
                         RootPathMode::WalkEntry,
                         false,
+                        &[],
                     )
                 },
             )
@@ -1445,6 +1448,7 @@ fn applicability_walk_incomplete_watcher_churn_preserves_backoff_and_can_complet
                     3,
                     RootPathMode::WalkEntry,
                     false,
+                    &[],
                 )
             },
         )
@@ -1532,6 +1536,7 @@ fn applicability_walk_incomplete_backoff_survives_invalidation_during_scan() {
                         3,
                         RootPathMode::WalkEntry,
                         false,
+                        &[],
                     );
                     // Simulate an event arriving before the scan's result is stored.
                     cache.invalidate_batch(&root, &[root.join("0.txt")], true);
@@ -1588,6 +1593,7 @@ fn applicability_walk_deadline_is_checked_inside_iterator() {
         200_000,
         RootPathMode::WalkEntry,
         false,
+        &[],
     );
     assert!(matches!(
         result,
@@ -1823,6 +1829,7 @@ fn applicability_walk_mixed_registry_matches_legacy_byte_for_byte() {
                 200_000,
                 RootPathMode::WalkEntry,
                 false,
+                &[],
             )
             .unwrap();
             let candidates = |walk: ApplicabilityWalk| {

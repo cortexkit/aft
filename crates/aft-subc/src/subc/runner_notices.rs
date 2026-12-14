@@ -31,6 +31,8 @@ const RUNNER_CARRIERS: &[&str] = &["reserved:thalamus-harness", "reserved:broca"
 // The send must be accepted before the result returns to ride that result,
 // rather than the next. Two seconds caps how long a slow runner delays a tool call.
 const CODE_SEARCH_NOTICE_TIMEOUT: Duration = Duration::from_secs(2);
+const TEMPLATE_REFUSAL_TTL: Duration = Duration::from_secs(10 * 60);
+const MAX_TEMPLATE_REFUSALS: usize = 256;
 
 static CONNECTION: OnceLock<std::sync::RwLock<PathBuf>> = OnceLock::new();
 // These weak references are registered only for live runner routes. Closing a
@@ -190,6 +192,44 @@ struct Address {
     worker: bool,
 }
 
+// Keep refusal lookups separate from route and capability bookkeeping.
+static TEMPLATE_REFUSALS: OnceLock<StdMutex<TemplateRefusals>> = OnceLock::new();
+
+struct TemplateRefusal {
+    address: Address,
+    template: &'static str,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct TemplateRefusals {
+    entries: VecDeque<TemplateRefusal>,
+}
+
+impl TemplateRefusals {
+    fn contains(&self, address: &Address, template: &str, now: Instant) -> bool {
+        self.entries.iter().any(|entry| {
+            now < entry.expires_at && entry.template == template && &entry.address == address
+        })
+    }
+
+    fn remember(&mut self, address: &Address, template: &'static str, now: Instant) -> bool {
+        if self.contains(address, template, now) {
+            return false;
+        }
+        self.entries.retain(|entry| now < entry.expires_at);
+        if self.entries.len() == MAX_TEMPLATE_REFUSALS {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(TemplateRefusal {
+            address: address.clone(),
+            template,
+            expires_at: now + TEMPLATE_REFUSAL_TTL,
+        });
+        true
+    }
+}
+
 /// A runner route remains a runner route even when its notice address is
 /// unavailable. Such nudges are dropped, never appended to command output.
 #[derive(Debug, Clone)]
@@ -332,9 +372,10 @@ impl CodeSearchNotice {
         })
     }
 
-    /// Send before returning the tool result. If the runner refuses the
-    /// template (for example, the session plan omitted it), retry once as
-    /// free text at tool-result authority, within the same deadline; never append.
+    /// Send before returning the tool result; never append to it. When the
+    /// runner refuses a template, retry once as free text at tool-result
+    /// authority within the send budget. Later nudges use that fallback
+    /// until the refusal expires, so a changed plan can accept the template.
     pub(crate) fn send(&self, notice: &crate::subc::runner_notices::notice_templates::Notice) {
         // Cloned render contexts belong to the same call. All its nudges,
         // capability probes and the one allowed fallback share this budget.
@@ -361,6 +402,13 @@ impl CodeSearchNotice {
         })
         .unwrap_or_else(|_| retry(FailureClass::Runtime, "code-search notice sender panicked"));
         *remaining = remaining.saturating_sub(started.elapsed());
+        if attempt.remembered_template_refusal {
+            let (session, harness) = self.log_target();
+            crate::slog_info!(
+                "runner nudge template={kind} session={session} harness={harness} remembering template refusal code=invalid_params field=template for {}s",
+                TEMPLATE_REFUSAL_TTL.as_secs()
+            );
+        }
         if is_code_search {
             self.log_code_search_outcome(&attempt, &outcome);
             return;
@@ -511,11 +559,22 @@ impl CodeSearchNotice {
                                 "runner did not confirm delivery_order",
                             ));
                         }
-                        let cleared = modern && runner_capability(&path, address, "delivery_order_modes:turn_system_cleared").await == Some(true);
-                        let request = nudge_request(&self.call_key, notice, &self.preset, now, cleared, false);
+                        let template = notice.template.as_ref().map(|(id, _)| *id);
+                        let cached_refusal = template.is_some_and(|id| {
+                            TEMPLATE_REFUSALS.get().is_some_and(|refusals| {
+                                refusals.lock().unwrap().contains(address, id, Instant::now())
+                            })
+                        });
+                        let cleared = !cached_refusal && runner_capability(&path, address, "delivery_order_modes:turn_system_cleared").await == Some(true);
+                        let request = nudge_request(&self.call_key, notice, &self.preset, now, cleared, cached_refusal);
                         let outcome = send_nudge(&path, address, &request, attempt.as_deref_mut()).await;
                         let refused = matches!(&outcome, Outcome::Final(failure) | Outcome::Retry(failure) if failure.code.as_deref() == Some("invalid_params") && failure.field.as_deref() == Some("template"));
-                        if request.runner_params.contains_key("template") && refused {
+                        if let Some(id) = template.filter(|_| refused && request.runner_params.contains_key("template")) {
+                            let remembered = TEMPLATE_REFUSALS.get_or_init(Default::default)
+                                .lock().unwrap().remember(address, id, Instant::now());
+                            if let Some(attempt) = attempt.as_deref_mut() {
+                                attempt.remembered_template_refusal = remembered;
+                            }
                             send_nudge(&path, address, &nudge_request(&self.call_key, notice, &self.preset, now, false, true), attempt).await
                         } else { outcome }
                     },
@@ -538,6 +597,7 @@ struct NudgeAttempt {
     ordered: Option<Option<bool>>,
     send_id: Option<String>,
     ack: Option<SendAck>,
+    remembered_template_refusal: bool,
 }
 
 async fn send_nudge(

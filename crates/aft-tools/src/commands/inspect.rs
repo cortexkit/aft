@@ -70,11 +70,11 @@ struct InspectRequestDeadline {
 }
 
 impl InspectRequestDeadline {
-    fn for_request(req: &RawRequest, config: &crate::config::Config) -> Self {
+    fn for_request(req: &RawRequest, config: &Config) -> Self {
         Self::for_request_at(req, config, Instant::now())
     }
 
-    fn for_request_at(_req: &RawRequest, config: &crate::config::Config, started: Instant) -> Self {
+    fn for_request_at(_req: &RawRequest, config: &Config, started: Instant) -> Self {
         Self::new_at(
             inspect_request_timeout(config).min(INSPECT_REQUEST_CAP),
             INSPECT_TERMINAL_MARGIN,
@@ -416,12 +416,13 @@ fn mark_applicability_walk_pending(payload: &mut Value) {
 /// during an inspect was not answered until the walk finished.
 fn resolve_inspect_applicability(
     ctx: &AppContext,
-    project_root: &Path,
+    snapshot: &InspectSnapshot,
     scoped_roots: Option<&[PathBuf]>,
-    config: &Config,
     deadline: Instant,
     include_tests: bool,
 ) -> Result<ApplicableServerSnapshot, ApplicabilityResolutionError> {
+    let project_root = &snapshot.project_root;
+    let config = &snapshot.config;
     if !config
         .inspect
         .category_enabled(InspectCategory::Diagnostics)
@@ -434,6 +435,7 @@ fn resolve_inspect_applicability(
         config,
         deadline,
         include_tests,
+        &snapshot.approved_project_folders,
     )?;
     let mut lsp = loop {
         if inspect_cancellation_requested() || Instant::now() >= deadline {
@@ -477,7 +479,7 @@ fn handle_inspect_tool_call_with_deadline(
     ctx.note_rust_analyzer_session(entry::request_rust_analyzer_session(req));
     let phase_log = InspectPhaseLog::for_request(req.id.clone());
     let deadline = make_deadline();
-    let snapshot = match inspect_preflight(req, ctx) {
+    let snapshot = match inspect_preflight(req, ctx, false) {
         Ok(snapshot) => snapshot,
         Err(response) => {
             if is_inspect_request_error(&response)
@@ -500,9 +502,8 @@ fn handle_inspect_tool_call_with_deadline(
     } else {
         resolve_inspect_applicability(
             ctx,
-            &snapshot.project_root,
+            &snapshot,
             scoped_roots,
-            &snapshot.config,
             deadline.work_at(),
             include_inspect_tests(req),
         )
@@ -511,6 +512,7 @@ fn handle_inspect_tool_call_with_deadline(
         Ok(applicability) => run_blocking_inspect_body(
             req,
             ctx,
+            &snapshot,
             applicability,
             reports_diagnostics,
             !req.worker_session(),
@@ -547,6 +549,7 @@ fn handle_inspect_tool_call_with_deadline(
 fn handle_inspect_payload(
     req: &RawRequest,
     ctx: &AppContext,
+    admitted_snapshot: Option<&InspectSnapshot>,
     force_root_diagnostics: bool,
     applicability_is_empty: bool,
     producer_failures: &[ApplicableServerFailure],
@@ -576,9 +579,21 @@ fn handle_inspect_payload(
     };
 
     let scope_was_provided = scope_was_provided(req.params.get("scope"));
-    let snapshot = match build_snapshot(ctx) {
-        Ok(snapshot) => snapshot,
-        Err(response) => return response.with_id(&req.id),
+    let owned_snapshot;
+    let snapshot = match admitted_snapshot {
+        Some(snapshot) => snapshot,
+        None => {
+            owned_snapshot = match build_snapshot(ctx) {
+                Ok(mut snapshot) => {
+                    if scope_was_provided {
+                        snapshot.approved_project_folders = inspect_project_folders(req, ctx);
+                    }
+                    snapshot
+                }
+                Err(response) => return response.with_id(&req.id),
+            };
+            &owned_snapshot
+        }
     };
     let parsed_scope = match parse_scope(req, ctx, &snapshot.project_root) {
         Ok(scope) => scope,
@@ -1182,7 +1197,7 @@ pub(crate) fn handle_inspect_deferred_with_clock(
             .work_at
             .min(deadline.terminal_at - INSPECT_TERMINAL_MARGIN.min(deadline.budget / 2));
     }
-    let snapshot = match inspect_preflight(req, &ctx) {
+    let snapshot = match inspect_preflight(req, &ctx, force_restrict) {
         Ok(snapshot) => snapshot,
         Err(response) if is_inspect_request_error(&response) => {
             return deferred_response(request_id, response);
@@ -1257,9 +1272,8 @@ pub(crate) fn handle_inspect_deferred_with_clock(
             } else {
                 resolve_inspect_applicability(
                     &ctx,
-                    &snapshot.project_root,
+                    &snapshot,
                     (!scope.roots.is_empty()).then_some(scope.roots.as_slice()),
-                    &snapshot.config,
                     deadline.work_at(),
                     include_inspect_tests(&request),
                 )
@@ -1288,6 +1302,7 @@ pub(crate) fn handle_inspect_deferred_with_clock(
                 Some(_permit) => run_blocking_inspect_body(
                     &request,
                     &ctx,
+                    &snapshot,
                     applicability,
                     reports_diagnostics,
                     rust_analyzer_session == Some(RustAnalyzerSession::Head),
@@ -1353,14 +1368,29 @@ pub(crate) fn handle_inspect_deferred_with_clock(
     )
 }
 
-fn inspect_preflight(req: &RawRequest, ctx: &AppContext) -> Result<InspectSnapshot, Response> {
+fn inspect_preflight(
+    req: &RawRequest,
+    ctx: &AppContext,
+    force_restrict: bool,
+) -> Result<InspectSnapshot, Response> {
     parse_top_k(&req.params).map_err(|message| invalid_request(&req.id, message))?;
     parse_offset(&req.params).map_err(|message| invalid_request(&req.id, message))?;
     parse_sections(req.params.get("sections"))
         .map_err(|message| invalid_request(&req.id, message))?;
-    let snapshot = build_snapshot(ctx).map_err(|response| response.with_id(&req.id))?;
-    parse_scope(req, ctx, &snapshot.project_root)?;
+    let mut snapshot = build_snapshot(ctx).map_err(|response| response.with_id(&req.id))?;
+    let scope = parse_scope(req, ctx, &snapshot.project_root)?;
+    if !force_restrict && !scope.roots.is_empty() {
+        snapshot.approved_project_folders = inspect_project_folders(req, ctx);
+    }
     Ok(snapshot)
+}
+
+fn inspect_project_folders(req: &RawRequest, ctx: &AppContext) -> Vec<PathBuf> {
+    if ctx.request_force_restrict(&req.id) {
+        Vec::new()
+    } else {
+        ctx.approved_project_folders(req.session())
+    }
 }
 
 // Argument errors need a corrected request, not an analysis retry. Hosts also
@@ -1520,6 +1550,7 @@ fn watcher_caught_up(
 fn run_blocking_inspect_body(
     req: &RawRequest,
     ctx: &AppContext,
+    snapshot: &InspectSnapshot,
     applicability: ApplicableServerSnapshot,
     reports_diagnostics: bool,
     head_session: bool,
@@ -1544,16 +1575,13 @@ fn run_blocking_inspect_body(
     if inspect_cancellation_requested() {
         return build_inspect_terminal(&req.id, &phase_log, InspectTerminal::Interrupted);
     }
-    let project_root = match build_snapshot(ctx) {
-        Ok(snapshot) => snapshot.project_root,
-        Err(response) => return root_resolution_failure(&req.id, &phase_log, &response),
-    };
-    catch_up_index_store_with_disk(ctx, &project_root, deadline);
+    let project_root = &snapshot.project_root;
+    catch_up_index_store_with_disk(ctx, project_root, deadline);
     if inspect_cancellation_requested() {
         return build_inspect_terminal(&req.id, &phase_log, InspectTerminal::Interrupted);
     }
     let initial_stats = match capture_inspect_root_stats_from(
-        &project_root,
+        project_root,
         Some(deadline),
         ctx.data_checkout(),
         true,
@@ -1593,7 +1621,7 @@ fn run_blocking_inspect_body(
     }
     if short_circuit_to_stat {
         let terminal =
-            match verify_final_root_stats(&project_root, &initial_stats, &phase_log, deadline) {
+            match verify_final_root_stats(project_root, &initial_stats, &phase_log, deadline) {
                 Ok(()) => InspectTerminal::Fresh(serde_json::json!({}), sections),
                 Err(terminal) => terminal,
             };
@@ -1608,7 +1636,7 @@ fn run_blocking_inspect_body(
     let (prepared, retained_diagnostics) = match lsp_start::collect_inspect_lsp(
         req,
         ctx,
-        &project_root,
+        snapshot,
         &applicability,
         head_session && reports_diagnostics,
         &phase_log,
@@ -1629,6 +1657,7 @@ fn run_blocking_inspect_body(
     let mut response = handle_inspect_payload(
         req,
         ctx,
+        Some(snapshot),
         true,
         applicability.server_keys.is_empty(),
         &start_outcomes.failures,
@@ -1664,7 +1693,7 @@ fn run_blocking_inspect_body(
     }
     match verify_response_stats(
         &mut response,
-        &project_root,
+        project_root,
         &initial_stats,
         &phase_log,
         deadline,
@@ -7045,6 +7074,7 @@ mod inspect_freshness_progress_tests {
             let mut response = handle_inspect_payload(
                 &request,
                 &ctx,
+                None,
                 false,
                 false,
                 &[],
@@ -7103,6 +7133,7 @@ mod deferred_terminal_tests {
     };
     mod mixed_scope_deadline_tests {
         use super::*;
+        use crate::lsp::registry::ServerKind;
 
         const FILES: [&str; 3] = ["document/first.rs", "document/second.rs", "reader/tests.rs"];
 
@@ -7175,15 +7206,17 @@ mod deferred_terminal_tests {
             ) else {
                 panic!("inspect must defer");
             };
+            // Positive waits: a loaded Windows runner can take several
+            // seconds to schedule the worker, so allow it generously.
             entered
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("worker reached gate");
             assert!((pending.poll)(&ctx).is_none());
             *clock.lock().unwrap() = start + Duration::from_millis(250);
             let response = (pending.poll)(&ctx).expect("reply cutoff must return a payload");
             assert!(response.success, "{response:?}");
             assert!((pending.poll)(&ctx).is_none(), "only one terminal reply");
-            let join_deadline = Instant::now() + Duration::from_secs(5);
+            let join_deadline = Instant::now() + Duration::from_secs(30);
             while wake.generation() == 0 {
                 assert!(
                     Instant::now() < join_deadline,
@@ -7293,6 +7326,12 @@ mod deferred_terminal_tests {
             let typescript = checkout.path().join("src/side.ts");
             std::fs::write(&typescript, "export const side = 1;\n").unwrap();
             std::fs::write(checkout.path().join("tsconfig.json"), "{}").unwrap();
+            // Keep TypeScript eligible for diagnostics without letting an
+            // installed server's handshake delay the post-inventory gate.
+            ctx.lsp().override_binary(
+                ServerKind::TypeScript(None),
+                checkout.path().join("missing-typescript-language-server"),
+            );
             req.params["scope"] = serde_json::json!(typescript);
             for after_inventory in [false, true] {
                 let data = cutoff(Arc::clone(&ctx), &req, after_inventory);
@@ -7431,6 +7470,7 @@ mod deferred_terminal_tests {
             let response = handle_inspect_payload(
                 &req,
                 &ctx,
+                None,
                 false,
                 false,
                 &[],
@@ -7845,6 +7885,7 @@ mod deferred_terminal_tests {
             let response = run_blocking_inspect_body(
                 &req,
                 &ctx,
+                &build_snapshot(&ctx).unwrap(),
                 ApplicableServerSnapshot::default(),
                 false,
                 false,
@@ -8714,6 +8755,7 @@ mod deferred_terminal_tests {
         let response = handle_inspect_payload(
             &request,
             &ctx,
+            None,
             true,
             true,
             &[],

@@ -1,6 +1,5 @@
-//! Restore project controls inside a Linux worker's own checkout. A before/after
-//! comparison cannot tell who changed a path, so report differences outside
-//! that checkout without reverting them.
+//! Restore project controls inside a Linux worker's own checkout. Outside it,
+//! quarantine newly created Git controls and only report other differences.
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -12,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::persistence::PersistedTask;
+use super::persistence::{task_store_root, PersistedTask};
 use crate::access_policy::project_controls::{self, MAX_CONTROL_DEPTH, MAX_CONTROL_ENTRIES};
 use crate::pinned_dir::{os_cstring, random_temp_name, PinnedDir};
 use crate::sandbox_spawn::{current_authenticated_principal, AuthenticatedPrincipal, SpawnPlan};
@@ -24,6 +23,9 @@ const HASH_BUDGET: u64 = 64 * 1024 * 1024;
 #[path = "control_rollback_store.rs"]
 mod store;
 pub(super) use store::DurableCapture;
+#[path = "control_rollback_quarantine.rs"]
+mod quarantine;
+use quarantine::GitBaseline;
 
 pub(super) enum PendingCapture {
     Live(Capture),
@@ -37,10 +39,11 @@ impl PendingCapture {
         project: &Path,
         stopped: bool,
     ) -> Option<String> {
-        match self {
-            Self::Live(capture) => capture.finish(stopped),
-            Self::Recovered(saved) => saved.restore(paths, project).finish(stopped),
-        }
+        let capture = match self {
+            Self::Live(capture) => capture,
+            Self::Recovered(saved) => saved.restore(paths, project),
+        };
+        capture.finish(stopped, task_store_root(&paths.session_dir))
     }
 }
 
@@ -64,6 +67,7 @@ struct Scan {
     hops: BTreeSet<PathBuf>,
     routed: BTreeSet<PathBuf>,
     capped: bool,
+    git: Option<GitBaseline>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -150,6 +154,9 @@ impl Capture {
             .map(|path| {
                 let before = open_root(path).map(|dir| {
                     let mut scanner = Scanner::new(archive.as_ref().zip(checkout));
+                    if checkout.is_some_and(|checkout| !path.starts_with(checkout)) {
+                        scanner.scan.git = GitBaseline::observe(&dir);
+                    }
                     scanner.scan_listed(&dir, None);
                     (dir, scanner)
                 });
@@ -172,7 +179,7 @@ impl Capture {
         }
     }
 
-    pub(super) fn finish(self, stopped: bool) -> Option<String> {
+    fn finish(self, stopped: bool, storage: Option<&Path>) -> Option<String> {
         let mut result = Changes::default();
         let checkout = self.checkout.as_deref().and_then(|checkout| {
             self.roots
@@ -191,7 +198,14 @@ impl Capture {
                 result.unrestored.insert(root.path);
                 continue;
             };
-            if !stopped || before.capped || !current_root(&dir) {
+            if !stopped || !current_root(&dir) {
+                result.unrestored.insert(root.path);
+                continue;
+            }
+            if let Some((git, checkout)) = before.git.as_ref().zip(self.checkout.as_deref()) {
+                git.settle(&dir, checkout, storage, &mut result, rename_new);
+            }
+            if before.capped {
                 result.unrestored.insert(root.path);
                 continue;
             }
@@ -719,7 +733,7 @@ fn undo_entry(
                 remove_dir(&parent, name)?;
             }
             if after.is_none() || after_dir {
-                rename_new(&parent, &temporary, name)
+                rename_new(&parent, &temporary, &parent, name)
             } else {
                 parent.rename(&temporary, name)
             }
@@ -793,18 +807,23 @@ fn set_mode(dir: &PinnedDir, mode: u32) -> io::Result<()> {
     result_from_syscall(unsafe { libc::fchmod(dir.as_raw_fd(), mode & 0o777) })
 }
 
-fn rename_new(dir: &PinnedDir, from: &OsStr, to: &OsStr) -> io::Result<()> {
+fn rename_new(
+    source: &PinnedDir,
+    from: &OsStr,
+    destination: &PinnedDir,
+    to: &OsStr,
+) -> io::Result<()> {
     let from = os_cstring(from)?;
     let to = os_cstring(to)?;
     // The glibc wrapper was added in 2.28. Use the syscall and report ENOSYS
     // as an error rather than falling back to an overwrite-capable rename.
-    // SAFETY: dir holds an open descriptor and both names are C strings.
+    // SAFETY: both directories hold open descriptors and both names are C strings.
     result_from_syscall(unsafe {
         libc::syscall(
             libc::SYS_renameat2,
-            dir.as_raw_fd(),
+            source.as_raw_fd(),
             from.as_ptr(),
-            dir.as_raw_fd(),
+            destination.as_raw_fd(),
             to.as_ptr(),
             libc::RENAME_NOREPLACE,
         ) as libc::c_int // The syscall returns only 0 or -1.

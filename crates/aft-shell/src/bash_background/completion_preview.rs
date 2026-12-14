@@ -7,6 +7,13 @@ pub(super) const RAN_REMOTELY_NOTE: &str = "ran remotely on ck-motor";
 #[cfg(unix)]
 pub(super) const NEVER_STARTED_NOTE: &str = "command never started on ck-motor";
 
+pub(super) fn remote_refusal_heading(job_id: Option<crate::exec_remote::types::Uuid>) -> String {
+    job_id.map_or_else(
+        || "remote executor refused before start".into(),
+        |job_id| format!("remote executor refused before start (job {job_id})"),
+    )
+}
+
 #[cfg(unix)]
 pub(super) fn windows_pause_never_started(metadata: &PersistedTask) -> bool {
     metadata.status == BgTaskStatus::Killed
@@ -102,16 +109,23 @@ pub(super) fn completion_note(metadata: &PersistedTask) -> Option<String> {
 }
 
 impl BgCompletion {
-    pub(super) fn with_single_pre_dispatch_refusal(
+    pub(super) fn with_single_remote_refusal(
         mut self,
         registry: &BgTaskRegistry,
         metadata: &PersistedTask,
     ) -> Self {
-        if self.status != BgTaskStatus::Failed
-            || !metadata.remote.as_ref().is_some_and(|remote| {
-                remote.explicit_runon && remote.job_id.is_none() && remote.terminal.is_none()
-            })
-        {
+        let Some(remote) = metadata.remote.as_ref() else {
+            return self;
+        };
+        let refused_terminal = remote.terminal.as_ref().filter(|record| {
+            matches!(
+                crate::exec_remote::grade(record),
+                crate::exec_remote::Verdict::RunLocally { .. }
+            )
+        });
+        let pre_dispatch =
+            remote.explicit_runon && remote.job_id.is_none() && remote.terminal.is_none();
+        if self.status != BgTaskStatus::Failed || !(pre_dispatch || refused_terminal.is_some()) {
             return self;
         }
         let Some(reason) = self
@@ -122,9 +136,9 @@ impl BgCompletion {
             return self;
         };
 
-        // A pre-dispatch failure can be in both the execution note and the
-        // status reason. Keep the first complete copy in the preview: some
-        // completion consumers display the preview without the status reason.
+        // Match against the masked preview before publishing a refusal. Keep a
+        // runner-proven refusal in the status reason alone; keep a pre-dispatch
+        // refusal in the first preview copy alone so preview-only readers see it.
         let mut masked_reason = reason.to_owned();
         registry.mask_completion_text(&metadata.task_id, &mut masked_reason);
         let text = &self.output_preview;
@@ -137,15 +151,15 @@ impl BgCompletion {
                         && (end == text.len() || newline))
                         .then_some((start, end + usize::from(newline)))
                 });
-        if self.output_incomplete || copies.next().is_none() {
+        let Some(first) = copies.next() else {
             // After restart the live secret values may not be available. The
             // comparison is safe, but publishing the reason must fail closed.
             self.status_reason = Some(registry.mask_notice_text(metadata, reason));
             return self;
-        }
+        };
         let mut preview = String::new();
         let mut offset = 0;
-        for (start, end) in copies {
+        for (start, end) in (!pre_dispatch).then_some(first).into_iter().chain(copies) {
             preview.push_str(&text[offset..start]);
             offset = end;
         }
@@ -153,7 +167,23 @@ impl BgCompletion {
             preview.push_str(&text[offset..]);
             self.output_preview = preview;
         }
-        self.status_reason = None;
+        if let Some(record) = refused_terminal {
+            let job_id = remote.job_id.unwrap_or(record.job_id);
+            // The generic heading adds nothing when the detailed refusal
+            // already names this job. Older saved previews can have both.
+            if reason.contains(&job_id.to_string()) {
+                let mut heading = remote_refusal_heading(Some(job_id));
+                registry.mask_completion_text(&metadata.task_id, &mut heading);
+                if heading != masked_reason {
+                    self.output_preview = self
+                        .output_preview
+                        .split_inclusive('\n')
+                        .filter(|line| line.strip_suffix('\n').unwrap_or(line) != heading)
+                        .collect();
+                }
+            }
+        }
+        self.status_reason = (!pre_dispatch).then_some(masked_reason);
         self
     }
 }

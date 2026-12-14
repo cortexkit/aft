@@ -7111,7 +7111,12 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
             params["command"] = serde_json::json!("outline");
             let request: RawRequest = serde_json::from_value(params).unwrap();
             crate::bounded_io_command::COMMAND_INPUT_PROBES.with(|probes| probes.set(0));
-            let response = handle_outline(&request, &ctx);
+            // Count probes without letting the request or per-access timeout
+            // stop a slow runner before it reaches the file cap.
+            let timeout = std::time::Duration::from_secs(60);
+            let budget = crate::bounded_io::Budget::after(timeout).with_access_budget(timeout);
+            let response =
+                crate::bounded_io::with_budget(Some(budget), || handle_outline(&request, &ctx));
             assert!(response.success, "{response:?}");
             assert_eq!(
                 crate::bounded_io_command::COMMAND_INPUT_PROBES.with(std::cell::Cell::get),
