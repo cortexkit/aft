@@ -13,7 +13,7 @@ import {
   startAimock,
 } from "./helpers";
 
-describe("external-directory isolation under restrict_to_project_root (real Pi RPC)", () => {
+describe("external-directory isolation under outside-project refuse (real Pi RPC)", () => {
   let env: PiIsolatedEnv;
   let aimock: AimockHandle;
   let outsideDir: string;
@@ -30,7 +30,7 @@ describe("external-directory isolation under restrict_to_project_root (real Pi R
     await rm(outsideDir, { recursive: true, force: true });
   });
 
-  test("restrict_to_project_root hard-blocks an external edit with no ui.confirm prompt (#125)", async () => {
+  test("outside-project refuse hard-blocks an external edit with no ui.confirm prompt (#125)", async () => {
     const outOfProjectFile = join(outsideDir, "outside-project-test.txt");
     await writeFile(outOfProjectFile, "original content\n");
     aimock.registerToolCallFixture({
@@ -55,11 +55,7 @@ describe("external-directory isolation under restrict_to_project_root (real Pi R
         aftPluginDir: resolvePiPluginDir(),
         configDir: env.configDir,
         workdir: env.workdir,
-        // restrict_to_project_root is the full-isolation knob (#125): an
-        // out-of-root path is hard-blocked at the plugin layer with NO
-        // ui.confirm prompt. Under the Pi default (false) the plugin defers
-        // to Rust, which accepts the path.
-        restrictToProjectRoot: true,
+        aftConfigOverrides: { file_access: { outside_project: "refuse" } },
       });
       client = spawned.client;
 
@@ -86,7 +82,14 @@ describe("external-directory isolation under restrict_to_project_root (real Pi R
       // No prompt — blocked up front, not a cancellable ask.
       expect(uiRequestSeen).toBe(false);
       expect(toolEnd.isError).toBe(true);
-      expect(JSON.stringify(toolEnd.result).toLowerCase()).toMatch(/outside the allowed project/);
+      expect(toolEnd.result).toMatchObject({
+        content: [
+          {
+            type: "text",
+            text: `Blocked: '${outOfProjectFile}' is outside the project. This call cannot ask for access.`,
+          },
+        ],
+      });
 
       const after = await readFile(outOfProjectFile, "utf8");
       expect(after).toBe("original content\n");
