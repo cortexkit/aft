@@ -9,7 +9,7 @@
 //! `rmdir`, `unlink`, `shred`, `truncate` and `mkfifo` are file commands in
 //! `scan`, like `rm`.
 
-use super::{literal_start, read_word, write_options, FolderWord, Found, Spec};
+use super::{literal_start, option_words, read_word, write_options, FolderWord, Found, Spec};
 use crate::bash_parse::decode_literal_word;
 
 /// The files and folders `head words…` (its words as written) writes that
@@ -612,9 +612,20 @@ fn scp(words: &[&str]) -> Vec<FolderWord> {
 /// `unzip -:` keeps `../` in member names, so it may write anywhere. (An
 /// option word with an expansion is already unknown to the folder options.)
 fn unzip(words: &[&str]) -> Vec<FolderWord> {
-    let anywhere = words.iter().any(|raw| {
+    let spec = Spec {
+        values: "dP",
+        bundles: true,
+        ..Spec::default()
+    };
+    let anywhere = option_words(&spec, words).any(|raw| {
         decode_literal_word(raw).is_some_and(|word| {
-            word.starts_with('-') && !word.starts_with("--") && word.contains(':')
+            word.strip_prefix('-').is_some_and(|letters| {
+                !letters.starts_with('-')
+                    && letters
+                        .chars()
+                        .take_while(|letter| !spec.values.contains(*letter))
+                        .any(|letter| letter == ':')
+            })
         })
     });
     if anywhere {
@@ -629,13 +640,32 @@ fn unzip(words: &[&str]) -> Vec<FolderWord> {
 /// folder and an archive it writes, and in copy-out mode (`-o`) so does
 /// `-F`.
 fn cpio(words: &[&str]) -> Vec<FolderWord> {
+    const LONG_VALUES: &[&str] = &[
+        "block-size",
+        "directory",
+        "file",
+        "format",
+        "io-size",
+        "message",
+        "owner",
+        "pattern-file",
+        "rsh-command",
+        "rename-batch-file",
+    ];
+    let values = Spec {
+        values: "DOHEFMRCIJ",
+        long_values: LONG_VALUES,
+        bundles: true,
+        abbreviate: true,
+        ..Spec::default()
+    };
     let mut extract = false;
     let mut list = false;
     let mut pass = false;
     let mut create = false;
     let mut relative = false;
     let mut unknown_option = false;
-    for raw in words {
+    for raw in option_words(&values, words) {
         let Some(word) = decode_literal_word(raw) else {
             unknown_option |= literal_start(raw).starts_with('-');
             continue;
@@ -661,7 +691,7 @@ fn cpio(words: &[&str]) -> Vec<FolderWord> {
                         'p' => pass = true,
                         'o' => create = true,
                         // These take a value; the rest of the word is it.
-                        'H' | 'E' | 'F' | 'M' | 'R' | 'C' | 'D' | 'O' | 'I' => break,
+                        letter if values.values.contains(letter) => break,
                         _ => {}
                     }
                 }
@@ -674,19 +704,15 @@ fn cpio(words: &[&str]) -> Vec<FolderWord> {
         Spec {
             short: "DOF",
             long: &["directory", "file"],
-            values: "HEMRCI",
-            bundles: true,
-            abbreviate: true,
-            ..Spec::default()
+            values: "HEMRCIJ",
+            ..values
         }
     } else {
         Spec {
             short: "DO",
             long: &["directory"],
-            values: "HEFMRCI",
-            bundles: true,
-            abbreviate: true,
-            ..Spec::default()
+            values: "HEFMRCIJ",
+            ..values
         }
     };
     let mut out = write_options(&spec, words);
@@ -695,11 +721,6 @@ fn cpio(words: &[&str]) -> Vec<FolderWord> {
         out.push(FolderWord::Unknown);
     }
     if pass {
-        let values = Spec {
-            values: "DOHEFMRCI",
-            bundles: true,
-            ..Spec::default()
-        };
         out.extend(
             operands(&values, words)
                 .last()
@@ -964,14 +985,74 @@ fn flock(words: &[&str]) -> Vec<FolderWord> {
 }
 
 /// The files `openssl` writes: `-out` and its kin, the random seed file,
-/// a CA's serial file (`-CAserial`, or the `.srl` file `-CAcreateserial`
-/// makes next to the `-CA` certificate), a TLS session or key log file,
+/// a CA's serial file (`-CAserial`, or the `.srl` file next to the `-CA`
+/// certificate if x509 uses the default), a TLS session or key log file,
 /// `ca -outdir` and the `ocsp` request and response files, and a TLS
 /// client's or server's `-msgfile` trace.
 fn openssl(words: &[&str]) -> Vec<FolderWord> {
-    let mut out = write_options(
-        &Spec {
-            long: &[
+    let outputs = Spec {
+        long: &[
+            "out",
+            "keyout",
+            "writerand",
+            "CAserial",
+            "sess_out",
+            "keylogfile",
+            "outdir",
+            "respout",
+            "reqout",
+            // s_client and s_server write the protocol trace here.
+            "msgfile",
+        ],
+        long_values: &[
+            "in",
+            "inkey",
+            "key",
+            "signkey",
+            "CA",
+            "CAkey",
+            "CAform",
+            "CAkeyform",
+            "days",
+            "set_serial",
+            "extfile",
+            "extensions",
+            "subj",
+            "nameopt",
+            "certopt",
+            "passin",
+            "passout",
+            "inform",
+            "outform",
+            "rand",
+            "config",
+            "section",
+            "provider",
+            "provider-path",
+            "propquery",
+        ],
+        single_dash_long: true,
+        ..Spec::default()
+    };
+    let mut out = write_options(&outputs, words);
+    if words
+        .first()
+        .and_then(|raw| decode_literal_word(raw))
+        .as_deref()
+        == Some("x509")
+        && !option_words(&outputs, words).any(|raw| {
+            decode_literal_word(raw).is_some_and(|word| {
+                word.starts_with('-')
+                    && matches!(
+                        word.trim_start_matches('-').split('=').next(),
+                        Some("CAserial" | "set_serial")
+                    )
+            })
+        })
+    {
+        let ca = Spec {
+            long: &["CA"],
+            long_values: &[
                 "out",
                 "keyout",
                 "writerand",
@@ -981,23 +1062,33 @@ fn openssl(words: &[&str]) -> Vec<FolderWord> {
                 "outdir",
                 "respout",
                 "reqout",
-                // s_client and s_server write the protocol trace here.
                 "msgfile",
+                "in",
+                "inkey",
+                "key",
+                "signkey",
+                "CAkey",
+                "CAform",
+                "CAkeyform",
+                "days",
+                "set_serial",
+                "extfile",
+                "extensions",
+                "subj",
+                "nameopt",
+                "certopt",
+                "passin",
+                "passout",
+                "inform",
+                "outform",
+                "rand",
+                "config",
+                "section",
+                "provider",
+                "provider-path",
+                "propquery",
             ],
-            single_dash_long: true,
-            ..Spec::default()
-        },
-        words,
-    );
-    let creates_serial = words.iter().any(|raw| {
-        decode_literal_word(raw)
-            .is_some_and(|word| matches!(word.as_str(), "-CAcreateserial" | "--CAcreateserial"))
-    });
-    if creates_serial {
-        let ca = Spec {
-            long: &["CA"],
-            single_dash_long: true,
-            ..Spec::default()
+            ..outputs
         };
         out.extend(write_options(&ca, words).into_iter().map(parent_of_raw));
     }

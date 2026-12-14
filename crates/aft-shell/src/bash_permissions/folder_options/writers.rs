@@ -8,7 +8,7 @@
 //! is a file command in `scan`, like `chown`.)
 
 use super::file_writes::operands;
-use super::{write_options, FolderWord, Spec};
+use super::{literal_start, option_words, read_word, write_options, FolderWord, Found, Spec};
 use crate::bash_parse::decode_literal_word;
 
 /// The files `head words…` (its words as written) writes.
@@ -73,14 +73,7 @@ pub(super) fn written_paths(head: &str, words: &[&str]) -> Vec<FolderWord> {
             words,
         )),
         "ar" | "gar" | "llvm-ar" => ar(words),
-        "ld" | "ld.bfd" | "ld.gold" | "ld.lld" | "ld64" | "ld64.lld" | "gld" => write_options(
-            &Spec {
-                short: "o",
-                long: &["output"],
-                ..Spec::default()
-            },
-            words,
-        ),
+        "ld" | "ld.bfd" | "ld.gold" | "ld.lld" | "ld64" | "ld64.lld" | "gld" => linker(words),
         "strip" | "gstrip" | "llvm-strip" => strip(words),
         "objcopy" | "gobjcopy" | "llvm-objcopy" => objcopy(words),
         "rename" => rename(words),
@@ -147,6 +140,68 @@ fn last(words: Vec<&str>) -> Vec<FolderWord> {
             .get(words.len().saturating_sub(1)..)
             .unwrap_or_default(),
     )
+}
+
+fn linker(words: &[&str]) -> Vec<FolderWord> {
+    let spec = Spec {
+        short: "o",
+        long: &[
+            "output",
+            "dependency-file",
+            "out-implib",
+            "reproduce",
+            "Map",
+        ],
+        values: "LTRelmuYz",
+        long_values: &[
+            "library",
+            "library-path",
+            "script",
+            "version-script",
+            "dynamic-linker",
+            "sysroot",
+            "entry",
+            "emulation",
+            "defsym",
+            "plugin",
+            "plugin-opt",
+            "oformat",
+            "rpath",
+            "rpath-link",
+            "undefined",
+        ],
+        ..Spec::default()
+    };
+    let mut args = words.iter().copied();
+    let mut out = Vec::new();
+    while let Some(raw) = args.next() {
+        let word = decode_literal_word(raw);
+        match word.as_deref() {
+            Some("-Map" | "-map" | "-dependency_info") => {
+                out.extend(args.next().map(|value| FolderWord::Raw(value.to_owned())));
+                continue;
+            }
+            Some(word) if word.starts_with("-Map=") => {
+                out.push(FolderWord::Raw(super::super::indirect::quote(&word[5..])));
+                continue;
+            }
+            _ if raw.starts_with("-Map=") => {
+                out.push(FolderWord::Raw(raw[5..].to_owned()));
+                continue;
+            }
+            _ => {}
+        }
+        match read_word(&spec, raw) {
+            Found::End => break,
+            Found::Next => out.extend(args.next().map(|value| FolderWord::Raw(value.to_owned()))),
+            Found::Attached(value) => out.push(value),
+            Found::SkipNext => {
+                args.next();
+            }
+            Found::Nothing => {}
+        }
+    }
+    out
 }
 
 /// The letters of the short options in an option word (without its
@@ -308,38 +363,58 @@ fn plutil(words: &[&str]) -> Vec<FolderWord> {
 /// it is opened read-only (`-readonly`, or a `file:` URI that asks for it).
 /// `:memory:` is no file.
 fn sqlite(words: &[&str]) -> Vec<FolderWord> {
-    let read_only = words.iter().any(|raw| {
-        decode_literal_word(raw)
-            .is_some_and(|word| matches!(word.as_str(), "-readonly" | "--readonly"))
-    });
-    let database = first(operands(
-        &Spec {
-            long_values: &[
-                "cmd",
-                "init",
-                "separator",
-                "newline",
-                "nullvalue",
-                "vfs",
-                "mmap",
-                "maxsize",
-                "pagecache",
-                "lookaside",
-                "heap",
-                "nonce",
-                "escape",
-            ],
-            single_dash_long: true,
-            ..Spec::default()
-        },
-        words,
-    ));
+    let spec = Spec {
+        long_values: &[
+            "cmd",
+            "init",
+            "separator",
+            "newline",
+            "nullvalue",
+            "vfs",
+            "mmap",
+            "maxsize",
+            "pagecache",
+            "lookaside",
+            "heap",
+            "nonce",
+            "escape",
+        ],
+        single_dash_long: true,
+        ..Spec::default()
+    };
+    let mut read_only = false;
+    let mut database = None;
+    let mut args = words.iter().copied();
+    while let Some(raw) = args.next() {
+        let word = decode_literal_word(raw);
+        match read_word(&spec, raw) {
+            Found::End => {
+                database = database.or_else(|| args.next());
+                break;
+            }
+            Found::Next | Found::SkipNext => {
+                args.next();
+                if matches!(
+                    word.as_deref(),
+                    Some("-lookaside" | "--lookaside" | "-pagecache" | "--pagecache")
+                ) {
+                    args.next();
+                }
+            }
+            Found::Attached(_) => {}
+            Found::Nothing => match word.as_deref() {
+                Some("-readonly" | "--readonly") => read_only = true,
+                Some(word) if word.starts_with('-') && word != "-" => {}
+                _ => {
+                    database.get_or_insert(raw);
+                }
+            },
+        }
+    }
     database
         .into_iter()
-        .filter_map(|database| {
-            let FolderWord::Raw(raw) = &database else {
-                return (!read_only).then_some(database);
-            };
+        .filter_map(|raw| {
+            let database = FolderWord::Raw(raw.to_owned());
             let Some(text) = decode_literal_word(raw) else {
                 return (!read_only).then_some(database);
             };
@@ -561,12 +636,12 @@ fn rename(words: &[&str]) -> Vec<FolderWord> {
         bundles: true,
         ..Spec::default()
     };
-    let expression = words
-        .iter()
-        .map_while(|raw| decode_literal_word(raw).filter(|word| word != "--"))
+    let expression = option_words(&spec, words)
+        .filter_map(decode_literal_word)
         .any(|word| {
-            word.strip_prefix('-')
-                .is_some_and(|letters| !letters.starts_with('-') && letters.contains(['e', 'E']))
+            word.strip_prefix('-').is_some_and(|letters| {
+                !letters.starts_with('-') && cluster(letters, spec.values).0.contains(['e', 'E'])
+            })
         });
     let files = operands(&spec, words);
     let files = if expression {
@@ -580,33 +655,33 @@ fn rename(words: &[&str]) -> Vec<FolderWord> {
 /// `setfacl` changes the access lists of its operands. `--restore=FILE`
 /// changes the files FILE lists, which the scan doesn't read.
 fn setfacl(words: &[&str]) -> Vec<FolderWord> {
-    let restores = words.iter().any(|raw| {
+    let spec = Spec {
+        values: "mMxX",
+        long_values: &[
+            "modify",
+            "modify-file",
+            "remove",
+            "remove-file",
+            "set",
+            "set-file",
+            "restore",
+        ],
+        bundles: true,
+        abbreviate: true,
+        ..Spec::default()
+    };
+    let restores = option_words(&spec, words).any(|raw| {
         decode_literal_word(raw).is_some_and(|word| {
             word.strip_prefix("--")
                 .map(|long| long.split('=').next().unwrap_or_default())
                 .is_some_and(|name| name.len() >= 3 && "restore".starts_with(name))
         })
     });
+    let mut out = raw_words(&operands(&spec, words));
     if restores {
-        return vec![FolderWord::Unknown];
+        out.push(FolderWord::Unknown);
     }
-    raw_words(&operands(
-        &Spec {
-            values: "mMxX",
-            long_values: &[
-                "modify",
-                "modify-file",
-                "remove",
-                "remove-file",
-                "set",
-                "set-file",
-            ],
-            bundles: true,
-            abbreviate: true,
-            ..Spec::default()
-        },
-        words,
-    ))
+    out
 }
 
 /// `xattr -w NAME VALUE FILE…`, `-d NAME FILE…` and `-c FILE…` change the
@@ -637,56 +712,96 @@ fn xattr(words: &[&str]) -> Vec<FolderWord> {
 }
 
 /// `codesign -s IDENTITY PATH…` (and `--remove-signature`) writes a
-/// signature into each PATH, and `-D FILE` a detached one. Verifying and
-/// displaying only read.
+/// signature into each PATH or `-D FILE`. Display reads the signature but
+/// can write reports, entitlements, requirements or extracted certificates.
 fn codesign(words: &[&str]) -> Vec<FolderWord> {
-    const VALUES: &str = "sirPoRD";
-    const LONG_VALUES: &[&str] = &[
-        "sign",
-        "identifier",
-        "requirements",
-        "entitlements",
-        "keychain",
-        "options",
-        "prefix",
-        "detached",
-        "file-list",
-        "team-id",
-    ];
-    let signs = words.iter().any(|raw| {
-        decode_literal_word(raw).is_some_and(|word| match word.strip_prefix("--") {
-            Some(long) => matches!(
-                long.split('=').next().unwrap_or_default(),
-                "sign" | "remove-signature"
-            ),
-            None => word
-                .strip_prefix('-')
-                .is_some_and(|letters| cluster(letters, VALUES).0.contains('s')),
-        })
-    });
-    if !signs {
-        return Vec::new();
+    let options = Spec {
+        values: "asirPoRD",
+        long_values: &[
+            "sign",
+            "identifier",
+            "requirements",
+            "entitlements",
+            "keychain",
+            "options",
+            "prefix",
+            "team-id",
+            "pagesize",
+            "architecture",
+            "test-requirement",
+            "bundle-version",
+            "signature-slot",
+            "runtime-version",
+            "input-detached-certificates",
+            "launch-constraint-self",
+            "launch-constraint-parent",
+            "launch-constraint-responsible",
+            "library-constraint",
+            "detached",
+            "file-list",
+            "output-detached-certificates",
+        ],
+        bundles: true,
+        ..Spec::default()
+    };
+    let mut signs = false;
+    let mut displays = false;
+    for word in option_words(&options, words).filter_map(decode_literal_word) {
+        match word.strip_prefix("--") {
+            Some(long) => match long.split('=').next().unwrap_or_default() {
+                "sign" | "remove-signature" => signs = true,
+                "display" => displays = true,
+                _ => {}
+            },
+            None => {
+                if let Some(letters) = word.strip_prefix('-') {
+                    let letters = cluster(letters, options.values).0;
+                    signs |= letters.contains('s');
+                    displays |= letters.contains('d');
+                }
+            }
+        }
     }
-    let mut out = raw_words(&operands(
+    let mut out = write_options(
         &Spec {
-            values: VALUES,
-            long_values: LONG_VALUES,
-            bundles: true,
-            ..Spec::default()
+            long: &["file-list", "output-detached-certificates"],
+            ..options
         },
         words,
-    ));
-    out.extend(write_options(
-        &Spec {
-            short: "D",
-            long: &["detached"],
-            values: "sirPoR",
-            long_values: LONG_VALUES,
-            bundles: true,
-            ..Spec::default()
-        },
-        words,
-    ));
+    );
+    if displays {
+        out.extend(write_options(
+            &Spec {
+                short: "r",
+                long: &["entitlements", "requirements"],
+                ..options
+            },
+            words,
+        ));
+        let certs = Spec {
+            long: &["extract-certificates"],
+            ..options
+        };
+        out.extend(
+            write_options(&certs, words)
+                .into_iter()
+                .map(|value| match value {
+                    FolderWord::Raw(raw) => FolderWord::Parent(raw),
+                    other => other,
+                }),
+        );
+    }
+    if signs {
+        out.extend(write_options(
+            &Spec {
+                short: "D",
+                long: &["detached"],
+                ..options
+            },
+            words,
+        ));
+        out.extend(raw_words(&operands(&options, words)));
+    }
     out
 }
 
@@ -715,26 +830,22 @@ fn textutil(words: &[&str]) -> Vec<FolderWord> {
         "modificationtime",
         "prefix",
     ];
-    let outputs = write_options(
-        &Spec {
-            long: &["output"],
-            long_values: VALUES,
-            single_dash_long: true,
-            ..Spec::default()
-        },
-        words,
-    );
-    let converts = words
-        .iter()
-        .any(|raw| decode_literal_word(raw).as_deref() == Some("-convert"));
-    if !outputs.is_empty() || !converts {
-        return outputs;
-    }
     let spec = Spec {
+        long: &["output"],
         long_values: VALUES,
         single_dash_long: true,
         ..Spec::default()
     };
+    let outputs = write_options(&spec, words);
+    let converts = option_words(&spec, words).any(|raw| {
+        matches!(
+            decode_literal_word(raw).as_deref(),
+            Some("-convert" | "-cat")
+        )
+    });
+    if !outputs.is_empty() || !converts {
+        return outputs;
+    }
     operands(&spec, words)
         .into_iter()
         .map(|file| FolderWord::Parent(file.to_owned()))
@@ -814,7 +925,9 @@ fn hdiutil(words: &[&str]) -> Vec<FolderWord> {
     out
 }
 
-/// `gpg -o FILE` writes FILE. Without it, gpg writes its output next to
+/// `gpg -o FILE` writes FILE. Status, logger and attribute streams have
+/// their own output options and can write even during verification.
+/// Without `-o`, gpg writes its main output next to
 /// each operand (`FILE.gpg`, `FILE.sig`, `FILE.asc`, or the operand without
 /// its `.gpg` when the default action decrypts), except for the commands
 /// that print to standard output, verify, import or list.
@@ -830,11 +943,6 @@ fn gpg(words: &[&str]) -> Vec<FolderWord> {
         "default-recipient",
         "local-user",
         "default-key",
-        "homedir",
-        "keyring",
-        "secret-keyring",
-        "primary-keyring",
-        "trustdb-name",
         "keyserver",
         "keyserver-options",
         "cipher-algo",
@@ -851,11 +959,8 @@ fn gpg(words: &[&str]) -> Vec<FolderWord> {
         "passphrase-fd",
         "pinentry-mode",
         "status-fd",
-        "status-file",
         "logger-fd",
-        "logger-file",
         "attribute-fd",
-        "attribute-file",
         "command-fd",
         "command-file",
         "comment",
@@ -876,6 +981,13 @@ fn gpg(words: &[&str]) -> Vec<FolderWord> {
         "compliance",
         "faked-system-time",
     ];
+    const STATE: &[&str] = &[
+        "homedir",
+        "keyring",
+        "secret-keyring",
+        "primary-keyring",
+        "trustdb-name",
+    ];
     /// Commands whose operands gpg only reads.
     const READS: &[&str] = &[
         "verify",
@@ -893,35 +1005,136 @@ fn gpg(words: &[&str]) -> Vec<FolderWord> {
     ];
     let spec = Spec {
         short: "o",
-        long: &["output"],
+        long: &[
+            "output",
+            "status-file",
+            "logger-file",
+            "attribute-file",
+            "homedir",
+            "keyring",
+            "secret-keyring",
+            "primary-keyring",
+            "trustdb-name",
+        ],
         values: VALUES,
         long_values: LONG_VALUES,
         bundles: true,
+        abbreviate: true,
         ..Spec::default()
     };
-    let outputs = write_options(&spec, words);
-    if !outputs.is_empty() {
-        return outputs;
-    }
-    let reads = words.iter().any(|raw| {
-        decode_literal_word(raw).is_some_and(|word| match word.strip_prefix("--") {
-            Some(long) => {
-                let name = long.split('=').next().unwrap_or_default();
-                READS.contains(&name) || name.starts_with("list-") || name.starts_with("export")
+    let mut outputs = Vec::new();
+    let mut state = Vec::new();
+    let mut files = Vec::new();
+    let mut main_output = false;
+    let mut reads = false;
+    let mut writes_state = false;
+    let mut uncertain = false;
+    let mut args = words.iter().copied();
+    while let Some(raw) = args.next() {
+        let decoded = decode_literal_word(raw);
+        let text = decoded.as_deref().unwrap_or_else(|| literal_start(raw));
+        let long = text
+            .strip_prefix("--")
+            .map(|text| text.split('=').next().unwrap_or_default());
+        let names =
+            |option: &str| long.is_some_and(|name| !name.is_empty() && option.starts_with(name));
+        let value = match read_word(&spec, raw) {
+            Found::End => {
+                files.extend(args);
+                break;
             }
-            // `-d` decrypts to standard output; `-k` and `-K` list keys.
-            None => word
-                .strip_prefix('-')
-                .is_some_and(|letters| cluster(letters, VALUES).0.contains(['d', 'k', 'K'])),
-        })
-    });
-    if reads {
-        return Vec::new();
+            Found::Next => args.next().map(|value| FolderWord::Raw(value.to_owned())),
+            Found::Attached(value) => Some(value),
+            Found::SkipNext => {
+                args.next();
+                None
+            }
+            Found::Nothing => {
+                if !text.starts_with('-') || text == "-" {
+                    files.push(raw);
+                }
+                None
+            }
+        };
+        if let Some(value) = value {
+            if STATE.iter().any(|option| names(option)) {
+                state.push(value);
+            } else {
+                main_output |= names("output")
+                    || (long.is_none()
+                        && text
+                            .strip_prefix('-')
+                            .is_some_and(|letters| cluster(letters, "ourRfFNz").0.ends_with('o')));
+                outputs.push(value);
+            }
+        }
+        uncertain |= decoded.is_none() || names("options");
+        if decoded.is_some() {
+            if let Some(name) = long {
+                reads |= READS.contains(&name)
+                    || matches!(
+                        name,
+                        "list-keys"
+                            | "list-secret-keys"
+                            | "list-public-keys"
+                            | "list-sigs"
+                            | "list-signatures"
+                            | "export"
+                            | "export-secret-keys"
+                            | "export-secret-subkeys"
+                            | "export-ssh-key"
+                            | "export-ownertrust"
+                    );
+                writes_state |= gpg_writes_state(name);
+            } else if let Some(letters) = text.strip_prefix('-') {
+                // `-d` decrypts to standard output; `-k` and `-K` list keys.
+                reads |= cluster(letters, "ourRfFNz").0.contains(['d', 'k', 'K']);
+            }
+        }
     }
-    operands(&spec, words)
-        .into_iter()
-        .map(|file| FolderWord::Parent(file.to_owned()))
-        .collect()
+    if writes_state || !reads || uncertain {
+        outputs.extend(state);
+    }
+    if !main_output && (!reads || uncertain) {
+        outputs.extend(
+            files
+                .into_iter()
+                .map(|file| FolderWord::Parent(file.to_owned())),
+        );
+    }
+    outputs
+}
+
+fn gpg_writes_state(name: &str) -> bool {
+    matches!(
+        name,
+        "import"
+            | "fast-import"
+            | "recv-keys"
+            | "refresh-keys"
+            | "fetch-keys"
+            | "gen-key"
+            | "generate-key"
+            | "full-gen-key"
+            | "full-generate-key"
+            | "delete-key"
+            | "delete-keys"
+            | "delete-secret-key"
+            | "delete-secret-keys"
+            | "delete-secret-and-public-key"
+            | "delete-secret-and-public-keys"
+            | "sign-key"
+            | "edit-key"
+            | "lsign-key"
+            | "update-trustdb"
+            | "check-trustdb"
+            | "import-ownertrust"
+            | "card-edit"
+            | "change-passphrase"
+            | "passwd"
+            | "auto-key-retrieve"
+            | "auto-key-import"
+    ) || name.starts_with("quick-")
 }
 
 fn sips(words: &[&str]) -> Vec<FolderWord> {

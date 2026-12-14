@@ -456,6 +456,94 @@ fn writer_option_values_do_not_fake_read_only_modes() {
         ("gpg-recipient", "gpg -r -d --encrypt /usr/x"),
     ];
     assert_rows(&rows, &scan, writes_usr);
+    assert_rows(
+        &[("cpio-message", "cpio -i -M --list")],
+        &scan,
+        super::review_twenty_four_tests::unknown_cwd,
+    );
+}
+
+#[test]
+fn auxiliary_writer_options_keep_named_targets() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let outputs = [
+        (
+            "tar-snapshot",
+            "tar -c -f local.tar --listed-incremental /usr/x f",
+        ),
+        ("tar-index", "tar -t -f local.tar --index-file=/usr/x"),
+        ("rsync-log", "rsync --log-file /usr/x f local/"),
+        ("rsync-batch", "rsync --write-batch /usr/x f local/"),
+        ("pip-log", "pip --log /usr/x list"),
+        ("pip-report", "pip install --dry-run --report /usr/x local"),
+        (
+            "pip-cache",
+            "python3 -m pip --cache-dir /usr/x download local",
+        ),
+        ("codesign-report", "codesign -d --file-list /usr/x local"),
+        (
+            "codesign-entitlements",
+            "codesign -d --entitlements /usr/x local",
+        ),
+        ("codesign-requirements", "codesign -d -r /usr/x local"),
+        ("cmake-trace", "cmake --trace-redirect=/usr/x -S . -B build"),
+        ("gcc-dependencies", "gcc -MMD -MF /usr/x -c local.c"),
+        ("clang-compilation-entry", "clang -MJ/usr/x -c local.c"),
+        ("link-map", "ld -Map=/usr/x -o local local.o"),
+        (
+            "cmake-profile",
+            "cmake --profiling-format=google-trace --profiling-output=/usr/x -S . -B build",
+        ),
+        (
+            "gpg-trust-on-import",
+            "gpg --trustdb-name=/usr/x --import-ownertrust local.txt",
+        ),
+        ("gpg-home-on-refresh", "gpg --homedir /usr/x --refresh-keys"),
+        (
+            "gpg-keyring-on-delete",
+            "gpg --keyring /usr/x --delete-key key",
+        ),
+        (
+            "gpg-active-verify",
+            "gpg --homedir /usr/x --auto-key-retrieve --verify local.sig",
+        ),
+        (
+            "openssl-default-serial",
+            "openssl x509 -CA /usr/ca.pem -in local -out local.crt",
+        ),
+    ];
+    assert_rows(&outputs, &scan, writes_usr);
+    let reads = [
+        (
+            "tar-snapshot-extract",
+            "tar -x -f local.tar --listed-incremental /usr/x",
+        ),
+        ("pip-cache-read", "pip --cache-dir /usr/x list"),
+        (
+            "codesign-entitlements-input",
+            "codesign -s - --entitlements /usr/x local",
+        ),
+        ("codesign-detached-input", "codesign -v -D /usr/x local"),
+        (
+            "gpg-verify-state",
+            "gpg --homedir /usr/x --verify local.sig",
+        ),
+        (
+            "gpg-decrypt-state",
+            "gpg --keyring /usr/x --decrypt local.gpg",
+        ),
+        ("gpg-export-state", "gpg --trustdb-name /usr/x --export KEY"),
+        (
+            "gpg-list-state",
+            "gpg --secret-keyring /usr/x --list-secret-keys",
+        ),
+        (
+            "openssl-explicit-serial",
+            "openssl x509 -CA /usr/ca.pem -set_serial 1 -in local -out local.crt",
+        ),
+    ];
+    assert_rows(&reads, &scan, reads_inside);
 }
 
 #[test]

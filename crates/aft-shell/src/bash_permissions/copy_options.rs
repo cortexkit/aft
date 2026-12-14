@@ -381,6 +381,8 @@ pub(super) struct Reading {
     pub(super) folder: Option<Option<String>>,
     /// The reference directories rsync hardlinks files from.
     pub(super) link_destinations: Vec<Option<String>>,
+    /// Named local files, prefixes and working folders aside from the destination.
+    pub(super) auxiliary_outputs: Vec<(&'static str, Option<String>)>,
     /// The operands; `None` for a word with an expansion.
     pub(super) operands: Vec<Option<String>>,
 }
@@ -473,6 +475,18 @@ fn read(spec: &Spec, words: &[Option<String>], permute: bool, bsd: bool) -> Opti
                 reading.folder = given;
             } else if full == "link-dest" {
                 reading.link_destinations.extend(given);
+            } else if matches!(
+                full,
+                "log-file"
+                    | "write-batch"
+                    | "only-write-batch"
+                    | "backup-dir"
+                    | "partial-dir"
+                    | "temp-dir"
+            ) {
+                reading
+                    .auxiliary_outputs
+                    .extend(given.map(|path| (full, path)));
             }
             reading.options.push(format!("--{full}"));
             continue;
