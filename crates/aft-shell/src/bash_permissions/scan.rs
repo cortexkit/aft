@@ -23,12 +23,12 @@ pub fn capture_omitted_targets<T>(scan: impl FnOnce() -> T) -> (T, OmittedTarget
     struct Restore(Option<OmittedTargets>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            OMITTED_TARGETS.replace(self.0.take());
+            OMITTED_TARGETS.replace(std::mem::take(&mut self.0));
         }
     }
     let _restore = Restore(OMITTED_TARGETS.replace(Some(Vec::new())));
     let result = scan();
-    (result, OMITTED_TARGETS.take().unwrap_or_default())
+    (result, OMITTED_TARGETS.replace(None).unwrap_or_default())
 }
 
 mod operands;
