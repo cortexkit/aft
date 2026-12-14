@@ -253,14 +253,13 @@ fn wait_terminal(
 
 fn completion_frame(
     ctx: &Arc<crate::context::AppContext>,
-    session: &str,
     task: &str,
 ) -> crate::protocol::PushFrame {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Some(completion) = ctx
             .bash_background()
-            .drain_completions_for_session(Some(session))
+            .drain_completions()
             .into_iter()
             .find(|completion| completion.task_id == task)
         {
@@ -293,7 +292,7 @@ fn finish_background(
         &task,
         metadata.duration_ms,
     );
-    let frame = completion_frame(&ctx, &session, &task);
+    let frame = completion_frame(&ctx, &task);
     let notice = crate::subc::rich_ui::notices::for_awaited_work(
         ctx.bash_background(),
         &frame,
