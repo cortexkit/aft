@@ -1147,6 +1147,27 @@ mod tests {
     }
 
     #[test]
+    fn declaration_sweep_labels_the_name_line_not_the_decorator() {
+        let query = "class DecoratedNames";
+        let mut hits = Vec::new();
+        let terms = IdentifierTerms::from_query(query, query).expect("declaration query");
+        scan_content(
+            Path::new("src/decorated.py"),
+            "@register(\"DecoratedNames\")\nclass DecoratedNames:\n    pass\n",
+            FileClass::Source,
+            &terms,
+            &mut hits,
+        );
+        let [hit] = hits.as_slice() else {
+            panic!("expected one declaration hit, got {hits:?}");
+        };
+        assert!(hit.definition, "{hit:?}");
+        assert_eq!(hit.grep.line, 2, "{hit:?}");
+        assert_eq!(hit.snippet.trim(), "class DecoratedNames:");
+        assert!(hit.exact, "{hit:?}");
+    }
+
+    #[test]
     fn identifier_substrings_stay_in_the_sweep_without_an_exact_label() {
         let terms = terms();
         let source = "const requireCredentialStampsExtra = true;\nrequireCredentialStamps();\n";

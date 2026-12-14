@@ -174,6 +174,14 @@ fn scoped_declaration_search(query: &str) -> Value {
         ),
         ("src/api.ts", "export interface Palette {}\n"),
         ("src/view.py", "class Palette:\n    pass\n"),
+        (
+            "src/documented.rs",
+            "/// DocumentedNames is public.\n#[doc(alias = \"DocumentedNames\")]\n#[derive(Debug)]\npub struct DocumentedNames {}\n",
+        ),
+        (
+            "src/decorated.py",
+            "@register(\"DecoratedNames\")\nclass DecoratedNames:\n    pass\n",
+        ),
         ("outside.rs", "pub struct Names {}\n"),
     ] {
         fs::write(project.join(path), source).expect("write source");
@@ -305,6 +313,30 @@ fn scoped_declaration_search_handles_visibility_and_multiple_languages() {
             assert_eq!(first, ["api.ts", "view.py"], "{response:#}");
         }
     }
+}
+
+fn assert_scoped_declaration_line(query: &str, file: &str, line: u64) {
+    let response = scoped_declaration_search(query);
+    let hit = &response["results"][0];
+    assert!(
+        hit["file"].as_str().unwrap().ends_with(file),
+        "{response:#}"
+    );
+    assert_eq!(hit["start_line"], line, "{response:#}");
+    assert_eq!(hit["end_line"], line, "{response:#}");
+    assert_eq!(hit["exact"], true, "{response:#}");
+    let text = response["text"].as_str().unwrap();
+    assert!(text.contains(query) && text.contains("[exact]"), "{text}");
+}
+
+#[test]
+fn scoped_declaration_search_anchors_rust_at_the_name_after_docs_and_attributes() {
+    assert_scoped_declaration_line("pub struct DocumentedNames", "documented.rs", 4);
+}
+
+#[test]
+fn scoped_declaration_search_anchors_python_at_the_name_after_the_decorator() {
+    assert_scoped_declaration_line("class DecoratedNames", "decorated.py", 2);
 }
 
 /// Reads one HTTP request from a fake embedding connection. Returns `None`

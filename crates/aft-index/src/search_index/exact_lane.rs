@@ -76,9 +76,37 @@ impl<'a> DeclarationQuery<'a> {
             .into_iter()
             .filter(|symbol| symbol.name == self.name)
             .min_by_key(|symbol| (symbol.range.start_line, symbol.range.start_col))?;
-        let line = text
-            .split_inclusive('\n')
-            .nth(symbol.range.start_line as usize)?;
+        let range = symbol.range;
+        let mut lines = text.split_inclusive('\n');
+        let first = lines.nth(range.start_line as usize)?;
+        let root = tree.root_node();
+        // Symbol ranges also cover documentation and decorators for editing.
+        // Require the owning declaration's name node, not a mention in that prelude.
+        let line = (range.start_line..=range.end_line)
+            .zip(std::iter::once(first).chain(lines))
+            .map(|(_, line)| line)
+            .find(|line| {
+                let line_start = line.as_ptr() as usize - text.as_ptr() as usize;
+                line.match_indices(self.name).any(|(column, _)| {
+                    let start = line_start + column;
+                    let end = start + self.name.len();
+                    let Some(name) = root.named_descendant_for_byte_range(start, end) else {
+                        return false;
+                    };
+                    name.byte_range() == (start..end)
+                        && name.parent().is_some_and(|declaration| {
+                            declaration.child_by_field_name("name") == Some(name)
+                                && (crate::parser::node_range(&declaration) == range
+                                    || crate::parser::node_range_with_decorators(
+                                        &declaration,
+                                        text,
+                                        language,
+                                    ) == range)
+                        })
+                })
+            })
+            // Some symbols are synthesized rather than backed by a name node.
+            .unwrap_or(first);
         let start = line.as_ptr() as usize - text.as_ptr() as usize;
         Some(SymbolOffsetRange::new(start, start + line.len()))
     }
