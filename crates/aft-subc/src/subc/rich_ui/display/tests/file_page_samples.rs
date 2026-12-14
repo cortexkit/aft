@@ -11,7 +11,7 @@ fn capture(tool: &str, name: &str, input: Value) -> Value {
     sample
 }
 
-fn capture_with_setup(
+pub(super) fn capture_with_setup(
     tool: &str,
     name: &str,
     input: Value,

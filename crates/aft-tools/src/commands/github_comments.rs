@@ -123,7 +123,7 @@ pub(crate) fn handle_comment_edit(
     if !crate::edit::wants_preview(&req.params) && target.body == edited_body {
         return crate::edit::no_change_response(&req.id);
     }
-    target.send(req, ctx, resource_spelling, edited_body, replacements)
+    target.send(req, ctx, resource_spelling, &edited_body, replacements)
 }
 
 pub(super) struct CommentEditTarget {
@@ -231,7 +231,7 @@ impl CommentEditTarget {
         req: &RawRequest,
         ctx: &AppContext,
         resource_spelling: &str,
-        edited_body: String,
+        edited_body: &str,
         replacements: usize,
     ) -> Response {
         let Self {
@@ -251,7 +251,7 @@ impl CommentEditTarget {
                     "replacements": replacements,
                     "preview_diff": edited_body,
                     // GitHub caps a comment body at 65,536 characters, so its diff cannot grow large.
-                    "metadata": { "diff": crate::edit::build_unbounded_unified_diff(resource_spelling, &body, &edited_body) },
+                    "metadata": { "diff": crate::edit::build_unbounded_unified_diff(resource_spelling, &body, edited_body) },
                     "text": edited_body,
                 }),
             );
@@ -283,9 +283,9 @@ impl CommentEditTarget {
                 "ordinal": ordinal,
                 "replacements": replacements,
                 "text": format!("{comment_url}\nComment ordinal: {ordinal}\n{SAFETY_NOTICE}"),
-                "diff": crate::edit::compute_diff_info(&body, &edited_body),
+                "diff": crate::edit::compute_diff_info(&body, edited_body),
                 // GitHub caps a comment body at 65,536 characters, so its diff cannot grow large.
-                "metadata": { "diff": crate::edit::build_unbounded_unified_diff(resource_spelling, &body, &edited_body) },
+                "metadata": { "diff": crate::edit::build_unbounded_unified_diff(resource_spelling, &body, edited_body) },
             }),
         )
     }

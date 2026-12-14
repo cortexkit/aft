@@ -9,15 +9,16 @@ use crate::harness::Harness;
 use crate::hashline::apply::{plan_apply, SectionPlanInput};
 use crate::hashline::integration::{
     display_files_from_envelope, effective_for_capture, hashline_preflight_from_args,
-    render_mutation_response, render_rejection_response, BindingGuard, MutationRenderInput,
-    TransportKind,
+    render_mutation_response, render_rejection_response, BindingGuard, DisplayFileBytes,
+    MutationRenderInput, TransportKind,
 };
 use crate::hashline::syntax::{
     parse_hashline_patch, resolve_patch_sections_with_error as resolve_patch_sections, Baseline,
     HashlineRejection, Operation, Patch,
 };
 use crate::hashline::transaction::{
-    run_transaction, ExecuteContext, MvDestinationInput, TransactionSectionInput,
+    run_transaction, ExecuteContext, FileRole, MvDestinationInput, TransactionEnvelope,
+    TransactionSectionInput,
 };
 use crate::protocol::{RawRequest, Response};
 
@@ -239,6 +240,9 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
 
     match result {
         Ok((envelope, display_files)) => {
+            if !envelope.preview {
+                report_display_files(&envelope, &display_files);
+            }
             let mut payload = render_mutation_response(MutationRenderInput {
                 envelope: &envelope,
                 display_files: &display_files,
@@ -257,6 +261,50 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
         }
         Err(EditFailure::Rejection(rejection)) => rejection_response(req, &rejection, ctx),
         Err(EditFailure::Access(response)) => response,
+    }
+}
+
+fn report_display_files(envelope: &TransactionEnvelope, files: &[DisplayFileBytes]) {
+    let mut outcomes = envelope.files.iter();
+    for file in files {
+        // The byte projection folds the source row into a completed move. Use
+        // the transaction's canonical paths, not the spellings in the patch.
+        let outcome = outcomes
+            .next()
+            .expect("display file has a transaction outcome");
+        if file.unconfirmed.is_some() {
+            continue;
+        }
+        let old_path = file.move_from.as_ref().map(|_| {
+            outcomes
+                .next()
+                .expect("a completed move has a source outcome")
+                .canonical_path
+                .to_string_lossy()
+        });
+        let (change, before) = if old_path.is_some() {
+            ("moved", file.before.as_deref())
+        } else if file.remove_file {
+            ("deleted", file.before.as_deref())
+        } else if outcome.role == FileRole::MvDestination || file.before.is_none() {
+            // An unpaired destination was created, even if an earlier removal
+            // removed a different file at that path in the same patch.
+            ("created", Some(b"".as_slice()))
+        } else {
+            ("modified", file.before.as_deref())
+        };
+        let after = if file.remove_file {
+            Some(b"".as_slice())
+        } else {
+            file.after.as_deref()
+        };
+        crate::edit::report_file(
+            &outcome.canonical_path.to_string_lossy(),
+            old_path.as_deref(),
+            before.and_then(|bytes| std::str::from_utf8(bytes).ok()),
+            after.and_then(|bytes| std::str::from_utf8(bytes).ok()),
+            change,
+        );
     }
 }
 
@@ -315,8 +363,15 @@ fn handle_comment_patch(
             .expect("one comment was planned")
             .final_bytes;
         let body = String::from_utf8(bytes).expect("GitHub body and patch text are UTF-8");
-        let response = target.send(req, ctx, address, body, replacements);
+        let response = target.send(req, ctx, address, &body, replacements);
         if response.success && !crate::edit::wants_preview(&req.params) {
+            crate::edit::report_file(
+                address,
+                None,
+                std::str::from_utf8(&baseline.bytes).ok(),
+                Some(&body),
+                "modified",
+            );
             binding.registers_mut().commit(plan.staged_registers);
         }
         response

@@ -1,6 +1,6 @@
 use serde_json::json;
 
-use super::Shipped;
+use super::{Shipped, ViewManifest};
 
 /// The tool catalog the apps draw templates against. Every served view names it.
 pub(in crate::subc) const CATALOG_DIGEST: &str =
@@ -195,6 +195,12 @@ pub(super) fn separate_declarations(source: &str) -> String {
         index += 1;
     }
     separated
+}
+
+pub(super) fn use_hashline_edit_templates(manifest: &mut ViewManifest) {
+    manifest.template["row"]["source"] = json!(include_str!("hashline-edit.row.ui"));
+    manifest.template["page"]["source"] = json!(include_str!("hashline-edit.page.ui"));
+    manifest.template_revision += 1;
 }
 
 pub(in crate::subc) fn with_bash_title(template: &str) -> String {

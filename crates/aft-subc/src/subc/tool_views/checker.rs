@@ -187,7 +187,7 @@ fn tool_samples(name: &str, schema: &Value, record_schema: &RecordSchema) -> Vec
                 fixture_json("tool_views/phone-reader-tool-display-v8/01-page-with-call-keys.json");
             let path = &page["result"]["messages"][0]["parts"][1]["input"]["path"];
             let input = if schema["properties"].get("patch").is_some() {
-                json!({"path":path,"patch":"1:ab|old\n1:ab|new"})
+                json!({"patch":format!("[{path}#ABCD]\nPUT 1:\n+new", path = path.as_str().unwrap())})
             } else {
                 json!({"path":path,"edits":[{"oldString":"old","newString":"new"}]})
             };

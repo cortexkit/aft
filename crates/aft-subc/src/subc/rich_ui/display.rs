@@ -104,6 +104,7 @@ pub(crate) struct Capture {
 #[derive(Clone)]
 struct FileChange {
     path: PathBuf,
+    remote_resource: bool,
     initial_path: PathBuf,
     old_path: Option<PathBuf>,
     input_path: Option<PathBuf>,
@@ -367,8 +368,10 @@ pub(crate) fn file(
             Some((path, old)) => (absolute_input_path(Some(path)), absolute_input_path(old)),
             None => (capture.write_input_path.clone(), None),
         };
+        // GitHub comment addresses identify remote resources, not local paths.
+        let remote_resource = file.starts_with("issue://") || file.starts_with("pr://");
         let path = PathBuf::from(file);
-        let path = if path.is_absolute() {
+        let path = if path.is_absolute() || remote_resource {
             path
         } else {
             capture.root.join(path)
@@ -380,11 +383,11 @@ pub(crate) fn file(
                 capture.root.join(path)
             }
         });
-        if let Some(entry) = capture
-            .files
-            .iter_mut()
-            .find(|entry| entry.path == path || old_path.as_ref() == Some(&entry.path))
-        {
+        if let Some(entry) = capture.files.iter_mut().find(|entry| {
+            // A move into a previously deleted path is a separate change.
+            (entry.path == path && (old_path.is_none() || entry.exists_after))
+                || old_path.as_ref() == Some(&entry.path)
+        }) {
             entry.after = after.map(str::to_owned);
             entry.exists_after = change != "deleted";
             entry.path = path;
@@ -405,6 +408,7 @@ pub(crate) fn file(
                 },
                 input_path,
                 path,
+                remote_resource,
                 old_path,
                 before: before.map(str::to_owned),
                 after: after.map(str::to_owned),
@@ -474,11 +478,23 @@ fn file_bodies(capture: &Capture, success: bool) -> (Value, Option<Value>) {
         let category = format!("{}Count", change.change);
         record["fileCount"] = json!(record["fileCount"].as_u64().unwrap() + 1);
         record[&category] = json!(record[&category].as_u64().unwrap() + 1);
-        let path = relative(&capture.root, &change.path);
-        let old_path = change
-            .old_path
-            .as_ref()
-            .map(|path| relative(&capture.root, path));
+        let path = if change.remote_resource {
+            None
+        } else {
+            relative(&capture.root, &change.path)
+        };
+        let old_path = change.old_path.as_ref().map(|old| {
+            if crate::edit::case_rename::is_case_only_alias(&change.path, old) {
+                // Resolving the old spelling now finds the renamed file.
+                // Retain the old leaf after checking the project boundary.
+                let mut relative = PathBuf::from(path.as_deref()?);
+                relative.set_file_name(old.file_name()?);
+                let relative = relative.to_str()?.replace('\\', "/");
+                return cortexkit_role_tool_display::schema::validate_project_path(&relative)
+                    .then_some(relative);
+            }
+            relative(&capture.root, old)
+        });
         let mut entry = json!({"change":change.change});
         let outside = path.is_none() || old_path.as_ref().is_some_and(Option::is_none);
         let old_path = old_path.flatten().filter(|_| change.change == "moved");

@@ -200,7 +200,11 @@ fn build_view(pin: &str) -> Option<ViewManifest> {
         schema.clone(),
         ToolVersion::new(major, 0, 0),
     );
-    Some(shipped.history.last()?.clone().with_tool(tool))
+    let mut manifest = shipped.history.last()?.clone().with_tool(tool);
+    if shipped.tool.name == "edit" && schema["properties"].get("patch").is_some() {
+        current::use_hashline_edit_templates(&mut manifest);
+    }
+    Some(manifest)
 }
 
 fn versioned_source(encoded: &str) -> Option<(&'static Shipped, &'static Value, u64)> {
