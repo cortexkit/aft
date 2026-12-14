@@ -396,10 +396,12 @@ mod sourcekit_scratch_tests {
         fs::create_dir(&other_root).unwrap();
         let root = fs::canonicalize(root).unwrap();
         let other_root = fs::canonicalize(other_root).unwrap();
+        let cache_parent = temp.path().join("cache");
+        fs::create_dir(&cache_parent).unwrap();
         let config = Config {
             project_root: Some(root.clone()),
             storage_dir: Some(temp.path().join("storage")),
-            cache_dir: Some(temp.path().join("cache")),
+            cache_dir: Some(cache_parent),
             ..Config::default()
         };
         let ctx = AppContext::new(Box::new(crate::parser::TreeSitterProvider::new()), config);
