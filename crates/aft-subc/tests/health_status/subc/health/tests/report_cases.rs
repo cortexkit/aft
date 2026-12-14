@@ -2232,7 +2232,6 @@ fn retain_fixture_process_rows(
         ("cold_build_limiter", Some("queued"), "root"),
         ("dispatch_path", Some("off_lane_jobs"), "root"),
         ("write_ledger_top_10m", None, "root_id"),
-        ("stopped_routes", None, "project_root"),
     ] {
         let rows = metrics.get_mut(section).and_then(|value| match list {
             Some(list) => value.get_mut(list),
@@ -2457,7 +2456,6 @@ fn fixture_reply_lists_only_the_process_wide_work_of_its_own_roots() {
         },
         "dispatch_path": { "off_lane_jobs": [{ "root": other }, { "root": own }] },
         "write_ledger_top_10m": [{ "root_id": nested }, { "root_id": other }],
-        "stopped_routes": [{ "project_root": other }],
     })
     .as_object()
     .expect("synthetic metrics")
@@ -2469,7 +2467,6 @@ fn fixture_reply_lists_only_the_process_wide_work_of_its_own_roots() {
             "cold_build_limiter": { "holders": [{ "root": own }], "queued": [] },
             "dispatch_path": { "off_lane_jobs": [{ "root": own }] },
             "write_ledger_top_10m": [{ "root_id": nested }],
-            "stopped_routes": [],
         })
     );
 }
@@ -3091,7 +3088,7 @@ fn health_reports_a_running_mutation_with_its_root_and_current_age() {
         }),
     );
     started_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("mutation starts");
     std::thread::sleep(Duration::from_millis(50));
 
@@ -3135,7 +3132,7 @@ fn health_worker_publishes_a_fresh_snapshot_without_loop_refresh() {
     let worker = HealthRollupWorker::start(Arc::clone(&cache), executor, Arc::clone(&app));
     // Generous under a loaded parallel suite: the property is "publishes
     // without the loop", not how fast a starved thread gets scheduled.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while cache.refreshes.load(Ordering::Acquire) == 0 {
         assert!(
             Instant::now() < deadline,

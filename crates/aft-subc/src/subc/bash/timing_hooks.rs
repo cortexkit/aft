@@ -3,9 +3,9 @@ use super::*;
 // These gates belong to one call, not the process: parallel tests cannot move
 // another startup's clock or release its deadline.
 #[derive(Default)]
-pub(super) struct BashTestDeadline {
-    pub(super) armed: tokio::sync::Notify,
-    pub(super) fire: tokio::sync::Notify,
+pub(in crate::subc) struct BashTestDeadline {
+    pub(in crate::subc) armed: tokio::sync::Notify,
+    pub(in crate::subc) fire: tokio::sync::Notify,
 }
 
 impl BashTestDeadline {
@@ -21,7 +21,7 @@ pub(in crate::subc) struct BashTimingForTest {
     pub(super) capture_registered: tokio::sync::Notify,
     pub(super) startup: BashTestDeadline,
     pub(super) inline_settle: BashTestDeadline,
-    pub(super) reply: BashTestDeadline,
+    pub(in crate::subc) reply: BashTestDeadline,
     pub(super) reply_uses_clock: bool,
     #[cfg(any(test, unix))]
     pub(super) committed: tokio::sync::Notify,

@@ -3856,6 +3856,11 @@ mod rollup_stage_profile;
 #[path = "health/memory_engine_profile.rs"]
 mod memory_engine_profile;
 
+// This offline probe needs the private thread handle to sample its CPU clock.
+#[cfg(all(test, target_os = "linux"))]
+#[path = "health/rollup_cpu_probe.rs"]
+mod tests;
+
 macro_rules! rollup_mark {
     ($timer:ident, $step:literal) => {
         $timer.mark($step);

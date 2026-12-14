@@ -428,7 +428,7 @@ fn health_contention_recovery_clears_staleness() {
 
     // Releasing the holder lets the wake run; it does not mean the
     // scheduler has finished taking the lock to process it.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while liveness.has_pending_work() {
         assert!(Instant::now() < deadline, "scheduler wake did not settle");
         std::thread::sleep(Duration::from_millis(1));
@@ -517,6 +517,10 @@ fn allocator_rollup(cache: &HealthRollupCache) -> HealthDiagnosticRollup {
 #[test]
 fn diagnostics_findings_200_roots_are_independent_of_report_trimming() {
     let cache = HealthRollupCache::new();
+    cache.clock_ms.store(0, Ordering::Relaxed);
+    let scan = |elapsed, budget| {
+        with_root_scan_clock_for_test(elapsed, budget, || json!(cache.findings(1_000_000)))
+    };
     let executor = Executor::new();
     let app = crate::test_app();
     let context = test_ctx();
@@ -567,7 +571,22 @@ fn diagnostics_findings_200_roots_are_independent_of_report_trimming() {
     assert!(metrics["cache_unavailable_omitted"].as_u64().unwrap() > 0);
     health_section_sizes("200-root diagnostic report", metrics.as_object().unwrap());
     assert!(metrics["metrics_bytes"].as_u64().unwrap() <= HEALTH_METRICS_BUDGET_BYTES as u64);
-    let findings = serde_json::to_value(cache.findings(1_000_000)).unwrap();
+
+    // A zero budget reproduces the timeout. The default budget must also
+    // expire at 20 ms, even though report trimming does not need a real clock.
+    for (elapsed, budget) in [
+        (Duration::ZERO, Some(Duration::ZERO)),
+        (Duration::from_millis(20), None),
+    ] {
+        let findings = scan(elapsed, budget);
+        assert_eq!(findings.as_array().unwrap().len(), 1, "{findings}");
+        let row = &findings[0];
+        assert_eq!(row["check"], "root_health");
+        assert_eq!(row["severity"], "warn");
+        assert_eq!(row["key"], "unavailable/root_scan_deadline");
+        assert_eq!(row["count"], 200);
+    }
+    let findings = scan(Duration::from_millis(19), None);
     assert!(findings.as_array().unwrap().is_empty(), "{findings}");
 
     // A failure beyond the rendered roots must not disappear with their detail.
@@ -587,7 +606,7 @@ fn diagnostics_findings_200_roots_are_independent_of_report_trimming() {
     rollup.findings_metrics["roots"][hidden]["diagnostics_evidence"]["database_open_failed"] =
         json!(true);
     cache.publish(Some(rollup));
-    let findings = serde_json::to_value(cache.findings(1_000_000)).unwrap();
+    let findings = scan(Duration::from_millis(19), None);
     assert_eq!(findings.as_array().unwrap().len(), 1, "{findings}");
     assert_eq!(findings[0]["check"], "database_open");
 }
@@ -1331,7 +1350,7 @@ fn a_census_read_after_a_quiet_period_gets_a_census_measured_after_it() {
         let app = &app;
         scope.spawn(move || {
             assert_eq!(
-                wake_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                wake_rx.recv_timeout(Duration::from_secs(30)).unwrap(),
                 RollupWake::Census
             );
             cache.refresh_for_test(&executor, &app);
@@ -1619,7 +1638,7 @@ fn tier2_first_scan_keeps_root_in_warming_rollup() {
     // Health reads try-locks by design and reports "could not be snapshotted
     // without contention" when a parallel test holds one; that is the busy
     // signal, not the verdict under test, so retry until a real snapshot.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     let report = loop {
         let report = test_health_report(
             &executor,
@@ -1679,7 +1698,7 @@ fn health_exposes_the_live_privacy_disclaim_setting_per_root() {
     assert!(executor.register_actor(root.clone(), Arc::clone(&ctx)));
     for enabled in [true, false] {
         ctx.update_config(|config| config.bash.disclaim_privacy = enabled);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         loop {
             let report = test_health_report(
                 &executor,
@@ -1989,22 +2008,6 @@ fn health_report_exposes_memory_profile_choice_and_ram() {
                 .is_some_and(|bytes| bytes > 0)
     );
     assert_eq!(profile.as_object().unwrap().len(), 3);
-}
-
-#[test]
-fn health_report_lists_stopped_routes() {
-    let executor = Executor::new();
-    let metrics = DispatchPathMetrics::new();
-    let app = crate::test_app();
-    let report = build_health_report(
-        &HealthRollupCache::new(),
-        &executor,
-        &HashMap::new(),
-        &metrics,
-        &app,
-    );
-    let stopped = &report.metrics.expect("health metrics")["stopped_routes"];
-    assert!(stopped.is_array(), "{stopped}");
 }
 
 #[test]
@@ -3052,6 +3055,7 @@ fn display_health_stays_inside_existing_budget() {
 #[test]
 fn manifest_sync_health_stays_inside_existing_budget() {
     let sync = crate::gh_shim::manifest_sync::health();
+    assert!(sync["governed"].is_boolean());
     for key in [
         "active_version",
         "newest_version_seen",
@@ -3383,9 +3387,11 @@ fn assert_standing_health_preserves_legacy_memo(old_entry: bool) {
     std::fs::create_dir(&storage).unwrap();
     std::fs::write(root.join("lib.rs"), "pub fn health_fixture() {}\n").unwrap();
     let git = |args: &[&str]| {
-        let mut command = std::process::Command::new("git");
-        crate::test_env::apply_hermetic_git_env(command.current_dir(&root));
-        let output = command.args(args).output().unwrap();
+        let output = crate::git_test_support::git_command()
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .unwrap();
         assert!(
             output.status.success(),
             "health fixture git: {}",

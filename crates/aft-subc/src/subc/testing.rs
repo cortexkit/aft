@@ -192,6 +192,18 @@ pub mod standalone {
 
 pub use super::tool_dispatch::PLAIN_RUN_IO_BUDGET_FOR_TEST;
 
+#[cfg(unix)]
+pub use super::rich_ui::display::RoutedTestSink;
+
+#[cfg(unix)]
+pub fn shipped_bash_tail_pin() -> String {
+    super::tool_views::SHIPPED
+        .keys()
+        .find(|pin| super::tool_views::has_bash_tail(pin))
+        .expect("a shipped view carries the Bash tail")
+        .clone()
+}
+
 // Health and status.
 pub mod health_status {
     pub use super::super::diagnostics_findings::with_root_scan_clock_for_test;

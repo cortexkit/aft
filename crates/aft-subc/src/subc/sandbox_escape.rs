@@ -397,11 +397,7 @@ fn fields(call_key: &str, permission: &Permission) -> CardFields {
     }
 }
 
-pub(super) fn request_params(
-    call_key: &str,
-    permission: &Permission,
-    card_check: CardCheck,
-) -> Value {
+pub fn request_params(call_key: &str, permission: &Permission, card_check: CardCheck) -> Value {
     let request = CardRequest {
         kind: CardKind::SandboxEscape,
         require_presence: (card_check == CardCheck::TapAndCheck).then_some(true),

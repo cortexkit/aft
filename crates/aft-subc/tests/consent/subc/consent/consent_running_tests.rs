@@ -362,11 +362,7 @@ async fn assert_program_bash_startup_deadline_display(needs_approval: bool) {
     if needs_approval {
         args["sandbox"] = json!("host");
     }
-    let pin = crate::subc::tool_views::SHIPPED
-        .keys()
-        .find(|pin| crate::subc::tool_views::has_bash_tail(pin))
-        .unwrap()
-        .clone();
+    let pin = aft_subc::testing::shipped_bash_tail_pin();
     let mut call = ToolCallRequest::new("bash", args.clone());
     call.call_key = Some(call_key);
     call.origin = Some(
@@ -378,7 +374,7 @@ async fn assert_program_bash_startup_deadline_display(needs_approval: bool) {
         )
         .with_schema_pin(pin),
     );
-    let mut display = rich_ui::display::RoutedTestSink::capture(&key, &run, &call);
+    let mut display = aft_subc::testing::RoutedTestSink::capture(&key, &run, &call);
     let window = bash::ProgramReplyWindowForTest::new();
     let mut replies = window
         .scope(f.send_tool(&run, "bash", args, corr, gated_dispatch))

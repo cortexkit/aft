@@ -5120,8 +5120,6 @@ pub(super) fn bash_denied_untrusted_response(request_id: impl Into<String>) -> R
 
 #[cfg(any(test, all(unix, feature = "test-hooks")))]
 mod timing_hooks;
-#[cfg(test)]
-use timing_hooks::BashTestDeadline;
 #[cfg(any(test, all(unix, feature = "test-hooks")))]
 use timing_hooks::BASH_TIMING_FOR_TEST;
 #[cfg(any(test, all(unix, feature = "test-hooks")))]
