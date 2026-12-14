@@ -77,6 +77,38 @@ Auto-detects which harnesses you have installed and configures each one. On the 
 
 See the [CLI reference](docs/cli.md) for `doctor`, `doctor --fix`, `doctor lsp`, and cache-management commands.
 
+## Manual install
+
+If you'd rather not let setup edit your config (for example, when Home Manager manages it), register the plugin yourself. Only the plugin entry is required; the rest is optional.
+
+**OpenCode 1.x.** Add the plugin to the top-level `"plugin"` array in `~/.config/opencode/opencode.jsonc` (or `opencode.json`; `OPENCODE_CONFIG_DIR` changes the directory). Add the same entry to `tui.jsonc` (or `tui.json`) in that directory to get AFT's sidebar.
+
+```jsonc
+{
+  "plugin": ["@cortexkit/aft-opencode@0.73.3"]
+}
+```
+
+Use the version you want. Setup pins the version of the CLI that ran it.
+
+**OpenCode 2.** The key is `"plugins"`, and no TUI entry is needed. Setup also adds `-opencode.tool.shell` and `-opencode.tool.patch`, so the host's own shell and patch tools don't run beside AFT's `bash` and `apply_patch`. Leave them out if you turn off those AFT tools with `disabled_tools`.
+
+```jsonc
+{
+  "plugins": ["@cortexkit/aft-opencode@0.73.3", "-opencode.tool.shell", "-opencode.tool.patch"]
+}
+```
+
+**Pi.** Run `pi install npm:@cortexkit/aft-pi`. It adds `npm:@cortexkit/aft-pi` to the package list in `~/.pi/agent/settings.json` (`PI_CODING_AGENT_DIR` changes the directory). If you manage that file yourself, add the entry there.
+
+**OMP.** Run `omp plugin install @cortexkit/aft-pi`.
+
+**The `aft` binary.** On first start, the plugin looks for the binary in this order: `AFT_BINARY_PATH`, its cache (`~/.cache/aft/bin/v<version>/`, moved by `XDG_CACHE_HOME` or `AFT_CACHE_DIR`), the npm platform package, `PATH`, and `~/.cargo/bin`. If none is found, it downloads the binary from the GitHub release into the cache. To use your own build (for example from Nix), set `AFT_BINARY_PATH` to it. Its version must match the plugin's; AFT stops with an error for a different version instead of falling back.
+
+**Settings (optional).** AFT reads `~/.config/cortexkit/aft.jsonc` and, per project, `<project>/.cortexkit/aft.jsonc`. Setup adds a `$schema` line and saves your answers to its feature questions there; without setup, AFT uses its defaults. See [Configuration](docs/config.md).
+
+Run `npx @cortexkit/aft@latest doctor` afterwards to check the result.
+
 ## Uninstall
 
 1. Stop or finish running AFT background tasks. If you want to review what removal leaves behind first, run `npx @cortexkit/aft@latest doctor`; it prints an **If you remove AFT** section with last-seven-day usage, running tasks that would orphan, and undo history that would become unreachable.
