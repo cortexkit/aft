@@ -208,8 +208,17 @@ impl<'a> Chain<'a> {
             }
             let meta = match resolved.symlink_metadata() {
                 Ok(meta) => meta,
+                // A folder this user cannot search hides what lies below it
+                // from the agent too, and the folder itself already passed:
+                // treat it as missing. macOS ships one in the default PATH
+                // (`/usr/sbin/weakpass_edit` links into the root-only
+                // `/usr/sbin/authserver`).
                 Err(error)
-                    if self.kind == Walk::Folder && error.kind() == io::ErrorKind::NotFound =>
+                    if self.kind == Walk::Folder
+                        && matches!(
+                            error.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                        ) =>
                 {
                     if self.policy.write.names_below(resolved) {
                         return Err(ProgramRefusal::AgentWritable);

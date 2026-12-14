@@ -19,6 +19,17 @@ const MODULE: &str = "aft";
 const CINGULATE: &str = "cingulate";
 const POLL: Duration = Duration::from_secs(1);
 const WAIT: Duration = Duration::from_secs(2);
+/// How often a drained session asks the hub for the revoke durable's counts,
+/// to prove the connection still works.
+const PROBE_INTERVAL: Duration = Duration::from_secs(10);
+/// Saved programs are used only while the last successful probe is at most
+/// this old. A half-open connection (sleep and wake, a network change, a hub
+/// that vanished without closing the socket) still reports `Connected` until
+/// the client misses its pings, and a revoke published meanwhile waits on the
+/// hub. This bound caps how long such a connection keeps saved programs
+/// usable: three probe intervals, which also covers one probe that waits its
+/// full I/O timeout.
+pub const REVOKE_PROBE_FRESHNESS: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct State {
@@ -30,6 +41,8 @@ struct State {
     /// The drain of the current bus session. Saved programs are used only
     /// while the reader that drained the revokes is still connected.
     session_drained_at: Option<Instant>,
+    /// The last successful probe of the revoke durable in this session.
+    probed_at: Option<Instant>,
 }
 
 /// Shared by the reader and all policy snapshots in the same AFT module.
@@ -50,6 +63,7 @@ impl Gate {
             running: true,
             drained_at: None,
             session_drained_at: None,
+            probed_at: None,
         };
         Some(Running(Arc::clone(self)))
     }
@@ -66,7 +80,11 @@ impl Gate {
 
     pub fn programs_ready(&self) -> bool {
         let state = self.state.lock();
-        state.running && state.session_drained_at.is_some()
+        state.running
+            && state.session_drained_at.is_some()
+            && state
+                .probed_at
+                .is_some_and(|probed| probed.elapsed() <= REVOKE_PROBE_FRESHNESS)
     }
 
     /// Call only after an ungated check failed and a gated grant could cover it.
@@ -93,8 +111,17 @@ impl Gate {
         let now = Instant::now();
         state.drained_at.get_or_insert(now);
         state.session_drained_at.get_or_insert(now);
+        state.probed_at = Some(now);
         drop(state);
         self.changed.notify_all();
+    }
+
+    /// A probe of the drained session's durable succeeded.
+    fn probed(&self) {
+        let mut state = self.state.lock();
+        if state.session_drained_at.is_some() {
+            state.probed_at = Some(Instant::now());
+        }
     }
 
     /// Held for one bus session. However the session ends (disconnect, reader
@@ -114,13 +141,24 @@ impl Gate {
     pub fn drain_for_test(&self) {
         self.drained();
     }
+
+    /// Make the last successful probe `age` old, as if the connection had
+    /// gone quiet since.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn age_probe_for_test(&self, age: Duration) {
+        let mut state = self.state.lock();
+        state.probed_at = state.probed_at.and_then(|probed| probed.checked_sub(age));
+    }
 }
 
 struct Session<'a>(&'a Gate);
 
 impl Drop for Session<'_> {
     fn drop(&mut self) {
-        self.0.state.lock().session_drained_at = None;
+        let mut state = self.0.state.lock();
+        state.session_drained_at = None;
+        state.probed_at = None;
+        drop(state);
         self.0.changed.notify_all();
     }
 }
@@ -500,7 +538,22 @@ async fn next<P: Pull>(
             }
         }
     }
-    pull.await
+    // While waiting for the next revoke, keep proving the connection works.
+    // A failed probe ends the session, so saved programs wait for a new drain.
+    let keepalive = async {
+        loop {
+            tokio::time::sleep(PROBE_INTERVAL).await;
+            if let Err(reason) = bus.pending().await {
+                return reason;
+            }
+            gate.probed();
+        }
+    };
+    tokio::select! {
+        biased;
+        delivery = &mut pull => delivery,
+        reason = keepalive => Err(reason),
+    }
 }
 
 trait Delivery {

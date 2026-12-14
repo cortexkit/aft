@@ -19,6 +19,14 @@ pub(super) type ProviderPreflight = (
     Option<std::sync::Arc<crate::shell_env_provider::PreflightLayout>>,
 );
 
+/// The prepared child environment, and whether every name the agent could
+/// choose is known to be inert, so the command may run from the project's
+/// list without a card.
+pub(super) struct Prepared {
+    pub snapshot: ProviderApprovalSnapshot,
+    pub list_environment: bool,
+}
+
 pub(super) fn prepare_environment(
     ctx: &AppContext,
     cwd: &Path,
@@ -26,19 +34,52 @@ pub(super) fn prepare_environment(
     input: &HashMap<String, String>,
     worker: bool,
     host_preflight: impl FnOnce(&AppContext, &Path, &mut HashMap<String, String>) -> ProviderPreflight,
-) -> Result<ProviderApprovalSnapshot, String> {
+) -> Result<Prepared, String> {
     let mut overrides = input.clone();
     let (failure, preflight_layout) = host_preflight(ctx, cwd, &mut overrides);
+    let list_environment = agent_names_are_inert(input, &overrides);
     if worker {
         crate::agent_child_env::inject_worker_host_shims(storage, &mut overrides)?;
     }
     crate::agent_child_env::inject(ctx.config().as_ref(), storage, &mut overrides, None)?;
-    Ok(ProviderApprovalSnapshot {
-        input: input.clone(),
-        environment: sandbox_spawn::approved_payload_environment(&overrides, &std::env::temp_dir()),
-        failure,
-        preflight_layout,
+    Ok(Prepared {
+        snapshot: ProviderApprovalSnapshot {
+            input: input.clone(),
+            environment: sandbox_spawn::approved_payload_environment(
+                &overrides,
+                &std::env::temp_dir(),
+            ),
+            failure,
+            preflight_layout,
+        },
+        list_environment,
     })
+}
+
+/// Whether the per-call `env` map and the names the environment provider set
+/// or changed are all known to be inert. The agent chooses both: the map
+/// directly, and the provider's output through `.mise.toml` or `.envrc`. A
+/// denylist keeps missing runtime names that load code from a path the agent
+/// picks (`PYTHONPYCACHEPREFIX`, `GEM_PATH`, `JAVA_HOME`), so a list launch,
+/// which shows no card, accepts only the inert names. The provider may also
+/// set `PATH`: the analyzer checks every PATH folder against the write
+/// bounds. Locale names are accepted because the analyzer refuses an unsafe
+/// locale value. Any other name means the person approves the command on
+/// the card, with today's environment handling.
+fn agent_names_are_inert(
+    input: &HashMap<String, String>,
+    provided: &HashMap<String, String>,
+) -> bool {
+    let inert = |name: &str| {
+        aft_base::bash_env::is_inert_shell_env_name(name, true)
+            || name == "LANG"
+            || name.starts_with("LC_")
+    };
+    input.keys().all(|name| inert(name))
+        && provided
+            .iter()
+            .filter(|(name, value)| input.get(*name) != Some(value))
+            .all(|(name, _)| name == "PATH" || inert(name))
 }
 
 pub(super) struct Escape<'a> {
@@ -59,9 +100,11 @@ impl Escape<'_> {
     pub(super) fn mint_match(
         &self,
         snapshot: &ProviderApprovalSnapshot,
+        list_environment: bool,
     ) -> Result<Option<String>, String> {
         let gate = self.ctx.grant_revoke_gate();
         if !cfg!(any(target_os = "macos", target_os = "linux"))
+            || !list_environment
             || !gate.running()
             || !self.can_analyze()
         {

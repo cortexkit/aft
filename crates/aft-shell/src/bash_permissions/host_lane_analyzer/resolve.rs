@@ -10,6 +10,8 @@ use super::syntax::{self, Condition, List, Pipeline, Word};
 use super::wrappers;
 use super::{Analysis, NotProvable as Refusal, ProgramRefusal};
 
+mod interpreter;
+
 type Folders = BTreeSet<Option<PathBuf>>;
 
 struct Outcomes {
@@ -207,6 +209,7 @@ impl<F: FnMut(&Path, &Path) -> Result<(), ProgramRefusal>> Analyzer<'_, F> {
         if self.programs.len() > 32 {
             return Err(Refusal::TooManyPrograms);
         }
+        self.check_interpreter(&canonical)?;
         Ok(canonical)
     }
 }

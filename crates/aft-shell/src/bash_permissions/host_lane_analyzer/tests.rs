@@ -5,6 +5,8 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 
 use super::*;
 
+mod gnu_names_and_writers;
+mod interpreters;
 mod resolution;
 mod wrappers;
 

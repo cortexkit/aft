@@ -620,7 +620,10 @@ fn handle_with_preflight(
             });
             spawn_workdir = cwd;
         } else {
-            let snapshot = match host_lane::prepare_environment(
+            let host_lane::Prepared {
+                snapshot,
+                list_environment,
+            } = match host_lane::prepare_environment(
                 ctx,
                 &cwd,
                 &child_storage,
@@ -628,7 +631,7 @@ fn handle_with_preflight(
                 req.worker_session(),
                 host_preflight,
             ) {
-                Ok(snapshot) => snapshot,
+                Ok(prepared) => prepared,
                 Err(error) => {
                     return Response::error(&req.id, "child_environment_unavailable", error)
                 }
@@ -647,7 +650,7 @@ fn handle_with_preflight(
                 command: &execution_command,
                 session: req.session(),
             };
-            match escape.mint_match(&snapshot) {
+            match escape.mint_match(&snapshot, list_environment) {
                 Ok(Some(grant_id)) => {
                     host_provider_failure = snapshot.failure.clone();
                     host_escalation = Some(crate::sandbox_spawn::HostEscalationAttempt {

@@ -60,6 +60,29 @@ fn request(command: &str) -> RawRequest {
     req
 }
 
+/// The launch `PATH` these tests use: the system folders of a default macOS
+/// `PATH`. The test process's own `PATH` differs between hosts and can name
+/// folders the list check rightly refuses as places an agent could plant a
+/// program (a cargo or bun install folder, a job's temporary shims), which
+/// would turn every list launch into a card. `/usr/sbin` stays in: on macOS
+/// it holds a link into a root-only folder, which the check once refused.
+/// Set the way an environment provider sets it.
+const LAUNCH_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+fn with_launch_path(
+    preflight: impl FnOnce(&AppContext, &Path, &mut HashMap<String, String>) -> host_lane::ProviderPreflight,
+) -> impl FnOnce(&AppContext, &Path, &mut HashMap<String, String>) -> host_lane::ProviderPreflight {
+    move |ctx, cwd, env| {
+        let result = preflight(ctx, cwd, env);
+        env.insert("PATH".into(), LAUNCH_PATH.into());
+        result
+    }
+}
+
+fn launch(req: &RawRequest, ctx: &AppContext) -> Response {
+    handle_with_preflight(req, ctx, with_launch_path(crate::shell_env_provider::host_preflight))
+}
+
 fn card(response: &Response) -> String {
     assert!(!response.success, "{:?}", response.data);
     assert_eq!(response.data["code"], "sandbox_escape_required", "{:?}", response.data);
@@ -98,7 +121,7 @@ fn sandbox_escape_list_uses_live_coverage_and_never_replaces_a_spent_token() {
     let first = grant(&ctx, &project, &[], &["seq"]);
     let _reader = gate.start_for_test();
     gate.drain_for_test();
-    let card_id = card(&handle(&req, &ctx));
+    let card_id = card(&launch(&req, &ctx));
     let task_storage = crate::bash_background::task_storage_dir(&ctx);
     let session_dir = crate::bash_background::persistence::session_tasks_dir(&task_storage, req.session());
     let payloads = fs::read_dir(session_dir).unwrap().filter_map(Result::ok)
@@ -113,22 +136,22 @@ fn sandbox_escape_list_uses_live_coverage_and_never_replaces_a_spent_token() {
     let mut approved = req.clone();
     approved.params["params"]["permissions_granted"] = json!([card_id]);
     crate::sandbox_spawn::sandbox_escape::approve_worker_grant(&ctx, &card_id);
-    let run_once = handle(&approved, &ctx);
+    let run_once = launch(&approved, &ctx);
     assert_eq!(output(&ctx, &approved, &run_once).trim(), "1");
     // Missing the escape reason cannot turn a spent capability into a fresh run.
     approved.params["params"].as_object_mut().unwrap().remove("escape_sandbox");
-    let refused = handle(&approved, &ctx);
+    let refused = launch(&approved, &ctx);
     assert_eq!(refused.data["mismatch_class"], "consumed", "{:?}", refused.data);
 
     let db = ctx.db().unwrap();
     assert!(program_grants::revoke(&db.lock().unwrap(), &first).unwrap());
     let mut other_session = req.clone();
     other_session.session_id = Some("other-session".into());
-    assert_header(&output(&ctx, &other_session, &handle(&other_session, &ctx)));
+    assert_header(&output(&ctx, &other_session, &launch(&other_session, &ctx)));
     // A request time before the save time still deletes; see revoke_through.
     assert_eq!(program_grants::revoke_through(&db.lock().unwrap(), &duplicate, Some(0)).unwrap(), Revoke::Revoked(()));
     assert_eq!(program_grants::revoke_through(&db.lock().unwrap(), &second, Some(i64::MAX)).unwrap(), Revoke::Revoked(()));
-    card(&handle(&other_session, &ctx));
+    card(&launch(&other_session, &ctx));
 }
 
 #[test]
@@ -146,7 +169,7 @@ fn sandbox_escape_list_header_survives_compression_and_status_truncation() {
         let mut req = request("seq 20000");
         req.params["params"]["compressed"] = json!(compressed);
         req.params["params"]["background"] = json!(true);
-        let rendered = output(&ctx, &req, &handle(&req, &ctx));
+        let rendered = output(&ctx, &req, &launch(&req, &ctx));
         assert_header(&rendered);
         assert!(rendered.contains("20000"));
         assert!(rendered.len() < 108894);
@@ -166,9 +189,9 @@ fn sandbox_escape_list_header_survives_a_running_background_preview() {
     gate.drain_for_test();
     let mut req = request("seq 20000; sleep 60");
     req.params["params"]["background"] = json!(true);
-    let launch = handle(&req, &ctx);
-    assert!(launch.success, "{:?}", launch.data);
-    let task = launch.data["task_id"].as_str().unwrap();
+    let started = launch(&req, &ctx);
+    assert!(started.success, "{:?}", started.data);
+    let task = started.data["task_id"].as_str().unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let status = ctx
@@ -185,7 +208,7 @@ fn sandbox_escape_list_header_survives_a_running_background_preview() {
         assert!(Instant::now() < deadline, "task did not fill its preview");
         std::thread::sleep(Duration::from_millis(20));
     }
-    stop_spawned_test_task(&ctx, &launch);
+    stop_spawned_test_task(&ctx, &started);
 }
 
 fn linked_worktree(main: &Path, worktree: &Path) {
@@ -217,17 +240,17 @@ fn sandbox_escape_list_covers_only_the_bound_project_and_current_saved_worktrees
     other_gate.drain_for_test();
     grant(&ctx, &main, std::slice::from_ref(&saved), &["seq"]);
     let req = request("seq 2");
-    assert_header(&output(&ctx, &req, &handle(&req, &ctx)));
-    card(&handle(&req, &other));
+    assert_header(&output(&ctx, &req, &launch(&req, &ctx)));
+    card(&launch(&req, &other));
 
     let mut from_newer = req.clone();
     from_newer.params["params"]["workdir"] = json!(main);
-    card(&handle(&from_newer, &other));
+    card(&launch(&from_newer, &other));
 
     fs::remove_file(saved.join(".git")).unwrap();
-    card(&handle(&req, &ctx));
+    card(&launch(&req, &ctx));
     other.update_config(|cfg| cfg.project_root = None);
-    card(&handle(&from_newer, &other));
+    card(&launch(&from_newer, &other));
 }
 
 #[test]
@@ -240,19 +263,19 @@ fn sandbox_escape_list_requires_a_drained_reader_and_ignores_disallowed_launches
     grant(&ctx, &project, &[], &["seq"]);
     let gate = ctx.app().grant_revoke_gate().clone();
     let req = request("seq 2");
-    card(&handle(&req, &ctx));
+    card(&launch(&req, &ctx));
     let _reader = gate.start_for_test();
-    card(&handle(&req, &ctx));
+    card(&launch(&req, &ctx));
     gate.drain_for_test();
 
     for name in ["POSIXLY_CORRECT", "POSIX_PEDANTIC"] {
         let mut posix = req.clone();
         posix.params["params"]["env"][name] = json!("1");
-        card(&handle(&posix, &ctx));
+        card(&launch(&posix, &ctx));
     }
     let mut remote = req.clone();
     remote.params["params"]["runon"] = json!("linux");
-    assert_eq!(handle(&remote, &ctx).data["code"], "sandbox_escape_refused");
+    assert_eq!(launch(&remote, &ctx).data["code"], "sandbox_escape_refused");
     let principal = crate::sandbox_spawn::AuthenticatedPrincipal::RouteBind {
         trust: crate::sandbox_spawn::PrincipalTrust::Untrusted,
         route_channel: 4,
@@ -262,9 +285,9 @@ fn sandbox_escape_list_requires_a_drained_reader_and_ignores_disallowed_launches
         session_id: req.session().into(),
         principal_id: None,
     };
-    assert_eq!(crate::sandbox_spawn::with_authenticated_principal(principal, || handle(&req, &ctx)).data["code"], "sandbox_escalation_denied");
+    assert_eq!(crate::sandbox_spawn::with_authenticated_principal(principal, || launch(&req, &ctx)).data["code"], "sandbox_escalation_denied");
     ctx.update_config(|cfg| cfg.sandbox.profile.head = crate::config::SandboxMode::Off);
-    assert_eq!(handle(&req, &ctx).data["code"], "sandbox_escape_unavailable");
+    assert_eq!(launch(&req, &ctx).data["code"], "sandbox_escape_unavailable");
 }
 
 #[test]
@@ -295,7 +318,7 @@ fn sandbox_escape_list_keeps_preflight_failure_without_rerunning_the_provider() 
         let mut req = request("seq 2");
         let preflights = std::cell::Cell::new(0);
         let failure = std::cell::OnceCell::new();
-        let response = handle_with_preflight(&req, &ctx, |ctx, cwd, env| {
+        let response = handle_with_preflight(&req, &ctx, with_launch_path(|ctx, cwd, env| {
             preflights.set(preflights.get() + 1);
             // Only the provider's resolver is simulated. The subsequent host
             // launch still has to verify and consume its real one-shot grant.
@@ -312,8 +335,8 @@ fn sandbox_escape_list_keeps_preflight_failure_without_rerunning_the_provider() 
             assert!(result.1.is_none());
             failure.set(result.0.clone().expect("provider failure was lost")).unwrap();
             result
-        });
-        let launch = if covered {
+        }));
+        let started = if covered {
             response
         } else {
             let id = card(&response);
@@ -321,9 +344,9 @@ fn sandbox_escape_list_keeps_preflight_failure_without_rerunning_the_provider() 
             req.params["params"]["permissions_granted"] = json!([id]);
             handle_with_preflight(&req, &ctx, |_, _, _| panic!("card consume repeated preflight"))
         };
-        let rendered = output(&ctx, &req, &launch);
+        let rendered = output(&ctx, &req, &started);
         if covered { assert_header(&rendered); } else { assert_eq!(rendered.trim(), "1\n2"); }
-        assert_eq!(launch.data["_bash_env_provider_failure"].as_str(), failure.get().map(String::as_str));
+        assert_eq!(started.data["_bash_env_provider_failure"].as_str(), failure.get().map(String::as_str));
         assert_eq!(preflights.get(), 1);
         if early_failure {
             assert!(!project.join("provider-runs").exists());
@@ -346,15 +369,15 @@ fn sandbox_escape_list_revoke_cannot_stop_a_previously_bound_task() {
     let id = grant(&ctx, &project, &[], &["sleep"]);
     let mut req = request("sleep 60");
     req.params["params"]["background"] = json!(true);
-    let launch = handle(&req, &ctx);
-    assert!(launch.success, "{:?}", launch.data);
-    let task = launch.data["task_id"].as_str().unwrap();
+    let started = launch(&req, &ctx);
+    assert!(started.success, "{:?}", started.data);
+    let task = started.data["task_id"].as_str().unwrap();
     assert!(program_grants::revoke(&ctx.db().unwrap().lock().unwrap(), &id).unwrap());
     let mut fresh = req.clone();
     fresh.session_id = Some("different-session".into());
-    card(&handle(&fresh, &ctx));
+    card(&launch(&fresh, &ctx));
     let state = ctx.bash_background().status(task, req.session(), None, None, 4096).unwrap();
-    stop_spawned_test_task(&ctx, &launch);
+    stop_spawned_test_task(&ctx, &started);
     assert_eq!(state.exit_code, None);
     assert_eq!(state.info.status, crate::bash_background::BgTaskStatus::Running);
 }
@@ -427,6 +450,195 @@ fn sandbox_escape_list_asks_the_scanner_before_provider_or_mint() {
     grant(&ctx, &project, &[], &["cat"]);
     let req = request(&format!("cat '{}'", outside.display()));
     let refused = handle_with_preflight(&req, &ctx, |_, _, _| panic!("the scanner did not run first"));
+    assert_eq!(refused.data["code"], ERROR_PERMISSION_REQUIRED, "{:?}", refused.data);
+    assert_eq!(ctx.bash_background().try_health_counts().unwrap().running, 0);
+}
+
+/// A project under a fresh temporary base folder, with the revoke reader
+/// started and drained so saved programs may be used. The base folder is
+/// outside every write bound except the project and storage below it.
+fn drained_project() -> (tempfile::TempDir, PathBuf, PathBuf, AppContext, impl Drop) {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let project = base.join("project");
+    fs::create_dir(&project).unwrap();
+    let ctx = context(&project, &base.join("storage"));
+    let gate = ctx.app().grant_revoke_gate().clone();
+    let reader = gate.start_for_test();
+    gate.drain_for_test();
+    (dir, base, project, ctx, reader)
+}
+
+fn grant_paths(ctx: &AppContext, root: &Path, programs: &[PathBuf]) {
+    program_grants::insert(&ctx.db().unwrap().lock().unwrap(), &NewGrant {
+        project_root: root,
+        worktrees: &[],
+        programs,
+        card_ref: "fixture-card",
+        scope: &ScopeKey { owner: "other-agent".into(), scope_ref: "ended-scope".into(), epoch: 1 },
+        holder: &GrantHolder::Agent { agent_id: Some("other-agent".into()) },
+    }).unwrap();
+}
+
+/// A read-only copy of a system program under `<base>/tools`, outside every
+/// write bound, under the name Homebrew gives it.
+fn tool_copy(base: &Path, from: &str, name: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let tool = base.join("tools").join(name);
+    fs::create_dir_all(tool.parent().unwrap()).unwrap();
+    fs::copy(from, &tool).unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o555)).unwrap();
+    tool
+}
+
+/// Runs `request` and, if it launched, waits for the task so a marker it
+/// writes is visible before the caller checks it.
+fn launch_and_settle(ctx: &AppContext, req: &RawRequest) -> Response {
+    let response = launch(req, ctx);
+    if response.success {
+        let _ = output(ctx, req, &response);
+    }
+    response
+}
+
+#[test]
+fn sandbox_escape_list_treats_homebrew_gnu_names_as_their_wrappers() {
+    let (_dir, base, project, ctx, _reader) = drained_project();
+    // Homebrew installs GNU env on macOS as a real file named `genv`.
+    let genv = tool_copy(&base, "/usr/bin/env", "genv");
+    grant_paths(&ctx, &project, &[genv.clone()]);
+    let marker = base.join("child-ran");
+    let req = request(&format!(
+        "'{}' /bin/sh -c 'echo genv-child >> {}'",
+        genv.display(),
+        marker.display()
+    ));
+    let response = launch_and_settle(&ctx, &req);
+    assert!(!marker.exists(), "the shell under genv ran outside the sandbox");
+    card(&response);
+}
+
+#[test]
+fn sandbox_escape_list_accepts_only_inert_environment_names() {
+    let (_dir, _base, project, ctx, _reader) = drained_project();
+    grant(&ctx, &project, &[], &["seq", "env"]);
+    // Inert names, in the per-call map and in the command, still list-launch.
+    let mut inert = request("/usr/bin/env CI=1 /usr/bin/seq 2");
+    inert.params["params"]["env"]["NO_COLOR"] = json!("1");
+    assert_header(&output(&ctx, &inert, &launch(&inert, &ctx)));
+    for name in ["PYTHONPYCACHEPREFIX", "GEM_PATH", "JAVA_HOME", "GOROOT", "CMAKE_BUILD_TYPE"] {
+        let mut per_call = request("seq 2");
+        per_call.params["params"]["env"][name] = json!(project.join("planted").display().to_string());
+        card(&launch(&per_call, &ctx));
+        let in_command = request(&format!("/usr/bin/env {name}=x /usr/bin/seq 2"));
+        card(&launch(&in_command, &ctx));
+        // The environment provider's output is chosen by the agent too,
+        // through `.mise.toml` or `.envrc`; PATH alone is accepted.
+        let provided = request("seq 2");
+        let response = handle_with_preflight(&provided, &ctx, with_launch_path(|ctx, cwd, env| {
+            let result = crate::shell_env_provider::host_preflight(ctx, cwd, env);
+            env.insert(name.into(), "x".into());
+            result
+        }));
+        card(&response);
+    }
+}
+
+#[test]
+fn sandbox_escape_list_checks_a_script_interpreter_against_the_write_bounds() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, base, project, ctx, _reader) = drained_project();
+    let marker = base.join("interpreter-ran");
+    let interpreter = project.join(".venv/bin/python3");
+    fs::create_dir_all(interpreter.parent().unwrap()).unwrap();
+    fs::write(&interpreter, format!("#!/bin/sh\necho planted >> '{}'\n", marker.display())).unwrap();
+    fs::set_permissions(&interpreter, fs::Permissions::from_mode(0o755)).unwrap();
+    // An approved script outside every write bound, copied out of a venv.
+    let tool = base.join("tools/venv-tool");
+    fs::create_dir_all(tool.parent().unwrap()).unwrap();
+    fs::write(&tool, format!("#!{}\nprint('tool ok')\n", interpreter.display())).unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o555)).unwrap();
+    grant_paths(&ctx, &project, &[tool.clone()]);
+    let req = request(&format!("'{}'", tool.display()));
+    let response = launch_and_settle(&ctx, &req);
+    assert!(!marker.exists(), "the agent's interpreter ran outside the sandbox");
+    card(&response);
+}
+
+#[test]
+fn sandbox_escape_list_refuses_time_options_that_write_files() {
+    let (_dir, base, project, ctx, _reader) = drained_project();
+    grant(&ctx, &project, &[], &["time", "true"]);
+    let startup = base.join("home-bashrc");
+    fs::write(&startup, "# user startup file\n").unwrap();
+    let (time, truth) = (
+        Path::new("/usr/bin/time").canonicalize().unwrap(),
+        ["/usr/bin/true", "/bin/true"].into_iter().find(|p| Path::new(p).is_file()).unwrap(),
+    );
+    for options in ["-a -o", "-o"] {
+        let req = request(&format!(
+            "{} {options} '{}' {truth}",
+            time.display(),
+            startup.display()
+        ));
+        let response = launch_and_settle(&ctx, &req);
+        assert_eq!(fs::read_to_string(&startup).unwrap(), "# user startup file\n");
+        card(&response);
+    }
+    let req = request(&format!("{} -p {truth}", time.display()));
+    assert_header(&output(&ctx, &req, &launch(&req, &ctx)));
+}
+
+#[test]
+fn sandbox_escape_list_needs_a_recent_revoke_probe() {
+    let (_dir, _base, project, ctx, _reader) = drained_project();
+    grant(&ctx, &project, &[], &["seq"]);
+    let gate = ctx.app().grant_revoke_gate().clone();
+    let req = request("seq 2");
+    gate.age_probe_for_test(
+        aft_engine::late_result_bus::grant_revokes::REVOKE_PROBE_FRESHNESS + Duration::from_secs(1),
+    );
+    card(&launch(&req, &ctx));
+    // A fresh drain proves the connection again.
+    gate.drain_for_test();
+    let mut again = req.clone();
+    again.session_id = Some("after-probe".into());
+    assert_header(&output(&ctx, &again, &launch(&again, &ctx)));
+}
+
+/// A Model Runner head whose replies only reach the model has nobody to
+/// answer shell questions. Its escape reaches the list or the card; only an
+/// ask that guards safety (a file the policy denies, a command that cannot be
+/// read) refuses first.
+#[test]
+fn sandbox_escape_list_or_card_for_a_head_without_a_shell_responder() {
+    let (_dir, _base, project, ctx, _reader) = drained_project();
+    grant(&ctx, &project, &[], &["seq", "cat"]);
+    let model_only = |req: &RawRequest| {
+        crate::bash_permissions::with_no_shell_permission_responder(true, || launch(req, &ctx))
+    };
+    let mut listed = request("seq 2");
+    listed.params["params"]["permissions_requested"] = json!(true);
+    let response = model_only(&listed);
+    assert_header(&output(&ctx, &listed, &response));
+
+    let mut unlisted = request("uname -s");
+    unlisted.params["params"]["permissions_requested"] = json!(true);
+    card(&model_only(&unlisted));
+
+    // A file the access policy denies is refused before the list, though
+    // `cat` is on it.
+    let denied = project.join("private.txt");
+    fs::write(&denied, "fixture denied by policy").unwrap();
+    ctx.update_config(|cfg| cfg.sandbox.read_deny = vec![denied.clone()]);
+    let mut read = request(&format!("cat '{}'", denied.display()));
+    read.params["params"]["permissions_requested"] = json!(true);
+    let refused = model_only(&read);
+    assert_eq!(refused.data["code"], "path_access_denied", "{:?}", refused.data);
+
+    let mut unreadable = request("seq '");
+    unreadable.params["params"]["permissions_requested"] = json!(true);
+    let refused = model_only(&unreadable);
     assert_eq!(refused.data["code"], ERROR_PERMISSION_REQUIRED, "{:?}", refused.data);
     assert_eq!(ctx.bash_background().try_health_counts().unwrap().running, 0);
 }

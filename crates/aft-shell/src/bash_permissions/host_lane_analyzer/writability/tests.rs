@@ -221,3 +221,30 @@ fn a_missing_path_folder_is_refused_when_a_write_bound_lies_at_or_below_it() {
         assert_eq!(search(entry), Ok(()), "{entry}");
     }
 }
+
+#[test]
+fn a_path_folder_link_into_a_folder_this_user_cannot_search_is_accepted() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let bin = root.join("bin");
+    let locked = root.join("locked");
+    for folder in [&bin, &locked] {
+        fs::create_dir(folder).unwrap();
+    }
+    // The macOS default PATH has this shape: `/usr/sbin/weakpass_edit` links
+    // to `authserver/tools/weakpass` inside the root-only `authserver`.
+    symlink("../locked/tools/tool", bin.join("linked")).unwrap();
+    let strict = policy(false, vec![root.join("project")], vec![]);
+    let below = policy(false, vec![locked.join("tools")], vec![]);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let result = strict.check_search_path(bin.as_os_str());
+    // A bound below the unsearchable folder is still refused.
+    let refused = below.check_search_path(bin.as_os_str());
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(result, Ok(()));
+    assert_eq!(
+        refused,
+        Err(NotProvable::ProgramPolicy(ProgramRefusal::AgentWritable))
+    );
+}

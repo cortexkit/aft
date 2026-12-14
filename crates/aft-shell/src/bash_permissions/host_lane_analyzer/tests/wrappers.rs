@@ -111,16 +111,16 @@ fn closed_wrapper_grammars_record_wrappers_and_their_absolute_programs() {
         "b",
     ]);
     for (script, paths) in [
-        ("env -- NAME=v @/bin/prog", &["bin/env", "bin/prog"][..]),
-        ("env NAME=v @/bin/prog", &["bin/env", "bin/prog"]),
+        ("env -- CI=1 @/bin/prog", &["bin/env", "bin/prog"][..]),
+        ("env NO_COLOR=1 @/bin/prog", &["bin/env", "bin/prog"]),
         ("timeout -s TERM --signal=KILL -k 2 --kill-after=3s --preserve-status --foreground -v 5 @/bin/prog", &["bin/timeout", "bin/prog"]),
         ("nice -n 5 --adjustment=-1 -5 @/bin/prog", &["bin/nice", "bin/prog"]),
         ("nohup -- @/bin/prog", &["bin/nohup", "bin/prog"]),
         ("@/bin/stdbuf -oL -i 0 -eL --input=0 --output=L --error=0 @/bin/prog", &["bin/stdbuf", "bin/prog"]),
         ("@/bin/setsid -w -c -f --ctty --fork --wait @/bin/prog", &["bin/setsid", "bin/prog"]),
-        ("@/bin/time -p -l -v -a -o /tmp/time -f '%e' -- @/bin/prog", &["bin/time", "bin/prog"]),
-        ("@/bin/time --portability --verbose --append --output=/tmp/time --format '%e' @/bin/prog", &["bin/time", "bin/prog"]),
-        ("arch -arch arm64 -x86_64 -e NAME=v @/bin/prog", &["bin/arch", "bin/prog"]),
+        ("@/bin/time -p -l -v -f '%e' -- @/bin/prog", &["bin/time", "bin/prog"]),
+        ("@/bin/time --portability --verbose --format '%e' --format=%e @/bin/prog", &["bin/time", "bin/prog"]),
+        ("arch -arch arm64 -x86_64 -e CI=1 @/bin/prog", &["bin/arch", "bin/prog"]),
         ("@/bin/timeout 5 @/bin/prog *.txt", &["bin/timeout", "bin/prog"]),
         ("nice @/bin/timeout 5 @/bin/prog", &["bin/nice", "bin/timeout", "bin/prog"]),
         ("find . -exec @/bin/a {} ';' -execdir @/bin/b {} +", &["bin/find", "bin/a", "bin/b"]),
@@ -128,7 +128,7 @@ fn closed_wrapper_grammars_record_wrappers_and_their_absolute_programs() {
         ("find . -exec @/bin/timeout 5 @/bin/prog before{}after ';'", &["bin/find", "bin/timeout", "bin/prog"]),
         ("caffeinate -d -i -m -s -u -t 5 -w 123 @/bin/prog", &["bin/caffeinate", "bin/prog"]),
         ("caffeinate -t 5", &["bin/caffeinate"]),
-        ("flock -s -x -n -o -u -w 2.5 -E 99 -- lock @/bin/prog -c", &["bin/flock", "bin/prog"]),
+        ("flock -s -x -n -o -u -w 2.5 -E 99 9", &["bin/flock"]),
         ("flock 9", &["bin/flock"]),
     ] {
         f.programs(script, paths);
@@ -173,7 +173,7 @@ fn refuses_unknown_options_wrapper_globs_and_identity_substitution() {
     f.refuses(&[
         ("timeout 5 prog", WrapperGrammar),
         ("@/bin/stdbuf -oL prog", WrapperGrammar),
-        ("env A=1 prog", WrapperGrammar),
+        ("env CI=1 prog", WrapperGrammar),
         ("env @/bin/a=b @/bin/prog", WrapperAssignment),
         ("env NAME+=v @/bin/prog", WrapperAssignment),
         ("env LC_ALL=zh_TW.Big5 @/bin/prog", WrapperAssignment),
@@ -441,7 +441,7 @@ fn a_program_typed_under_another_name_never_gets_always() {
 }
 
 #[test]
-fn wrapper_assignments_follow_the_per_call_environment_rules() {
+fn wrapper_assignments_accept_only_inert_names() {
     use NotProvable::WrapperAssignment;
     let f = Fixture::new();
     f.add_tools(&["env", "arch", "git", "cargo", "go"]);
@@ -465,6 +465,16 @@ fn wrapper_assignments_follow_the_per_call_environment_rules() {
         "CMAKE_CXX_COMPILER_LAUNCHER=./evil",
         "CCACHE_PREFIX=./evil",
         "HOME=/elsewhere",
+        // Names no denylist covered: each makes a runtime load code or
+        // configuration from a path the agent picks.
+        "PYTHONPYCACHEPREFIX=./pyc",
+        "GEM_PATH=./gems",
+        "JAVA_HOME=./jdk",
+        "GOROOT=./go",
+        "DOTNET_STARTUP_HOOKS=./hook.dll",
+        "RIPGREP_CONFIG_PATH=./rgrc",
+        // Not known to be inert, so it is refused too.
+        "CMAKE_BUILD_TYPE=Release",
     ] {
         f.refuses(&[
             (
@@ -478,7 +488,7 @@ fn wrapper_assignments_follow_the_per_call_environment_rules() {
         ]);
     }
     f.programs(
-        "env CMAKE_BUILD_TYPE=Release NO_COLOR=1 @/bin/cargo build",
+        "env CI=1 NO_COLOR=1 @/bin/cargo build",
         &["bin/env", "bin/cargo"],
     );
 }

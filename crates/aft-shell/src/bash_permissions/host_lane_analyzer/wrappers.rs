@@ -42,12 +42,13 @@ pub(super) fn children<'a>(
     // Name rules ignore letter case: a case-insensitive volume finds the same
     // file under any spelling the agent types.
     let (typed_name, real_name) = (typed.to_ascii_lowercase(), real.to_ascii_lowercase());
-    for name in [&typed_name, &real_name] {
+    let (typed_name, real_name) = (gnu_name(&typed_name), gnu_name(&real_name));
+    for name in [typed_name, real_name] {
         if dispatcher(name, args, find_action)? {
             return Err(Refusal::Dispatcher);
         }
     }
-    let children = unwrap(invocation, &typed_name, &real_name)?;
+    let children = unwrap(invocation, typed_name, real_name)?;
     // A grant names the canonical file only. A program started under another
     // name can behave differently: a multi-call binary such as BusyBox picks
     // its applet from that name. Requiring the file's own name means every
@@ -106,6 +107,102 @@ fn unwrap<'a>(
         Wrapper::Find => unreachable!("find was handled separately"),
     }
     Ok(vec![words.program()?])
+}
+
+/// The GNU tool a Homebrew `g`-prefixed name installs (`gtimeout`, `genv`,
+/// `gxargs`), so it follows the same wrapper and dispatcher rules as the
+/// unprefixed tool. Homebrew's coreutils, findutils, gnu-time, ed and m4
+/// install these as real files, not links, so the file's own name is the
+/// prefixed one. Only GNU tools these rules name are mapped: stripping every
+/// leading `g` would also change ordinary names such as `git` or `grep`.
+fn gnu_name(name: &str) -> &str {
+    const GNU_TOOLS: &[&str] = &[
+        "env", "timeout", "nice", "nohup", "stdbuf", "xargs", "find", "time", "chroot", "runcon",
+        "ed", "m4", "sed",
+    ];
+    name.strip_prefix('g')
+        .and_then(|rest| GNU_TOOLS.iter().find(|tool| **tool == rest))
+        .copied()
+        .unwrap_or(name)
+}
+
+/// How the analyzer treats a program named on a script's `#!` line.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Interpreter {
+    /// `env`: the next word on the line names the program it starts.
+    Env,
+    /// A language interpreter or an ordinary program. The code it runs is
+    /// the script file itself, which was checked as a program.
+    Direct,
+}
+
+/// Classify a `#!` interpreter by its typed and canonical names. A wrapper
+/// or dispatcher whose program comes from its arguments (`timeout`, `xargs`,
+/// `sudo`, a multi-call binary) is refused; language interpreters are not,
+/// because the code they run is the checked script.
+pub(super) fn interpreter(typed: &Path, canonical: &Path) -> Result<Interpreter, Refusal> {
+    let mut kind = Interpreter::Direct;
+    for path in [typed, canonical] {
+        let lower = basename(path)?.to_ascii_lowercase();
+        let name = gnu_name(&lower);
+        if name == "env" {
+            kind = Interpreter::Env;
+        } else if !language_interpreter(name)
+            && (Wrapper::named(name).is_some() || dispatcher_name(name))
+        {
+            return Err(Refusal::Dispatcher);
+        }
+    }
+    Ok(kind)
+}
+
+fn language_interpreter(name: &str) -> bool {
+    const FAMILIES: &[&str] = &[
+        "perl",
+        "ruby",
+        "node",
+        "lua",
+        "tclsh",
+        "wish",
+        "php",
+        "pypy",
+        "python",
+        "micropython",
+        "ipython",
+        "pwsh",
+        "ts-node",
+    ];
+    const NAMES: &[&str] = &[
+        "nu",
+        "jruby",
+        "truffleruby",
+        "guile",
+        "racket",
+        "sbcl",
+        "runghc",
+        "elixir",
+        "escript",
+        "kotlin",
+        "scala",
+        "groovy",
+        "dart",
+        "qjs",
+        "tsx",
+        "bun",
+        "deno",
+        "osascript",
+        "r",
+        "rscript",
+        "julia",
+        "irb",
+        "expect",
+        "sed",
+    ];
+    let unversioned = name.trim_end_matches(version_char);
+    shell(name)
+        || name.contains("awk")
+        || FAMILIES.iter().any(|family| name.starts_with(family))
+        || [name, unversioned].iter().any(|name| NAMES.contains(name))
 }
 
 fn basename(path: &Path) -> Result<&str, Refusal> {
@@ -224,6 +321,13 @@ fn shell(name: &str) -> bool {
         })
 }
 
+/// Programs refused by exact name (or with a trailing version removed). This
+/// is a list of known runners rather than an allowlist of reviewed programs
+/// on purpose: Ufuk accepted build tools, package managers and similar
+/// programs that run project code under the card's warning ("an allowed
+/// program can still start any child process with host access"), so the
+/// "Always" offer stays open to them. Names here are the ones that exist to
+/// run another program or code chosen by their arguments or files.
 const FIXED: &[&str] = &[
     "docker",
     "podman",
@@ -339,6 +443,81 @@ const FIXED: &[&str] = &[
     "entr",
     "watchexec",
     "perf",
+    // moreutils and daemontools, which run their argument command.
+    "ifne",
+    "chronic",
+    "lckdo",
+    "vipe",
+    "mispipe",
+    "envdir",
+    "softlimit",
+    "setuidgid",
+    "setlock",
+    // Privilege tools and shells under other names.
+    "run0",
+    "sudo-rs",
+    "powershell",
+    "nushell",
+    // Agents, session launchers and process wrappers that run a command.
+    "ssh-agent",
+    "dbus-launch",
+    "catchsegv",
+    "cgexec",
+    "systemd-inhibit",
+    "systemd-nspawn",
+    "machinectl",
+    "eatmydata",
+    "trickle",
+    "schedtool",
+    "prime-run",
+    "gamemoderun",
+    "vglrun",
+    "daemonize",
+    // Schedulers: `systemctl --user` can link and start an agent-written
+    // unit, and `at` and `batch` run their input later.
+    "systemctl",
+    "at",
+    "batch",
+    // Compiler wrappers, which run the compiler named in their arguments.
+    "ccache",
+    "sccache",
+    "distcc",
+    "libtool",
+    // HPC launchers.
+    "mpirun",
+    "mpiexec",
+    "srun",
+    // Emulators and recorders, which run any program file given to them.
+    "box64",
+    "wine",
+    "rr",
+    // Desktop launchers, which run a `.desktop` file's `Exec=` line.
+    "xdg-open",
+    "gio",
+    "gtk-launch",
+    // find and xargs replacements.
+    "bfs",
+    "xe",
+    "rargs",
+    // Environment runners and secret injectors that run their arguments.
+    "pipenv",
+    "pdm",
+    "hatch",
+    "tox",
+    "nox",
+    "mamba",
+    "micromamba",
+    "devbox",
+    "guix",
+    "flox",
+    "bundle",
+    "rake",
+    "aws-vault",
+    "sops",
+    "chamber",
+    "infisical",
+    "envchain",
+    "summon",
 ];
 
 struct Operands<'a> {
@@ -390,14 +569,11 @@ impl<'a> Operands<'a> {
 
 fn assignment(text: &str) -> Result<(), Refusal> {
     let (name, _) = text.split_once('=').ok_or(Refusal::WrapperAssignment)?;
-    // Names the per-call `env` map refuses (`is_blocked_request_env_key`),
-    // plus the loader and locale names refused below.
-    if !assignment_name(name)
-        || super::is_loader_key(name)
-        || crate::bash_env::is_blocked_request_env_key(name)
-        || name == "LANG"
-        || name.starts_with("LC_")
-    {
+    // A list launch runs with no card, so only names known to be inert may
+    // be set: a denylist keeps missing runtime names that load code from a
+    // path the agent picks (`PYTHONPYCACHEPREFIX`, `GEM_PATH`, `JAVA_HOME`).
+    // Any other name means the person approves the command on the card.
+    if !assignment_name(name) || !aft_base::bash_env::is_inert_shell_env_name(name, true) {
         return Err(Refusal::WrapperAssignment);
     }
     Ok(())
@@ -500,11 +676,14 @@ fn time(words: &mut Operands<'_>) -> Result<(), Refusal> {
     while words.option().is_some() {
         match words.take()? {
             "--" => break,
-            "-p" | "-l" | "-v" | "-a" | "--portability" | "--verbose" | "--append" => {}
-            "-o" | "-f" | "--output" | "--format" => {
+            "-p" | "-l" | "-v" | "--portability" | "--verbose" => {}
+            "-f" | "--format" => {
                 words.take()?;
             }
-            opt if opt.starts_with("--output=") || opt.starts_with("--format=") => {}
+            opt if opt.starts_with("--format=") => {}
+            // `-o FILE` and `--output` write the report to any file the user
+            // can write, outside the sandbox, and GNU `-f` chooses its text;
+            // `-a` and `--append` only make sense with them. Refuse them all.
             _ => return Err(Refusal::WrapperGrammar),
         }
     }
@@ -553,8 +732,9 @@ fn flock(words: &mut Operands<'_>) -> Result<bool, Refusal> {
     if words.rest.is_empty() && digits(lock) {
         return Ok(false);
     }
-    nonempty(lock)?;
-    Ok(true)
+    // With a command, the lock is a file path, and flock creates that file
+    // when it is missing: anywhere the user can write, outside the sandbox.
+    Err(Refusal::WrapperGrammar)
 }
 
 fn flock_command(word: &str) -> bool {

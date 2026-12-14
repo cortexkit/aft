@@ -40,6 +40,24 @@ fn grant_revoke_gate_ignores_a_drain_after_the_call_deadline() {
     );
 }
 
+#[test]
+fn grant_revoke_gate_withholds_programs_after_a_stale_probe() {
+    let gate = Arc::new(Gate::default());
+    let _running = gate.begin().unwrap();
+    let _session = gate.session();
+    gate.drained();
+    assert!(gate.programs_ready());
+    // A half-open connection still reports itself connected, but its probes
+    // stop succeeding.
+    gate.age_probe_for_test(REVOKE_PROBE_FRESHNESS + Duration::from_secs(1));
+    assert!(
+        !gate.programs_ready(),
+        "a stale probe does not prove the reader live"
+    );
+    gate.probed();
+    assert!(gate.programs_ready());
+}
+
 #[derive(Default)]
 struct FakeBus {
     polled: Notify,
