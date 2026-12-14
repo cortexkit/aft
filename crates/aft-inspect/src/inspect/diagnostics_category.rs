@@ -2458,7 +2458,7 @@ mod payload_count_tests {
                 (
                     key.clone(),
                     broken,
-                    Some(crate::lsp::manager::CHECKER_CRASHED_REASON),
+                    Some(crate::lsp::manager::checker_crash_restart::CHECKER_CRASHED_REASON),
                 ),
                 (key, stale, None),
             ],
@@ -2472,7 +2472,7 @@ mod payload_count_tests {
         assert_eq!(gaps[0]["file"], "broken.py", "{report:#}");
         assert_eq!(
             gaps[0]["cause"]["reason"],
-            crate::lsp::manager::CHECKER_CRASHED_REASON,
+            crate::lsp::manager::checker_crash_restart::CHECKER_CRASHED_REASON,
             "{report:#}"
         );
         assert_eq!(report["complete"], false, "{report:#}");

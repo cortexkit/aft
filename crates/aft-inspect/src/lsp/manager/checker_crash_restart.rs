@@ -99,11 +99,13 @@ impl LspManager {
     /// Replace the server `key` with a new process after its checker crashed
     /// on `file` (the stored report for the file is a failed check), at most
     /// once per file content and once per server per [`RESTART_WINDOW`].
-    /// The replacement is admitted before this returns, so other requests see
-    /// a server that is starting. Requests still waiting on the old process
-    /// end at once; [`Self::pull_on_restarted_instance`] reports them as
-    /// waiting for the new server. Returns whether a replacement is starting
-    /// or running.
+    /// The replacement is admitted before this returns when a language-server
+    /// slot is free, so other requests see a server that is starting. When
+    /// every slot is taken, the old process holds its slot until it has shut
+    /// down; [`start_replacement_unlocked`] then waits for that slot and starts
+    /// the replacement. Requests still waiting on the old process end at once;
+    /// [`Self::pull_on_restarted_instance`] reports them as waiting for the new
+    /// server. Returns whether the old server was replaced.
     pub(crate) fn restart_after_checker_crash(
         &mut self,
         key: &ServerKey,
@@ -140,8 +142,36 @@ impl LspManager {
         self.checker_crash_restarts
             .retired_instances
             .insert(instance);
-        self.ensure_server_for_file_detailed(&file, config);
-        self.starting.contains_key(key) || self.clients.contains_key(key)
+        // A full slot budget is waited for by `start_replacement_unlocked`.
+        let _ = self.start_replacement(key, &file, config);
+        true
+    }
+
+    /// Admit and launch a start of `key` for `file`, unless it is already
+    /// starting or running.
+    fn start_replacement(
+        &mut self,
+        key: &ServerKey,
+        file: &Path,
+        config: &Config,
+    ) -> ReplacementStart {
+        let Some(definition) = servers_for_file(file, config)
+            .into_iter()
+            .find(|definition| {
+                server_key_for_definition(definition, file, config).as_ref() == Some(key)
+            })
+        else {
+            return ReplacementStart::Failed;
+        };
+        // Ask to wait for a retiring slot: the replaced process is one.
+        match self.admit_file_server_start(&definition, key, file, config, true, None) {
+            FileServerStart::Retiring { releases, .. } => ReplacementStart::WaitForSlot(releases),
+            FileServerStart::Failed(_) => ReplacementStart::Failed,
+            start => {
+                self.launch_file_server_start(key, start);
+                ReplacementStart::Started
+            }
+        }
     }
 
     /// The outcome of a pull that was sent to a server instance a crash
@@ -179,16 +209,45 @@ impl LspManager {
     }
 }
 
-/// Wait, without holding the manager lock, until a start of `key` in progress
-/// finishes or `deadline` passes. Returns whether `key` is running then.
-pub(crate) fn wait_for_server_start<G>(
+/// The result of asking for the replacement of a restarted server.
+enum ReplacementStart {
+    /// The replacement is starting or running.
+    Started,
+    /// Every language-server slot is taken, including the one the replaced
+    /// process holds until it has shut down; wait for one to be released.
+    WaitForSlot(capacity::RetiringCapacity),
+    /// The server cannot be started (its start failed before, or the project
+    /// closed); the caller reports the file as unanswered.
+    Failed,
+}
+
+/// Make sure the server `key` that a crash restart replaced is running again,
+/// without holding the manager lock while waiting: start it if no start is in
+/// progress, wait for a language-server slot when all are taken, then wait
+/// for the start to finish. Gives up at `deadline`. Returns whether `key` is
+/// running.
+pub(crate) fn start_replacement_unlocked<G>(
     lock: impl Fn() -> G,
     key: &ServerKey,
+    file: &Path,
+    config: &Config,
     deadline: Instant,
 ) -> bool
 where
     G: std::ops::DerefMut<Target = LspManager>,
 {
+    loop {
+        let start = lock().start_replacement(key, file, config);
+        match start {
+            ReplacementStart::Started => break,
+            ReplacementStart::Failed => return false,
+            ReplacementStart::WaitForSlot(releases) => {
+                if !releases.wait_for_release(deadline) || Instant::now() >= deadline {
+                    return false;
+                }
+            }
+        }
+    }
     let signal = lock()
         .starting
         .get(key)

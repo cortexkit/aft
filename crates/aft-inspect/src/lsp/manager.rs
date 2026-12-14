@@ -95,10 +95,7 @@ impl Drop for BackgroundDocumentPullPause {
 }
 
 mod background_document_pulls;
-mod checker_crash_restart;
-#[cfg(test)]
-pub(crate) use checker_crash_restart::CHECKER_CRASHED_REASON;
-pub(crate) use checker_crash_restart::{wait_for_server_start, RESTARTED_WHILE_PULLING_REASON};
+pub(crate) mod checker_crash_restart;
 mod composition;
 #[path = "manager/document_change.rs"]
 mod document_change;
