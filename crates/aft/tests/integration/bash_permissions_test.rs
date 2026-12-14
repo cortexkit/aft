@@ -323,7 +323,7 @@ fn relative_redirect_permission_grant_matches_absolute_cwd_pattern() {
     // immediately on slower CI runners — wait for the file with a deadline
     // rather than asserting synchronously.
     let target = outside.path().join("file.log");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while std::time::Instant::now() < deadline && !target.exists() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }

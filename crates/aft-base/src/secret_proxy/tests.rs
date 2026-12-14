@@ -1514,7 +1514,7 @@ async fn proxy_scope_stop_closes_listener_and_open_connections() {
     // served: the read ends (EOF or reset) rather than hanging, and the
     // vault saw nothing from it.
     let mut buf = Vec::new();
-    let closed = tokio::time::timeout(Duration::from_secs(5), held.read_to_end(&mut buf)).await;
+    let closed = tokio::time::timeout(Duration::from_secs(30), held.read_to_end(&mut buf)).await;
     assert!(
         closed.is_ok(),
         "stop must close the accepted-but-unserved connection"

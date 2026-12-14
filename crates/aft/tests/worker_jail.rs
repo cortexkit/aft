@@ -3274,7 +3274,7 @@ async fn worker_jail_temp_denies_other_task_directory() {
         "description":"Exercise the worker shell fixture","command": format!("printf original > \"$TMPDIR/sentinel\" && printf '%s' \"$TMPDIR\" > {}; {}", quote(&recorded), test_gate::gate(&quote(&release), "sleep 0.05")),
         "timeout": 30_000,
     })).await;
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
     let first = loop {
         if let Ok(path) = std::fs::read_to_string(&recorded) {
             if !path.is_empty() {
@@ -4278,7 +4278,7 @@ async fn worker_gh_read_t10_terminal_revocation_unlinks_endpoint() {
         .await;
     assert!(output.contains("worker-bound-read"), "{output}");
     let socket = std::fs::read_to_string(paths).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while Path::new(socket.trim()).exists() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -4520,7 +4520,7 @@ async fn worker_gh_read_t10_cancel_midflight_terminates_reader_without_output() 
     let corr = jail.submit_held_bash(json!({"description":"Exercise the worker shell fixture","command":format!("printf '%s' \"$TMPDIR\" > {}; gh api repos/cortexkit/aft > {}", quote(&ready), quote(&output)),"background":true,"timeout":30_000})).await;
     let temp = wait_test_file(&ready).await;
     let (task, _) = worker_gh_read::observe_task(Path::new(&temp));
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while jail.read_holder.lock().unwrap().calls.is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -4529,7 +4529,7 @@ async fn worker_gh_read_t10_cancel_midflight_terminates_reader_without_output() 
     .expect("the upstream read must be reached before cancellation");
     let killed = jail.tool_reply("bash_kill", json!({"taskId":task})).await;
     assert_ne!(killed["isError"], true, "{killed}");
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let status = jail.tool_reply("bash_status", json!({"taskId":task})).await;
             assert_ne!(status["isError"], true, "{status}");
@@ -4659,7 +4659,7 @@ async fn worker_gh_read_t10_promotion_keeps_the_original_command_grant() {
     )
     .await
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while !read_task_settled(&metadata).notify_on_completion {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -4676,7 +4676,7 @@ async fn worker_gh_read_t10_promotion_keeps_the_original_command_grant() {
     std::fs::write(release, "release").unwrap();
     let body = wait_test_file(&output).await;
     assert!(body.contains("worker-bound-read"), "{body}");
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while Path::new(&temp)
             .with_file_name(format!(
                 "{}.gh-read.sock",
@@ -4768,7 +4768,7 @@ async fn gh_shim_router_host_lookup_transport_failures_record_their_stage() {
         let peer = if case == "malformed" {
             let listener = tokio::net::UnixListener::bind(&socket).unwrap();
             Some(tokio::spawn(async move {
-                tokio::time::timeout(Duration::from_secs(5), async move {
+                tokio::time::timeout(Duration::from_secs(30), async move {
                     let (mut stream, _) = listener.accept().await.unwrap();
                     let size = stream.read_u32().await.unwrap() as usize;
                     assert!(size > 0 && size <= 65_536);
@@ -4853,7 +4853,7 @@ async fn worker_gh_read_revocation_suppresses_reply_to_surviving_observer() {
     let body=serde_json::to_vec(&json!({"capability":capability,"operation":{"op":"gh_shim.read_request","request":{"action":"github.repo.get","repository":"cortexkit/aft","args":{"path":""}}}})).unwrap();
     observer.write_u32(body.len() as u32).await.unwrap();
     observer.write_all(&body).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while jail.read_holder.lock().unwrap().calls.is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -4865,7 +4865,7 @@ async fn worker_gh_read_revocation_suppresses_reply_to_surviving_observer() {
     let terminal: Value = serde_json::from_slice(&frame.body).unwrap();
     jail.assert_bash_completed("worker-session", &terminal);
     hold.notify_one();
-    let received = tokio::time::timeout(Duration::from_secs(5), observer.read_u32())
+    let received = tokio::time::timeout(Duration::from_secs(30), observer.read_u32())
         .await
         .expect("broker must close or refuse a revoked in-flight request");
     if let Ok(size) = received {

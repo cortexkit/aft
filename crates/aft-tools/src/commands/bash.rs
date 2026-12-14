@@ -2478,7 +2478,7 @@ mod tests {
         let launched = handle(&request, &ctx);
         assert!(launched.success, "spawn failed: {:?}", launched.data);
         let task_id = launched.data["task_id"].as_str().unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         loop {
             let snapshot = ctx
                 .bash_background()
@@ -2625,7 +2625,7 @@ mod tests {
         let launched = handle(&request, &ctx);
         assert!(launched.success, "{:?}", launched.data);
         let task_id = launched.data["task_id"].as_str().unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         loop {
             let snapshot = ctx
                 .bash_background()

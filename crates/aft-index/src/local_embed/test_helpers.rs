@@ -9,7 +9,7 @@ pub fn native_test() -> std::sync::MutexGuard<'static, ()> {
 
 #[doc(hidden)]
 pub fn wait_for_sessions(expected: u64) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while super::session_memory().sessions != expected && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }

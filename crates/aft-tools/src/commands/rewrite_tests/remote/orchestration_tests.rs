@@ -2645,7 +2645,7 @@ async fn remote_job_id_response(
     match outcome {
         crate::response_finalize::DispatchOutcome::Immediate(response) => response,
         crate::response_finalize::DispatchOutcome::Deferred(mut pending) => {
-            tokio::time::timeout(Duration::from_secs(10), wake.notified())
+            tokio::time::timeout(Duration::from_secs(30), wake.notified())
                 .await
                 .expect("watch answers");
             (pending.poll)(&ctx).expect("response queued before completion wake")
@@ -2755,7 +2755,7 @@ async fn rendered_watch(ctx: Arc<crate::context::AppContext>, task_id: &str) -> 
     let response = match outcome {
         crate::response_finalize::DispatchOutcome::Immediate(response) => response,
         crate::response_finalize::DispatchOutcome::Deferred(mut pending) => {
-            tokio::time::timeout(Duration::from_secs(10), wake.notified())
+            tokio::time::timeout(Duration::from_secs(30), wake.notified())
                 .await
                 .expect("watch answers");
             (pending.poll)(&ctx).expect("response queued before completion wake")

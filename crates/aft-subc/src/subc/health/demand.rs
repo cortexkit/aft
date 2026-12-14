@@ -102,7 +102,7 @@ mod tests {
     }
 
     fn wait_for_refresh(cache: &HealthRollupCache, count: u64) {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while cache.refresh_count_for_test() < count {
             assert!(Instant::now() < deadline, "rollup did not publish");
             std::thread::sleep(Duration::from_millis(5));

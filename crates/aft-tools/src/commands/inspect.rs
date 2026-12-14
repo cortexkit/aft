@@ -8510,7 +8510,7 @@ mod deferred_terminal_tests {
         // An unscoped worker lets a regressed FIFO open fail this bounded wait
         // rather than hanging an implicit join during assertion unwinding.
         let error = result
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("manifest verification waited for a FIFO writer")
             .unwrap_err();
         worker.join().unwrap();

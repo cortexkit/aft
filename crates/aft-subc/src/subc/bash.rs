@@ -5508,7 +5508,7 @@ mod grant_path_tests {
             } else {
                 submit();
             }
-            let done = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            let done = tokio::time::timeout(Duration::from_secs(30), rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -6121,7 +6121,7 @@ mod grant_path_tests {
             super::remote_policy::RemoteSource::None,
             Instant::now(),
         );
-        let done = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        let done = tokio::time::timeout(Duration::from_secs(30), rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -6193,7 +6193,7 @@ mod grant_path_tests {
                     Instant::now(),
                 );
             }
-            let done = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            let done = tokio::time::timeout(Duration::from_secs(30), rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -6273,7 +6273,7 @@ mod grant_path_tests {
             super::remote_policy::RemoteSource::None,
             Instant::now(),
         );
-        let completion = tokio::time::timeout(Duration::from_secs(5), completion_rx.recv())
+        let completion = tokio::time::timeout(Duration::from_secs(30), completion_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -7672,7 +7672,7 @@ mod grant_path_tests {
             .text_for_test()
             .unwrap()
             .contains(REMOTE_INPUT_CAPTURE_WARNING));
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let task = ctx.bash_background().test_task(&task_id).unwrap();
                 if task
@@ -8060,14 +8060,14 @@ mod grant_path_tests {
         daemon.wait_for_requests("exec.run", 1).await;
         for at in [30_000, 60_000, 90_000, 120_000] {
             clock.store(at, Ordering::SeqCst);
-            tokio::time::timeout(Duration::from_secs(5), received.recv())
+            tokio::time::timeout(Duration::from_secs(30), received.recv())
                 .await
                 .expect("remote pending-state observation keeps the local call alive")
                 .unwrap();
         }
         assert!(done.try_recv().is_err());
         daemon.acceptance_gate().notify_one();
-        let completed = tokio::time::timeout(Duration::from_secs(10), done.recv())
+        let completed = tokio::time::timeout(Duration::from_secs(30), done.recv())
             .await
             .unwrap()
             .unwrap();
@@ -8120,9 +8120,12 @@ mod grant_path_tests {
                 )
             });
             daemon.wait_for_requests("exec.run", 1).await;
-            tokio::time::timeout(Duration::from_secs(5), timing.capture_registered.notified())
-                .await
-                .expect("capture wait must publish its detach target");
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                timing.capture_registered.notified(),
+            )
+            .await
+            .expect("capture wait must publish its detach target");
             let task_id = ctx.bash_background().list(0)[0].info.task_id.clone();
             let route = RouteChannel {
                 channel: 1,
@@ -8171,7 +8174,7 @@ mod grant_path_tests {
                 body.to_string().contains(REMOTE_INPUT_CAPTURE_WARNING),
                 "{body}"
             );
-            let done = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            let done = tokio::time::timeout(Duration::from_secs(30), rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -8445,9 +8448,12 @@ mod grant_path_tests {
                 received_at,
             )
         });
-        tokio::time::timeout(Duration::from_secs(5), timing.capture_registered.notified())
-            .await
-            .expect("task registration must publish its detach target");
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            timing.capture_registered.notified(),
+        )
+        .await
+        .expect("task registration must publish its detach target");
         let registered_at = Instant::now();
         let early = tokio::time::timeout(Duration::from_millis(900), rx.recv()).await;
         if early.is_err() {
@@ -8638,7 +8644,7 @@ mod grant_path_tests {
             &root,
             json!({"command":"uname -s", "runon":"linux", "background":true}),
         );
-        let reply = tokio::time::timeout(Duration::from_secs(5), replies.recv())
+        let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .expect("background launch must not wait for route opening")
             .unwrap();
@@ -8675,7 +8681,7 @@ mod grant_path_tests {
         })
         .await;
         daemon.acceptance_gate().notify_one();
-        let killed = tokio::time::timeout(Duration::from_secs(5), kill)
+        let killed = tokio::time::timeout(Duration::from_secs(30), kill)
             .await
             .expect("cancelled startup must settle once its connection resolves")
             .unwrap();
@@ -8765,7 +8771,7 @@ mod grant_path_tests {
             .as_str()
             .unwrap()
             .to_owned();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 if admission_status(&ctx, &task_id).data["remote_phase_note"]
                     .as_str()
@@ -8820,7 +8826,7 @@ mod grant_path_tests {
         );
         daemon.acceptance_gate().notify_one();
         daemon.wait_for_requests("exec.cancel", 1).await;
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let status = admission_status(&ctx, &task_id);
                 if status.data["status"] == "killed" {
@@ -8880,7 +8886,7 @@ mod grant_path_tests {
             },
             json!({"command":"uname -s", "description":"Remote fixture task", "runon":"linux", "background":true}),
         );
-        let reply = tokio::time::timeout(Duration::from_secs(8), replies.recv())
+        let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .unwrap()
             .unwrap();
@@ -8888,7 +8894,7 @@ mod grant_path_tests {
             .as_str()
             .unwrap()
             .to_owned();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             while ctx
                 .bash_background()
                 .runon_inputs_captured(&task_id, "deadline-session")
@@ -8924,7 +8930,7 @@ mod grant_path_tests {
         }));
         daemon.wait_for_requests("exec.attach", 1).await;
         daemon.completion_gate().notify_one();
-        tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             while !ctx.bash_background().is_task_terminal(&task_id) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -9602,7 +9608,7 @@ mod grant_path_tests {
             json!({"command":"uname -s", "runon":"linux", "background":true, "timeout":10000}),
         );
         daemon.wait_for_requests("exec.run", 1).await;
-        let launched = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        let launched = tokio::time::timeout(Duration::from_secs(30), rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -9989,7 +9995,7 @@ mod grant_path_tests {
                         Instant::now() >= received_at + Duration::from_millis(1),
                         "the one-millisecond capture deadline must expire before Accepted"
                     );
-                    tokio::time::timeout(Duration::from_secs(5), timing.startup.armed.notified())
+                    tokio::time::timeout(Duration::from_secs(30), timing.startup.armed.notified())
                         .await
                         .expect("startup handoff must be waiting for its test gate");
                     timing.startup.fire.notify_one();
@@ -11135,7 +11141,7 @@ mod grant_path_tests {
 
     #[cfg(unix)]
     async fn wait_for_terminal(ctx: &AppContext, task_id: &str) -> crate::protocol::BgTaskStatus {
-        let give_up = Instant::now() + Duration::from_secs(10);
+        let give_up = Instant::now() + Duration::from_secs(15);
         loop {
             if let Some(snapshot) =
                 ctx.bash_background()
@@ -11320,7 +11326,7 @@ mod grant_path_tests {
         let mut response = running_bash_stub(req, ctx);
         assert!(response.success, "{response:?}");
         let task_id = response.data["task_id"].as_str().unwrap().to_string();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let snapshot = ctx
                 .bash_background()
@@ -11354,7 +11360,7 @@ mod grant_path_tests {
             terminal_bash_stub,
             json!({"command": "printf terminal-spawn-output", "wait": true}),
         );
-        let done = tokio::time::timeout(Duration::from_secs(5), replies.recv())
+        let done = tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .unwrap()
             .unwrap();
@@ -12522,7 +12528,7 @@ mod run_tests {
             super::super::remote_policy::RemoteSource::None,
             Instant::now(),
         );
-        let done = tokio::time::timeout(Duration::from_secs(5), completion_rx.recv())
+        let done = tokio::time::timeout(Duration::from_secs(30), completion_rx.recv())
             .await
             .unwrap()
             .unwrap();

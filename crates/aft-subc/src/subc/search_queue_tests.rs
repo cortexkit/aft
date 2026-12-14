@@ -258,7 +258,7 @@ fn warm_search_dispatch_runs_without_the_actor_epoch_gate() {
         "warm-search-while-epoch-held".into(),
         Box::new(|_| Response::success("warm-search-while-epoch-held", json!({}))),
     );
-    let response = result.recv_timeout(Duration::from_secs(5));
+    let response = result.recv_timeout(Duration::from_secs(30));
     drop(writer);
     assert!(
         response

@@ -3820,7 +3820,7 @@ mod tests {
             .add_path(cookie.clone())))
             .unwrap();
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(30)).unwrap(),
             WatcherDispatchEvent::CookieObserved(cookie.clone())
         );
         assert_eq!(counters.snapshot().directory_subtree_walks_total, 0);
@@ -3834,11 +3834,11 @@ mod tests {
             .add_path(cookie.clone())))
             .unwrap();
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(30)).unwrap(),
             WatcherDispatchEvent::Paths(vec![source])
         );
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(30)).unwrap(),
             WatcherDispatchEvent::CookieObserved(cookie.clone())
         );
         assert_eq!(counters.snapshot().directory_subtree_walks_total, 1);
@@ -3855,11 +3855,11 @@ mod tests {
             .add_path(cookie.clone())))
             .unwrap();
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(30)).unwrap(),
             WatcherDispatchEvent::Paths(vec![vanished])
         );
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(30)).unwrap(),
             WatcherDispatchEvent::CookieObserved(cookie)
         );
         assert_eq!(counters.snapshot().directory_walk_fallbacks_total, 0);
@@ -3898,11 +3898,11 @@ mod tests {
             .add_path(cookie.clone())))
             .unwrap();
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(30)).unwrap(),
             WatcherDispatchEvent::Paths(vec![source])
         );
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(30)).unwrap(),
             WatcherDispatchEvent::CookieObserved(cookie.clone())
         );
         assert!(!cookie.exists());

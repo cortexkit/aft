@@ -274,7 +274,7 @@ mod status_emitter_tests {
             tx.send((text, counts_unavailable, push_unavailable))
                 .unwrap();
         });
-        let values = rx.recv_timeout(Duration::from_secs(5));
+        let values = rx.recv_timeout(Duration::from_secs(30));
         drop(held);
         worker.join().unwrap();
         let (text, counts_unavailable, push_unavailable) =

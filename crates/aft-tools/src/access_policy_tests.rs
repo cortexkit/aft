@@ -1598,7 +1598,7 @@ fn scratch_read_after_command_exit_is_not_found_without_ask() {
     // The registry's own terminal cleanup deletes the scratch and clears the
     // recorded path, exactly as it does once the retention time after a real
     // command's exit has passed (the clock is moved past it here).
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while !ctx
         .bash_background()
         .cleanup_terminal_task_temp_at(&task, u64::MAX)

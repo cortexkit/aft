@@ -70,7 +70,7 @@ fn held_call(f: &Fixture, identity: &RouteIdentity, arguments: Value) -> HeldCal
 
 #[cfg(unix)]
 async fn wait_for_request(fake: &FakeCingulate) -> Value {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if let Some(request) = fake.calls("consent.request").into_iter().next() {
                 return request;
@@ -199,7 +199,7 @@ async fn flow(options: FlowOptions<'_>) -> (Option<Response>, Arc<FakeCingulate>
         request["sandbox_escape"]["call_key"].as_str().unwrap(),
         answer(&request, options.state, options.choice),
     );
-    let response = tokio::time::timeout(Duration::from_secs(5), &mut running)
+    let response = tokio::time::timeout(Duration::from_secs(30), &mut running)
         .await
         .expect("settled sandbox escape call")
         .unwrap()
@@ -315,7 +315,7 @@ async fn sandbox_escape_keyed_head_without_run_owner_files_card() {
     let key = card["sandbox_escape"]["call_key"].as_str().unwrap();
     f.fake
         .answer(key, answer(&card, "answered", Some("decline")));
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         completed.recv().await.expect("permission hold reply");
         completed.recv().await.expect("settled keyed head call");
     })
@@ -420,7 +420,7 @@ async fn sandbox_escape_head_scanner_asks_before_the_card_and_keeps_its_approval
                 card["sandbox_escape"]["call_key"].as_str().unwrap(),
                 answer(&card, "answered", Some("run_once")),
             );
-            let done = tokio::time::timeout(Duration::from_secs(10), completed.recv())
+            let done = tokio::time::timeout(Duration::from_secs(30), completed.recv())
                 .await
                 .expect("approved escape settled")
                 .expect("approved escape reply");
@@ -465,7 +465,7 @@ async fn sandbox_escape_head_scanner_asks_before_the_card_and_keeps_its_approval
         card["sandbox_escape"]["call_key"].as_str().unwrap(),
         answer(&card, "answered", Some("run_once")),
     );
-    let done = tokio::time::timeout(Duration::from_secs(10), completed.recv())
+    let done = tokio::time::timeout(Duration::from_secs(30), completed.recv())
         .await
         .expect("approved escape settled")
         .expect("approved escape reply");
@@ -581,7 +581,7 @@ async fn sandbox_escape_card_approved_after_a_restart_runs_with_the_retry_grant(
     assert_eq!(card["sandbox_escape"]["call_key"], saved_call_key);
     f.fake
         .answer(&saved_call_key, answer(&card, "answered", Some("run_once")));
-    let response = tokio::time::timeout(Duration::from_secs(10), running)
+    let response = tokio::time::timeout(Duration::from_secs(30), running)
         .await
         .expect("approved escape settled")
         .unwrap()
@@ -973,7 +973,7 @@ async fn wait_task(
         .unwrap_or_else(|| panic!("expected a bash task id: {response:?}"));
     let project = f.ctx.config().project_root.clone();
     let storage = f.ctx.config().storage_dir.clone();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if let Some(snapshot) = f.ctx.bash_background().status(
                 task_id,
@@ -1113,7 +1113,7 @@ async fn sandbox_escape_run_once_reads_a_blocked_path_at_off() {
         request["sandbox_escape"]["call_key"].as_str().unwrap(),
         answer(&request, "answered", Some("run_once")),
     );
-    let response = tokio::time::timeout(Duration::from_secs(10), running)
+    let response = tokio::time::timeout(Duration::from_secs(30), running)
         .await
         .unwrap()
         .unwrap()

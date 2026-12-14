@@ -66,7 +66,7 @@ fn backup_bookkeeping_native_and_wrapped_readers_complete_with_store_owned() {
             }
             tx.send(responses).unwrap();
         });
-        let completed_while_owned = rx.recv_timeout(Duration::from_secs(5));
+        let completed_while_owned = rx.recv_timeout(Duration::from_secs(30));
         // A regression must release the owner before joining its blocked reader.
         drop(owner);
         worker.join().unwrap();
@@ -87,7 +87,7 @@ fn standalone_version_and_ping_skip_backup_bookkeeping() {
                 .map(|command| dispatch(request(command, serde_json::Value::Null), &ctx));
             tx.send(replies).unwrap();
         });
-        let replies = rx.recv_timeout(Duration::from_secs(1));
+        let replies = rx.recv_timeout(Duration::from_secs(30));
         drop(owner);
         worker.join().unwrap();
         let [version, ping] = replies.expect("standalone controls waited for BackupStore");

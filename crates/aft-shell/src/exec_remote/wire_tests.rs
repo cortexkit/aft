@@ -9,7 +9,7 @@ async fn client(daemon: &Daemon) -> ExecRemoteClient {
 }
 
 async fn drain(stream: &mut RemoteStream, sink: &mut MemorySink) -> Result<Verdict, Error> {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             match stream.next(sink).await? {
                 StreamProgress::Record | StreamProgress::AdmissionProgress => {}

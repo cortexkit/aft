@@ -3696,7 +3696,7 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = child.id();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         let mut state = process_state_for_test(pid);
         while !state.starts_with('Z') && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));

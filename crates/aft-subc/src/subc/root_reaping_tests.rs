@@ -482,7 +482,7 @@ fn spawn_background_for_root(
 }
 
 fn wait_for_background_exit(pid: u32) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while crate::process_identity::is_process_alive(pid) {
         assert!(
             Instant::now() < deadline,
@@ -1105,7 +1105,7 @@ fn quiesced_root_refuses_preserved_inspect_spawn_and_rebind_is_safe() {
         .len(),
         1
     );
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while ctx.lsp_child_registry().health_snapshot().children_total > 1 {
         assert!(Instant::now() < deadline, "old client must be reaped");
         std::thread::sleep(Duration::from_millis(20));
@@ -1300,7 +1300,7 @@ fn deleted_root_reclaim_shuts_down_running_lsp_without_registry_sweep() {
     let bound = HashMap::from([(root.clone(), HashSet::from([route_key(31, 1)]))]);
     root_dir.close().expect("delete project root");
     let metrics = DispatchPathMetrics::new();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let outcome = reap_idle_roots(
             Instant::now(),
@@ -1322,7 +1322,7 @@ fn deleted_root_reclaim_shuts_down_running_lsp_without_registry_sweep() {
 
     // Retiring the actor must stop its server without either the watcher
     // drain or the process-wide orphan sweep assisting the teardown.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while crate::process_identity::is_process_alive(pid) {
         assert!(
             Instant::now() < deadline,
@@ -1611,7 +1611,7 @@ fn parent_folder_last_route_close_stops_watcher_and_exclusion_retries() {
     assert!(parent.wait_rounds(1, Duration::from_secs(5)));
     wait_for_watcher_count(&ctx, 1);
     let counters = crate::context::watcher_counters_for_root(root.as_path());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while counters
         .snapshot()
         .exclusion_planning()

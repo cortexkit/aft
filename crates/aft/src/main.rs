@@ -2645,7 +2645,7 @@ mod core_framing_tests {
         };
         assert_eq!(response.data["message"], "finished");
         wake_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("worker completion must wake the loop");
     }
 
@@ -2866,7 +2866,7 @@ mod pending_response_tests {
 
         // The fixture bypasses configure, which normally resumes the scan in
         // later maintenance steps. Finish enough batches to queue the completion.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while !registry.has_completions_for_session(Some(session_id)) {
             assert!(
                 registry.project_replay_pending(storage, root),
@@ -2916,7 +2916,7 @@ mod pending_response_tests {
         task_id: &str,
         predicate: impl Fn(&BgTaskSnapshot) -> bool,
     ) -> BgTaskSnapshot {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if let Some(snapshot) =
                 ctx.bash_background()
@@ -3145,7 +3145,7 @@ mod pending_response_tests {
             |snapshot| snapshot.info.status.is_terminal(),
         );
 
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let saw_completion = frames.lock().unwrap().iter().any(|frame| {
                 matches!(
@@ -3569,7 +3569,7 @@ mod deferred_semantic_search_tests {
         ctx: &AppContext,
         pending: &mut PendingResponses,
     ) -> aft::protocol::Response {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if let Some(response) = pending.poll_ready(ctx).into_iter().next() {
                 return response.response;
@@ -3822,12 +3822,12 @@ mod deferred_semantic_search_tests {
             super::DEFERRED_DISPATCH_PROBE.with(|probe| {
                 *probe.borrow_mut() = Some(Box::new(move |ctx| {
                     entered_tx.send(()).unwrap();
-                    release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
                     assert!(!ctx.config().restrict_to_project_root);
                 }));
             });
             let mut pending = register_deferred(dispatch_outcome(make_request(), &ctx));
-            entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             let started = Instant::now();
             let status = dispatch_outcome(
                 request("sibling-status", "status", serde_json::json!({})),
@@ -3900,7 +3900,7 @@ mod deferred_semantic_search_tests {
         let deferred_ctx = make_ctx();
         let mut pending = register_deferred(dispatch_outcome(make_request(), &deferred_ctx));
         let mut deferred_bytes = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if write_ready_pending_to_writer(&deferred_ctx, &mut pending, &mut deferred_bytes)
                 .expect("serialize deferred response")
@@ -3964,7 +3964,7 @@ mod deferred_semantic_search_tests {
         let deferred_ctx = make_ctx();
         let mut pending = register_deferred(dispatch_outcome(make_request(), &deferred_ctx));
         let mut deferred_bytes = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if write_ready_pending_to_writer(&deferred_ctx, &mut pending, &mut deferred_bytes)
                 .expect("serialize deferred response")

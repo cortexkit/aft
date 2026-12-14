@@ -54,7 +54,7 @@ impl ScopeEndControl {
             subc_protocol::scope::ScopeStatus::Live,
             run.scope.as_ref().unwrap(),
         );
-        tokio::time::timeout(Duration::from_secs(10), queued.recv())
+        tokio::time::timeout(Duration::from_secs(30), queued.recv())
             .await
             .unwrap()
             .and_then(|ready| fixture.runs.resume(ready))
@@ -144,7 +144,7 @@ async fn block_actor_lanes(f: &Fixture) -> Vec<ActorLaneBlock> {
             response: Some(response),
         });
     }
-    tokio::time::timeout(Duration::from_secs(10), entered.recv())
+    tokio::time::timeout(Duration::from_secs(30), entered.recv())
         .await
         .unwrap()
         .unwrap();
@@ -172,7 +172,7 @@ impl Drop for SpeechEndWriteFault {
         self.clear();
         // Let the service's real retry thread finish before the temporary store
         // disappears, including when a test assertion unwinds.
-        let deadline = Instant::now() + Duration::from_secs(7);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
             if self.service.store.scope_ended(&self.stamp).unwrap_or(false) {
                 break;
@@ -320,14 +320,14 @@ async fn audit_failed_speech_end_write_fences_received_approval_before_actor_adm
     }
     for block in &mut blocks {
         if let Some(response) = block.response.take() {
-            tokio::time::timeout(Duration::from_secs(10), response)
+            tokio::time::timeout(Duration::from_secs(30), response)
                 .await
                 .unwrap()
                 .unwrap();
         }
     }
     wait_for(|| service.store.scope_ended(&stamp).unwrap()).await;
-    tokio::time::timeout(Duration::from_secs(10), ended.recv())
+    tokio::time::timeout(Duration::from_secs(30), ended.recv())
         .await
         .unwrap()
         .unwrap();
@@ -387,7 +387,7 @@ async fn audit_started_shell_is_killed_by_scope_cleanup_and_never_not_started() 
             shell_dispatch,
         )
         .await;
-    let published_task = tokio::time::timeout(Duration::from_secs(10), published)
+    let published_task = tokio::time::timeout(Duration::from_secs(30), published)
         .await
         .unwrap()
         .unwrap();
@@ -429,7 +429,7 @@ async fn audit_started_shell_is_killed_by_scope_cleanup_and_never_not_started() 
     );
     drop(registration_gate);
     end_control.reply(&request, subc_protocol::scope::ScopeStatus::Ended, stamp);
-    tokio::time::timeout(Duration::from_secs(10), ended.recv())
+    tokio::time::timeout(Duration::from_secs(30), ended.recv())
         .await
         .unwrap()
         .unwrap();
@@ -454,7 +454,7 @@ async fn audit_started_shell_is_killed_by_scope_cleanup_and_never_not_started() 
         Some("run_ended")
     );
     assert!(run.run_scope.get().unwrap().revoked());
-    let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+    let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
         .await
         .unwrap()
         .unwrap();

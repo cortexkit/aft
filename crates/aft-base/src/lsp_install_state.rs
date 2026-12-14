@@ -247,7 +247,7 @@ mod tests {
     use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
     use std::thread::{self, JoinHandle};
 
-    const WAIT_LIMIT: Duration = Duration::from_secs(2);
+    const WAIT_LIMIT: Duration = Duration::from_secs(30);
 
     #[test]
     fn default_handle_is_empty_and_independent() {

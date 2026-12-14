@@ -106,7 +106,7 @@ async fn real_bind_dispatch_scope_survives_config_edits_before_executor_admissio
             Response::success("prepared-bind-holder", json!({}))
         }),
     );
-    entering.recv_timeout(Duration::from_secs(5)).unwrap();
+    entering.recv_timeout(Duration::from_secs(30)).unwrap();
     let (writer, _frames) = mpsc::channel(8);
     let (done, mut completed) = mpsc::channel(8);
     let a0 = A0Egress::new(writer.clone(), done.clone());

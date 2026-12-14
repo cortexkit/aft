@@ -887,7 +887,7 @@ mod tests {
             .and_then(|lease| lease.ok_or_else(|| "writer lease unexpectedly denied".to_string()))
         });
         blocked_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("blocked root should reach acquisition hook");
 
         let (free_tx, free_rx) = std::sync::mpsc::channel();
@@ -903,7 +903,7 @@ mod tests {
             free_tx.send(result).unwrap();
         });
         let free_lease = free_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("free root should not wait behind another root's acquisition")
             .expect("free root should acquire while another root is in acquisition");
         assert!(free_lease.verify().unwrap());

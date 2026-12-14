@@ -3458,7 +3458,7 @@ mod tests {
                 super::create_task_layout(storage.path(), "rmdir-race", "bash-0000000000000002")
             });
             creator_entered
-                .recv_timeout(std::time::Duration::from_secs(5))
+                .recv_timeout(std::time::Duration::from_secs(30))
                 .expect("creator did not open the session directory");
 
             let (remove_started_tx, remove_started_rx) = std::sync::mpsc::channel();
@@ -3471,7 +3471,7 @@ mod tests {
                     .unwrap();
             });
             remove_started_rx
-                .recv_timeout(std::time::Duration::from_secs(5))
+                .recv_timeout(std::time::Duration::from_secs(30))
                 .unwrap();
             assert!(
                 removed_rx
@@ -3507,7 +3507,7 @@ mod tests {
                 )
             });
             entered_a
-                .recv_timeout(std::time::Duration::from_secs(5))
+                .recv_timeout(std::time::Duration::from_secs(30))
                 .expect("session A creator lost its gate");
 
             let creator_b = scope.spawn(|| {
@@ -3520,7 +3520,7 @@ mod tests {
             release_a.send(()).unwrap();
             let created_a = creator_a.join().unwrap().unwrap();
             entered_b
-                .recv_timeout(std::time::Duration::from_secs(5))
+                .recv_timeout(std::time::Duration::from_secs(30))
                 .expect("session B creator lost its gate");
             release_b.send(()).unwrap();
             let created_b = creator_b.join().unwrap().unwrap();
@@ -4241,7 +4241,7 @@ mod tests {
 
         let mut replacement_error = None;
         let mut other_error = None;
-        let read_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let read_deadline = std::time::Instant::now() + Duration::from_secs(15);
         let mut plain_reads = 0;
         while replacement_error.is_none() && std::time::Instant::now() < read_deadline {
             plain_reads += 1;

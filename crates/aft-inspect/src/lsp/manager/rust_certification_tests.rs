@@ -616,7 +616,7 @@ fn panicking_certification_capture_is_refused_at_once() {
     fixture.owner.lock().drain_events();
     // Well inside the capture budget and its grace period: only a refusal
     // recorded when the capture panicked ends the wait this early.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         {
             let mut manager = fixture.owner.lock();

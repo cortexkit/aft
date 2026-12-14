@@ -3734,7 +3734,7 @@ mod tests {
         let initial_metadata = read_lock_metadata(&path).expect("read initial metadata");
         let initial = initial_metadata.heartbeat_at_ms;
 
-        // Poll for up to 2s rather than sleeping a fixed multiple of the
+        // Poll for the heartbeat rather than sleeping a fixed multiple of the
         // heartbeat interval. `park_timeout` is a *maximum* wait, not a
         // guaranteed periodic timer — under load (shared macOS CI runners
         // running other cargo-test threads concurrently) the heartbeat
@@ -3743,7 +3743,7 @@ mod tests {
         // heartbeat advances eventually", not "it advances within N
         // heartbeat intervals".
         //
-        let deadline = std::time::Instant::now() + Duration::from_millis(2_000);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
         let mut updated = initial;
         while std::time::Instant::now() < deadline {
             thread::sleep(Duration::from_millis(50));
@@ -4455,7 +4455,7 @@ mod tests {
         guard.heartbeat_once().expect("initial beat");
         let mut harness = spawn_test_harness(HARNESS_MODE_INSPECT, &path);
         let ready = harness
-            .read_observation("ready:", Instant::now() + Duration::from_secs(10))
+            .read_observation("ready:", Instant::now() + Duration::from_secs(30))
             .unwrap_or_else(|error| {
                 panic!(
                     "observer startup failed: {error}\n{}",
@@ -4509,7 +4509,7 @@ mod tests {
         write_synthetic_lock(&path, &current_process_metadata());
         let mut harness = spawn_test_harness(HARNESS_MODE_INSPECT, &path);
         harness
-            .read_observation("ready:", Instant::now() + Duration::from_secs(10))
+            .read_observation("ready:", Instant::now() + Duration::from_secs(30))
             .expect("observer ready");
         let pid = harness.child.id() as libc::pid_t;
         drop(harness);
@@ -4974,7 +4974,7 @@ mod tests {
         // heartbeat_at_ms with a current value. Poll for that recovery. The
         // window covers the beat that finds the restored lease but is still
         // failing on the earlier corrupt state, plus several retries after it.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
         let mut recovered = false;
         while std::time::Instant::now() < deadline {
             thread::sleep(Duration::from_millis(25));

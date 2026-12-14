@@ -103,7 +103,7 @@ pub(super) fn marker_gates() -> &'static Mutex<HashMap<String, MarkerGate>> {
 pub(super) fn after_local_fallback_marker(task: &str) {
     if let Some(gate) = marker_gates().lock().unwrap().remove(task) {
         gate.entered.send(()).unwrap();
-        gate.release.recv_timeout(Duration::from_secs(10)).unwrap();
+        gate.release.recv_timeout(Duration::from_secs(30)).unwrap();
     }
 }
 

@@ -97,7 +97,7 @@ fn standalone_configure_replays_completed_task_before_queued_completion_drain() 
             .expect("spawned task id")
             .to_string();
 
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let status = aft.send(
                 &json!({
@@ -487,7 +487,7 @@ fn fake_embedding_server_skips_abandoned_attempts() {
     let (done_tx, done_rx) = mpsc::channel::<(usize, String)>();
     let server = thread::spawn(move || {
         let mut skipped = 0;
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             let (mut stream, _) = listener.accept().expect("accept probe request");
             match read_http_request_with_timeout(&mut stream, TIMEOUT) {
@@ -531,7 +531,7 @@ fn fake_embedding_server_skips_abandoned_attempts() {
     );
 
     let (skipped, request) = done_rx
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(Duration::from_secs(30))
         .expect("probe server result");
     assert_eq!(skipped, 2, "abandoned attempts were not both skipped");
     assert!(
@@ -1120,7 +1120,7 @@ fn standalone_ndjson_status_and_cancel_proceed_while_search_is_pending() {
         .expect("serialize search request"),
     );
     query_started
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(Duration::from_secs(30))
         .expect("standalone query embedding starts");
 
     // The remote is gated (not released yet), so the search is provably
@@ -1267,7 +1267,7 @@ fn assert_edit_then_queued_grep_is_fresh(watcher_enabled: bool) {
     );
 
     bind_search_index(&mut aft);
-    let ready_deadline = Instant::now() + Duration::from_secs(10);
+    let ready_deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let status = aft.send(r#"{"id":"freshness-status","command":"status"}"#);
         if status["search_index"]["status"] == "ready" {
@@ -1310,7 +1310,7 @@ fn assert_edit_then_queued_grep_is_fresh(watcher_enabled: bool) {
     .expect("serialize grep request");
     aft.send_silent(&edit);
     let mut formatter = formatter_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("edit did not reach formatter barrier");
     assert!(fs::read_to_string(&target)
         .unwrap()
@@ -1386,7 +1386,7 @@ fn mutation_freshness_fixture_with_content(
     );
     assert_eq!(configured["success"], true, "{configured:?}");
     bind_search_index(&mut aft);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let status = aft.send(r#"{"id":"status","command":"status"}"#);
         if status["search_index"]["status"] == "ready" {

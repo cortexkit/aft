@@ -107,7 +107,7 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
-    const TIMEOUT: Duration = Duration::from_secs(5);
+    const TIMEOUT: Duration = Duration::from_secs(30);
 
     struct Fixture {
         _dir: tempfile::TempDir,

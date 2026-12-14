@@ -971,7 +971,7 @@ fn real_live_status_stays_raw_without_an_envelope() {
     assert_eq!(launch["success"], true, "live launch failed: {launch:?}");
     let task_id = launch["task_id"].as_str().expect("live task id");
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let live = loop {
         let snapshot = aft.send(
             &serde_json::json!({

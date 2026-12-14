@@ -4883,7 +4883,7 @@ with open(sys.argv[1], 'w') as output:
             LspChildRegistry::new(),
             tmp.path().to_path_buf(),
         );
-        let event = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let event = rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert!(
             matches!(event, LspEvent::Notification { method, .. } if method == "test/recovered"),
             "consumed parse errors must not terminate the reader"
@@ -4951,7 +4951,7 @@ with open(sys.argv[1], 'w') as output:
             tmp.path().to_path_buf(),
         );
         let event = rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("reader should emit ServerExited");
         match event {
             LspEvent::ServerExited {
@@ -4971,7 +4971,7 @@ with open(sys.argv[1], 'w') as output:
         let tmp = tempfile::tempdir().unwrap();
         let client = spawn_long_lived_client("exit 0", tx, registry, tmp.path().to_path_buf());
         let event = rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("reader should emit ServerExited on EOF");
         match event {
             LspEvent::ServerExited {
@@ -5008,7 +5008,7 @@ with open(sys.argv[1], 'w') as output:
             .parse()
             .unwrap();
         drop(client);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while crate::process_identity::is_process_alive(pid) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }

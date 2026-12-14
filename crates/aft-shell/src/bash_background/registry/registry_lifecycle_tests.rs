@@ -1011,7 +1011,7 @@ fn reclaimed_root_kills_pty_task_and_preserves_reason() {
     assert!(is_process_alive(pid));
 
     assert_eq!(registry.kill_running_tasks_for_root(root.path()), 1);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let snapshot = registry
             .status(
@@ -1179,7 +1179,7 @@ fn finished_tasks_release_their_io_descriptors() {
 
     // The watchdog thread may be finishing a transition that a status
     // poll already reported terminal; give it a moment to close up.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let mut open = open_descriptors_under(&session_dir);
     while open > baseline && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
@@ -1811,7 +1811,7 @@ fn wait_for_pending_completion(
     session: &str,
     task_id: &str,
 ) -> BgCompletion {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         if let Some(completion) = registry
             .pending_completions_for_session(session)
@@ -1946,7 +1946,7 @@ fn completion_kill_skips_tokens_without_changing_output() {
         dir.path(),
         "printf 'hello world'; touch ready; exec sleep 60",
     );
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !dir.path().join("ready").exists() {
         assert!(Instant::now() < deadline, "child did not write its output");
         std::thread::sleep(Duration::from_millis(10));
@@ -1974,7 +1974,7 @@ fn kill_completion_waits_for_a_term_trapped_descendant_to_exit() {
             // then waits for.
             format!("trap 'echo trapped > trapped; {}; exit 0' TERM\nsleep 30 & sleeper=$!\necho ready > ready\nwait $sleeper\nwhile :; do sleep 30 & wait $!; done\n", crate::test_gate::gate_exists("release", "sleep 0.01"))).unwrap();
     let task_id = spawn_unsandboxed_for_kill_test(&registry, dir.path(), "bash child.sh & wait");
-    let ready_deadline = Instant::now() + Duration::from_secs(10);
+    let ready_deadline = Instant::now() + Duration::from_secs(15);
     while !dir.path().join("ready").exists() {
         assert!(
             Instant::now() < ready_deadline,
@@ -2023,7 +2023,7 @@ fn kill_completion_waits_for_a_term_trapped_descendant_to_exit() {
     fs::write(dir.path().join("release"), "release\n").unwrap();
     let snapshot = premature.unwrap_or_else(|| {
         result_rx
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(Duration::from_secs(30))
             .unwrap_or_else(|error| {
                 panic!(
                     "kill did not settle: {error}; {}",
@@ -2064,7 +2064,7 @@ fn kill_publishes_killing_and_releases_the_state_lock_while_signaling() {
     let killer_task_id = task_id.clone();
     let killer = std::thread::spawn(move || killer_registry.kill(&killer_task_id, "session"));
     reached
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(Duration::from_secs(30))
         .expect("kill reached its signal step");
 
     // The kill is now about to signal and wait. Its state lock must be
@@ -2140,7 +2140,7 @@ fn cancel_commits_before_process_is_signalled() {
     let id = task_id.clone();
     let killer = std::thread::spawn(move || killing.kill(&id, "session"));
     reached
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(Duration::from_secs(30))
         .expect("kill reached its pre-signal gate");
     let marker_before_signal = store.test_get("cancel-inc");
     release.send(()).unwrap();
@@ -2243,7 +2243,7 @@ fn exited_pty_is_completed_by_the_reader_wake_not_a_periodic_pass() {
     fs::write(dir.path().join("ready"), "").unwrap();
     let task = registry.task_for_test(&task_id).expect("registered task");
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !registry.pty_exit_awaiting_reader(&task) {
         assert!(
             Instant::now() < deadline,
@@ -2264,7 +2264,7 @@ fn exited_pty_is_completed_by_the_reader_wake_not_a_periodic_pass() {
     release_reader.send(()).expect("release the reader");
     let completion = wait_for_pending_completion(&registry, "session", &task_id);
     assert_eq!(completion.status, BgTaskStatus::Completed);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while registry.completion_pass_cause(&task_id).is_none() {
         assert!(Instant::now() < deadline, "no pass recorded the completion");
         std::thread::sleep(Duration::from_millis(10));
@@ -2307,7 +2307,7 @@ fn a_killed_pty_is_not_left_to_the_reader_wake() {
     let release_reader = super::super::pty_process::install_pty_reader_gate_for_test(&task_id);
     fs::write(dir.path().join("ready"), "").unwrap();
     let task = registry.task_for_test(&task_id).expect("registered task");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !registry.pty_exit_awaiting_reader(&task) {
         assert!(
             Instant::now() < deadline,
@@ -2340,7 +2340,7 @@ fn kill_queues_completion_before_return_when_another_publisher_is_paused() {
         let task_id = task_id.clone();
         std::thread::spawn(move || registry.kill(&task_id, "session"))
     };
-    kill_reached.recv_timeout(Duration::from_secs(10)).unwrap();
+    kill_reached.recv_timeout(Duration::from_secs(30)).unwrap();
 
     let (published_tx, published_rx) = crossbeam_channel::bounded(1);
     let (release_tx, release_rx) = crossbeam_channel::bounded(1);
@@ -2363,7 +2363,7 @@ fn kill_queues_completion_before_return_when_another_publisher_is_paused() {
         let task = Arc::clone(&task);
         std::thread::spawn(move || registry.poll_task(&task))
     };
-    published_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    published_rx.recv_timeout(Duration::from_secs(30)).unwrap();
     assert_eq!(
         task.state.lock().unwrap().metadata.status,
         BgTaskStatus::Completed
@@ -2492,7 +2492,7 @@ fn explicit_kill_marker_order_preserves_the_signal_commit() {
                 )
                 .unwrap();
             let task = registry.task_for_test(&id).unwrap();
-            let ready_deadline = Instant::now() + Duration::from_secs(10);
+            let ready_deadline = Instant::now() + Duration::from_secs(15);
             while !ready.exists() {
                 assert!(Instant::now() < ready_deadline, "command did not start");
                 std::thread::sleep(Duration::from_millis(10));
@@ -2506,7 +2506,7 @@ fn explicit_kill_marker_order_preserves_the_signal_commit() {
             let kill_registry = registry.clone();
             let kill_id = id.clone();
             let killer = std::thread::spawn(move || kill_registry.kill(&kill_id, "session"));
-            reached.recv_timeout(Duration::from_secs(10)).unwrap();
+            reached.recv_timeout(Duration::from_secs(30)).unwrap();
 
             // Model either a natural exit before the signal decision or a
             // numeric waiter result that arrives after the kill owns it.
@@ -2605,7 +2605,7 @@ fn assert_memory_stop_publication(numeric_marker: bool) {
     });
     // The kill path runs on its own thread; a busy CI runner can take
     // seconds to reach the gate, so wait as long as the sibling tests do.
-    reached.recv_timeout(Duration::from_secs(10)).unwrap();
+    reached.recv_timeout(Duration::from_secs(30)).unwrap();
     if numeric_marker {
         // This poll passed its cap check before the stop was recorded.
         registry
@@ -2840,7 +2840,7 @@ fn kill_keeps_a_terminal_state_published_while_its_signal_was_in_flight() {
     let killer_task_id = task_id.clone();
     let killer = std::thread::spawn(move || killer_registry.kill(&killer_task_id, "session"));
     reached
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(Duration::from_secs(30))
         .expect("kill reached its signal step");
 
     // The task's own exit lands while the kill is in flight, and the

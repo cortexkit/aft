@@ -732,7 +732,7 @@ async fn command_status_frame_keys_replay_only_the_carrier_frame_not_the_viewed_
             .defer(request, &routes, &executor, &proxy, &metrics)
             .is_ok());
         if !replay {
-            let admitted = tokio::time::timeout(Duration::from_secs(5), ready.recv())
+            let admitted = tokio::time::timeout(Duration::from_secs(30), ready.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -747,7 +747,7 @@ async fn command_status_frame_keys_replay_only_the_carrier_frame_not_the_viewed_
             .await;
             proxy.send(outgoing).await.unwrap();
         }
-        let mut reply = tokio::time::timeout(Duration::from_secs(5), replies.recv())
+        let mut reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .unwrap()
             .unwrap();

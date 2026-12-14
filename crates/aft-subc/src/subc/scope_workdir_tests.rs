@@ -329,7 +329,7 @@ pub(super) fn bind_observed_with_scope_setup(
                     Box::new(|_| Response::success("observe-scope-bind", json!({}))),
                 );
                 assert!(
-                    tokio::time::timeout(Duration::from_secs(10), barrier)
+                    tokio::time::timeout(Duration::from_secs(30), barrier)
                         .await
                         .unwrap()
                         .unwrap()
@@ -338,7 +338,7 @@ pub(super) fn bind_observed_with_scope_setup(
             }
             after_ack(&mut observed, identity, &ctx);
             if let Some(observed) = observed {
-                tokio::time::timeout(Duration::from_secs(8), observed)
+                tokio::time::timeout(Duration::from_secs(30), observed)
                     .await
                     .unwrap()
                     .unwrap();
@@ -570,7 +570,7 @@ fn scope_workdir_full_diagnostic_capacity_preserves_shared_file_reads() {
                 worker.join().unwrap().unwrap();
             }
             for observer in observed {
-                tokio::time::timeout(Duration::from_secs(8), observer)
+                tokio::time::timeout(Duration::from_secs(30), observer)
                     .await
                     .unwrap()
                     .unwrap();

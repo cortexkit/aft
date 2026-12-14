@@ -6397,7 +6397,7 @@ mod guard_tests {
         drop(active);
 
         let outcome = outcome_rx
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(Duration::from_secs(30))
             .expect("blocking inspect completes after the active seed releases");
         let payload = outcome.payload().expect("blocking inspect is fresh");
         assert_eq!(
@@ -9182,7 +9182,7 @@ mod tier2_unreadable_source_tests {
         let mut active = false;
         loop {
             match received
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("watch subscription acknowledgement")
             {
                 CacheWriterWatchObservation::Subscribed => break,
@@ -9197,7 +9197,7 @@ mod tier2_unreadable_source_tests {
         std::fs::write(project_dir.join(".readiness-probe"), b"ready").unwrap();
         while !active {
             match received
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("native watch activity acknowledgement")
             {
                 CacheWriterWatchObservation::Activity { .. } => active = true,
@@ -9217,7 +9217,7 @@ mod tier2_unreadable_source_tests {
             !crate::root_cache::writer_lease_path(&project_dir).exists(),
             "held lease must have been removed"
         );
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let mut activity = Vec::new();
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());

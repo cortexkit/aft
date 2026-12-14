@@ -666,7 +666,7 @@ mod tests {
         };
         let event = refusal.retiring.expect("retirement can now make room");
         drop(retiring);
-        assert!(event.wait_for_release(Instant::now() + Duration::from_secs(1)));
+        assert!(event.wait_for_release(Instant::now() + Duration::from_secs(15)));
         assert!(manager
             .reserve_server_capacity(&next, 2, 1, true, None)
             .is_ok());

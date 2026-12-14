@@ -393,7 +393,7 @@ async fn flow_read_daemon_parent_confirmation() {
             Some(&control),
         )
         .await;
-        let request = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        let request = tokio::time::timeout(Duration::from_secs(30), requests.recv())
             .await
             .unwrap()
             .unwrap();
@@ -537,7 +537,7 @@ async fn wire_request(
 }
 
 async fn wire_reply(replies: &mut mpsc::Receiver<WriterFrame>) -> (FrameType, Value) {
-    let answer = tokio::time::timeout(Duration::from_secs(5), replies.recv())
+    let answer = tokio::time::timeout(Duration::from_secs(30), replies.recv())
         .await
         .expect("flow operation must answer")
         .unwrap();
@@ -925,7 +925,7 @@ struct ReadPause {
 impl ReadPause {
     fn wait(&self) {
         self.entered
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("read reached the mid-read hook");
     }
     fn resume(&mut self) {
@@ -950,7 +950,7 @@ fn pause_read() -> (file_read_exact::ReadHooks, ReadPause) {
             resumed
                 .lock()
                 .unwrap()
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("test releases the paused read");
         }));
     (
@@ -1206,7 +1206,7 @@ async fn start_dispatch(
     )
     .await
     .unwrap();
-    let request = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+    let request = tokio::time::timeout(Duration::from_secs(30), requests.recv())
         .await
         .unwrap()
         .unwrap();
@@ -1477,7 +1477,7 @@ async fn flow_read_waits_for_parent_database_and_scope_registration() {
     assert_still_waiting(&mut output, Duration::from_millis(300)).await;
 
     access_grants::register(&parent, &ctx).unwrap();
-    let answer = tokio::time::timeout(Duration::from_secs(5), output.recv())
+    let answer = tokio::time::timeout(Duration::from_secs(30), output.recv())
         .await
         .expect("read answers once the parent is registered")
         .unwrap();

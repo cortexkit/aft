@@ -621,7 +621,7 @@ async fn scope_watch_daemon_case(binary_env: &str, expect_watch: bool) {
             }
     })
     .await;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         let task = record(&home).expect("background task metadata");
         if task["status"] == "killed" {

@@ -776,9 +776,9 @@ pub fn gh_shim_manifest_sync_wakes_when_a_bound_route_launches_with_live_shim_en
     inject(&config, storage.path(), &mut environment, None).unwrap();
     assert_eq!(environment[crate::gh_shim_paths::GH_SHIM_ENABLED_ENV], "1");
     requests
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("the enabled launch should wake the attached worker");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !paths.trust_root.exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }

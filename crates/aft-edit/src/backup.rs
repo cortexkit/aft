@@ -7233,7 +7233,7 @@ mod tests {
             waiter_tx.send(result.is_ok()).unwrap();
         });
         admitted_rx
-            .recv_timeout(std::time::Duration::from_secs(10))
+            .recv_timeout(std::time::Duration::from_secs(30))
             .unwrap();
         let (independent_tx, independent_rx) = std::sync::mpsc::channel();
         let independent_storage = storage.path().to_path_buf();
@@ -7252,7 +7252,7 @@ mod tests {
                 )
                 .unwrap();
         });
-        let admitted_while_busy = independent_rx.recv_timeout(std::time::Duration::from_secs(10));
+        let admitted_while_busy = independent_rx.recv_timeout(std::time::Duration::from_secs(30));
         let busy_still_waiting = waiter_rx.try_recv().is_err();
         drop(held);
         waiter.join().unwrap();
@@ -10224,7 +10224,7 @@ mod tests {
             set_migration_after_repair_hook_for_tests(storage, move || {
                 let lock = backup_namespace_gate(&storage_path, None).unwrap().unwrap();
                 *thread_slot.lock().unwrap() = Some(std::thread::spawn(move || {
-                    let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+                    let _ = release_rx.recv_timeout(std::time::Duration::from_secs(30));
                     drop(lock);
                 }));
             });

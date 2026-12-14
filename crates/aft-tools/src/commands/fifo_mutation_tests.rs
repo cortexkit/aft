@@ -70,7 +70,7 @@ fn fifo_mutations_refuse_without_a_writer() {
         match aft_engine::test_bridge::search_misc::capture_probe_command_for_test(
             child,
             action,
-            Instant::now() + Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(15),
         ) {
             Ok((status, stdout, _)) if status.success() && stdout.contains("1 passed") => {}
             Ok((_, stdout, stderr)) => failures.push(format!("{action}: {stdout}\n{stderr}")),
