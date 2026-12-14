@@ -1663,6 +1663,7 @@ pub enum OutageReplay {
     Unknown,
     Close,
     RejectedFrame,
+    RejectedFrameOnce,
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -1900,6 +1901,9 @@ async fn outage_daemon_with(
                                 }
                                 "exec.attach" => {
                                     assert_eq!(body["params"]["job_id"], id().to_string());
+                                    let reject_frame = matches!(replay, OutageReplay::RejectedFrame)
+                                        || (matches!(replay, OutageReplay::RejectedFrameOnce)
+                                            && log.lock().unwrap().iter().filter(|request| request["method"] == "exec.attach").count() == 1);
                                     if matches!(replay, OutageReplay::Close) {
                                         return;
                                     }
@@ -1909,7 +1913,7 @@ async fn outage_daemon_with(
                                         replies.push(frame_of(FrameType::StreamEnd, vec![]));
                                     } else if matches!(replay, OutageReplay::NotFound) {
                                         replies.push(reply(FrameType::Error, json!({"code":"job_not_found", "message":"job not found"})));
-                                    } else if matches!(replay, OutageReplay::RejectedFrame) {
+                                    } else if reject_frame {
                                         replies.push(frame_of(FrameType::StreamData, b"not JSON".to_vec()));
                                         replies.push(frame_of(FrameType::StreamEnd, vec![]));
                                     } else if matches!(replay, OutageReplay::Queued | OutageReplay::QueuedWire(_) | OutageReplay::Silent) {

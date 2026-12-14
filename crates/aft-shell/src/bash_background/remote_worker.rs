@@ -337,7 +337,8 @@ pub(super) fn run(
             .lock()
             .is_ok_and(|state| terminal_proof::record_cancel_job(&state.metadata).is_some());
         let result = runtime.as_ref().map_err(|e| e.to_string()).and_then(|rt| {
-                rt.block_on(async {
+            rt.block_on(async {
+                let follow_job = async {
                     if replaying_cancel {
                         return Ok(());
                     }
@@ -365,10 +366,25 @@ pub(super) fn run(
                         }
                     }
                     Ok(())
-                })
-            });
+                };
+                tokio::select! {
+                    biased;
+                    () = registry.inner.remote_detached.cancelled() => Ok(()),
+                    result = follow_job => result,
+                }
+            })
+        });
         let cancel = active.platform_cancel.take();
         drop(active);
+        if registry.inner.detached.load(Ordering::Acquire) {
+            // The durable record still owns the outcome. Wait until detach has
+            // finished clearing shared task state before handing off the worker.
+            if let Ok(rt) = &runtime {
+                rt.block_on(registry.inner.remote_detached.cancelled());
+            }
+            task.remote_launch_ready.store(true, Ordering::Release);
+            return;
+        }
         if let Err(error) = result {
             finish_runner_error(&registry, &task, error);
         }
@@ -408,7 +424,11 @@ pub(super) fn run(
     #[cfg(not(any(test, feature = "test-support")))]
     run();
     release_worker_owed_cancel_claim(&task.task_id);
-    task.remote_worker_running.store(false, Ordering::Release);
+    if registry.inner.remote_detached.is_cancelled() {
+        registry.release_detached_remote_worker(&task);
+    } else {
+        task.remote_worker_running.store(false, Ordering::Release);
+    }
     #[cfg(any(test, feature = "test-support"))]
     seams::note_remote_worker_exit(&task.task_id);
     #[cfg(test)]
