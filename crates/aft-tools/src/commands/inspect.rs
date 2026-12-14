@@ -633,14 +633,18 @@ fn handle_inspect_payload(
             .flat_map(|candidates| &candidates.files)
             .filter(|file| !file.starts_with(&project_root))
             .count();
-        let unwalked_file_roots = scope_candidates.as_ref().map_or(0, |candidates| {
-            unwalked_file_root_count(
-                &snapshot.project_root,
-                &project_root,
-                roots,
-                &candidates.files,
-            )
-        });
+        let unwalked_file_roots = scope_candidates
+            .as_ref()
+            .filter(|_| sections.requests_scoped_diagnostics())
+            .map_or(0, |candidates| {
+                unwalked_file_root_count(
+                    &snapshot.project_root,
+                    &project_root,
+                    roots,
+                    &candidates.files,
+                    &snapshot.config,
+                )
+            });
         let complete = in_root_complete
             && scope_candidates
                 .as_ref()
@@ -1064,16 +1068,18 @@ fn scoped_in_root_file_count(
     )
 }
 
-/// Count the scope's explicit file roots that diagnostics check but the
-/// ignore-aware project walk does not reach, such as a git-ignored file named
-/// directly. Diagnostics treat every explicit file root as a candidate, so
-/// without these the scope line could say "0 files" while diagnostics report
-/// checking the file. Roots outside the project are counted by the caller.
+/// Count the scope's explicit file roots that a language server checks for
+/// this diagnostics request but the ignore-aware project walk does not reach,
+/// such as a git-ignored Python file named directly. Without these the scope
+/// line could say "0 files" while diagnostics report checking the file. A
+/// file no language server handles stays uncounted, as the walk leaves it.
+/// Roots outside the project are counted by the caller.
 fn unwalked_file_root_count(
     project_root: &Path,
     canonical_project_root: &Path,
     scope_roots: &[PathBuf],
     candidates: &[PathBuf],
+    config: &Config,
 ) -> usize {
     let access = if crate::data_layer::read_fence::active() {
         crate::project_walk::IgnoreFileAccess::Fenced
@@ -1085,7 +1091,9 @@ fn unwalked_file_root_count(
         .filter(|root| root.is_file())
         .map(|root| (crate::path_identity::canonicalize_normalized(root), root))
         .filter(|(canonical, _)| {
-            canonical.starts_with(canonical_project_root) && candidates.contains(canonical)
+            canonical.starts_with(canonical_project_root)
+                && candidates.contains(canonical)
+                && !crate::lsp::registry::servers_for_file(canonical, config).is_empty()
         })
         .collect::<BTreeMap<_, _>>()
         .into_values()
