@@ -104,13 +104,7 @@ type BashPatternMatchPayload = {
   once: boolean;
 };
 
-type BashLongRunningPayload = {
-  session_id: string;
-  task_id: string;
-  command: string;
-  elapsed_ms: number;
-  mode?: "pipes" | "pty" | string;
-};
+type BashLongRunningPayload = import("./bg-notifications.js").BgLongRunningReminder;
 
 type BridgePendingState = {
   hasPendingRequests(): boolean;
@@ -194,11 +188,11 @@ const PLUGIN_VERSION: string = resolvePluginVersion(import.meta.url);
  * dismisses an announcement, patch releases that don't bump ANNOUNCEMENT_VERSION
  * will not re-show it.
  */
-const ANNOUNCEMENT_VERSION = "0.73.2";
+const ANNOUNCEMENT_VERSION = "0.73.3";
 const ANNOUNCEMENT_FEATURES: string[] = [
-  "aft_zoom names where a missed symbol is defined.",
-  "More shell commands pass permission checks without asking.",
-  "bash_watch waits up to the session limit instead of refusing.",
+  "aft_inspect no longer reports stale Pyright errors after an edit.",
+  "Hashline patches can edit existing GitHub comments.",
+  "SystemVerilog edits get syntax checks, and slang-server is supported.",
 ];
 
 /**

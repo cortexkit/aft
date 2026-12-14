@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Bash startup deadline warnings report sandbox preparation timings and per-call Git helper counts without changing command replies or search ranking."
+}

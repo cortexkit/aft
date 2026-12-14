@@ -386,7 +386,7 @@ pub(super) fn spawn_gh_relay(
     metrics: &Arc<DispatchPathMetrics>,
     first_party: bool,
     route_scopes: crate::gh_shim_relay::RouteScopes,
-    requests: &gh_relay_wait::Requests,
+    requests: &management_wait::Requests,
     draining: bool,
 ) {
     let mut wait = requests.register(frame, draining);
@@ -418,7 +418,8 @@ pub(super) fn spawn_gh_relay(
             },
             &relay_log,
         );
-        let response = gh_relay_wait::terminal(&frame, &operation, &mut wait, relay_call).await;
+        let response =
+            management_wait::gh_relay_terminal(&frame, &operation, &mut wait, relay_call).await;
         let Ok(response) = response else {
             return;
         };

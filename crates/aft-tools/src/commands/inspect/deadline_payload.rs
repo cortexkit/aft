@@ -137,7 +137,7 @@ fn deadline_payload(
             let mut bounded_extensions = None;
             let mut gaps = files.iter().map(|file| {
                 let path = scope_root_display(&snapshot.project_root, file);
-                if !file.starts_with(&snapshot.project_root) {
+                if snapshot.diagnostics_project_folder(file).is_none() {
                     let bounded = bounded_extensions.get_or_insert_with(|| {
                         project_bounded_server_extensions(&snapshot.config)
                     });

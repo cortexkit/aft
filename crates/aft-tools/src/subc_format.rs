@@ -175,6 +175,28 @@ impl Default for FormatContext {
 }
 
 impl FormatContext {
+    /// Recompute argument-derived fields without losing server-owned reply settings.
+    pub fn with_normalized_arguments(
+        &self,
+        bare_name: &str,
+        arguments: &Value,
+        project_root: &Path,
+    ) -> Self {
+        let mut context = Self::from_tool_call(bare_name, arguments, project_root);
+        context.worker_session = self.worker_session;
+        context.bash_watch_available = self.bash_watch_available;
+        context.host_tool_names = self.host_tool_names.clone();
+        context.bash_code_search_hint = self.bash_code_search_hint.clone();
+        context.runner_notice = self.runner_notice.clone();
+        if bare_name == "move" {
+            context.move_file_arg = move_string_arg_for_call(bare_name, arguments, "path");
+        }
+        if bare_name == "safety" {
+            context.safety_file_arg = safety_string_arg_for_call(bare_name, arguments, "path");
+        }
+        context
+    }
+
     pub fn from_tool_call(bare_name: &str, arguments: &Value, project_root: &Path) -> Self {
         Self {
             agent_specified_range: agent_specified_read_range(arguments),
@@ -204,9 +226,9 @@ fn bash_output_mode_for_call(bare_name: &str, arguments: &Value) -> Option<Strin
     if bare_name != "bash_status" {
         return None;
     }
-    let obj = arguments.as_object()?;
-    obj.get("outputMode")
-        .or_else(|| obj.get("output_mode"))
+    let obj = arguments.get("params").unwrap_or(arguments).as_object()?;
+    obj.get("output_mode")
+        .or_else(|| obj.get("outputMode"))
         .and_then(Value::as_str)
         .map(str::to_string)
 }
@@ -5819,6 +5841,21 @@ mod bash_companion_format_tests {
             text.contains("Task bash-1: running · remote job 0192a64a-1234-7000-8000-000000000001")
         );
         assert!(text.contains("queued on the runner (1 s)"));
+    }
+
+    #[test]
+    fn running_bash_status_includes_the_remote_timing_split() {
+        let text = status_text(
+            json!({
+                "task_id": "bash-1",
+                "status": "running",
+                "mode": "pipes",
+                "remote_job_id": "0192a64a-1234-7000-8000-000000000001",
+                "remote_phase_note": "queued 58m 45s, then running 1m 17s; the runner stops it 4200 s after it started",
+            }),
+            None,
+        );
+        assert_eq!(text.lines().next(), Some("Task bash-1: running · remote job 0192a64a-1234-7000-8000-000000000001 · queued 58m 45s, then running 1m 17s; the runner stops it 4200 s after it started"));
     }
 
     #[test]

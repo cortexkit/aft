@@ -161,10 +161,7 @@ impl PlainToolRun {
             log_ctx::with_session(Some(identity_for_run.session.clone()), || {
                 // Both the tool's run and the reply's finishing use the trace.
                 let phase_trace = std::cell::RefCell::new(Some(phase_trace));
-                // Classify before translation changes an agent's taskId to native task_id.
-                let agent_visible = !tool_call_context.preview
-                    && !manifest::is_native_plumbing_call(&bare_name, &arguments);
-                let finalizer = |response: &mut Response, text: &mut String| {
+                let finalizer = |response: &mut Response, text: &mut String, agent_visible| {
                     // A UI copy must leave completions and cancellation notices
                     // available to the session that actually owns the command.
                     if observation_only {
@@ -213,7 +210,7 @@ impl PlainToolRun {
                                             dispatch(request, ctx)
                                         }
                                     };
-                                    run_tool_call(
+                                    crate::run_tool_call::run_tool_call_with_reply_visibility(
                                         &bare_name,
                                         arguments,
                                         &format_context,
@@ -1047,7 +1044,12 @@ pub(super) async fn handle_tool_call_with_capabilities(
     let bare_name = call.name;
     metrics.mark_frame_loop_tool(&bare_name, frame.header.corr);
     codemode::audit_call(&identity, &bare_name, frame.header.corr);
-    let arguments = strip_agent_preview_arg_owned(call.arguments);
+    let mut arguments = strip_agent_preview_arg_owned(call.arguments);
+    // Shell policy checks and reply observers must see the same key spellings
+    // as shell execution. Catalog admission and request identity precede this.
+    let shell_key_error = matches!(bare_name.as_str(), "bash" | "powershell")
+        .then(|| crate::subc_translate::normalize_deferred_shell_argument_keys(&mut arguments))
+        .and_then(Result::err);
     if bare_name == "bash_watch" {
         if let Some(ctx) = executor.actor_context(&identity.root) {
             let worker_limit_ms = crate::commands::bash_orchestrate::worker_wait_max_ms(&ctx);
@@ -1139,6 +1141,9 @@ pub(super) async fn handle_tool_call_with_capabilities(
         executor
             .actor_context(&identity.root)
             .and_then(|ctx| ctx.database_runtime_refusal(&request_id, &bare_name))
+    })
+    .or_else(|| {
+        shell_key_error.map(|error| Response::error(&request_id, error.code, error.message))
     })
     .or_else(|| {
         use consent::sandbox_escape::preflight_response;
@@ -1665,7 +1670,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                         response
                     }
                     Ok(prepared) => {
-                        let (request, surface_downgraded) = prepared.into_parts();
+                        let (request, surface_downgraded, reply) = prepared.into_parts();
                         let outcome = if bare_name_for_run == "inspect" {
                             crate::commands::inspect::handle_inspect_deferred_with_reply_deadline(
                                 &request,
@@ -1723,6 +1728,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                                     pending,
                                     io_budget: io_budget.clone(),
                                     surface_downgraded,
+                                    format_context: reply.format_context,
                                     phase_trace,
                                 });
                                 Response::success(
@@ -1755,7 +1761,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                                 };
                                 let result = finish_tool_call_response(
                                     &bare_name_for_run,
-                                    &format_context_for_run,
+                                    &reply.format_context,
                                     response,
                                     surface_downgraded,
                                     Some(&finalizer),
@@ -1855,6 +1861,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                     pending,
                     io_budget,
                     surface_downgraded,
+                    format_context,
                     phase_trace,
                 }) => {
                     let pending = PendingSubcResponse {

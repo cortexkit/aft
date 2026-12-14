@@ -42,7 +42,11 @@ pub fn handle_first_index_search_deferred(
             .capped(reply_deadline),
     );
     let owner = aft_base::spend_usage::current_owner();
+    #[cfg(test)]
+    let before_wait = test_signals::BEFORE_WAIT.take();
     std::thread::spawn(move || {
+        #[cfg(test)]
+        test_signals::BEFORE_WAIT.set(before_wait);
         let _owner = aft_base::spend_usage::enter_owner(owner);
         let _io = crate::bounded_io::enter(io_budget);
         let _ask_route = crate::access_policy::ask_route_guard(Some(ask_route));
@@ -111,6 +115,8 @@ pub(super) fn wait_for_first_text_index(ctx: &AppContext) -> ReadinessWait {
     let Some(checkout) = ctx.data_checkout() else {
         return ReadinessWait::Completed;
     };
+    #[cfg(test)]
+    test_signals::pause_before_wait();
     let deadline = Instant::now() + FIRST_TEXT_INDEX_WAIT;
     let deadline =
         crate::bounded_io::current().map_or(deadline, |budget| deadline.min(budget.deadline));
@@ -164,6 +170,7 @@ pub(super) mod test_signals {
     use std::cell::Cell;
     use std::sync::mpsc::Sender;
     use std::time::Instant;
+    use tokio::sync::oneshot;
 
     #[derive(Debug, PartialEq, Eq)]
     pub(crate) enum Exit {
@@ -173,9 +180,24 @@ pub(super) mod test_signals {
         Timeout,
     }
 
+    pub(crate) struct BeforeWait {
+        pub(crate) arrived: oneshot::Sender<()>,
+        pub(crate) resume: oneshot::Receiver<()>,
+    }
+
     thread_local! {
+        pub(crate) static BEFORE_WAIT: Cell<Option<BeforeWait>> = const { Cell::new(None) };
         pub(crate) static STARTED: Cell<Option<Sender<()>>> = const { Cell::new(None) };
         pub(crate) static EXITED: Cell<Option<Sender<(Exit, Instant)>>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn pause_before_wait() {
+        if let Some(gate) = BEFORE_WAIT.take() {
+            gate.arrived
+                .send(())
+                .expect("first-text wait test is listening");
+            let _ = gate.resume.blocking_recv();
+        }
     }
 
     pub(super) fn signal_started() {

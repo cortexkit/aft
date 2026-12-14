@@ -13,29 +13,26 @@ pub(super) struct PreparedInspectLsp {
 pub(super) fn collect_inspect_lsp(
     req: &RawRequest,
     ctx: &AppContext,
-    project_root: &Path,
+    snapshot: &InspectSnapshot,
     applicability: &ApplicableServerSnapshot,
     reuse_slots: bool,
     phase_log: &InspectPhaseLog,
     deadline: InspectRequestDeadline,
 ) -> Result<(PreparedInspectLsp, Option<JobOutcome>), InspectTerminal> {
-    let scope =
-        parse_scope(req, ctx, project_root).map_err(|response| InspectTerminal::PhaseFailed {
+    let scope = parse_scope(req, ctx, &snapshot.project_root).map_err(|response| {
+        InspectTerminal::PhaseFailed {
             failed_phase: None,
             failure_reason: "inspect_not_fresh",
             failure_detail: response.data["message"].as_str().map(str::to_owned),
-        })?;
+        }
+    })?;
     let scope_roots = scope.roots.as_slice();
     let diagnostics_requested = scope_roots.is_empty() || diagnostics_selected(req);
     let include_tests = include_inspect_tests(req);
     let mut pending = applicability.server_keys.clone();
     let mut protected = pending.iter().cloned().collect();
     let mut previous_outcomes = ApplicableServerStartOutcomes::default();
-    let mut retained: Option<(
-        InspectSnapshot,
-        Option<ScopedCoverageCandidates>,
-        InspectDiagnosticBatches,
-    )> = None;
+    let mut retained: Option<(Option<ScopedCoverageCandidates>, InspectDiagnosticBatches)> = None;
     loop {
         let capacity = reuse_slots.then_some(InspectCapacity {
             files: applicability.inspect_file_counts(),
@@ -73,24 +70,18 @@ pub(super) fn collect_inspect_lsp(
                 .retain(|failure| !capacity_failure(failure));
         }
         if retained.is_none() {
-            let snapshot =
-                build_snapshot(ctx).map_err(|response| InspectTerminal::PhaseFailed {
-                    failed_phase: None,
-                    failure_reason: "inspect_not_fresh",
-                    failure_detail: response.data["message"].as_str().map(str::to_owned),
-                })?;
             let candidates = (!scope_roots.is_empty()).then(|| {
                 scoped_coverage_candidates(
-                    &snapshot,
+                    snapshot,
                     &scope.job,
                     &snapshot.config,
                     Some(deadline.work_at()),
                     include_tests,
                 )
             });
-            retained = Some((snapshot, candidates, InspectDiagnosticBatches::default()));
+            retained = Some((candidates, InspectDiagnosticBatches::default()));
         }
-        let (snapshot, candidates, batches) = retained.as_mut().expect("batch state initialized");
+        let (candidates, batches) = retained.as_mut().expect("batch state initialized");
         let not_applicable = if again {
             &[][..]
         } else {
@@ -113,7 +104,7 @@ pub(super) fn collect_inspect_lsp(
             return Ok((prepared, Some(outcome)));
         }
         if !again {
-            let (snapshot, _, batches) = retained.expect("final batch was collected");
+            let (_, batches) = retained.expect("final batch was collected");
             prepared
                 .outcomes
                 .successful
@@ -122,7 +113,7 @@ pub(super) fn collect_inspect_lsp(
                 .outcomes
                 .failures
                 .extend(previous_outcomes.failures);
-            return Ok((prepared, Some(batches.finish(&snapshot))));
+            return Ok((prepared, Some(batches.finish(snapshot))));
         }
         // These clients may now be detached by the next admission. Their
         // reports no longer depend on the manager retaining their state.

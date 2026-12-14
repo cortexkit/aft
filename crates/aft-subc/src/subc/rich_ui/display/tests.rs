@@ -694,7 +694,7 @@ fn exactly_one_capability_declaration_including_warming_is_required() {
 
 #[test]
 fn catalog_state_gates_display_writer_claimants() {
-    let entries: Vec<subc_client_rs::CatalogEntry> = serde_json::from_value(json!([
+    let mut entries: Vec<subc_client_rs::CatalogEntry> = serde_json::from_value(json!([
         {"module_id":"stopped-display","state":"stopped","roles":[],"control_ops":[],
          "capabilities":{"provides":["tool-display/v1"],"requires":[]}},
         {"module_id":"running-display","state":"running","ready":false,"roles":[],"control_ops":[],
@@ -711,6 +711,16 @@ fn catalog_state_gates_display_writer_claimants() {
         declared_display(&entries).as_deref(),
         Some("running-display")
     );
+    for state in [
+        subc_client_rs::CatalogState::Restarting,
+        subc_client_rs::CatalogState::Starting,
+    ] {
+        entries[1].state = Some(state);
+        assert_eq!(
+            declared_display(&entries).as_deref(),
+            Some("running-display")
+        );
+    }
 }
 
 #[cfg(unix)]

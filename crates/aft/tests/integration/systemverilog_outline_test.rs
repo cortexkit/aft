@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::helpers::AftProcess;
+use super::helpers::{wait_for_published_call_graph, AftProcess};
 
 mod syntax;
 
@@ -244,6 +244,10 @@ fn systemverilog_callgraph_reports_missing_extraction() {
     )
     .unwrap();
     let mut aft = offline_aft(root.path(), storage.path());
+    // Wait for the cold build to load the cached grammar and publish the graph.
+    // A callgraph request waiting on the build can exhaust its filesystem
+    // deadline before it checks whether the endpoint is readable.
+    wait_for_published_call_graph(&mut aft, &path, "example::increment");
     for op in [
         "callers",
         "impact",
@@ -258,8 +262,11 @@ fn systemverilog_callgraph_reports_missing_extraction() {
             true,
         );
         assert_eq!(reply["success"], false, "{reply:#}");
+        assert_eq!(
+            reply["code"], "call_extraction_unsupported",
+            "{op}: {reply:#}"
+        );
         assert_eq!(reply["complete"], false, "{reply:#}");
-        assert_eq!(reply["code"], "call_extraction_unsupported", "{reply:#}");
         assert_eq!(reply["language"], "systemverilog", "{reply:#}");
         assert!(reply.get("total_callers").is_none(), "{reply:#}");
         assert!(reply["text"].as_str().unwrap().contains(

@@ -10518,35 +10518,43 @@ mod tests {
 
     #[tokio::test]
     async fn first_text_index_deferred_search_releases_executor_for_publication() {
+        use super::first_text_wait::test_signals::{BeforeWait, BEFORE_WAIT};
         use crate::context::Executor;
         use crate::executor::Lane;
         use crate::path_identity::ProjectRootId;
         use crate::response_finalize::{DeferredResponseWake, DispatchOutcome};
+        use tokio::time::timeout_at;
         let (_dir, root, ctx) = first_text_index_fixture();
         let _hold =
             aft_engine::test_bridge::display_data::data_layer::runtime::hold_builds_for_test(&root);
         aft_engine::test_bridge::display_data::surfaces::bind_for_test(&ctx);
+        assert!(first_text_index_wait_needed(&ctx));
         let executor = Executor::new();
         let root_id = ProjectRootId::from_path(&root).unwrap();
         executor.register_actor(root_id.clone(), Arc::clone(&ctx));
         let worker_ctx = Arc::clone(&ctx);
         let (tx, rx) = tokio::sync::oneshot::channel();
+        let (arrived, waiting) = tokio::sync::oneshot::channel();
+        let (resume, held) = tokio::sync::oneshot::channel();
         let wake = DeferredResponseWake::default();
         let setup_wake = wake.clone();
+        let reply_deadline = Instant::now() + Duration::from_secs(60);
+        let hang_deadline = tokio::time::Instant::from_std(reply_deadline);
         let (setup, _) = executor.submit_cancellable_async(
             root_id.clone(),
             Lane::HeavyInit,
             "cold-search-setup".into(),
             Box::new(move |_| {
                 let _wake = setup_wake.install();
+                BEFORE_WAIT.set(Some(BeforeWait {
+                    arrived,
+                    resume: held,
+                }));
                 let DispatchOutcome::Deferred(pending) = handle_first_index_search_deferred(
                     &semantic_request("first_index_needle", 5),
                     worker_ctx,
                     false,
-                    // A loaded Windows runner can take several seconds to publish
-                    // the text index and wake the search; this test checks that
-                    // publication isn't blocked, not how fast it is.
-                    Instant::now() + Duration::from_secs(60),
+                    reply_deadline,
                     None,
                 ) else {
                     panic!("cold search defers");
@@ -10555,8 +10563,21 @@ mod tests {
                 Response::success("cold-search-setup", serde_json::json!({}))
             }),
         );
-        assert!(setup.await.expect("setup leaves executor").success);
+        assert!(
+            timeout_at(hang_deadline, setup)
+                .await
+                .expect("search setup must release the executor")
+                .expect("executor delivers the setup result")
+                .success
+        );
         let mut pending = rx.await.expect("setup returned the pending search");
+        // Hold the continuation at readiness-wait entry so its eight-second
+        // budget doesn't race executor scheduling. The Mutating job must finish
+        // while the search is still pending.
+        timeout_at(hang_deadline, waiting)
+            .await
+            .expect("search must reach the readiness wait")
+            .expect("search worker arrived at the readiness wait");
         assert!((pending.poll)(&ctx).is_none());
         let publish_ctx = Arc::clone(&ctx);
         let published = executor.submit_async(
@@ -10574,13 +10595,19 @@ mod tests {
             }),
         );
         assert!(
-            published
+            timeout_at(hang_deadline, published)
                 .await
+                .expect("publication must not wait for the pending search")
                 .expect("executor delivered the publication result")
                 .success,
             "publication is not blocked by the waiting search"
         );
-        wake.notified().await;
+        resume
+            .send(())
+            .expect("search is held at the readiness wait");
+        timeout_at(hang_deadline, wake.notified())
+            .await
+            .expect("search must signal completion after publication");
         let response = (pending.poll)(&ctx).expect("completion wake delivers the search reply");
         assert!(response.success, "{:?}", response.data);
     }

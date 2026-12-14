@@ -17,9 +17,23 @@ use super::{App, AppContext};
 pub struct ProjectFolderReaders {
     readers: HashMap<(PathBuf, String), Vec<(PathBuf, Weak<AppContext>)>>,
     agents: HashMap<PathBuf, BTreeSet<String>>,
+    approved: HashMap<(PathBuf, String), Vec<PathBuf>>,
 }
 
 impl ProjectFolderReaders {
+    #[doc(hidden)]
+    pub fn record_approved(&mut self, origin: &Path, session: &str, root: &Path) {
+        // Configure can supply a verbatim Windows cache root. Key the
+        // publication the same way the session looks up its approved folders.
+        self.approved
+            .entry((
+                crate::path_identity::normalize_path(origin),
+                session.to_owned(),
+            ))
+            .or_default()
+            .push(root.to_path_buf());
+    }
+
     #[doc(hidden)]
     pub fn record(
         &mut self,
@@ -50,6 +64,26 @@ impl App {
 }
 
 impl AppContext {
+    /// Project folders published for this origin and session, even when no
+    /// separate index is held. This does not grant read access to any path.
+    #[doc(hidden)]
+    pub fn approved_project_folders(&self, session: &str) -> Vec<PathBuf> {
+        let Some(origin) = self.canonical_cache_root_opt() else {
+            return Vec::new();
+        };
+        let key = (
+            crate::path_identity::normalize_path(&origin),
+            session.to_owned(),
+        );
+        self.app
+            .project_folder_readers
+            .read()
+            .approved
+            .get(&key)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// Check a discovered index member without asking for access to a path
     /// the request did not name.
     #[doc(hidden)]

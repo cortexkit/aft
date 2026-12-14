@@ -333,6 +333,16 @@ pub fn live_rows(conn: &Connection) -> rusqlite::Result<Vec<GrantRow>> {
     Ok(rows)
 }
 
+/// Read the path of a live grant without changing the saved grants.
+pub fn live_path(conn: &Connection, grant_id: &str) -> rusqlite::Result<Option<PathBuf>> {
+    conn.query_row(
+        &format!("SELECT g.path {LIVE} AND g.grant_id=?1"),
+        [grant_id],
+        |row| row.get::<_, String>(0).map(PathBuf::from),
+    )
+    .optional()
+}
+
 /// Delete the live grant with this id and return it. `None` when no live
 /// grant has the id: never issued, already revoked, or its scope has ended
 /// or been superseded by a newer epoch.
