@@ -60,9 +60,7 @@ fn outline_directory_reports_parse_error_skips() {
     // TypeScript recovers a declaration from the invalid source, so outline
     // shows it as partial. Markdown beyond the nesting guard is a true parse
     // failure and preserves the parse_error skip coverage.
-    let deep_markdown = "# Title\n\n".to_string();
-    deep_markdown.push_str(&"> ".repeat(129));
-    deep_markdown.push_str("x\n");
+    let deep_markdown = format!("# Title\n\n{}x\n", "> ".repeat(129));
     write_file(dir.path(), "src/unparseable.md", &deep_markdown);
 
     let mut aft = AftProcess::spawn();
