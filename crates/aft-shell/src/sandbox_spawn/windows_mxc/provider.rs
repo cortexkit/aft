@@ -103,6 +103,6 @@ pub(crate) fn capture(
         }
         Ok(_) => Err(io::Error::other("MXC provider completion was not confirmed").into()),
         Err(FormatError::Timeout { .. }) => Ok(None),
-        Err(error) => Err(error.into()),
+        Err(error) => Err(io::Error::other(error.to_string()).into()),
     }
 }

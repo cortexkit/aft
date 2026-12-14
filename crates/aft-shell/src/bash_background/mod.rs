@@ -1737,9 +1737,7 @@ pub fn spawn_with_secrets(
         #[cfg(windows)]
         let spawn = BgTaskRegistry::spawn_with_shell_and_layout;
         #[cfg(windows)]
-        if let Some(cleanup) = provider_cleanup {
-            cleanup.disarm();
-        }
+        let _ = provider_cleanup.map(registry::ProviderTaskCleanup::disarm);
         spawn(
             ctx.bash_background(),
             spawn_plan,

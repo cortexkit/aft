@@ -234,9 +234,7 @@ impl BgTaskRegistry {
         self.check_background_slot_typed(slot, &session_id)?;
 
         let timeout_ms = Some(hard_kill.limit().as_millis() as u64);
-        if let Some(cleanup) = prepared_cleanup {
-            cleanup.disarm();
-        }
+        let _ = prepared_cleanup.map(UncommittedLayout::disarm);
         let task_layout = match prepared {
             Some(task) => task,
             None => allocate_task_layout(&storage_dir, &session_id)
