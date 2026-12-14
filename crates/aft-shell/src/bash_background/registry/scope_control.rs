@@ -373,6 +373,45 @@ impl BgTaskRegistry {
             .is_some()
     }
 
+    /// A replay can register a task while its previous registry still owns the
+    /// worker. Release that worker and look for such a replay under the same
+    /// lock, so a replay racing this check either takes over or sees the worker
+    /// is free. If no registry has adopted the task, its record is replayable.
+    #[cfg(unix)]
+    pub(super) fn release_detached_remote_worker(&self, task: &BgTask) {
+        let claims = saved_remote_task_claims()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        task.remote_worker_running.store(false, Ordering::Release);
+        let unfinished = task.lock_state().is_ok_and(|state| {
+            !state.metadata.is_terminal() || remote::needs_terminal_recovery(&state.metadata)
+        });
+        if !unfinished {
+            return;
+        }
+        let adopter = claims.get(&task.task_id).and_then(|claim| {
+            claim
+                .adopters
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .map(|inner| BgTaskRegistry { inner })
+                .find(|registry| {
+                    !registry.inner.detached.load(Ordering::Acquire)
+                        && !registry.holds_remote_workers()
+                        && registry.task(&task.task_id).is_some()
+                })
+        });
+        if let Some(adopter) = adopter {
+            adopter.claim_task_notices(task);
+            if let Err(error) = adopter.resume_remote_task(&task.task_id) {
+                log::warn!(
+                    "saved remote task {}: worker handoff failed: {error}",
+                    task.task_id
+                );
+            }
+        }
+    }
+
     /// Restore an unfinished saved remote task into this registry, sharing
     /// one in-memory task with any other registry that restored it (see
     /// [`SavedRemoteTaskClaim`]).
@@ -421,7 +460,10 @@ impl BgTaskRegistry {
                     && !held
                     && !self.holds_remote_workers()
                     && !task.remote_worker_running.load(Ordering::Acquire)
-                    && !task.is_terminal()
+                    && task.lock_state().is_ok_and(|state| {
+                        !state.metadata.is_terminal()
+                            || remote::needs_terminal_recovery(&state.metadata)
+                    })
                 {
                     self.resume_remote_task(&task_id)?;
                 }
@@ -494,8 +536,13 @@ impl BgTaskRegistry {
                 .map_err(|_| "background watchdog lock poisoned")?
                 .insert(task.task_id.clone(), Arc::clone(task));
         }
+        Ok(self.claim_task_notices(task))
+    }
+
+    #[cfg(unix)]
+    fn claim_task_notices(&self, task: &BgTask) -> bool {
         if self.inner.saved_task_recovery.load(Ordering::Acquire) {
-            return Ok(false);
+            return false;
         }
         // A project registry publishes the task's notices from now on, unless
         // another project registry already does.
@@ -506,11 +553,11 @@ impl BgTaskRegistry {
         let taken = publisher
             .as_ref()
             .and_then(std::sync::Weak::upgrade)
-            .is_some();
+            .is_some_and(|inner| !inner.detached.load(Ordering::Acquire));
         if !taken {
             *publisher = Some(Arc::downgrade(&self.inner));
         }
-        Ok(!taken)
+        !taken
     }
 
     /// Publish the notices of a task this registry has just become the

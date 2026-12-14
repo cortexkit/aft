@@ -78,6 +78,40 @@ async fn exec_remote_reattach_detach_retires_worker_and_replay_gets_outcome() {
 }
 
 #[tokio::test]
+async fn exec_remote_reattach_hands_off_to_registry_that_already_replayed() {
+    let daemon = outage_daemon_with_replay(OutageReplay::RejectedFrameOnce).await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = PausedReattachClock::new(dir.path());
+    let mut pauses = clock.control_pauses();
+    let mut exits = clock.worker_exits();
+    let (_, task_id, paths) =
+        persist_accepted_with_snapshot(dir.path(), daemon.connection.clone(), "true");
+    let original = registry();
+    original.replay_session(dir.path(), "session").unwrap();
+    next_pause(&mut pauses).await;
+    let successor = registry();
+    successor.replay_session(dir.path(), "session").unwrap();
+    let old_task = original.task(&task_id).unwrap();
+    let adopted_task = successor.task(&task_id).unwrap();
+    assert!(Arc::ptr_eq(&old_task, &adopted_task));
+    assert_eq!(remote_workers(&task_id), (1, 0), "no concurrent follower");
+
+    original.detach();
+    tokio::time::timeout(TEST_LIMIT, exits.wait_for(|count| *count == 2))
+        .await
+        .expect("the original worker must stop and its successor must finish")
+        .unwrap();
+    assert_eq!(remote_workers(&task_id), (2, 2));
+    assert_eq!(
+        read_task(&paths.json).unwrap().status,
+        BgTaskStatus::Completed
+    );
+    assert_eq!(fs::read(&paths.stdout).unwrap(), b"AB");
+    assert_eq!(daemon.methods("exec.attach").len(), 2);
+    assert!(daemon.methods("exec.run").is_empty());
+}
+
+#[tokio::test]
 async fn exec_remote_reattach_rejected_frames_back_off_to_thirty_seconds() {
     let daemon = outage_daemon_with_replay(OutageReplay::RejectedFrame).await;
     let dir = tempfile::tempdir().unwrap();
