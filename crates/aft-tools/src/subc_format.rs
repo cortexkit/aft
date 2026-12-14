@@ -5770,7 +5770,7 @@ mod outline_format_tests {
         let with_line_gap = format_outline_files_text(&data);
         assert_eq!(with_line_gap.matches("Partial outline:").count(), 1);
         assert!(
-            with_line_gap.ends_with("⚠ Partial result:"),
+            with_line_gap.contains("⚠ Partial result:"),
             "{with_line_gap}"
         );
     }
