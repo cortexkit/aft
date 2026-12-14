@@ -37,6 +37,11 @@ const PLUGIN_ONLY_KEYS: &[&str] = &[
 pub fn settings_declaration() -> Value {
     let mut schema = editor_schema();
     let fields = schema["properties"].as_object_mut().expect("raw settings");
+    // Older user files can still reach the daemon before a plugin rewrites them.
+    fields.insert(
+        "restrict_to_project_root".into(),
+        json!({"type": "boolean", "x-ck-hidden": true}),
+    );
     let overrides = harness::fields(fields);
     let harnesses = fields.get_mut("harnesses").expect("harness map");
     harnesses["additionalProperties"] = json!({"type": "object", "properties": overrides});

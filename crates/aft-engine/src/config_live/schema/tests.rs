@@ -41,6 +41,19 @@ fn config_settings_daemon_accepts_legacy_user_config() {
     );
 }
 
+#[test]
+fn config_settings_daemon_accepts_all_declared_user_keys() {
+    // Keep retired fields here after removing them from the editor schema:
+    // the daemon still reads files written by releases that declared them.
+    let user: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/settings_wire/user_all_declared_keys.json"
+    ))
+    .unwrap();
+    validated()
+        .validate_layer(Layer::User, &user, &ValidationContext::new("aft", None))
+        .expect("the daemon accepts the historical user settings inventory");
+}
+
 fn user_fixture(value: Value) -> crate::config_resolve::ConfigTier {
     crate::config_resolve::ConfigTier {
         tier: "user".into(),
@@ -725,7 +738,15 @@ fn outside_project_declaration_is_simple_live_and_user_only() {
     assert_eq!(outside["x-ck-level"], "simple");
     assert_eq!(outside["x-ck-apply"], "live");
     assert_eq!(outside["x-ck-layers"], json!(["user"]));
-    assert!(fields.get("restrict_to_project_root").is_none());
+    for fields in [
+        fields,
+        &fields["harnesses"]["patternProperties"][MAP_KEY]["properties"],
+    ] {
+        let legacy = &fields["restrict_to_project_root"];
+        assert_eq!(legacy["x-ck-hidden"], true);
+        assert_eq!(legacy["x-ck-layers"], json!(["user"]));
+        assert!(legacy.get("default").is_none());
+    }
 
     let context = ValidationContext::default();
     for setting in ["allow", "ask", "refuse"] {

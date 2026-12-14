@@ -85,6 +85,46 @@ fn settings_declaration_accepts_a_missing_synapse_model_for_discovery() {
 }
 
 #[test]
+fn settings_legacy_outside_project_overrides_defaults_but_not_explicit_values() {
+    use ::subc_config::{Layer, LayerValue, Schema, ValidationContext};
+    use aft_base::config::OutsideProject;
+
+    let schema = Schema::new(crate::config_live::schema::settings_declaration()).unwrap();
+    for (explicit, legacy, expected) in [
+        (None, true, OutsideProject::Refuse),
+        (None, false, OutsideProject::Ask),
+        (Some("ask"), true, OutsideProject::Ask),
+        (Some("allow"), true, OutsideProject::Allow),
+    ] {
+        let mut block = json!({"restrict_to_project_root": legacy});
+        if let Some(value) = explicit {
+            block["file_access"] = json!({"outside_project": value});
+        }
+        let mut user = block.clone();
+        user["harnesses"] = json!({"mcp:test/root": block});
+        let tuple = schema
+            .review_tuple(
+                &[LayerValue::new(Layer::User, user)],
+                &ValidationContext::default(),
+            )
+            .unwrap();
+        let view = ConfigView::new(
+            0,
+            tuple.effective,
+            tuple.sources,
+            vec![],
+            ConfigStatus::Unstamped,
+        );
+        let (tier, config) = resolve_user(&view).unwrap();
+        assert_eq!(config.file_access.outside_project, expected);
+        let resolved: Value = serde_json::from_str(&tier.doc).unwrap();
+        let harness = &resolved["harnesses"]["mcp:test/root"];
+        assert!(harness.get("restrict_to_project_root").is_none());
+        assert_eq!(harness["file_access"]["outside_project"], json!(expected));
+    }
+}
+
+#[test]
 fn settings_declaration_accepts_vault_references_but_not_literal_api_keys() {
     use ::subc_config::{Layer, LayerValue, RefusalCode, Schema, ValidationContext};
 
@@ -629,14 +669,35 @@ async fn settings_first_declaration_timeout_is_retried_without_a_push() {
     .unwrap();
 }
 
-#[tokio::test(start_paused = true)]
-async fn settings_startup_permanent_get_refusal_is_degraded_without_retry() {
-    permanent_startup_refusal("config.get", "value_invalid").await;
+#[test]
+fn settings_startup_permanent_get_refusal_is_degraded_without_retry() {
+    check_permanent_startup_refusal("config.get", "value_invalid");
 }
 
-#[tokio::test(start_paused = true)]
-async fn settings_startup_permanent_declare_refusal_is_degraded_without_retry() {
-    permanent_startup_refusal("config.declare", "declaration_order").await;
+#[test]
+fn settings_startup_permanent_declare_refusal_is_degraded_without_retry() {
+    check_permanent_startup_refusal("config.declare", "declaration_order");
+}
+
+fn check_permanent_startup_refusal(op: &str, code: &str) {
+    let (_, logs) = crate::logging::capture_log_lines(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(permanent_startup_refusal(op, code))
+    });
+    let expected = format!("ERROR daemon refused settings startup request {op} ({code}); detail=");
+    let refusals: Vec<_> = logs
+        .iter()
+        .filter_map(|line| line.strip_prefix(&expected))
+        .collect();
+    assert_eq!(refusals.len(), 1, "{logs:?}");
+    assert_eq!(
+        serde_json::from_str::<Value>(refusals[0]).unwrap(),
+        json!({"path":"/old_setting", "rule":"unknown_key"})
+    );
 }
 
 async fn permanent_startup_refusal(op: &str, code: &str) {
