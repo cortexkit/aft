@@ -2594,11 +2594,11 @@ fn submit_admitted_bash(
                     let worker_escape = worker_jail && translated.args.contains_key("escape_sandbox");
                     let no_shell_permission_responder = no_shell_permission_responder && !worker_escape;
                     if let Some(grants) = permissions_granted {
-                        // Entering consent with an empty grant list does not
-                        // give the caller a way to answer host shell questions.
-                        if matches!(bind_trust, BindTrust::Untrusted)
-                            || (!program_call && !worker_escape && shell_permission_responder)
-                        {
+                        // Programs and worker escapes honor `bash_permissions`.
+                        // Every head keeps the scanner, including a head whose
+                        // route has nobody to answer shell questions: its
+                        // outside-project and host deny rules still apply.
+                        if (!program_call && !worker_escape) || matches!(bind_trust, BindTrust::Untrusted) {
                             translated.args.insert("permissions_requested".to_string(), Value::Bool(true));
                         }
                         let head = !program_call

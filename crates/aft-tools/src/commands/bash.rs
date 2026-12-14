@@ -531,18 +531,8 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
             {
                 return response;
             }
-            if no_responder && !params.permissions_requested && !ctx.config().bash_permissions {
-                // Ordinary command patterns serve host allow/ask/deny rules.
-                // Keep every other kind of request, and Bash requests that carry
-                // a reason, cannot be read, have no reusable pattern, or name a
-                // target path.
-                asks.retain(|ask| {
-                    ask.kind != crate::bash_permissions::PermissionKind::Bash
-                        || ask.reason.is_some()
-                        || ask.unreadable
-                        || ask.always.is_empty()
-                        || !ask.targets.is_empty()
-                });
+            if no_responder {
+                retain_escape_safety_asks(ctx, &mut asks);
             }
             if (no_responder && !asks.is_empty())
                 || !permissions_granted_cover(&asks, &params.permissions_granted)
@@ -704,6 +694,11 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
         ctx.filter_bash_outside_asks(&req.id, &mut permission_asks, local_trusted_shell)
     {
         return response;
+    }
+    if host_escalation.is_some() && crate::bash_permissions::no_shell_permission_responder() {
+        // The escape branch above already refused this rerun's remaining
+        // safety asks; the person's card approved the command itself.
+        retain_escape_safety_asks(ctx, &mut permission_asks);
     }
     let scanner_requires_approval = !permission_asks.is_empty()
         && !permissions_granted_cover(&permission_asks, &params.permissions_granted);
@@ -1019,6 +1014,29 @@ fn scanner_permission_asks(
     } else {
         Vec::new()
     }
+}
+
+/// The asks that survive an escape on a route with nobody to answer shell
+/// questions. The server turns the scanner on for every head's escape, so it
+/// emits a plain Bash pattern ask for any command, there only for host
+/// allow/ask/deny rules. The person's escape card approves the exact command,
+/// so drop those plain patterns unless `bash_permissions` is configured. Keep
+/// every other kind of ask, and Bash asks that carry a reason, cannot be read,
+/// have no reusable pattern, or name a target path.
+fn retain_escape_safety_asks(
+    ctx: &AppContext,
+    asks: &mut Vec<crate::bash_permissions::PermissionAsk>,
+) {
+    if ctx.config().bash_permissions {
+        return;
+    }
+    asks.retain(|ask| {
+        ask.kind != crate::bash_permissions::PermissionKind::Bash
+            || ask.reason.is_some()
+            || ask.unreadable
+            || ask.always.is_empty()
+            || !ask.targets.is_empty()
+    });
 }
 
 fn conservative_powershell_permission_asks(
