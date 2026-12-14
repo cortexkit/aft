@@ -157,6 +157,35 @@ fn get_bool(block: &Map<String, Value>, container: &str, leaf: &str) -> Option<b
     block.get(container)?.as_object()?.get(leaf)?.as_bool()
 }
 
+/// Choose the current value for a block with the retired `restrict_to_project_root` key.
+/// A default inserted by the daemon is not an explicit setting.
+#[doc(hidden)]
+pub fn outside_project_replacement(
+    block: &Map<String, Value>,
+    canonical_is_default: bool,
+) -> Option<&str> {
+    let (old, new) = RETIRED_OUTSIDE_PROJECT;
+    let legacy = block.get(old)?;
+    let (container, leaf) = new.split_once('.').expect("outside-project leaf path");
+    let container = block.get(container);
+    let canonical = container.and_then(|object| object.get(leaf));
+    match (
+        container,
+        canonical.filter(|_| !canonical_is_default),
+        legacy.as_bool(),
+    ) {
+        (_, Some(Value::String(value)), _)
+            if matches!(value.as_str(), "allow" | "ask" | "refuse") =>
+        {
+            Some(value.as_str())
+        }
+        (None | Some(Value::Object(_)), None, Some(restricted)) => {
+            Some(if restricted { "refuse" } else { "ask" })
+        }
+        _ => None,
+    }
+}
+
 /// Repair the retired outside-project setting before the other repairs. False
 /// means this user block needs a manual fix and must be left alone.
 fn repair_outside_project(
@@ -167,9 +196,9 @@ fn repair_outside_project(
     notes: &mut Vec<String>,
 ) -> Result<bool, String> {
     let (old, new) = RETIRED_OUTSIDE_PROJECT;
-    let Some(legacy) = raw.get(old) else {
+    if !raw.contains_key(old) {
         return Ok(true);
-    };
+    }
     let old_path = path_of(prefix, &[old]);
     let old_key = old_path.join(".");
     if tier == FixTier::Project {
@@ -182,20 +211,9 @@ fn repair_outside_project(
 
     let (container, leaf) = new.split_once('.').expect("outside-project leaf path");
     let canonical = raw.get(container).and_then(|object| object.get(leaf));
-    let chosen = match (raw.get(container), canonical, legacy.as_bool()) {
-        (_, Some(Value::String(value)), _)
-            if matches!(value.as_str(), "allow" | "ask" | "refuse") =>
-        {
-            Some(value.as_str())
-        }
-        (None | Some(Value::Object(_)), None, Some(restricted)) => {
-            Some(if restricted { "refuse" } else { "ask" })
-        }
-        _ => None,
-    };
     let new_path = path_of(prefix, &[container, leaf]);
     let new_key = new_path.join(".");
-    let Some(value) = chosen else {
+    let Some(value) = outside_project_replacement(raw, false) else {
         notes.push(format!(
             "AFT did not change {old_key}. Set {new_key} to `allow`, `ask` or `refuse`, then remove {old_key}."
         ));
