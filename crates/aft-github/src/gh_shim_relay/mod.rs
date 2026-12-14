@@ -2071,9 +2071,18 @@ async fn open_and_send(
                     crate::slog_info!("gh_shim relay: plexus doesn't advertise github.read.bulk; sending github_read as a tool call");
                 }
             }
-            Err(reason) => crate::slog_warn!(
-                "gh_shim relay: plexus role.describe failed ({reason}); using the legacy request"
-            ),
+            Err(reason) => {
+                crate::slog_warn!(
+                    "gh_shim relay: plexus role.describe failed ({reason}); using the legacy request"
+                );
+                // No gate ran, but a legacy read without a digest is still
+                // sent: log the fallback decision with the same keys so the
+                // send is not mistaken for an undocumented `sent`.
+                capabilities::WriteCapabilities::log_read_fallback(
+                    &body,
+                    capabilities::REASON_DESCRIBE_UNAVAILABLE,
+                );
+            }
         }
     }
     let deadline = tokio::time::Instant::now() + reply_timeout;
@@ -2084,9 +2093,15 @@ async fn open_and_send(
         }
         // Old providers reject extra read fields before sending to GitHub. Keep
         // the route and operation, and retry once without extending the deadline.
+        // Log the fallback send: the gate said `sent`, but this send carries
+        // no digest.
         if let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) {
             if let Some(object) = body[key].as_object_mut() {
                 object.remove("action_digest");
+                capabilities::WriteCapabilities::log_read_fallback(
+                    &body,
+                    capabilities::REASON_PROVIDER_REJECTED,
+                );
                 return send_on_route(consumer, &route, &body, remaining, canceled).await;
             }
         }

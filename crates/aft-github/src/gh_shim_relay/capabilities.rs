@@ -8,6 +8,8 @@ pub(crate) const ACTION_DIGEST_UNSUPPORTED: &str = "action_digest_unsupported";
 pub(super) const REASON_CAPABILITY_ABSENT: &str = "capability_absent";
 pub(super) const REASON_NO_VOCABULARY_ACTION: &str = "no_vocabulary_action";
 pub(super) const REASON_UNSUPPORTED_ACTION: &str = "unsupported_action";
+pub(super) const REASON_PROVIDER_REJECTED: &str = "provider_rejected";
+pub(super) const REASON_DESCRIBE_UNAVAILABLE: &str = "describe_unavailable";
 pub(super) const DESCRIBE: &[u8] = br#"{"name":"role.describe","arguments":{}}"#;
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -191,17 +193,18 @@ impl WriteCapabilities {
             return ActionDigestOutcome::omitted_no_vocabulary_action();
         }
         // Action and repository match the existing `gh_shim relay` line for
-        // this read, so the two lines join on those fields.
+        // this read, so the two lines join on those fields. The repository
+        // uses the relay's `log_field` cut so long names match exactly.
         let action = body
             .pointer("/arguments/action")
             .and_then(Value::as_str)
             .unwrap_or("-")
             .to_string();
-        let repository = body
+        let repository_raw = body
             .pointer("/arguments/repository")
             .and_then(Value::as_str)
-            .unwrap_or("-")
-            .to_string();
+            .unwrap_or("-");
+        let repository = super::log_field(repository_raw);
         let outcome = if !advertises(description, ACTION_DIGEST_CAPABILITY) {
             ActionDigestOutcome::omitted_capability_absent()
         } else {
@@ -216,6 +219,37 @@ impl WriteCapabilities {
                 },
             }
         };
+        crate::slog_info!(
+            "gh_shim action_digest: op=github_read action={} repository={} {}",
+            action,
+            repository,
+            outcome.log_fragment()
+        );
+        outcome
+    }
+
+    /// Log a read fallback send that omits the digest, with the same keys as
+    /// the gate line so the retry joins it. Used when Service Connections
+    /// rejects the digest (`provider_rejected`) and when `role.describe`
+    /// fails and a legacy read is sent (`describe_unavailable`). Returns the
+    /// omitted outcome.
+    pub(super) fn log_read_fallback(body: &Value, reason: &'static str) -> ActionDigestOutcome {
+        // Reads may be in tool-call (`arguments`) or bulk (`params`) shape.
+        let args = body
+            .get("arguments")
+            .or_else(|| body.get("params"))
+            .unwrap_or(&Value::Null);
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("-")
+            .to_string();
+        let repository_raw = args
+            .get("repository")
+            .and_then(Value::as_str)
+            .unwrap_or("-");
+        let repository = super::log_field(repository_raw);
+        let outcome = ActionDigestOutcome::Omitted { reason };
         crate::slog_info!(
             "gh_shim action_digest: op=github_read action={} repository={} {}",
             action,
