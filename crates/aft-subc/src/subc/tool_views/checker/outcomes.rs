@@ -129,7 +129,7 @@ fn bash_pages_keep_the_previous_output_as_the_live_shell_fallback() {
         .iter()
         .filter(|(_, entry)| entry.tool.name == "bash")
     {
-        let [.., previous, _, current] = entry.history.as_slice() else {
+        let [.., previous, _, _, current] = entry.history.as_slice() else {
             panic!("expected a live shell output revision for {pin}");
         };
         let schema = &current.record_schema;
