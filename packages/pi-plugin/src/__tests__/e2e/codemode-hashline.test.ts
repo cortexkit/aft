@@ -141,4 +141,33 @@ maybeDescribe("Pi code-mode Hashline reads (real bridge)", () => {
       await harness.cleanup();
     }
   });
+
+  test("an oversized first row leaves the tagged read at the requested offset", async () => {
+    const harness = await createHarness(binary, {
+      noFixtures: true,
+      config: { edit_mode: "hashline" },
+    });
+    try {
+      const path = "oversized.txt";
+      await writeFixture(harness, path, `${"before\n".repeat(9)}${"x".repeat(2 * 1024 * 1024)}\n`);
+      const call = toolCaller(harness, "hashline-empty-page");
+
+      const reply = await call("read", { path, offset: 10, limit: 1, with_hashline_tag: true });
+      expect(reply.structuredContent).toMatchObject({
+        text: "... (output truncated at 1024KB, use startLine/endLine to read sections)",
+      });
+      expect(reply.details).toMatchObject({
+        start_line: 10,
+        end_line: 9,
+        lines_read: 0,
+        truncated: true,
+        complete: false,
+      });
+      const agentText = harness.text(reply);
+      expect(agentText).toContain("lines 10-10 are not addressable)");
+      expect(agentText).not.toContain("10-9");
+    } finally {
+      await harness.cleanup();
+    }
+  });
 });
