@@ -405,7 +405,7 @@ impl LspManager {
                     let full = report.full_document_diagnostic_report;
                     if has_pyright_checker_failure(&key.kind, &full.items) {
                         self.diagnostics.record_failed_check(key, file);
-                        return failed(NO_CURRENT_DIAGNOSTIC_REPORT);
+                        return failed(self.checker_crash_reason(key, file));
                     }
                     items.extend(from_lsp_diagnostics(
                         file.to_path_buf(),

@@ -633,13 +633,25 @@ fn handle_inspect_payload(
             .flat_map(|candidates| &candidates.files)
             .filter(|file| !file.starts_with(&project_root))
             .count();
+        let unwalked_file_roots = scope_candidates
+            .as_ref()
+            .filter(|_| sections.requests_scoped_diagnostics())
+            .map_or(0, |candidates| {
+                unwalked_file_root_count(
+                    &snapshot.project_root,
+                    &project_root,
+                    roots,
+                    &candidates.files,
+                    &snapshot.config,
+                )
+            });
         let complete = in_root_complete
             && scope_candidates
                 .as_ref()
                 .is_none_or(|candidates| candidates.walk_complete);
         (
             roots,
-            (in_root_count + external_count) as u64,
+            (in_root_count + external_count + unwalked_file_roots) as u64,
             complete.into(),
         )
     });
@@ -1054,6 +1066,49 @@ fn scoped_in_root_file_count(
             (count, true)
         },
     )
+}
+
+/// Count the scope's explicit file roots that a language server checks for
+/// this diagnostics request but the ignore-aware project walk does not reach,
+/// such as a git-ignored Python file named directly. Without these the scope
+/// line could say "0 files" while diagnostics report checking the file. A
+/// file no language server handles stays uncounted, as the walk leaves it.
+/// Roots outside the project are counted by the caller.
+fn unwalked_file_root_count(
+    project_root: &Path,
+    canonical_project_root: &Path,
+    scope_roots: &[PathBuf],
+    candidates: &[PathBuf],
+    config: &Config,
+) -> usize {
+    let access = if crate::data_layer::read_fence::active() {
+        crate::project_walk::IgnoreFileAccess::Fenced
+    } else {
+        crate::project_walk::IgnoreFileAccess::Allowed
+    };
+    scope_roots
+        .iter()
+        .filter(|root| root.is_file())
+        .map(|root| (crate::path_identity::canonicalize_normalized(root), root))
+        .filter(|(canonical, _)| {
+            canonical.starts_with(canonical_project_root)
+                && candidates.contains(canonical)
+                && !crate::lsp::registry::servers_for_file(canonical, config).is_empty()
+        })
+        .collect::<BTreeMap<_, _>>()
+        .into_values()
+        .filter(|root| {
+            // The walk prunes to this one path, so it reads only its parents.
+            crate::callgraph::walk_project_files_in_scope_while(
+                project_root,
+                access,
+                std::slice::from_ref(*root),
+                || true,
+            )
+            .next()
+            .is_none()
+        })
+        .count()
 }
 
 fn scoped_runtime_notes(

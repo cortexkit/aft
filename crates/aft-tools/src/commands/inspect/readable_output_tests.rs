@@ -244,6 +244,33 @@ fn whole_repo_inspect_preview_orders_errors_and_warnings_before_findings_and_gap
 }
 
 #[test]
+fn inspect_python_checker_crash_has_no_retry_advice() {
+    for (reason, line, headline) in [
+        (
+            "checker_crashed: the language server's checker crashed on this file and keeps reporting that crash",
+            "- Python errors: 1 file; the checker crashed. Run pyright on the file directly to check it.",
+            "(the checker crashed). Run pyright on the file directly to check it.",
+        ),
+        (
+            "checker_crashed_after_restart: the language server's checker crashed on this file again after AFT restarted the server",
+            "- Python errors: 1 file; the checker crashed, even after a restart. Run pyright on the file directly to check it.",
+            "(the checker crashed, even after a restart). Run pyright on the file directly to check it.",
+        ),
+    ] {
+        let mut payloads = fresh_payloads_for_all_categories();
+        payloads.insert(
+            InspectCategory::Diagnostics,
+            diagnostics(Vec::new(), vec![failure("python", reason, &["tool.py"])]),
+        );
+        let outcome = header_response(&payloads, &Sections::summary_only());
+        let text = outcome.data["text"].as_str().unwrap();
+        assert!(text.lines().any(|actual| actual == line), "{text}");
+        assert!(text.contains(headline), "{text}");
+        assert!(!text.contains("Retry"), "{text}");
+    }
+}
+
+#[test]
 fn inspect_python_checker_progress_is_distinct_from_startup() {
     for (reason, wording) in [
         (
