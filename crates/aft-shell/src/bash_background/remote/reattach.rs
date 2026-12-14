@@ -13,12 +13,22 @@ fn owes_owner_pause_cancel(metadata: &PersistedTask) -> bool {
 }
 
 impl BgTaskRegistry {
-    pub(super) fn remote_worker_should_stop(&self, task: &BgTask) -> Result<bool, String> {
+    pub(super) fn remote_worker_should_stop(&self, task: &Arc<BgTask>) -> Result<bool, String> {
         if self.inner.detached.load(Ordering::Acquire) {
             return Ok(true);
         }
-        let state = task.state.lock().map_err(|_| "task lock poisoned")?;
-        Ok(state.metadata.is_terminal() && !owes_owner_pause_cancel(&state.metadata))
+        let terminal = {
+            let state = task.state.lock().map_err(|_| "task lock poisoned")?;
+            state.metadata.is_terminal() && !owes_owner_pause_cancel(&state.metadata)
+        };
+        if terminal {
+            // A task whose remote execution was refused can already be
+            // terminal when its owner's pause starts a recovery worker. With
+            // no runner cancel owed, stopping before resubmission is the
+            // outcome the owner is waiting for.
+            self.settle_owner_pause_without_resubmit(task);
+        }
+        Ok(terminal)
     }
 
     pub(super) async fn attach_remote(
