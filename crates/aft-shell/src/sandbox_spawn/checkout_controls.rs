@@ -53,6 +53,10 @@ mod mxc_project_controls_test;
 #[path = "windows_mxc/profile/controls.rs"]
 mod mxc_controls_test;
 
+#[cfg(all(test, not(windows)))]
+#[path = "windows_mxc/profile/tool_homes.rs"]
+mod mxc_tool_homes_test;
+
 #[cfg(unix)]
 pub(super) fn strict_control_roots(
     projects: &[PathBuf],
