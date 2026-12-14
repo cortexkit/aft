@@ -38,10 +38,24 @@ impl Recovery<'_> {
         let nodes = heredoc::preorder(root);
         if nodes
             .iter()
-            .any(|&node| readability::locale_quote(node, source))
+            .filter(|node| node.kind() == "variable_assignment")
+            .filter_map(|node| node.child_by_field_name("name"))
+            .any(|name| node_text(source, name) == "POSIXLY_CORRECT")
         {
             return Vec::new();
         }
+        // A translation can change the argv of its command or where its
+        // redirect points, not the words in an independent statement.
+        let locale_quotes: Vec<_> = nodes
+            .iter()
+            .filter(|&&node| readability::locale_quote(node, source))
+            .map(Node::start_byte)
+            .collect();
+        let has_locale_quote = |node: Node<'_>| {
+            locale_quotes
+                .get(locale_quotes.partition_point(|&start| start < node.start_byte()))
+                .is_some_and(|&start| start < node.end_byte())
+        };
         let mut targets: Vec<AccessGrant> = Vec::new();
         let mut report = |target, operation, exemption| {
             let PathArgTarget::Path(path) = target else {
@@ -71,16 +85,26 @@ impl Recovery<'_> {
             let Some(mut args) = redirect_args::arguments(command, source) else {
                 return Vec::new();
             };
-            let Some(head) = command
-                .child_by_field_name("name")
-                .and_then(|node| decode_literal_word(node_text(source, node)))
-            else {
+            let Some(head_node) = command.child_by_field_name("name") else {
+                continue;
+            };
+            if has_locale_quote(head_node) {
+                // A translated command name could name a shell builtin that
+                // changes how the rest of the line is parsed.
+                return Vec::new();
+            }
+            let Some(head) = decode_literal_word(node_text(source, head_node)) else {
                 continue;
             };
             args.extend(heredoc_args.get(&command).into_iter().flatten().copied());
+            let translated =
+                has_locale_quote(command) || args.iter().copied().any(has_locale_quote);
             let words: Vec<_> = args.iter().map(|&node| node_text(source, node)).collect();
-            if may_enable_aliases(&head, &words) {
+            if aliases_may_expand(syntax, &head, &words, translated) {
                 return Vec::new();
+            }
+            if translated {
+                continue;
             }
             let in_function = std::iter::successors(command.parent(), Node::parent)
                 .any(|parent| parent.kind() == "function_definition");
@@ -203,7 +227,7 @@ impl Recovery<'_> {
 
         for node in nodes
             .into_iter()
-            .filter(|node| node.kind() == "file_redirect")
+            .filter(|&node| node.kind() == "file_redirect" && !has_locale_quote(node))
         {
             collect_redirect_targets_with(source, node, &literal_word_target, &mut |target| {
                 if let RedirectTarget::Path {
@@ -257,22 +281,89 @@ impl Recovery<'_> {
     }
 }
 
-fn may_enable_aliases(head: &str, words: &[&str]) -> bool {
-    let args = match head {
-        "shopt" => words,
-        "builtin" | "command" => match words.split_first() {
-            Some((head, rest)) if decode_literal_word(head).as_deref() == Some("shopt") => rest,
-            _ => return false,
-        },
-        _ => return false,
+fn aliases_may_expand(
+    syntax: ShellSyntax,
+    head: &str,
+    mut words: &[&str],
+    translated: bool,
+) -> bool {
+    let mut resolved = None;
+    while matches!(resolved.as_deref().unwrap_or(head), "builtin" | "command") {
+        if translated {
+            return true;
+        }
+        let Some((word, rest)) = words.split_first() else {
+            return false;
+        };
+        let Some(word) = decode_literal_word(word) else {
+            return false;
+        };
+        words = rest;
+        if word != "--" {
+            resolved = Some(word);
+        }
+    }
+    let builtin = resolved.as_deref().unwrap_or(head);
+    // POSIX shells already expand aliases. A POSIX payload with no alias
+    // definitions or hidden code can still name ordinary literal targets.
+    if syntax == ShellSyntax::Posix && matches!(builtin, "alias" | "eval" | "." | "source") {
+        return true;
+    }
+    if !matches!(builtin, "shopt" | "set" | "eval") {
+        return false;
+    }
+    if translated {
+        return true;
+    }
+    if builtin == "eval" {
+        // A literal eval payload can explicitly turn on aliases or POSIX
+        // mode. Don't treat an unrelated eval as an alias-mode instruction.
+        return words
+            .iter()
+            .filter_map(|word| decode_literal_word(word))
+            .any(|code| {
+                code.contains("expand_aliases")
+                    || code.contains("posix")
+                    || code.contains("POSIXLY_CORRECT")
+            });
+    }
+    let args = words.iter().map(|word| decode_literal_word(word));
+    if builtin == "set" {
+        let mut args = args;
+        while let Some(option) = args.next() {
+            match option.as_deref() {
+                None => return true,
+                Some("-" | "--") => break,
+                Some(option) if !option.starts_with(['-', '+']) => break,
+                Some(option) if option.ends_with('o') => {
+                    if let Some(name) = args.next() {
+                        if option.starts_with('-')
+                            && name.as_deref().is_none_or(|name| name == "posix")
+                        {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        return false;
+    }
+    let Some(args) = args.collect::<Option<Vec<_>>>() else {
+        return true;
     };
-    // Unknown options could enable aliases, changing how Bash parses later
-    // words. An ordinary alias definition does not enable them on its own.
-    args.iter().any(|word| {
-        decode_literal_word(word)
-            .as_deref()
-            .is_none_or(|word| word == "expand_aliases")
-    })
+    let mut args = args.iter().map(String::as_str).peekable();
+    // Queries and disables cannot switch on alias expansion or POSIX mode.
+    let mut enables = false;
+    let mut set_mode = false;
+    while let Some(arg) = args.next_if(|arg| arg.starts_with('-') && *arg != "-") {
+        if arg == "--" {
+            break;
+        }
+        enables |= arg.contains('s');
+        set_mode |= arg.contains('o');
+    }
+    enables && args.any(|arg| arg == if set_mode { "posix" } else { "expand_aliases" })
 }
 
 pub(super) fn literal_word_target(raw: &str) -> PathArgTarget {

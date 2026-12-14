@@ -177,10 +177,17 @@ fn parse(source: &str, files: &mut Vec<String>) -> Known<()> {
                 input.delimited(delim, false)?;
                 if substitute {
                     input.substitute_flags();
+                    let executes = input.eat(b'e');
+                    if executes {
+                        input.substitute_flags();
+                    }
                     if input.eat(b'w') {
                         input.line_operand(Some(files))?;
                         // Keep the command unreadable; only refusal uses the
                         // file name that was recovered from the flag.
+                        return Err(());
+                    }
+                    if executes {
                         return Err(());
                     }
                 }
@@ -249,10 +256,13 @@ impl Script<'_> {
     }
 
     fn line_operand(&mut self, files: Option<&mut Vec<String>>) -> Known<()> {
-        // Text and file operands run to the end of the line. Escapes and
-        // possible command separators make the script unreadable here.
+        // GNU sed includes semicolons and braces in `w` file names. Recover
+        // the full name for outside-path refusal, but still return Err so
+        // these scripts keep their generic approval ask otherwise.
         let operand = self.0;
-        self.skip(|ch| !matches!(ch, b'\n' | b'\\' | b';' | b'}'));
+        self.skip(|ch| {
+            !matches!(ch, b'\n' | b'\\') && (files.is_some() || !matches!(ch, b';' | b'}'))
+        });
         if self.peek().is_some_and(|ch| ch != b'\n') {
             return Err(());
         }
@@ -263,6 +273,9 @@ impl Script<'_> {
             let name = name.trim_start_matches([' ', '\t']);
             if !name.is_empty() {
                 files.push(name.to_owned());
+            }
+            if name.contains([';', '}']) {
+                return Err(());
             }
         }
         Ok(())

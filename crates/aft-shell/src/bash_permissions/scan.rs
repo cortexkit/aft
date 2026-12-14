@@ -1764,16 +1764,7 @@ fn walk_shell_commands_with_effects(
         } else {
             literal_word(raw)
         };
-        let Some(word) = word else {
-            return false;
-        };
-        let negative_index = word.strip_prefix('-').is_some_and(|index| {
-            !index.is_empty() && index.chars().all(|character| character.is_ascii_digit())
-        });
-        word != "-"
-            && !word.starts_with('+')
-            && !negative_index
-            && (options_ended || !word.starts_with('-'))
+        word.is_some_and(|word| pushd_directory_word(&word, options_ended))
     }
     /// Return the physical-mode change and whether the arguments are only known options.
     fn set_options(parts: &[Part]) -> (SetModeChange, bool) {
@@ -2970,6 +2961,16 @@ fn is_dynamic_node(node: Node<'_>) -> bool {
     )
 }
 
+fn pushd_directory_word(word: &str, options_ended: bool) -> bool {
+    let negative_index = word
+        .strip_prefix('-')
+        .is_some_and(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()));
+    word != "-"
+        && !word.starts_with('+')
+        && !negative_index
+        && (options_ended || !word.starts_with('-'))
+}
+
 /// Follow directory changes, marking an unknowable destination as unknown
 /// until an absolute literal change (or bare `cd` to HOME) restores the base.
 /// `cdpath` tells whether the shell may search `CDPATH` for a relative
@@ -2984,11 +2985,6 @@ fn track_cwd_change(
     scan_cwd: &mut Option<PathBuf>,
     directory_stack: &mut super::tracked_cwd::DirStack,
 ) {
-    let args = parts.iter().skip(1).map(|part| part.text.as_str());
-    let options_only = args
-        .clone()
-        .map(unquote)
-        .all(|arg| arg.starts_with('-') && arg != "-");
     let target = |cwd: &Option<PathBuf>| {
         let cwd = cwd.as_deref();
         path_args(parts)
@@ -3038,8 +3034,15 @@ fn track_cwd_change(
             }
         }
         "pushd" => {
-            let rotates = options_only
-                || args.clone().any(|arg| unquote(arg).starts_with(['+', '-']))
+            let mut args = parts
+                .iter()
+                .skip(1)
+                .map(|part| part.text.as_str())
+                .peekable();
+            let options_ended = args
+                .next_if(|raw| crate::bash_parse::decode_literal_word(raw).as_deref() == Some("--"))
+                .is_some();
+            let rotates = args.any(|arg| !pushd_directory_word(&unquote(arg), options_ended))
                 || path_args(parts).count() != 1;
             let next = if rotates {
                 None
