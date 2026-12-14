@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -9,6 +10,26 @@ use super::executable_case::{basename, host_patterns, program_name, ExecutableNa
 use super::{indirect::ShellSyntax, PermissionScanHost};
 
 use super::{arity, PermissionAsk, PermissionKind};
+
+type OmittedTargets = Vec<(AccessOperation, PathBuf)>;
+
+thread_local! {
+    static OMITTED_TARGETS: RefCell<Option<OmittedTargets>> = const { RefCell::new(None) };
+}
+
+/// Outside-directory asks omit project and temp paths. Check the named paths
+/// themselves against hard floors before allowing an unsandboxed launch.
+pub fn capture_omitted_targets<T>(scan: impl FnOnce() -> T) -> (T, OmittedTargets) {
+    struct Restore(Option<OmittedTargets>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OMITTED_TARGETS.replace(self.0.take());
+        }
+    }
+    let _restore = Restore(OMITTED_TARGETS.replace(Some(Vec::new())));
+    let result = scan();
+    (result, OMITTED_TARGETS.take().unwrap_or_default())
+}
 
 mod operands;
 use operands::{copy_path, copy_tar_reader, file_operands, symbolic_link_path};
@@ -3935,6 +3956,11 @@ pub(super) fn push_external_path(
     read_exemption: Option<ReadExemption<'_>>,
 ) {
     if within(path, project_root) || super::is_system_temp_path(path) {
+        OMITTED_TARGETS.with_borrow_mut(|targets| {
+            if let Some(targets) = targets {
+                targets.push((operation, path.to_path_buf()));
+            }
+        });
         return;
     }
     if operation == AccessOperation::Read && read_exemption.is_some_and(|is_exempt| is_exempt(path))

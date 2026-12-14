@@ -721,7 +721,7 @@ async fn sandbox_escape_head_scanner_asks_before_the_card_and_keeps_its_approval
 
 #[cfg(unix)]
 #[tokio::test]
-async fn sandbox_escape_broca_classic_head_returns_echo_ask_without_card() {
+async fn sandbox_escape_broca_classic_head_files_one_card_and_preserves_refusals() {
     use super::super::{bash, remote_policy, Flags, Priority, PROTOCOL_VERSION};
     use crate::{config_resolve, db::call_ledger, harness::Harness};
 
@@ -750,9 +750,9 @@ async fn sandbox_escape_broca_classic_head_returns_echo_ask_without_card() {
     assert_eq!(config.sandbox.escape, SandboxEscape::Ask);
     assert!(!config.bash_permissions);
 
-    let session = "alfonso:head:agent_8c1a90a53dcf9ed7";
+    let session = "alfonso:head:agent_broca_fixture";
     let mut scope = stamp(session, "head", None);
-    scope.attributes.agent_id = Some("agent_8c1a90a53dcf9ed7".into());
+    scope.attributes.agent_id = Some("agent_broca_fixture".into());
     let mut identity = identity(&root, Some(scope));
     let data = Arc::get_mut(&mut identity.0).unwrap();
     data.harness = "broca".into();
@@ -809,7 +809,7 @@ async fn sandbox_escape_broca_classic_head_returns_echo_ask_without_card() {
             &Arc::new(DispatchPathMetrics::new()),
             |req, ctx| crate::commands::bash::handle(&req, ctx),
             identity.root.clone(),
-            root,
+            root.clone(),
             identity.session.clone(),
             "broca-first-card".into(),
             RouteChannel {
@@ -848,33 +848,104 @@ async fn sandbox_escape_broca_classic_head_returns_echo_ask_without_card() {
         );
     }
 
-    let terminal = tokio::time::timeout(Duration::from_secs(10), async {
-        let held = completed.recv().await.expect("permission hold marker");
-        assert_eq!(held.text_for_test(), None);
-        completed.recv().await.expect("terminal bash reply")
-    })
-    .await
-    .expect("a scanner refusal does not wait for a phone answer");
-    let response = terminal.response_for_test();
-    assert!(!response.success, "{response:?}");
+    let held = tokio::time::timeout(Duration::from_secs(10), completed.recv())
+        .await
+        .expect("permission hold marker")
+        .unwrap();
+    assert_eq!(held.text_for_test(), None);
+    let card = tokio::select! {
+        card = wait_for_request(&f.fake) => card,
+        done = completed.recv() => panic!("expected a sandbox escape card, got {:?}",
+            done.as_ref().and_then(|done| done.text_for_test())),
+    };
+    assert_eq!(card["kind"], "sandbox_escape");
+    assert_eq!(card["sandbox_escape"]["command"], "echo first-card");
+    assert_eq!(card["sandbox_escape"]["escapes_level"], "credentials");
+    let card_key = card["sandbox_escape"]["call_key"].as_str().unwrap();
+    assert!(completed.try_recv().is_err());
+    assert!(f.fake.calls("consent.report_execution").is_empty());
+    f.fake
+        .answer(card_key, answer(&card, "answered", Some("run_once")));
+    let done = escape_reply(completed).await;
+    let response = done.response_for_test();
+    assert!(response.success, "{response:?}");
+    assert_eq!(response.data["exit_code"], 0);
+    assert_eq!(
+        done.text_for_test().unwrap().matches("first-card").count(),
+        1
+    );
+    assert_eq!(f.fake.calls("consent.report_execution").len(), 1);
+
+    let invoke = |command: &str, escape: bool| {
+        let mut args = json!({"command": command, "wait": true});
+        if escape {
+            args["escape_sandbox"] = json!("Check permissions before a host launch.");
+        }
+        let _ask_route = crate::access_policy::ask_route_guard(Some(
+            access_grants::ask_route_for_call(&identity, "bash", &args),
+        ));
+        submit_head_bash(&f, &identity, "broca-permission-control", args).0
+    };
+
+    let ordinary = escape_reply(invoke("echo ordinary", false)).await;
+    assert!(
+        ordinary.response_for_test().success,
+        "{:?}",
+        ordinary.response_for_test()
+    );
+    assert!(ordinary.text_for_test().unwrap().contains("ordinary"));
+
+    let outside = f.dir.path().join("elsewhere.txt");
+    let outside_cmd = format!("cat '{}'", outside.display());
+    f.ctx.update_config(|cfg| {
+        cfg.file_access.outside_project = crate::config::OutsideProject::Refuse
+    });
+    let refused = escape_reply(invoke(&outside_cmd, true)).await;
+    assert_eq!(
+        refused.response_for_test().data["code"],
+        "path_outside_root"
+    );
+
+    f.ctx
+        .update_config(|cfg| cfg.file_access.outside_project = crate::config::OutsideProject::Ask);
+    let ask = escape_reply(invoke(&outside_cmd, true)).await;
+    assert_eq!(
+        ask.response_for_test().data["code"],
+        crate::protocol::ERROR_PERMISSION_REQUIRED
+    );
+    assert_eq!(
+        ask.text_for_test().unwrap(),
+        format!("Permission required to read {}. This session cannot approve shell permissions. The command was not run.", crate::policy_path::policy_path(&outside).display()),
+    );
+
+    let denied = root.join("private.txt");
+    std::fs::write(&denied, "fixture denied by policy").unwrap();
+    f.ctx
+        .update_config(|cfg| cfg.sandbox.read_deny = vec![denied.clone()]);
+    let floor = escape_reply(invoke(&format!("cat '{}'", denied.display()), true)).await;
+    assert_eq!(floor.response_for_test().data["code"], "path_access_denied");
+
+    let unreadable = escape_reply(invoke("echo '", true)).await;
+    let response = unreadable.response_for_test();
     assert_eq!(
         response.data["code"],
         crate::protocol::ERROR_PERMISSION_REQUIRED
     );
-    assert_eq!(response.data["message"], "bash command requires permission");
-    assert_eq!(
-        response.data["asks"],
-        json!([{"kind": "bash", "patterns": ["echo first-card"], "always": ["echo *"]}]),
-    );
-    assert!(f.fake.calls("consent.request").is_empty());
+    assert_eq!(response.data["asks"][0]["unreadable"], true);
+    assert_eq!(unreadable.text_for_test().unwrap(),
+        "Permission required to run echo '. This session cannot approve shell permissions. The command was not run.");
+
+    assert_eq!(f.fake.calls("consent.request").len(), 1);
     let db = db.lock().unwrap();
-    records::install(&db).unwrap();
+    let entry = records::get(&db, card_key).unwrap().unwrap();
+    assert_eq!(entry.decision, "run_once");
+    assert_eq!(entry.exit_code, Some(0));
     let count: u64 = db
         .query_row("SELECT COUNT(*) FROM sandbox_escape_records", [], |row| {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(count, 0);
+    assert_eq!(count, 1);
 }
 
 #[cfg(unix)]

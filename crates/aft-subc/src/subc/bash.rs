@@ -2156,6 +2156,16 @@ fn submit_admitted_bash(
     let ask_route = crate::access_policy::current_ask_route();
     let ask_unavailable =
         run_scoped && matches!(ask_route, crate::access_policy::AskRoute::Unavailable);
+    let shell_permission_responder = matches!(
+        ask_route,
+        crate::access_policy::AskRoute::Plugin { .. }
+            | crate::access_policy::AskRoute::Elicitation { .. }
+    );
+    let no_shell_permission_responder = !program_call
+        && !shell_permission_responder
+        && secret_identity
+            .as_ref()
+            .is_some_and(|identity| identity.reply_policy().model_only);
     // Reuse the admitted context so formatting a hint cannot wait on the scheduler lock.
     let disabled = secret_identity
         .as_ref()
@@ -2578,11 +2588,17 @@ fn submit_admitted_bash(
                             );
                         }
                     };
+                    // A worker's sandbox escape honors `bash_permissions`, and the
+                    // consent layer turns its shell questions into the worker's own
+                    // card, so it never counts as a call without a responder.
+                    let worker_escape = worker_jail && translated.args.contains_key("escape_sandbox");
+                    let no_shell_permission_responder = no_shell_permission_responder && !worker_escape;
                     if let Some(grants) = permissions_granted {
-                        // Programs and worker escapes honor `bash_permissions`.
-                        // Plugin heads still need asks for their host's shell rules.
-                        let worker_escape = worker_jail && translated.args.contains_key("escape_sandbox");
-                        if (!program_call && !worker_escape) || matches!(bind_trust, BindTrust::Untrusted) {
+                        // Entering consent with an empty grant list does not
+                        // give the caller a way to answer host shell questions.
+                        if matches!(bind_trust, BindTrust::Untrusted)
+                            || (!program_call && !worker_escape && shell_permission_responder)
+                        {
                             translated.args.insert("permissions_requested".to_string(), Value::Bool(true));
                         }
                         let head = !program_call && !worker_escape && matches!(bind_trust, BindTrust::FirstParty);
@@ -2706,8 +2722,9 @@ fn submit_admitted_bash(
                                                                            })
                                                                       })
                                                                   };
-                                                                  #[cfg(not(test))]
-                                                                  let response = crate::bash_background::with_schema_pin(schema_pin, run_dispatch);
+                                                                   let run_dispatch = || crate::bash_permissions::with_no_shell_permission_responder(no_shell_permission_responder, run_dispatch);
+                                                                   #[cfg(not(test))]
+                                                                   let response = crate::bash_background::with_schema_pin(schema_pin, run_dispatch);
                                                                   #[cfg(test)]
                                                                   let response = with_bash_timing_for_test(spawn_timing_for_test.clone(), || crate::bash_background::with_schema_pin(schema_pin, run_dispatch));
                                                                    let response = refuse_run_permission_ask(response, ask_unavailable);
