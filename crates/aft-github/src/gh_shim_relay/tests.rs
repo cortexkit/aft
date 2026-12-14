@@ -3369,3 +3369,257 @@ async fn shim_binding_version_check_retries_only_a_pre_send_outage_once() {
     assert_eq!(reply, transport_refusal("plexus", denied));
     assert_eq!(transport.calls().len(), 1);
 }
+
+/// The action-digest gate logs where it decides and returns the decision.
+/// One test per outcome path below; each asserts the gate's return value,
+/// which is what the new `gh_shim action_digest:` line prints.
+#[tokio::test]
+async fn action_digest_gate_reports_sent_for_write_and_read() {
+    // Write sent: capable provider plus a vendored bot action.
+    let daemon = fake_daemon(DaemonScript {
+        reply: Some(Arc::new(|body, _| {
+            if body["name"] == "role.describe" {
+                json!({"capabilities": [capabilities::ACTION_DIGEST_CAPABILITY]})
+            } else {
+                json!({"result": {"sent": true}})
+            }
+        })),
+        ..Default::default()
+    })
+    .await;
+    let transport = daemon.transport().await;
+    let consumer = transport.consumer().await.unwrap();
+    transport
+        .write_capabilities
+        .discover(consumer.clone())
+        .unwrap()
+        .await
+        .unwrap();
+    let mut body = github_call(
+        json!({"op":"bot_request", "request_nonce":"sent-nonce", "request":{"action":"issue comment"}}),
+    );
+    let outcome = transport
+        .write_capabilities
+        .prepare_write(&consumer, &mut body);
+    match &outcome {
+        capabilities::ActionDigestOutcome::Sent { prefix } => {
+            let digest = body["arguments"]["action_digest"]
+                .as_str()
+                .expect("digest inserted");
+            assert_eq!(digest.len(), 64);
+            assert_eq!(prefix, &digest[..12]);
+        }
+        other => panic!("expected sent, got {other:?}"),
+    }
+
+    // Read sent: capable provider plus a vendored read action.
+    let mut body = json!({"name":"github_read", "arguments":{"action":"github.search.code", "repository":"cortexkit/aft", "args":{"q":"needle"}}});
+    let description = json!({"capabilities":[capabilities::ACTION_DIGEST_CAPABILITY]});
+    let outcome = capabilities::WriteCapabilities::prepare_read(&mut body, &description);
+    match &outcome {
+        capabilities::ActionDigestOutcome::Sent { prefix } => {
+            let digest = body["arguments"]["action_digest"]
+                .as_str()
+                .expect("digest inserted");
+            assert_eq!(prefix, &digest[..12]);
+        }
+        other => panic!("expected sent, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn action_digest_gate_omitted_without_capability() {
+    // Write omitted: provider never advertised the capability.
+    let daemon = fake_daemon(DaemonScript::default()).await;
+    let transport = daemon.transport().await;
+    let consumer = transport.consumer().await.unwrap();
+    let mut body = github_call(
+        json!({"op":"bot_request", "request_nonce":"absent-nonce", "request":{"action":"issue comment"}}),
+    );
+    let outcome = transport
+        .write_capabilities
+        .prepare_write(&consumer, &mut body);
+    assert_eq!(
+        outcome,
+        capabilities::ActionDigestOutcome::Omitted {
+            reason: capabilities::REASON_CAPABILITY_ABSENT
+        }
+    );
+    assert!(body["arguments"].get("action_digest").is_none());
+
+    // Read omitted: same, without the capability advertisement.
+    let mut body = json!({"name":"github_read", "arguments":{"action":"github.search.code", "repository":"cortexkit/aft", "args":{"q":"needle"}}});
+    let outcome = capabilities::WriteCapabilities::prepare_read(&mut body, &json!({}));
+    assert_eq!(
+        outcome,
+        capabilities::ActionDigestOutcome::Omitted {
+            reason: capabilities::REASON_CAPABILITY_ABSENT
+        }
+    );
+}
+
+#[tokio::test]
+async fn action_digest_gate_omitted_without_vocabulary_action() {
+    // Write omitted: capable provider but no digest for this action.
+    let daemon = fake_daemon(DaemonScript {
+        reply: Some(Arc::new(|body, _| {
+            if body["name"] == "role.describe" {
+                json!({"capabilities": [capabilities::ACTION_DIGEST_CAPABILITY]})
+            } else {
+                json!({"result": {"sent": true}})
+            }
+        })),
+        ..Default::default()
+    })
+    .await;
+    let transport = daemon.transport().await;
+    let consumer = transport.consumer().await.unwrap();
+    transport
+        .write_capabilities
+        .discover(consumer.clone())
+        .unwrap()
+        .await
+        .unwrap();
+    let mut body = github_call(
+        json!({"op":"bot_request", "request_nonce":"unknown-nonce", "request":{"action":"unknown-action-not-for-log"}}),
+    );
+    let outcome = transport
+        .write_capabilities
+        .prepare_write(&consumer, &mut body);
+    assert_eq!(
+        outcome,
+        capabilities::ActionDigestOutcome::Omitted {
+            reason: capabilities::REASON_NO_VOCABULARY_ACTION
+        }
+    );
+
+    // Read omitted: capable provider but no digest for this action.
+    let mut body = json!({"name":"github_read", "arguments":{"action":"unknown.read", "repository":"cortexkit/aft", "args":{}}});
+    let description = json!({"capabilities":[capabilities::ACTION_DIGEST_CAPABILITY]});
+    let outcome = capabilities::WriteCapabilities::prepare_read(&mut body, &description);
+    assert_eq!(
+        outcome,
+        capabilities::ActionDigestOutcome::Omitted {
+            reason: capabilities::REASON_NO_VOCABULARY_ACTION
+        }
+    );
+}
+
+#[test]
+fn action_digest_gate_omitted_for_unsupported_read() {
+    // Reads that cannot map to a single vocabulary action report
+    // `unsupported_action`; writes never return this reason.
+    let mut body = json!({"name":"github_read", "arguments":{"action":"github.repo.get", "repository":"cortexkit/aft", "args":{"path":"unsupported/path"}}});
+    let description = json!({"capabilities":[capabilities::ACTION_DIGEST_CAPABILITY]});
+    let outcome = capabilities::WriteCapabilities::prepare_read(&mut body, &description);
+    assert_eq!(
+        outcome,
+        capabilities::ActionDigestOutcome::Omitted {
+            reason: capabilities::REASON_UNSUPPORTED_ACTION
+        }
+    );
+    assert!(body["arguments"].get("action_digest").is_none());
+}
+
+/// When Service Connections rejects the digest, the retry sends without it
+/// and logs `omitted reason=provider_rejected` with the same keys, so the
+/// earlier `sent` line is not mistaken for the send that reached GitHub.
+#[test]
+fn read_fallback_logs_provider_rejected_when_digest_rejected() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let daemon = rt.block_on(fake_daemon(DaemonScript {
+        reply: Some(Arc::new(|body, _| {
+            if body["name"] == "role.describe" {
+                return json!({"capabilities": [capabilities::ACTION_DIGEST_CAPABILITY]});
+            }
+            // Live providers reject the extra field before sending to GitHub.
+            if body["arguments"]["action_digest"].is_string()
+                || body["params"]["action_digest"].is_string()
+            {
+                return json!({"error":{"code":"invalid_request","message":"github_read requires only action, repository (string or string array), and args (object)","transmission":"not_sent"}});
+            }
+            json!({"result": {"sent": true}})
+        })),
+        ..Default::default()
+    }));
+    let transport = rt.block_on(daemon.transport());
+    let selector = scope_selector(&read_worker_stamp());
+    let tool = read_call(
+        &serde_json::from_value(read_params("unused")["request"].clone()).unwrap(),
+        false,
+    );
+    let (result, lines) = crate::logging::capture_log_lines(|| {
+        rt.block_on(transport.plexus("/p", "read-fallback", Some(&selector), tool))
+    });
+    let reply = result.unwrap();
+    assert_eq!(
+        reply,
+        json!({"result": {"sent": true}}),
+        "retry without digest sends"
+    );
+    let sent = lines
+        .iter()
+        .find(|line| line.contains("action_digest=sent"))
+        .expect("gate logs sent");
+    let omitted = lines
+        .iter()
+        .find(|line| line.contains("action_digest=omitted reason=provider_rejected"))
+        .expect("fallback logs provider_rejected");
+    for key in [
+        "op=github_read",
+        "action=github.repo.get",
+        "repository=cortexkit/aft",
+    ] {
+        assert!(sent.contains(key), "{sent}");
+        assert!(omitted.contains(key), "{omitted}");
+    }
+}
+
+/// When `role.describe` fails, the legacy read sends without a digest and
+/// logs `omitted reason=describe_unavailable`. The repository uses the relay
+/// line's `log_field` cut so long names join exactly.
+#[test]
+fn read_fallback_logs_describe_unavailable_with_truncated_repository() {
+    let long_repo = format!("org/{}", "r".repeat(200));
+    let body = json!({"name":"github_read", "arguments":{"action":"github.repo.get", "repository": long_repo, "args":{"path":"pulls/7/files"}}});
+    let (outcome, lines) = crate::logging::capture_log_lines(|| {
+        capabilities::WriteCapabilities::log_read_fallback(
+            &body,
+            capabilities::REASON_DESCRIBE_UNAVAILABLE,
+        )
+    });
+    assert_eq!(
+        outcome,
+        capabilities::ActionDigestOutcome::Omitted {
+            reason: capabilities::REASON_DESCRIBE_UNAVAILABLE
+        }
+    );
+    assert_eq!(lines.len(), 1);
+    let line = &lines[0];
+    assert!(
+        line.contains("action_digest=omitted reason=describe_unavailable"),
+        "{line}"
+    );
+    // The relay line truncates repositories with `log_field` (96 bytes);
+    // the fallback line must match it instead of printing the full name.
+    assert!(
+        !line.contains(&long_repo),
+        "full long name must not appear: {line}"
+    );
+    let truncated = format!("org/{}", "r".repeat(92));
+    assert!(line.contains(&format!("repository={truncated}")), "{line}");
+    assert!(line.contains("action=github.repo.get"), "{line}");
+    // The bulk shape joins on the same keys.
+    let bulk = json!({"method":"github.read.bulk", "params":{"action":"github.repo.get", "repository": long_repo, "args":{}}});
+    let (_, bulk_lines) = crate::logging::capture_log_lines(|| {
+        capabilities::WriteCapabilities::log_read_fallback(
+            &bulk,
+            capabilities::REASON_PROVIDER_REJECTED,
+        )
+    });
+    assert!(bulk_lines[0].contains("action_digest=omitted reason=provider_rejected"));
+    assert!(bulk_lines[0].contains(&format!("repository={truncated}")));
+}
