@@ -49,6 +49,16 @@ impl Fixture {
     }
 
     fn daemon_with_shell(&self, deny_egress: bool, memory: u64, shell: &OsStr) -> AftProcess {
+        self.configure(deny_egress, memory, shell, None)
+    }
+
+    fn configure(
+        &self,
+        deny_egress: bool,
+        memory: u64,
+        shell: &OsStr,
+        env_provider: Option<Value>,
+    ) -> AftProcess {
         let mut env = vec![("SHELL", shell)];
         if deny_egress {
             env.push(("AFT_TEST_MXC_EGRESS_DENY", OsStr::new("1")));
@@ -58,6 +68,13 @@ impl Fixture {
         if memory > 0 {
             bash["memory_limit_mib"] = json!(memory);
         }
+        let mut config = json!({
+            "bash": bash,
+            "sandbox": {"profile": {"head":"strict", "worker":"strict"}, "read_deny": [self.project.join("blocked.txt")]},
+        });
+        if let Some(env_provider) = env_provider {
+            config["shell"] = json!({"env_provider": env_provider});
+        }
         let result = aft.send(&json!({
             "id": "configure-windows-mxc",
             "command": "configure",
@@ -65,14 +82,33 @@ impl Fixture {
             "project_root": self.project,
             "storage_dir": self.storage,
             "bash_permissions": true,
-            "config": user_config(json!({
-                "bash": bash,
-                "sandbox": {"profile": {"head":"strict", "worker":"strict"}, "read_deny": [self.project.join("blocked.txt")]},
-            })),
+            "config": user_config(config),
         }).to_string());
         assert_eq!(result["success"], true, "{result}");
         aft
     }
+}
+
+#[test]
+fn windows_mxc_env_provider_shares_the_shell_scratch() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut aft = fixture.configure(
+        false,
+        0,
+        OsStr::new(""),
+        Some(json!({
+            "kind": "custom",
+            "command": [fixture.project.join("guest.exe"), "env-provider", r#"space and "quotes""#],
+        })),
+    );
+    expect(
+        &mut aft,
+        "if ($env:AFT_MXC_PROVIDER -ne 'ready') { exit 1 }; Get-Content -LiteralPath (Join-Path $env:TEMP 'provider-marker')",
+        "MXC_PROVIDER_READY",
+        0,
+    );
 }
 
 fn run(aft: &mut AftProcess, command: &str, background: bool) -> Value {

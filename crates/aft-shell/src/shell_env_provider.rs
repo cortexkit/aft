@@ -635,6 +635,35 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn mxc_env_provider_does_not_fall_back_to_a_direct_launch() {
+        let project = tempfile::tempdir().unwrap();
+        let output = project.path().join("provider.json");
+        std::fs::write(&output, r#"{"AFT_PROVIDER_TEST":"direct"}"#).unwrap();
+        let provider = fake(ShellEnvProviderKind::Custom, &output);
+        let profile = crate::sandbox_profile::SandboxProfile::build(
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            project.path().into(),
+        )
+        .unwrap();
+        let plan = SpawnPlan::Launcher {
+            profile,
+            launcher_path: project.path().join("missing-launcher.exe"),
+            task_launcher: None,
+        };
+        assert!(matches!(
+            run(&provider, &plan, project.path(), &HashMap::new()),
+            Err(Failure::Spawn(message)) if message == crate::sandbox_spawn::windows_mxc::START_FAILED
+        ));
+    }
+
     #[test]
     fn shell_env_provider_fake_kinds_end_to_end() {
         let project = tempfile::tempdir().unwrap();

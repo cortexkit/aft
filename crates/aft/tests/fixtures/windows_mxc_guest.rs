@@ -38,6 +38,14 @@ fn main() -> io::Result<()> {
             }
         }
         "memory" => allocate()?,
+        "env-provider" => {
+            assert_eq!(args[1], r#"space and "quotes""#);
+            let temp = std::env::temp_dir();
+            assert_eq!(temp.file_name().and_then(|name| name.to_str()), Some("mxc-temp"));
+            std::fs::write(temp.join("provider-marker"), "MXC_PROVIDER_READY")?;
+            println!(r#"{{"AFT_MXC_PROVIDER":"ready"}}"#);
+            0
+        },
         "tree" => {
             let mut child = Command::new(std::env::current_exe()?).args(["wait", "leaf"]).spawn()?;
             std::fs::write("tree.pid", child.id().to_string())?;
