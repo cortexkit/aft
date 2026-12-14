@@ -243,21 +243,18 @@ async fn sandbox_escape_catalog_uses_the_stamped_sessions_own_level() {
     );
 }
 
+/// A head on the `direct` session host. Its replies are not model-only, so its
+/// caller receives the scanner's structured asks and may retry with their
+/// grants; it is still a session host, so it can file sandbox escape cards.
 #[cfg(unix)]
-fn head_with_plugin(f: &Fixture) -> RouteIdentity {
+fn head_with_host(f: &Fixture) -> RouteIdentity {
     let mut identity = head(f);
     let data = Arc::get_mut(&mut identity.0).unwrap();
-    data.harness = "opencode".into();
-    let AuthenticatedPrincipal::RouteBind {
-        harness,
-        principal_id,
-        ..
-    } = &mut data.spawn_principal
-    else {
+    let AuthenticatedPrincipal::RouteBind { principal_id, .. } = &mut data.spawn_principal else {
         unreachable!("head fixture has an authenticated route bind");
     };
-    *harness = "opencode".into();
-    *principal_id = Some("reserved:opencode".into());
+    *principal_id = Some("direct".into());
+    assert!(!identity.reply_policy().model_only);
     identity
 }
 
@@ -663,7 +660,7 @@ async fn sandbox_escape_head_scanner_asks_before_the_card_and_keeps_its_approval
     let f = fixture(FakeCingulate::up());
     f.ctx
         .update_config(|config| config.sandbox.profile.head = SandboxMode::Strict);
-    let identity = head_with_plugin(&f);
+    let identity = head_with_host(&f);
     assert!(identity.run_owner.is_none());
     let marker = identity.project_root.join("head-escape-marker");
     let command = format!("printf x >> {}", marker.display());
@@ -921,7 +918,12 @@ async fn sandbox_escape_broca_classic_head_files_one_card_and_preserves_refusals
     clear_sandbox_spawn_test_seam(&root);
     let ordinary_response = ordinary.response_for_test();
     if ordinary_response.success {
-        assert!(ordinary.text_for_test().unwrap().contains("ordinary"));
+        let text = ordinary.text_for_test();
+        assert!(
+            text.as_deref()
+                .is_some_and(|text| text.contains("ordinary")),
+            "{ordinary_response:?} {text:?}"
+        );
     } else {
         // The unit binary cannot re-exec as an AFT sandbox launcher. Reaching
         // the native plan still proves the ordinary call did not get a host ask.
@@ -1093,7 +1095,7 @@ async fn sandbox_escape_allow_keeps_shell_scanner_and_launches_once() {
     f.ctx
         .update_config(|config| config.sandbox.profile.head = SandboxMode::Strict);
     publish_escape_setting(&f, SandboxEscape::Allow);
-    let identity = head_with_plugin(&f);
+    let identity = head_with_host(&f);
     let marker = identity.project_root.join("scanner-marker");
     let mut arguments = json!({
         "command": format!("printf x >> {}", marker.display()),
