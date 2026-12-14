@@ -62,11 +62,12 @@ mod prelude {
     pub(crate) use std::{future::Future, sync::atomic::AtomicU64};
     #[cfg(unix)]
     pub(crate) use subc_protocol::{
-        scope::ScopeSelector,
         session::{ModuleControlCommand, ModuleControlRequest},
         Flags, Priority, RouteTarget,
     };
-    pub(crate) use subc_protocol::{Frame, FrameType, Principal, PROTOCOL_VERSION};
+    pub(crate) use subc_protocol::{
+        scope::ScopeSelector, Frame, FrameType, Principal, PROTOCOL_VERSION,
+    };
     #[cfg(unix)]
     pub(crate) use subc_transport::{read_frame, write_frame};
     pub(crate) use tokio::sync::{mpsc, oneshot, Notify};
