@@ -12,10 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const FIXTURE: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../aft/tests/fixtures/perf_sweep.txt"
-));
+const FIXTURE: &str = include_str!("../../../../../aft/tests/fixtures/perf_sweep.txt");
 const SINCE: u64 = 1_735_689_600_000;
 fn profile_fixture() -> Value {
     json!({"threads": [

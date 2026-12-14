@@ -15,14 +15,13 @@ fn a13_channel0_health_reply_does_not_access_hashline_stores_at_capacity() {
         "probe must run with the snapshot store at MAX_SNAPSHOT_PATHS"
     );
 
-    let health_mentions_hashline =
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/subc/health.rs"))
-            .lines()
-            .filter(|line| {
-                let trimmed = line.trim_start();
-                !trimmed.starts_with("//") && !trimmed.starts_with('*')
-            })
-            .any(|line| line.contains("hashline"));
+    let health_mentions_hashline = include_str!("../../../../../src/subc/health.rs")
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            !trimmed.starts_with("//") && !trimmed.starts_with('*')
+        })
+        .any(|line| line.contains("hashline"));
     assert!(
         !health_mentions_hashline,
         "subc health source must not reference hashline (channel-0 isolation)"
