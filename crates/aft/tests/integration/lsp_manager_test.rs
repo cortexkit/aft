@@ -1429,6 +1429,54 @@ fn sourcekit_scratch_path_is_per_checkout_and_outside_workspace() {
 }
 
 #[test]
+fn sourcekit_refuses_a_replaced_cache_root_before_spawn() {
+    let temp_dir = tempdir().unwrap();
+    let root = temp_dir.path().join("workspace");
+    let source = swift_fixture(&root);
+    let log = temp_dir.path().join("sourcekit-initialization.jsonl");
+    let cache_parent = temp_dir.path().join("cache-volume");
+    fs::create_dir(&cache_parent).unwrap();
+    let mut config = Config {
+        storage_dir: Some(temp_dir.path().join("storage")),
+        cache_dir: Some(cache_parent.clone()),
+        ..Config::default()
+    };
+    let warning = aft::root_cache::prepare_cache_root_for_test(&mut config);
+    assert!(warning.is_none(), "cache root not enrolled: {warning:?}");
+    // Release the lease before replacing the volume so this also runs on Windows.
+    config.cache_lease = None;
+    fs::remove_dir_all(&cache_parent).unwrap();
+    fs::create_dir(&cache_parent).unwrap();
+
+    let mut manager = LspManager::new();
+    manager.override_binary(ServerKind::SourceKit, fake_server_path());
+    manager.set_extra_env(
+        "AFT_FAKE_LSP_INITIALIZATION_LOG",
+        &log.display().to_string(),
+    );
+    let outcomes = crate::test_helpers::settled_lsp(&mut manager, |startup_manager| {
+        startup_manager.ensure_server_for_file_detailed(&source, &config)
+    });
+
+    assert!(outcomes.successful.is_empty(), "outcomes: {outcomes:?}");
+    let Some(ServerAttemptResult::SpawnFailed { reason, .. }) =
+        outcomes.attempts.first().map(|attempt| &attempt.result)
+    else {
+        panic!("SourceKit was not refused before spawning: {outcomes:?}");
+    };
+    assert!(
+        reason.contains(aft::root_cache::CACHE_DIR_UNAVAILABLE),
+        "unexpected refusal: {reason}"
+    );
+    assert!(!log.exists(), "SourceKit received an initialize request");
+    assert_eq!(
+        fs::read_dir(&cache_parent).unwrap().count(),
+        0,
+        "the replacement cache volume was populated"
+    );
+}
+
+#[test]
 fn sourcekit_user_initialization_options_win() {
     let temp_dir = tempdir().unwrap();
     let root = temp_dir.path().join("workspace");
