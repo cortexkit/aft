@@ -629,6 +629,98 @@ async fn settings_first_declaration_timeout_is_retried_without_a_push() {
     .unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn settings_startup_permanent_get_refusal_is_degraded_without_retry() {
+    permanent_startup_refusal("config.get", "value_invalid").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn settings_startup_permanent_declare_refusal_is_degraded_without_retry() {
+    permanent_startup_refusal("config.declare", "declaration_order").await;
+}
+
+async fn permanent_startup_refusal(op: &str, code: &str) {
+    tokio::time::timeout(Duration::from_secs(600), async {
+        let (writer, mut written) = mpsc::channel(16);
+        let (incoming_tx, mut incoming_rx) = mpsc::channel(16);
+        let replies = readiness::PendingControlReplies::default();
+        let metrics = Arc::new(DispatchPathMetrics::new());
+        let control = readiness::DaemonControl::new(
+            writer.clone(),
+            metrics.clone(),
+            PROTOCOL_VERSION,
+            vec![],
+            vec![],
+            replies.clone(),
+            2,
+        );
+        let ctx = crate::subc::test_support::test_ctx();
+        let schema = sample_schema();
+        let declaration = ConfigDeclareRequest::new(schema.clone(), "/config/aft.jsonc", vec![]);
+        let (boot, ()) = tokio::join!(
+            startup::drive_first_view(
+                &control,
+                &ctx,
+                (Some((declaration, Schema::new(schema).unwrap())), false),
+                &mut incoming_rx,
+                &replies,
+                &writer,
+                &metrics
+            ),
+            async {
+                let (declare_corr, first) = next(&mut written).await;
+                assert_eq!(first["op"], "config.declare");
+                let corr = if op == "config.get" {
+                    incoming(
+                        &incoming_tx,
+                        frame(
+                            FrameType::Response,
+                            declare_corr,
+                            json_as(golden!("config_declare_reply")),
+                        ),
+                    )
+                    .await;
+                    let (corr, get) = next(&mut written).await;
+                    assert_eq!(get["op"], op);
+                    corr
+                } else {
+                    declare_corr
+                };
+                let error = ErrorBody::new(code, "settings refused")
+                    .with_detail(json!({"path":"/old_setting", "rule":"unknown_key"}));
+                incoming(&incoming_tx, frame(FrameType::Error, corr, json!(error))).await;
+
+                tokio::time::sleep(Duration::from_secs(120)).await;
+                assert!(
+                    written.try_recv().is_err(),
+                    "startup retried {op} after {code}"
+                );
+                incoming(
+                    &incoming_tx,
+                    frame(FrameType::Request, 41, json!({"op":"health.check"})),
+                )
+                .await;
+                let (_, health) = next(&mut written).await;
+                assert_eq!(health["status"], "degraded");
+                assert_eq!(
+                    health["metrics"]["settings"],
+                    json!({"ready": false, "reason": code})
+                );
+                let line = health["detail"].as_str().unwrap();
+                assert!(line.contains(code), "{health}");
+                assert!(
+                    !line.contains("/old_setting"),
+                    "health must name only the code"
+                );
+                drop(incoming_tx);
+            },
+        );
+        assert!(matches!(boot, Ok(Err(ModuleLoopExit::ConnectionLost))));
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn settings_changed_fetches_and_applies_pending_generation_before_ack() {
     tokio::time::timeout(Duration::from_secs(30), async {

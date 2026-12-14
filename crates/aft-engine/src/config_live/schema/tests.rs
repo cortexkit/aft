@@ -6,6 +6,41 @@ fn validated() -> Schema {
     Schema::new(settings_declaration()).expect("Subconscious accepts the declaration")
 }
 
+#[test]
+fn config_settings_daemon_accepts_legacy_user_config() {
+    let schema = validated();
+    let mut user = json!({
+        "gh_shim": {"binary_path": "/mock/bin/ck-aft"},
+        "git": {"co_author": "auto"},
+        "restrict_to_project_root": false,
+        "semantic": {"backend": "synapse", "model": "mock-embed", "timeout_ms": 60000},
+        "harnesses": {"opencode": {"bash": {"env": {"CARGO_INCREMENTAL": "1"}}}},
+        "bash": {
+            "subagent_background": true, "rewrite": true, "compress": true,
+            "background": true, "disclaim_privacy": false
+        },
+        "remote_exec": {"enabled": true, "default_demand": "linux"},
+        "subc": {"connection_file": "/mock/subc-connection.json"},
+        "lsp": {"idle_minutes": 10, "worker_rust_analyzers": 0},
+        "search": {"rerank": {"backend": "synapse", "model": "mock-reranker", "top_n": 20}},
+        "github": {"read": true, "write": true, "shim": true},
+        "disabled_tools": [],
+        "indexes": {"trigram": true, "semantic": true}
+    });
+    let context = ValidationContext::new("aft", None);
+    let base = schema.validate_layer(Layer::User, &user, &context);
+    user.as_object_mut()
+        .unwrap()
+        .remove("restrict_to_project_root");
+    let without_retired = schema.validate_layer(Layer::User, &user, &context);
+    user["harnesses"]["opencode"]["restrict_to_project_root"] = json!(true);
+    let harness = schema.validate_layer(Layer::User, &user, &context);
+    assert!(
+        base.is_ok() && without_retired.is_ok() && harness.is_ok(),
+        "base: {base:?}; without retired key: {without_retired:?}; harness: {harness:?}"
+    );
+}
+
 fn user_fixture(value: Value) -> crate::config_resolve::ConfigTier {
     crate::config_resolve::ConfigTier {
         tier: "user".into(),
