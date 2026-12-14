@@ -533,7 +533,8 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
             }
             if no_responder && !params.permissions_requested && !ctx.config().bash_permissions {
                 // Ordinary command patterns serve host allow/ask/deny rules.
-                // Keep all unresolved, unreadable and external requests.
+                // Keep requests that carry a reason, cannot be read, have no
+                // reusable pattern, or name a target path.
                 asks.retain(|ask| {
                     ask.kind != crate::bash_permissions::PermissionKind::Bash
                         || ask.reason.is_some()

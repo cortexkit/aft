@@ -2589,8 +2589,8 @@ fn submit_admitted_bash(
                         }
                     };
                     // A worker's sandbox escape honors `bash_permissions`, and the
-                    // consent layer turns its shell questions into the worker's own
-                    // card, so it never counts as a call without a responder.
+                    // consent layer asks the person its shell questions through
+                    // Cingulate, so it never counts as a call without a responder.
                     let worker_escape = worker_jail && translated.args.contains_key("escape_sandbox");
                     let no_shell_permission_responder = no_shell_permission_responder && !worker_escape;
                     if let Some(grants) = permissions_granted {

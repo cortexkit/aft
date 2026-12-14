@@ -911,7 +911,7 @@ async fn sandbox_escape_broca_classic_head_files_one_card_and_preserves_refusals
         let _ask_route = crate::access_policy::ask_route_guard(Some(
             access_grants::ask_route_for_call(&identity, "bash", &args),
         ));
-        submit_head_bash(&f, &identity, "broca-permission-control", args).0
+        submit_scoped_bash(&f, &identity, "broca-permission-control", args).0
     };
 
     let ordinary = escape_reply(invoke("echo ordinary", false)).await;
