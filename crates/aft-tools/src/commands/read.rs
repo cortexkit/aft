@@ -4807,6 +4807,108 @@ mod hashline_wiring_tests {
     }
 
     #[test]
+    fn hashline_raw_text_stops_at_the_first_skipped_row() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("gap.txt");
+        let prefix = format!("{}\n", "x".repeat(1_950)).repeat(20);
+        std::fs::write(
+            &path,
+            format!("outside\noutside\n{prefix}{}\nshort\n", "w".repeat(3_000)),
+        )
+        .unwrap();
+        let ctx = registered_context(&root);
+        let mut req = request_for(&path);
+        req.params["raw_text"] = json!("hashline");
+        req.params["start_line"] = json!(3);
+        req.params["_hashline_requested_path"] = json!("gap.txt");
+
+        let tagged = handle_read(&req, &ctx);
+        assert!(tagged.success, "{tagged:?}");
+        assert!(tagged.data["hashline_tag"].is_string());
+        let content = tagged.data["content"].as_str().unwrap();
+        assert!(!content.contains("\n23:"));
+        assert!(content.contains("\n24:short\n"));
+        let notice = content.lines().next_back().unwrap();
+        assert!(notice.ends_with("lines 23-23 are not addressable)"));
+        let raw = tagged.data["hashline_raw_text"].as_str().unwrap();
+        assert_eq!(raw.len(), prefix.len() + notice.len() + 1);
+        assert_eq!(raw, format!("{prefix}{notice}\n"));
+    }
+
+    const RAW_HASHLINE_BUDGET_NOTE: &str =
+        "... (output truncated at 1024KB, use startLine/endLine to read sections)";
+
+    #[test]
+    fn hashline_raw_text_omits_an_oversized_first_row() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("oversized.txt");
+        std::fs::write(&path, "x".repeat(4 * 1024 * 1024)).unwrap();
+        let ctx = registered_context(&root);
+        let mut req = request_for(&path);
+        let display = handle_read(&req, &ctx);
+        req.params["raw_text"] = json!("hashline");
+
+        let tagged = handle_read(&req, &ctx);
+        assert!(tagged.success, "read failed: {}", tagged.data["code"]);
+        assert!(tagged.data["hashline_tag"].is_string());
+        assert_eq!(tagged.data["hashline_tag"], display.data["hashline_tag"]);
+        assert_eq!(tagged.data["content"], display.data["content"]);
+        let raw = tagged.data["hashline_raw_text"].as_str().unwrap();
+        assert_eq!(raw.len(), RAW_HASHLINE_BUDGET_NOTE.len());
+        assert_eq!(raw, RAW_HASHLINE_BUDGET_NOTE);
+        assert!(serde_json::to_vec(&tagged).unwrap().len() < 64 * 1024);
+    }
+
+    #[test]
+    fn hashline_raw_text_stops_before_a_row_that_exceeds_the_remaining_budget() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("middle.txt");
+        let wide = "w".repeat(1024 * 1024 - 2);
+        std::fs::write(&path, format!("before\r\n{wide}\r\nafter\n")).unwrap();
+        let ctx = registered_context(&root);
+        let mut req = request_for(&path);
+        req.params["raw_text"] = json!("hashline");
+
+        let tagged = handle_read(&req, &ctx);
+        assert!(tagged.success, "read failed: {}", tagged.data["code"]);
+        assert!(tagged.data["hashline_tag"].is_string());
+        let content = tagged.data["content"].as_str().unwrap();
+        assert!(content.contains("\n2:ww"));
+        assert!(content.contains("\n3:after\n"));
+        let raw = tagged.data["hashline_raw_text"].as_str().unwrap();
+        assert_eq!(
+            raw.len(),
+            "before\r\n".len() + RAW_HASHLINE_BUDGET_NOTE.len()
+        );
+        assert_eq!(raw, format!("before\r\n{RAW_HASHLINE_BUDGET_NOTE}"));
+    }
+
+    #[test]
+    fn hashline_raw_text_keeps_an_exact_budget_row_under_the_result_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("exact.txt");
+        let prefix = format!("{}\n", "\"".repeat(1024 * 1024 - 1));
+        std::fs::write(&path, format!("{prefix}after\n")).unwrap();
+        let ctx = registered_context(&root);
+        let mut req = request_for(&path);
+        req.params["raw_text"] = json!("hashline");
+
+        let tagged = handle_read(&req, &ctx);
+        assert!(tagged.success, "read failed: {}", tagged.data["code"]);
+        assert!(tagged.data["hashline_tag"].is_string());
+        let raw = tagged.data["hashline_raw_text"].as_str().unwrap();
+        assert_eq!(raw.len(), prefix.len() + RAW_HASHLINE_BUDGET_NOTE.len());
+        assert!(raw.starts_with(&prefix));
+        assert!(raw.ends_with(RAW_HASHLINE_BUDGET_NOTE));
+        // JSON escapes each quote, but the full response still fits comfortably.
+        assert!(serde_json::to_vec(&tagged).unwrap().len() < 2 * 1024 * 1024 + 64 * 1024);
+    }
+
+    #[test]
     fn hashline_raw_text_keeps_a_wide_published_row_whole_and_editable() {
         let temp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(temp.path()).unwrap();
