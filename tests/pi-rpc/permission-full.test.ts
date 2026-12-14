@@ -13,6 +13,8 @@ import {
   startAimock,
 } from "./helpers";
 
+const REFUSE_OUTSIDE_PROJECT = { file_access: { outside_project: "refuse" } };
+
 async function withPiTool(
   toolCall: { name: string; arguments: Record<string, unknown> },
   opts: {
@@ -20,14 +22,7 @@ async function withPiTool(
     setup?: (env: PiIsolatedEnv) => Promise<void>;
     onClient?: (client: RpcClient) => void;
     afterTool?: (env: PiIsolatedEnv, toolEnd: Record<string, unknown>) => Promise<void>;
-    /**
-     * Force `restrict_to_project_root: true` in the generated AFT config.
-     * Under true, an out-of-root path is hard-blocked at the plugin layer
-     * with NO ui.confirm prompt (issue #125 — the isolation knob is not a
-     * per-call permission). Under the Pi default (false) the plugin defers
-     * to Rust, which accepts the path.
-     */
-    restrictToProjectRoot?: boolean;
+    aftConfigOverrides?: Record<string, unknown>;
   },
 ) {
   const env = createPiIsolatedEnv();
@@ -45,7 +40,7 @@ async function withPiTool(
       aftPluginDir: resolvePiPluginDir(),
       configDir: env.configDir,
       workdir: env.workdir,
-      restrictToProjectRoot: opts.restrictToProjectRoot,
+      aftConfigOverrides: opts.aftConfigOverrides,
     });
     client = spawned.client;
     opts.onClient?.(client);
@@ -65,11 +60,23 @@ async function withPiTool(
   }
 }
 
+function expectPiRefusal(toolEnd: Record<string, unknown>, path: string) {
+  expect(toolEnd.isError).toBe(true);
+  expect(toolEnd.result).toMatchObject({
+    content: [
+      {
+        type: "text",
+        text: `Blocked: '${path}' is outside the project. This call cannot ask for access.`,
+      },
+    ],
+  });
+}
+
 describe("permission matrix (real Pi RPC)", () => {
   test("project-internal edit does not ask for permission", async () => {
     // Pi's contract matches native Pi tools: mutations inside the project
     // root apply without a confirmation prompt. Only external-directory
-    // paths involve the permission surface (see the strict-mode test below).
+    // paths involve the outside-project policy.
     let uiRequestSeen = false;
     const toolEnd = await withPiTool(
       {
@@ -95,16 +102,7 @@ describe("permission matrix (real Pi RPC)", () => {
     expect(JSON.stringify(toolEnd.result)).toContain("Edited (");
   }, 120_000);
 
-  test("external edit under strict mode is hard-blocked at the plugin layer (no prompt)", async () => {
-    // Issue #125: `restrict_to_project_root` is AFT's full-isolation knob,
-    // NOT a per-call permission. Under true, an out-of-root path is blocked
-    // up front at the plugin layer with a clear error and NO ui.confirm
-    // prompt (a grant could never override Rust's boundary anyway — that was
-    // the "approved but still fails" footgun). The file stays unchanged.
-    //
-    // Pi users who want external paths to work should set
-    // `restrict_to_project_root: false` — the Pi default — which lets Rust
-    // accept the path.)
+  test("outside-project refuse blocks external edit at the plugin layer without prompting", async () => {
     const outsideDir = await mkdtemp(join(tmpdir(), "aft-pi-rpc-outside-"));
     try {
       const target = join(outsideDir, "confirmed-edit.txt");
@@ -117,7 +115,7 @@ describe("permission matrix (real Pi RPC)", () => {
         },
         {
           message: `Edit ${target}.`,
-          restrictToProjectRoot: true,
+          aftConfigOverrides: REFUSE_OUTSIDE_PROJECT,
           onClient: (client) => {
             client.onExtensionUIRequest((request) => {
               uiRequestSeen = true;
@@ -126,18 +124,15 @@ describe("permission matrix (real Pi RPC)", () => {
           },
         },
       );
-      // No prompt under the new contract — blocked up front.
       expect(uiRequestSeen).toBe(false);
-      expect(toolEnd.isError).toBe(true);
-      expect(JSON.stringify(toolEnd.result).toLowerCase()).toMatch(/outside the allowed project/);
-      // The file content stays unchanged.
+      expectPiRefusal(toolEnd, target);
       expect(await readFile(target, "utf8")).toBe("original content\n");
     } finally {
       await rm(outsideDir, { recursive: true, force: true });
     }
   }, 120_000);
 
-  test("external edit under Pi default (restrict_to_project_root: false) skips prompt and succeeds", async () => {
+  test("external edit under the Pi RPC default skips the prompt and succeeds", async () => {
     // The Pi default: no plugin-side prompt, Rust accepts external paths.
     // This is the path the v0.31.0 hang fix unblocked — agents calling
     // grep/write/edit on `~/Work/...` no longer get stuck on an
@@ -169,7 +164,7 @@ describe("permission matrix (real Pi RPC)", () => {
     }
   }, 120_000);
 
-  test("external write under strict mode is blocked (no prompt) and leaves file absent", async () => {
+  test("outside-project refuse blocks external write without prompting or creating the file", async () => {
     const outsideDir = await mkdtemp(join(tmpdir(), "aft-pi-rpc-outside-"));
     try {
       const target = join(outsideDir, "blocked-write.txt");
@@ -178,7 +173,7 @@ describe("permission matrix (real Pi RPC)", () => {
         { name: "write", arguments: { filePath: target, content: "new content\n" } },
         {
           message: `Write ${target}.`,
-          restrictToProjectRoot: true,
+          aftConfigOverrides: REFUSE_OUTSIDE_PROJECT,
           onClient: (client) => {
             client.onExtensionUIRequest(() => {
               uiRequestSeen = true;
@@ -187,15 +182,14 @@ describe("permission matrix (real Pi RPC)", () => {
         },
       );
       expect(uiRequestSeen).toBe(false);
-      expect(toolEnd.isError).toBe(true);
-      expect(JSON.stringify(toolEnd.result).toLowerCase()).toMatch(/outside the allowed project/);
+      expectPiRefusal(toolEnd, target);
       expect(existsSync(target)).toBe(false);
     } finally {
       await rm(outsideDir, { recursive: true, force: true });
     }
   }, 120_000);
 
-  test("external grep under strict mode is blocked (no prompt)", async () => {
+  test("outside-project refuse blocks external grep without prompting", async () => {
     const outsideDir = await mkdtemp(join(tmpdir(), "aft-pi-rpc-outside-"));
     try {
       await writeFile(join(outsideDir, "search.txt"), "needle\n");
@@ -204,7 +198,7 @@ describe("permission matrix (real Pi RPC)", () => {
         { name: "grep", arguments: { pattern: "needle", path: outsideDir } },
         {
           message: `Search ${outsideDir}.`,
-          restrictToProjectRoot: true,
+          aftConfigOverrides: REFUSE_OUTSIDE_PROJECT,
           onClient: (client) => {
             client.onExtensionUIRequest(() => {
               uiRequestSeen = true;
@@ -213,8 +207,42 @@ describe("permission matrix (real Pi RPC)", () => {
         },
       );
       expect(uiRequestSeen).toBe(false);
+      expectPiRefusal(toolEnd, outsideDir);
+    } finally {
+      await rm(outsideDir, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  test("a legacy user config blocks external write without prompting during migration", async () => {
+    const outsideDir = await mkdtemp(join(tmpdir(), "aft-pi-rpc-outside-"));
+    try {
+      const target = join(outsideDir, "legacy-blocked-write.txt");
+      let uiRequestSeen = false;
+      const toolEnd = await withPiTool(
+        { name: "write", arguments: { path: target, content: "new content\n" } },
+        {
+          message: `Write ${target}.`,
+          aftConfigOverrides: { restrict_to_project_root: true },
+          onClient: (client) => {
+            client.onExtensionUIRequest(() => {
+              uiRequestSeen = true;
+            });
+          },
+          afterTool: async (env) => {
+            const config = await readFile(
+              join(env.configDir, "config", "cortexkit", "aft.jsonc"),
+              "utf8",
+            );
+            expect(config).not.toContain('"restrict_to_project_root"');
+            expect(config).toMatch(/"outside_project"\s*:\s*"refuse"/);
+          },
+        },
+      );
+      expect(uiRequestSeen).toBe(false);
       expect(toolEnd.isError).toBe(true);
-      expect(JSON.stringify(toolEnd.result).toLowerCase()).toMatch(/outside the allowed project/);
+      // Rust can refuse the first call before Pi has loaded the rewritten setting.
+      expect(JSON.stringify(toolEnd.result)).toContain("outside the project");
+      expect(existsSync(target)).toBe(false);
     } finally {
       await rm(outsideDir, { recursive: true, force: true });
     }
