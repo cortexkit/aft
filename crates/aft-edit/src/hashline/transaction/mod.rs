@@ -30,8 +30,36 @@ use crate::hashline::syntax::{
 pub struct MvDestinationInput<'a> {
     pub canonical_path: &'a Path,
     pub requested_path: &'a str,
-    /// `None` when the destination path does not exist yet (created-file rollback).
-    pub baseline_bytes: Option<&'a [u8]>,
+    observation: MvDestinationObservation,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MvDestinationObservation {
+    Vacant,
+    Occupied,
+    CaseOnlyAlias,
+}
+
+impl<'a> MvDestinationInput<'a> {
+    /// Observe the destination before waiting for admission, like the source
+    /// baseline. A writer that fills a vacancy while we wait causes baseline
+    /// drift, not an occupied-destination validation refusal.
+    pub fn observe(source: &Path, canonical_path: &'a Path, requested_path: &'a str) -> Self {
+        let observation = if fs::symlink_metadata(canonical_path)
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        {
+            MvDestinationObservation::Vacant
+        } else if crate::edit::case_rename::is_case_only_alias(source, canonical_path) {
+            MvDestinationObservation::CaseOnlyAlias
+        } else {
+            MvDestinationObservation::Occupied
+        };
+        Self {
+            canonical_path,
+            requested_path,
+            observation,
+        }
+    }
 }
 
 /// One patch section ready for transaction planning.
@@ -71,12 +99,18 @@ pub struct PlannedMv {
     pub source_baseline_bytes: Vec<u8>,
     pub dest_canonical: PathBuf,
     pub dest_requested: String,
-    pub dest_existed: bool,
-    pub dest_baseline_bytes: Option<Vec<u8>>,
+    dest_kind: MvDestinationKind,
     pub final_bytes: Vec<u8>,
     pub affected: AffectedRegion,
     pub warnings: Vec<String>,
     pub repair_layers: Vec<&'static str>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MvDestinationKind {
+    New,
+    RemovedEarlier,
+    CaseOnlyAlias,
 }
 
 /// Role of one ordered per-file outcome row.
@@ -207,13 +241,13 @@ pub fn plan_transaction(
     // collapses repeated canonical paths into one final byte image, so Phase 2
     // can journal, baseline-check, write, tag, and count the path exactly once.
     let mut line_sections = Vec::with_capacity(sections.len());
-    let mut source_paths = BTreeSet::<PathBuf>::new();
+    let mut source_paths = BTreeMap::<PathBuf, usize>::new();
     let mut moves = BTreeMap::<PathBuf, MergedMove<'_>>::new();
-    let mut rem_paths = BTreeSet::<PathBuf>::new();
+    let mut rem_paths = BTreeMap::<PathBuf, usize>::new();
 
-    for section in sections {
+    for (index, section) in sections.iter().enumerate() {
         let path = section.canonical_path.to_path_buf();
-        source_paths.insert(path.clone());
+        source_paths.entry(path.clone()).or_insert(index);
         if let Some(previous) = moves.get(&path) {
             return Err(HashlineRejection::parse(format!(
                 "{} is followed by another section for the same canonical source; MV must be the final same-path operation",
@@ -236,7 +270,7 @@ pub fn plan_transaction(
             .iter()
             .any(|operation| matches!(operation, Operation::Rem(_)))
         {
-            rem_paths.insert(path.clone());
+            rem_paths.entry(path.clone()).or_insert(index);
         }
 
         if let (Some(mv), Some(destination)) = (mv_op, section.mv_destination.as_ref()) {
@@ -245,6 +279,8 @@ pub fn plan_transaction(
                 MergedMove {
                     destination: destination.clone(),
                     operation_label: format!("MV at patch line {}", mv.line),
+                    section_index: index,
+                    dest_kind: MvDestinationKind::New,
                 },
             );
         }
@@ -259,8 +295,8 @@ pub fn plan_transaction(
     }
 
     let mut destinations = BTreeSet::new();
-    for (source, mv) in &moves {
-        if rem_paths.contains(source) {
+    for (source, mv) in &mut moves {
+        if rem_paths.contains_key(source) {
             return Err(HashlineRejection::parse(format!(
                 "{} cannot follow REM sections for the same canonical source",
                 mv.operation_label
@@ -272,7 +308,25 @@ pub fn plan_transaction(
                 mv.operation_label
             )));
         }
-        if source_paths.contains(mv.destination.canonical_path) {
+        let destination = mv.destination.canonical_path;
+        mv.dest_kind = if mv.destination.observation == MvDestinationObservation::CaseOnlyAlias {
+            MvDestinationKind::CaseOnlyAlias
+        } else if rem_paths
+            .get(destination)
+            .is_some_and(|&index| index < mv.section_index)
+        {
+            MvDestinationKind::RemovedEarlier
+        } else if mv.destination.observation == MvDestinationObservation::Occupied {
+            return Err(HashlineRejection::parse(format!(
+                "edit: MV destination already exists: {}. Nothing was changed; remove it first with REM if you mean to replace it.",
+                mv.destination.requested_path
+            )));
+        } else {
+            MvDestinationKind::New
+        };
+        if source_paths.contains_key(destination)
+            && mv.dest_kind != MvDestinationKind::RemovedEarlier
+        {
             return Err(HashlineRejection::parse(format!(
                 "{} targets a canonical path that is also edited by another patch section; split the move and destination edit into separate requests",
                 mv.operation_label
@@ -292,17 +346,24 @@ pub fn plan_transaction(
     } = plan_apply(&line_sections, session_registers)?;
     let mut steps = Vec::with_capacity(files.len());
     for planned_source in files {
+        let mut order = source_paths[&planned_source.canonical_path];
         let step = if let Some(mv) = moves.remove(&planned_source.canonical_path) {
             let destination = mv.destination;
-            let dest_existed = destination.baseline_bytes.is_some();
+            // Composed sections usually run at the first section for the source.
+            // If that is before the destination's REM, run the move at its own
+            // section instead so it cannot overwrite the file ahead of REM.
+            if mv.dest_kind == MvDestinationKind::RemovedEarlier
+                && order < source_paths[destination.canonical_path]
+            {
+                order = mv.section_index;
+            }
             PlannedStep::Mv(PlannedMv {
                 source_canonical: planned_source.canonical_path,
                 source_requested: planned_source.requested_path,
                 source_baseline_bytes: planned_source.baseline_bytes,
                 dest_canonical: destination.canonical_path.to_path_buf(),
                 dest_requested: destination.requested_path.to_string(),
-                dest_existed,
-                dest_baseline_bytes: destination.baseline_bytes.map(|bytes| bytes.to_vec()),
+                dest_kind: mv.dest_kind,
                 final_bytes: planned_source.final_bytes,
                 affected: planned_source.affected,
                 warnings: planned_source.warnings,
@@ -312,11 +373,12 @@ pub fn plan_transaction(
             PlannedStep::Mutate(planned_source)
         };
         assert_rollback_available(backups_enabled, &step)?;
-        steps.push(step);
+        steps.push((order, step));
     }
+    steps.sort_by_key(|(order, _)| *order);
 
     Ok(TransactionPlan {
-        steps,
+        steps: steps.into_iter().map(|(_, step)| step).collect(),
         staged_registers,
     })
 }
@@ -325,6 +387,8 @@ pub fn plan_transaction(
 struct MergedMove<'a> {
     destination: MvDestinationInput<'a>,
     operation_label: String,
+    section_index: usize,
+    dest_kind: MvDestinationKind,
 }
 
 /// Preview reuses Phase 1 and renders the planned envelope without any mutation.
@@ -493,9 +557,11 @@ fn assert_rollback_available(
         PlannedStep::Mutate(_) => Err(HashlineRejection::backup_unavailable(
             "backups are disabled; refusing destructive hashline mutation without a restore record",
         )),
-        PlannedStep::Mv(mv) if mv.dest_existed => Err(HashlineRejection::backup_unavailable(
-            "backups are disabled; refusing MV onto an existing destination without a restore record",
-        )),
+        PlannedStep::Mv(mv) if mv.dest_kind == MvDestinationKind::CaseOnlyAlias => {
+            Err(HashlineRejection::backup_unavailable(
+                "backups are disabled; refusing case-only MV without a restore record",
+            ))
+        }
         // New-destination MV keeps a created-file tombstone as its undo identity.
         PlannedStep::Mv(_) => Ok(()),
     }
@@ -817,21 +883,17 @@ fn execute_mv(
         };
     }
 
-    // Destination journal first: existing content backup or created-file tombstone.
-    let dest_backup = if mv.dest_existed {
-        ctx.backups.snapshot_with_op(
-            ctx.session,
-            &mv.dest_canonical,
-            "hashline: MV destination backup",
-            Some(op_id),
-        )
-    } else {
+    // REM already backed up a removed destination. A case-only move backs up
+    // the same entry under its original spelling, not as a separate path.
+    let dest_backup = if mv.dest_kind == MvDestinationKind::New {
         ctx.backups.snapshot_op_tombstone(
             ctx.session,
             op_id,
             &mv.dest_canonical,
             "hashline: MV created destination",
         )
+    } else {
+        Ok(None)
     };
     let Ok(dest_backup_id) = dest_backup else {
         return StepExec::Stopped {
@@ -868,22 +930,30 @@ fn execute_mv(
     };
 
     // Recheck the source and destination while holding the file locks.
+    let case_only = mv.dest_kind == MvDestinationKind::CaseOnlyAlias;
+    let dest_matches = if case_only {
+        crate::edit::case_rename::is_case_only_alias(&mv.source_canonical, &mv.dest_canonical)
+    } else {
+        fs::symlink_metadata(&mv.dest_canonical)
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    };
+    let mut renamed = false;
     let written = if fault_is(ctx, ExecuteFault::BaselineDrift { step: step_index })
         || !baseline_matches(&mv.source_canonical, &mv.source_baseline_bytes)
-        || mv.dest_baseline_bytes.as_ref().map_or_else(
-            || {
-                !fs::symlink_metadata(&mv.dest_canonical)
-                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-            },
-            |expected| !baseline_matches(&mv.dest_canonical, expected),
-        ) {
+        || !dest_matches
+    {
         Err(FileClassification::FailedBaselineDrift)
     } else if fault_is(ctx, ExecuteFault::Write { step: step_index }) {
         Err(FileClassification::FailedWrite)
     } else {
         // Destination durability precedes source unlink.
-        let written = if mv.dest_existed {
-            durable_write(&mv.dest_canonical, &mv.final_bytes)
+        let written = if case_only {
+            crate::edit::case_rename::rename(&mv.source_canonical, &mv.dest_canonical).and_then(
+                |()| {
+                    renamed = true;
+                    durable_write(&mv.dest_canonical, &mv.final_bytes)
+                },
+            )
         } else {
             ensure_parent_dirs(&mv.dest_canonical)
                 .and_then(|_| {
@@ -892,7 +962,10 @@ fn execute_mv(
                 .map(|outcome| outcome.warnings)
         };
         written.map_err(|error| {
-            if !mv.dest_existed && error.kind() == io::ErrorKind::AlreadyExists {
+            if case_only {
+                mv.warnings.push(error.to_string());
+            }
+            if error.kind() == io::ErrorKind::AlreadyExists {
                 FileClassification::FailedBaselineDrift
             } else if error.to_string().contains("durability") {
                 FileClassification::FailedDurability
@@ -907,11 +980,20 @@ fn execute_mv(
             mv.warnings.extend(write_warnings);
         }
         Err(classification) => {
+            let restore_failed = renamed
+                && crate::edit::case_rename::rename(&mv.dest_canonical, &mv.source_canonical)
+                    .is_err_and(|error| {
+                        mv.warnings
+                            .push(format!("could not restore the original filename: {error}"));
+                        true
+                    });
             // Undo should still target the most recent change that was applied.
             if dest_backup_id.is_some() {
                 discard_mv_undo_entry(ctx, op_id, &mv.dest_canonical);
             }
-            if source_backup_id.is_some() {
+            if restore_failed {
+                *journaled |= source_backup_id.is_some();
+            } else if source_backup_id.is_some() {
                 discard_mv_undo_entry(ctx, op_id, &mv.source_canonical);
             }
             return StepExec::Stopped {
@@ -938,8 +1020,9 @@ fn execute_mv(
 
     let dest_on_disk = fs::read(&mv.dest_canonical).unwrap_or_else(|_| mv.final_bytes.clone());
 
-    if fault_is(ctx, ExecuteFault::SourceUnlink { step: step_index })
-        || crate::edit::remote_links::unlink(&mv.source_canonical).is_err()
+    if !case_only
+        && (fault_is(ctx, ExecuteFault::SourceUnlink { step: step_index })
+            || crate::edit::remote_links::unlink(&mv.source_canonical).is_err())
     {
         // Destination stands; source intact. Shared op_id remains for recovery.
         let (final_tag, tag_notice, dest_class) =
@@ -1713,9 +1796,8 @@ mod tests {
         assert_eq!(fs::read(&a).unwrap(), b"a\n");
     }
 
-    /// A8: MV destination durability before source unlink; both destination shapes.
     #[test]
-    fn a8_mv_new_and_existing_destination_with_undo() {
+    fn mv_to_new_destination_is_undoable() {
         let temp = tempfile::tempdir().unwrap();
         let src = temp.path().join("src.txt");
         let new_dest = temp.path().join("new_dest.txt");
@@ -1739,11 +1821,7 @@ mod tests {
             snapshot: &snap,
             operations: &ops,
             resolved: &resolved,
-            mv_destination: Some(MvDestinationInput {
-                canonical_path: &new_dest,
-                requested_path: "new_dest.txt",
-                baseline_bytes: None,
-            }),
+            mv_destination: Some(MvDestinationInput::observe(&src, &new_dest, "new_dest.txt")),
         }];
         let registers = RegisterStore::new();
         let plan = plan_transaction(&sections, &registers, true).unwrap();
@@ -1770,8 +1848,11 @@ mod tests {
         assert_eq!(restored.op_id, op_id);
         assert_eq!(fs::read(&src).unwrap(), b"move-me\n");
         assert!(!new_dest.exists(), "created destination removed on undo");
+    }
 
-        // Existing destination shape.
+    #[test]
+    fn mv_refuses_occupied_destination_during_planning() {
+        let temp = tempfile::tempdir().unwrap();
         let src2 = temp.path().join("src2.txt");
         let dest2 = temp.path().join("dest2.txt");
         write_file(&src2, b"from\n");
@@ -1779,7 +1860,6 @@ mod tests {
         let bytes2 = fs::read(&src2).unwrap();
         let snap2 = whole_snapshot(&bytes2);
         let base2 = Baseline::from_bytes(bytes2);
-        let dest_bytes = fs::read(&dest2).unwrap();
         let ops2 = vec![Operation::Mv(MvOperation {
             destination: "dest2.txt".into(),
             line: 1,
@@ -1795,20 +1875,10 @@ mod tests {
             snapshot: &snap2,
             operations: &ops2,
             resolved: &resolved2,
-            mv_destination: Some(MvDestinationInput {
-                canonical_path: &dest2,
-                requested_path: "dest2.txt",
-                baseline_bytes: Some(&dest_bytes),
-            }),
+            mv_destination: Some(MvDestinationInput::observe(&src2, &dest2, "dest2.txt")),
         }];
-        let plan2 = plan_transaction(&sections2, &registers, true).unwrap();
-        let mut exec2 = ctx(&mut backups, &mut snapshots, &mut session_regs, true, None);
-        let envelope2 = execute_transaction(plan2, &mut exec2);
-        assert!(envelope2.success);
-        assert_eq!(fs::read(&dest2).unwrap(), b"from\n");
-        assert!(!src2.exists());
-        let restored2 = backups.restore_last_operation(SESSION).unwrap();
-        assert_eq!(restored2.op_id, envelope2.op_id.unwrap());
+        let refusal = plan_transaction(&sections2, &RegisterStore::new(), true).unwrap_err();
+        assert_eq!(refusal.message, "edit: MV destination already exists: dest2.txt. Nothing was changed; remove it first with REM if you mean to replace it.");
         assert_eq!(fs::read(&src2).unwrap(), b"from\n");
         assert_eq!(fs::read(&dest2).unwrap(), b"old-dest\n");
     }
@@ -1829,11 +1899,7 @@ mod tests {
             snapshot: &snapshot,
             operations: &[operation],
             resolved: &[resolved],
-            mv_destination: Some(MvDestinationInput {
-                canonical_path: dest,
-                requested_path: "dest.txt",
-                baseline_bytes: None,
-            }),
+            mv_destination: Some(MvDestinationInput::observe(source, dest, "dest.txt")),
         }];
         plan_transaction(&sections, &RegisterStore::new(), true).unwrap()
     }
@@ -1932,11 +1998,7 @@ mod tests {
             snapshot: &snap,
             operations: &ops,
             resolved: &resolved,
-            mv_destination: Some(MvDestinationInput {
-                canonical_path: &dest,
-                requested_path: "dest.txt",
-                baseline_bytes: None,
-            }),
+            mv_destination: Some(MvDestinationInput::observe(&src, &dest, "dest.txt")),
         }];
         let registers = RegisterStore::new();
         let plan = plan_transaction(&sections, &registers, true).unwrap();
@@ -2100,11 +2162,7 @@ mod tests {
             snapshot: &snap,
             operations: &ops,
             resolved: &resolved,
-            mv_destination: Some(MvDestinationInput {
-                canonical_path: &dest,
-                requested_path: "p-dest.txt",
-                baseline_bytes: None,
-            }),
+            mv_destination: Some(MvDestinationInput::observe(&path, &dest, "p-dest.txt")),
         }];
         let mut registers = RegisterStore::new();
         // Seed a register so we can prove preview does not commit staged captures.
@@ -2287,7 +2345,7 @@ mod tests {
         assert_eq!(fs::read(&a).unwrap(), b"a0\n");
     }
 
-    /// A17: backups disabled refuses PUT and MV-onto-existing; new-dest MV plans.
+    /// Disabled backups refuse PUT but permit MV to a new destination.
     #[test]
     fn a17_backup_failures_refuse_but_policy_skips_allow_new_dest_mv() {
         let temp = tempfile::tempdir().unwrap();
@@ -2308,45 +2366,7 @@ mod tests {
         assert_eq!(err.stage, crate::hashline::syntax::RejectionStage::Baseline);
         assert_eq!(fs::read(&path).unwrap(), b"t\n");
 
-        // MV onto existing destination refused.
-        let src = temp.path().join("s.txt");
-        let dest = temp.path().join("d.txt");
-        write_file(&src, b"s\n");
-        write_file(&dest, b"d\n");
-        let s_bytes = fs::read(&src).unwrap();
-        let d_bytes = fs::read(&dest).unwrap();
-        let s_snap = whole_snapshot(&s_bytes);
-        let s_base = Baseline::from_bytes(s_bytes);
-        let mv_ops = vec![Operation::Mv(MvOperation {
-            destination: "d.txt".into(),
-            line: 1,
-        })];
-        let mv_resolved = vec![ResolvedOperation {
-            operation_index: 0,
-            address: ResolvedAddress::WholeFile,
-        }];
-        let mv_sections = [TransactionSectionInput {
-            canonical_path: &src,
-            requested_path: "s.txt",
-            baseline: &s_base,
-            snapshot: &s_snap,
-            operations: &mv_ops,
-            resolved: &mv_resolved,
-            mv_destination: Some(MvDestinationInput {
-                canonical_path: &dest,
-                requested_path: "d.txt",
-                baseline_bytes: Some(&d_bytes),
-            }),
-        }];
-        let err = plan_transaction(&mv_sections, &registers, false).unwrap_err();
-        assert_eq!(
-            err.code,
-            crate::hashline::syntax::HashlineRejectionCode::BackupUnavailable
-        );
-        assert_eq!(fs::read(&src).unwrap(), b"s\n");
-        assert_eq!(fs::read(&dest).unwrap(), b"d\n");
-
-        // New-destination MV is allowed in Phase 1 even when the backups flag is
+        // New-destination MV is allowed during planning even when the backups flag is
         // false; execution with a live BackupStore still journals a real op_id.
         let src2 = temp.path().join("s2.txt");
         let dest2 = temp.path().join("d2.txt");
@@ -2369,11 +2389,7 @@ mod tests {
             snapshot: &s2_snap,
             operations: &mv2_ops,
             resolved: &mv2_resolved,
-            mv_destination: Some(MvDestinationInput {
-                canonical_path: &dest2,
-                requested_path: "d2.txt",
-                baseline_bytes: None,
-            }),
+            mv_destination: Some(MvDestinationInput::observe(&src2, &dest2, "d2.txt")),
         }];
         let plan = plan_transaction(&mv2_sections, &registers, false).expect("new dest MV plans");
         let mut backups = backup_store(&temp.path().join("backups"));

@@ -280,6 +280,16 @@ describe("OMP tiers for patch targets", () => {
     );
   });
 
+  test("extracts an MV destination with spaces and checks its tier", () => {
+    const tier = hashlineEdit();
+    const inside = '[src/a.ts#CAFE]\nMV "src/Meeting notes.md"\n';
+    const outside = "[src/a.ts#CAFE]\nMV '../Meeting notes.md'\n";
+    expect(hashlinePatchPaths(inside)).toEqual(["src/a.ts", "src/Meeting notes.md"]);
+    expect(hashlinePatchPaths(outside)).toEqual(["src/a.ts", "../Meeting notes.md"]);
+    expect(tier(inside)).toBe("write");
+    expect(tier(outside)).toBe("exec");
+  });
+
   test("a section editing an outside file is exec", () => {
     const tier = hashlineEdit();
     expect(tier("[/elsewhere/a.ts#CAFE]\nPUT 1:\n+x\n")).toBe("exec");
@@ -302,6 +312,8 @@ describe("OMP tiers for patch targets", () => {
     expect(tier("[src/a.ts#CAFE]\nPUT 1:\nnot a body row\n")).toBe("exec");
     expect(tier("[src/a.ts#CAFE]\nMV\n")).toBe("exec");
     expect(tier("[src/a.ts#CAFE]\nMV two words\n")).toBe("exec");
+    expect(tier('[src/a.ts#CAFE]\nMV "a" "b"\n')).toBe("exec");
+    expect(tier(`[src/a.ts#CAFE]\nMV "notes.md'\n`)).toBe("exec");
   });
 
   test("an in-project patch stays write", () => {
