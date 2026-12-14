@@ -793,25 +793,24 @@ fn outline_guards() {
     let files = ask(&f.ctx, "outline", json!({"file":f.root,"files":true}));
     assert!(files.success, "{:?}", files.data);
     assert_eq!(files.data["complete"], false, "{:?}", files.data);
-    assert!(files.data.get("gaps").is_none());
+    assert_eq!(files.data["gaps"][0]["code"], "partial_outline");
+    assert_eq!(files.data["gaps"][0]["path"], json!(bad));
     let skipped = files.data["skipped_files"].as_array().unwrap();
     assert!(skipped
         .iter()
         .any(|row| row["file"] == "large.luau" && row["reason"] == "too_large"));
-    assert!(
-        skipped
-            .iter()
-            .any(|row| row["file"] == "nested/bad.luau" && row["reason"] == "parse_error"),
-        "{:?}",
-        files.data
-    );
+    assert!(!skipped.iter().any(|row| row["file"] == "nested/bad.luau"));
+    assert!(files.data["content_files"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(crate::path_identity::normalize_path(&bad))));
     let batch = ask(&f.ctx, "outline", json!({"files":[large,bad]}));
     assert!(batch.success, "{:?}", batch.data);
     assert_eq!(batch.data["complete"], false);
-    assert!(batch.data.get("gaps").is_none());
+    assert_eq!(batch.data["gaps"][0]["code"], "partial_outline");
     let skipped = batch.data["skipped_files"].as_array().unwrap();
     assert!(skipped.iter().any(|row| row["reason"] == "too_large"));
-    assert!(skipped.iter().any(|row| row["reason"] == "parse_error"));
+    assert!(!skipped.iter().any(|row| row["reason"] == "parse_error"));
     let directory = ask(&f.ctx, "outline", json!({"directory":f.root}));
     assert!(directory.success, "{:?}", directory.data);
     assert_eq!(directory.data["complete"], false, "{:?}", directory.data);
@@ -1468,7 +1467,7 @@ isolated!(
     luau_s4_round4_outline_syntax_only_in_batch_and_fallback_directories,
     || {
         let f = fixture(true);
-        write(&f.root, "bad.luau", "function broken()\n return @@@\nend\n");
+        let bad = write(&f.root, "bad.luau", "function broken()\n return @@@\nend\n");
         let fallback = crate::test_context(Box::new(NoBatch(None)), (*f.ctx.config()).clone());
         fallback.set_canonical_cache_root(f.root.clone());
         for ctx in [&fallback, &f.ctx] {
@@ -1481,10 +1480,23 @@ isolated!(
                 assert_eq!(response.data["complete"], false, "{:?}", response.data);
                 assert!(response.data["skipped_files"]
                     .as_array()
+                    .is_none_or(|gaps| !gaps.iter().any(|gap| gap["file"] == "bad.luau")));
+                assert_eq!(response.data["gaps"][0]["code"], "partial_outline");
+                assert_eq!(response.data["gaps"][0]["path"], json!(bad));
+                assert_eq!(
+                    response.data["text"]
+                        .as_str()
+                        .unwrap()
+                        .matches("Partial outline:")
+                        .count(),
+                    1,
+                    "{:?}",
+                    response.data
+                );
+                assert!(response.data["content_files"]
+                    .as_array()
                     .unwrap()
-                    .iter()
-                    .any(|gap| gap["file"] == "bad.luau" && gap["reason"] == "parse_error"));
-                assert!(response.data.get("gaps").is_none());
+                    .contains(&json!(crate::path_identity::normalize_path(&bad))));
             }
         }
     }
@@ -1636,13 +1648,15 @@ isolated!(
         let cold = ask(&f.ctx, "outline", json!({"file":f.root,"files":true}));
         assert!(cold.success, "{:?}", cold.data);
         assert_eq!(cold.data["complete"], false);
-        assert_eq!(
-            cold.data["skipped_files"],
-            json!([{"file":"bad.luau","reason":"parse_error"}])
-        );
+        assert!(cold.data.get("skipped_files").is_none());
+        assert_eq!(cold.data["gaps"][0]["code"], "partial_outline");
+        assert_eq!(cold.data["gaps"][0]["path"], json!(bad));
         assert_eq!(
             cold.data["content_files"],
-            json!([crate::path_identity::normalize_path(&valid)])
+            json!([
+                crate::path_identity::normalize_path(&bad),
+                crate::path_identity::normalize_path(&valid)
+            ])
         );
 
         let checkout = f.ctx.data_checkout().unwrap();
@@ -1678,7 +1692,7 @@ isolated!(
 
         let warm = ask(&f.ctx, "outline", json!({"file":f.root,"files":true}));
         assert!(warm.success, "{:?}", warm.data);
-        for field in ["skipped_files", "complete", "content_files"] {
+        for field in ["skipped_files", "complete", "content_files", "gaps", "text"] {
             assert_eq!(
                 warm.data.get(field),
                 cold.data.get(field),
@@ -1687,6 +1701,7 @@ isolated!(
                 warm.data
             );
         }
+        assert_eq!(parser.cached_has_error(&bad), Some(true));
         assert_eq!(parser.cached_has_error(&valid), Some(false));
     }
 );
