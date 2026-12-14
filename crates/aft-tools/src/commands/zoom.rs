@@ -3070,17 +3070,15 @@ fn match_heading_identity(
     query: &str,
     anchors: &[HeadingAnchor],
 ) -> Vec<SymbolMatch> {
-    // Tier 1: full-name match for queries that carry their own explicit id
-    // (for example `FAQ [#first]`). The id selects only that heading, even
-    // when other headings share the same stripped title. A plain query skips
-    // this tier so a bare heading and an id-suffixed heading with the same
-    // visible title meet in the stripped-title tier as ambiguous.
+    // Tier 1: full-name match with the explicit id included. A query that names
+    // a heading exactly (for example `FAQ [#first]`) selects only that heading,
+    // even when other headings share the same stripped title.
     let full: Vec<_> = headings
         .iter()
         .filter(|candidate| heading_identity_is_full_name(&candidate.symbol, query))
         .cloned()
         .collect();
-    if !full.is_empty() && split_trailing_explicit_anchor(query).is_some() {
+    if !full.is_empty() {
         return full;
     }
 
@@ -5594,7 +5592,7 @@ def local():
     }
 
     #[test]
-    fn zoom_heading_plain_text_mixed_bare_and_id_is_ambiguous() {
+    fn zoom_heading_plain_text_selects_bare_over_id_suffix() {
         let ctx = make_ctx();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("converted.md");
@@ -5618,11 +5616,19 @@ def local():
             )
         };
 
-        // Both headings render as "FAQ" on the page because the explicit id is
-        // not visible text, so the plain title must stay ambiguous instead of
-        // selecting only the bare heading.
-        let ambiguous = ask("FAQ");
-        assert_eq!(ambiguous.data["kind"], "ambiguous_symbol", "{ambiguous:?}");
+        // The outline lists `FAQ` and `FAQ [#second]`; each listed name must
+        // select its heading, so the exact raw-name tier wins for the bare
+        // title instead of leaving it ambiguous with no selecting name.
+        let bare = ask("FAQ");
+        assert!(bare.success, "FAQ: {bare:?}");
+        assert_eq!(bare.data["kind"], "heading", "{bare:?}");
+        assert!(
+            bare.data["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("bare body"),
+            "{bare:?}"
+        );
         // The full name with its explicit id still selects exactly one heading.
         let second = ask("FAQ [#second]");
         assert!(second.success, "FAQ [#second]: {second:?}");
@@ -5643,6 +5649,55 @@ def local():
                 .unwrap_or_default()
                 .contains("second body"),
             "{anchor:?}"
+        );
+    }
+
+    #[test]
+    fn zoom_heading_hash_text_beats_anchor_match() {
+        let ctx = make_ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("converted.md");
+        let url = "https://example.com/docs";
+        let source = "## #include\n\ninclude body\n\n## Other\n\nother body\n";
+        std::fs::write(&path, source).unwrap();
+        let lines = source.lines().collect::<Vec<_>>();
+        let req = make_zoom_request("heading-hash-text", url, "#include", None);
+        let ask = |name: &str| {
+            zoom_one_symbol(
+                &req,
+                &ctx,
+                &path,
+                url,
+                source,
+                &lines,
+                name,
+                0,
+                false,
+                &mut ZoomAnalysisMemo::default(),
+            )
+        };
+
+        // The leading `#` also starts anchor matching, but the exact raw-name
+        // tier runs first so `#include` selects the heading with that text.
+        let found = ask("#include");
+        assert!(found.success, "#include: {found:?}");
+        assert_eq!(found.data["kind"], "heading", "{found:?}");
+        assert!(
+            found.data["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("include body"),
+            "{found:?}"
+        );
+        let other = ask("Other");
+        assert!(other.success, "Other: {other:?}");
+        assert_eq!(other.data["kind"], "heading", "{other:?}");
+        assert!(
+            other.data["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("other body"),
+            "{other:?}"
         );
     }
 
@@ -5727,6 +5782,28 @@ def local():
             assert_ne!(retry["kind"], "ambiguous_symbol", "{suggestion}: {retry}");
             assert_eq!(candidate["qualified_name"], *suggestion);
             assert_eq!(retry["range"], candidate["range"]);
+        }
+        // Mixed bare-plus-id page: the outline lists `FAQ` and `FAQ [#second]`
+        // with no ambiguity menu for the bare title, so check directly that
+        // every listed name (plus the anchor alone) selects exactly one heading.
+        let mixed_path = dir.path().join("mixed.md");
+        std::fs::write(
+            &mixed_path,
+            "## FAQ\n\nbare body\n\n## FAQ [#second]\n\nsecond body\n",
+        )
+        .unwrap();
+        for (selector, body) in [
+            ("FAQ", "bare body"),
+            ("FAQ [#second]", "second body"),
+            ("#second", "second body"),
+        ] {
+            let retry = zoom_fixture(&ctx, &mixed_path, selector);
+            assert_eq!(retry["success"], true, "{selector}: {retry}");
+            assert_ne!(retry["kind"], "ambiguous_symbol", "{selector}: {retry}");
+            assert!(
+                retry["content"].as_str().unwrap_or_default().contains(body),
+                "{selector}: {retry}"
+            );
         }
     }
 
