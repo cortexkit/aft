@@ -443,23 +443,34 @@ const TIMEOUT_CLEANUP_LINE: &str = "The command timed out. AFT could not confirm
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_bash_timeout_stops_a_child_in_its_own_group() {
-    assert_macos_timeout_ancestry(None, &[], false);
+    assert_macos_timeout_ancestry(None, &[], false, false);
 }
 
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_bash_timeout_reports_a_failed_walk_without_signaling_escaped_children() {
-    assert_macos_timeout_ancestry(Some("root"), &["first", "second"], true);
+    assert_macos_timeout_ancestry(Some("root"), &["first", "second"], true, false);
 }
 
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_bash_timeout_with_partial_ancestry_stops_only_the_proven_child() {
-    assert_macos_timeout_ancestry(Some("second"), &["second"], true);
+    assert_macos_timeout_ancestry(Some("second"), &["second"], true, false);
 }
 
 #[cfg(target_os = "macos")]
-fn assert_macos_timeout_ancestry(unreadable: Option<&str>, survivors: &[&str], warn: bool) {
+#[test]
+fn macos_bash_timeout_does_not_stop_detached_children_of_a_completed_command() {
+    assert_macos_timeout_ancestry(None, &["first", "second"], false, true);
+}
+
+#[cfg(target_os = "macos")]
+fn assert_macos_timeout_ancestry(
+    unreadable: Option<&str>,
+    survivors: &[&str],
+    warn: bool,
+    exit_before_timeout: bool,
+) {
     let dir = tempfile::tempdir().unwrap();
     let storage = dir.path().join("storage");
     let script = dir.path().join("escape.py");
@@ -479,7 +490,7 @@ fn assert_macos_timeout_ancestry(unreadable: Option<&str>, survivors: &[&str], w
         &bash_request(
             "macos-timeout-ancestry",
             json!({
-                "command": format!("exec /usr/bin/python3 {} {}", shell_quote(&script), shell_quote(dir.path())),
+                "command": format!("exec /usr/bin/python3 {} {} {}", shell_quote(&script), shell_quote(dir.path()), if exit_before_timeout { "detach" } else { "wait" }),
                 "foreground_orchestrate": true,
                 "block_to_completion": true,
                 "timeout": TIMEOUT_MS,
@@ -488,10 +499,17 @@ fn assert_macos_timeout_ancestry(unreadable: Option<&str>, survivors: &[&str], w
         ),
         HANG_CATCH,
     );
-    assert_eq!(response["status"], "timed_out", "{response:?}");
-    assert_eq!(response["exit_code"], 124, "{response:?}");
-    assert_eq!(response["timed_out"], true, "{response:?}");
-    assert_reply_window("block_to_completion", started.elapsed());
+    if exit_before_timeout {
+        assert_eq!(response["status"], "completed", "{response:?}");
+        assert_eq!(response["exit_code"], 0, "{response:?}");
+        // Challenge the detached processes after the old command's deadline.
+        std::thread::sleep(Duration::from_millis(TIMEOUT_MS + 600));
+    } else {
+        assert_eq!(response["status"], "timed_out", "{response:?}");
+        assert_eq!(response["exit_code"], 124, "{response:?}");
+        assert_eq!(response["timed_out"], true, "{response:?}");
+        assert_reply_window("block_to_completion", started.elapsed());
+    }
 
     let labels = ["first", "second"];
     let parent_pgid = std::fs::read_to_string(dir.path().join("parent.pgid")).unwrap();

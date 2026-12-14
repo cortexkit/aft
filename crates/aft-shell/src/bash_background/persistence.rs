@@ -533,6 +533,9 @@ pub struct PersistedTask {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_temp_delete_at: Option<u64>,
     pub status_reason: Option<String>,
+    /// Coverage of a local timeout kill, distinct from the command's exit status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) timeout_cleanup: Option<crate::bash_background::process::TimeoutCleanup>,
     /// Capture did not finish cleanly; independent of the command's exit status.
     #[serde(default, skip_serializing_if = "is_false")]
     pub output_incomplete: bool,
@@ -723,6 +726,7 @@ impl PersistedTask {
             live_descendants_omitted: 0,
             live_descendants_unavailable: None,
             group_kill_sent: false,
+            timeout_cleanup: None,
             group_member_identities: Vec::new(),
             group_member_identities_truncated: false,
             completion_delivered: !notify_on_completion,
@@ -938,6 +942,7 @@ impl From<BashTaskRow> for PersistedTask {
             live_descendants_omitted: 0,
             live_descendants_unavailable: None,
             group_kill_sent: false,
+            timeout_cleanup: None,
             group_member_identities: Vec::new(),
             group_member_identities_truncated: false,
             completion_delivered: row.completion_delivered,

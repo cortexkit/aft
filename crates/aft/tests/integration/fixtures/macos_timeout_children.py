@@ -13,9 +13,10 @@ for name in ("first", "second"):
         continue
     os.setpgid(0, 0)
     (directory / (name + ".pgid")).write_text(str(os.getpgrp()))
-    (directory / (name + ".pid")).write_text(str(os.getpid()))
     for fd in (0, 1, 2):
         os.close(fd)
+    (directory / (name + ".pid.new")).write_text(str(os.getpid()))
+    (directory / (name + ".pid.new")).rename(directory / (name + ".pid"))
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         if (directory / "after-reply").exists():
@@ -23,5 +24,12 @@ for name in ("first", "second"):
             break
         time.sleep(0.025)
     os._exit(0)
+if sys.argv[2] == "detach":
+    deadline = time.monotonic() + 1
+    while time.monotonic() < deadline:
+        if all((directory / (name + ".pid")).exists() for name in ("first", "second")):
+            sys.exit(0)
+        time.sleep(0.01)
+    sys.exit(1)
 os.wait()
 os.wait()
