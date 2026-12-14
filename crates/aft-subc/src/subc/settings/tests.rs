@@ -85,6 +85,46 @@ fn settings_declaration_accepts_a_missing_synapse_model_for_discovery() {
 }
 
 #[test]
+fn settings_legacy_outside_project_overrides_defaults_but_not_explicit_values() {
+    use ::subc_config::{Layer, LayerValue, Schema, ValidationContext};
+    use aft_base::config::OutsideProject;
+
+    let schema = Schema::new(crate::config_live::schema::settings_declaration()).unwrap();
+    for (explicit, legacy, expected) in [
+        (None, true, OutsideProject::Refuse),
+        (None, false, OutsideProject::Ask),
+        (Some("ask"), true, OutsideProject::Ask),
+        (Some("allow"), true, OutsideProject::Allow),
+    ] {
+        let mut block = json!({"restrict_to_project_root": legacy});
+        if let Some(value) = explicit {
+            block["file_access"] = json!({"outside_project": value});
+        }
+        let mut user = block.clone();
+        user["harnesses"] = json!({"mcp:test/root": block});
+        let tuple = schema
+            .review_tuple(
+                &[LayerValue::new(Layer::User, user)],
+                &ValidationContext::default(),
+            )
+            .unwrap();
+        let view = ConfigView::new(
+            0,
+            tuple.effective,
+            tuple.sources,
+            vec![],
+            ConfigStatus::Unstamped,
+        );
+        let (tier, config) = resolve_user(&view).unwrap();
+        assert_eq!(config.file_access.outside_project, expected);
+        let resolved: Value = serde_json::from_str(&tier.doc).unwrap();
+        let harness = &resolved["harnesses"]["mcp:test/root"];
+        assert!(harness.get("restrict_to_project_root").is_none());
+        assert_eq!(harness["file_access"]["outside_project"], json!(expected));
+    }
+}
+
+#[test]
 fn settings_declaration_accepts_vault_references_but_not_literal_api_keys() {
     use ::subc_config::{Layer, LayerValue, RefusalCode, Schema, ValidationContext};
 
@@ -624,6 +664,168 @@ async fn settings_first_declaration_timeout_is_retried_without_a_push() {
             },
         );
         assert!(matches!(boot, Ok(Err(ModuleLoopExit::ConnectionLost))));
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn settings_startup_permanent_get_refusal_waits_for_change_then_recovers() {
+    check_permanent_startup_refusal("config.get", "value_invalid");
+}
+
+#[test]
+fn settings_startup_permanent_declare_refusal_waits_for_change_then_recovers() {
+    check_permanent_startup_refusal("config.declare", "declaration_order");
+}
+
+fn check_permanent_startup_refusal(op: &str, code: &str) {
+    let (_, logs) = crate::logging::capture_log_lines(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(permanent_startup_refusal(op, code))
+    });
+    let expected = format!("ERROR daemon refused settings startup request {op} ({code}); detail=");
+    let refusals: Vec<_> = logs
+        .iter()
+        .filter_map(|line| line.strip_prefix(&expected))
+        .collect();
+    assert_eq!(refusals.len(), 1, "{logs:?}");
+    assert_eq!(
+        serde_json::from_str::<Value>(refusals[0]).unwrap(),
+        json!({"path":"/old_setting", "rule":"unknown_key"})
+    );
+}
+
+async fn permanent_startup_refusal(op: &str, code: &str) {
+    tokio::time::timeout(Duration::from_secs(600), async {
+        let (writer, mut written) = mpsc::channel(16);
+        let (incoming_tx, mut incoming_rx) = mpsc::channel(16);
+        let replies = readiness::PendingControlReplies::default();
+        let metrics = Arc::new(DispatchPathMetrics::new());
+        let control = readiness::DaemonControl::new(
+            writer.clone(),
+            metrics.clone(),
+            PROTOCOL_VERSION,
+            vec![],
+            vec![],
+            replies.clone(),
+            2,
+        );
+        let ctx = crate::subc::test_support::test_ctx();
+        assert!(!ctx.config_unpinned().format_on_edit);
+        let schema = sample_schema();
+        let declaration = ConfigDeclareRequest::new(schema.clone(), "/config/aft.jsonc", vec![]);
+        let (boot, ()) = tokio::join!(
+            startup::drive_first_view(
+                &control,
+                &ctx,
+                (Some((declaration, Schema::new(schema).unwrap())), false),
+                &mut incoming_rx,
+                &replies,
+                &writer,
+                &metrics
+            ),
+            async {
+                let (declare_corr, first) = next(&mut written).await;
+                assert_eq!(first["op"], "config.declare");
+                let corr = if op == "config.get" {
+                    incoming(
+                        &incoming_tx,
+                        frame(
+                            FrameType::Response,
+                            declare_corr,
+                            json_as(golden!("config_declare_reply")),
+                        ),
+                    )
+                    .await;
+                    let (corr, get) = next(&mut written).await;
+                    assert_eq!(get["op"], op);
+                    corr
+                } else {
+                    declare_corr
+                };
+                let error = ErrorBody::new(code, "settings refused")
+                    .with_detail(json!({"path":"/old_setting", "rule":"unknown_key"}));
+                incoming(&incoming_tx, frame(FrameType::Error, corr, json!(error))).await;
+
+                tokio::time::sleep(Duration::from_secs(120)).await;
+                assert!(
+                    written.try_recv().is_err(),
+                    "startup retried {op} after {code}"
+                );
+                incoming(
+                    &incoming_tx,
+                    frame(FrameType::Request, 41, json!({"op":"health.check"})),
+                )
+                .await;
+                let (_, health) = next(&mut written).await;
+                assert_eq!(health["status"], "degraded");
+                assert_eq!(
+                    health["metrics"]["settings"],
+                    json!({"ready": false, "reason": code})
+                );
+                let line = health["detail"].as_str().unwrap();
+                assert!(line.contains(code), "{health}");
+                assert!(
+                    !line.contains("/old_setting"),
+                    "health must name only the code"
+                );
+
+                incoming(
+                    &incoming_tx,
+                    frame(
+                        FrameType::Push,
+                        0,
+                        json!({"op":"config.changed", "generation":4, "fields":["/format_on_edit"]}),
+                    ),
+                )
+                .await;
+                if op == "config.declare" {
+                    let (corr, redeclare) = next(&mut written).await;
+                    assert_eq!(redeclare, first);
+                    incoming(
+                        &incoming_tx,
+                        frame(
+                            FrameType::Response,
+                            corr,
+                            json_as(golden!("config_declare_reply")),
+                        ),
+                    )
+                    .await;
+                }
+                let (corr, get) = next(&mut written).await;
+                assert_eq!(get, json_as::<Value>(golden!("config_get_request")));
+                let mut recovered: Value = json_as(golden!("config_get_reply_first_delivery"));
+                recovered["pending"]["effective"] = json!({"format_on_edit":true});
+                recovered["pending"]["sources"] = json!({"/format_on_edit":"user"});
+                recovered["pending"]["layers"] = json!([]);
+                incoming(&incoming_tx, frame(FrameType::Response, corr, recovered)).await;
+
+                let (corr, catalog) = next(&mut written).await;
+                assert_eq!(catalog["op"], "catalog.update");
+                incoming(
+                    &incoming_tx,
+                    frame(FrameType::Response, corr, json!({"op":"catalog.update"})),
+                )
+                .await;
+                let (corr, applied) = next(&mut written).await;
+                assert_eq!(applied, json_as::<Value>(golden!("config_applied_request_ack")));
+                incoming(
+                    &incoming_tx,
+                    frame(FrameType::Response, corr, json_as(golden!("config_applied_reply"))),
+                )
+                .await;
+            },
+        );
+        let session = boot.unwrap().ok().expect("startup resumed on config.changed");
+        assert!(ctx.config_unpinned().format_on_edit);
+        let mut report = subc_protocol::session::HealthReport::ok();
+        note_health(&mut report, Some(&session));
+        assert_eq!(report.detail, None);
     })
     .await
     .unwrap();
