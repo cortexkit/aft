@@ -364,7 +364,10 @@ fn running_case() -> RecordedCase {
     reply(&f.key, false, false, None);
     drop(active);
     let case = RecordedCase::new(name, "bash", input, publications());
-    assert!(case.body(DisplayKind::Record).unwrap()["outputBytes"].as_u64() > Some(0));
+    assert_eq!(
+        case.body(DisplayKind::Record).unwrap()["phase"],
+        "background_started"
+    );
     assert!(case.body(DisplayKind::Completion).is_none());
     // Cleanup is not part of the running sample. Stop it only after the exact
     // pre-completion publications have been copied into production wire frames.
