@@ -1019,7 +1019,6 @@ fn gpg(words: &[&str]) -> Vec<FolderWord> {
         values: VALUES,
         long_values: LONG_VALUES,
         bundles: true,
-        abbreviate: true,
         ..Spec::default()
     };
     let mut outputs = Vec::new();
@@ -1038,7 +1037,13 @@ fn gpg(words: &[&str]) -> Vec<FolderWord> {
             .map(|text| text.split('=').next().unwrap_or_default());
         let names =
             |option: &str| long.is_some_and(|name| !name.is_empty() && option.starts_with(name));
-        let value = match read_word(&spec, raw) {
+        // Recognize shortened output names without letting a command such
+        // as `--encrypt` steal an operand as a prefix of `--encrypt-to`.
+        let current = Spec {
+            abbreviate: spec.long.iter().any(|option| names(option)),
+            ..spec
+        };
+        let value = match read_word(&current, raw) {
             Found::End => {
                 files.extend(args);
                 break;

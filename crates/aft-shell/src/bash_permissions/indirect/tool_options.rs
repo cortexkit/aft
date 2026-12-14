@@ -89,10 +89,15 @@ fn check_commands(args: Words<'_>, commands: &[&[&str]]) -> Known<()> {
 }
 
 const TAR: Options = Options::new(
-    "cxtvpzjJOh",
-    "bCf",
+    "cruAxtvpzjJOh",
+    "bCfg",
     &[
         "create",
+        "append",
+        "update",
+        "catenate",
+        "concatenate",
+        "delete",
         "extract",
         "list",
         "verbose",
@@ -103,7 +108,15 @@ const TAR: Options = Options::new(
         "help",
         "version",
     ],
-    &["blocking-factor", "directory", "file", "exclude"],
+    &[
+        "blocking-factor",
+        "directory",
+        "file",
+        "exclude",
+        "index-file",
+        "listed-incremental",
+        "volno-file",
+    ],
 );
 
 fn check_tar(mut args: Words<'_>) -> Known<()> {
@@ -201,6 +214,12 @@ const RSYNC: Options = Options::new(
         "files-from",
         "bwlimit",
         "port",
+        "log-file",
+        "write-batch",
+        "only-write-batch",
+        "backup-dir",
+        "partial-dir",
+        "temp-dir",
     ],
 );
 

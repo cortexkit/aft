@@ -326,8 +326,8 @@ fn more_tool_outputs_are_reported() {
     assert_rows(&rows, &scan, writes_usr);
     let inside = [
         (
-            "openssl-ca",
-            "openssl x509 -req -in r -CA /usr/ca.pem -out c",
+            "openssl-ca-with-explicit-serial",
+            "openssl x509 -req -in r -CA /usr/ca.pem -set_serial 1 -out c",
         ),
         ("pigz-stdout", "pigz -c /usr/x"),
         ("lz4-inside", "lz4 f out.lz4"),
