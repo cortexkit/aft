@@ -634,11 +634,10 @@ fn cpio(words: &[&str]) -> Vec<FolderWord> {
     let mut pass = false;
     let mut create = false;
     let mut relative = false;
+    let mut unknown_option = false;
     for raw in words {
         let Some(word) = decode_literal_word(raw) else {
-            if literal_start(raw).starts_with('-') {
-                return vec![FolderWord::Unknown];
-            }
+            unknown_option |= literal_start(raw).starts_with('-');
             continue;
         };
         match word.as_str() {
@@ -670,9 +669,6 @@ fn cpio(words: &[&str]) -> Vec<FolderWord> {
             _ => {}
         }
     }
-    if extract && !list && !relative {
-        return vec![FolderWord::Unknown];
-    }
     // The archive `-F` names is written in copy-out mode and read otherwise.
     let spec = if create {
         Spec {
@@ -694,6 +690,10 @@ fn cpio(words: &[&str]) -> Vec<FolderWord> {
         }
     };
     let mut out = write_options(&spec, words);
+    // Unknown archive members or options do not hide a named output.
+    if unknown_option || (extract && !list && !relative) {
+        out.push(FolderWord::Unknown);
+    }
     if pass {
         let values = Spec {
             values: "DOHEFMRCI",

@@ -388,6 +388,42 @@ fn unknown_options_keep_the_literal_write_targets() {
     }
 }
 
+#[test]
+fn unknown_effect_awk_keeps_in_place_write_targets() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let rows = [
+        (
+            "in-place-and-output",
+            "gawk -i inplace '{print > \"out\"}' /usr/x",
+        ),
+        (
+            "include-and-output",
+            "gawk '@include \"inplace\"\n{print > \"out\"}' /usr/x",
+        ),
+        (
+            "source-and-library",
+            "gawk -i other.awk -e '@include \"inplace\"' /usr/x",
+        ),
+        ("script-file", "gawk -i inplace -f local.awk /usr/x"),
+    ];
+    assert_rows(&rows, &scan, |asks| unknown_cwd(asks) && writes_usr(asks));
+}
+
+#[test]
+fn unknown_effect_cpio_keeps_known_output_targets() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let rows = [
+        ("extract-directory", "cpio -i -D /usr/x"),
+        (
+            "archive-with-option-expansion",
+            "cpio -o -O /usr/x --quiet\"$option\"",
+        ),
+    ];
+    assert_rows(&rows, &scan, |asks| unknown_cwd(asks) && writes_usr(asks));
+}
+
 /// Lines that asked more than they needed to: awk printing to its own
 /// standard error or output, `@include` and `@load` text that isn't a
 /// directive at a statement's start, and ssh-keygen's export and import,

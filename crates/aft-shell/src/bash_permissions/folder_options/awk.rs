@@ -40,23 +40,40 @@ fn long_output(option: &str) -> Option<FolderWord> {
     writes.then(|| FolderWord::Raw(super::super::indirect::quote(value)))
 }
 
-/// What part of an awk program does to the files around it.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Effect {
-    /// It only reads.
-    Reads,
-    /// It turns on gawk's in-place editing of the operands.
-    InPlace,
-    /// It may write files the scan can't name, or runs code the scan
-    /// can't see.
-    Unknown,
+/// In-place editing names write targets even when another effect is unknown.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Effect {
+    in_place: bool,
+    unknown: bool,
+}
+
+impl Effect {
+    const READS: Self = Self {
+        in_place: false,
+        unknown: false,
+    };
+    const IN_PLACE: Self = Self {
+        in_place: true,
+        ..Self::READS
+    };
+    const UNKNOWN: Self = Self {
+        unknown: true,
+        ..Self::READS
+    };
+
+    fn combine(self, other: Self) -> Self {
+        Self {
+            in_place: self.in_place || other.in_place,
+            unknown: self.unknown || other.unknown,
+        }
+    }
 }
 
 /// The files and folders `awk words…` (its words as written) writes, with
 /// [`FolderWord::Unknown`] alongside them when the scan can't see everything:
 /// a program that may write anywhere, or an option word it can't read.
 pub(super) fn written_paths(words: &[&str]) -> Vec<FolderWord> {
-    let mut effect = Effect::Reads;
+    let mut effect = Effect::READS;
     // The files gawk's dump, profile and pretty-print options name.
     let mut outputs = Vec::new();
     // Whether an option gave the program, so the first operand is a file.
@@ -107,7 +124,7 @@ pub(super) fn written_paths(words: &[&str]) -> Vec<FolderWord> {
                 None => Value::of(separate(&mut index)),
             };
             program |= matches!(*option, "file" | "source" | "exec");
-            effect = effect.max(option_effect(option, &value));
+            effect = effect.combine(option_effect(option, &value));
             continue;
         }
         for (at, letter) in word[1..].char_indices() {
@@ -143,7 +160,7 @@ pub(super) fn written_paths(words: &[&str]) -> Vec<FolderWord> {
                 outputs.extend(long_output(text));
             }
             program |= matches!(letter, 'e' | 'E' | 'f');
-            effect = effect.max(option_effect(option, &value));
+            effect = effect.combine(option_effect(option, &value));
             break;
         }
     }
@@ -155,7 +172,7 @@ pub(super) fn written_paths(words: &[&str]) -> Vec<FolderWord> {
             outputs.extend(finish(effect, &[]));
             return outputs;
         };
-        effect = effect.max(program_effect(&Value::of(Some(text))));
+        effect = effect.combine(program_effect(&Value::of(Some(text))));
         files
     };
     outputs.extend(finish(effect, files));
@@ -163,14 +180,14 @@ pub(super) fn written_paths(words: &[&str]) -> Vec<FolderWord> {
 }
 
 fn finish(effect: Effect, files: &[&str]) -> Vec<FolderWord> {
-    match effect {
-        Effect::Reads => Vec::new(),
-        Effect::InPlace => files
-            .iter()
-            .map(|file| FolderWord::Raw((*file).to_owned()))
-            .collect(),
-        Effect::Unknown => vec![FolderWord::Unknown],
+    let mut outputs = Vec::new();
+    if effect.unknown {
+        outputs.push(FolderWord::Unknown);
     }
+    if effect.in_place {
+        outputs.extend(files.iter().map(|file| FolderWord::Raw((*file).to_owned())));
+    }
+    outputs
 }
 
 /// An option's value: its text, or a word with an expansion.
@@ -196,16 +213,16 @@ fn option_effect(option: &str, value: &Value) -> Effect {
     match option {
         "source" => program_effect(value),
         "include" => match value {
-            Value::Text(text) if names_inplace(text) => Effect::InPlace,
+            Value::Text(text) if names_inplace(text) => Effect::IN_PLACE,
             // Another library is a program the scan can't see.
-            _ => Effect::Unknown,
+            _ => Effect::UNKNOWN,
         },
-        "file" | "exec" | "load" => Effect::Unknown,
+        "file" | "exec" | "load" => Effect::UNKNOWN,
         "mawk" => match value {
-            Value::Text(text) if !text.starts_with(['e', 'f', 's', 'i', 'l']) => Effect::Reads,
-            _ => Effect::Unknown,
+            Value::Text(text) if !text.starts_with(['e', 'f', 's', 'i', 'l']) => Effect::READS,
+            _ => Effect::UNKNOWN,
         },
-        _ => Effect::Reads,
+        _ => Effect::READS,
     }
 }
 
@@ -221,8 +238,8 @@ fn names_inplace(name: &str) -> bool {
 fn program_effect(value: &Value) -> Effect {
     match value {
         Value::Text(text) => text_effect(text),
-        Value::Expanded => Effect::Unknown,
-        Value::Missing => Effect::Reads,
+        Value::Expanded => Effect::UNKNOWN,
+        Value::Missing => Effect::READS,
     }
 }
 
@@ -236,7 +253,7 @@ fn program_effect(value: &Value) -> Effect {
 /// without its opener, or an `@` that isn't a typed regular expression or
 /// a directive.
 fn text_effect(text: &str) -> Effect {
-    let mut effect = Effect::Reads;
+    let mut effect = Effect::READS;
     let bytes = text.as_bytes();
     let mut at = 0;
     // The brackets open around the current token, each with whether it is
@@ -281,14 +298,14 @@ fn text_effect(text: &str) -> Effect {
         match byte {
             b'"' => {
                 let Some(end) = skip_quoted(bytes, at) else {
-                    return Effect::Unknown;
+                    return effect.combine(Effect::UNKNOWN);
                 };
                 at = end;
                 operand = false;
             }
             b'/' if operand => {
                 let Some(end) = skip_regex(bytes, at) else {
-                    return Effect::Unknown;
+                    return effect.combine(Effect::UNKNOWN);
                 };
                 at = end;
                 operand = false;
@@ -307,7 +324,7 @@ fn text_effect(text: &str) -> Effect {
                 let opener = if byte == b')' { b'(' } else { b'[' };
                 match open.pop() {
                     Some((found, header)) if found == opener => operand = header,
-                    _ => return Effect::Unknown,
+                    _ => return effect.combine(Effect::UNKNOWN),
                 }
             }
             // `||` is a logical or; any other `|` (and gawk's `|&`) pipes.
@@ -315,32 +332,33 @@ fn text_effect(text: &str) -> Effect {
                 at += 1;
                 operand = true;
             }
-            b'|' => return Effect::Unknown,
-            // gawk's typed regular expression `@/…/`.
-            b'@' if next == Some(b'/') => operand = true,
-            b'@' if at_start && directive_effect(&text[at..]).is_some() => {
-                effect = effect.max(directive_effect(&text[at..]).unwrap_or(Effect::Unknown));
-                if effect == Effect::Unknown {
-                    return effect;
-                }
+            b'|' => {
+                effect.unknown = true;
                 operand = true;
             }
+            // gawk's typed regular expression `@/…/`.
+            b'@' if next == Some(b'/') => operand = true,
             // Any other `@` is gawk's indirect call `@name(…)`, which calls
             // the function a variable names, built-ins such as `system`
             // included (or a syntax error in the other awks).
-            b'@' => return Effect::Unknown,
+            b'@' => {
+                let directive = at_start.then(|| directive_effect(&text[at..])).flatten();
+                effect = effect.combine(directive.unwrap_or(Effect::UNKNOWN));
+                operand = true;
+            }
             // Inside `print`, an unbracketed `>` or `>>` is a redirect. Only
             // `"/dev/stderr"` and `"/dev/stdout"` as the whole target write
             // the awk's own output; an input redirect on those descriptors
             // counts as written through the alias (see `descriptor_aliases`).
             b'>' if next != Some(b'=') && print == Some(open.len()) => {
-                let Some(end) = own_output(bytes, at) else {
-                    return Effect::Unknown;
-                };
-                at = end;
-                operand = false;
-                last = b'"';
-                continue;
+                if let Some(end) = own_output(bytes, at) {
+                    at = end;
+                    operand = false;
+                    last = b'"';
+                    continue;
+                }
+                effect.unknown = true;
+                operand = true;
             }
             byte if byte.is_ascii_alphabetic() || byte == b'_' => {
                 let start = at - 1;
@@ -352,7 +370,7 @@ fn text_effect(text: &str) -> Effect {
                 }
                 let name = &text[start..at];
                 if name == "system" && calls(&text[at..]) {
-                    return Effect::Unknown;
+                    effect.unknown = true;
                 }
                 if matches!(name, "print" | "printf") {
                     print = Some(open.len());
@@ -430,8 +448,8 @@ fn directive_effect(rest: &str) -> Option<Effect> {
         .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
         .unwrap_or(rest.len());
     let effect = match &rest[..end] {
-        "namespace" => Effect::Reads,
-        "load" => Effect::Unknown,
+        "namespace" => Effect::READS,
+        "load" => Effect::UNKNOWN,
         "include" => {
             let name = rest[end..]
                 .trim_start_matches([' ', '\t'])
@@ -439,8 +457,8 @@ fn directive_effect(rest: &str) -> Option<Effect> {
                 .and_then(|name| name.split_once('"'))
                 .map(|(name, _)| name);
             match name {
-                Some(name) if names_inplace(name) => Effect::InPlace,
-                _ => Effect::Unknown,
+                Some(name) if names_inplace(name) => Effect::IN_PLACE,
+                _ => Effect::UNKNOWN,
             }
         }
         _ => return None,
@@ -582,7 +600,7 @@ mod tests {
             "BEGIN { system \\\n(\"rm x\") }",
         ];
         for text in unknown {
-            assert!(text_effect(text) == Effect::Unknown, "{text}");
+            assert!(text_effect(text) == Effect::UNKNOWN, "{text}");
         }
         let reads = [
             "{print $1}",
@@ -599,8 +617,11 @@ mod tests {
             "{ mysystem = 1 }",
         ];
         for text in reads {
-            assert!(text_effect(text) == Effect::Reads, "{text}");
+            assert!(text_effect(text) == Effect::READS, "{text}");
         }
-        assert!(text_effect("@include \"inplace\"; {sub(/a/, \"b\")} 1") == Effect::InPlace);
+        assert!(text_effect("@include \"inplace\"; {sub(/a/, \"b\")} 1") == Effect::IN_PLACE);
+        let both = Effect::IN_PLACE.combine(Effect::UNKNOWN);
+        assert!(text_effect("@include \"library\"\n@include \"inplace\"\n{print}") == both);
+        assert!(text_effect("{print > \"out\"}\n@include \"inplace\"") == both);
     }
 }
