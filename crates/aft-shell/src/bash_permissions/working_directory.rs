@@ -119,32 +119,68 @@ pub(super) fn reads_command<'tree>(
         return Some(false);
     };
     words.extend_from_slice(extra);
+    let args = written_args(source, &words);
     let reads = match program {
         // These print or ignore every argument: no spelling of one can write,
         // change a variable or run anything.
         "echo" | "true" | "false" => true,
         "sed" => options
-            .and_then(|options| parse(source, &words, &options))
+            .and_then(|options| parse(&args, &options))
             .is_some_and(|parsed| sed_reads_only(&parsed)),
-        _ => options.is_some_and(|options| parse(source, &words, &options).is_some()),
+        _ => options.is_some_and(|options| parse(&args, &options).is_some()),
     };
     Some(reads)
 }
 
-/// Explicit roots of the recursive readers, not the ordinary working directory.
-pub(super) fn recursive_read_paths<'s>(
+/// The trees a recursive reader walks.
+pub(super) struct TreeReads {
+    /// The words naming them, as written; none when it walks its working
+    /// folder.
+    pub roots: Vec<String>,
+    /// Whether it also follows the links it finds inside them (`grep -R`,
+    /// `du -L`, `ls -RL`). Links named by the words themselves are followed
+    /// by the scan when it places each word.
+    pub follows_links: bool,
+}
+
+/// The trees `du`, `grep` or `ls` read with these words: `Ok(None)` when
+/// they read none, or the program is another one, and `Err(())` when the
+/// scan can't tell, so the caller must not treat the command as reading no
+/// tree. A quoted or escaped option (`'-r'`, `-\R`) is the option the
+/// program gets once the shell removes the quoting, so the words are read
+/// again after quote removal when they don't parse as written.
+pub(super) fn recursive_reads(
     command: Node<'_>,
-    source: &'s str,
+    source: &str,
     extra: &[Node<'_>],
     program: &str,
-) -> Option<Vec<&'s str>> {
+) -> Result<Option<TreeReads>, ()> {
     if !matches!(program, "du" | "grep" | "egrep" | "fgrep" | "ls") {
-        return None;
+        return Ok(None);
     }
-    let options = reader_options::for_program(program)?;
-    let mut words = super::redirect_args::arguments(command, source)?;
+    let options = reader_options::for_program(program).ok_or(())?;
+    let mut words = super::redirect_args::arguments(command, source).ok_or(())?;
     words.extend_from_slice(extra);
-    let parsed = parse(source, &words, &options)?;
+    let written = written_args(source, &words);
+    let decoded: Option<Vec<String>> = written
+        .iter()
+        .map(|arg| decode_literal_word(arg.raw))
+        .collect();
+    let literal: Vec<Arg<'_>>;
+    let parsed = match parse(&written, &options) {
+        Some(parsed) => parsed,
+        None => {
+            // A word with an expansion may be any option, so only fully
+            // literal words can be read again.
+            let decoded = decoded.as_deref().ok_or(())?;
+            literal = written
+                .iter()
+                .zip(decoded)
+                .map(|(arg, text)| Arg::literal(arg.raw, text))
+                .collect();
+            parse(&literal, &options).ok_or(())?
+        }
+    };
     let is_grep = matches!(program, "grep" | "egrep" | "fgrep");
     let recursive = program == "du"
         || parsed.recursive
@@ -152,25 +188,42 @@ pub(super) fn recursive_read_paths<'s>(
             && (parsed.lower_r
                 || parsed.values.iter().any(|(option, value)| {
                     matches!(*option, "d" | "directories")
-                        && decode_literal_word(value).as_deref() == Some("recurse")
+                        && (*value == "recurse"
+                            || decode_literal_word(value).as_deref() == Some("recurse"))
                 })));
     if !recursive {
-        return None;
+        return Ok(None);
     }
+    // `du --files0-from=F` reads the folders F names.
+    if parsed
+        .values
+        .iter()
+        .any(|(option, _)| *option == "files0-from")
+    {
+        return Err(());
+    }
+    let follows_links = if is_grep {
+        parsed.letters.contains('R') || parsed.long_flags.contains(&"dereference-recursive")
+    } else {
+        parsed.letters.contains('L') || parsed.long_flags.contains(&"dereference")
+    };
     let has_pattern_option = parsed
         .values
         .iter()
         .any(|(option, _)| matches!(*option, "e" | "regexp" | "f" | "file"));
     if is_grep && !has_pattern_option && parsed.operands.is_empty() {
-        return None;
+        return Ok(None);
     }
-    Some(
-        parsed
-            .operands
-            .into_iter()
-            .skip(usize::from(is_grep && !has_pattern_option))
-            .collect(),
-    )
+    let roots = parsed
+        .operands
+        .into_iter()
+        .skip(usize::from(is_grep && !has_pattern_option))
+        .map(str::to_owned)
+        .collect();
+    Ok(Some(TreeReads {
+        roots,
+        follows_links,
+    }))
 }
 
 /// `sed` without a script that can write (`w`, `W`) or run a command (`e`).
@@ -195,13 +248,67 @@ fn sed_reads_only(parsed: &Parsed<'_>) -> bool {
     })
 }
 
-/// A reader's words split into option values and operands, as written.
+/// A reader's words split into option values and operands. Operands are
+/// as written; option names and values are as the parse read them.
 #[derive(Default)]
 struct Parsed<'s> {
     values: Vec<(&'s str, &'s str)>,
     operands: Vec<&'s str>,
     recursive: bool,
     lower_r: bool,
+    /// Every single-letter flag given.
+    letters: String,
+    /// Every long option given without a value.
+    long_flags: Vec<&'s str>,
+}
+
+/// One word for [`parse`].
+#[derive(Clone, Copy)]
+struct Arg<'s> {
+    /// The text the parse reads: as written, or after quote removal.
+    text: &'s str,
+    /// The word as written.
+    raw: &'s str,
+    /// Every word the shell makes of it starts with a fixed character other
+    /// than a dash, so none is read as an option.
+    operand: bool,
+    /// It can be an option's value in the next word: it stays one word, or
+    /// is an operand.
+    value: bool,
+    /// No expansion in it can split it into several words.
+    keeps_prefix: bool,
+}
+
+impl<'s> Arg<'s> {
+    fn written(source: &'s str, word: Node<'_>) -> Self {
+        let raw = text(source, word);
+        let operand = operand(source, word);
+        Self {
+            text: raw,
+            raw,
+            operand,
+            value: scalar_word(source, word) || operand,
+            keeps_prefix: keeps_prefix(source, word),
+        }
+    }
+
+    /// A word with no expansion, read as the program gets it.
+    fn literal(raw: &'s str, text: &'s str) -> Self {
+        Self {
+            text,
+            raw,
+            operand: !text.starts_with('-'),
+            value: true,
+            keeps_prefix: true,
+        }
+    }
+}
+
+fn written_args<'s>(source: &'s str, words: &[Node<'_>]) -> Vec<Arg<'s>> {
+    words
+        .iter()
+        .map(|word| Arg::written(source, *word))
+        .collect()
 }
 
 /// Read the words the way GNU tools do, with options anywhere before `--`;
@@ -212,39 +319,42 @@ struct Parsed<'s> {
 /// An option's own spelling (`-n`, `--lines`) must be plain letters, digits
 /// and dashes: a quote, escape or expansion in it is read differently by the
 /// shell than here (`--outpu\t`, `-'o'`, `${x}-o`). A value may be quoted.
-fn parse<'s>(source: &'s str, words: &[Node<'_>], options: &Options) -> Option<Parsed<'s>> {
+fn parse<'s>(words: &[Arg<'s>], options: &Options) -> Option<Parsed<'s>> {
     let mut parsed = Parsed::default();
     let mut words = words.iter().copied();
     while let Some(word) = words.next() {
-        let raw = text(source, word);
+        let raw = word.text;
         if raw == "-" {
             // Standard input.
-            parsed.operands.push(raw);
+            parsed.operands.push(word.raw);
             continue;
         }
         if !raw.starts_with('-') {
-            if !operand(source, word) {
+            if !word.operand {
                 return None;
             }
-            parsed.operands.push(raw);
+            parsed.operands.push(word.raw);
             continue;
         }
         if raw == "--" && options.double_dash {
             // Every later word is an operand, however it expands.
-            parsed.operands.extend(words.map(|word| text(source, word)));
+            parsed.operands.extend(words.map(|word| word.raw));
             break;
         }
         if let Some(long) = raw.strip_prefix("--") {
             let (name, value) = long
                 .split_once('=')
                 .map_or((long, None), |(name, value)| (name, Some(value)));
-            if !plain_option(name) || (value.is_some() && !keeps_prefix(source, word)) {
+            if !plain_option(name) || (value.is_some() && !word.keeps_prefix) {
                 return None;
             }
             if options.long_optional.contains(&name)
                 || (value.is_none() && options.long_flags.contains(&name))
             {
                 parsed.recursive |= matches!(name, "recursive" | "dereference-recursive");
+                if value.is_none() {
+                    parsed.long_flags.push(name);
+                }
                 continue;
             }
             if !options.long_valued.contains(&name) {
@@ -252,7 +362,7 @@ fn parse<'s>(source: &'s str, words: &[Node<'_>], options: &Options) -> Option<P
             }
             let value = match value {
                 Some(value) => value,
-                None => next_value(source, &mut words)?,
+                None => next_value(&mut words)?,
             };
             parsed.values.push((name, value));
             continue;
@@ -261,7 +371,7 @@ fn parse<'s>(source: &'s str, words: &[Node<'_>], options: &Options) -> Option<P
             continue;
         }
         if options.valued_words.contains(&raw) {
-            next_value(source, &mut words)?;
+            next_value(&mut words)?;
             continue;
         }
         if !options.words.is_empty() || !options.valued_words.is_empty() {
@@ -275,6 +385,7 @@ fn parse<'s>(source: &'s str, words: &[Node<'_>], options: &Options) -> Option<P
             if options.flags.contains(letter) {
                 parsed.recursive |= letter == 'R';
                 parsed.lower_r |= letter == 'r';
+                parsed.letters.push(letter);
                 continue;
             }
             let takes_next = options.valued.contains(letter);
@@ -284,12 +395,12 @@ fn parse<'s>(source: &'s str, words: &[Node<'_>], options: &Options) -> Option<P
             let rest = &letters[index + 1..];
             let name = &letters[index..index + 1];
             if !rest.is_empty() {
-                if !keeps_prefix(source, word) {
+                if !word.keeps_prefix {
                     return None;
                 }
                 parsed.values.push((name, rest));
             } else if takes_next {
-                parsed.values.push((name, next_value(source, &mut words)?));
+                parsed.values.push((name, next_value(&mut words)?));
             }
             break;
         }
@@ -299,12 +410,9 @@ fn parse<'s>(source: &'s str, words: &[Node<'_>], options: &Options) -> Option<P
 
 /// The next word as an option's value. It may start with a dash, but must
 /// stay one word, or start with a fixed character other than a dash.
-fn next_value<'tree, 's>(
-    source: &'s str,
-    words: &mut impl Iterator<Item = Node<'tree>>,
-) -> Option<&'s str> {
+fn next_value<'s>(words: &mut impl Iterator<Item = Arg<'s>>) -> Option<&'s str> {
     let word = words.next()?;
-    (scalar_word(source, word) || operand(source, word)).then(|| text(source, word))
+    word.value.then_some(word.text)
 }
 
 fn plain_option(name: &str) -> bool {
