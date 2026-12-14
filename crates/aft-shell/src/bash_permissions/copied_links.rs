@@ -11,6 +11,9 @@
 
 use std::path::{Path, PathBuf};
 
+use super::scan::{capturing_omitted_targets, record_omitted_target};
+use crate::access_policy::{AccessOperation, GrantKind};
+
 mod destination;
 pub(super) mod tar;
 
@@ -79,8 +82,12 @@ pub(super) fn link_targets(
         args,
         tar_reader,
     } = command;
+    let capturing = capturing_omitted_targets();
     let mut result = Ok(());
-    let mut inspect = |word: &str, base: Option<&Path>, placement: &dyn Fn(&Path) -> Placement| {
+    let mut inspect = |word: &str,
+                       base: Option<&Path>,
+                       placement: &dyn Fn(&Path) -> Placement,
+                       record_read_tree| {
         // A glob copies the entries it matches; the folder in front of the
         // first glob character holds all of them.
         let glob = word.find(['*', '?', '[']);
@@ -94,6 +101,13 @@ pub(super) fn link_targets(
         };
         let inspected = match path {
             Ok(Some(path)) => {
+                if record_read_tree {
+                    // Floors apply to the resolved operand, not to the location
+                    // of a link that the copy's separate link walk inspects.
+                    if let Ok(Some(resolved)) = (paths.resolve)(lookup, base) {
+                        record_omitted_target(&resolved, AccessOperation::Read, GrantKind::Subtree);
+                    }
+                }
                 let placement = if glob.is_some() {
                     Placement::Unknown
                 } else {
@@ -113,14 +127,31 @@ pub(super) fn link_targets(
         }
     };
     if tar::is_tar(head) {
-        tar::inspect(args, tar_reader, cwd, &unquote, paths, &mut inspect);
+        tar::inspect(
+            args,
+            tar_reader,
+            cwd,
+            &unquote,
+            paths,
+            &mut |word, base, place, recursive| {
+                inspect(word, base, place, capturing && recursive);
+            },
+        );
     } else {
         for copy in destination::Copy::parses(head, args, &unquote)? {
             let dest = copy.destination(cwd, &unquote, paths);
+            if capturing && head == "ditto" {
+                if let Some(dest) = &dest {
+                    record_omitted_target(dest, AccessOperation::Write, GrantKind::Subtree);
+                }
+            }
             for word in &copy.sources {
-                inspect(word, cwd, &|path| {
-                    copy.place(word, path, dest.as_deref(), &unquote)
-                });
+                inspect(
+                    word,
+                    cwd,
+                    &|path| copy.place(word, path, dest.as_deref(), &unquote),
+                    capturing && head == "ditto",
+                );
             }
         }
     }
