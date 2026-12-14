@@ -455,6 +455,11 @@ fn outside_project_refuses_literal_writes_in_unreadable_sed_and_rsync() {
             true,
             true,
         ),
+        (
+            format!(r#"HOME=host:; rsync --temp-dir '{outside}' f "$HOME/dest/""#),
+            false,
+            true,
+        ),
         ("sed -n 'w ../outside.txt\ne :' f".into(), false, true),
         (
             r#"rsync --temp-dir "$PWD/.." f "$PWD/dest/""#.into(),

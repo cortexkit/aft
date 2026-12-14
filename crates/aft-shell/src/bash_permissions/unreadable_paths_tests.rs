@@ -192,6 +192,28 @@ fn unreadable_paths_do_not_place_rsync_receiver_options_on_a_potentially_remote_
 }
 
 #[test]
+fn unreadable_rsync_receiver_is_unknown_after_shell_directory_changes() {
+    let project = tempfile::tempdir().unwrap();
+    let cases = [
+        r#"HOME=host:; rsync --temp-dir /usr/aft-tmp f "$HOME/dest/""#,
+        r#"PWD=host:; rsync --temp-dir /usr/aft-tmp f "${PWD}/dest/""#,
+        r#"export HOME=host:; rsync --temp-dir /usr/aft-tmp f "${HOME}/dest/""#,
+        r#"cd "$dir"; rsync --temp-dir /usr/aft-tmp f "$PWD/dest/""#,
+    ];
+    let unexpected: Vec<_> = cases
+        .into_iter()
+        .filter_map(|command| {
+            let targets = recovered(command, project.path());
+            (!targets.is_empty()).then_some((command, targets))
+        })
+        .collect();
+    assert!(
+        unexpected.is_empty(),
+        "unknown receiver targets: {unexpected:?}"
+    );
+}
+
+#[test]
 fn unreadable_paths_do_not_trust_active_aliases_or_locale_strings() {
     let project = tempfile::tempdir().unwrap();
     for command in [
