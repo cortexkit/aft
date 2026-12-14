@@ -127,14 +127,14 @@ fn whole_file_patch(scope: &str, before: &str, after: &str) -> String {
 /// with its stored internal-error record. One restart of the server clears it.
 #[test]
 fn scoped_pyright_crash_after_reopen_is_cleared_by_one_restart() {
-    check_reopen_crash_restart(None, false);
+    check_reopen_crash_restart(None, false, false);
 }
 
 /// With every language-server slot taken, the replaced process holds its slot
 /// until it has shut down; the replacement still starts once it is released.
 #[test]
 fn pyright_crash_restart_waits_for_the_replaced_servers_slot() {
-    check_reopen_crash_restart(Some(1), false);
+    check_reopen_crash_restart(Some(1), false, false);
 }
 
 /// Restarting the server for one file clears every report that server
@@ -142,10 +142,22 @@ fn pyright_crash_restart_waits_for_the_replaced_servers_slot() {
 /// keeps its answer.
 #[test]
 fn pyright_crash_restart_keeps_other_files_answers_in_the_same_request() {
-    check_reopen_crash_restart(None, true);
+    check_reopen_crash_restart(None, true, false);
 }
 
-fn check_reopen_crash_restart(max_servers: Option<usize>, with_other_file: bool) {
+/// Pyright registers its document-diagnostics provider after its startup
+/// finishes, so the replacement may not accept a pull at first. The repull
+/// waits for the registration instead of giving up.
+#[test]
+fn pyright_crash_restart_waits_for_the_replacements_late_pull_registration() {
+    check_reopen_crash_restart(None, false, true);
+}
+
+fn check_reopen_crash_restart(
+    max_servers: Option<usize>,
+    with_other_file: bool,
+    late_registration: bool,
+) {
     let (_temp, root) = fixture_project();
     let logs = tempfile::tempdir().unwrap();
     let starts = logs.path().join("python-starts.log");
@@ -172,6 +184,9 @@ fn check_reopen_crash_restart(max_servers: Option<usize>, with_other_file: bool)
         lsp.set_extra_env("AFT_FAKE_LSP_PULL_FROM_CONTENT", "1");
         lsp.set_extra_env("AFT_FAKE_LSP_PYRIGHT_REOPEN_CRASH", "1");
         lsp.set_extra_env("AFT_FAKE_LSP_START_LOG", starts.to_str().unwrap());
+        if late_registration {
+            lsp.set_extra_env("AFT_FAKE_LSP_REGISTER_DIAGNOSTICS_DELAY_MS", "1500");
+        }
     }
 
     let before = scoped_diagnostics_inspect(&ctx, "pyright-reopen-before", scope);
