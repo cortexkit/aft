@@ -125,9 +125,14 @@ fn operands(words: &[&str], spec: Option<&Spec>) -> Vec<FolderWord> {
     out
 }
 
-/// Where `rsync` copies to, in every way it may read its words (see
-/// `copy_options`), and the directories it updates by hardlinking from
-/// them. A remote `host:path` destination isn't local.
+enum RsyncReceiver<'a> {
+    Remote,
+    Local(&'a str),
+    Unknown,
+}
+
+/// Where `rsync` may write, in every way it may read the words. Only a
+/// known remote receiver rules out local receiver-side writes.
 fn rsync(words: &[&str]) -> Vec<FolderWord> {
     let decoded: Vec<Option<String>> = words.iter().map(|word| decode_literal_word(word)).collect();
     let Some(readings) = super::super::copy_options::readings("rsync", &decoded) else {
@@ -138,14 +143,26 @@ fn rsync(words: &[&str]) -> Vec<FolderWord> {
         let destination = reading
             .split()
             .map(|(destination, _)| destination.as_deref());
-        let local = destination.flatten().filter(|text| {
-            !text
-                .split_once(':')
-                .is_some_and(|(host, _)| !host.contains('/'))
-        });
+        let receiver = match destination.flatten() {
+            Some(text)
+                if text
+                    .split_once(':')
+                    .is_some_and(|(host, _)| !host.is_empty() && !host.contains('/')) =>
+            {
+                RsyncReceiver::Remote
+            }
+            Some(text) => RsyncReceiver::Local(text),
+            None => RsyncReceiver::Unknown,
+        };
+        let base = match receiver {
+            RsyncReceiver::Local(text) => {
+                Some(FolderWord::Raw(super::super::indirect::quote(text)))
+            }
+            RsyncReceiver::Remote | RsyncReceiver::Unknown => None,
+        };
         for (option, value) in &reading.auxiliary_outputs {
             let receiver_side = matches!(*option, "backup-dir" | "partial-dir" | "temp-dir");
-            if receiver_side && local.is_none() {
+            if receiver_side && matches!(receiver, RsyncReceiver::Remote) {
                 continue;
             }
             let Some(path) = value.as_deref() else {
@@ -157,30 +174,28 @@ fn rsync(words: &[&str]) -> Vec<FolderWord> {
                 out.push(FolderWord::Parent(raw)); // Rsync also creates a .sh beside the batch.
                 continue;
             }
-            if let Some(destination) = local.filter(|_| receiver_side) {
-                let base = FolderWord::Raw(super::super::indirect::quote(destination));
-                out.push(join(Some(base), FolderWord::Raw(raw.clone())));
+            if receiver_side && base.is_some() {
+                out.push(join(base.clone(), FolderWord::Raw(raw.clone())));
             }
             out.push(FolderWord::Raw(raw));
         }
-        match (local, destination) {
-            (None, Some(None)) => out.push(FolderWord::Unknown),
-            (None, _) => {}
-            (Some(destination), _) => {
-                let destination = FolderWord::Raw(super::super::indirect::quote(destination));
-                // Rsync reads a relative link-dest from its destination.
-                for dir in &reading.link_destinations {
-                    out.push(match dir {
-                        Some(dir) => join(
-                            Some(destination.clone()),
-                            FolderWord::Raw(super::super::indirect::quote(dir)),
-                        ),
-                        None => FolderWord::Unknown,
-                    });
-                }
-                out.push(destination);
+        if !matches!(receiver, RsyncReceiver::Remote) {
+            // A relative link-dest is based at the destination. If that base
+            // is unknown, keep the named directory and ask about the command.
+            for dir in &reading.link_destinations {
+                out.push(match dir {
+                    Some(dir) => join(
+                        base.clone(),
+                        FolderWord::Raw(super::super::indirect::quote(dir)),
+                    ),
+                    None => FolderWord::Unknown,
+                });
             }
         }
+        if matches!(receiver, RsyncReceiver::Unknown) && destination.is_some() {
+            out.push(FolderWord::Unknown);
+        }
+        out.extend(base);
     }
     out
 }

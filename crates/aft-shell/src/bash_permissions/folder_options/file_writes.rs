@@ -598,10 +598,10 @@ fn scp(words: &[&str]) -> Vec<FolderWord> {
     else {
         return Vec::new();
     };
-    let text = decode_literal_word(target).unwrap_or_else(|| literal_start(target).to_owned());
-    let remote = text
-        .split_once(':')
-        .is_some_and(|(host, _)| !host.contains('/'));
+    let remote = decode_literal_word(target).is_some_and(|text| {
+        text.split_once(':')
+            .is_some_and(|(host, _)| !host.contains('/'))
+    });
     if remote {
         Vec::new()
     } else {

@@ -485,12 +485,13 @@ fn tar_seek_does_not_consume_the_archive_option() {
 }
 
 #[test]
-fn rsync_receiver_outputs_are_local_only_for_a_local_destination() {
+fn rsync_remote_receivers_skip_only_receiver_outputs() {
     let (_temp, project) = project();
     let scan = scanner(&project);
     for destination in [
         "local/",
         "host:dest/",
+        "user@host:dest/",
         "host::module/dest/",
         "rsync://host/module/dest/",
     ] {
@@ -534,6 +535,57 @@ fn rsync_receiver_outputs_are_local_only_for_a_local_destination() {
             && target.operation == AccessOperation::Write),
         "{asks:?}"
     );
+}
+
+#[test]
+fn rsync_reader_preserves_known_receiver_writes_when_the_receiver_is_unknown() {
+    use super::folder_options::{write_folders, FolderWord};
+
+    let paths = write_folders(
+        "rsync",
+        &[
+            "--temp-dir",
+            "/usr/temp",
+            "--link-dest",
+            "/usr/link",
+            "f",
+            r#""$PWD/dest/""#,
+        ],
+    );
+    assert!(paths.contains(&FolderWord::Unknown), "{paths:?}");
+    for path in ["/usr/temp", "/usr/link"] {
+        assert!(paths.contains(&FolderWord::Raw(path.into())), "{paths:?}");
+    }
+}
+
+#[test]
+fn scp_reader_does_not_treat_an_expanded_destination_as_known_remote() {
+    use super::folder_options::{write_folders, FolderWord};
+
+    assert!(write_folders("scp", &["f", "host:dest/"]).is_empty());
+    assert_eq!(
+        write_folders("scp", &["f", "host:$dest"]),
+        [FolderWord::Raw("host:$dest".into())]
+    );
+}
+
+#[test]
+fn rsync_expanded_destination_stays_unreadable_to_the_scanner() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    for line in [
+        r#"rsync --temp-dir /usr/temp f "$PWD/dest/""#,
+        r#"rsync --link-dest /usr/link f "$receiver""#,
+    ] {
+        let asks = scan(line);
+        assert!(
+            asks.len() == 1
+                && super::redirect_args_tests::unreadable(&asks)
+                && asks[0].always.is_empty()
+                && asks[0].targets.is_empty(),
+            "{line}: {asks:?}"
+        );
+    }
 }
 
 #[test]
