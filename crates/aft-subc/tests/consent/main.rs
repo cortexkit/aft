@@ -60,13 +60,13 @@ mod prelude {
     };
     #[cfg(unix)]
     pub(crate) use std::{future::Future, sync::atomic::AtomicU64};
+    pub(crate) use subc_protocol::{
+        scope::ScopeSelector, Frame, FrameType, Principal, PROTOCOL_VERSION,
+    };
     #[cfg(unix)]
     pub(crate) use subc_protocol::{
         session::{ModuleControlCommand, ModuleControlRequest},
         Flags, Priority, RouteTarget,
-    };
-    pub(crate) use subc_protocol::{
-        scope::ScopeSelector, Frame, FrameType, Principal, PROTOCOL_VERSION,
     };
     #[cfg(unix)]
     pub(crate) use subc_transport::{read_frame, write_frame};
