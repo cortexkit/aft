@@ -3070,7 +3070,22 @@ fn match_heading_identity(
     query: &str,
     anchors: &[HeadingAnchor],
 ) -> Vec<SymbolMatch> {
+    // Tier 1: full-name match with the explicit id included. A query that names
+    // a heading exactly (for example `FAQ [#first]`) selects only that heading,
+    // even when other headings share the same stripped title.
+    let full: Vec<_> = headings
+        .iter()
+        .filter(|candidate| heading_identity_is_full_name(&candidate.symbol, query))
+        .cloned()
+        .collect();
+    if !full.is_empty() {
+        return full;
+    }
+
     if let Some(anchor_query) = query.strip_prefix('#') {
+        // Tier 2: explicit-id match for `#id`. Heading anchors from the provider
+        // and trailing explicit ids (`[#id]` / `{#id}`) identify one heading even when its
+        // stripped title slug collides with another heading's slug.
         let mut matches: Vec<_> = headings
             .iter()
             .filter(|candidate| {
@@ -3092,22 +3107,36 @@ fn match_heading_identity(
                 matches.push(candidate.clone());
             }
         }
+        if !matches.is_empty() {
+            return matches;
+        }
 
         let normalized_query = normalize_heading_label(query);
         let query_slug = slugify_heading_label(&normalized_query);
-        if !query_slug.is_empty() {
-            for candidate in headings
-                .iter()
-                .filter(|candidate| heading_identity_has_slug(&candidate.symbol, &query_slug))
-            {
-                if !matches.iter().any(|existing| {
-                    existing.file == candidate.file && existing.symbol == candidate.symbol
-                }) {
-                    matches.push(candidate.clone());
-                }
-            }
+        if query_slug.is_empty() {
+            return Vec::new();
         }
-        return matches;
+        return headings
+            .iter()
+            .filter(|candidate| heading_identity_has_slug(&candidate.symbol, &query_slug))
+            .cloned()
+            .collect();
+    }
+
+    // Tier 2 for queries carrying their own trailing explicit id: when the raw
+    // full name missed (for example extra spacing), the id still selects the
+    // intended heading before the stripped-title search can go ambiguous.
+    if let Some((_, query_id)) = split_trailing_explicit_anchor(query) {
+        let id_matches: Vec<_> = headings
+            .iter()
+            .filter(|candidate| {
+                explicit_heading_anchor_id(&candidate.symbol.name).as_deref() == Some(query_id)
+            })
+            .cloned()
+            .collect();
+        if !id_matches.is_empty() {
+            return id_matches;
+        }
     }
 
     let exact: Vec<_> = headings
@@ -3162,64 +3191,43 @@ fn qualified_heading_name(symbol: &Symbol) -> String {
     format!("{}.{}", symbol.scope_chain.join("."), symbol.name)
 }
 
-fn strip_trailing_heading_anchor_suffix(input: &str) -> &str {
-    let mut current = input.trim_end();
-    loop {
-        let stripped = strip_single_trailing_anchor_suffix(current);
-        if stripped.len() == current.len() {
-            return current;
-        }
-        current = stripped.trim_end();
-    }
-}
-
-fn strip_single_trailing_anchor_suffix(input: &str) -> &str {
-    if let Some(without) = strip_trailing_bracket_anchor(input, '[', ']') {
-        return without;
-    }
-    if let Some(without) = strip_trailing_bracket_anchor(input, '{', '}') {
-        return without;
-    }
-    input
-}
-
-fn strip_trailing_bracket_anchor(input: &str, open: char, close: char) -> Option<&str> {
-    if !input.ends_with(close) {
-        return None;
-    }
-    let open_pos = input.rfind(open)?;
-    let inner = input[open_pos + open.len_utf8()..input.len() - close.len_utf8()].trim();
-    let id = inner.strip_prefix('#')?.trim();
-    let id = id.split_whitespace().next().unwrap_or("");
-    if id.is_empty() {
-        return None;
-    }
-    let prefix = input[..open_pos].trim_end();
-    if prefix.is_empty() {
-        return None;
-    }
-    Some(prefix)
-}
-
-fn explicit_heading_anchor_id(name: &str) -> Option<String> {
-    let trimmed = name.trim_end();
+/// Splits a trailing explicit anchor suffix (`[#id]` or `{#id}`) into its base
+/// title and id. This single parser backs both the title-stripping and the
+/// id-matching helpers so the two cannot disagree about what counts as a suffix.
+fn split_trailing_explicit_anchor(input: &str) -> Option<(&str, &str)> {
+    let trimmed = input.trim_end();
     for (open, close) in [('[', ']'), ('{', '}')] {
         if !trimmed.ends_with(close) {
             continue;
         }
-        let Some(open_pos) = trimmed.rfind(open) else {
+        let open_pos = trimmed.rfind(open)?;
+        let inner = trimmed[open_pos + open.len_utf8()..trimmed.len() - close.len_utf8()].trim();
+        let rest = inner.strip_prefix('#')?.trim();
+        let id = rest.split_whitespace().next().unwrap_or("");
+        if id.is_empty() {
             continue;
-        };
-        let inner = trimmed[open_pos + 1..trimmed.len() - 1].trim();
-        let Some(id) = inner.strip_prefix('#') else {
-            continue;
-        };
-        let id = id.split_whitespace().next().unwrap_or("").trim();
-        if !id.is_empty() {
-            return Some(id.to_string());
         }
+        let prefix = trimmed[..open_pos].trim_end();
+        return Some((prefix, id));
     }
     None
+}
+
+fn strip_trailing_heading_anchor_suffix(input: &str) -> &str {
+    let mut current = input.trim_end();
+    loop {
+        let Some((base, _)) = split_trailing_explicit_anchor(current) else {
+            return current;
+        };
+        if base.is_empty() {
+            return current;
+        }
+        current = base;
+    }
+}
+
+fn explicit_heading_anchor_id(name: &str) -> Option<String> {
+    split_trailing_explicit_anchor(name).map(|(_, id)| id.to_string())
 }
 
 fn qualified_heading_base_name(symbol: &Symbol) -> String {
@@ -3241,6 +3249,12 @@ fn normalize_heading_base_label(input: &str) -> String {
 
 fn normalize_qualified_heading_base(symbol: &Symbol) -> String {
     normalize_heading_label(&qualified_heading_base_name(symbol))
+}
+
+/// Raw full-name equality with the explicit id included. This is the first
+/// match tier: it selects one heading even when several share a stripped title.
+fn heading_identity_is_full_name(symbol: &Symbol, query: &str) -> bool {
+    symbol.name == query || qualified_heading_name(symbol) == query
 }
 
 fn heading_identity_is_exact(symbol: &Symbol, query: &str) -> bool {
@@ -5524,6 +5538,141 @@ def local():
         assert!(first.success, "#first: {first:?}");
         let second = ask("#second");
         assert!(second.success, "#second: {second:?}");
+    }
+
+    #[test]
+    fn zoom_heading_full_name_selects_single_explicit_id() {
+        let ctx = make_ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("converted.md");
+        let url = "https://example.com/docs";
+        let source = "## FAQ [#first]\n\nfirst body\n\n## FAQ [#second]\n\nsecond body\n";
+        std::fs::write(&path, source).unwrap();
+        let lines = source.lines().collect::<Vec<_>>();
+        let req = make_zoom_request("heading-full-name", url, "FAQ", None);
+        let ask = |name: &str| {
+            zoom_one_symbol(
+                &req,
+                &ctx,
+                &path,
+                url,
+                source,
+                &lines,
+                name,
+                0,
+                false,
+                &mut ZoomAnalysisMemo::default(),
+            )
+        };
+
+        // The plain title stays ambiguous, but each full name with its
+        // explicit id selects exactly one heading.
+        let ambiguous = ask("FAQ");
+        assert_eq!(ambiguous.data["kind"], "ambiguous_symbol", "{ambiguous:?}");
+        let first = ask("FAQ [#first]");
+        assert!(first.success, "FAQ [#first]: {first:?}");
+        assert_eq!(first.data["kind"], "heading", "{first:?}");
+        assert!(
+            first.data["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("first body"),
+            "{first:?}"
+        );
+        let second = ask("FAQ [#second]");
+        assert!(second.success, "FAQ [#second]: {second:?}");
+        assert_eq!(second.data["kind"], "heading", "{second:?}");
+        assert!(
+            second.data["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("second body"),
+            "{second:?}"
+        );
+    }
+
+    #[test]
+    fn zoom_heading_anchor_id_wins_over_slug_collision() {
+        let ctx = make_ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("converted.md");
+        let url = "https://example.com/docs";
+        let source = "## FAQ [#faq]\n\nfaq body\n\n## FAQ [#other]\n\nother body\n";
+        std::fs::write(&path, source).unwrap();
+        let lines = source.lines().collect::<Vec<_>>();
+        let req = make_zoom_request("heading-anchor-slug", url, "FAQ", None);
+        let ask = |name: &str| {
+            zoom_one_symbol(
+                &req,
+                &ctx,
+                &path,
+                url,
+                source,
+                &lines,
+                name,
+                0,
+                false,
+                &mut ZoomAnalysisMemo::default(),
+            )
+        };
+
+        // Both stripped titles slug to `faq`, so the slug fallback alone would
+        // stay ambiguous. The explicit id tier must win for `#faq`.
+        let ambiguous = ask("FAQ");
+        assert_eq!(ambiguous.data["kind"], "ambiguous_symbol", "{ambiguous:?}");
+        let faq = ask("#faq");
+        assert!(faq.success, "#faq: {faq:?}");
+        assert_eq!(faq.data["kind"], "heading", "{faq:?}");
+        assert!(
+            faq.data["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("faq body"),
+            "{faq:?}"
+        );
+        let other = ask("#other");
+        assert!(other.success, "#other: {other:?}");
+        assert_eq!(other.data["kind"], "heading", "{other:?}");
+        assert!(
+            other.data["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("other body"),
+            "{other:?}"
+        );
+    }
+
+    #[test]
+    fn zoom_heading_ambiguity_menu_names_round_trip() {
+        let ctx = make_ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("converted.md");
+        let source = "## FAQ [#first]\n\nfirst body\n\n## FAQ [#second]\n\nsecond body\n";
+        std::fs::write(&path, source).unwrap();
+        let ambiguous = zoom_fixture(&ctx, &path, "FAQ");
+        assert_eq!(ambiguous["kind"], "ambiguous_symbol", "{ambiguous:?}");
+        let content = ambiguous["content"].as_str().expect("ambiguity content");
+        let suggestions = content
+            .lines()
+            .filter_map(|line| {
+                let (_, rest) = line.split_once("- `")?;
+                let (selector, _) = rest.split_once('`')?;
+                Some(selector)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            suggestions,
+            ["FAQ [#first]", "FAQ [#second]"],
+            "ambiguity menu must suggest full names with explicit ids: {content}"
+        );
+        let candidates = ambiguous["candidates"].as_array().expect("candidates");
+        for (suggestion, candidate) in suggestions.iter().zip(candidates.iter()) {
+            let retry = zoom_fixture(&ctx, &path, suggestion);
+            assert_eq!(retry["success"], true, "{suggestion}: {retry}");
+            assert_ne!(retry["kind"], "ambiguous_symbol", "{suggestion}: {retry}");
+            assert_eq!(candidate["qualified_name"], *suggestion);
+            assert_eq!(retry["range"], candidate["range"]);
+        }
     }
 
     #[test]
