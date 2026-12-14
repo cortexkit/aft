@@ -1959,7 +1959,7 @@ fn handle_semantic_search_inner(
     // Quoting is part of QueryFacts and remains visible to the plan hook. Only
     // the code-literal execution route removes its balanced delimiter pair.
     if engine_plan.shape == SearchShape::CodeLiteral {
-        params.query = strip_surrounding_quotes(params.query);
+        params.query = strip_surrounding_quotes(&params.query).to_owned();
         if params.query.trim().is_empty() {
             return Response::error(&req.id, "invalid_request", "query must be non-empty");
         }
@@ -9867,7 +9867,7 @@ fn query_kind_label(kind: QueryKind) -> &'static str {
 /// Strip one matched surrounding delimiter from a literal query. Quotes and
 /// backticks are recognized because all three can select the code-literal
 /// route; mismatched or already stripped input is left unchanged.
-fn strip_surrounding_quotes(query: String) -> String {
+fn strip_surrounding_quotes(query: &str) -> &str {
     let trimmed = query.trim();
     if trimmed.len() < 2 {
         return query;
@@ -9878,7 +9878,7 @@ fn strip_surrounding_quotes(query: String) -> String {
         let mut chars = trimmed.chars();
         chars.next();
         chars.next_back();
-        return chars.as_str().to_string();
+        return chars.as_str();
     }
     query
 }

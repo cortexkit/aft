@@ -76,10 +76,16 @@ pub(super) fn lexical_candidate_exactness(
 }
 
 /// Internal evidence ranks token windows and declarations. The public label
-/// instead describes the literal query in the returned source location.
+/// instead describes the literal needle in the returned source location.
 pub(super) fn public_exact(row: &HybridResult, query: &str, shape: SearchShape) -> bool {
     let query = query.trim();
-    if query.is_empty() || !row.textual_evidence {
+    // Code-literal delimiters select a search mode; they are not source text.
+    let needle = if shape == SearchShape::CodeLiteral {
+        super::strip_surrounding_quotes(query)
+    } else {
+        query
+    };
+    if needle.is_empty() || !row.textual_evidence {
         return false;
     }
     let files = request_files::current();
@@ -113,8 +119,8 @@ pub(super) fn public_exact(row: &HybridResult, query: &str, shape: SearchShape) 
     } else {
         (0, source.len())
     };
-    source[start..end].match_indices(query).any(|(offset, _)| {
-        !identifier || identifier_boundaries(source, start + offset, start + offset + query.len())
+    source[start..end].match_indices(needle).any(|(offset, _)| {
+        !identifier || identifier_boundaries(source, start + offset, start + offset + needle.len())
     })
 }
 
@@ -741,6 +747,47 @@ pub(crate) mod tests {
     use super::*;
     use crate::commands::semantic_search::EvidenceKind;
     use std::path::PathBuf;
+
+    #[test]
+    fn public_exact_ignores_only_the_outer_code_literal_delimiters() {
+        let project = tempfile::tempdir().unwrap();
+        let file = project.path().join("seed.rs");
+        let snippet = "// the and; find \"value\"";
+        std::fs::write(&file, snippet).unwrap();
+        let row = HybridResult {
+            file,
+            name: "seed".to_string(),
+            kind: SymbolKind::FileSummary,
+            start_line: 0,
+            end_line: 0,
+            exported: false,
+            score: 1.0,
+            source: "exact",
+            semantic_score: None,
+            lexical_score: None,
+            hybrid_boosted: false,
+            exact: false,
+            textual_evidence: true,
+            fusion_score: 1.0,
+            snippet: snippet.to_string(),
+        };
+        for (query, expected) in [
+            (r#""the and""#, true),
+            ("'the and'", true),
+            ("`the and`", true),
+            (r#""THE AND""#, false),
+            (r#""the  and""#, false),
+            (r#"'find "value"'"#, true),
+            (r#"'find "other"'"#, false),
+        ] {
+            assert_eq!(
+                public_exact(&row, query, SearchShape::CodeLiteral),
+                expected,
+                "{query}"
+            );
+        }
+        assert!(!public_exact(&row, r#""the and""#, SearchShape::Short));
+    }
 
     /// A project where only `scripts/check.py` contains `residue-source-hash`.
     /// The other two files hold its parts: a declared field named `source`,
