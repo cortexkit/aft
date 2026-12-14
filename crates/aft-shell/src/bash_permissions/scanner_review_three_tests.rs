@@ -464,6 +464,61 @@ fn writer_option_values_do_not_fake_read_only_modes() {
 }
 
 #[test]
+fn tar_seek_does_not_consume_the_archive_option() {
+    let words = ["--seek", "-f", "/usr/x", "-c", "local.txt"];
+    let writes = super::folder_options::write_folders("tar", &words);
+    assert_eq!(
+        writes,
+        [super::folder_options::FolderWord::Raw("/usr/x".into())]
+    );
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    assert_rows(
+        &[("seek", "tar --seek -f /usr/x -c local.txt")],
+        &scan,
+        |asks| {
+            targets(asks).any(|target| {
+                target.path == Path::new("/usr/x") && target.operation == AccessOperation::Write
+            })
+        },
+    );
+}
+
+#[test]
+fn rsync_receiver_outputs_are_local_only_for_a_local_destination() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    for destination in [
+        "local/",
+        "host:dest/",
+        "host::module/dest/",
+        "rsync://host/module/dest/",
+    ] {
+        let line = format!("rsync --backup-dir /usr/backup --partial-dir /usr/partial --temp-dir /usr/temp --log-file /usr/log --write-batch /usr/batch f {destination}");
+        let asks = scan(&line);
+        let paths: Vec<_> = targets(&asks)
+            .filter(|target| target.operation == AccessOperation::Write)
+            .map(|target| target.path.clone())
+            .collect();
+        for path in ["/usr/backup", "/usr/partial", "/usr/temp"] {
+            assert_eq!(
+                paths.iter().any(|target| target == Path::new(path)),
+                destination == "local/",
+                "{line}: {asks:?}"
+            );
+        }
+        assert!(
+            paths.iter().any(|target| target == Path::new("/usr/log")),
+            "{line}: {asks:?}"
+        );
+        assert!(
+            paths.iter().any(|target| target == Path::new("/usr")),
+            "{line}: {asks:?}"
+        );
+    }
+}
+
+#[test]
 fn auxiliary_writer_options_keep_named_targets() {
     let (_temp, project) = project();
     let scan = scanner(&project);
