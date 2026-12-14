@@ -389,8 +389,9 @@ mod tests {
                 capture_omitted_targets(|| scan_with_project_root(command, &root, &root));
             assert!(reads_tree(&targets, &private), "{command}: {targets:?}");
             assert!(reads_tree(&targets, &other), "{command}: {targets:?}");
-            // `tar -h` leaves where a relative link lands unknown, which the
-            // copied-link check already reports as unreadable.
+            // With `tar -h` the scan can't tell where a relative link inside
+            // the archived tree lands once extracted, so it already reports
+            // the line as unreadable; only the recorded trees are checked.
             if !command.starts_with("tar ") {
                 assert!(
                     !asks.iter().any(|ask| ask.unreadable),

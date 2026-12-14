@@ -1104,11 +1104,13 @@ async fn sandbox_escape_broca_checks_recursive_operands_before_the_card() {
     assert!(public.read_dir().unwrap().next().is_none());
 }
 
-/// A model-only head drops the plain shell ask before its escape card, so
-/// the trees a recursive command reads must be known before the card: a
-/// quoted recursive flag, and links that a recursive copy or reader follows
-/// into a read-denied folder, are refused. A recursive read the scan can't
-/// place keeps an ask instead of reaching the card.
+/// A classic head with no shell-permission responder drops the scanner's
+/// plain per-command ask before it files the sandbox escape card, so the
+/// read-deny check of the trees a recursive command reads is the only check
+/// left. A quoted recursive flag, and links that a recursive copy or reader
+/// follows into a read-denied folder, are refused before any card. A
+/// recursive read the scanner can't place keeps an ask, which also stops
+/// the call before a card.
 #[cfg(unix)]
 #[tokio::test]
 async fn sandbox_escape_broca_refuses_quoted_flags_and_followed_links_before_the_card() {
