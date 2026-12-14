@@ -227,7 +227,7 @@ mod tests {
             ("chmod u+w dest && cp -r assets dest", &["dest"]),
             ("rsync -a assets dest/", &["dest/assets"]),
             ("rsync -a assets/ dest/", &["dest"]),
-            ("rsync -arR assets dest/", &["dest"]),
+            ("rsync -a --partial-dir stash assets dest/", &["dest"]),
             ("scp -r assets dest", &["dest/assets"]),
             ("ditto assets dest", &["dest"]),
         ] {
