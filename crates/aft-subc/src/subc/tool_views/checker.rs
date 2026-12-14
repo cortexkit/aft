@@ -69,7 +69,12 @@ fn export_occipital_check_inputs_to(dir: &std::path::Path) {
         let filename = format!("{}.json", pin.replace(':', "_"));
         assert!(!samples.is_empty(), "{pin}");
         let schema = serde_json::from_value(view["record_schema"].clone()).unwrap();
-        let reports = registry::check_view(&view["template"], &schema, &input_schema).unwrap();
+        let check = if pin.starts_with("nv1:") {
+            registry::check_notice_view
+        } else {
+            registry::check_view
+        };
+        let reports = check(&view["template"], &schema, &input_schema).unwrap();
         assert_eq!(reports.len(), 2, "{pin}");
         for report in reports {
             assert!(report.passed(), "{pin}: {report:?}");
@@ -99,6 +104,79 @@ fn notice_manifest(view: &cortexkit_role_tool_provider::views::NoticeView) -> Va
         "record_schema":{"name":"aft/notice/1", "revision":1, "fields":{}},
         "reads":[], "template":view.template
     })
+}
+
+#[test]
+fn tool_pages_evaluate_before_call_data_arrives() {
+    for pin in SHIPPED.keys().chain(VERSIONED_VIEW_PINS.iter()) {
+        let manifest = view(pin).unwrap();
+        let tool = manifest.tool.as_ref().unwrap();
+        let schema = &manifest.record_schema;
+        let samples = tool_samples(&tool.name, &tool.input_schema, schema);
+        let sample = json!({"input":samples[0]["input"], "callPhase":"running"});
+        let page = evaluate(
+            pin,
+            &manifest.template["page"],
+            schema,
+            &tool.input_schema,
+            &sample,
+            Profile::ToolPage,
+        );
+        assert!(
+            matches!(page.blocks.first(), Some(TreeNode::Component { name, .. }) if name.as_str() == "CardHeader"),
+            "{pin}: the page should draw its header before call data arrives: {page:?}"
+        );
+    }
+}
+
+#[test]
+fn tool_templates_separate_declarations_and_evaluate() {
+    for pin in SHIPPED.keys().chain(VERSIONED_VIEW_PINS.iter()) {
+        let manifest = view(pin).unwrap();
+        let tool = manifest.tool.as_ref().unwrap();
+        let schema = &manifest.record_schema;
+        let reports = registry::check_view(&manifest.template, schema, &tool.input_schema).unwrap();
+        assert_eq!(reports.len(), 2, "{pin}");
+        for report in reports {
+            assert!(report.passed(), "{pin}: {report:?}");
+        }
+        let samples = tool_samples(&tool.name, &tool.input_schema, schema);
+        assert!(!samples.is_empty(), "{pin}");
+        for (slot, profile) in [("row", Profile::ToolRow), ("page", Profile::ToolPage)] {
+            let source = manifest.template[slot]["source"].as_str().unwrap();
+            assert_declaration_spacing(pin, slot, source);
+            for sample in &samples {
+                evaluate(
+                    pin,
+                    &manifest.template[slot],
+                    schema,
+                    &tool.input_schema,
+                    sample,
+                    profile,
+                );
+            }
+        }
+    }
+}
+
+fn assert_declaration_spacing(pin: &str, slot: &str, source: &str) {
+    let lines: Vec<_> = source.split('\n').collect();
+    for (index, line) in lines.iter().enumerate() {
+        if !line.starts_with("export const ") {
+            continue;
+        }
+        let next = (index + 1..lines.len()).find(|next| !lines[*next].trim().is_empty());
+        let Some(next) = next else { continue };
+        if !lines[next].starts_with("export const ") {
+            continue;
+        }
+        assert_eq!(
+            next,
+            index + 2,
+            "{pin}: {slot}: adjacent declarations need exactly one blank line:\n{source}"
+        );
+        assert_eq!(lines[index + 1], "", "{pin}: {slot}");
+    }
 }
 
 fn tool_samples(name: &str, schema: &Value, record_schema: &RecordSchema) -> Vec<Value> {
@@ -374,19 +452,26 @@ pub(in crate::subc) fn evaluate(
     let mut context = CheckContext::new(profile);
     context.catalog = CatalogVersion::Tool1_1;
     context.execution_dialect = template.execution_dialect;
+    context.notice = schema.name == "aft/notice/1";
+    let mut view = json!({
+        "call":{"phase":sample["callPhase"].as_str().unwrap_or("answered"),
+                "startedAtMs":null,"finishedAtMs":null,
+                "isError":sample["isError"],"outputBytes":null,"unanswered":null},
+        "record":sample["record"],"completion":sample["completion"],"start":sample["start"]
+    });
+    if profile == Profile::ToolPage {
+        for field in ["detail", "output", "live", "reads"] {
+            view[field] = sample[field].clone();
+        }
+        view["media"] = json!([]);
+    }
     context.tool = Some(ToolInputs {
         input: HostProjection {
             value: sample["input"].clone(),
             schema: registry::input(input_schema),
         },
         view: HostProjection {
-            value: json!({
-                "call":{"phase":sample["callPhase"].as_str().unwrap_or("answered"),
-                        "startedAtMs":null,"finishedAtMs":null,
-                        "isError":sample["isError"],"outputBytes":null,"unanswered":null},
-                "record":sample["record"],"completion":sample["completion"],
-                "detail":sample["detail"],"output":sample["output"]
-            }),
+            value: view,
             schema: registry::view(schema, profile),
         },
         truncated: false,

@@ -344,8 +344,7 @@
       {
         "component": "CodeBlock",
         "props": {
-          "codeString": "a new example\nsecond line\n",
-          "maxLines": 40
+          "codeString": "a new example\nsecond line\n"
         }
       }
     ]

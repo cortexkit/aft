@@ -25,7 +25,9 @@ export const files = view.detail.patchFileCount ?? total
       newStart: Number(First(Split(First(Slice(Split(First(lines), " "), 1)), ","))),
       lines: Each(Slice(lines, 1, EndsWith(hunk, "\n") ? -1 : Count(lines)), "line", {
         kind: StartsWith(line, "+") ? "add" : StartsWith(line, "-") ? "delete" : StartsWith(line, " ") ? "context" : "plain",
-        text: StartsWith(line, "+") || StartsWith(line, "-") || StartsWith(line, " ") ? Slice(line, 1) : line
+        text: StartsWith(line, "+") && !IsError(Split(line, "+")) ? Join(Slice(Split(line, "+"), 1), "+")
+          : StartsWith(line, "-") && !IsError(Split(line, "-")) ? Join(Slice(Split(line, "-"), 1), "-")
+          : StartsWith(line, " ") && !IsError(Split(line, " ")) ? Join(Slice(Split(line, " "), 1), " ") : line
       })
     })))} />
   : <Diff path={files > 1 ? file.path : null} hunks={[{lines: Each(Slice(Split(EndsWith(file.diff, "\n") ? file.diff : file.diff + "\n", "\n"), 0, -1), "line", {kind: "plain", text: line})}]} />

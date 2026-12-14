@@ -129,10 +129,16 @@ fn bash_pages_keep_the_previous_output_as_the_live_shell_fallback() {
         .iter()
         .filter(|(_, entry)| entry.tool.name == "bash")
     {
-        let [.., previous, current] = entry.history.as_slice() else {
+        let [.., previous, _, _, current] = entry.history.as_slice() else {
             panic!("expected a live shell output revision for {pin}");
         };
         let schema = &current.record_schema;
+        let mut previous_page = previous.template["page"].clone();
+        // Compare with the pre-live fallback without its old page line caps.
+        let source = previous_page["source"].as_str().unwrap();
+        previous_page["source"] = json!(source
+            .replace(" maxLines={1}", "")
+            .replace(" maxLines={40}", ""));
         let input = json!({"command":"printf ok", "description":"Print output"});
         for (fields, task) in [
             (json!({"callPhase":"running"}), None),
@@ -154,17 +160,17 @@ fn bash_pages_keep_the_previous_output_as_the_live_shell_fallback() {
             if !schema.completion_fields.contains_key("tail") && sample["completion"].is_object() {
                 sample["completion"].as_object_mut().unwrap().remove("tail");
             }
-            let page = |manifest: &ViewManifest| {
+            let page = |template: &Value| {
                 evaluate(
                     pin,
-                    &manifest.template["page"],
+                    template,
                     schema,
                     &entry.tool.input_schema,
                     &sample,
                     Profile::ToolPage,
                 )
             };
-            let rendered = page(current);
+            let rendered = page(&current.template["page"]);
             let (shell, fallback) = shell_output(&rendered);
             assert_eq!(
                 string_prop(shell, "ShellOutput", "task"),
@@ -173,7 +179,93 @@ fn bash_pages_keep_the_previous_output_as_the_live_shell_fallback() {
             );
             let mut without_live_shell = rendered.blocks[..rendered.blocks.len() - 1].to_vec();
             without_live_shell.extend_from_slice(fallback);
-            assert_eq!(without_live_shell, page(previous).blocks, "{pin}: {sample}");
+            assert_eq!(
+                without_live_shell,
+                page(&previous_page).blocks,
+                "{pin}: {sample}"
+            );
+        }
+    }
+}
+
+#[test]
+fn patch_row_keeps_the_file_label_and_status_in_fixed_space() {
+    let (pin, entry) = SHIPPED
+        .iter()
+        .find(|(_, entry)| entry.tool.name == "patch")
+        .unwrap();
+    let manifest = view(pin).unwrap();
+    let samples = tool_samples("patch", &entry.tool.input_schema, &manifest.record_schema);
+    let row = evaluate(
+        pin,
+        &manifest.template["row"],
+        &manifest.record_schema,
+        &entry.tool.input_schema,
+        &samples[0],
+        Profile::ToolRow,
+    );
+    let [TreeNode::Component { name, children, .. }] = row.blocks.as_slice() else {
+        panic!("expected one top-level Slot: {row:?}");
+    };
+    assert_eq!(name.as_str(), "Slot");
+    let [header @ TreeNode::Component { children, .. }] = children.as_slice() else {
+        panic!("expected one header in the Slot: {row:?}");
+    };
+    assert_eq!(string_prop(header, "ToolHeader", "title"), Some("a.rs"));
+    assert_eq!(string_prop(header, "ToolHeader", "subtitle"), Some("src"));
+    let [status] = children.as_slice() else {
+        panic!("expected a trailing status Slot: {row:?}");
+    };
+    assert_eq!(string_prop(status, "Slot", "width"), Some("short"));
+}
+
+#[test]
+fn patch_page_removes_only_the_diff_line_prefix() {
+    let (pin, entry) = SHIPPED
+        .iter()
+        .find(|(_, entry)| entry.tool.name == "patch")
+        .unwrap();
+    let manifest = view(pin).unwrap();
+    let page = evaluate(
+        pin,
+        &manifest.template["page"],
+        &manifest.record_schema,
+        &entry.tool.input_schema,
+        &json!({"input":{"patchText":"*** Begin Patch\n*** End Patch"},
+            "detail":{"files":[{"path":"a.txt","diff":"--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n   keep spaces\n--old-value\n++new+value\n"}]}}),
+        Profile::ToolPage,
+    );
+    let Some(TreeValue::List(hunks)) = page
+        .blocks
+        .iter()
+        .find_map(|node| prop(node, "Diff", "hunks"))
+    else {
+        panic!("expected a diff: {page:?}");
+    };
+    let [TreeValue::Record(hunk)] = hunks.as_slice() else {
+        panic!("expected one hunk: {hunks:?}");
+    };
+    let Some((_, TreeValue::List(lines))) = hunk.iter().find(|(key, _)| key.as_str() == "lines")
+    else {
+        panic!("expected hunk lines: {hunk:?}");
+    };
+    assert_eq!(lines.len(), 3);
+    for (line, (expected_kind, expected_text)) in lines.iter().zip([
+        ("context", "  keep spaces"),
+        ("delete", "-old-value"),
+        ("add", "+new+value"),
+    ]) {
+        let TreeValue::Record(fields) = line else {
+            panic!("expected a diff line: {line:?}");
+        };
+        for (field, expected) in [("kind", expected_kind), ("text", expected_text)] {
+            assert!(
+                fields.iter().any(|(key, value)| {
+                    key.as_str() == field
+                        && matches!(value, TreeValue::String(text) if text.as_str() == expected)
+                }),
+                "expected {field}={expected:?} in {fields:?}"
+            );
         }
     }
 }

@@ -157,7 +157,9 @@ pub(crate) static SHIPPED: LazyLock<BTreeMap<String, Shipped>> = LazyLock::new(|
     }
     for entry in shipped.values_mut() {
         current::append_current_file_page(entry);
+        current::append_shell_output_catalog(entry);
         current::move_to_current_catalog(entry);
+        current::append_declaration_spacing(entry);
     }
     shipped
 });
@@ -414,7 +416,10 @@ mod tests {
                 current.template[slot]["catalog"]["digest"],
                 current::CATALOG_DIGEST
             );
-            assert_eq!(current.template[slot]["source"], source);
+            assert_eq!(
+                current.template[slot]["source"],
+                json!(current::separate_declarations(source))
+            );
         }
         assert!(!current.template.to_string().contains("apply_patch"));
         assert!(bus_snapshot().iter().any(|(pin, _)| pin == &new_pin));
@@ -430,7 +435,7 @@ mod tests {
         let pin = hashline.schema_pin().encode().unwrap();
         assert!(VERSIONED_VIEW_PINS.contains(&pin));
         let view = view(&pin).unwrap();
-        assert_eq!(view.template_revision, 9);
+        assert_eq!(view.template_revision, 11);
         assert!(view.check_pin(&pin).unwrap());
         assert_eq!(
             view.tool.as_ref().unwrap().input_schema,
@@ -510,24 +515,50 @@ mod tests {
             occipital_registry::view::tool_catalog_digest()
         );
         for (pin, entry) in SHIPPED.iter() {
-            let (latest, mut history) = entry.history.split_last().unwrap();
-            let previous = history.last().unwrap();
+            let (spaced, history) = entry.history.split_last().unwrap();
+            let (latest, history) = history.split_last().unwrap();
+            assert_eq!(spaced.template_revision, latest.template_revision + 1);
+            assert_eq!(spaced.record_schema, latest.record_schema);
+            let mut expected = latest.template.clone();
+            for slot in ["row", "page"] {
+                expected[slot]["source"] = json!(current::separate_declarations(
+                    latest.template[slot]["source"].as_str().unwrap()
+                ));
+            }
+            assert_eq!(spaced.template, expected, "{pin}");
+            let (previous, mut history) = history.split_last().unwrap();
             assert_eq!(latest.template_revision, previous.template_revision + 1);
             assert_eq!(latest.record_schema, previous.record_schema);
             let mut expected = previous.template.clone();
             for slot in ["row", "page"] {
                 assert_eq!(
                     expected[slot]["catalog"]["digest"],
-                    current::FILE_CONTENT_CATALOG_DIGEST
+                    current::SHELL_OUTPUT_CATALOG_DIGEST
                 );
                 current::redeclare(&mut expected[slot], current::CATALOG_DIGEST);
+                expected[slot]["source"] = latest.template[slot]["source"].clone();
+            }
+            assert_eq!(latest.template, expected, "{pin}");
+            let before_shell_output = history.last().unwrap();
+            assert_eq!(
+                previous.template_revision,
+                before_shell_output.template_revision + 1
+            );
+            assert_eq!(previous.record_schema, before_shell_output.record_schema);
+            let mut expected = before_shell_output.template.clone();
+            for slot in ["row", "page"] {
+                assert_eq!(
+                    expected[slot]["catalog"]["digest"],
+                    current::FILE_CONTENT_CATALOG_DIGEST
+                );
+                current::redeclare(&mut expected[slot], current::SHELL_OUTPUT_CATALOG_DIGEST);
             }
             if entry.tool.name == "bash" {
-                let source = &latest.template["page"]["source"];
+                let source = &previous.template["page"]["source"];
                 assert!(source.as_str().unwrap().contains("<ShellOutput task="));
                 expected["page"]["source"] = source.clone();
             }
-            assert_eq!(latest.template, expected, "{pin}");
+            assert_eq!(previous.template, expected, "{pin}");
             if entry.tool.name == "patch" {
                 // The patch alias first shipped with the be97546e catalog, at revision 8.
                 let [catalog, previous] = history else {
@@ -537,6 +568,7 @@ mod tests {
                 assert_eq!(previous.template_revision, 9);
                 continue;
             }
+            let previous = before_shell_output;
             let view = view(pin).unwrap();
             let mut schema = if entry.tool.name == "bash" {
                 crate::subc::rich_ui::records::bash_schema()
@@ -686,7 +718,7 @@ mod tests {
             assert_eq!(
                 revision7.template["page"]["source"],
                 match entry.tool.name.as_str() {
-                    "edit" => include_str!("tool_views/edit.page.ui"),
+                    "edit" => include_str!("tool_views/edit-clipped.page.ui"),
                     "write" => include_str!("tool_views/write-rev7.page.ui"),
                     _ => include_str!("tool_views/patch-rev7.page.ui"),
                 }
