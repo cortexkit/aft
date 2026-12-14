@@ -342,7 +342,7 @@ fn outline_single_file(
     }
 
     let structure = if let Some(mut parser) = outline_provider_parser(ctx) {
-        outline_snapshot(&path, &mut parser).map(|outline| FileStructure {
+        outline_snapshot(&path, &mut parser, false).map(|outline| FileStructure {
             entries: match &outline.modules {
                 Some(modules) => rust_modules_outline(modules, &outline.symbols, &[], &[]),
                 None => build_outline_tree_for_path(&path, &outline.symbols),
@@ -823,7 +823,7 @@ fn outline_parse_facts(path: &Path, parsed: &ParsedFile) -> OutlineParseFacts {
         }
     }
     let mut trait_previews = Vec::new();
-    if parsed.lang == LangId::Rust {
+    if parsed.lang == LangId::Rust && !root.has_error() {
         collect_trait_member_previews(root, &parsed.source, &mut trait_previews);
     }
     OutlineParseFacts {
@@ -1784,8 +1784,9 @@ fn handle_outline_files_mode(
     }
     let table_budget =
         max_output_bytes.saturating_sub(empty_targets.iter().map(String::len).sum::<usize>());
-    let plan =
-        |entries| plan_outline_file_rows(&tree_roots, &directory_nodes, entries, table_budget);
+    let plan = |entries: &[OutlineFileEntry]| {
+        plan_outline_file_rows(&tree_roots, &directory_nodes, entries, table_budget)
+    };
     let mut rows = plan(&file_entries);
     let mut analyzed_hdl = HashSet::new();
     // Discovery has already used part of the request's read budget.
@@ -2443,7 +2444,7 @@ fn analyze_downloaded_file(
             entry.language = language_id(lang).to_string();
             entry.data_doc = false;
         }
-        let outline = outline_snapshot(path, parser)?;
+        let outline = outline_snapshot(path, parser, false)?;
         Ok(Count(
             outline.symbols.len(),
             OutlineRecovery::from_outline(&outline),
@@ -2487,7 +2488,7 @@ fn populate_rendered_file_symbols(
             entry.symbols = Some(cached_symbol_count(ctx, path, &metadata).unwrap_or(0));
             continue;
         }
-        let outline = outline_snapshot(path, &mut parser);
+        let outline = outline_snapshot(path, &mut parser, false);
         parser.evict_parse_tree(path);
         match outline {
             Ok(outline) => {
@@ -3342,12 +3343,16 @@ fn outline_provider_parser(ctx: &AppContext) -> Option<FileParser> {
 
 /// A fresh entry can render without reopening the file. On a miss, derive
 /// the symbols and recovery facts together so an edit cannot separate them.
-fn outline_snapshot(path: &Path, parser: &mut FileParser) -> Result<CachedOutline, AftError> {
-    if let Some(cached) = parser.cached_outline(path) {
-        if detect_language(path).is_some()
-            && (detect_language(path) != Some(LangId::Rust) || cached.modules.is_some())
-        {
-            return Ok(cached);
+fn outline_snapshot(
+    path: &Path,
+    parser: &mut FileParser,
+    need_structure: bool,
+) -> Result<CachedOutline, AftError> {
+    if let Some(lang) = detect_language(path) {
+        if let Some(cached) = parser.cached_outline_or_symbols(path, need_structure) {
+            if lang != LangId::Rust || cached.modules.is_some() {
+                return Ok(cached);
+            }
         }
     }
     let parsed = parser.parse_snapshot(path)?;
@@ -3369,7 +3374,7 @@ fn batch_file_structure(
     req_id: &str,
     session_id: &str,
 ) -> Result<FileStructure, AftError> {
-    let outline = outline_snapshot(path, parser)?;
+    let outline = outline_snapshot(path, parser, true)?;
     let entries = structure_entries_from_facts(
         path,
         &outline.symbols,
@@ -7098,6 +7103,40 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
                 mode,
             );
         }
+    }
+
+    #[test]
+    fn outline_recovery_warns_without_reparsing_a_warm_symbol_only_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("partial.ts");
+        std::fs::write(&file, "export function survives() {}\nconst bad = ;\n").unwrap();
+        let ctx = restricted_outline_context(&root);
+        let mut parser = outline_provider_parser(&ctx).unwrap();
+        parser.extract_symbols_shared(&file).unwrap();
+        assert_eq!(parser.cached_has_error(&file), Some(true));
+        assert!(parser.cached_outline(&file).is_none());
+
+        let before = crate::parser::work_counters::tree_parses();
+        let warning = "Partial outline: the parser encountered syntax it could not parse; some symbols may be missing or misplaced.";
+        for input in [
+            serde_json::json!({"id":"outline-warm", "command":"outline", "file":file}),
+            serde_json::json!({"id":"outline-warm", "command":"outline", "files":[file]}),
+            serde_json::json!({"id":"outline-warm", "command":"outline", "directory":root, "files":true}),
+        ] {
+            let request = serde_json::from_value(input).unwrap();
+            let response = handle_outline(&request, &ctx);
+            assert!(response.success, "{response:?}");
+            assert_eq!(response.data["complete"], false, "{response:?}");
+            assert_eq!(response.data["gaps"][0]["message"], warning, "{response:?}");
+            let text = response.data["text"].as_str().unwrap();
+            assert_eq!(
+                text.lines().filter(|line| line.trim() == warning).count(),
+                1,
+                "{text}"
+            );
+        }
+        assert_eq!(crate::parser::work_counters::tree_parses(), before);
     }
 
     #[test]
