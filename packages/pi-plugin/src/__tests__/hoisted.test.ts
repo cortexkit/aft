@@ -4,12 +4,13 @@
 
 /// <reference path="../bun-test.d.ts" />
 
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, mock, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TSchema } from "typebox";
 import { Value } from "typebox/value";
+import { resolvePiToolSurface } from "../tool-registration.js";
 import { formatReadFooter, registerHoistedTools } from "../tools/hoisted.js";
 import {
   executeTool,
@@ -1048,27 +1049,31 @@ describe("hoisted tool adapters", () => {
     expect(schemaHasProperty(tools.get("edit")!.parameters, "diagnostics")).toBe(false);
   });
 
-  test("restrict=true hard-blocks external write (no prompt) before the bridge", async () => {
+  test("outside-project refuse blocks external write before dispatch and without prompting", async () => {
     const root = await tempRoot();
     const { api, tools } = makeMockApi();
-    const { bridge, calls } = makeMockBridge(() => ({ success: true, diff: { additions: 1 } }));
-    registerHoistedTools(api, makePluginContext(bridge), {
-      hoistRead: false,
-      hoistWrite: true,
-      hoistEdit: false,
-      hoistGrep: false,
-      restrictToProjectRoot: true,
+    const { bridge, calls } = makeMockBridge(() => ({ success: true, covered: false }));
+    const ctx = makePluginContext(bridge, {
+      config: { disabled_tools: [], file_access: { outside_project: "refuse" } },
     });
+    registerHoistedTools(api, ctx, resolvePiToolSurface(ctx.config));
 
     const externalPath = join(tmpdir(), `aft-external-${process.pid}-${Date.now()}.txt`);
-    const extCtx = { cwd: root, hasUI: false };
+    const confirm = mock(async () => true);
+    const extCtx = Object.assign(makeExtContext(root), {
+      hasUI: true,
+      mode: "tui",
+      ui: { confirm },
+    });
 
     await expect(
-      executeTool(tools.get("write")!, { filePath: externalPath, content: "x" }, extCtx as never),
+      executeTool(tools.get("write")!, { filePath: externalPath, content: "x" }, extCtx),
     ).rejects.toThrow(
       `Blocked: '${externalPath}' is outside the project. This call cannot ask for access.`,
     );
-    expect(calls).toEqual([]);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(calls.map((call) => call.command)).toEqual(["outside_grant_covers"]);
+    expect(calls[0].params).toEqual({ path: externalPath, operation: "write", kind: "file" });
   });
 
   test("external path proceeds to the bridge when restrictToProjectRoot is false", async () => {
