@@ -1078,11 +1078,22 @@ async fn sandbox_escape_broca_checks_recursive_operands_before_the_card() {
     );
     assert!(f.fake.calls("consent.request").is_empty());
 
+    let refused = head_bash_reply(
+        &f,
+        &identity,
+        "recursive-denied-root-destination",
+        arguments("cp -r private .".to_owned()),
+    )
+    .await;
+    assert_eq!(refused.response_for_test().data["code"], "path_access_denied");
+    assert!(f.fake.calls("consent.request").is_empty());
+
     for (index, (id, command)) in [
         (
             "recursive-public",
             format!("cp -r '{}' '{}'", ordinary.display(), public.display()),
         ),
+        ("recursive-root-destination", "cp -r ordinary .".to_owned()),
         (
             "single-file",
             format!("cp '{}' '{}'", visible.display(), public.display()),

@@ -188,6 +188,47 @@ mod tests {
     }
 
     #[test]
+    fn recursive_copy_captures_the_landing_trees_not_the_container() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        for folder in ["assets", "other", "dest"] {
+            std::fs::create_dir(root.join(folder)).unwrap();
+        }
+        for (command, expected) in [
+            ("cp -r assets .", &["assets"][..]),
+            ("cp -r assets newname", &["newname"]),
+            ("cp -r assets fresh/", &["fresh/assets"]),
+            ("cp -r assets other dest", &["dest/assets", "dest/other"]),
+            ("cp -r -t dest assets", &["dest/assets"]),
+            ("cp -rT assets dest", &["dest"]),
+            ("cp -r assets/ dest", &["dest"]),
+            ("cp -r assets/* dest", &["dest"]),
+            ("cp -r \"$source\" dest", &["dest"]),
+            ("cp -r --parents assets dest", &["dest"]),
+            ("rsync -a assets dest/", &["dest/assets"]),
+            ("rsync -a assets/ dest/", &["dest"]),
+            ("rsync -arR assets dest/", &["dest"]),
+            ("scp -r assets dest", &["dest/assets"]),
+            ("ditto assets dest", &["dest"]),
+        ] {
+            let (_, targets) =
+                capture_omitted_targets(|| scan_with_project_root(command, &root, &root));
+            let mut writes: Vec<_> = targets
+                .iter()
+                .filter(|target| target.kind == GrantKind::Subtree && target.operation == Write)
+                .map(|target| target.path.clone())
+                .collect();
+            writes.sort();
+            writes.dedup();
+            assert_eq!(
+                writes,
+                expected.iter().map(|path| root.join(path)).collect::<Vec<_>>(),
+                "{command}: {targets:?}"
+            );
+        }
+    }
+
+    #[test]
     fn recursive_operand_capture_does_not_promote_cwd_or_nonrecursive_operands() {
         let project = tempfile::tempdir().unwrap();
         let root = project.path().canonicalize().unwrap();
