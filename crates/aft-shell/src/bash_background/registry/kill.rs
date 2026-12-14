@@ -817,6 +817,14 @@ impl BgTaskRegistry {
             } => {
                 #[cfg(any(test, feature = "test-support"))]
                 wait_on_kill_signal_gate_for_test(&task.task_id);
+                #[cfg(target_os = "macos")]
+                let ancestry = (terminal_status == BgTaskStatus::TimedOut).then(|| {
+                    let launch = task
+                        .lock_state()
+                        .ok()
+                        .and_then(|state| state.metadata.child_identity(state.metadata.child_pid?));
+                    super::super::process::macos_ancestry::Ledger::capture(launch, child.as_ref())
+                });
                 // A command may have finished after Killing was published but
                 // before any signal was delivered. Its own marker wins even
                 // when no status reader has published the terminal state yet.
@@ -824,16 +832,17 @@ impl BgTaskRegistry {
                 // then a numeric marker is the command's own exit.
                 let mut natural_exit_before_signal = None;
                 let mut committed = false;
+                #[cfg(target_os = "macos")]
+                let mut may_stop_escaped = false;
                 let mut commit = || {
                     committed = true;
                     if let Ok(mut state) = task.lock_state() {
-                        let marker =
-                            read_exit_marker(&task.paths)
-                                .ok()
-                                .flatten()
-                                .filter(|marker| {
-                                    !resource_kill && matches!(marker, ExitMarker::Code(_))
-                                });
+                        let marker = read_exit_marker(&task.paths);
+                        #[cfg(target_os = "macos")]
+                        let marker_readable = marker.is_ok();
+                        let marker = marker.ok().flatten().filter(|marker| {
+                            !resource_kill && matches!(marker, ExitMarker::Code(_))
+                        });
                         if marker.is_none()
                             && !state.metadata.status.is_terminal()
                             && pending_resource_stop_reason(&state).is_none()
@@ -842,6 +851,10 @@ impl BgTaskRegistry {
                             // A later numeric marker can be the waiter's report of
                             // this kill, not an independent natural completion.
                             state.pending_terminal_override = Some(terminal_status.clone());
+                            #[cfg(target_os = "macos")]
+                            {
+                                may_stop_escaped = marker_readable;
+                            }
                         }
                         natural_exit_before_signal = marker;
                     }
@@ -871,6 +884,15 @@ impl BgTaskRegistry {
                         .flatten()
                         .filter(|marker| !resource_kill && matches!(marker, ExitMarker::Code(_)));
                 }
+                #[cfg(target_os = "macos")]
+                let escaped_signal_sent = if may_stop_escaped {
+                    ancestry
+                        .as_ref()
+                        .zip(pgid.filter(|group| *group > 0))
+                        .is_some_and(|(ancestry, group)| ancestry.stop_escaped(group))
+                } else {
+                    false
+                };
                 #[cfg(feature = "test-timing-hooks")]
                 if scope_diagnostic {
                     crate::slog_info!(
@@ -884,6 +906,8 @@ impl BgTaskRegistry {
                     crate::slog_info!("scope diagnostic phase=child_reaped task={task_id} observed={child_exit_observed} natural_marker={natural_exit_before_signal:?} elapsed_ms={}", diagnostic_start.elapsed().as_millis());
                 }
                 settle_killed_process_group(&task.task_id, pgid);
+                #[cfg(target_os = "macos")]
+                let timeout_cleanup = ancestry.map(|ledger| ledger.observe(escaped_signal_sent));
 
                 let mut db = DeferredDbWrites::new(self, &task);
                 let mut state = task
@@ -974,6 +998,10 @@ impl BgTaskRegistry {
                         state
                             .metadata
                             .mark_terminal(terminal_status, exit_code, terminal_reason);
+                        #[cfg(target_os = "macos")]
+                        if state.metadata.status == BgTaskStatus::TimedOut {
+                            state.metadata.timeout_cleanup = timeout_cleanup;
+                        }
                     }
 
                     state.pending_terminal_override = None;
