@@ -6,7 +6,7 @@ pub use super::active_calls::{
     PersistentCancelSignal, RequestFrameMeta,
 };
 pub use super::bash_elicitation::BASH_ELICITATION_CREATE_METHOD;
-pub use super::consent_fixtures::{shell_fixture_arguments, test_root};
+pub use super::consent_fixtures::shell_fixture_arguments;
 pub use super::daemon_attach::{DispatchFn, HELLO_CORR};
 pub use super::deferred_responses::{DeferredResponseSender, PendingDeferredSetups};
 pub use super::health::DispatchPathMetrics;

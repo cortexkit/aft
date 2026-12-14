@@ -204,7 +204,7 @@ fn parented_stamp(name: &str, kind: &str, parent: &str) -> ScopeStamp {
 fn root() -> ProjectRootId {
     static ROOT: std::sync::OnceLock<(tempfile::TempDir, ProjectRootId)> =
         std::sync::OnceLock::new();
-    ROOT.get_or_init(|| aft_subc::testing::test_root("secret-v2"))
+    ROOT.get_or_init(|| crate::test_root_fixture::test_root("secret-v2"))
         .1
         .clone()
 }

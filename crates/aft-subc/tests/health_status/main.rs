@@ -16,16 +16,17 @@ use aft_tools::{
     tools_test_support::{test_app, test_context},
 };
 
+#[path = "../../src/subc/test_root_fixture.rs"]
+mod test_root_fixture;
+
 // Keep the names from the library harness for filters and subprocess entry points.
 mod subc {
     use aft_subc::testing::{control_flags, route_key, BindTrust, RouteIdentity};
     use subc_protocol::{Frame, FrameType, PROTOCOL_VERSION};
 
     mod test_support {
-        pub use aft_subc::testing::{
-            health_status::{route_identity, route_identity_with_harness},
-            test_root,
-        };
+        pub use crate::test_root_fixture::test_root;
+        pub use aft_subc::testing::health_status::{route_identity, route_identity_with_harness};
 
         pub fn test_ctx() -> std::sync::Arc<crate::context::AppContext> {
             std::sync::Arc::new(crate::test_context(

@@ -1,6 +1,5 @@
-//! Fixtures shared by unit tests and the consent suite.
+//! Shell call arguments shared by unit tests and the consent suite.
 
-use aft_engine::path_identity::ProjectRootId;
 use serde_json::{json, Value};
 
 pub fn shell_fixture_arguments(name: &str, mut arguments: Value) -> Value {
@@ -9,13 +8,4 @@ pub fn shell_fixture_arguments(name: &str, mut arguments: Value) -> Value {
             .or_insert_with(|| json!("Run the shell fixture"));
     }
     arguments
-}
-
-pub fn test_root(name: &str) -> (tempfile::TempDir, ProjectRootId) {
-    let dir = tempfile::Builder::new()
-        .prefix(name)
-        .tempdir()
-        .expect("temp root");
-    let root = ProjectRootId::from_path(dir.path()).expect("project root id");
-    (dir, root)
 }

@@ -30,7 +30,9 @@ pub(super) fn test_request_meta() -> RequestFrameMeta {
     }
 }
 
-pub(super) use super::consent_fixtures::test_root;
+#[path = "test_root_fixture.rs"]
+mod test_root_fixture;
+pub(super) use test_root_fixture::test_root;
 
 pub(super) fn test_git_family(
     name: &str,

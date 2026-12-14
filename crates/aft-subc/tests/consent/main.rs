@@ -7,6 +7,9 @@ use aft_subc::testing::git_test_support;
 #[cfg(unix)]
 use aft_tools::commands;
 
+#[path = "../../src/subc/test_root_fixture.rs"]
+mod test_root_fixture;
+
 mod prelude {
     pub(crate) use aft_base::{
         policy_path::policy_path,

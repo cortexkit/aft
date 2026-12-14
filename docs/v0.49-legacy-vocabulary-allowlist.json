@@ -546,12 +546,12 @@
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
     },
     {
-      "path": "crates/aft-subc/src/subc/consent_rust_sources_tests.rs",
-      "line": 272,
+      "path": "crates/aft-subc/tests/consent/subc/consent/consent_rust_sources_tests.rs",
+      "line": 273,
       "column": 18,
       "token": "filePath",
       "text": "\"filePath\": path, \"content\": \"changed\\n\",",
-      "location": "line 272, column 18",
+      "location": "line 273, column 18",
       "ordinal": 1,
       "class": "rust-compatibility",
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
