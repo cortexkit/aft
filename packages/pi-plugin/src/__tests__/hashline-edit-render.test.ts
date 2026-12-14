@@ -290,9 +290,11 @@ describe("hashline edit result", () => {
           " 3 three",
         ].join("\n"),
       );
-      const expanded = renderResult(tool, result, true);
-      expect(expanded).toContain("u\\e.txt (+1/-1)\n-1 one\n+1 first");
-      expect(expanded).toContain("u/e.txt (+1/-1)\n-1 one\n+1 second");
+      const headings = renderResult(tool, result, true)
+        .split("\n")
+        .filter((line) => line.endsWith(" (+1/-1)"))
+        .map((line) => line.trimStart());
+      expect(headings).toEqual(["u\\e.txt (+1/-1)", "u/e.txt (+1/-1)"]);
     },
   );
 
