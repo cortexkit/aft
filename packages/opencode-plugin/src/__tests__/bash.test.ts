@@ -3931,7 +3931,7 @@ describe("bash tool description (agent-facing wording)", () => {
   test("background on steers long waits to work or the completion reminder", () => {
     const text = bashToolDescription(all);
     expect(text.split("\n\n")[1]).toBe(
-      "Commands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. bash_watch is for a short remaining wait; for anything longer, keep working and let the reminder wake you. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).",
+      "Commands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. bash_watch is for a short remaining wait; for anything longer, keep working and let the reminder wake you. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).",
     );
   });
 
@@ -3999,7 +3999,7 @@ describe("bash tool description (agent-facing wording)", () => {
     // advertise promotion or any background-control tools.
     const off = bashToolDescription({ ...all, background: false });
     expect(off.split("\n\n")[1]).toBe(
-      "Commands run in the foreground and return inline. timeout kills the command and its child processes (exit 124).",
+      "Commands run in the foreground and return inline. A timeout stops the command and the processes it can track (exit 124).",
     );
     expect(off).not.toContain("background: true");
     expect(off).not.toContain("pty: true");

@@ -3191,7 +3191,7 @@ describe("bash tool description (agent-facing wording)", () => {
       bash: { compress: false, background: false },
     }).description;
     expect(off.split("\n\n")[1]).toBe(
-      "Commands run in the foreground and return inline. timeout kills the command and its child processes (exit 124).",
+      "Commands run in the foreground and return inline. A timeout stops the command and the processes it can track (exit 124).",
     );
     expect(off).not.toContain("compressed: false");
     expect(off).not.toContain("background: true");
