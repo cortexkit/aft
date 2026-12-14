@@ -1,11 +1,12 @@
 //! The selected lines of a text read as they are in the file, for callers that
 //! consume the result as data (Pi's code-mode scripts) rather than show it to a
-//! model. Unlike the rendered `content`, the text has no line numbers and no
-//! per-line clipping; it keeps the same total byte budget and ends with the
-//! read's existing continuation note when it stops before the selected window
-//! ends.
+//! model. The text has no line numbers or display clipping. Untagged text uses
+//! the read's byte budget; tagged text includes exactly the rows published for
+//! the tag. Both reuse the read's continuation notices.
 
 use serde_json::Value;
+
+use crate::hashline::{scan::Snapshot, snapshot::TaggedRendering};
 
 use super::{
     read_window, scan_budget_note, Path, RawRequest, Response, MAX_BYTES, MAX_FILE_READ_BYTES,
@@ -45,15 +46,38 @@ pub(super) fn wants_hashline_text(req: &RawRequest) -> bool {
     req.params.get("raw_text").and_then(Value::as_str) == Some(HASHLINE_MODE)
 }
 
-/// Render from the bytes used to mint the tag, preserving original line endings.
+/// Return the exact bytes of the published rows, including their line endings.
 pub(super) fn from_hashline_capture(
     req: &RawRequest,
-    bytes: &[u8],
-    total: usize,
-) -> Option<String> {
-    selected_text(req, Some(total), |start, last_requested| {
-        select_bytes(bytes, start, last_requested)
-    })
+    snapshot: &Snapshot,
+    rendering: &TaggedRendering,
+) -> String {
+    // The display can skip a row that won't fit and still render a later one.
+    // Use the published row set, not just its start and end.
+    let mut bytes = Vec::new();
+    for line in &rendering.rendered_lines {
+        bytes.extend(snapshot.records[line].to_bytes());
+    }
+    let mut text = String::from_utf8(bytes).expect("tagged read contains valid UTF-8");
+    if rendering.elided_range.is_some() {
+        // The tagged renderer places its elision notice on the final line.
+        let notice = rendering.text.split_inclusive('\n').next_back().unwrap();
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(notice);
+    } else if !has_explicit_range(req) {
+        if let Some((&first, &last)) = rendering
+            .rendered_lines
+            .first()
+            .zip(rendering.rendered_lines.last())
+        {
+            if last < snapshot.total_lines {
+                append_continuation(&mut text, first, last, snapshot.total_lines);
+            }
+        }
+    }
+    text
 }
 
 fn select_bytes(bytes: &[u8], start: usize, last_requested: usize) -> std::io::Result<Selection> {
@@ -110,9 +134,6 @@ fn selected_text(
     select: impl FnOnce(usize, usize) -> std::io::Result<Selection>,
 ) -> Option<String> {
     let window = read_window(req).ok()?;
-    let has_explicit_range = ["start_line", "end_line", "limit"]
-        .into_iter()
-        .any(|field| req.params.get(field).is_some());
     let start = window.start as usize;
     let last_requested = window.end.map(|end| end as usize).unwrap_or_else(|| {
         start
@@ -125,8 +146,14 @@ fn selected_text(
         start,
         last_requested,
         known_total,
-        has_explicit_range,
+        has_explicit_range(req),
     ))
+}
+
+fn has_explicit_range(req: &RawRequest) -> bool {
+    ["start_line", "end_line", "limit"]
+        .into_iter()
+        .any(|field| req.params.get(field).is_some())
 }
 
 /// The selected lines and where the selection ended.
@@ -270,11 +297,15 @@ fn render(
     let stopped_early = last < last_requested.min(total);
     let file_continues = !has_explicit_range && last < total;
     if (stopped_early || file_continues) && last >= start {
-        text.push_str(&format!(
-            "\n(Showing lines {start}-{last} of {total}. Use startLine/endLine or offset/limit to read other sections.)"
-        ));
+        append_continuation(&mut text, start, last, total);
     }
     text
+}
+
+fn append_continuation(text: &mut String, start: usize, last: usize, total: usize) {
+    text.push_str(&format!(
+        "\n(Showing lines {start}-{last} of {total}. Use startLine/endLine or offset/limit to read other sections.)"
+    ));
 }
 
 #[cfg(test)]
