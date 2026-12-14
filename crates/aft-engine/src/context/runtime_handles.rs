@@ -347,6 +347,20 @@ impl AppContext {
         self.clear_tsconfig_membership_cache();
     }
 
+    /// Shut down a deleted root's analyzers before reclaiming their on-disk state.
+    pub(super) fn shutdown_deleted_root_lsp(&self) {
+        self.lsp_manager.lock().shutdown_all();
+        let Some(root) = self
+            .canonical_cache_root_opt()
+            .or_else(|| self.config().project_root.clone())
+        else {
+            return;
+        };
+        // Removal is best effort so a foreign or busy directory cannot extend
+        // shutdown after the deleted root's resources have been released.
+        let _ = crate::lsp::remove_sourcekit_scratch_for_deleted_root(&self.cache_dir(), &root);
+    }
+
     pub fn app(&self) -> Arc<App> {
         Arc::clone(&self.app)
     }

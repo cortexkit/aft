@@ -23,6 +23,9 @@ pub mod position;
 pub mod pull_params;
 pub mod registry;
 pub mod roots;
+mod sourcekit;
+#[doc(hidden)]
+pub use sourcekit::remove_sourcekit_scratch_for_deleted_root;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support;

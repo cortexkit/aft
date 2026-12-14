@@ -6742,7 +6742,7 @@ fn initialization_options_for_spawn(
         return Ok(Some(options));
     }
     if def.kind != ServerKind::Astro {
-        return Ok(def.initialization_options.clone());
+        return Ok(super::sourcekit::for_spawn(def, server_root, config));
     }
     if def
         .initialization_options
