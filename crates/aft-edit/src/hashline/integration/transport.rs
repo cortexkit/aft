@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
+use super::relativize;
 use crate::edit::DiffBudget;
 use crate::hashline::apply::{FileClassification, MutationState};
 use crate::hashline::syntax::{HashlineRejection, HashlineRejectionCode, RejectionStage};
@@ -401,18 +402,6 @@ fn absolutize(project_root: Option<&Path>, requested: &str) -> String {
         Some(root) => root.join(path).to_string_lossy().into_owned(),
         None => requested.to_string(),
     }
-}
-
-fn relativize(project_root: Option<&Path>, requested: &str) -> String {
-    let path = PathBuf::from(requested);
-    if let Some(root) = project_root {
-        if path.is_absolute() {
-            if let Ok(rel) = path.strip_prefix(root) {
-                return rel.to_string_lossy().replace('\\', "/");
-            }
-        }
-    }
-    requested.replace('\\', "/")
 }
 
 /// Transport-specific adaptation while preserving the shared carrier contract.
