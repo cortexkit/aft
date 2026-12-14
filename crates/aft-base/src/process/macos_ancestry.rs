@@ -2,9 +2,9 @@
 //! reparent them. Neither a session nor a process group proves descent.
 
 use super::{child_unreaped, macos_kinfo, ProcessIdentity, TimeoutCleanup};
+use crate::posix_spawn::Child;
 use crate::process_identity::{probe_process, ProcessLiveness};
 use std::collections::HashSet;
-use std::process::Child;
 use std::time::{Duration, Instant};
 
 const WALK_BUDGET: Duration = Duration::from_millis(100);
