@@ -448,7 +448,7 @@ fn outside_project_refuses_literal_writes_in_unreadable_sed_and_rsync() {
     let root = f.target.with_file_name("project");
     let target = f.target.display();
     let outside = f.target.parent().unwrap().display();
-    for (command, absolute, unreadable) in [
+    for (command, refused, unreadable) in [
         (format!("sed -n 'w {target}\ne :' f"), true, true),
         (
             format!(r#"rsync --temp-dir '{outside}' f "$PWD/dest/""#),
@@ -472,7 +472,7 @@ fn outside_project_refuses_literal_writes_in_unreadable_sed_and_rsync() {
             let mut asks =
                 aft_shell::bash_permissions::scan::scan_with_project_root(&command, &root, &root);
             let result = f.ctx.filter_bash_outside_asks("outside", &mut asks, true);
-            if absolute && setting == OutsideProject::Refuse {
+            if refused && setting == OutsideProject::Refuse {
                 let err = result.expect_err(&command);
                 assert_eq!(err.data["code"], "path_outside_root", "{command}");
             } else {

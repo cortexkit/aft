@@ -193,12 +193,15 @@ impl super::AppContext {
         local_shell: bool,
     ) -> Result<(), Response> {
         use crate::access_policy::AskRoute;
-        use crate::bash_permissions::PermissionKind::ExternalDirectory;
+        use crate::bash_permissions::PermissionKind::{Bash, ExternalDirectory};
 
-        let has_targets = asks
+        let is_refusal_only = |ask: &crate::bash_permissions::PermissionAsk| {
+            ask.kind == Bash && ask.unreadable && !ask.targets.is_empty()
+        };
+        let has_external_targets = asks
             .iter()
             .any(|ask| ask.kind == ExternalDirectory && !ask.targets.is_empty());
-        if !has_targets {
+        if !has_external_targets && !asks.iter().any(is_refusal_only) {
             return Ok(());
         }
         let config = self.config();
@@ -212,7 +215,7 @@ impl super::AppContext {
         if rule == OutsideRoots::Ask || (!local_shell && rule != OutsideRoots::Deny) {
             return Ok(());
         }
-        if rule == OutsideRoots::Deny && !has_targets {
+        if rule != OutsideRoots::Deny && !has_external_targets {
             return Ok(());
         }
         if rule == OutsideRoots::Allow
@@ -234,7 +237,7 @@ impl super::AppContext {
         if rule == OutsideRoots::Deny {
             for target in asks
                 .iter()
-                .filter(|ask| ask.kind == ExternalDirectory)
+                .filter(|ask| ask.kind == ExternalDirectory || is_refusal_only(ask))
                 .flat_map(|ask| &ask.targets)
             {
                 if policy.decide_capability(

@@ -127,15 +127,16 @@ fn script(source: &str) -> Known<()> {
     parse(source, &mut Vec::new())
 }
 
-/// The files the `w` and `W` commands of the sed script `source` write,
-/// or `None` when the script can't be read (the command is then
-/// unreadable). GNU sed writes `/dev/stdout` and `/dev/stderr` to its own
-/// output, so those names are left out.
-pub(in crate::bash_permissions) fn written_files(source: &str) -> Option<Vec<String>> {
+/// The files named by `w` and `W`. An unreadable script can still name files
+/// before its first unknown instruction; only refusal uses those partial results.
+/// GNU sed writes `/dev/stdout` and `/dev/stderr` to its own output.
+pub(in crate::bash_permissions) fn written_files(source: &str, keep_prefix: bool) -> Vec<String> {
     let mut files = Vec::new();
-    parse(source, &mut files).ok()?;
+    if parse(source, &mut files).is_err() && !keep_prefix {
+        return Vec::new();
+    }
     files.retain(|file| !matches!(file.as_str(), "/dev/stdout" | "/dev/stderr"));
-    Some(files)
+    files
 }
 
 /// Reads the sed script `source`, adding the file each `w` or `W` command

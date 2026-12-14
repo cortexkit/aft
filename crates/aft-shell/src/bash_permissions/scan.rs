@@ -11,6 +11,7 @@ use super::{indirect::ShellSyntax, PermissionScanHost};
 use super::{arity, PermissionAsk, PermissionKind};
 
 mod operands;
+mod unreadable_paths;
 use operands::{copy_path, copy_tar_reader, file_operands, symbolic_link_path};
 
 pub(super) const FILE_COMMANDS: &[&str] = &[
@@ -449,6 +450,9 @@ fn scan_at_depth(
     let Some((command_nodes, heredoc_args)) = super::heredoc_args::permission_commands(root) else {
         return vec![parse_failed_ask(true)];
     };
+    if !super::readability::trusted_boundaries(root, source, syntax) {
+        return vec![parse_failed_ask(true)];
+    }
     let Some(readable) = super::readability::check(
         root,
         source,
@@ -458,7 +462,19 @@ fn scan_at_depth(
         launch_names,
         local_project.is_some(),
     ) else {
-        return vec![parse_failed_ask(true)];
+        let mut ask = parse_failed_ask(true);
+        if let Some(project_root) = local_project {
+            ask.targets = unreadable_paths::known_targets(
+                root,
+                source,
+                &command_nodes,
+                &heredoc_args,
+                project_root,
+                read_exemption,
+                names,
+            );
+        }
+        return vec![ask];
     };
     // Input redirects of a line that writes through `/dev/stdin` and its kin
     // may be written (see `descriptor_aliases`).
@@ -473,6 +489,7 @@ fn scan_at_depth(
     // Unknown parts require exact approval; they must not hide targets that
     // outside-project policy or a command deny rule can still check.
     let mut unreadable = false;
+    let mut unreadable_targets = Vec::new();
     let mut copy_budget_exhausted = false;
     // An outside working folder is a read only when every command in the
     // line just reads; see `working_directory::operation`.
@@ -1299,6 +1316,7 @@ fn scan_at_depth(
                     copy_budget_exhausted = true;
                 } else if ask.unreadable {
                     unreadable = true;
+                    unreadable_targets.extend(ask.targets);
                 } else {
                     push_ask(&mut asks, &mut seen, ask);
                 }
@@ -1373,6 +1391,7 @@ fn scan_at_depth(
     if unreadable || copy_budget_exhausted {
         let mut ask = parse_failed_ask(true);
         ask.copy_budget_only = !unreadable;
+        ask.targets = unreadable_targets;
         asks.push(ask);
     }
     asks
@@ -2839,13 +2858,22 @@ fn collect_redirection_targets_from_node(
     cwd: Option<&Path>,
     on_target: &mut impl FnMut(RedirectTarget),
 ) {
+    collect_redirect_targets_with(source, node, &|text| path_arg_target(text, cwd), on_target);
+}
+
+fn collect_redirect_targets_with(
+    source: &str,
+    node: Node<'_>,
+    resolve: &impl Fn(&str) -> PathArgTarget,
+    on_target: &mut impl FnMut(RedirectTarget),
+) {
     if node.kind() == "heredoc_redirect" {
         // A file redirect after the opener belongs to this command. Pipeline
         // stages and right-hand `&&`/`||` statements have their own commands.
         let mut cursor = node.walk();
         for redirect in node.children_by_field_name("redirect", &mut cursor) {
             if redirect.kind() == "file_redirect" {
-                collect_redirection_targets_from_node(source, redirect, cwd, on_target);
+                collect_redirect_targets_with(source, redirect, resolve, on_target);
             }
         }
     }
@@ -2891,7 +2919,7 @@ fn collect_redirection_targets_from_node(
             ) || (number_is_path && child.kind() == "number")
             {
                 let text = node_text(source, child);
-                match path_arg_target(text, cwd) {
+                match resolve(text) {
                     PathArgTarget::Path(path) => on_target(RedirectTarget::Path {
                         path,
                         input_only,
@@ -2922,7 +2950,7 @@ fn collect_redirection_targets_from_node(
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_redirection_targets_from_node(source, child, cwd, on_target);
+        collect_redirect_targets_with(source, child, resolve, on_target);
     }
 }
 
@@ -3934,21 +3962,8 @@ pub(super) fn push_external_path(
     operation: AccessOperation,
     read_exemption: Option<ReadExemption<'_>>,
 ) {
-    if within(path, project_root) || super::is_system_temp_path(path) {
+    let Some(grant) = external_target(project_root, path, operation, read_exemption) else {
         return;
-    }
-    if operation == AccessOperation::Read && read_exemption.is_some_and(|is_exempt| is_exempt(path))
-    {
-        return;
-    }
-    let grant = AccessGrant {
-        path: path.to_path_buf(),
-        kind: if path.is_dir() {
-            GrantKind::Subtree
-        } else {
-            GrantKind::File
-        },
-        operation,
     };
     let scope = crate::access_policy::directory_scope(&grant);
     let pattern = match scope.kind {
@@ -3968,6 +3983,30 @@ pub(super) fn push_external_path(
             targets: vec![grant],
         },
     );
+}
+
+fn external_target(
+    project_root: &Path,
+    path: &Path,
+    operation: AccessOperation,
+    read_exemption: Option<ReadExemption<'_>>,
+) -> Option<AccessGrant> {
+    if within(path, project_root) || super::is_system_temp_path(path) {
+        return None;
+    }
+    if operation == AccessOperation::Read && read_exemption.is_some_and(|is_exempt| is_exempt(path))
+    {
+        return None;
+    }
+    Some(AccessGrant {
+        path: path.to_path_buf(),
+        kind: if path.is_dir() {
+            GrantKind::Subtree
+        } else {
+            GrantKind::File
+        },
+        operation,
+    })
 }
 
 /// Whether `path` lies in `root`. A `cd` keeps the logical spelling bash

@@ -81,6 +81,39 @@ struct Checker<'a> {
     readable: Readable,
 }
 
+/// Whether the parse's word boundaries can be used even if a later command
+/// or shell construct cannot be modeled.
+pub(super) fn trusted_boundaries(root: Node<'_>, source: &str, syntax: ShellSyntax) -> bool {
+    // The Bash grammar does not model zsh, whether it runs the line or a payload.
+    if syntax == ShellSyntax::Zsh {
+        return false;
+    }
+    if source.bytes().any(|b| matches!(b, b'\0' | b'\r' | 11 | 12)) {
+        return false;
+    }
+    if syntax == ShellSyntax::Posix && has_posix_divergence(root) {
+        return false;
+    }
+    if syntax == ShellSyntax::Bun && !bun_simple_commands(root, source) {
+        return false;
+    }
+    // No command owns the words after the target, so no argv shows them.
+    if super::redirect_args::orphaned(root) {
+        return false;
+    }
+    // Commands in a function definition's redirect words run at each call,
+    // in the directory of that moment, which the scan does not resolve them
+    // in.
+    if super::redirect_args::function_redirects(root)
+        .into_iter()
+        .any(super::redirect_args::runs_commands)
+    {
+        return false;
+    }
+    // A newline the grammar reads differently from bash can hide commands.
+    !lines::joins_lines(root, source)
+}
+
 pub(super) fn check(
     root: Node<'_>,
     source: &str,
@@ -90,36 +123,6 @@ pub(super) fn check(
     launch_names: Option<&HashSet<String>>,
     check_local_paths: bool,
 ) -> Option<Readable> {
-    // The Bash grammar does not model zsh, whether it runs the line or a payload.
-    if syntax == ShellSyntax::Zsh {
-        return None;
-    }
-    if source.bytes().any(|b| matches!(b, b'\0' | b'\r' | 11 | 12)) {
-        return None;
-    }
-    if syntax == ShellSyntax::Posix && has_posix_divergence(root) {
-        return None;
-    }
-    if syntax == ShellSyntax::Bun && !bun_simple_commands(root, source) {
-        return None;
-    }
-    // No command owns the words after the target, so no argv shows them.
-    if super::redirect_args::orphaned(root) {
-        return None;
-    }
-    // Commands in a function definition's redirect words run at each call,
-    // in the directory of that moment, which the scan does not resolve them
-    // in.
-    if super::redirect_args::function_redirects(root)
-        .into_iter()
-        .any(super::redirect_args::runs_commands)
-    {
-        return None;
-    }
-    // A newline the grammar reads differently from bash can hide commands.
-    if lines::joins_lines(root, source) {
-        return None;
-    }
     let classify = |launch_names: Option<&HashSet<String>>| {
         let mut checker = Checker {
             source,

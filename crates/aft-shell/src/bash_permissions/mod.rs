@@ -136,6 +136,8 @@ pub struct PermissionAsk {
     pub copy_budget_only: bool,
     /// Actual command targets, before an optional parent-folder scope is
     /// offered. Retry coverage must not depend on whether that probe succeeded.
+    /// On an unreadable Bash ask these are literal absolute paths checked only
+    /// for outside-project refusal, not additional paths to approve.
     #[serde(skip)]
     pub targets: Vec<crate::access_policy::AccessGrant>,
 }
