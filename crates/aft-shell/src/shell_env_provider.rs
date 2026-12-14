@@ -5,6 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+use crate::agent_child_env::gradle_home::{task_gradle_home, GRADLE_USER_HOME};
 use crate::config::{ShellEnvProvider, ShellEnvProviderKind};
 use crate::sandbox_spawn::SpawnPlan;
 
@@ -278,6 +279,15 @@ fn base_environment(
             if let Some(value) = std::env::var_os(name) {
                 base.insert(name.into(), value);
             }
+        }
+        // Ignore the scratch Gradle home, but keep a caller-supplied home in
+        // the key when the launcher did not replace it.
+        let gradle_key = OsStr::new(GRADLE_USER_HOME);
+        if base
+            .get(gradle_key)
+            .is_some_and(|home| home == task_gradle_home(private_temp).as_os_str())
+        {
+            base.remove(gradle_key);
         }
         if let Some(path) = base.get(OsStr::new("PATH")) {
             if let Ok(path) = std::env::join_paths(

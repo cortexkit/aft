@@ -1,7 +1,9 @@
 use crate::config::SandboxMode;
 use crate::sandbox_profile::SandboxProfile;
 use crate::sandbox_spawn::{sandboxed_child_environment, ChildEnvironment};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+pub(crate) const GRADLE_USER_HOME: &str = "GRADLE_USER_HOME";
 
 pub(crate) fn launcher_environment(
     overrides: &std::collections::HashMap<String, String>,
@@ -17,17 +19,22 @@ pub(crate) fn launcher_environment(
 /// Let Gradle create its daemon registry, native libraries and other runtime
 /// files in task scratch rather than in the operator's Gradle home.
 pub(crate) fn use_task_gradle_home(environment: &mut ChildEnvironment, task_temp: &Path) {
-    const KEY: &str = "GRADLE_USER_HOME";
+    #[cfg(windows)]
+    environment.retain(|key, _| {
+        !key.to_str()
+            .is_some_and(|key| key.eq_ignore_ascii_case(GRADLE_USER_HOME))
+    });
+    environment.insert(
+        GRADLE_USER_HOME.into(),
+        task_gradle_home(task_temp).into_os_string(),
+    );
+}
+
+pub(crate) fn task_gradle_home(task_temp: &Path) -> PathBuf {
     let home = task_temp.join("gradle-home");
     #[cfg(windows)]
-    let home = {
-        environment.retain(|key, _| {
-            !key.to_str()
-                .is_some_and(|key| key.eq_ignore_ascii_case(KEY))
-        });
-        crate::windows_path::normalize_windows_path(&home)
-    };
-    environment.insert(KEY.into(), home.into_os_string());
+    let home = crate::windows_path::normalize_windows_path(&home);
+    home
 }
 
 #[cfg(all(test, windows))]
