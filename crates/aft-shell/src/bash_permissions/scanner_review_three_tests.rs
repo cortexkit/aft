@@ -462,3 +462,27 @@ fn a_descriptor_alias_writes_only_the_input_on_its_own_descriptor() {
     ];
     assert_rows(&writes, &scan, writes_usr);
 }
+
+#[test]
+fn proc_descriptor_aliases_keep_input_write_targets() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let rows = [
+        ("self", "echo x 3</usr/x >/proc/self/fd/3"),
+        ("thread-self", "echo x 3</usr/x >/proc/thread-self/fd/3"),
+        ("pid", "echo x 3</usr/x >/proc/123/fd/3"),
+        ("dynamic-fd", "echo x 3</usr/x >/proc/self/fd/$fd"),
+        ("dynamic-process", "echo x 3</usr/x >/proc/$pid/fd/4"),
+        ("split-word", "echo x 3</usr/x >/proc/'self'/fd/3"),
+        ("separators", "echo x 3</usr/x >/proc//self/./fd/3"),
+        ("device", "echo x 3</usr/x >/dev/fd/3"),
+    ];
+    assert_rows(&rows, &scan, writes_usr);
+
+    let asks = scan("echo x 3</usr/x >/proc/self/fd/4");
+    let input = targets(&asks).find(|target| target.path == Path::new("/usr/x"));
+    assert_eq!(
+        input.map(|target| target.operation),
+        Some(AccessOperation::Read)
+    );
+}

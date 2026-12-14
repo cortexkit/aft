@@ -1,7 +1,7 @@
-//! Writes through a descriptor alias. On Linux, and in Cygwin and MSYS2
-//! which emulate it, `/dev/stdin`, `/dev/stdout`, `/dev/stderr` and
-//! `/dev/fd/N` lead to `/proc/self/fd/N`, and opening one opens the file
-//! that descriptor refers to again, with the new mode. So
+//! Writes through a descriptor alias. Linux exposes open descriptors as
+//! `/proc/self/fd/N`, `/proc/thread-self/fd/N` and `/proc/PID/fd/N`; `/dev/fd/N`
+//! and the standard-stream names can also open the file again, with the new
+//! mode. Cygwin and MSYS2 emulate descriptor aliases. So
 //! `echo x < f > /dev/stdin` truncates and writes `f`, and so does
 //! `exec 3<f; cp g /dev/fd/3`. A line that names the alias of descriptor N
 //! anywhere (a redirect target, a writer's operand such as `cp`, `tee` or
@@ -71,7 +71,7 @@ pub(super) fn reopens(descriptor: Option<u32>) -> bool {
 }
 
 /// The aliases the line names, in the text as written and in each word
-/// after quote removal (so `/dev/'std'in` counts as well).
+/// after quote removal (so `/dev/'std'in` and `/proc/'self'/fd/N` count as well).
 fn line_aliases(root: Node<'_>, source: &str, runs_code: bool) -> Reopens {
     if runs_code && names_device_folder(source) {
         return Reopens::All;
@@ -120,49 +120,79 @@ fn line_aliases(root: Node<'_>, source: &str, runs_code: bool) -> Reopens {
 struct Found {
     named: bool,
     bits: u128,
-    /// An alias whose descriptor the scan can't tell (`/dev/fd/$fd`).
+    /// An alias whose descriptor the scan can't tell, such as `/dev/fd/$fd`.
     any: bool,
 }
 
 impl Found {
     fn text(&mut self, text: &str) {
         for (at, _) in text.match_indices("/dev/") {
-            let rest = &text[at + "/dev/".len()..];
-            let descriptor = if rest.starts_with("stdin") {
-                Some(0)
+            let rest = skip_separators(&text[at + "/dev/".len()..]);
+            if rest.starts_with("stdin") {
+                self.descriptor(Some(0));
             } else if rest.starts_with("stdout") {
-                Some(1)
+                self.descriptor(Some(1));
             } else if rest.starts_with("stderr") {
-                Some(2)
+                self.descriptor(Some(2));
             } else if let Some(number) = rest.strip_prefix("fd/") {
-                let end = number
-                    .find(|ch: char| !ch.is_ascii_digit())
-                    .unwrap_or(number.len());
-                // Anything but the word's end after the digits
-                // (`/dev/fd/3$n`, `/dev/fd/3*`) may add more digits.
-                let ends = number[end..].chars().next().is_none_or(|ch| {
-                    ch.is_whitespace()
-                        || matches!(ch, ';' | '&' | '|' | ')' | '<' | '>' | '"' | '\'' | '`')
-                });
-                number[..end]
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|_| ends)
-                    .or_else(|| {
-                        self.any = true;
-                        None
-                    })
-            } else {
+                self.descriptor(descriptor_number(skip_separators(number)));
+            }
+        }
+        for (at, _) in text.match_indices("/proc/") {
+            let rest = skip_separators(&text[at + "/proc/".len()..]);
+            let Some((process, rest)) = rest.split_once('/') else {
                 continue;
             };
-            self.named = true;
-            match descriptor {
-                Some(descriptor) if descriptor < 128 => self.bits |= 1u128 << descriptor,
-                Some(_) => self.any = true,
-                None => {}
+            let rest = skip_separators(rest);
+            let known_process = matches!(process, "self" | "thread-self")
+                || (!process.is_empty() && process.bytes().all(|byte| byte.is_ascii_digit()));
+            if let Some(number) = rest.strip_prefix("fd/").filter(|_| known_process) {
+                self.descriptor(descriptor_number(skip_separators(number)));
+            } else if !process.contains(alias_word_end)
+                && rest
+                    .split(alias_word_end)
+                    .next()
+                    .is_some_and(|path| path.split('/').any(|component| component == "fd"))
+            {
+                // A computed process name or a path through a task directory
+                // may still reach an open descriptor. Don't guess which one.
+                self.descriptor(None);
             }
         }
     }
+
+    fn descriptor(&mut self, descriptor: Option<u32>) {
+        self.named = true;
+        match descriptor {
+            Some(descriptor) if descriptor < 128 => self.bits |= 1u128 << descriptor,
+            _ => self.any = true,
+        }
+    }
+}
+
+fn skip_separators(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start_matches('/');
+        let Some(rest) = text.strip_prefix("./") else {
+            return text;
+        };
+        text = rest;
+    }
+}
+
+fn alias_word_end(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | ')' | '<' | '>' | '"' | '\'' | '`')
+}
+
+fn descriptor_number(number: &str) -> Option<u32> {
+    let end = number
+        .find(|ch: char| !ch.is_ascii_digit())
+        .unwrap_or(number.len());
+    // An expansion or pattern after the digits can append more digits.
+    number[..end]
+        .parse::<u32>()
+        .ok()
+        .filter(|_| number[end..].chars().next().is_none_or(alias_word_end))
 }
 
 /// Whether `source`, with every quote and backslash removed, holds `/dev/`
