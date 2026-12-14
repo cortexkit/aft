@@ -6826,6 +6826,121 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
         assert!(!text.contains('\r'));
     }
 
+    fn assert_outline_recovery_in_each_mode(
+        filename: &str,
+        source: &str,
+        symbol: &str,
+        line: usize,
+        mode: &str,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let affected = temp.path().join(filename);
+        let good = temp.path().join("good.ts");
+        std::fs::write(&affected, source).unwrap();
+        std::fs::write(&good, "export function good() {}\n").unwrap();
+        let request = |params: serde_json::Value| {
+            let mut request = serde_json::json!({"id":"outline-recovery", "command":"outline"});
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(params.as_object().unwrap().clone());
+            serde_json::from_value::<RawRequest>(request).unwrap()
+        };
+        let warning = format!("Partial outline: the parser couldn't read line {line}; symbols near or after it may be missing or misplaced.");
+        let ctx = restricted_outline_context(temp.path());
+        let req = request(match mode {
+            "single" => serde_json::json!({"file": affected}),
+            "batch" => serde_json::json!({"files": [affected, good]}),
+            "files" => serde_json::json!({"directory": temp.path(), "files": true}),
+            _ => panic!("unknown test mode: {mode}"),
+        });
+        // Check both the initial result and the result with symbols already cached.
+        for _ in 0..2 {
+            let response = handle_outline(&req, &ctx);
+            assert!(response.success, "{mode}: {response:?}");
+            let text = response.data["text"].as_str().unwrap();
+            assert!(text.contains(filename), "{mode}: {text}");
+            assert_eq!(response.data["complete"], false, "{mode}: {response:?}");
+            assert_eq!(
+                text.matches("Partial outline:").count(),
+                1,
+                "{mode}: {text}"
+            );
+            assert!(
+                text.lines().any(|line| line.trim() == warning),
+                "{mode}: {text}"
+            );
+            let gaps = response.data["gaps"].as_array().unwrap();
+            assert_eq!(gaps.len(), 1, "{mode}: {response:?}");
+            assert!(Path::new(gaps[0]["path"].as_str().unwrap()).ends_with(filename));
+            assert!(response.data["skipped_files"]
+                .as_array()
+                .is_none_or(Vec::is_empty));
+            assert!(response.data["content_files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|path| { Path::new(path.as_str().unwrap()).ends_with(filename) }));
+            if mode == "files" {
+                let row = response.data["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["path"] == filename)
+                    .unwrap();
+                assert!(row["symbols"].as_u64().unwrap() > 0, "{mode}: {response:?}");
+            } else {
+                assert!(text.contains(symbol), "{mode}: {text}");
+            }
+            if mode == "batch" {
+                assert_eq!(response.data["files_shown"], 2, "{mode}: {response:?}");
+                assert!(
+                    text.contains("good.ts") && text.contains("fn   good"),
+                    "{mode}: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn outline_recovery_swift_tuple_metatype() {
+        for mode in ["single", "batch", "files"] {
+            assert_outline_recovery_in_each_mode(
+                "metatype.swift",
+                "func sink<T>(_ value: T) {}\nsink((Int, Array<Bool>).self)\n",
+                "sink",
+                2,
+                mode,
+            );
+        }
+    }
+
+    #[test]
+    fn outline_recovery_swift_empty_tuple() {
+        for mode in ["single", "batch", "files"] {
+            assert_outline_recovery_in_each_mode(
+                "empty_tuple.swift",
+                "func survives() {}\nlet value = ()\n",
+                "survives",
+                2,
+                mode,
+            );
+        }
+    }
+
+    #[test]
+    fn outline_recovery_typescript_syntax_error() {
+        for mode in ["single", "batch", "files"] {
+            assert_outline_recovery_in_each_mode(
+                "partial.ts",
+                "export function survives() {}\nconst bad = ;\n",
+                "survives",
+                2,
+                mode,
+            );
+        }
+    }
+
     /// Multi-file outline checks each file's syntax and then extracts its
     /// symbols. Both steps must share one parse; the syntax check used to
     /// build its own parser and tree, so every outlined file was parsed twice
