@@ -1375,11 +1375,15 @@ fn sourcekit_scratch_path_is_per_checkout_and_outside_workspace() {
     let second_source = swift_fixture(&second_root);
     let log = temp_dir.path().join("sourcekit-initialization.jsonl");
     let cache_parent = temp_dir.path().join("cache");
-    let config = Config {
+    fs::create_dir(&cache_parent).unwrap();
+    let mut config = Config {
         storage_dir: Some(temp_dir.path().join("storage")),
-        cache_dir: Some(cache_parent.clone()),
+        cache_dir: Some(cache_parent),
         ..Config::default()
     };
+    let warning = aft::root_cache::prepare_cache_root_for_test(&mut config);
+    assert!(warning.is_none(), "cache root not enrolled: {warning:?}");
+    let cache_parent = config.cache_dir.clone().unwrap();
     let mut manager = LspManager::new();
     manager.override_binary(ServerKind::SourceKit, fake_server_path());
     manager.set_extra_env(
