@@ -113,7 +113,7 @@ fn notice_records_match_occipital_phone_reader_sample_contract() {
             published["template_revision"]
         );
         let terminal_capable = matches!(name, "finished" | "watch");
-        assert_eq!(view.template_revision, if terminal_capable { 5 } else { 4 });
+        assert_eq!(view.template_revision, if terminal_capable { 6 } else { 5 });
         assert_eq!(view.notice.data_schema, published["data_schema"]);
         for (slot, document, old_digest, digest) in [
             (

@@ -4,6 +4,10 @@ use super::Shipped;
 
 /// The tool catalog the apps draw templates against. Every served view names it.
 pub(in crate::subc) const CATALOG_DIGEST: &str =
+    "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1";
+
+/// The catalog that added `ShellOutput` for live shell pages.
+pub(in crate::subc) const SHELL_OUTPUT_CATALOG_DIGEST: &str =
     "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb";
 
 /// The catalog that added `FileContent` and named diffs.
@@ -31,7 +35,7 @@ pub(super) fn append(entry: &mut Shipped) {
 
 pub(super) fn append_file_page(entry: &mut Shipped) {
     let page = match entry.tool.name.as_str() {
-        "edit" => include_str!("edit.page.ui"),
+        "edit" => include_str!("edit-clipped.page.ui"),
         "write" => include_str!("write-rev7.page.ui"),
         "apply_patch" => include_str!("patch-rev7.page.ui"),
         _ => return,
@@ -91,8 +95,8 @@ pub(super) fn append_file_content_catalog(entry: &mut Shipped) {
 
 pub(super) fn append_current_file_page(entry: &mut Shipped) {
     let page = match entry.tool.name.as_str() {
-        "write" => include_str!("write.page.ui"),
-        "patch" | "apply_patch" => include_str!("patch.page.ui"),
+        "write" => include_str!("write-clipped.page.ui"),
+        "patch" | "apply_patch" => include_str!("patch-prefixed.page.ui"),
         _ => return,
     };
     let mut manifest = entry.history.last().expect("shipped file view").clone();
@@ -101,10 +105,10 @@ pub(super) fn append_current_file_page(entry: &mut Shipped) {
     entry.history.push(manifest);
 }
 
-pub(super) fn move_to_current_catalog(entry: &mut Shipped) {
+pub(super) fn append_shell_output_catalog(entry: &mut Shipped) {
     let mut manifest = entry.history.last().expect("served view").clone();
     for slot in ["row", "page"] {
-        redeclare(&mut manifest.template[slot], CATALOG_DIGEST);
+        redeclare(&mut manifest.template[slot], SHELL_OUTPUT_CATALOG_DIGEST);
     }
     if entry.tool.name == "bash" {
         let tail = if manifest
@@ -118,6 +122,41 @@ pub(super) fn move_to_current_catalog(entry: &mut Shipped) {
         };
         manifest.template["page"]["source"] =
             json!(include_str!("bash-shell-output.page.ui").replace("$BASH_COMPLETION_TAIL", tail));
+    }
+    manifest.template_revision += 1;
+    entry.history.push(manifest);
+}
+
+pub(super) fn move_to_current_catalog(entry: &mut Shipped) {
+    let mut manifest = entry.history.last().expect("served view").clone();
+    for slot in ["row", "page"] {
+        redeclare(&mut manifest.template[slot], CATALOG_DIGEST);
+    }
+    match entry.tool.name.as_str() {
+        "bash" => {
+            // Without a blank line between declarations, the checker counts
+            // their intervening line breaks as content before ToolHeader.
+            let row = manifest.template["row"]["source"].as_str().unwrap();
+            manifest.template["row"]["source"] = json!(row.replace("\nexport", "\n\nexport"));
+            let page = manifest.template["page"]["source"].as_str().unwrap();
+            manifest.template["page"]["source"] = json!(page
+                .replace(" maxLines={1}", "")
+                .replace(" maxLines={40}", ""));
+        }
+        "edit" | "write" => {
+            manifest.template["row"]["source"] = json!(include_str!("edit.row.ui"));
+            let page = if entry.tool.name == "edit" {
+                include_str!("edit.page.ui")
+            } else {
+                include_str!("write.page.ui")
+            };
+            manifest.template["page"]["source"] = json!(page);
+        }
+        "patch" | "apply_patch" => {
+            manifest.template["row"]["source"] = json!(include_str!("patch.row.ui"));
+            manifest.template["page"]["source"] = json!(include_str!("patch.page.ui"));
+        }
+        _ => {}
     }
     manifest.template_revision += 1;
     entry.history.push(manifest);
