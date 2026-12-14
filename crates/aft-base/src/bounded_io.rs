@@ -2940,9 +2940,12 @@ pub mod tests {
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let first_pool = limiter.clone();
         let first = std::thread::spawn(move || {
+            // The deadline also covers the helper's start. On a loaded runner a
+            // 150 ms deadline can pass before the helper runs the closure, which
+            // drops `started_tx` and fails the test without a blocked read.
             run_with_limiter(
                 Path::new("blocked"),
-                Some(Instant::now() + Duration::from_millis(150)),
+                Some(Instant::now() + Duration::from_secs(3)),
                 first_pool,
                 move |_| {
                     started_tx.send(()).unwrap();
