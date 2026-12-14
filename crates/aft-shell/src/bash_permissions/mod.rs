@@ -118,6 +118,74 @@ mod tracked_cwd;
 mod working_directory;
 pub use host::PermissionScanHost;
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
+
+thread_local! {
+    static NO_SHELL_PERMISSION_RESPONDER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Only the server sets this flag from the authenticated route, never from
+/// tool arguments. A model without a host cannot answer shell questions.
+pub fn with_no_shell_permission_responder<T>(value: bool, run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NO_SHELL_PERMISSION_RESPONDER.set(self.0);
+        }
+    }
+    let _restore = Restore(NO_SHELL_PERMISSION_RESPONDER.replace(value));
+    run()
+}
+
+pub fn no_shell_permission_responder() -> bool {
+    NO_SHELL_PERMISSION_RESPONDER.get()
+}
+
+pub fn permission_required(
+    request_id: &str,
+    command: &str,
+    asks: Vec<PermissionAsk>,
+) -> crate::protocol::Response {
+    use crate::access_policy::AccessOperation;
+    let message = if no_shell_permission_responder() {
+        let target = asks.iter().flat_map(|ask| &ask.targets).next();
+        let summary = match target {
+            Some(target) => {
+                let operation = match target.operation {
+                    AccessOperation::Read => "read",
+                    AccessOperation::Write => "write",
+                };
+                format!(
+                    "{operation} {}",
+                    permission_label(&target.path.to_string_lossy())
+                )
+            }
+            None => format!("run {}", permission_label(command)),
+        };
+        format!("Permission required to {summary}. This session cannot approve shell permissions. The command was not run.")
+    } else {
+        "bash command requires permission".into()
+    };
+    crate::protocol::Response::error_with_data(
+        request_id,
+        crate::protocol::ERROR_PERMISSION_REQUIRED,
+        message,
+        serde_json::json!({"asks": asks}),
+    )
+}
+
+fn permission_label(value: &str) -> String {
+    const DISPLAY_CHARS: usize = 160;
+    let mut label = String::new();
+    for (index, ch) in value.chars().enumerate() {
+        if index == DISPLAY_CHARS {
+            label.push('…');
+            break;
+        }
+        label.push(if ch.is_control() { ' ' } else { ch });
+    }
+    label
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PermissionAsk {
