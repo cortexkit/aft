@@ -203,12 +203,13 @@ pub fn register_lower_hooks() {
 pub use super::rich_ui::display::RoutedTestSink;
 
 #[cfg(unix)]
-pub fn shipped_bash_tail_pin() -> String {
-    super::tool_views::SHIPPED
-        .keys()
-        .find(|pin| super::tool_views::has_bash_tail(pin))
-        .expect("a shipped view carries the Bash tail")
-        .clone()
+pub fn current_bash_schema_pin() -> String {
+    super::tool_provider::versions::current_pin_tools()
+        .find(|tool| tool.name == "bash")
+        .unwrap()
+        .schema_pin()
+        .encode()
+        .unwrap()
 }
 
 // Health and status.

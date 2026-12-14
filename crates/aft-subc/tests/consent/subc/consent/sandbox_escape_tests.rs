@@ -76,7 +76,10 @@ async fn sandbox_escape_admission_returns_preflight_refusal_without_minting_a_gr
 #[test]
 fn sandbox_escape_decode_declines_run_once_without_person_provenance() {
     let cases: Value =
-        serde_json::from_str(include_str!("fixtures/sandbox-escape-v1/cases.json")).unwrap();
+        serde_json::from_str(include_str!(
+            "../../../../src/subc/fixtures/sandbox-escape-v1/cases.json"
+        ))
+        .unwrap();
     let mut record = cases["report-execution"]["reply"]["result"].clone();
     assert_eq!(
         escape::decode_record(&record).unwrap(),
@@ -207,7 +210,7 @@ async fn sandbox_escape_catalog_uses_the_stamped_sessions_own_level() {
     let head = head(&f);
     let worker = escape_worker(&f);
     let schema = |identity| {
-        let reply = super::super::remote_policy::catalog(json!({}), identity, &f.ctx).unwrap();
+        let reply = remote_policy::catalog(json!({}), identity, &f.ctx).unwrap();
         reply["tools"]
             .as_array()
             .unwrap()

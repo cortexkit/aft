@@ -432,12 +432,7 @@ async fn assert_program_bash_startup_deadline_display(needs_approval: bool) {
     if needs_approval {
         args["description"] = json!("Wait for shell permission");
     }
-    let pin = tool_provider::versions::current_pin_tools()
-        .find(|tool| tool.name == "bash")
-        .unwrap()
-        .schema_pin()
-        .encode()
-        .unwrap();
+    let pin = aft_subc::testing::current_bash_schema_pin();
     let mut call = ToolCallRequest::new("bash", args.clone());
     call.call_key = Some(call_key);
     call.origin = Some(
