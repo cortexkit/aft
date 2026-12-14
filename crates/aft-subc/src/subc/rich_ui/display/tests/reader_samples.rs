@@ -8,7 +8,7 @@ use crate::bash_background::registry::ShellSnapshotCache;
 use crate::subc::tool_views::{checker, current, has_bash_tail, notice_view_pins, view, SHIPPED};
 use cortexkit_role_tool_display::schema::{validate_completion, validate_detail, validate_record};
 use cortexkit_role_tool_display::{validate_write, DisplayWrite};
-use occipital_lang::Profile;
+use occipital_lang::{Profile, Tree, TreeNode, TreeValue};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -16,11 +16,10 @@ use std::path::{Path, PathBuf};
 #[path = "reader_samples/catalog.rs"]
 mod catalog;
 
-const COMMIT: &str = "aa03bb257aa5eea42c5502919615559ffe7b1d74";
-const TAG: &str = "tool-views-catalog-91c70fc8-v2";
+const COMMIT: &str = "2420df8c960357d7a80405ed4a65dad8b8ea7f42";
 const CATALOG: &str = "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1";
 const TEST_NAME: &str =
-    "subc::rich_ui::display::tests::reader_samples::record_aft_provider_views_v2";
+    "subc::rich_ui::display::tests::reader_samples::record_aft_provider_views_v3";
 
 #[derive(Clone)]
 struct RecordedWrite {
@@ -90,22 +89,14 @@ impl RecordedCase {
             .body(DisplayKind::Detail)
             .cloned()
             .unwrap_or(Value::Null);
-        let output = match (self.tool, &detail) {
-            ("bash", Value::Object(detail)) => Some(
-                ["pty", "stdout", "stderr"]
-                    .into_iter()
-                    .filter_map(|field| detail.get(field).and_then(Value::as_str))
-                    .collect::<String>(),
-            ),
-            _ => None,
-        };
         let running = self.name == "bash-running";
         json!({
             "input": self.input,
             "record": self.body(DisplayKind::Record).cloned().unwrap_or(Value::Null),
             "completion": self.body(DisplayKind::Completion).cloned().unwrap_or(Value::Null),
             "detail": detail,
-            "output": output,
+            // Leave reader output and live Shells data unset. The Bash page
+            // must draw its fallback from the persisted display detail.
             "callPhase": if running { "running" } else { "answered" },
             "isError": self.tool == "bash" && self.name == "bash-failed",
         })
@@ -353,21 +344,7 @@ fn running_case() -> RecordedCase {
     });
     let (_f, ctx, response) = invoke_bash(name, input.clone(), true);
     let task = task_id(&response).to_owned();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut cache = ShellSnapshotCache::default();
-    loop {
-        let snapshots = ctx
-            .bash_background()
-            .shell_snapshots_cached(&mut cache, |_| true);
-        if snapshots
-            .iter()
-            .any(|snapshot| snapshot.metadata.task_id == task && snapshot.stdout > 0)
-        {
-            break;
-        }
-        assert!(Instant::now() < deadline, "live output was not captured");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_for_shell_output(&ctx, &task, 1, 0);
     let case = RecordedCase::new(name, "bash", input, publications());
     assert_eq!(
         case.body(DisplayKind::Record).unwrap()["phase"],
@@ -382,15 +359,45 @@ fn running_case() -> RecordedCase {
     case
 }
 
+fn wait_for_shell_output(
+    ctx: &crate::context::AppContext,
+    task: &str,
+    stdout_bytes: usize,
+    stderr_bytes: usize,
+) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut cache = ShellSnapshotCache::default();
+    loop {
+        let snapshots = ctx
+            .bash_background()
+            .shell_snapshots_cached(&mut cache, |_| true);
+        if snapshots.iter().any(|snapshot| {
+            snapshot.metadata.task_id == task
+                && snapshot.stdout >= stdout_bytes as u64
+                && snapshot.stderr >= stderr_bytes as u64
+        }) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "live output was not captured");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn stopped_case() -> RecordedCase {
     let input = json!({
-        "command":"printf 'synthetic output before stop\\n'; sleep 30",
+        "command":"printf 'synthetic output before stop\\n'; printf 'synthetic stderr before stop\\n' >&2; sleep 30",
         "description":"Wait until the person stops this synthetic command",
         "background":true,
         "compressed":false
     });
     let (f, ctx, response) = invoke_bash("bash-stopped", input.clone(), true);
     let task = task_id(&response).to_owned();
+    wait_for_shell_output(
+        &ctx,
+        &task,
+        "synthetic output before stop\n".len(),
+        "synthetic stderr before stop\n".len(),
+    );
     let stop = ctx
         .bash_background()
         .shell_reader(&task)
@@ -457,16 +464,14 @@ fn file_case(
     RecordedCase::new(name, tool, input, publications())
 }
 
-fn hashline_move_case() -> RecordedCase {
-    let name = "edit-hashline-move";
-    let session = "reader-sample-edit-hashline-move";
-    let (dir, root) = crate::subc::test_support::test_root(name);
-    let source = root.as_path().join("before.txt");
-    std::fs::write(&source, "first synthetic line\nsecond synthetic line\n").unwrap();
-    let ctx = native_context(root.as_path());
+fn hashline_case(name: &'static str, edits: &[(&str, &str, &str)]) -> RecordedCase {
+    let session = format!("reader-sample-{name}");
+    let (_dir, root) = crate::subc::test_support::test_root(name);
+    let root = root.as_path();
+    let ctx = native_context(root);
     let registration = ctx.hashline_bindings().register(
-        root.as_path(),
-        session.to_owned(),
+        root,
+        session.clone(),
         crate::hashline::integration::RegistrationRequest {
             configured_enabled: true,
             edit_slot_survives: true,
@@ -474,30 +479,37 @@ fn hashline_move_case() -> RecordedCase {
         },
     );
     assert!(registration.effective);
-    let mut read = direct_request("read", session, json!({"file":source}));
-    read.params["_hashline_requested_path"] = json!("before.txt");
-    let tagged = crate::commands::read::handle_read(&read, &ctx);
-    assert!(tagged.success, "hashline read failed: {tagged:?}");
-    let tag = tagged.data["hashline_tag"].as_str().expect("hashline tag");
-    let input = json!({"patch":format!("[before.txt#{tag}]\nMV after.txt")});
+    let sections = edits
+        .iter()
+        .map(|(path, before, operation)| {
+            let source = root.join(path);
+            std::fs::write(&source, before).unwrap();
+            let read = direct_request(
+                "read",
+                &session,
+                json!({"file":source,"_hashline_requested_path":path}),
+            );
+            let tagged = crate::commands::read::handle_read(&read, &ctx);
+            assert!(tagged.success, "{name}: hashline read failed: {tagged:?}");
+            let tag = tagged.data["hashline_tag"].as_str().expect("hashline tag");
+            format!("[{path}#{tag}]\n{operation}")
+        })
+        .collect::<Vec<_>>();
+    let input = json!({"patch":sections.join("\n")});
     let f = fixture_with_call("edit", name, Some(hashline_pin()), input.clone());
     let active = enter(Some(&f.key));
     let response = crate::commands::hashline::handle_edit(
-        &direct_request("hashline_edit", session, input.clone()),
+        &direct_request("hashline_edit", &session, input.clone()),
         &ctx,
     );
-    assert!(response.success, "hashline move failed: {response:?}");
+    assert!(
+        response.success,
+        "{name}: hashline edit failed: {response:?}"
+    );
     handler_ready(Some(&f.key), &response);
     reply(&f.key, false, false, None);
     drop(active);
-    assert!(root.as_path().join("after.txt").is_file());
-    assert_eq!(response.data["metadata"]["files"][0]["type"], "move");
-    let case = RecordedCase::new(name, "edit", input, publications());
-    // The native move succeeds, but this display path receives no file snapshot
-    // for it. Preserve the actual zero-change record rather than inventing one.
-    drop(f);
-    drop(dir);
-    case
+    RecordedCase::new(name, "edit", input, publications())
 }
 
 fn read_case() -> RecordedCase {
@@ -544,7 +556,6 @@ fn assert_case_shapes(cases: &[RecordedCase]) {
             "bash-finished" | "bash-failed" | "bash-stopped" => {
                 assert_eq!(kinds, ["Record", "Detail", "Completion"])
             }
-            "edit-hashline-move" => assert_eq!(kinds, ["Record"]),
             _ => assert_eq!(kinds, ["Record", "Detail"]),
         }
         if !case.writes.is_empty() {
@@ -555,6 +566,7 @@ fn assert_case_shapes(cases: &[RecordedCase]) {
                 case.name
             );
         }
+        assert_hashline_shape(case);
     }
     assert_eq!(
         cases
@@ -565,6 +577,40 @@ fn assert_case_shapes(cases: &[RecordedCase]) {
             .unwrap()["exitCode"],
         23
     );
+}
+
+fn assert_hashline_shape(case: &RecordedCase) {
+    let (counts, files) = match case.name {
+        "edit-hashline-move" => (
+            (1, 0, 0, 1),
+            json!([{"path":"after.txt","oldPath":"before.txt","change":"moved"}]),
+        ),
+        "edit-hashline-put" => (
+            (1, 1, 0, 0),
+            json!([{"path":"before.txt","change":"modified"}]),
+        ),
+        "edit-hashline-patch" => (
+            (2, 1, 1, 0),
+            json!([
+                {"path":"before.txt","change":"deleted"},
+                {"path":"other.txt","change":"modified"},
+            ]),
+        ),
+        _ => return,
+    };
+    let record = case.body(DisplayKind::Record).unwrap();
+    for (field, count) in [
+        ("fileCount", counts.0),
+        ("modifiedCount", counts.1),
+        ("deletedCount", counts.2),
+        ("movedCount", counts.3),
+    ] {
+        assert_eq!(record[field], count, "{}: {record}", case.name);
+    }
+    if counts.0 == 1 {
+        assert_eq!(record["path"], files[0]["path"]);
+    }
+    assert_eq!(case.body(DisplayKind::Detail).unwrap()["files"], files);
 }
 
 struct NoticeSample {
@@ -591,6 +637,40 @@ fn notice_sample(
         view: joined.view,
         input: Value::Object(joined.data),
     }
+}
+
+fn assert_bash_fallback(pin: &str, case: &RecordedCase, page: &Tree) {
+    let (stdout, stderr) = match case.name {
+        "bash-finished" => (
+            "synthetic background success\n",
+            "synthetic success stderr\n",
+        ),
+        "bash-failed" => ("synthetic background failure", "synthetic failure stderr\n"),
+        "bash-stopped" => (
+            "synthetic output before stop\n",
+            "synthetic stderr before stop\n",
+        ),
+        "bash-running" => return,
+        _ => panic!("{}: missing expected Bash streams", case.name),
+    };
+    let detail = case.body(DisplayKind::Detail).unwrap();
+    assert_eq!(detail["stdout"], stdout, "{}: {detail}", case.name);
+    assert_eq!(detail["stderr"], stderr, "{}: {detail}", case.name);
+
+    let expected = format!("{}\n{stderr}", stdout.trim_end_matches('\n'));
+    let Some(TreeNode::Component { name, children, .. }) = page.blocks.last() else {
+        panic!("{pin}:{}: expected ShellOutput: {page:?}", case.name);
+    };
+    assert_eq!(name.as_str(), "ShellOutput");
+    assert!(
+        children.iter().any(|node| matches!(node,
+            TreeNode::Component { name, props, .. } if name.as_str() == "CodeBlock"
+                && props.iter().any(|(key, value)| key.as_str() == "codeString"
+                    && matches!(value, TreeValue::String(text) if text.as_str() == expected))
+        )),
+        "{pin}:{}: ShellOutput did not draw both detail streams: {page:?}",
+        case.name
+    );
 }
 
 fn evaluate_all(cases: &[RecordedCase], notices: &[NoticeSample]) -> usize {
@@ -625,7 +705,7 @@ fn evaluate_all(cases: &[RecordedCase], notices: &[NoticeSample]) -> usize {
                     json!(CATALOG),
                     "{pin}: unexpected catalog"
                 );
-                checker::evaluate(
+                let tree = checker::evaluate(
                     &format!("{pin}:{}:{slot}", case.name),
                     &manifest.template[slot],
                     &manifest.record_schema,
@@ -633,6 +713,9 @@ fn evaluate_all(cases: &[RecordedCase], notices: &[NoticeSample]) -> usize {
                     &sample,
                     profile,
                 );
+                if case.tool == "bash" && profile == Profile::ToolPage {
+                    assert_bash_fallback(pin, case, &tree);
+                }
                 evaluations += 1;
             }
         }
@@ -667,7 +750,7 @@ fn evaluate_all(cases: &[RecordedCase], notices: &[NoticeSample]) -> usize {
 
 fn output_dir() -> PathBuf {
     Path::new(crate::test_support::manifest_dir())
-        .join("../../.cortexkit/internal-docs/ledgers/tool-views/aft-provider-views-91c70fc8-v2")
+        .join("../../.cortexkit/internal-docs/ledgers/tool-views/aft-provider-views-91c70fc8-v3")
 }
 
 fn view_filename(pin: &str) -> String {
@@ -683,12 +766,21 @@ fn write_json(path: &Path, value: &Value) {
 fn readme(case_count: usize, view_count: usize, evaluations: usize) -> String {
     format!(
         "# AFT provider views for Occipital and the apps\n\n\
-         AFT source: commit `{COMMIT}`, tagged `{TAG}`. The shared Occipital catalog digest is\n\
+         AFT source: PR #1978 at commit `{COMMIT}`. The shared Occipital catalog digest is\n\
          `{CATALOG}`.\n\n\
+         ## Changes since v2\n\n\
+         Hashline edit pins now serve Hashline-specific row and page templates. The\n\
+         move record reports `movedCount: 1` and the destination path; its detail\n\
+         frame carries both the source and destination paths. The plain PUT and\n\
+         two-file Hashline patch are new cases.\n\n\
+         When Shells is unavailable and there is no separate reader `view.output`,\n\
+         the Bash page draws retained stdout and stderr from the display detail.\n\
+         The recorder evaluates the terminal Bash pages with those projections\n\
+         absent and checks that the rendered code block contains both streams.\n\n\
          ## Recording\n\n\
          Run `{TEST_NAME}` explicitly:\n\n\
          ```sh\n\
-         cargo test -p aft-subc --lib record_aft_provider_views_v2 -- --ignored --test-threads=1 --nocapture\n\
+         cargo test -p aft-subc --lib record_aft_provider_views_v3 -- --ignored --test-threads=1 --nocapture\n\
          ```\n\n\
          The test invokes AFT's native bash, edit, hashline-edit, write, read and\n\
          apply-patch handlers. It uses the same display lifecycle entry points as the\n\
@@ -721,12 +813,11 @@ fn readme(case_count: usize, view_count: usize, evaluations: usize) -> String {
          The {case_count} call cases are `bash-finished`, `bash-failed`, `bash-running`\n\
          (captured after output starts but before completion; live bytes are not sent\n\
          in a `display.write`), `bash-stopped` (stopped by a person), `edit`\n\
-         (one `edits[]` replacement), `edit-hashline-move`, `write` (new file),\n\
+         (one `edits[]` replacement), `edit-hashline-move`, `edit-hashline-put`,\n\
+         `edit-hashline-patch` (two files), `write` (new file),\n\
          `read-30-lines`, and `apply-patch` (two files). Read has no display view and\n\
          AFT emits no `display.write` for it, so that case intentionally contains only\n\
-         its input. The successful Hashline MV currently reaches this display path with\n\
-         no file snapshot; its case preserves the resulting zero-change record and has\n\
-         no detail frame rather than manufacturing a `movedCount`.\n"
+         its input.\n"
     )
 }
 
@@ -818,16 +909,16 @@ fn write_sample_set(
 
 #[test]
 #[ignore = "records the Occipital provider-view sample set from native handlers"]
-fn record_aft_provider_views_v2() {
+fn record_aft_provider_views_v3() {
     assert_eq!(current::CATALOG_DIGEST, CATALOG);
     let (finished, finished_notice) = background_case(
         "bash-finished",
-        "printf 'synthetic background success\\n'",
+        "printf 'synthetic background success\\n'; printf 'synthetic success stderr\\n' >&2",
         "Finish a synthetic background command successfully",
     );
     let (failed, failed_notice) = background_case(
         "bash-failed",
-        "printf 'synthetic background failure\\n'; exit 23",
+        "printf 'synthetic background failure'; printf 'synthetic failure stderr\\n' >&2; exit 23",
         "Finish a synthetic background command with exit 23",
     );
     let notices = vec![
@@ -848,7 +939,33 @@ fn record_aft_provider_views_v2() {
             json!({"path":"src/example.txt","edits":[{"oldString":"old synthetic text","newString":"new synthetic text"}]}),
             &[("src/example.txt", "old synthetic text\n")],
         ),
-        hashline_move_case(),
+        hashline_case(
+            "edit-hashline-move",
+            &[(
+                "before.txt",
+                "first synthetic line\nsecond synthetic line\n",
+                "MV after.txt",
+            )],
+        ),
+        hashline_case(
+            "edit-hashline-put",
+            &[(
+                "before.txt",
+                "old synthetic line\n",
+                "PUT 1:\n+new synthetic line",
+            )],
+        ),
+        hashline_case(
+            "edit-hashline-patch",
+            &[
+                ("before.txt", "synthetic file to remove\n", "REM"),
+                (
+                    "other.txt",
+                    "first synthetic line\nsecond synthetic line\n",
+                    "CUT 1",
+                ),
+            ],
+        ),
         file_case(
             "write",
             "write",
