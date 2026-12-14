@@ -1,7 +1,6 @@
 use crate::db::access_grants::ScopeKey;
 use crate::gh_shim_relay::{
-    ActionDigestOutcome, RelayCall, RelayReply, RelayTransport, RouteScopes, TransportError,
-    BOT_REQUEST_OPERATION,
+    RelayCall, RelayReply, RelayTransport, RouteScopes, TransportError, BOT_REQUEST_OPERATION,
 };
 use crate::gh_shim_speech::service::{LaunchSeed, Service};
 use crate::gh_shim_speech::{Code, Refusal};
@@ -289,7 +288,7 @@ impl RelayTransport for FakePlex {
         _session: &str,
         scope: Option<&subc_client_rs::ScopeSelector>,
         body: Value,
-    ) -> (Result<Value, TransportError>, ActionDigestOutcome) {
+    ) -> Result<Value, TransportError> {
         assert_eq!(
             scope,
             Some(&subc_client_rs::ScopeSelector::new(
@@ -299,18 +298,12 @@ impl RelayTransport for FakePlex {
             ))
         );
         if self.state.lock().unwrap().route_open_ended {
-            return (
-                Err(TransportError::ScopeEnded {
-                    selector: scope.unwrap().clone(),
-                    message: "the selected epoch ended".into(),
-                }),
-                ActionDigestOutcome::omitted_not_sent(),
-            );
+            return Err(TransportError::ScopeEnded {
+                selector: scope.unwrap().clone(),
+                message: "the selected epoch ended".into(),
+            });
         }
-        (
-            Ok(self.send(&self.head, body["arguments"].clone(), false)),
-            ActionDigestOutcome::omitted_not_applicable(),
-        )
+        Ok(self.send(&self.head, body["arguments"].clone(), false))
     }
 }
 

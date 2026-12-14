@@ -1030,18 +1030,10 @@ impl Service {
         scope: &ScopeStamp,
         body: Value,
         deadline: tokio::time::Instant,
-    ) -> (
-        Result<super::partner::ReservedBotRequest, Refusal>,
-        crate::gh_shim_relay::ActionDigestOutcome,
-    ) {
+    ) -> Result<super::partner::ReservedBotRequest, Refusal> {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(partners) = self.test_partners() {
-            // Test doubles bypass the real wire gate; report that no digest gate ran.
-            let result = (partners.reserve)(project, session, scope, body);
-            return (
-                result,
-                crate::gh_shim_relay::ActionDigestOutcome::omitted_not_applicable(),
-            );
+            return (partners.reserve)(project, session, scope, body);
         }
         let relay = {
             let runtime = self
@@ -1049,16 +1041,8 @@ impl Service {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             runtime.as_ref().and_then(|runtime| runtime.relay.upgrade())
-        };
-        let Some(relay) = relay else {
-            return (
-                Err(Refusal::new(
-                    Code::AuthorityUnavailable,
-                    "guard_unsupported",
-                )),
-                crate::gh_shim_relay::ActionDigestOutcome::omitted_not_sent(),
-            );
-        };
+        }
+        .ok_or_else(|| Refusal::new(Code::AuthorityUnavailable, "guard_unsupported"))?;
         relay
             .reserve_bot(project, session, scope, body, deadline)
             .await

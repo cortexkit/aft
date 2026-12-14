@@ -11,15 +11,11 @@ pub(super) enum Target {
 /// Fake plexus. Every call's body is recorded; replies are scripted and
 /// default to a completed reply.
 /// `scoped` says whether this fake can open its plexus route under a scope.
-/// `digest_capable` simulates Service Connections advertising
-/// `plexus:github.action-digest/v1`: when true the fake runs the real
-/// vocabulary gate and inserts `action_digest` into the recorded body.
 #[derive(Default)]
 pub(super) struct FakeTransport {
     calls: Mutex<Vec<(Target, String, Value)>>,
     plexus_replies: Mutex<VecDeque<Result<Value, TransportError>>>,
     scoped: bool,
-    digest_capable: bool,
     plexus_scopes: Mutex<Vec<Option<ScopeSelector>>>,
     pub(super) read_binding: Mutex<Option<Result<String, String>>>,
     pub(super) read_roots: Mutex<Vec<String>>,
@@ -31,19 +27,6 @@ impl FakeTransport {
             scoped: true,
             ..Self::default()
         }
-    }
-
-    pub(super) fn scoped_with_digest() -> Self {
-        Self {
-            scoped: true,
-            digest_capable: true,
-            ..Self::default()
-        }
-    }
-
-    pub(super) fn with_digest_capability(mut self, capable: bool) -> Self {
-        self.digest_capable = capable;
-        self
     }
 
     /// The scope each plexus call's route was opened under, in call order.
@@ -87,55 +70,21 @@ impl RelayTransport for FakeTransport {
         _project_root: &str,
         session: &str,
         scope: Option<&ScopeSelector>,
-        mut body: Value,
-    ) -> (Result<Value, TransportError>, ActionDigestOutcome) {
+        body: Value,
+    ) -> Result<Value, TransportError> {
         assert!(
             scope.is_none() || self.scoped,
             "the relay asked a transport that cannot open scoped routes for one"
         );
         self.plexus_scopes.lock().unwrap().push(scope.cloned());
-        // Run the real vocabulary gate so the relay log reflects what was
-        // actually sent, not a recomputed copy: capability plus vocabulary.
-        let outcome = if body["name"] == "github"
-            && body.pointer("/arguments/op").and_then(Value::as_str) == Some("bot_request")
-        {
-            if !self.digest_capable {
-                ActionDigestOutcome::omitted_capability_absent()
-            } else if let Some(digest) = crate::gh_shim::vocabulary::write_digest(
-                body.pointer("/arguments/request").unwrap_or(&Value::Null),
-            ) {
-                body["arguments"]["action_digest"] = serde_json::json!(digest);
-                ActionDigestOutcome::sent(digest)
-            } else {
-                ActionDigestOutcome::omitted_no_vocabulary_action()
-            }
-        } else if body["name"] == "github_read" {
-            if !self.digest_capable {
-                ActionDigestOutcome::omitted_capability_absent()
-            } else {
-                match crate::gh_shim::vocabulary::read_request_digest(&body["arguments"]) {
-                    Ok(Some(digest)) => {
-                        body["arguments"]["action_digest"] = serde_json::json!(digest);
-                        ActionDigestOutcome::sent(digest)
-                    }
-                    Ok(None) => ActionDigestOutcome::omitted_no_vocabulary_action(),
-                    Err(()) => ActionDigestOutcome::Omitted {
-                        reason: capabilities::REASON_UNSUPPORTED_ACTION,
-                    },
-                }
-            }
-        } else {
-            ActionDigestOutcome::omitted_not_applicable()
-        };
         self.calls
             .lock()
             .unwrap()
             .push((Target::Plexus, session.to_string(), body));
         let scripted = self.plexus_replies.lock().unwrap().pop_front();
-        let reply = scripted.unwrap_or_else(|| {
+        scripted.unwrap_or_else(|| {
             Ok(json!({"repo_binding_generation": 1, "result": {"status": "completed"}}))
-        });
-        (reply, outcome)
+        })
     }
 
     fn opens_scoped_routes(&self) -> bool {

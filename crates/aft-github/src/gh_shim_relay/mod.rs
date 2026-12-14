@@ -188,60 +188,6 @@ impl PreSendRetry {
             .map_err(|_| timeout())?
     }
 
-    /// Retry a preparation that also reports the action-digest send gate's
-    /// real decision. Returns the last attempt's outcome alongside its result,
-    /// so the relay log reflects what the gate actually did, not a recomputed
-    /// copy. An outer timeout that cancels the attempt reports `not_sent`.
-    pub(crate) async fn run_with_outcome<T, F, Fut>(
-        &mut self,
-        mut call: F,
-    ) -> (
-        Result<T, crate::gh_shim_speech::Refusal>,
-        ActionDigestOutcome,
-    )
-    where
-        F: FnMut() -> Fut,
-        Fut: std::future::Future<
-            Output = (
-                Result<T, crate::gh_shim_speech::Refusal>,
-                ActionDigestOutcome,
-            ),
-        >,
-    {
-        let timeout_outcome = ActionDigestOutcome::omitted_not_sent();
-        let (first_result, first_outcome) =
-            match tokio::time::timeout_at(self.deadline, call()).await {
-                Ok(output) => output,
-                Err(_) => {
-                    return (
-                        Err(crate::gh_shim_speech::Refusal::new(
-                            crate::gh_shim_speech::Code::AuthorityUnavailable,
-                            "reservation_timeout",
-                        )),
-                        timeout_outcome,
-                    );
-                }
-            };
-        let error = match first_result {
-            Ok(value) => return (Ok(value), first_outcome),
-            Err(error) => error,
-        };
-        // Preserve the first gate decision unless a retry runs and replaces it.
-        if !self.wait(error.retry_before_send).await {
-            return (Err(error), first_outcome);
-        }
-        match tokio::time::timeout_at(self.deadline, call()).await {
-            Ok(output) => output,
-            Err(_) => (
-                Err(crate::gh_shim_speech::Refusal::new(
-                    crate::gh_shim_speech::Code::AuthorityUnavailable,
-                    "reservation_timeout",
-                )),
-                timeout_outcome,
-            ),
-        }
-    }
-
     async fn wait(&mut self, unreachable: bool) -> bool {
         let retry_at = tokio::time::Instant::now() + self.delay;
         if self.used || !unreachable || retry_at >= self.deadline {
@@ -350,8 +296,7 @@ pub trait RelayTransport: Send + Sync {
     fn read_repository(&self, ticket: &crate::gh_shim_ticket::Redeemed) -> Result<String, String> {
         crate::gh_shim::verified_worker_read_repository(ticket.read_repository.as_deref())
     }
-    /// Send `body` to plexus's tool provider and return the parsed JSON reply
-    /// with the action-digest send gate's real decision for the relay log.
+    /// Send `body` to plexus's tool provider and return the parsed JSON reply.
     /// With `scope`, the route to plexus must be opened under that scope, so
     /// plexus sees its stamp; without one the route is unscoped.
     fn plexus(
@@ -360,7 +305,7 @@ pub trait RelayTransport: Send + Sync {
         session: &str,
         scope: Option<&ScopeSelector>,
         body: Value,
-    ) -> impl std::future::Future<Output = (Result<Value, TransportError>, ActionDigestOutcome)> + Send;
+    ) -> impl std::future::Future<Output = Result<Value, TransportError>> + Send;
     /// Whether [`RelayTransport::plexus`] can open its route under a scope.
     /// A bot write is only sent when this is true: plexus refuses a write
     /// without an assertion on an unscoped route.
@@ -427,7 +372,6 @@ pub struct RelayCall<'a> {
 }
 
 mod capabilities;
-pub use capabilities::ActionDigestOutcome;
 pub(crate) use capabilities::ACTION_DIGEST_UNSUPPORTED;
 mod pending_watch;
 mod read_path_template;
@@ -439,10 +383,9 @@ const PATH_STAMP: &str = "stamp";
 const PATH_UNSCOPED: &str = "unscoped";
 
 /// Run one relay operation. `log` receives exactly one line per call carrying
-/// the redeemed session, task id, nonce, action, repository, the action-digest
-/// send gate's real decision, the path the call took (`stamp` or `unscoped`,
-/// `-` when refused before one was chosen) and the outcome; the ticket and
-/// the scope never appear in it.
+/// the redeemed session, task id, nonce, action, repository, the path the
+/// call took (`stamp` or `unscoped`, `-` when refused before one was chosen)
+/// and the outcome; the ticket and the scope never appear in it.
 pub async fn relay<T: RelayTransport>(
     transport: &T,
     call: RelayCall<'_>,
@@ -484,10 +427,6 @@ async fn relay_inner<T: RelayTransport>(
     let params = call.params;
     let mut admitted = None;
     let mut path = "-";
-    // The action-digest send gate's real decision, for the relay log. Early
-    // refusals before any gate report `not_sent`; non-GitHub ops report
-    // `not_applicable`.
-    let mut digest_outcome = ActionDigestOutcome::omitted_not_sent();
     let reply = 'reply: {
         if !is_relay_operation(call.operation) {
             break 'reply RelayReply::refused(
@@ -640,22 +579,17 @@ async fn relay_inner<T: RelayTransport>(
         match call.operation {
             READ_REQUEST_OPERATION => {
                 let stamp = call.route_scopes.for_session(&redeemed.session_id);
-                let (reply, taken, outcome) =
-                    read_request(transport, &redeemed, stamp, params).await;
+                let (reply, taken) = read_request(transport, &redeemed, stamp, params).await;
                 path = taken;
-                digest_outcome = outcome;
                 reply
             }
             SESSION_CONTEXT_OPERATION => {
                 let stamp = command_session_scope(&redeemed, call.route_scopes);
-                digest_outcome = ActionDigestOutcome::omitted_not_applicable();
                 session_context(&redeemed, stamp)
             }
             BINDINGS_READ_OPERATION => {
                 path = PATH_UNSCOPED;
-                let (reply, outcome) = bindings_read(transport, &redeemed).await;
-                digest_outcome = outcome;
-                reply
+                bindings_read(transport, &redeemed).await
             }
             BOT_REQUEST_OPERATION => {
                 let captured_background = needs_captured_background(&redeemed, ticket);
@@ -698,7 +632,7 @@ async fn relay_inner<T: RelayTransport>(
                 }
                 #[cfg(any(test, all(unix, feature = "test-support")))]
                 let stamp = wire_fixture.clone().unwrap_or(stamp);
-                let (reply, taken, outcome) = bot_request(
+                let (reply, taken) = bot_request(
                     transport,
                     &redeemed,
                     stamp.as_ref(),
@@ -709,7 +643,6 @@ async fn relay_inner<T: RelayTransport>(
                 )
                 .await;
                 path = taken;
-                digest_outcome = outcome;
                 reply
             }
             _ => RelayReply::refused("operation_unknown", "admission", "unknown relay operation"),
@@ -737,12 +670,8 @@ async fn relay_inner<T: RelayTransport>(
                 .and_then(Value::as_str)
                 .unwrap_or(""),
         );
-        // The digest fragment uses the send gate's real decision, not a
-        // recomputed copy: `sent` carries the 12-hex prefix that was actually
-        // added to the wire body, `omitted` names why no digest was sent.
-        let digest_log = digest_outcome.log_field();
         log(&format!(
-            "gh_shim relay: op={operation} session={session} task={task} nonce_digest={nonce_digest} action={action} repository={repository} {digest_log} path={path} outcome={}",
+            "gh_shim relay: op={operation} session={session} task={task} nonce_digest={nonce_digest} action={action} repository={repository} path={path} outcome={}",
             outcome.escape_debug(),
         ));
     } else {
@@ -893,7 +822,7 @@ pub(crate) async fn read_request<T: RelayTransport>(
     redeemed: &crate::gh_shim_ticket::Redeemed,
     stamp: Option<&ScopeStamp>,
     params: &Value,
-) -> (RelayReply, &'static str, ActionDigestOutcome) {
+) -> (RelayReply, &'static str) {
     let request = params.get("request").cloned().unwrap_or(Value::Null);
     let parsed = serde_json::from_value::<crate::gh_shim::read_contract::Request>(request.clone());
     let parsed = match parsed
@@ -907,7 +836,6 @@ pub(crate) async fn read_request<T: RelayTransport>(
             return (
                 RelayReply::refused("request_malformed", "request", message),
                 "-",
-                ActionDigestOutcome::omitted_not_sent(),
             );
         }
     };
@@ -922,7 +850,7 @@ pub async fn read_validated_request<T: RelayTransport>(
     redeemed: &crate::gh_shim_ticket::Redeemed,
     stamp: Option<&ScopeStamp>,
     parsed: &crate::gh_shim::read_contract::Request,
-) -> (RelayReply, &'static str, ActionDigestOutcome) {
+) -> (RelayReply, &'static str) {
     if !crate::gh_shim::vocabulary::available() {
         return (
             transport_refusal(
@@ -930,14 +858,12 @@ pub async fn read_validated_request<T: RelayTransport>(
                 TransportError::UnavailableNoRetry("invalid GitHub vocabulary".into()),
             ),
             "-",
-            ActionDigestOutcome::omitted_not_sent(),
         );
     }
     if let Err(message) = parsed.validate() {
         return (
             RelayReply::refused("request_malformed", "request", message),
             "-",
-            ActionDigestOutcome::omitted_not_sent(),
         );
     }
     let Some(stamp) = stamp.filter(|stamp| worker_scope(stamp) && transport.opens_scoped_routes())
@@ -949,7 +875,6 @@ pub async fn read_validated_request<T: RelayTransport>(
                 "governed reads require the ticket's authenticated worker scope",
             ),
             "-",
-            ActionDigestOutcome::omitted_not_sent(),
         );
     };
     let bound = match transport.read_repository(redeemed) {
@@ -958,7 +883,6 @@ pub async fn read_validated_request<T: RelayTransport>(
             return (
                 RelayReply::refused("repository_not_visible", "binding", message),
                 "-",
-                ActionDigestOutcome::omitted_not_sent(),
             )
         }
     };
@@ -970,7 +894,6 @@ pub async fn read_validated_request<T: RelayTransport>(
                 "worker reads are limited to the ticket session's bound checkout repository",
             ),
             "-",
-            ActionDigestOutcome::omitted_not_sent(),
         );
     }
     // The selector reopens the redeemed session's scope at the same epoch.
@@ -990,19 +913,19 @@ pub async fn read_validated_request<T: RelayTransport>(
             ))
         );
     }
-    let (result, digest_outcome) = transport
+    let reply = match transport
         .plexus(
             &redeemed.project_root,
             &redeemed.session_id,
             Some(&selector),
             body,
         )
-        .await;
-    let reply = match result {
+        .await
+    {
         Ok(reply) => RelayReply::relayed(reply),
         Err(error) => transport_refusal("plexus", error),
     };
-    (reply, PATH_STAMP, digest_outcome)
+    (reply, PATH_STAMP)
 }
 
 pub(crate) fn read_call(parsed: &crate::gh_shim::read_contract::Request, bulk: bool) -> Value {
@@ -1041,19 +964,14 @@ fn read_bulk_call(mut arguments: Value) -> Value {
 async fn bindings_read<T: RelayTransport>(
     transport: &T,
     redeemed: &crate::gh_shim_ticket::Redeemed,
-) -> (RelayReply, ActionDigestOutcome) {
-    // Bindings reads never carry an action digest: they are not GitHub calls.
-    let not_applicable = ActionDigestOutcome::omitted_not_applicable();
+) -> RelayReply {
     let agent = match redeemed.launch.as_ref().map(|launch| launch.agent()) {
         Some(Ok(agent)) => agent,
         _ => {
-            return (
-                RelayReply::task_refused(crate::gh_shim_speech::Refusal::new(
-                    crate::gh_shim_speech::Code::AuthorityUnavailable,
-                    "start_delegation_missing",
-                )),
-                not_applicable,
-            )
+            return RelayReply::task_refused(crate::gh_shim_speech::Refusal::new(
+                crate::gh_shim_speech::Code::AuthorityUnavailable,
+                "start_delegation_missing",
+            ))
         }
     };
     let body = agent_bindings_call(agent);
@@ -1068,25 +986,20 @@ async fn bindings_read<T: RelayTransport>(
         )
     };
     let result = tokio::time::timeout_at(deadline, async {
-        let (first_result, _) = attempt().await;
-        if let Err(error) = &first_result {
+        let first = attempt().await;
+        if let Err(error) = &first {
             if retry.wait(error.unreachable_before_send()).await {
-                let (second_result, _) = attempt().await;
-                return second_result;
+                return attempt().await;
             }
         }
-        first_result
+        first
     })
     .await
     .unwrap_or_else(|_| Err(TransportError::Unavailable("binding read timed out".into())));
-    let reply = match result {
+    match result {
         Ok(reply) => RelayReply::relayed(reply),
         Err(error) => transport_refusal("plexus", error),
-    };
-    // The transport's digest decision for a bindings read is irrelevant: the
-    // op never carries a digest. Report `not_applicable` so the relay log
-    // does not claim a GitHub digest decision was made.
-    (reply, not_applicable)
+    }
 }
 
 fn worker_write_refused(
@@ -1116,8 +1029,7 @@ fn worker_write_refused(
     })
 }
 
-/// Relay one bot write, returning plexus's reply, the path it took and the
-/// action-digest send gate's real decision for the relay log.
+/// Relay one bot write, returning plexus's reply and the path it took.
 async fn bot_request<T: RelayTransport>(
     transport: &T,
     redeemed: &crate::gh_shim_ticket::Redeemed,
@@ -1125,7 +1037,7 @@ async fn bot_request<T: RelayTransport>(
     params: &Value,
     routes: &RouteScopes,
     #[cfg(any(test, all(unix, feature = "test-support")))] wire_contract: bool,
-) -> (RelayReply, &'static str, ActionDigestOutcome) {
+) -> (RelayReply, &'static str) {
     if !crate::gh_shim::vocabulary::available() {
         return (
             transport_refusal(
@@ -1133,7 +1045,6 @@ async fn bot_request<T: RelayTransport>(
                 TransportError::UnavailableNoRetry("invalid GitHub vocabulary".into()),
             ),
             "-",
-            ActionDigestOutcome::omitted_not_sent(),
         );
     }
     if worker_write_refused(redeemed, stamp) {
@@ -1144,7 +1055,6 @@ async fn bot_request<T: RelayTransport>(
                 crate::gh_shim_speech::WORKER_WRITE_REFUSED,
             ),
             "-",
-            ActionDigestOutcome::omitted_not_sent(),
         );
     }
     let Some(nonce) = params
@@ -1155,14 +1065,12 @@ async fn bot_request<T: RelayTransport>(
         return (
             RelayReply::refused("request_malformed", "request", "request_nonce is required"),
             "-",
-            ActionDigestOutcome::omitted_not_sent(),
         );
     };
     let Some(request) = params.get("request").filter(|request| request.is_object()) else {
         return (
             RelayReply::refused("request_malformed", "request", "request must be an object"),
             "-",
-            ActionDigestOutcome::omitted_not_sent(),
         );
     };
     // The agent is the one the shim's signed manifest binds to the target
@@ -1182,7 +1090,6 @@ async fn bot_request<T: RelayTransport>(
                 "request.metadata.agent_id is required",
             ),
             "-",
-            ActionDigestOutcome::omitted_not_sent(),
         );
     };
 
@@ -1208,7 +1115,7 @@ async fn bot_request<T: RelayTransport>(
             .or_else(|| request.get("verb"))
             .cloned()
             .unwrap_or(Value::Null);
-        return (refusal, "-", ActionDigestOutcome::omitted_not_sent());
+        return (refusal, "-");
     };
 
     // Plexus takes the agent from the stamp, so a request naming another
@@ -1224,7 +1131,6 @@ async fn bot_request<T: RelayTransport>(
                 ),
             ),
             PATH_STAMP,
-            ActionDigestOutcome::omitted_not_sent(),
         );
     }
     // Protocol fixtures deliberately omit authority capture. Production writes
@@ -1250,10 +1156,10 @@ async fn bot_request<T: RelayTransport>(
         } else {
             crate::gh_shim_speech::ScopeRole::Authority
         };
-        let (result, digest_outcome) = transport
+        let reply = match transport
             .plexus(&redeemed.project_root, session, Some(&selector), body)
-            .await;
-        let reply = match result {
+            .await
+        {
             Ok(reply) => {
                 if let (Some(service), Some(generation)) = (&routes.speech, &response_generation) {
                     let facade = facade_reply(&reply);
@@ -1290,14 +1196,13 @@ async fn bot_request<T: RelayTransport>(
                 transport_refusal("plexus", error)
             }
         };
-        return (reply, PATH_STAMP, digest_outcome);
+        return (reply, PATH_STAMP);
     }
-    let (result, digest_outcome) = post_captured(redeemed, params, routes, nonce, request).await;
-    let reply = match result {
+    let reply = match post_captured(redeemed, params, routes, nonce, request).await {
         Ok(reply) => reply,
         Err(error) => RelayReply::task_refused(error),
     };
-    (reply, PATH_STAMP, digest_outcome)
+    (reply, PATH_STAMP)
 }
 
 async fn post_captured(
@@ -1306,11 +1211,7 @@ async fn post_captured(
     routes: &RouteScopes,
     nonce: &str,
     request: &Value,
-) -> (
-    Result<RelayReply, crate::gh_shim_speech::Refusal>,
-    ActionDigestOutcome,
-) {
-    let mut digest_outcome = ActionDigestOutcome::omitted_not_sent();
+) -> Result<RelayReply, crate::gh_shim_speech::Refusal> {
     let ended = async {
         let (Some(service), Some(launch)) = (&routes.speech, &redeemed.launch) else {
             return std::future::pending().await;
@@ -1336,8 +1237,8 @@ async fn post_captured(
     };
     tokio::select! {
         biased;
-        result = post_captured_inner(redeemed, params, routes, nonce, request, &mut digest_outcome) => (result, digest_outcome),
-        result = ended => (result, ActionDigestOutcome::omitted_not_sent()),
+        result = post_captured_inner(redeemed, params, routes, nonce, request) => result,
+        result = ended => result,
     }
 }
 
@@ -1347,7 +1248,6 @@ async fn post_captured_inner(
     routes: &RouteScopes,
     nonce: &str,
     request: &Value,
-    digest_outcome: &mut ActionDigestOutcome,
 ) -> Result<RelayReply, crate::gh_shim_speech::Refusal> {
     use crate::gh_shim_speech::partner;
     use crate::gh_shim_speech::{Code, Refusal, ScopeRole};
@@ -1519,10 +1419,8 @@ async fn post_captured_inner(
         ScopeRole::Authority
     };
     let reserve_generation = service.generation();
-    // Use the real send-gate decision for the relay log: `run_with_outcome`
-    // returns the last reserve attempt's digest outcome alongside its result.
-    let (reserve_result, reserve_outcome) = retry
-        .run_with_outcome(|| {
+    let slot = match retry
+        .run(|| {
             service.reserve(
                 &redeemed.project_root,
                 &redeemed.session_id,
@@ -1531,11 +1429,8 @@ async fn post_captured_inner(
                 probe_deadline,
             )
         })
-        .await;
-    // Record the gate decision even when the reserve fails or later steps do:
-    // the wire body already carried (or omitted) the digest.
-    *digest_outcome = reserve_outcome;
-    let slot = match reserve_result {
+        .await
+    {
         Ok(slot) => slot,
         Err(mut error) => {
             if error.code == Code::ScopeEnded && error.reason == "ended" {
@@ -1784,7 +1679,6 @@ impl GhRelay {
         self.transport
             .plexus(project, session, None, agent_bindings_call(agent))
             .await
-            .0
     }
 }
 
@@ -1984,34 +1878,20 @@ async fn route_request(
     mut options: subc_client_rs::CallOptions,
     reply_timeout: Duration,
     body: &Value,
-) -> (Result<Value, CallFailure>, Option<ActionDigestOutcome>) {
+) -> Result<Value, CallFailure> {
     let body = body.clone();
-    let key = match route_lease_key(consumer, &target, &identity, scope) {
-        Ok(key) => key,
-        Err(error) => {
-            return (
-                Err(CallFailure {
-                    error: TransportError::UnavailableNoRetry(error.to_string()),
-                    reconnect: false,
-                }),
-                None,
-            );
-        }
-    };
-    let permit = match RELAY_OPERATIONS.clone().try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => {
-            return (
-                Err(CallFailure {
-                    error: TransportError::UnavailableNoRetry(
-                        "the relay operation budget is busy".into(),
-                    ),
-                    reconnect: false,
-                }),
-                None,
-            );
-        }
-    };
+    let key =
+        route_lease_key(consumer, &target, &identity, scope).map_err(|error| CallFailure {
+            error: TransportError::UnavailableNoRetry(error.to_string()),
+            reconnect: false,
+        })?;
+    let permit = RELAY_OPERATIONS
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| CallFailure {
+            error: TransportError::UnavailableNoRetry("the relay operation budget is busy".into()),
+            reconnect: false,
+        })?;
     let consumer = Arc::clone(consumer);
     let leases = Arc::clone(leases);
     let write_capabilities = Arc::clone(write_capabilities);
@@ -2035,14 +1915,11 @@ async fn route_request(
         }
         let mut opened = Vec::new();
         let was_canceled = *canceled.borrow();
-        let outcome: (Result<Value, CallFailure>, Option<ActionDigestOutcome>) = if was_canceled {
-            (
-                Err(CallFailure {
-                    error: TransportError::Unavailable("relay requester canceled".into()),
-                    reconnect: false,
-                }),
-                None,
-            )
+        let outcome = if was_canceled {
+            Err(CallFailure {
+                error: TransportError::Unavailable("relay requester canceled".into()),
+                reconnect: false,
+            })
         } else {
             // SDK-owned open/retry deadlines bound this phase. Do not drop an
             // opening future on the broker's shorter deadline: finish the open,
@@ -2075,16 +1952,10 @@ async fn route_request(
         }
         outcome
     });
-    match operation.await {
-        Ok((result, read_outcome)) => (result, read_outcome),
-        Err(error) => (
-            Err(CallFailure {
-                error: TransportError::Unavailable(format!("relay operation failed: {error}")),
-                reconnect: false,
-            }),
-            None,
-        ),
-    }
+    operation.await.map_err(|error| CallFailure {
+        error: TransportError::Unavailable(format!("relay operation failed: {error}")),
+        reconnect: false,
+    })?
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2101,10 +1972,8 @@ async fn open_and_send(
     mut body: Value,
     opened_handles: &mut Vec<subc_client_rs::RouteHandle>,
     canceled: &mut tokio::sync::watch::Receiver<bool>,
-) -> (Result<Value, CallFailure>, Option<ActionDigestOutcome>) {
+) -> Result<Value, CallFailure> {
     use subc_client_rs::{CallError, CallOptions};
-    // Map a route-open failure to a CallFailure without a read outcome:
-    // the read send gate never ran.
     let opened = match scope {
         Some(scope) => {
             consumer
@@ -2117,62 +1986,47 @@ async fn open_and_send(
         Ok(route) => route,
         Err(error) => {
             if let Some(refusal) = scope.and_then(|selector| scope_open_refusal(&error, selector)) {
-                return (
-                    Err(CallFailure {
-                        error: refusal,
-                        reconnect: false,
-                    }),
-                    None,
-                );
+                return Err(CallFailure {
+                    error: refusal,
+                    reconnect: false,
+                });
             }
             if let Some(body) = error.route_open_refusal() {
-                return (
-                    Err(CallFailure {
-                        error: if plexus_unreachable_code(&body.code) {
-                            TransportError::Unavailable(error.to_string())
-                        } else {
-                            TransportError::UnavailableNoRetry(error.to_string())
-                        },
-                        reconnect: false,
-                    }),
-                    None,
-                );
+                return Err(CallFailure {
+                    error: if plexus_unreachable_code(&body.code) {
+                        TransportError::Unavailable(error.to_string())
+                    } else {
+                        TransportError::UnavailableNoRetry(error.to_string())
+                    },
+                    reconnect: false,
+                });
             }
-            return (
-                Err(match error {
-                    CallError::Module(body) => CallFailure {
-                        error: TransportError::Refused {
-                            code: body.code,
-                            message: body.message,
-                        },
-                        reconnect: false,
+            return Err(match error {
+                CallError::Module(body) => CallFailure {
+                    error: TransportError::Refused {
+                        code: body.code,
+                        message: body.message,
                     },
-                    // A broken connection is reopened on the next relay.
-                    error => CallFailure {
-                        error: TransportError::Unavailable(error.to_string()),
-                        reconnect: true,
-                    },
-                }),
-                None,
-            );
+                    reconnect: false,
+                },
+                // A broken connection is reopened on the next relay.
+                error => CallFailure {
+                    error: TransportError::Unavailable(error.to_string()),
+                    reconnect: true,
+                },
+            });
         }
     };
     opened_handles.push(route.clone());
     leases.opened(key, route).await;
     if *canceled.borrow() {
-        return (
-            Err(CallFailure {
-                error: TransportError::Unavailable("relay requester canceled".into()),
-                reconnect: false,
-            }),
-            None,
-        );
+        return Err(CallFailure {
+            error: TransportError::Unavailable("relay requester canceled".into()),
+            reconnect: false,
+        });
     }
-    let mut digest_arguments: Option<&str> = None;
+    let mut digest_arguments = None;
     let mut discovery_generation = None;
-    // The read send gate's real decision, for the relay log. `None` means
-    // this body is not a `github_read` and the write gate's decision applies.
-    let mut read_outcome: Option<ActionDigestOutcome> = None;
     if body["name"] == "github_read" {
         discovery_generation = write_capabilities.generation(consumer);
         // Probe this exact scoped route, not a process-wide catalog cache:
@@ -2183,60 +2037,47 @@ async fn open_and_send(
         // takes the facade's `{name, arguments}` form, like a tool call.
         let reply = tokio::select! {
             biased;
-            _ = canceled.changed() => return (Err(CallFailure { error:TransportError::Unavailable("relay requester canceled".into()), reconnect:false }), None),
+            _ = canceled.changed() => return Err(CallFailure { error:TransportError::Unavailable("relay requester canceled".into()), reconnect:false }),
             reply = consumer.request(&route, capabilities::DESCRIBE.to_vec(), CallOptions { timeout:RELAY_CALL_TIMEOUT, ..CallOptions::default() }) => reply,
         };
         match capabilities::description(reply) {
             Ok(description) => {
-                if capabilities::advertises(&description, capabilities::ACTION_DIGEST_CAPABILITY) {
-                    let outcome =
-                        capabilities::WriteCapabilities::prepare_read(&mut body, &description);
-                    if matches!(&outcome, ActionDigestOutcome::Omitted { reason } if *reason == capabilities::REASON_UNSUPPORTED_ACTION)
-                    {
-                        return (
-                            Ok(json!({"error": {
-                                "code": ACTION_DIGEST_UNSUPPORTED,
-                                "transmission": "not_sent"
-                            }})),
-                            Some(outcome),
-                        );
-                    }
-                    if matches!(outcome, ActionDigestOutcome::Sent { .. }) {
+                // Run the read send gate where it decides: it inserts the
+                // digest and logs the decision with the action and repository
+                // that match the relay line for this read.
+                let outcome =
+                    capabilities::WriteCapabilities::prepare_read(&mut body, &description);
+                match &outcome {
+                    capabilities::ActionDigestOutcome::Sent { .. } => {
                         digest_arguments = Some("arguments");
                     }
-                    read_outcome = Some(outcome);
-                } else {
-                    read_outcome = Some(ActionDigestOutcome::omitted_capability_absent());
+                    capabilities::ActionDigestOutcome::Omitted { reason }
+                        if *reason == capabilities::REASON_UNSUPPORTED_ACTION =>
+                    {
+                        return Ok(json!({"error": {
+                            "code": ACTION_DIGEST_UNSUPPORTED,
+                            "transmission": "not_sent"
+                        }}));
+                    }
+                    _ => {}
                 }
-                let digest_log = read_outcome
-                    .as_ref()
-                    .map(|outcome| outcome.log_field())
-                    .unwrap_or_else(|| "action_digest=omitted reason=not_sent".to_string());
                 if capabilities::advertises_read_bulk(&description) {
                     // Plexus's own audit can't tell this op from the tool call, so
                     // AFT's log is where a reader learns which path a read took.
-                    crate::slog_info!("gh_shim relay: plexus advertises github.read.bulk; sending the read through it {digest_log}");
+                    crate::slog_info!("gh_shim relay: plexus advertises github.read.bulk; sending the read through it");
                     body = read_bulk_call(body["arguments"].take());
                     digest_arguments = digest_arguments.map(|_| "params");
                 } else {
-                    crate::slog_info!("gh_shim relay: plexus doesn't advertise github.read.bulk; sending github_read as a tool call {digest_log}");
+                    crate::slog_info!("gh_shim relay: plexus doesn't advertise github.read.bulk; sending github_read as a tool call");
                 }
             }
-            Err(reason) => {
-                let outcome = ActionDigestOutcome::omitted_capability_absent();
-                crate::slog_warn!(
-                    "gh_shim relay: plexus role.describe failed ({reason}); using the legacy request {}",
-                    outcome.log_field()
-                );
-                read_outcome = Some(outcome);
-            }
+            Err(reason) => crate::slog_warn!(
+                "gh_shim relay: plexus role.describe failed ({reason}); using the legacy request"
+            ),
         }
     }
     let deadline = tokio::time::Instant::now() + reply_timeout;
-    let reply = match send_on_route(consumer, &route, &body, reply_timeout, canceled).await {
-        Ok(reply) => reply,
-        Err(failure) => return (Err(failure), read_outcome),
-    };
+    let reply = send_on_route(consumer, &route, &body, reply_timeout, canceled).await?;
     if let Some(key) = digest_arguments.filter(|_| capabilities::rejected_read_digest(&reply)) {
         if let Some(generation) = discovery_generation {
             write_capabilities.refresh(consumer.clone(), generation);
@@ -2246,17 +2087,11 @@ async fn open_and_send(
         if let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) {
             if let Some(object) = body[key].as_object_mut() {
                 object.remove("action_digest");
-                let fallback = ActionDigestOutcome::Omitted {
-                    reason: capabilities::REASON_PROVIDER_REJECTED,
-                };
-                return match send_on_route(consumer, &route, &body, remaining, canceled).await {
-                    Ok(retry_reply) => (Ok::<Value, CallFailure>(retry_reply), Some(fallback)),
-                    Err(failure) => (Err(failure), Some(fallback)),
-                };
+                return send_on_route(consumer, &route, &body, remaining, canceled).await;
             }
         }
     }
-    (Ok::<Value, CallFailure>(reply), read_outcome)
+    Ok(reply)
 }
 
 async fn send_on_route(
@@ -2391,15 +2226,9 @@ impl SubcRelayTransport {
         session: &str,
         scope: Option<&ScopeSelector>,
         mut body: Value,
-    ) -> (Result<Value, TransportError>, ActionDigestOutcome) {
-        let consumer = match self.consumer().await {
-            Ok(consumer) => consumer,
-            Err(error) => return (Err(error), ActionDigestOutcome::omitted_not_sent()),
-        };
-        // The write send gate's real decision, before the route is opened.
-        // Reads ignore this and use the read gate inside `open_and_send`.
-        let write_outcome = self.write_capabilities.prepare_write(&consumer, &mut body);
-        let is_read = body["name"] == "github_read";
+    ) -> Result<Value, TransportError> {
+        let consumer = self.consumer().await?;
+        self.write_capabilities.prepare_write(&consumer, &mut body);
         let identity = subc_protocol::BindIdentity::new("aft-gh-relay", session.to_string());
         let mut options = subc_client_rs::CallOptions {
             ..subc_client_rs::CallOptions::default()
@@ -2415,7 +2244,7 @@ impl SubcRelayTransport {
                 .route_retry_deadline
                 .min(PRE_SEND_ROUTE_RETRY_TIMEOUT);
         }
-        let (result, read_outcome) = route_request(
+        match route_request(
             &consumer,
             &self.leases,
             &self.write_capabilities,
@@ -2430,17 +2259,8 @@ impl SubcRelayTransport {
             },
             &body,
         )
-        .await;
-        // Prefer the read gate's real decision for reads; it ran on the same
-        // route that carried the read. When the read gate never ran (route
-        // open failed before describe), report `not_sent` rather than the
-        // write gate's unrelated `no_vocabulary_action`.
-        let outcome = if is_read {
-            read_outcome.unwrap_or_else(ActionDigestOutcome::omitted_not_sent)
-        } else {
-            write_outcome
-        };
-        match result {
+        .await
+        {
             Ok(reply) => {
                 if is_binding_read {
                     if let (Some(root), Some(agent)) = (
@@ -2454,13 +2274,13 @@ impl SubcRelayTransport {
                         }
                     }
                 }
-                (Ok(reply), outcome)
+                Ok(reply)
             }
             Err(failure) => {
                 if failure.reconnect {
                     self.clear_failed_consumer(&consumer).await;
                 }
-                (Err(failure.error), outcome)
+                Err(failure.error)
             }
         }
     }
@@ -2483,7 +2303,7 @@ impl RelayTransport for SubcRelayTransport {
         session: &str,
         scope: Option<&ScopeSelector>,
         body: Value,
-    ) -> (Result<Value, TransportError>, ActionDigestOutcome) {
+    ) -> Result<Value, TransportError> {
         self.call(
             subc_protocol::RouteTarget::ToolProvider {
                 module_id: PLEXUS_MODULE_ID.to_string(),
@@ -2543,10 +2363,8 @@ impl GhRelay {
         scope: &ScopeStamp,
         body: Value,
         deadline: tokio::time::Instant,
-    ) -> (
-        Result<crate::gh_shim_speech::partner::ReservedBotRequest, crate::gh_shim_speech::Refusal>,
-        ActionDigestOutcome,
-    ) {
+    ) -> Result<crate::gh_shim_speech::partner::ReservedBotRequest, crate::gh_shim_speech::Refusal>
+    {
         self.transport
             .reserve_scoped(project, session, scope, body, deadline)
             .await

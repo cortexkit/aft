@@ -81,69 +81,42 @@ impl SubcRelayTransport {
         scope: &ScopeStamp,
         mut body: Value,
         deadline: tokio::time::Instant,
-    ) -> (Result<ReservedBotRequest, Refusal>, ActionDigestOutcome) {
-        let consumer = match tokio::time::timeout_at(deadline, self.consumer()).await {
-            Ok(Ok(consumer)) => consumer,
-            Ok(Err(error)) => {
-                let refusal = if error.unreachable_before_send() {
+    ) -> Result<ReservedBotRequest, Refusal> {
+        let consumer = tokio::time::timeout_at(deadline, self.consumer())
+            .await
+            .map_err(|_| unavailable("reservation_timeout"))?
+            .map_err(|error| {
+                if error.unreachable_before_send() {
                     unreachable("relay_unavailable")
                 } else {
                     unavailable("relay_unavailable")
-                };
-                return (Err(refusal), ActionDigestOutcome::omitted_not_sent());
-            }
-            Err(_) => {
-                return (
-                    Err(unavailable("reservation_timeout")),
-                    ActionDigestOutcome::omitted_not_sent(),
-                );
-            }
-        };
+                }
+            })?;
         // Only the wire body changes; BotRequest's receipt data stays intact.
-        // The returned outcome is the real send-gate decision for the relay log.
-        let digest_outcome = self.write_capabilities.prepare_write(&consumer, &mut body);
-        let bytes = match serde_json::to_vec(&body) {
-            Ok(bytes) => bytes,
-            Err(_) => {
-                return (
-                    Err(Refusal::new(Code::PolicyDenied, "payload_denied")),
-                    digest_outcome,
-                );
-            }
-        };
-        let body = match RequestBody::new(bytes) {
-            Ok(body) => body,
-            Err(_) => {
-                return (
-                    Err(Refusal::new(Code::PolicyDenied, "payload_denied")),
-                    digest_outcome,
-                );
-            }
-        };
+        self.write_capabilities.prepare_write(&consumer, &mut body);
+        let bytes = serde_json::to_vec(&body)
+            .map_err(|_| Refusal::new(Code::PolicyDenied, "payload_denied"))?;
+        let body = RequestBody::new(bytes)
+            .map_err(|_| Refusal::new(Code::PolicyDenied, "payload_denied"))?;
         let target = subc_protocol::RouteTarget::ToolProvider {
             module_id: PLEXUS_MODULE_ID.into(),
         };
         let identity = subc_protocol::BindIdentity::new("aft-gh-relay", session.to_string());
         let selector = scope_selector(scope);
-        let key = match route_lease_key(&consumer, &target, &identity, Some(&selector)) {
-            Ok(key) => key,
-            Err(_) => {
-                return (
-                    Err(crate::gh_shim_speech::snapshot_invalid(
-                        "gh_shim_relay::reserve_scoped",
-                        "route_lease_key_encoding",
-                        json!({"session_id": session, "scope_epoch": scope.scope_epoch}),
-                    )),
-                    digest_outcome,
-                );
-            }
-        };
-        let operation = match RELAY_OPERATIONS.clone().try_acquire_owned() {
-            Ok(operation) => operation,
-            Err(_) => return (Err(unavailable("dispatch_queue_full")), digest_outcome),
-        };
+        let key =
+            route_lease_key(&consumer, &target, &identity, Some(&selector)).map_err(|_| {
+                crate::gh_shim_speech::snapshot_invalid(
+                    "gh_shim_relay::reserve_scoped",
+                    "route_lease_key_encoding",
+                    json!({"session_id": session, "scope_epoch": scope.scope_epoch}),
+                )
+            })?;
+        let operation = RELAY_OPERATIONS
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| unavailable("dispatch_queue_full"))?;
         if tokio::time::Instant::now() >= deadline {
-            return (Err(unavailable("reservation_timeout")), digest_outcome);
+            return Err(unavailable("reservation_timeout"));
         }
         let route_open_deadline = self.route_open_deadline;
         let reply_timeout = self.write_reply_timeout;
@@ -285,14 +258,9 @@ impl SubcRelayTransport {
         });
         // Bound the caller, not the owner of a possibly successful route open.
         // That owner must finish registration and cleanup even after timeout.
-        // The digest outcome is the real gate decision even when the reserve fails.
-        let digest_for_return = digest_outcome.clone();
-        let result = match tokio::time::timeout_at(deadline, receiver).await {
-            Ok(Ok(Ok(reserved))) => Ok(reserved),
-            Ok(Ok(Err(refusal))) => Err(refusal),
-            Ok(Err(_)) => Err(unavailable("relay_unavailable")),
-            Err(_) => Err(unavailable("reservation_timeout")),
-        };
-        (result, digest_for_return)
+        tokio::time::timeout_at(deadline, receiver)
+            .await
+            .map_err(|_| unavailable("reservation_timeout"))?
+            .map_err(|_| unavailable("relay_unavailable"))?
     }
 }
