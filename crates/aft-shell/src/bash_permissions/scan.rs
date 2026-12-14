@@ -394,6 +394,7 @@ fn scan_with_cdpath(
                     names,
                     launch_names,
                     cdpath,
+                    true,
                 )
             },
             || vec![parse_failed_ask(true)],
@@ -427,6 +428,7 @@ fn scan_at_depth(
     names: ExecutableNames,
     launch_names: Option<&HashSet<String>>,
     cdpath: bool,
+    trust_directory_vars: bool,
 ) -> Vec<PermissionAsk> {
     if depth > super::indirect::MAX_DEPTH {
         return vec![parse_failed_ask(true)];
@@ -473,6 +475,7 @@ fn scan_at_depth(
                 syntax,
                 input_tail,
                 depth,
+                trust_directory_vars,
             );
         }
         return vec![ask];
@@ -491,6 +494,7 @@ fn scan_at_depth(
     // outside-project policy or a command deny rule can still check.
     let mut unreadable = false;
     let mut unreadable_targets = Vec::new();
+    let nested_directory_vars = std::cell::OnceCell::new();
     let mut copy_budget_exhausted = false;
     // An outside working folder is a read only when every command in the
     // line just reads; see `working_directory::operation`.
@@ -1310,6 +1314,13 @@ fn scan_at_depth(
                     // A launcher can change the environment or source startup files.
                     None,
                     cdpath,
+                    *nested_directory_vars.get_or_init(|| {
+                        trust_directory_vars
+                            && unreadable_paths::directory_vars_unchanged(
+                                super::heredoc::preorder(root),
+                                source,
+                            )
+                    }),
                 )
             });
             for ask in nested {

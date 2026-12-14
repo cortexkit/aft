@@ -10,7 +10,7 @@ use super::{
     basename, cd_operands, cd_words, collect_redirect_targets_with, external_target, file_operands,
     literal_path_target, node_text, permission_tree, program_name, redirect_operation,
     same_external_target, CdWord, ExecutableNames, Part, PathArgTarget, ReadExemption,
-    RedirectTarget, FILE_COMMANDS, LINK_MAKERS,
+    RedirectTarget, CWD_COMMANDS, FILE_COMMANDS, LINK_MAKERS,
 };
 use crate::access_policy::{AccessGrant, AccessOperation};
 use crate::bash_parse::decode_literal_word;
@@ -34,6 +34,7 @@ impl Recovery<'_> {
         syntax: ShellSyntax,
         input_tail: bool,
         depth: usize,
+        trust_directory_vars: bool,
     ) -> Vec<AccessGrant> {
         let nodes = heredoc::preorder(root);
         if nodes
@@ -44,6 +45,8 @@ impl Recovery<'_> {
         {
             return Vec::new();
         }
+        let trust_directory_vars =
+            trust_directory_vars && directory_vars_unchanged(nodes.iter().copied(), source);
         // A translation can change the argv of its command or where its
         // redirect points, not the words in an independent statement.
         let locale_quotes: Vec<_> = nodes
@@ -169,7 +172,9 @@ impl Recovery<'_> {
                     }
                 }
             }
-            for folder in folder_options::write_folders_for_refusal(&program, &words) {
+            for folder in
+                folder_options::write_folders_for_refusal(&program, &words, trust_directory_vars)
+            {
                 use folder_options::FolderWord::*;
                 let mut write = |target| report(target, AccessOperation::Write, None);
                 match folder {
@@ -218,7 +223,9 @@ impl Recovery<'_> {
                             None,
                         );
                     }
-                    for target in self.delegated_targets(script, syntax, depth + 1) {
+                    for target in
+                        self.delegated_targets(script, syntax, depth + 1, trust_directory_vars)
+                    {
                         report(PathArgTarget::Path(target.path), target.operation, None);
                     }
                 }
@@ -253,6 +260,7 @@ impl Recovery<'_> {
         script: &indirect::Script,
         syntax: ShellSyntax,
         depth: usize,
+        trust_directory_vars: bool,
     ) -> Vec<AccessGrant> {
         if depth > indirect::MAX_DEPTH {
             return Vec::new();
@@ -277,8 +285,87 @@ impl Recovery<'_> {
             syntax,
             script.input_tail,
             depth,
+            trust_directory_vars,
         )
     }
+}
+
+/// Use the whole tree: a loop or function can run a change written later
+/// before a command that relies on the starting HOME and PWD.
+pub(super) fn directory_vars_unchanged<'tree>(
+    nodes: impl IntoIterator<Item = Node<'tree>>,
+    source: &str,
+) -> bool {
+    !nodes.into_iter().any(|node| match node.kind() {
+        "variable_assignment" | "for_statement" => node
+            .child_by_field_name(if node.kind() == "for_statement" {
+                "variable"
+            } else {
+                "name"
+            })
+            .is_some_and(|name| directory_var(node_text(source, name))),
+        "declaration_command" | "unset_command" => {
+            let mut cursor = node.walk();
+            changes_directory_vars(source, node.named_children(&mut cursor))
+        }
+        "command" => command_changes_directory_vars(node, source),
+        _ => false,
+    })
+}
+
+fn command_changes_directory_vars(node: Node<'_>, source: &str) -> bool {
+    let Some(mut name) = node
+        .child_by_field_name("name")
+        .and_then(|name| decode_literal_word(node_text(source, name)))
+    else {
+        return false;
+    };
+    if CWD_COMMANDS.contains(&name.as_str()) {
+        return true;
+    }
+    if !(matches!(name.as_str(), "builtin" | "command") || declares_variables(&name)) {
+        return false;
+    }
+    let Some(args) = redirect_args::arguments(node, source) else {
+        return true;
+    };
+    let mut args = args.into_iter();
+    while matches!(name.as_str(), "builtin" | "command") {
+        let Some(next) = args.next() else {
+            return false;
+        };
+        let Some(next) = decode_literal_word(node_text(source, next)) else {
+            return true;
+        };
+        if next != "--" && !(name == "command" && next == "-p") {
+            name = next;
+        }
+    }
+    CWD_COMMANDS.contains(&name.as_str())
+        || declares_variables(&name) && changes_directory_vars(source, args)
+}
+
+fn declares_variables(name: &str) -> bool {
+    matches!(
+        name,
+        "export" | "declare" | "typeset" | "local" | "readonly" | "unset"
+    )
+}
+
+fn changes_directory_vars<'tree>(source: &str, args: impl Iterator<Item = Node<'tree>>) -> bool {
+    args.filter(|arg| arg.kind() != "variable_assignment")
+        .any(|arg| {
+            decode_literal_word(node_text(source, arg)).is_none_or(|value| {
+                let name = value
+                    .split_once('=')
+                    .map_or(value.as_str(), |(name, _)| name);
+                directory_var(name.strip_suffix('+').unwrap_or(name))
+            })
+        })
+}
+
+fn directory_var(name: &str) -> bool {
+    matches!(name, "HOME" | "PWD")
 }
 
 fn aliases_may_expand(

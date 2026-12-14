@@ -198,7 +198,10 @@ fn unreadable_rsync_receiver_is_unknown_after_shell_directory_changes() {
         r#"HOME=host:; rsync --temp-dir /usr/aft-tmp f "$HOME/dest/""#,
         r#"PWD=host:; rsync --temp-dir /usr/aft-tmp f "${PWD}/dest/""#,
         r#"export HOME=host:; rsync --temp-dir /usr/aft-tmp f "${HOME}/dest/""#,
+        r#"command export 'HOME=host:'; rsync --temp-dir /usr/aft-tmp f "$HOME/dest/""#,
         r#"cd "$dir"; rsync --temp-dir /usr/aft-tmp f "$PWD/dest/""#,
+        r#"builtin cd "$dir"; rsync --temp-dir /usr/aft-tmp f "$PWD/dest/""#,
+        r#"export HOME=host:; bash -c 'rsync --temp-dir /usr/aft-tmp f "$HOME/dest/"'"#,
     ];
     let unexpected: Vec<_> = cases
         .into_iter()
@@ -211,6 +214,32 @@ fn unreadable_rsync_receiver_is_unknown_after_shell_directory_changes() {
         unexpected.is_empty(),
         "unknown receiver targets: {unexpected:?}"
     );
+}
+
+#[test]
+fn unreadable_rsync_still_checks_local_receiver_and_other_literal_outputs_after_assignment() {
+    let project = tempfile::tempdir().unwrap();
+    for (command, path) in [
+        (
+            r#"HOME=host:; rsync --temp-dir /usr/aft-tmp f "/$dest/""#,
+            "/usr/aft-tmp",
+        ),
+        (
+            r#"HOME=host:; rsync --temp-dir /usr/aft-tmp f dest/"#,
+            "/usr/aft-tmp",
+        ),
+        (
+            r#"HOME=host:; rsync --log-file /usr/aft-log f "$HOME/dest/""#,
+            "/usr/aft-log",
+        ),
+    ] {
+        let targets = recovered(command, project.path());
+        assert!(
+            matches!(targets.as_slice(), [target] if target.path == Path::new(path)
+            && target.operation == AccessOperation::Write),
+            "{command}: {targets:?}"
+        );
+    }
 }
 
 #[test]
