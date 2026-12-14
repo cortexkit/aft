@@ -1,0 +1,127 @@
+{
+  "$schema": "https://example.invalid/aft.schema.json",
+  "memory": "lean",
+  "durability": {"macos_full_sync": false},
+  "storage": {"cache_dir": {"kind": "dir", "path": "/mock/cache"}},
+  "edit_mode": "hashline",
+  "format_on_edit": true,
+  "revision_reads": true,
+  "formatter_timeout_secs": 5,
+  "type_checker_timeout_secs": 5,
+  "validate_on_edit": "syntax",
+  "formatter": {"rust": "rustfmt"},
+  "checker": {"rust": "cargo"},
+  "configure_warnings_delivery": "toast",
+  "disabled_tools": ["aft_move"],
+  "restrict_to_project_root": true,
+  "file_access": {"outside_project": "ask"},
+  "indexes": {"trigram": true, "semantic": false, "callgraph": true},
+  "index": {"roots": [{"path": "/mock/project", "indexes": ["search"]}]},
+  "inspect": {
+    "enabled": true,
+    "diagnostics_timeout_ms": 1000,
+    "tier2_pass_timeout_ms": 1000,
+    "categories": {
+      "diagnostics": true, "todos": true, "dead_code": true, "unused_exports": true,
+      "duplicates": true, "cycles": true, "complexity": true
+    },
+    "duplicates": {"expected_mirrors": [{"source": "src/a.rs", "mirror": "src/b.rs"}]}
+  },
+  "idle": {"root_ttl_minutes": 30, "checkout_hours": 24},
+  "backup": {"enabled": true, "max_depth": 2, "max_file_size": 1024},
+  "github": {"read": true, "write": false, "shim": false},
+  "gh_shim": {"binary_path": "/mock/bin/aft"},
+  "git": {"co_author": "auto"},
+  "pi": {"tool_presentation": "top_level", "external_access_ask": true},
+  "sandbox": {
+    "profile": {"worker": "standard", "head": "credentials"},
+    "write_allow": ["/mock/write"], "read_deny": ["/mock/private"], "escape": "ask"
+  },
+  "approvals": {"card_check": "tap_and_check"},
+  "bash": {
+    "changed_files": "list", "enabled": true, "rewrite": true, "compress": true,
+    "project_filters": "trusted_only", "background": true, "host_fallback": false,
+    "subagent_background": true, "detach_on_user_message": false, "db_schema_hints": true,
+    "long_running_reminder_enabled": true, "long_running_reminder_interval_ms": 1000,
+    "foreground_wait_window_ms": 1000, "watch_sync_max_ms": 1000, "worker_wait_max_ms": 1000,
+    "linux_scope": true, "linux_scope_max_runtime_secs": 60, "memory_limit_mib": 1024,
+    "disclaim_privacy": false, "powershell_tool": false,
+    "env": {"EXAMPLE": "example"}, "runon_env": ["EXAMPLE"]
+  },
+  "shell": {
+    "env_provider": {"kind": "custom", "command": ["example"], "timeout_ms": 1000, "watch": [".env"]}
+  },
+  "experimental": {"lsp_ty": false},
+  "lsp": {
+    "idle_minutes": 10, "idle_shutdown": true, "max_servers": 4, "worker_rust_analyzers": 1,
+    "servers": {
+      "example": {
+        "extensions": ["example"], "binary": "example", "args": ["--stdio"],
+        "root_markers": ["example.toml"], "disabled": false,
+        "env": {"EXAMPLE": "example"}, "initialization_options": "{}"
+      }
+    },
+    "disabled": ["ty"], "python": "pyright", "diagnostics_on_edit": true,
+    "auto_install": false, "grace_days": 7, "versions": {"pyright": "1.1.400"}
+  },
+  "url_fetch_allow_private": false,
+  "semantic": {
+    "backend": "openai_compatible", "model": "mock-embed", "base_url": "https://example.invalid",
+    "api_key": "{vault:mock-embed}", "api_key_env": "EXAMPLE",
+    "timeout_ms": 1000, "query_timeout_ms": 1000, "query_instruction": "Example query",
+    "max_batch_size": 4, "max_input_tokens": 32, "max_files": 100
+  },
+  "search": {
+    "rerank": {
+      "backend": "remote", "model": "mock-reranker", "endpoint": "https://example.invalid/rerank",
+      "api_key": "{vault:mock-rerank}", "api_key_env": "EXAMPLE", "top_n": 20, "timeout_ms": 1000
+    }
+  },
+  "auto_update": false,
+  "bridge": {"request_timeout_ms": 1000},
+  "subc": {"connection_file": "/mock/subc-connection.json", "client_reaper": false},
+  "remote_exec": {"enabled": true, "default_demand": "linux"},
+  "dev": {"text_overrides": {"example": "/mock/example.txt"}},
+  "harnesses": {
+    "opencode": {
+      "edit_mode": "hashline", "format_on_edit": true, "revision_reads": true,
+      "formatter_timeout_secs": 5, "type_checker_timeout_secs": 5, "validate_on_edit": "syntax",
+      "formatter": {"rust": "rustfmt"}, "checker": {"rust": "cargo"},
+      "configure_warnings_delivery": "toast", "disabled_tools": ["aft_move"],
+      "restrict_to_project_root": false, "file_access": {"outside_project": "refuse"},
+      "inspect": {
+        "enabled": true, "diagnostics_timeout_ms": 1000, "tier2_pass_timeout_ms": 1000,
+        "categories": {
+          "diagnostics": true, "todos": true, "dead_code": true, "unused_exports": true,
+          "duplicates": true, "cycles": true, "complexity": true
+        },
+        "duplicates": {"expected_mirrors": [{"source": "src/a.rs", "mirror": "src/b.rs"}]}
+      },
+      "git": {"co_author": "auto"},
+      "pi": {"tool_presentation": "top_level", "external_access_ask": true},
+      "bash": {
+        "changed_files": "list", "enabled": true, "rewrite": true, "compress": true,
+        "background": true, "host_fallback": false, "subagent_background": true,
+        "detach_on_user_message": false, "db_schema_hints": true,
+        "foreground_wait_window_ms": 1000, "watch_sync_max_ms": 1000, "worker_wait_max_ms": 1000,
+        "linux_scope": true, "linux_scope_max_runtime_secs": 60,
+        "memory_limit_mib": 1024, "disclaim_privacy": false,
+        "env": {"EXAMPLE": "example"}, "runon_env": ["EXAMPLE"]
+      },
+      "shell": {
+        "env_provider": {"kind": "custom", "command": ["example"], "timeout_ms": 1000, "watch": [".env"]}
+      },
+      "url_fetch_allow_private": false,
+      "search": {
+        "rerank": {
+          "backend": "remote", "model": "mock-harness-reranker", "endpoint": "https://example.invalid/rerank",
+          "api_key": "{vault:mock-harness-rerank}", "api_key_env": "EXAMPLE", "top_n": 20, "timeout_ms": 1000
+        }
+      },
+      "github": {"read": true, "write": false},
+      "sandbox": {"write_allow": ["/mock/write"], "read_deny": ["/mock/private"]},
+      "lsp": {"diagnostics_on_edit": true},
+      "semantic": {"query_timeout_ms": 1000, "query_instruction": "Example query"}
+    }
+  }
+}
