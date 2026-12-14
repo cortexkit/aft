@@ -1,12 +1,15 @@
 //! The selected lines of a text read as they are in the file, for callers that
 //! consume the result as data (Pi's code-mode scripts) rather than show it to a
 //! model. The text has no line numbers or display clipping. Untagged text uses
-//! the read's byte budget; tagged text includes exactly the rows published for
-//! the tag. Both reuse the read's continuation notices.
+//! the read's byte budget; tagged text includes a contiguous, size-bounded
+//! prefix of rows published for the tag. Both reuse the read's notices.
 
 use serde_json::Value;
 
-use crate::hashline::{scan::Snapshot, snapshot::TaggedRendering};
+use crate::hashline::{
+    scan::{Snapshot, TerminatorKind},
+    snapshot::TaggedRendering,
+};
 
 use super::{
     read_window, scan_budget_note, Path, RawRequest, Response, MAX_BYTES, MAX_FILE_READ_BYTES,
@@ -15,10 +18,9 @@ use super::{
 pub(crate) const HASHLINE_MODE: &str = "hashline";
 
 const CHUNK_BYTES: usize = 16 * 1024;
-/// Existing read wording, used when the first selected line alone is larger
-/// than the byte budget and is therefore cut.
-const SIZE_CUT_NOTE: &str =
-    "... (output truncated at 50KB, use startLine/endLine to read sections)";
+// Count the JSON-escaped bytes so the structured text leaves room for the rest
+// of the tool response under the transport limit.
+const MAX_HASHLINE_JSON_BYTES: usize = 1024 * 1024;
 
 /// Add `raw_text` to a successful text read when the request asked for it.
 /// Directory listings, binary files, media and failed reads are left as they
@@ -46,20 +48,50 @@ pub(super) fn wants_hashline_text(req: &RawRequest) -> bool {
     req.params.get("raw_text").and_then(Value::as_str) == Some(HASHLINE_MODE)
 }
 
-/// Return the exact bytes of the published rows, including their line endings.
+/// Return whole published rows with original line endings, stopping at the
+/// first gap or before a row that would exceed the JSON byte budget.
 pub(super) fn from_hashline_capture(
     req: &RawRequest,
     snapshot: &Snapshot,
     rendering: &TaggedRendering,
 ) -> String {
-    // The display can skip a row that won't fit and still render a later one.
-    // Use the published row set, not just its start and end.
     let mut bytes = Vec::new();
-    for line in &rendering.rendered_lines {
-        bytes.extend(snapshot.records[line].to_bytes());
+    let mut remaining = MAX_HASHLINE_JSON_BYTES;
+    let mut cut_for_size = false;
+    for &line in &rendering.rendered_lines {
+        // The display may fit a shorter row after a gap. Without line numbers,
+        // including that row would make it look like the one the display skipped.
+        if rendering
+            .elided_range
+            .is_some_and(|range| line >= range.start)
+        {
+            break;
+        }
+        let record = &snapshot.records[&line];
+        let ending: &[u8] = match record.terminator() {
+            TerminatorKind::Lf => b"\n",
+            TerminatorKind::CrLf => b"\r\n",
+            TerminatorKind::None => b"",
+        };
+        let Some(after_row) = record
+            .content()
+            .iter()
+            .chain(ending)
+            .try_fold(remaining, |budget, &byte| {
+                budget.checked_sub(json_string_byte_len(byte))
+            })
+        else {
+            cut_for_size = true;
+            break;
+        };
+        remaining = after_row;
+        bytes.extend_from_slice(record.content());
+        bytes.extend_from_slice(ending);
     }
     let mut text = String::from_utf8(bytes).expect("tagged read contains valid UTF-8");
-    if rendering.elided_range.is_some() {
+    if cut_for_size {
+        append_size_cut_note(&mut text, MAX_HASHLINE_JSON_BYTES);
+    } else if rendering.elided_range.is_some() {
         // The tagged renderer places its elision notice on the final line.
         let notice = rendering.text.split_inclusive('\n').next_back().unwrap();
         if !text.is_empty() && !text.ends_with('\n') {
@@ -78,6 +110,14 @@ pub(super) fn from_hashline_capture(
         }
     }
     text
+}
+
+fn json_string_byte_len(byte: u8) -> usize {
+    match byte {
+        b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 2,
+        0..=0x1f => 6,
+        _ => 1,
+    }
 }
 
 fn select_bytes(bytes: &[u8], start: usize, last_requested: usize) -> std::io::Result<Selection> {
@@ -273,10 +313,7 @@ fn render(
     if selection.cut_line {
         // A cut can split a multi-byte character; the lossy decode above
         // turns that remainder into a replacement character.
-        if !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(SIZE_CUT_NOTE);
+        append_size_cut_note(&mut text, MAX_BYTES);
         return text;
     }
     let last = selection.last_line;
@@ -300,6 +337,16 @@ fn render(
         append_continuation(&mut text, start, last, total);
     }
     text
+}
+
+fn append_size_cut_note(text: &mut String, limit: usize) {
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&format!(
+        "... (output truncated at {}KB, use startLine/endLine to read sections)",
+        limit / 1024
+    ));
 }
 
 fn append_continuation(text: &mut String, start: usize, last: usize, total: usize) {
@@ -487,7 +534,8 @@ mod tests {
         std::fs::write(&file, "q".repeat(MAX_BYTES * 2)).unwrap();
         let text = rendered(&file, serde_json::json!({})).unwrap();
         assert!(text.starts_with(&"q".repeat(MAX_BYTES)));
-        assert!(text.ends_with(SIZE_CUT_NOTE));
+        assert!(text
+            .ends_with("\n... (output truncated at 50KB, use startLine/endLine to read sections)"));
     }
 
     #[test]

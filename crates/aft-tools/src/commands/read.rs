@@ -4866,7 +4866,8 @@ mod hashline_wiring_tests {
         let temp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(temp.path()).unwrap();
         let path = root.join("middle.txt");
-        let wide = "w".repeat(1024 * 1024 - 2);
+        // The middle row fits by itself: its CRLF adds four escaped bytes.
+        let wide = "w".repeat(1024 * 1024 - 4);
         std::fs::write(&path, format!("before\r\n{wide}\r\nafter\n")).unwrap();
         let ctx = registered_context(&root);
         let mut req = request_for(&path);
@@ -4891,7 +4892,8 @@ mod hashline_wiring_tests {
         let temp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(temp.path()).unwrap();
         let path = root.join("exact.txt");
-        let prefix = format!("{}\n", "\"".repeat(1024 * 1024 - 1));
+        // Each quote and the newline take two bytes in JSON.
+        let prefix = format!("{}\n", "\"".repeat(512 * 1024 - 1));
         std::fs::write(&path, format!("{prefix}after\n")).unwrap();
         let ctx = registered_context(&root);
         let mut req = request_for(&path);
@@ -4904,8 +4906,30 @@ mod hashline_wiring_tests {
         assert_eq!(raw.len(), prefix.len() + RAW_HASHLINE_BUDGET_NOTE.len());
         assert!(raw.starts_with(&prefix));
         assert!(raw.ends_with(RAW_HASHLINE_BUDGET_NOTE));
-        // JSON escapes each quote, but the full response still fits comfortably.
-        assert!(serde_json::to_vec(&tagged).unwrap().len() < 2 * 1024 * 1024 + 64 * 1024);
+        assert!(serde_json::to_vec(&tagged).unwrap().len() < 1024 * 1024 + 64 * 1024);
+    }
+
+    #[test]
+    fn hashline_raw_text_budgets_for_escaped_control_characters() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("controls.txt");
+        // Half a MiB on disk, but three MiB as a JSON string even before the envelope.
+        std::fs::write(&path, "\x01".repeat(512 * 1024)).unwrap();
+        let ctx = registered_context(&root);
+        let mut req = request_for(&path);
+        let display = handle_read(&req, &ctx);
+        req.params["raw_text"] = json!("hashline");
+
+        let tagged = handle_read(&req, &ctx);
+        assert!(tagged.success, "read failed: {}", tagged.data["code"]);
+        assert!(tagged.data["hashline_tag"].is_string());
+        assert_eq!(tagged.data["hashline_tag"], display.data["hashline_tag"]);
+        assert_eq!(tagged.data["content"], display.data["content"]);
+        let raw = tagged.data["hashline_raw_text"].as_str().unwrap();
+        assert_eq!(raw.len(), RAW_HASHLINE_BUDGET_NOTE.len());
+        assert_eq!(raw, RAW_HASHLINE_BUDGET_NOTE);
+        assert!(serde_json::to_vec(&tagged).unwrap().len() < 64 * 1024);
     }
 
     #[test]

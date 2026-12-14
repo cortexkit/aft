@@ -1598,6 +1598,12 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "cuts the bytes of one selected line that alone exceeds the raw text budget and appends the read's existing size note; no files or result records are removed from a list",
     },
     ExclusionEntry {
+        file: "commands/read/raw_text.rs",
+        enclosing_item: "from_hashline_capture",
+        location_or_primitive: "structured text JSON byte budget",
+        reason: "bounds a single text field at whole rows and appends an existing read notice; the tagged display and the published snapshot are unchanged",
+    },
+    ExclusionEntry {
         file: "commands/lsp_diagnostics.rs",
         enclosing_item: "build_response, compute_unchecked_files, handle_directory_mode",
         location_or_primitive: "commands::lsp_diagnostics::DIRECTORY_FILE_CAP",
