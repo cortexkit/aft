@@ -419,7 +419,7 @@ fn sandbox_escape_list_asks_the_scanner_before_provider_or_mint() {
     let ctx = context(&project, &dir.path().join("storage"));
     ctx.update_config(|cfg| {
         cfg.bash_permissions = true;
-        cfg.restrict_to_project_root = true;
+        cfg.file_access.outside_project = crate::config::OutsideProject::Ask;
     });
     let gate = ctx.app().grant_revoke_gate().clone();
     let _reader = gate.start_for_test();
