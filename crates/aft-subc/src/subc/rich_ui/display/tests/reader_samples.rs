@@ -187,6 +187,16 @@ fn native_principal(root: &Path, session: &str) -> crate::sandbox_spawn::Authent
 }
 
 fn request(command: &str, session: &str, params: Value) -> crate::protocol::RawRequest {
+    serde_json::from_value(json!({
+        "id": format!("reader-sample-{command}"),
+        "command": command,
+        "session_id": session,
+        "params": params,
+    }))
+    .unwrap()
+}
+
+fn direct_request(command: &str, session: &str, params: Value) -> crate::protocol::RawRequest {
     let mut request = json!({
         "id": format!("reader-sample-{command}"),
         "command": command,
@@ -453,7 +463,7 @@ fn hashline_move_case() -> RecordedCase {
         },
     );
     assert!(registration.effective);
-    let mut read = request("read", session, json!({"file":source}));
+    let mut read = direct_request("read", session, json!({"file":source}));
     read.params["_hashline_requested_path"] = json!("before.txt");
     let tagged = crate::commands::read::handle_read(&read, &ctx);
     assert!(tagged.success, "hashline read failed: {tagged:?}");
@@ -462,7 +472,7 @@ fn hashline_move_case() -> RecordedCase {
     let f = fixture_with_call("edit", name, Some(hashline_pin()), input.clone());
     let active = enter(Some(&f.key));
     let response = crate::commands::hashline::handle_edit(
-        &request("hashline_edit", session, input.clone()),
+        &direct_request("hashline_edit", session, input.clone()),
         &ctx,
     );
     assert!(response.success, "hashline move failed: {response:?}");
@@ -490,7 +500,7 @@ fn read_case() -> RecordedCase {
     let input = json!({"path":"src/thirty.txt","startLine":1,"endLine":30});
     TEST_SINK.with(|sink| sink.replace(Some(Vec::new())));
     let response = crate::commands::read::handle_read(
-        &request(
+        &direct_request(
             "read",
             "reader-sample-read",
             json!({"file":path,"start_line":1,"end_line":30}),
