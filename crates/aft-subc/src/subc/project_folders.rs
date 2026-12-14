@@ -351,6 +351,34 @@ fn release(
 }
 
 impl Projects {
+    fn record_approved_folders(
+        &self,
+        routes: &HashMap<RouteChannel, RouteIdentity>,
+        readers: &mut aft_engine::context::external_checkouts::ProjectFolderReaders,
+    ) {
+        for route in routes
+            .values()
+            .filter(|route| route.trust == BindTrust::FirstParty)
+        {
+            let Some(snapshot) = route
+                .scope
+                .as_ref()
+                .and_then(project_id)
+                .and_then(|id| self.projects.get(id))
+                .and_then(|project| project.snapshot.as_ref())
+            else {
+                continue;
+            };
+            // Index holds coalesce overlapping folders, but workspace discovery
+            // needs each verified boundary, including folders without a separate index.
+            for root in snapshot.roots.keys().map(ProjectRootId::as_path) {
+                if !snapshot.missing_file_ids.contains(root) {
+                    readers.record_approved(route.root.as_path(), &route.session, root);
+                }
+            }
+        }
+    }
+
     pub(super) fn forget(&mut self, root: &ProjectRootId) {
         for project in self.projects.values_mut() {
             if let Some(snapshot) = &mut project.snapshot {
@@ -450,6 +478,7 @@ impl Projects {
         }
 
         let mut readers = aft_engine::context::external_checkouts::ProjectFolderReaders::default();
+        self.record_approved_folders(routes, &mut readers);
         for (root, hold) in holds.drain() {
             let meta = live_roots.entry(root.clone()).or_insert_with(|| {
                 let mut meta = RootMeta::new(Instant::now());

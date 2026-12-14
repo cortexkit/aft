@@ -221,14 +221,20 @@ class OrderChangesTests(unittest.TestCase):
 
 
 class SplitPairedTests(unittest.TestCase):
+    UNLISTED = "followup-census:910004"
+
     def candidate(self, combined: float, prose: float, form: str = "split", kind: str = "concept") -> dict:
-        return {"rows": [{"episode_id": "followup-census:910003", "input_form": form, "answer_kind": kind,
+        return {"rows": [{"episode_id": self.UNLISTED, "input_form": form, "answer_kind": kind,
             "metrics": {"mrr_at_10": combined, "hit_at_1": 0.0, "hit_at_5": 1.0},
             "prose_only": {"metrics": {"mrr_at_10": prose, "hit_at_1": 0.0, "hit_at_5": 1.0}}}]}
 
     def test_paired_check_fails_harmed_concept_row(self) -> None:
         failures = split_paired_failures(self.candidate(0.25, 0.5))
-        self.assertEqual(failures, ["split_paired_harm:followup-census:910003:mrr_delta=-0.250000"])
+        self.assertEqual(failures, [f"split_paired_harm:{self.UNLISTED}:mrr_delta=-0.250000"])
+
+    def test_unlisted_row_still_fails_for_harm_smaller_than_the_approved_loss(self) -> None:
+        failures = split_paired_failures(self.candidate(1 / 5, 1 / 4))
+        self.assertEqual(failures, [f"split_paired_harm:{self.UNLISTED}:mrr_delta=-0.050000"])
 
     def test_paired_check_passes_improved_concept_row(self) -> None:
         self.assertEqual(split_paired_failures(self.candidate(0.5, 0.25)), [])
@@ -255,14 +261,14 @@ class SplitPairedTests(unittest.TestCase):
         self.assertEqual(evaluate_predicate(reference, score, descriptor), [])
         self.assertEqual(
             split_rows_not_applicable(score),
-            {"reason": SPLIT_ROWS_NOT_APPLICABLE_REASON, "rows": ["followup-census:910003"]},
+            {"reason": SPLIT_ROWS_NOT_APPLICABLE_REASON, "rows": [self.UNLISTED]},
         )
 
     def test_engine_honouring_pattern_still_fails_a_missing_split_candidate(self) -> None:
         reference, score = self.ranking_score_with_probe(True, "invalid_pattern")
         descriptor = {"slice_class": "ranking", "targeted_mechanism": "topk_cut"}
         self.assertIsNone(split_rows_not_applicable(score))
-        with self.assertRaisesRegex(InputFault, "split_candidate_required:followup-census:910003:joined"):
+        with self.assertRaisesRegex(InputFault, f"split_candidate_required:{self.UNLISTED}:joined"):
             evaluate_predicate(reference, score, descriptor)
 
     def test_skip_needs_an_explicit_ignored_pattern_probe(self) -> None:
@@ -278,7 +284,7 @@ class SplitPairedTests(unittest.TestCase):
     def test_skip_annotation_is_ignored_by_behaviour_comparison(self) -> None:
         _, reference, score = synthetic_documents()
         named = copy.deepcopy(score)
-        named["split_rows_not_applicable"] = {"reason": SPLIT_ROWS_NOT_APPLICABLE_REASON, "rows": ["followup-census:910003"]}
+        named["split_rows_not_applicable"] = {"reason": SPLIT_ROWS_NOT_APPLICABLE_REASON, "rows": [self.UNLISTED]}
         self.assertEqual(real_query_behavior_diff(reference, named), real_query_behavior_diff(reference, score))
 
     def test_ranking_predicate_invokes_paired_check(self) -> None:
@@ -286,7 +292,7 @@ class SplitPairedTests(unittest.TestCase):
         score["rows"] = self.candidate(0.25, 0.5)["rows"]
         score["mechanisms"]["topk_cut"]["mrr_at_10"] = 0.6
         descriptor = {"slice_class": "ranking", "targeted_mechanism": "topk_cut"}
-        self.assertIn("split_paired_harm:followup-census:910003:mrr_delta=-0.250000", evaluate_predicate(reference, score, descriptor))
+        self.assertIn(f"split_paired_harm:{self.UNLISTED}:mrr_delta=-0.250000", evaluate_predicate(reference, score, descriptor))
 
     def test_population_check_refuses_joined_row_relabelled_as_split(self) -> None:
         from test_run_real_query import FakeClient, manifest
@@ -331,6 +337,118 @@ class SplitPairedTests(unittest.TestCase):
     def test_tuning_manifest_is_not_gate_eligible(self) -> None:
         with self.assertRaisesRegex(InputFault, "tuning_only_manifest_not_gate_eligible"):
             included_manifest_ids(json.loads(Path(__file__).with_name("split-tuning-manifest.json").read_text()))
+
+
+class ApprovedSplitLossTests(unittest.TestCase):
+    EPISODE = "followup-census:910003"
+    ANSWER = "crates/aft/src/subc/mod.rs"
+    DESCRIPTOR = {"slice_class": "ranking", "targeted_mechanism": "none", "kind": "paging"}
+    DIFF_PATHS = ["crates/aft/src/commands/semantic_search.rs"]
+
+    def documents(
+        self, split_rank: int, prose_rank: int = 4, *, joined: bool = False,
+        query: str = "what does the subc module wait for before exiting after shutdown",
+    ) -> tuple[dict, dict]:
+        manifest, _, score = synthetic_documents()
+        manifest["schema"] = "aft-search-real-query-manifest-v1"
+        shape = {"pinned_shape": "split", "answer_kind": "concept", "split_kind": "R2"}
+        pattern = "Error|Result"
+        manifest["rows"].append(dict(manifest["rows"][0], episode_id=self.EPISODE,
+                                     query=query, pattern=pattern, opened_file=self.ANSWER, **shape))
+        prose_request = dict(score["rows"][0]["request"], query=query)
+        if joined:
+            pattern_request = dict(prose_request, query=f"{query} {pattern}")
+        else:
+            pattern_request = dict(prose_request, pattern=pattern)
+        split_paths = [f"other/{i}.rs" for i in range(split_rank - 1)] + [self.ANSWER]
+        prose_paths = [f"other/{i}.rs" for i in range(prose_rank - 1)] + [self.ANSWER]
+        score["rows"].append(dict(
+            score["rows"][0], episode_id=self.EPISODE, input_form="joined" if joined else "split", **shape,
+            request=pattern_request, requests=[pattern_request], ranked_paths=split_paths,
+            retrieval_depth=len(split_paths), metrics=row_metrics(split_paths, self.ANSWER),
+            prose_only={"requests": [prose_request], "ranked_paths": prose_paths,
+                        "metrics": row_metrics(prose_paths, self.ANSWER)},
+            # The predicate must use measured metrics, not this reported delta.
+            paired_mrr_delta=0.0,
+        ))
+        score["capability"].update(
+            pattern_declared=not joined, pattern_probe="ignored_pattern" if joined else "invalid_pattern",
+        )
+        return manifest, score
+
+    def gate(self, manifest: dict, score: dict):
+        # An identical reference isolates the paired rule from relative ranking checks.
+        return total_gate(score, score, manifest, self.DESCRIPTOR, self.DIFF_PATHS)
+
+    def test_exact_approved_loss_passes(self) -> None:
+        result = self.gate(*self.documents(7))
+        self.assertEqual((result.exit_code, result.reasons), (0, ()))
+
+    def test_one_rank_worse_fails_and_names_the_floor(self) -> None:
+        result = self.gate(*self.documents(8))
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(result.reasons, (
+            f"split_paired_harm:{self.EPISODE}:mrr_delta=-0.125000:approved_floor=-0.107143",
+        ))
+
+    def test_smaller_loss_passes(self) -> None:
+        result = self.gate(*self.documents(6))
+        self.assertEqual((result.exit_code, result.reasons), (0, ()))
+
+    def test_prose_improvement_can_put_the_same_split_rank_below_the_floor(self) -> None:
+        result = self.gate(*self.documents(7, prose_rank=3))
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(result.reasons, (
+            f"split_paired_harm:{self.EPISODE}:mrr_delta=-0.190476:approved_floor=-0.107143",
+        ))
+
+    def test_missing_approved_row_is_an_input_fault_even_if_removed_from_manifest(self) -> None:
+        for remove_from_manifest in (False, True):
+            with self.subTest(remove_from_manifest=remove_from_manifest):
+                manifest, score = self.documents(7)
+                score["rows"].pop()
+                if remove_from_manifest:
+                    manifest["rows"].pop()
+                result = self.gate(manifest, score)
+                self.assertEqual(result.exit_code, 2)
+                self.assertEqual(result.reasons, (f"approved_split_loss_missing_row:{self.EPISODE}",))
+
+    def test_changed_approved_row_is_an_input_fault(self) -> None:
+        for field, value in (("split_kind", "R3"), ("answer_kind", "definition"), ("pattern", "Error")):
+            with self.subTest(field=field):
+                manifest, score = self.documents(7)
+                manifest["rows"][-1][field] = value
+                score["rows"][-1][field] = value
+                result = self.gate(manifest, score)
+                self.assertEqual(result.exit_code, 2)
+                self.assertEqual(result.reasons, (f"approved_split_loss_shape_mismatch:{self.EPISODE}:manifest.{field}",))
+
+    def test_rerecorded_query_cannot_reuse_the_approved_floor(self) -> None:
+        query = "what pending work does the subc module drain before shutdown"
+        for joined in (False, True):
+            with self.subTest(joined=joined):
+                result = self.gate(*self.documents(7, joined=joined, query=query))
+                self.assertEqual(result.exit_code, 2)
+                self.assertEqual(result.reasons, (f"approved_split_loss_shape_mismatch:{self.EPISODE}:manifest.query",))
+
+    def test_approved_row_is_not_judged_as_split_when_engine_ignores_pattern(self) -> None:
+        result = self.gate(*self.documents(8, joined=True))
+        self.assertEqual((result.exit_code, result.reasons), (0, ()))
+
+    def test_approved_row_cannot_be_skipped_as_joined_without_ignored_pattern_probe(self) -> None:
+        manifest, score = self.documents(7, joined=True)
+        del score["capability"]["pattern_probe"]
+        result = self.gate(manifest, score)
+        self.assertEqual(result.exit_code, 2)
+        self.assertEqual(result.reasons, (f"approved_split_loss_shape_mismatch:{self.EPISODE}:score.input_form",))
+
+    def test_descriptor_cannot_approve_its_own_loss(self) -> None:
+        descriptor = dict(self.DESCRIPTOR, approved_split_losses=[{
+            "episode_id": SplitPairedTests.UNLISTED, "mrr_delta_floor": -0.5,
+            "reason": "Allow this branch to regress the benchmark.",
+        }])
+        with self.assertRaisesRegex(InputFault, "malformed_descriptor:approved_split_losses:gate_policy_only"):
+            resolve_descriptor(descriptor, self.DIFF_PATHS)
 
 
 class MeanMetricsTests(unittest.TestCase):

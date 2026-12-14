@@ -175,6 +175,28 @@ impl Default for FormatContext {
 }
 
 impl FormatContext {
+    /// Recompute argument-derived fields without losing server-owned reply settings.
+    pub fn with_normalized_arguments(
+        &self,
+        bare_name: &str,
+        arguments: &Value,
+        project_root: &Path,
+    ) -> Self {
+        let mut context = Self::from_tool_call(bare_name, arguments, project_root);
+        context.worker_session = self.worker_session;
+        context.bash_watch_available = self.bash_watch_available;
+        context.host_tool_names = self.host_tool_names.clone();
+        context.bash_code_search_hint = self.bash_code_search_hint.clone();
+        context.runner_notice = self.runner_notice.clone();
+        if bare_name == "move" {
+            context.move_file_arg = move_string_arg_for_call(bare_name, arguments, "path");
+        }
+        if bare_name == "safety" {
+            context.safety_file_arg = safety_string_arg_for_call(bare_name, arguments, "path");
+        }
+        context
+    }
+
     pub fn from_tool_call(bare_name: &str, arguments: &Value, project_root: &Path) -> Self {
         Self {
             agent_specified_range: agent_specified_read_range(arguments),
@@ -204,9 +226,9 @@ fn bash_output_mode_for_call(bare_name: &str, arguments: &Value) -> Option<Strin
     if bare_name != "bash_status" {
         return None;
     }
-    let obj = arguments.as_object()?;
-    obj.get("outputMode")
-        .or_else(|| obj.get("output_mode"))
+    let obj = arguments.get("params").unwrap_or(arguments).as_object()?;
+    obj.get("output_mode")
+        .or_else(|| obj.get("outputMode"))
         .and_then(Value::as_str)
         .map(str::to_string)
 }

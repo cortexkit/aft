@@ -21,7 +21,7 @@ use crate::lsp::client::RustCheckState;
 use crate::lsp::diagnostics::StoredDiagnostic;
 use crate::lsp::manager::PullFileOutcome;
 use crate::lsp::registry::{servers_for_file, ServerKind};
-use crate::lsp::roots::ServerKey;
+use crate::lsp::roots::{RootPathMode, ServerKey};
 use crate::lsp::tsconfig_membership::TsconfigMembershipCache;
 
 /// The maximum number of scoped files one inspect opens for analysis. Opening a document
@@ -59,13 +59,16 @@ pub(crate) fn producer_keys_for_file(
     file: &Path,
     config: &Config,
     project_root: &Path,
+    approved_folders: &[PathBuf],
 ) -> Vec<ServerKey> {
     servers_for_file(file, config)
         .into_iter()
         .filter_map(|def| {
-            let root = def.workspace_root_for_file_with_project_root(
+            let root = def.workspace_root_with_approved_folders(
                 file,
                 config.project_root.as_deref().or(Some(project_root)),
+                approved_folders,
+                RootPathMode::Resolve,
             )?;
             Some(ServerKey {
                 kind: def.kind.clone(),
@@ -212,6 +215,7 @@ pub(crate) fn sweep_scoped_files(
         ctx,
         config,
         project_root,
+        &[],
         candidates,
         producers,
         covered_by_saved_check,
@@ -224,6 +228,7 @@ pub(crate) fn sweep_scoped_files_in_pass(
     ctx: &dyn DiagnosticsHost,
     config: &Config,
     project_root: &Path,
+    approved_folders: &[PathBuf],
     candidates: &[PathBuf],
     producers: &[ServerKey],
     covered_by_saved_check: impl Fn(&ServerKey, &Path) -> bool,
@@ -254,7 +259,7 @@ pub(crate) fn sweep_scoped_files_in_pass(
             .collect::<HashSet<_>>()
     };
     let mut eligible = candidates.iter().filter_map(|file| {
-        let keys = producer_keys_for_file(file, config, project_root)
+        let keys = producer_keys_for_file(file, config, project_root, approved_folders)
             .into_iter()
             .filter(|key| {
                 producers.contains(key)
