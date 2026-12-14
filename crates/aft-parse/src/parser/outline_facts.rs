@@ -49,14 +49,14 @@ pub struct TestRegion {
     pub standalone: bool,
 }
 
-/// What the multi-file structure map needs from one parse of a file beyond
-/// its symbols: the test regions it collapses and, for Rust, the methods
-/// declared in each trait it previews. Both depend only on the file's own
-/// text, so they are stored next to the symbols in the shared symbol cache
-/// under the same freshness key, and a warm outline renders the file without
+/// What outline needs from one parse of a file beyond its symbols: the first
+/// recovery location, test regions, and Rust trait member previews. These
+/// depend only on the file's own text, so they share the symbol cache's
+/// freshness key, and a warm outline renders the file without
 /// reading or parsing it. Test includes are resolved at render time, because
 /// they depend on other files and on the caller's read policy.
 pub struct OutlineParseFacts {
+    pub first_recovery_line: Option<usize>,
     pub test_regions: Vec<TestRegion>,
     pub trait_previews: Vec<(Range, Vec<OutlineEntry>)>,
 }

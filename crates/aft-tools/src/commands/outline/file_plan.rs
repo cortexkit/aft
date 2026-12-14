@@ -159,7 +159,9 @@ impl RowMetrics {
                 };
                 (
                     file.path.len(),
-                    utf8_extra(&file.path) + utf8_extra(&file.language),
+                    utf8_extra(&file.path)
+                        + utf8_extra(&file.language)
+                        + file.recovery.map_or(0, super::OutlineRecovery::table_bytes),
                     file.lines.map_or(7, digits).max(7),
                     Middle::File {
                         language_width,
