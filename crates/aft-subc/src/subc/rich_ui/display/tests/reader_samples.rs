@@ -13,6 +13,9 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+#[path = "reader_samples/catalog.rs"]
+mod catalog;
+
 const COMMIT: &str = "aa03bb257aa5eea42c5502919615559ffe7b1d74";
 const TAG: &str = "tool-views-catalog-91c70fc8-v2";
 const CATALOG: &str = "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1";
@@ -87,14 +90,12 @@ impl RecordedCase {
             .body(DisplayKind::Detail)
             .cloned()
             .unwrap_or(Value::Null);
-        let output = match &detail {
-            Value::Object(detail) => Some(
-                [
-                    detail["pty"].as_str().unwrap_or_default(),
-                    detail["stdout"].as_str().unwrap_or_default(),
-                    detail["stderr"].as_str().unwrap_or_default(),
-                ]
-                .concat(),
+        let output = match (self.tool, &detail) {
+            ("bash", Value::Object(detail)) => Some(
+                ["pty", "stdout", "stderr"]
+                    .into_iter()
+                    .filter_map(|field| detail.get(field).and_then(Value::as_str))
+                    .collect::<String>(),
             ),
             _ => None,
         };
@@ -666,7 +667,7 @@ fn evaluate_all(cases: &[RecordedCase], notices: &[NoticeSample]) -> usize {
 
 fn output_dir() -> PathBuf {
     Path::new(crate::test_support::manifest_dir())
-        .join("../../.cortexkit/internal-docs/ledgers/tool-views/aft-provider-views-v2")
+        .join("../../.cortexkit/internal-docs/ledgers/tool-views/aft-provider-views-91c70fc8-v2")
 }
 
 fn view_filename(pin: &str) -> String {
@@ -682,7 +683,7 @@ fn write_json(path: &Path, value: &Value) {
 fn readme(case_count: usize, view_count: usize, evaluations: usize) -> String {
     format!(
         "# AFT provider views for Occipital and the apps\n\n\
-         Recorded from commit `{COMMIT}` at tag `{TAG}`. The shared catalog digest is\n\
+         AFT source: commit `{COMMIT}`, tagged `{TAG}`. The shared Occipital catalog digest is\n\
          `{CATALOG}`.\n\n\
          ## Recording\n\n\
          Run `{TEST_NAME}` explicitly:\n\n\
@@ -696,13 +697,18 @@ fn readme(case_count: usize, view_count: usize, evaluations: usize) -> String {
          sends. Background notice bytes come from the real completion queue and the\n\
          production notice recorder. JSON display and notice bodies are never written\n\
          by hand. All project roots are temporary and all file contents are synthetic.\n\n\
-         The recorder also calls the real `tool.views` answer handler for all {view_count}\n\
-         served pins and runs {evaluations} evaluations through occipital-lang 0.1.19's\n\
+         The recorder calls `tool.catalog` through AFT's Occipital management route\n\
+         and the real `tool.views` answer handler for all {view_count} served pins. It\n\
+         runs {evaluations} evaluations through occipital-lang 0.1.19's\n\
          `evaluate_template`: `ToolRow` and `ToolPage` for tools, with notice context\n\
-         enabled for notices. Every record and completion is checked against the v2\n\
-         view's record schema. A mismatch fails with the offending body and schema;\n\
-         no field is removed to make a sample fit.\n\n\
+         enabled for notices. Every record and completion is checked against the\n\
+         record schema of the pin named in the frame. A mismatch fails with the\n\
+         offending body and schema; no field is removed to make a sample fit.\n\n\
          ## Layout\n\n\
+         - `tool-catalog/default.json`: the full reply for Chat Views' unparameterized\n\
+           `tool.catalog` read. `head.json`, `worker.json` and `reader.json` capture\n\
+           the same operation with the corresponding explicit `preset` argument.\n\
+           All four retain AFT's `generation` and `catalog_digest`.\n\
          - `tool-views/`: one one-pin `tool.views` answer per served legacy, versioned\n\
            and `nv1:aft:*` pin. Colons in pins become underscores in filenames.\n\
          - `calls/<case>/input.json`: the tool-call input. `001-*.json`, `002-*.json`,\n\
@@ -710,9 +716,11 @@ fn readme(case_count: usize, view_count: usize, evaluations: usize) -> String {
          - `notices/bash-finished.json` and `notices/bash-failed.json`: the canonical\n\
            notice records for real background completions.\n\
          - `SHA256SUMS`: sorted SHA-256 hashes of every other file, with paths relative\n\
-           to this directory. The manifest does not hash itself.\n\n\
+           to this directory. The recorder prints the manifest's own SHA-256.\n\
+           Timings and task IDs may vary on subsequent recordings.\n\n\
          The {case_count} call cases are `bash-finished`, `bash-failed`, `bash-running`\n\
-         (live output before completion), `bash-stopped` (stopped by a person), `edit`\n\
+         (captured after output starts but before completion; live bytes are not sent\n\
+         in a `display.write`), `bash-stopped` (stopped by a person), `edit`\n\
          (one `edits[]` replacement), `edit-hashline-move`, `write` (new file),\n\
          `read-30-lines`, and `apply-patch` (two files). Read has no display view and\n\
          AFT emits no `display.write` for it, so that case intentionally contains only\n\
@@ -745,7 +753,8 @@ fn checksum_files(root: &Path, directory: &Path, files: &mut Vec<String>) {
 
 fn write_sample_set(
     root: &Path,
-    replies: &BTreeMap<String, Value>,
+    views: &[(String, Vec<u8>)],
+    catalogs: &[(&str, Vec<u8>)],
     cases: &[RecordedCase],
     notices: &[NoticeSample],
     evaluations: usize,
@@ -754,8 +763,16 @@ fn write_sample_set(
         std::fs::remove_dir_all(root).unwrap();
     }
     std::fs::create_dir_all(root.join("tool-views")).unwrap();
-    for (pin, reply) in replies {
-        write_json(&root.join("tool-views").join(view_filename(pin)), reply);
+    for (pin, reply) in views {
+        std::fs::write(root.join("tool-views").join(view_filename(pin)), reply).unwrap();
+    }
+    std::fs::create_dir_all(root.join("tool-catalog")).unwrap();
+    for (name, reply) in catalogs {
+        std::fs::write(
+            root.join("tool-catalog").join(format!("{name}.json")),
+            reply,
+        )
+        .unwrap();
     }
     for case in cases {
         let directory = root.join("calls").join(case.name);
@@ -780,7 +797,7 @@ fn write_sample_set(
     }
     std::fs::write(
         root.join("README.md"),
-        readme(cases.len(), replies.len(), evaluations),
+        readme(cases.len(), views.len(), evaluations),
     )
     .unwrap();
     let mut files = Vec::new();
@@ -852,8 +869,8 @@ fn record_aft_provider_views_v2() {
     assert_case_shapes(&cases);
     let evaluations = evaluate_all(&cases, &notices);
 
-    let mut replies = BTreeMap::new();
-    for (pin, bytes) in crate::subc::tool_views::bus_snapshot() {
+    let views = crate::subc::tool_views::bus_snapshot();
+    for (pin, bytes) in views {
         let reply: Value = serde_json::from_slice(bytes).expect("canonical tool.views answer");
         if let Some(manifest) = view(pin) {
             assert_eq!(reply["views"][pin], json!(manifest), "{pin}: answer drift");
@@ -861,13 +878,14 @@ fn record_aft_provider_views_v2() {
             let manifest = crate::subc::rich_ui::notices::view(pin).unwrap();
             assert_eq!(reply["views"][pin], json!(manifest), "{pin}: answer drift");
         }
-        replies.insert(pin.to_string(), reply);
     }
+    let catalogs = catalog::record();
     let root = output_dir();
-    let sums_sha256 = write_sample_set(&root, &replies, &cases, &notices, evaluations);
+    let sums_sha256 = write_sample_set(&root, views, &catalogs, &cases, &notices, evaluations);
     println!(
-        "recorded {} views, {} cases, {} notices, {evaluations} evaluations in {}",
-        replies.len(),
+        "recorded {} views, {} catalogs, {} cases, {} notices, {evaluations} evaluations in {}",
+        views.len(),
+        catalogs.len(),
         cases.len(),
         notices.len(),
         root.display()
