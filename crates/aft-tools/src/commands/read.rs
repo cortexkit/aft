@@ -4783,6 +4783,36 @@ mod hashline_wiring_tests {
     }
 
     #[test]
+    fn hashline_raw_text_stops_at_the_published_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("sample.txt");
+        let payload = "x".repeat(95);
+        let rows: Vec<_> = (1..=500)
+            .map(|line| format!("{line:03} {payload}\n"))
+            .collect();
+        std::fs::write(&path, rows.concat()).unwrap();
+        let ctx = registered_context(&root);
+        let mut req = request_for(&path);
+        req.params["raw_text"] = json!("hashline");
+
+        let tagged = handle_read(&req, &ctx);
+        assert!(tagged.success, "{tagged:?}");
+        assert!(tagged.data["hashline_tag"].is_string());
+        let shown = tagged.data["end_line"].as_u64().unwrap() as usize;
+        assert!((1..500).contains(&shown));
+        let raw = tagged.data["hashline_raw_text"].as_str().unwrap();
+        assert_eq!(
+            raw.lines().filter(|line| line.ends_with(&payload)).count(),
+            shown
+        );
+        let content = tagged.data["content"].as_str().unwrap();
+        let notice = content.lines().next_back().unwrap();
+        assert!(notice.ends_with("are not addressable)"));
+        assert_eq!(raw, format!("{}{notice}\n", rows[..shown].concat()));
+    }
+
+    #[test]
     fn unregistered_read_is_byte_identical_to_legacy_rendering() {
         let temp = tempfile::tempdir().expect("tempdir");
         let path = temp.path().join("sample.txt");
