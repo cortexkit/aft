@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
+use super::relativize;
 use crate::hashline::syntax::{
     parse_hashline_patch, validate_raw_arguments, HashlineRejection, Operation, Patch,
 };
@@ -180,21 +181,6 @@ fn absolutize(project_root: Option<&Path>, requested: &str) -> String {
         Some(root) => root.join(path).to_string_lossy().into_owned(),
         None => requested.to_string(),
     }
-}
-
-fn relativize(project_root: Option<&Path>, requested: &str) -> String {
-    if aft_base::github_address::is_github_resource_path(requested) {
-        return requested.to_owned();
-    }
-    let path = PathBuf::from(requested);
-    if let Some(root) = project_root {
-        if path.is_absolute() {
-            if let Ok(rel) = path.strip_prefix(root) {
-                return rel.to_string_lossy().replace('\\', "/");
-            }
-        }
-    }
-    requested.replace('\\', "/")
 }
 
 /// Host permission orchestration plan: preflight → permission → preview → apply.

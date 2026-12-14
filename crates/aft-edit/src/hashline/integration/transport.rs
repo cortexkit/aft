@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
+use super::relativize;
 use crate::edit::DiffBudget;
 use crate::hashline::apply::{FileClassification, MutationState};
 use crate::hashline::syntax::{HashlineRejection, HashlineRejectionCode, RejectionStage};
@@ -358,7 +359,6 @@ pub fn build_display_metadata(
             entry["mutation_state"] = json!(mutation_state.as_str());
         } else if let Some(src) = &file.move_from {
             entry["movePath"] = json!(src);
-            // Spec: MV displays the destination diff and names the source.
             entry["sourcePath"] = json!(src);
         }
         files.push(entry);
@@ -401,18 +401,6 @@ fn absolutize(project_root: Option<&Path>, requested: &str) -> String {
         Some(root) => root.join(path).to_string_lossy().into_owned(),
         None => requested.to_string(),
     }
-}
-
-fn relativize(project_root: Option<&Path>, requested: &str) -> String {
-    let path = PathBuf::from(requested);
-    if let Some(root) = project_root {
-        if path.is_absolute() {
-            if let Ok(rel) = path.strip_prefix(root) {
-                return rel.to_string_lossy().replace('\\', "/");
-            }
-        }
-    }
-    requested.replace('\\', "/")
 }
 
 /// Transport-specific adaptation while preserving the shared carrier contract.
@@ -487,11 +475,15 @@ pub fn display_files_from_envelope(
         } else {
             None
         };
+        // A completed move cannot overwrite a destination. Its diff measures
+        // what changed from the original source to the final destination.
+        let baseline_path = match &move_from {
+            Some(source) if !envelope.preview => source,
+            _ => &file.requested_path,
+        };
         out.push(DisplayFileBytes {
             requested_path: file.requested_path.clone(),
-            before: baseline_map
-                .get(file.requested_path.as_str())
-                .map(|b| b.to_vec()),
+            before: baseline_map.get(baseline_path.as_str()).map(|b| b.to_vec()),
             after: file.final_bytes.clone(),
             remove_file: file.remove_file,
             move_from,

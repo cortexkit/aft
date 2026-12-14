@@ -14,8 +14,8 @@ import {
   classifyBashHostFallbackError,
   coerceBoolean,
   ESCAPE_SANDBOX_DESCRIPTION,
+  ESCAPE_SANDBOX_NO_CARD,
   ESCAPE_SANDBOX_UNAVAILABLE,
-  escalationAskText,
   formatBashOutputPages,
   formatUnknownPtyExit,
   formatWatchWaited,
@@ -238,15 +238,6 @@ const BashWaitParam = {
   wait: Type.Optional(Type.Boolean({ description: BASH_WAIT_DESCRIPTION })),
 };
 
-const BashSandboxParam = {
-  sandbox: Type.Optional(
-    Type.Literal("host", {
-      description:
-        "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-    }),
-  ),
-};
-
 const BashEscapeParam = {
   escape_sandbox: Type.Optional(Type.String({ description: ESCAPE_SANDBOX_DESCRIPTION })),
 };
@@ -292,7 +283,6 @@ const BashParams = Type.Object({
   ...BashBaseParams,
   ...BashEscapeParam,
   ...BashWaitParam,
-  ...BashSandboxParam,
   ...BashBackgroundFlagParam,
   ...BashCompressionParam,
   ...BashPtyParams,
@@ -303,18 +293,15 @@ const BashParams = Type.Object({
  * The argument set a model is shown: each optional argument exists only while
  * the feature it controls is on, so no knob that does nothing is offered.
  * `wait`, `background` and the PTY arguments need `bash.background`,
- * `compressed` needs `bash.compress`, and `sandbox` needs a non-Off head
- * sandbox. `escape_sandbox` also needs Bash and a daemon to file the approval
- * card. `runon` chooses a remote machine and is only offered for Bash when
+ * `compressed` needs `bash.compress`, and `escape_sandbox` needs a non-Off head
+ * sandbox and a daemon to file the approval card. `runon` is only offered for Bash when
  * remote execution is available.
  * A stale escape request is refused without running the command.
- * Keys keep the order of the full set, so the all-on schema is unchanged.
  */
 function bashParamsForConfig(
   features: {
     background: boolean;
     compress: boolean;
-    sandbox: boolean;
     escapeSandbox: boolean;
     subagentBackground: boolean;
     runon?: boolean;
@@ -329,7 +316,6 @@ function bashParamsForConfig(
     ...(features.background ? BashBackgroundTimeoutParam : {}),
     ...(features.escapeSandbox ? BashEscapeParam : {}),
     ...(features.background ? BashWaitParam : {}),
-    ...(features.sandbox ? BashSandboxParam : {}),
     ...(features.background
       ? {
           background: Type.Optional(
@@ -412,15 +398,18 @@ function ptyParamDescription(c: RegisteredCompanions, subagentBackground: boolea
   return `Spawn the command in a real PTY for interactive programs. Implies background: true automatically.${workers}${drive}`;
 }
 
-/**
- * Whether the native bash sandbox is on for this configuration. The `sandbox`
- * argument only asks to leave that sandbox for one command, so it is offered
- * only when there is a sandbox to leave.
- */
-export function nativeSandboxEnabled(config: PluginContext["config"]): boolean {
+function nativeSandboxEnabled(config: PluginContext["config"]): boolean {
   const profile = config.sandbox?.profile?.head;
-  return process.platform !== "win32" && profile !== undefined && profile !== "off";
+  return (
+    (process.platform === "darwin" || process.platform === "linux") &&
+    profile !== undefined &&
+    profile !== "off"
+  );
 }
+
+// Pi re-registers bash when the live remote-run gate changes. Keep the
+// session's original escape schema even if that reload also changes its level.
+const escapeSchemaBySession = new WeakMap<PluginContext, boolean>();
 
 const BashTaskParams = Type.Object({
   task_id: Type.String({
@@ -684,25 +673,9 @@ async function callBashWithPermissionLoop(
             "permission_denied",
           );
         }
-        for (const ask of asks) {
-          if (ask.kind === "escalation") {
-            const approved = await extCtx.ui.confirm(
-              "Run command unsandboxed on host?",
-              escalationAskText(ask),
-              { signal: extCtx.signal },
-            );
-            if (!approved) {
-              throw new BridgeError(
-                "Permission denied: unsandboxed host execution was denied.",
-                "permission_denied",
-              );
-            }
-            continue;
-          }
+        for (const _ask of asks) {
           if (bridgeCommand !== "powershell") {
-            throw new Error(
-              "Permission ask reached Pi adapter without a host escalation grant — this is a bug.",
-            );
+            throw new Error("Permission ask reached Pi adapter — this is a bug.");
           }
           const approved = await extCtx.ui.confirm(
             "Allow PowerShell command?",
@@ -773,10 +746,16 @@ export function registerBashTool(
   // Every command probes the module before fallback. Retain only enough state to
   // clear fallback mode after the first successful module response.
   let hostFallbackActive = false;
-  const escapeOffered = () =>
+  const canFileEscape = () =>
     !isPowerShell &&
     nativeSandboxEnabled(ctx.config) &&
     Boolean(ctx.config.subc?.connection_file?.trim());
+  let escapeOffered = false;
+  if (!isPowerShell) {
+    escapeOffered =
+      escapeSchemaBySession.get(ctx) ?? (!isPiWorkerSession(undefined) && canFileEscape());
+    escapeSchemaBySession.set(ctx, escapeOffered);
+  }
   const remoteRuns = () => !isPowerShell && remoteRunsOffered(ctx.config);
   pi.registerTool<typeof BashParams, BashDetails>({
     name: registeredName,
@@ -800,8 +779,7 @@ export function registerBashTool(
         {
           background: bashCfg.background,
           compress: bashCfg.compress,
-          sandbox: nativeSandboxEnabled(ctx.config),
-          escapeSandbox: escapeOffered(),
+          escapeSandbox: escapeOffered,
           subagentBackground: bashCfg.subagent_background,
           runon: remoteRuns(),
         },
@@ -811,8 +789,9 @@ export function registerBashTool(
     },
     outputSchema: BASH_OUTPUT_SCHEMA,
     async execute(toolCallId, params: Static<typeof BashParams>, signal, onUpdate, extCtx) {
-      if (params.escape_sandbox !== undefined && !escapeOffered()) {
-        throw new Error(ESCAPE_SANDBOX_UNAVAILABLE);
+      if (params.escape_sandbox !== undefined) {
+        if (isPiWorkerSession(extCtx)) throw new Error(ESCAPE_SANDBOX_NO_CARD);
+        if (!escapeOffered || !canFileEscape()) throw new Error(ESCAPE_SANDBOX_UNAVAILABLE);
       }
       if (params.runon !== undefined && !remoteRuns()) {
         throw new Error(
@@ -938,7 +917,6 @@ export function registerBashTool(
                 // The finished reply also carries the combined output for
                 // the structured result (see structured-results.ts).
                 structured_output: true,
-                sandbox: params.sandbox,
                 escape_sandbox: params.escape_sandbox,
                 ...(isPowerShell ? { shell: "powershell" } : {}),
                 ...(params.runon !== undefined ? { runon: params.runon } : {}),

@@ -170,7 +170,7 @@ pub(crate) use aft_parse::fuzzy_match;
 mod nested_worktree_tests;
 pub(crate) use aft_base::pattern_compile;
 pub(crate) use aft_base::pending_response;
-#[cfg(any(not(windows), test))]
+#[cfg(test)]
 pub(crate) use aft_base::pinned_dir;
 pub(crate) use aft_base::policy_path;
 pub(crate) use aft_base::privacy_spawn;

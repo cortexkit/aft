@@ -87,6 +87,13 @@ pub(in crate::commands) fn joined(values: &[impl AsRef<str>], conjunction: &str)
     }
 }
 
+pub(super) fn scoped_skip_line(categories: &[&str]) -> String {
+    format!(
+        "{}: not checked for this scope; run aft_inspect without scope.",
+        joined(categories, "and")
+    )
+}
+
 fn ranked(gaps: &[Gap]) -> Option<&Gap> {
     gaps.iter()
         .filter(|gap| gap.rank != Rank::Informational)
@@ -269,6 +276,7 @@ pub(super) fn collect(summary: &Map<String, Value>, sections: &Sections) -> Vec<
     let mut gaps = Vec::new();
     let mut oversized = BTreeMap::<u8, Oversized>::new();
     let mut scoped_skips = Vec::new();
+    let mut scoped_skip_rank = Rank::Informational;
     for (name, value) in summary {
         let category = label(name);
         if value["off"] == true {
@@ -284,6 +292,9 @@ pub(super) fn collect(summary: &Map<String, Value>, sections: &Sections) -> Vec<
                 continue;
             }
             scoped_skips.push(category);
+            if category_is_incomplete(value) {
+                scoped_skip_rank = Rank::MissingResult;
+            }
             if !is_building(value) {
                 continue;
             }
@@ -418,13 +429,7 @@ pub(super) fn collect(summary: &Map<String, Value>, sections: &Sections) -> Vec<
         }
     }
     if !scoped_skips.is_empty() {
-        gaps.push(Gap::new(
-            Rank::Informational,
-            format!(
-                "{}: not checked for this scope; run aft_inspect without scope.",
-                joined(&scoped_skips, "and")
-            ),
-        ));
+        gaps.push(Gap::new(scoped_skip_rank, scoped_skip_line(&scoped_skips)));
     }
     gaps.extend(oversized.into_iter().map(|(limit, over)| over.gap(limit)));
     gaps

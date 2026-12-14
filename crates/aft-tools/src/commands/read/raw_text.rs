@@ -1,21 +1,26 @@
 //! The selected lines of a text read as they are in the file, for callers that
 //! consume the result as data (Pi's code-mode scripts) rather than show it to a
-//! model. Unlike the rendered `content`, the text has no line numbers and no
-//! per-line clipping; it keeps the same total byte budget and ends with the
-//! read's existing continuation note when it stops before the selected window
-//! ends.
+//! model. The text has no line numbers or display clipping. Untagged text uses
+//! the read's byte budget; tagged text includes a contiguous, size-bounded
+//! prefix of rows published for the tag. Both reuse the read's notices.
 
 use serde_json::Value;
+
+use crate::hashline::{
+    scan::{Snapshot, TerminatorKind},
+    snapshot::TaggedRendering,
+};
 
 use super::{
     read_window, scan_budget_note, Path, RawRequest, Response, MAX_BYTES, MAX_FILE_READ_BYTES,
 };
 
+pub(crate) const HASHLINE_MODE: &str = "hashline";
+
 const CHUNK_BYTES: usize = 16 * 1024;
-/// Existing read wording, used when the first selected line alone is larger
-/// than the byte budget and is therefore cut.
-const SIZE_CUT_NOTE: &str =
-    "... (output truncated at 50KB, use startLine/endLine to read sections)";
+// Count the JSON-escaped bytes so the structured text leaves room for the rest
+// of the tool response under the transport limit.
+const MAX_HASHLINE_JSON_BYTES: usize = 1024 * 1024;
 
 /// Add `raw_text` to a successful text read when the request asked for it.
 /// Directory listings, binary files, media and failed reads are left as they
@@ -35,17 +40,97 @@ pub(super) fn attach(req: &RawRequest, path: &Path, response: &mut Response) {
 /// task's output file.
 pub(super) fn attach_bytes(req: &RawRequest, bytes: &[u8], response: &mut Response) {
     attach_with(req, response, |start, last_requested| {
-        let mut chunks = bytes.chunks(CHUNK_BYTES);
-        select_lines(
-            |mut buffer| {
-                buffer.clear();
-                buffer.extend_from_slice(chunks.next().unwrap_or_default());
-                Ok(buffer)
-            },
-            start,
-            last_requested,
-        )
+        select_bytes(bytes, start, last_requested)
     });
+}
+
+pub(super) fn wants_hashline_text(req: &RawRequest) -> bool {
+    req.params.get("raw_text").and_then(Value::as_str) == Some(HASHLINE_MODE)
+}
+
+/// Return whole published rows with original line endings, stopping at the
+/// first gap or before a row that would exceed the JSON byte budget.
+pub(super) fn from_hashline_capture(
+    req: &RawRequest,
+    snapshot: &Snapshot,
+    rendering: &TaggedRendering,
+) -> String {
+    let mut bytes = Vec::new();
+    let mut remaining = MAX_HASHLINE_JSON_BYTES;
+    let mut cut_for_size = false;
+    for &line in &rendering.rendered_lines {
+        // The display may fit a shorter row after a gap. Without line numbers,
+        // including that row would make it look like the one the display skipped.
+        if rendering
+            .elided_range
+            .is_some_and(|range| line >= range.start)
+        {
+            break;
+        }
+        let record = &snapshot.records[&line];
+        let ending: &[u8] = match record.terminator() {
+            TerminatorKind::Lf => b"\n",
+            TerminatorKind::CrLf => b"\r\n",
+            TerminatorKind::None => b"",
+        };
+        let Some(after_row) = record
+            .content()
+            .iter()
+            .chain(ending)
+            .try_fold(remaining, |budget, &byte| {
+                budget.checked_sub(json_string_byte_len(byte))
+            })
+        else {
+            cut_for_size = true;
+            break;
+        };
+        remaining = after_row;
+        bytes.extend_from_slice(record.content());
+        bytes.extend_from_slice(ending);
+    }
+    let mut text = String::from_utf8(bytes).expect("tagged read contains valid UTF-8");
+    if cut_for_size {
+        append_size_cut_note(&mut text, MAX_HASHLINE_JSON_BYTES);
+    } else if rendering.elided_range.is_some() {
+        // The tagged renderer places its elision notice on the final line.
+        let notice = rendering.text.split_inclusive('\n').next_back().unwrap();
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(notice);
+    } else if !has_explicit_range(req) {
+        if let Some((&first, &last)) = rendering
+            .rendered_lines
+            .first()
+            .zip(rendering.rendered_lines.last())
+        {
+            if last < snapshot.total_lines {
+                append_continuation(&mut text, first, last, snapshot.total_lines);
+            }
+        }
+    }
+    text
+}
+
+fn json_string_byte_len(byte: u8) -> usize {
+    match byte {
+        b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 2,
+        0..=0x1f => 6,
+        _ => 1,
+    }
+}
+
+fn select_bytes(bytes: &[u8], start: usize, last_requested: usize) -> std::io::Result<Selection> {
+    let mut chunks = bytes.chunks(CHUNK_BYTES);
+    select_lines(
+        |mut buffer| {
+            buffer.clear();
+            buffer.extend_from_slice(chunks.next().unwrap_or_default());
+            Ok(buffer)
+        },
+        start,
+        last_requested,
+    )
 }
 
 fn attach_with(
@@ -76,31 +161,39 @@ fn attach_with(
         .get("total_lines")
         .and_then(Value::as_u64)
         .map(|total| total as usize);
-    let Ok(window) = read_window(req) else {
-        return;
-    };
-    let has_explicit_range = ["start_line", "end_line", "limit"]
-        .into_iter()
-        .any(|field| req.params.get(field).is_some());
+    if let Some(text) = selected_text(req, known_total, select) {
+        if let Some(object) = response.data.as_object_mut() {
+            object.insert("raw_text".to_string(), Value::String(text));
+        }
+    }
+}
+
+fn selected_text(
+    req: &RawRequest,
+    known_total: Option<usize>,
+    select: impl FnOnce(usize, usize) -> std::io::Result<Selection>,
+) -> Option<String> {
+    let window = read_window(req).ok()?;
     let start = window.start as usize;
     let last_requested = window.end.map(|end| end as usize).unwrap_or_else(|| {
         start
             .saturating_add(window.limit as usize)
             .saturating_sub(1)
     });
-    let Ok(selection) = select(start, last_requested) else {
-        return;
-    };
-    let text = render(
+    let selection = select(start, last_requested).ok()?;
+    Some(render(
         &selection,
         start,
         last_requested,
         known_total,
-        has_explicit_range,
-    );
-    if let Some(object) = response.data.as_object_mut() {
-        object.insert("raw_text".to_string(), Value::String(text));
-    }
+        has_explicit_range(req),
+    ))
+}
+
+fn has_explicit_range(req: &RawRequest) -> bool {
+    ["start_line", "end_line", "limit"]
+        .into_iter()
+        .any(|field| req.params.get(field).is_some())
 }
 
 /// The selected lines and where the selection ended.
@@ -220,10 +313,7 @@ fn render(
     if selection.cut_line {
         // A cut can split a multi-byte character; the lossy decode above
         // turns that remainder into a replacement character.
-        if !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(SIZE_CUT_NOTE);
+        append_size_cut_note(&mut text, MAX_BYTES);
         return text;
     }
     let last = selection.last_line;
@@ -244,11 +334,25 @@ fn render(
     let stopped_early = last < last_requested.min(total);
     let file_continues = !has_explicit_range && last < total;
     if (stopped_early || file_continues) && last >= start {
-        text.push_str(&format!(
-            "\n(Showing lines {start}-{last} of {total}. Use startLine/endLine or offset/limit to read other sections.)"
-        ));
+        append_continuation(&mut text, start, last, total);
     }
     text
+}
+
+fn append_size_cut_note(text: &mut String, limit: usize) {
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&format!(
+        "... (output truncated at {}KB, use startLine/endLine to read sections)",
+        limit / 1024
+    ));
+}
+
+fn append_continuation(text: &mut String, start: usize, last: usize, total: usize) {
+    text.push_str(&format!(
+        "\n(Showing lines {start}-{last} of {total}. Use startLine/endLine or offset/limit to read other sections.)"
+    ));
 }
 
 #[cfg(test)]
@@ -430,7 +534,8 @@ mod tests {
         std::fs::write(&file, "q".repeat(MAX_BYTES * 2)).unwrap();
         let text = rendered(&file, serde_json::json!({})).unwrap();
         assert!(text.starts_with(&"q".repeat(MAX_BYTES)));
-        assert!(text.ends_with(SIZE_CUT_NOTE));
+        assert!(text
+            .ends_with("\n... (output truncated at 50KB, use startLine/endLine to read sections)"));
     }
 
     #[test]

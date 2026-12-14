@@ -2436,7 +2436,7 @@ fn tool_result_real_reply_validation_report() {
     // Each case exercises both trusted and untrusted replies. The unconfirmed
     // shell termination fixture adds one case to the captured replies.
     #[cfg(unix)]
-    assert_eq!(REPLIES.get(), 248, "the real-reply corpus size changed");
+    assert_eq!(REPLIES.get(), 252, "the real-reply corpus size changed");
     println!(
         "Validated {} opted-in replies and {} legacy replies (byte-identical when deliverable); machine codes: {:?}",
         REPLIES.get(),

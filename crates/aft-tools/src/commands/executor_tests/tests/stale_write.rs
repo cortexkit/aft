@@ -179,7 +179,6 @@ fn stale_write_hashline_move_waits_for_both_paths() {
         let source = root.join("source.ts");
         let dest = root.join("dest.ts");
         std::fs::write(&source, ORIGINAL).unwrap();
-        std::fs::write(&dest, "// original destination\n").unwrap();
         let ctx = context(&root);
         let session = "hashline-writer";
         let registration = ctx.hashline_bindings().register(
@@ -232,12 +231,22 @@ fn stale_write_hashline_move_waits_for_both_paths() {
 
         let reply = reply.recv_timeout(Duration::from_secs(30)).unwrap();
         assert!(!reply.success, "{reply:?}");
-        assert_eq!(reply.data["stop_reason"], "hashline_baseline_drift");
+        assert_eq!(
+            reply.data["stop_reason"], "hashline_baseline_drift",
+            "{reply:?}"
+        );
         assert_eq!(
             std::fs::read_to_string(held).unwrap(),
             "// admitted writer\n"
         );
-        assert!(source.exists() && dest.exists());
+        if hold_destination {
+            assert_eq!(std::fs::read_to_string(&source).unwrap(), ORIGINAL);
+        } else {
+            assert!(
+                !dest.exists(),
+                "a stale source must not create the destination"
+            );
+        }
     }
 }
 

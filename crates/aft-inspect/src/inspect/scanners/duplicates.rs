@@ -1274,7 +1274,7 @@ fn display_path(project_root: &Path, path: &Path) -> String {
         .replace('\\', "/")
 }
 
-fn is_supported_language(lang: LangId) -> bool {
+pub(crate) fn is_supported_language(lang: LangId) -> bool {
     !matches!(
         lang,
         LangId::Bash

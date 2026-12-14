@@ -8,9 +8,13 @@ use std::time::Duration;
 
 use subc_client_rs::{AgentCommandFinished, AgentCommandRoot, AgentCommandsError};
 use tokio::sync::Notify;
+use tokio::time::{sleep_until, Instant};
 use tokio_util::sync::CancellationToken;
 
 use crate::process_identity::{LinuxBirth, ProcessIdentity};
+
+// The daemon checks each declaration request; one batch per window bounds that cost.
+const BATCH_WINDOW: Duration = Duration::from_secs(2);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SavedRoot {
@@ -199,7 +203,15 @@ impl Declarations {
         Fut: Future<Output = Result<(), AgentCommandsError>>,
     {
         let mut initial = true;
+        let mut next_batch_at = None;
         loop {
+            if let Some(deadline) = next_batch_at.take() {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    _ = sleep_until(deadline) => {}
+                }
+            }
             self.prune_exited();
             let changed = self.changed.notified();
             let batch = self.batch(initial);
@@ -216,14 +228,15 @@ impl Declarations {
             }
             self.persist().await;
             let mut backoff = Duration::from_millis(50);
-            loop {
+            let sent_at = loop {
+                let sent_at = Instant::now();
                 let result = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return,
                     result = send(batch.clone()) => result,
                 };
                 match result {
-                    Ok(()) => break,
+                    Ok(()) => break sent_at,
                     Err(AgentCommandsError::Unsupported) => {
                         static LOGGED: OnceLock<()> = OnceLock::new();
                         LOGGED.get_or_init(|| {
@@ -243,10 +256,10 @@ impl Declarations {
                     }
                     Err(error) => {
                         crate::slog_warn!("agent command declaration refused: {error}");
-                        break;
+                        break sent_at;
                     }
                 }
-            }
+            };
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.connection != generation {
                 return;
@@ -254,6 +267,9 @@ impl Declarations {
             state
                 .events
                 .retain(|(sequence, _)| *sequence > batch.through);
+            if !initial {
+                next_batch_at = Some(sent_at + BATCH_WINDOW);
+            }
             initial = false;
         }
     }
@@ -725,6 +741,112 @@ mod tests {
         let wire = serde_json::to_value(batch.finished[0]).unwrap();
         assert!(wire.get("cpu_ms").is_none());
         reply.send(Ok(())).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn agent_commands_coalesces_starts_and_finishes_until_two_seconds_after_send() {
+        let hub = Arc::new(Declarations::default());
+        let (connection, mut rx) = sender(&hub);
+        let (_, reply) = receive(&mut rx).await;
+        reply.send(Ok(())).unwrap();
+
+        let live = root(42);
+        hub.started(live, None);
+        let (batch, reply) = receive(&mut rx).await;
+        assert_eq!(batch.started, [live]);
+        let sent_at = Instant::now();
+        // A slow reply must not move the window's deadline.
+        tokio::time::advance(Duration::from_millis(500)).await;
+        reply.send(Ok(())).unwrap();
+
+        hub.finished(live, Some(19));
+        let short_lived = [
+            (root(43), 23),
+            (root(44), 24),
+            (root(45), 25),
+            (root(46), 26),
+        ];
+        for (wave, commands) in short_lived.chunks(2).enumerate() {
+            if wave != 0 {
+                tokio::time::advance(Duration::from_secs(1)).await;
+            }
+            for &(command, cpu_ms) in commands {
+                hub.started(command, None);
+                hub.finished(command, Some(cpu_ms));
+            }
+            tokio::task::yield_now().await;
+            assert!(matches!(
+                rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+        }
+
+        let (batch, reply) = receive(&mut rx).await;
+        // Allow for Tokio's millisecond timer granularity.
+        assert!((Duration::from_secs(2)..Duration::from_millis(2_010)).contains(&sent_at.elapsed()));
+        assert_eq!(batch.started, short_lived.map(|(command, _)| command));
+        let finished: Vec<_> = std::iter::once((live, 19))
+            .chain(short_lived)
+            .map(|(command, cpu_ms)| AgentCommandFinished {
+                pid: command.pid,
+                start_time_ms: command.start_time_ms,
+                cpu_ms: Some(cpu_ms),
+            })
+            .collect();
+        assert_eq!(batch.finished, finished);
+        assert!(batch.known.is_none());
+        reply.send(Ok(())).unwrap();
+        connection.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn agent_commands_sends_initial_batch_immediately_on_each_connection() {
+        let hub = Arc::new(Declarations::default());
+        hub.started(root(42), None);
+        let now = Instant::now();
+        let (old, mut rx) = sender(&hub);
+        let (initial, reply) = receive(&mut rx).await;
+        assert_eq!(Instant::now(), now);
+        assert_eq!(initial.known, Some(vec![root(42)]));
+        reply.send(Ok(())).unwrap();
+
+        hub.started(root(43), None);
+        let (batch, reply) = receive(&mut rx).await;
+        assert_eq!(Instant::now(), now);
+        assert!(batch.known.is_none());
+        reply.send(Ok(())).unwrap();
+        tokio::task::yield_now().await;
+
+        hub.started(root(44), None);
+        let (current, mut rx) = sender(&hub);
+        let (initial, reply) = receive(&mut rx).await;
+        assert_eq!(Instant::now(), now);
+        assert_eq!(initial.known, Some(vec![root(42), root(43), root(44)]));
+        assert_eq!(initial.started, [root(44)]);
+        reply.send(Ok(())).unwrap();
+        old.stop().await;
+        current.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn agent_commands_sends_without_extra_delay_after_a_quiet_period() {
+        let hub = Arc::new(Declarations::default());
+        let (connection, mut rx) = sender(&hub);
+        let (_, reply) = receive(&mut rx).await;
+        reply.send(Ok(())).unwrap();
+        hub.started(root(42), None);
+        let (_, reply) = receive(&mut rx).await;
+        reply.send(Ok(())).unwrap();
+        tokio::task::yield_now().await;
+
+        tokio::time::advance(Duration::from_secs(3)).await;
+        let now = Instant::now();
+        hub.started(root(43), None);
+        let (batch, reply) = receive(&mut rx).await;
+        assert_eq!(Instant::now(), now);
+        assert_eq!(batch.started, [root(43)]);
+        reply.send(Ok(())).unwrap();
+        connection.stop().await;
     }
 
     #[tokio::test]

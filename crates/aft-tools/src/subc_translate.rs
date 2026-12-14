@@ -1592,12 +1592,6 @@ fn translate_bash(args: Value, project_root: &Path) -> Result<Translated, Transl
     if let Some(env) = map_in.get("env") {
         out.insert("env".to_string(), env.clone());
     }
-    if let Some(sandbox) = map_in.get("sandbox") {
-        if sandbox.as_str() != Some("host") {
-            return Err(invalid_request("bash: 'sandbox' must be 'host'"));
-        }
-        out.insert("sandbox".to_string(), sandbox.clone());
-    }
     if let Some(reason) = map_in.get("escape_sandbox") {
         if !reason.is_string() {
             return Err(invalid_request(
@@ -1862,9 +1856,15 @@ fn translate_read(args: Value, project_root: &Path) -> Result<Translated, Transl
             Value::Bool(vision_capability),
         );
     }
-    // Host plugins ask for the selected lines as plain text (no line numbers
-    // or clipping) when a script, not the model, consumes the result.
-    if map_in.get("raw_text").and_then(model_boolean) == Some(true) {
+    // Code-mode callers may need the plain lines from the same capture as the
+    // Hashline tag, rather than ordinary raw text from a separate open.
+    let raw_text = map_in.get("raw_text");
+    if raw_text.and_then(Value::as_str) == Some(crate::commands::read::HASHLINE_RAW_TEXT_MODE) {
+        out.insert(
+            "raw_text".to_string(),
+            Value::from(crate::commands::read::HASHLINE_RAW_TEXT_MODE),
+        );
+    } else if raw_text.and_then(model_boolean) == Some(true) {
         out.insert("raw_text".to_string(), Value::Bool(true));
     }
 
@@ -4870,11 +4870,24 @@ mod tests {
     }
 
     #[test]
+    fn legacy_shell_translation_ignores_removed_sandbox_argument() {
+        for shell in ["bash", "powershell"] {
+            let translated = subc_translate_owned(
+                shell,
+                serde_json::json!({"command": "echo marker", "sandbox": "host"}),
+                Path::new("/project"),
+            )
+            .unwrap();
+            assert!(!translated.args.contains_key("sandbox"));
+        }
+    }
+
+    #[test]
     fn blank_bash_runon_is_a_local_command() {
         for blank in ["", "  "] {
             let translated = subc_translate_owned(
                 "bash",
-                serde_json::json!({"command": "git status", "runon": blank, "sandbox": "host"}),
+                serde_json::json!({"command": "git status", "runon": blank}),
                 Path::new("/project"),
             )
             .expect("blank runon must translate");

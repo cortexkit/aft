@@ -325,6 +325,8 @@ fn catalog_inner(
     let is_head_preview = head_scope(identity) && policy_key(identity, Some(&preset)).is_ok();
     let render = |request, runon, confined| {
         let mut head = tool_provider::HeadSettings::from_config(&ctx.config());
+        head.escape_sandbox = catalog_preset == default_catalog_preset(identity)
+            && super::consent::sandbox_escape::offered(ctx, identity);
         // A runner head's hashline catalog needs a record to decode later edits.
         if tool_provider::head_catalog_key(identity).is_none() || ctx.db().is_none() {
             head.hashline = false;

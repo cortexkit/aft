@@ -518,9 +518,9 @@ async fn audit_shell_always_does_not_approve_the_next_command() {
         "printf x >> '{}'; printf audit-shell-output",
         marker.display()
     );
-    let args = json!({"command":command,"sandbox":"host"});
+    let args = json!({"command":command});
     let mut replies = f
-        .send_tool(&run, "bash", args.clone(), 9405, escalation_dispatch)
+        .send_tool(&run, "bash", args.clone(), 9405, shell_permission_dispatch)
         .await;
     held(&mut replies).await;
     let request = control.request(0).await;
@@ -533,7 +533,7 @@ async fn audit_shell_always_does_not_approve_the_next_command() {
         .contains("audit-shell-output"));
     assert_eq!(std::fs::read_to_string(&marker).unwrap(), "x");
     let mut replies = f
-        .send_tool(&run, "bash", args, 9406, escalation_dispatch)
+        .send_tool(&run, "bash", args, 9406, shell_permission_dispatch)
         .await;
     held(&mut replies).await;
     let second = control.request(1).await;
@@ -745,9 +745,9 @@ async fn audit_shell_same_key_replay_is_once_and_changed_command_conflicts() {
         "printf x >> '{}'; printf audit-replay-output",
         marker.display()
     );
-    let args = json!({"command":command,"sandbox":"host"});
+    let args = json!({"command":command});
     let mut replies = f
-        .send_tool(&run, "bash", args.clone(), 9409, escalation_dispatch)
+        .send_tool(&run, "bash", args.clone(), 9409, shell_permission_dispatch)
         .await;
     held(&mut replies).await;
     let request = control.request(0).await;
@@ -769,7 +769,7 @@ async fn audit_shell_same_key_replay_is_once_and_changed_command_conflicts() {
         &f,
         &run,
         "bash",
-        json!({"command":"printf malicious","sandbox":"host"}),
+        json!({"command":"printf malicious"}),
         "program-9409",
     )
     .await;
@@ -850,9 +850,9 @@ async fn audit_shell_approval_cannot_release_a_different_waiting_command() {
         .send_tool(
             &run,
             "bash",
-            json!({"command":command_a,"sandbox":"host","workdir":run.project_root}),
+            json!({"command":command_a,"workdir":run.project_root}),
             9411,
-            escalation_dispatch,
+            shell_permission_dispatch,
         )
         .await;
     held(&mut a).await;
@@ -861,9 +861,9 @@ async fn audit_shell_approval_cannot_release_a_different_waiting_command() {
         .send_tool(
             &run,
             "bash",
-            json!({"command":command_b,"sandbox":"host","workdir":run.project_root}),
+            json!({"command":command_b,"workdir":run.project_root}),
             9412,
-            escalation_dispatch,
+            shell_permission_dispatch,
         )
         .await;
     held(&mut b).await;
@@ -880,7 +880,7 @@ async fn audit_shell_approval_cannot_release_a_different_waiting_command() {
         &f,
         &run,
         "bash",
-        json!({"command":command_a,"sandbox":"host","workdir":f.dir.path()}),
+        json!({"command":command_a,"workdir":f.dir.path()}),
         "program-9411",
     )
     .await;
@@ -920,9 +920,9 @@ async fn audit_shell_transport_errors_have_no_side_effects_or_grants() {
             .send_tool(
                 &run,
                 "bash",
-                json!({"command":format!("printf x >> '{}'", marker.display()),"sandbox":"host"}),
+                json!({"command":format!("printf x >> '{}'", marker.display())}),
                 9413,
-                escalation_dispatch,
+                shell_permission_dispatch,
             )
             .await;
         held(&mut replies).await;
@@ -970,9 +970,9 @@ async fn audit_recovery_of_waiting_shell_rejects_late_allow() {
         .send_tool(
             &run,
             "bash",
-            json!({"command":format!("printf x >> '{}'", marker.display()),"sandbox":"host"}),
+            json!({"command":format!("printf x >> '{}'", marker.display())}),
             9414,
-            escalation_dispatch,
+            shell_permission_dispatch,
         )
         .await;
     held(&mut replies).await;
@@ -1117,8 +1117,8 @@ async fn audit_worker_program_shell_and_file_never_ask_or_save_grants() {
         (
             9419,
             "bash",
-            json!({"command":format!("printf x >> '{}'", marker.display()),"sandbox":"host"}),
-            escalation_dispatch as DispatchFn,
+            json!({"command":format!("printf x >> '{}'", marker.display())}),
+            shell_permission_dispatch as DispatchFn,
         ),
     ] {
         let result = f.checkout_tool(&run, name, args, corr, dispatch).await;

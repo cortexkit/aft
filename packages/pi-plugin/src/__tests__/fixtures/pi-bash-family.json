@@ -36,16 +36,11 @@
         },
         "escape_sandbox": {
           "type": "string",
-          "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells."
+          "description": "Ask to run this exact command outside the sandbox. It runs without asking when every program it starts is on this project's allowed list; otherwise the person approves it on their devices. Give a one-line reason (160 characters maximum). Not with runon."
         },
         "wait": {
           "type": "boolean",
           "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task."
-        },
-        "sandbox": {
-          "type": "string",
-          "const": "host",
-          "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled."
         },
         "background": {
           "type": "boolean",

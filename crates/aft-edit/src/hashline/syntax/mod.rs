@@ -773,14 +773,20 @@ fn parse_rem(remainder: &str, line: usize) -> Result<Operation, HashlineRejectio
 }
 
 fn parse_mv(remainder: &str, line: usize) -> Result<Operation, HashlineRejection> {
-    let destination = remainder.trim();
-    if destination.is_empty() || destination.split_whitespace().count() != 1 {
+    let destination = if let Some(quote @ ('"' | '\'')) = remainder.chars().next() {
+        remainder[1..].strip_suffix(quote)
+    } else {
+        (!remainder.contains(char::is_whitespace)).then_some(remainder)
+    };
+    let Some(destination) =
+        destination.filter(|path| !path.is_empty() && !path.contains(['"', '\'']))
+    else {
         return Err(HashlineRejection::parse(format!(
             "MV at line {line} requires exactly one destination path"
         )));
-    }
+    };
     Ok(Operation::Mv(MvOperation {
-        destination: unquote(destination).to_string(),
+        destination: destination.to_string(),
         line,
     }))
 }
@@ -862,18 +868,6 @@ fn parse_positive_usize(input: &str) -> Result<usize, HashlineRejection> {
         ));
     }
     Ok(value)
-}
-
-fn unquote(value: &str) -> &str {
-    value
-        .strip_prefix('"')
-        .and_then(|value| value.strip_suffix('"'))
-        .or_else(|| {
-            value
-                .strip_prefix('\'')
-                .and_then(|value| value.strip_suffix('\''))
-        })
-        .unwrap_or(value)
 }
 
 fn normalize_tag(tag: &str) -> Result<String, HashlineRejection> {
@@ -1559,6 +1553,39 @@ mod tests {
         assert!(parse_hashline_patch("[a.rs#CAFE]\nMV 1 -> b.rs").is_err());
         assert!(parse_hashline_patch("[a.rs#CAFE]\nREM\nPUT 1:\n+x").is_err());
         assert!(parse_hashline_patch("[a.rs#CAFE]\nMV b.rs\nCUT 1").is_err());
+    }
+
+    #[test]
+    fn parser_accepts_mv_destinations_with_spaces_in_matching_quotes() {
+        for argument in [r#""Meeting notes.md""#, "'Meeting notes.md'"] {
+            let patch = parse_hashline_patch(&format!("[notes.md#CAFE]\nMV {argument}"))
+                .expect("a quoted destination can contain spaces");
+            let Operation::Mv(operation) = &patch.sections[0].operations[0] else {
+                panic!("expected MV");
+            };
+            assert_eq!(operation.destination, "Meeting notes.md");
+        }
+    }
+
+    #[test]
+    fn parser_rejects_mv_destinations_without_exactly_one_path() {
+        for argument in [
+            "Meeting notes.md",
+            r#""a" "b""#,
+            r#""notes.md'"#,
+            "'notes.md",
+            "notes.md'",
+            r#""a'b.md""#,
+            "''",
+        ] {
+            let rejection = parse_hashline_patch(&format!("[notes.md#CAFE]\nMV {argument}"))
+                .expect_err("invalid MV destination");
+            assert_eq!(rejection.stage, RejectionStage::Parse, "{argument}");
+            assert_eq!(
+                rejection.message, "MV at line 2 requires exactly one destination path",
+                "{argument}"
+            );
+        }
     }
 
     #[test]

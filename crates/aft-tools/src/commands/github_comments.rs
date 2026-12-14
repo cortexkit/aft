@@ -283,6 +283,7 @@ impl CommentEditTarget {
                 "ordinal": ordinal,
                 "replacements": replacements,
                 "text": format!("{comment_url}\nComment ordinal: {ordinal}\n{SAFETY_NOTICE}"),
+                "diff": crate::edit::compute_diff_info(&body, &edited_body),
                 // GitHub caps a comment body at 65,536 characters, so its diff cannot grow large.
                 "metadata": { "diff": crate::edit::build_unbounded_unified_diff(resource_spelling, &body, &edited_body) },
             }),
