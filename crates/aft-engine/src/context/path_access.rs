@@ -270,6 +270,49 @@ impl super::AppContext {
         Ok(())
     }
 
+    /// Escape approval is not file access approval. Refuse known policy denials
+    /// even when the ordinary shell permission scan omits a project or temp path.
+    pub fn check_shell_escape_targets(
+        &self,
+        req_id: &str,
+        asks: &[crate::bash_permissions::PermissionAsk],
+        omitted: &[(AccessOperation, PathBuf)],
+    ) -> Result<(), Response> {
+        let policy = self.access_policy(req_id)?;
+        let named = asks
+            .iter()
+            .flat_map(|ask| &ask.targets)
+            .map(|target| (target.operation, target.kind, target.path.as_path()));
+        let omitted = omitted
+            .iter()
+            .map(|(op, path)| (*op, GrantKind::File, path.as_path()));
+        for (operation, kind, path) in named.chain(omitted) {
+            let identity = shell_policy_path(path);
+            match policy.decide_capability(operation, kind, &identity) {
+                // The ordinary outside-ask filter handles configured outside
+                // refusal, without taking away project or temp exemptions.
+                AccessDecision::Allow
+                | AccessDecision::Ask
+                | AccessDecision::Deny(AccessDenial::OutsideRoots) => continue,
+                AccessDecision::Deny(AccessDenial::Floor) => {
+                    return Err(Response::error(
+                        req_id,
+                        "path_access_denied",
+                        policy.floor_denial_message(operation, &identity, path, false),
+                    ));
+                }
+                AccessDecision::Deny(reason) => {
+                    return Err(Response::error(
+                        req_id,
+                        refusal_reason(&reason),
+                        format!("path '{}' is denied by the access policy", path.display()),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn build_access_policy(
         &self,
         req_id: &str,
