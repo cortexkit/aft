@@ -2758,7 +2758,6 @@ fn format_outline(response: &Response, mode: OutlineMode) -> String {
     }
 }
 
-// Mirrors packages/opencode-plugin/src/tools/reading.ts formatOutlineFilesText.
 fn format_outline_files_text(data: &Value) -> String {
     let text = format_outline_text(data);
     // Structure maps already carry their file-budget/walk trailer. Appending
@@ -2803,6 +2802,25 @@ fn format_outline_files_text(data: &Value) -> String {
         || !unchecked.is_empty();
 
     if !is_partial {
+        return text;
+    }
+
+    // Each recovered row already carries its own warning. Keep the legacy
+    // footer only if another gap also made the files outline incomplete.
+    let has_entries = |key: &str| data[key].as_array().is_some_and(|items| !items.is_empty());
+    if unchecked.is_empty()
+        && data["walk_truncated"] != true
+        && data["collection_truncated"] != true
+        && data["skipped_foreign_mounts"].as_u64().unwrap_or(0) == 0
+        && !has_entries("skipped_files")
+        && !has_entries("line_count_gaps")
+        && data["gaps"].as_array().is_some_and(|gaps| {
+            !gaps.is_empty()
+                && gaps
+                    .iter()
+                    .all(|gap| gap["code"] == crate::commands::outline::PARTIAL_OUTLINE)
+        })
+    {
         return text;
     }
 
@@ -5736,6 +5754,25 @@ mod outline_format_tests {
         let formatted = format_outline(&response, OutlineMode::Files);
         assert!(formatted.contains("walk truncated at 10000 files"));
         assert!(!formatted.contains("walk truncated at 200 files"));
+    }
+
+    #[test]
+    fn files_outline_recovery_warning_replaces_only_the_redundant_footer() {
+        let text = "code.ts\n  Partial outline: the parser encountered syntax it could not parse; some symbols may be missing or misplaced.";
+        let mut data = json!({
+            "text": text,
+            "complete": false,
+            "gaps": [{"path": "code.ts", "code": "partial_outline"}],
+        });
+        assert_eq!(format_outline_files_text(&data), text);
+
+        data["line_count_gaps"] = json!(["unreadable.txt"]);
+        let with_line_gap = format_outline_files_text(&data);
+        assert_eq!(with_line_gap.matches("Partial outline:").count(), 1);
+        assert!(
+            with_line_gap.ends_with("⚠ Partial result:"),
+            "{with_line_gap}"
+        );
     }
 
     /// A repository walk finds many files no parser claims — ignore files,
