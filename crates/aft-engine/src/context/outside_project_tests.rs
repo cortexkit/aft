@@ -439,6 +439,63 @@ fn outside_project_still_checks_known_writes_on_an_unreadable_shell_line() {
     }));
 }
 
+#[cfg(unix)]
+#[test]
+fn outside_project_refuses_literal_writes_in_unreadable_sed_and_rsync() {
+    let f = Fixture::new();
+    let _temp = access_policy::temp::override_roots_for_test(Vec::new());
+    let _route = access_policy::ask_route_guard(Some(consent()));
+    let root = f.target.with_file_name("project");
+    let target = f.target.display();
+    let outside = f.target.parent().unwrap().display();
+    for (command, absolute, unreadable) in [
+        (format!("sed -n 'w {target}\ne :' f"), true, true),
+        (
+            format!(r#"rsync --temp-dir '{outside}' f "$PWD/dest/""#),
+            true,
+            true,
+        ),
+        ("sed -n 'w ../outside.txt\ne :' f".into(), false, true),
+        (
+            r#"rsync --temp-dir "$PWD/.." f "$PWD/dest/""#.into(),
+            false,
+            true,
+        ),
+        ("sed -n 'w ../outside.txt' f".into(), true, false),
+    ] {
+        for setting in [
+            OutsideProject::Refuse,
+            OutsideProject::Ask,
+            OutsideProject::Allow,
+        ] {
+            f.set(setting);
+            let mut asks =
+                aft_shell::bash_permissions::scan::scan_with_project_root(&command, &root, &root);
+            let result = f.ctx.filter_bash_outside_asks("outside", &mut asks, true);
+            if absolute && setting == OutsideProject::Refuse {
+                let err = result.expect_err(&command);
+                assert_eq!(err.data["code"], "path_outside_root", "{command}");
+            } else {
+                result.unwrap_or_else(|error| panic!("{command} under {setting:?}: {error:?}"));
+                if unreadable {
+                    let [ask] = asks.as_slice() else {
+                        panic!("expected one unreadable ask for {command}: {asks:?}");
+                    };
+                    assert!(ask.unreadable, "{command}: {asks:?}");
+                    assert_eq!(ask.patterns, ["*"]);
+                } else {
+                    assert!(asks.iter().all(|ask| !ask.unreadable), "{asks:?}");
+                    assert_eq!(
+                        asks.iter().any(|ask| !ask.targets.is_empty()),
+                        setting == OutsideProject::Ask,
+                        "{asks:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn outside_project_distinguishes_powershell_reads_and_writes() {
     use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};

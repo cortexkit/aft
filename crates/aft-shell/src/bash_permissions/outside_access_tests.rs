@@ -23,6 +23,36 @@ fn outside() -> PathBuf {
 }
 
 #[test]
+fn unreadable_sed_keeps_a_literal_output_for_refusal() {
+    assert_unreadable_target("sed -n 'w /usr/aft-out\ne :' f", "aft-out");
+}
+
+#[test]
+fn unreadable_rsync_keeps_a_literal_temp_dir_for_refusal() {
+    assert_unreadable_target(r#"rsync --temp-dir /usr/aft-tmp f "$PWD/dest/""#, "aft-tmp");
+}
+
+fn assert_unreadable_target(command: &str, suffix: &str) {
+    let project = tempfile::tempdir().unwrap();
+    let asks = scan_with_syntax(
+        command,
+        project.path(),
+        project.path(),
+        None,
+        ShellSyntax::Bash,
+    );
+    let [ask] = asks.as_slice() else {
+        panic!("expected one unreadable Bash ask, got {asks:?}");
+    };
+    assert!(ask.unreadable, "{asks:?}");
+    let [target] = ask.targets.as_slice() else {
+        panic!("expected one known outside target, got {asks:?}");
+    };
+    assert_eq!(target.path, outside().join(suffix));
+    assert_eq!(target.operation, Write);
+}
+
+#[test]
 fn an_outside_working_folder_is_written_unless_every_command_only_reads() {
     let project = tempfile::tempdir().unwrap();
     let usr = outside();
