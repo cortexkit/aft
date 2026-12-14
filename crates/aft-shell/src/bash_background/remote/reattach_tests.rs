@@ -112,6 +112,43 @@ async fn exec_remote_reattach_hands_off_to_registry_that_already_replayed() {
 }
 
 #[tokio::test]
+async fn exec_remote_reattach_handoff_publishes_cancelled_call_in_successor() {
+    let daemon = outage_daemon_with_replay(OutageReplay::RejectedFrame).await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = PausedReattachClock::new(dir.path());
+    let mut pauses = clock.control_pauses();
+    let mut exits = clock.worker_exits();
+    let (_, task_id, _) =
+        persist_accepted_with_snapshot(dir.path(), daemon.connection.clone(), "true");
+    let original = registry();
+    original.replay_session(dir.path(), "session").unwrap();
+    next_pause(&mut pauses).await;
+    let successor = registry();
+    successor.replay_session(dir.path(), "session").unwrap();
+    original.note_cancelled_call(&task_id, "session");
+
+    original.detach();
+    tokio::time::timeout(TEST_LIMIT, exits.wait_for(|count| *count == 1))
+        .await
+        .expect("the original worker must hand off before exiting")
+        .unwrap();
+    assert_eq!(
+        successor.take_cancelled_call_notices("session"),
+        vec![format!(
+            "task {task_id} (job {}) from your cancelled call is still running; check it with bash_status or stop it with bash_kill",
+            id()
+        )]
+    );
+    assert!(successor.take_cancelled_call_notices("session").is_empty());
+
+    successor.detach();
+    tokio::time::timeout(TEST_LIMIT, exits.wait_for(|count| *count == 2))
+        .await
+        .expect("the successor worker must stop on detach")
+        .unwrap();
+}
+
+#[tokio::test]
 async fn exec_remote_reattach_rejected_frames_back_off_to_thirty_seconds() {
     let daemon = outage_daemon_with_replay(OutageReplay::RejectedFrame).await;
     let dir = tempfile::tempdir().unwrap();
