@@ -17,6 +17,7 @@ use lsp_types::{
 pub use super::edit_diagnostics::PostEditWaitOutcome;
 use super::event_ingress::{EventIngress, EventReceiver, EVENT_CAP};
 use super::initialize_cancellation::InitializeCancellation;
+pub(super) use super::merge_json_override;
 pub(crate) use super::registry::language_id_for_extension;
 use super::typescript_temp::typescript_server_temp_dir;
 use crate::alert_state::AcceptedDiagnosticSnapshot;
@@ -950,9 +951,8 @@ pub struct LspManager {
     background_pull_idle_waiters: Vec<Sender<()>>,
     rust_worker_policy: Arc<RustAnalyzerPolicy>,
     quiesced: std::sync::atomic::AtomicBool,
-    /// AFT-computed SourceKit scratch directories, keyed by the nearest Swift
-    /// package root. Deleted-checkout teardown uses these actual roots rather
-    /// than assuming the configured project root was the only Swift package.
+    /// AFT-computed SourceKit scratch by nearest package root, retained so
+    /// deleted-checkout teardown can reclaim nested packages too.
     sourcekit_scratch_paths: HashMap<PathBuf, super::sourcekit::ScratchPath>,
     /// Active server instances, keyed by (ServerKind, workspace_root).
     clients: HashMap<ServerKey, LspClient>,
@@ -6915,21 +6915,6 @@ fn find_project_typescript_sdk(source_file: &Path, project_root: &Path) -> Optio
             return None;
         }
         directory = parent;
-    }
-}
-
-pub(super) fn merge_json_override(base: &mut serde_json::Value, override_value: serde_json::Value) {
-    match (base, override_value) {
-        (serde_json::Value::Object(base), serde_json::Value::Object(override_fields)) => {
-            for (key, value) in override_fields {
-                if let Some(existing) = base.get_mut(&key) {
-                    merge_json_override(existing, value);
-                } else {
-                    base.insert(key, value);
-                }
-            }
-        }
-        (base, value) => *base = value,
     }
 }
 

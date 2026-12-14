@@ -83,6 +83,21 @@ impl From<serde_json::Error> for LspError {
     }
 }
 
+pub(crate) fn merge_json_override(base: &mut serde_json::Value, override_value: serde_json::Value) {
+    match (base, override_value) {
+        (serde_json::Value::Object(base), serde_json::Value::Object(override_fields)) => {
+            for (key, value) in override_fields {
+                if let Some(existing) = base.get_mut(&key) {
+                    merge_json_override(existing, value);
+                } else {
+                    base.insert(key, value);
+                }
+            }
+        }
+        (base, value) => *base = value,
+    }
+}
+
 fn check_lsp_initialization_options(
     config: &crate::config::Config,
     id: &str,
