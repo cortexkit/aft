@@ -104,6 +104,7 @@ fn launch(
             crate::windows_path::normalize_windows_path(&profile.temp_dir).into_os_string(),
         );
     }
+    crate::agent_child_env::gradle_home::use_task_gradle_home(&mut environment, &profile.temp_dir);
     let capture_pipes = matches!(shell, WindowsShell::Posix(_));
     if capture_pipes {
         environment.entry("HOME".into()).or_insert_with(|| {

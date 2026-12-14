@@ -14,6 +14,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
 
+pub(crate) mod gradle_home;
+pub(crate) use gradle_home::launcher_environment;
 mod launch_names;
 #[cfg(test)]
 pub(crate) use launch_names::bounded_bash_names;

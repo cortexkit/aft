@@ -5158,7 +5158,7 @@ fn isolated_environment_for_plan(
             task_launcher,
         } => {
             let mut environment =
-                sandboxed_child_environment(request_environment, &profile.temp_dir);
+                crate::agent_child_env::launcher_environment(request_environment, profile);
             crate::pinned_executable::task_environment(
                 task_launcher.as_deref().unwrap_or(launcher_path),
                 &mut environment,
@@ -5337,7 +5337,7 @@ pub(crate) fn completion_secrets(
     }
 }
 
-fn sandboxed_child_environment(
+pub(crate) fn sandboxed_child_environment(
     request_environment: &HashMap<String, String>,
     temp_dir: &Path,
 ) -> ChildEnvironment {
