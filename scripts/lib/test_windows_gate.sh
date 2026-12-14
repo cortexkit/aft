@@ -85,6 +85,33 @@ SH
   printf 'PASS: %s\n' "${FUNCNAME[0]}"
 }
 
+test_split_subc_targets_use_their_own_package() {
+  local temp output suite
+  temp=$(mktemp -d)
+  cat > "$temp/uname" <<'SH'
+#!/bin/sh
+printf 'MINGW64_NT-10.0\n'
+SH
+  cat > "$temp/git" <<'SH'
+#!/bin/sh
+case "$1" in
+  rev-parse) printf '0000000000000000000000000000000000000000\n' ;;
+  diff) printf '%s\0' crates/aft-subc/tests/health_status/subc/health/tests.rs ;;
+  ls-files) printf '%s\0' crates/aft-subc/tests/consent/subc/consent/tests.rs ;;
+esac
+SH
+  chmod +x "$temp/uname" "$temp/git"
+  output=$(PATH="$temp:$PATH" bash "$script" --plan 2>&1)
+  for suite in consent health_status; do
+    [[ "$output" == *"-p aft-subc --test $suite --features test-hooks"* ]] || fail "${FUNCNAME[0]} changed target $suite"
+  done
+  output=$(PATH="$temp:$PATH" bash "$script" --plan --test-target consent --filter card_check 2>&1)
+  [[ "$output" == *'-p aft-subc --test consent --features test-hooks card_check'* ]] || fail "${FUNCNAME[0]} explicit target"
+  rm -rf "$temp"
+  printf 'PASS: %s\n' "${FUNCNAME[0]}"
+}
+
 test_non_windows_host_refuses_with_runon_windows_guidance
 test_empty_test_run_is_rejected
 test_untracked_rust_changes_select_the_module_slice
+test_split_subc_targets_use_their_own_package
