@@ -91,8 +91,31 @@ add_job() {
   job_targets+=("$target")
   job_filters+=("$test_filter")
 }
+add_subc_suites() {
+  add_job test consent ''
+  add_job test health_status ''
+}
 select_path() {
   local path=$1 rest target test_file module test_filter
+  # A library filter cannot reach the dedicated aft-subc test harnesses.
+  # Keep the library slice below, and schedule both harnesses for unclassified
+  # aft-subc changes because either suite can depend on shared fixtures or code.
+  case "$path" in
+    crates/aft-subc/tests/consent/*|crates/aft-subc/src/subc/consent.rs|crates/aft-subc/src/subc/consent/*|\
+    crates/aft-subc/src/subc/consent_*.rs|crates/aft-subc/src/subc/access_grants.rs|crates/aft-subc/src/subc/access_grants/*|\
+    crates/aft-subc/src/subc/secret_consent.rs|crates/aft-subc/src/subc/secret_consent/*|\
+    crates/aft-subc/src/subc/card_presence.rs|crates/aft-subc/src/subc/sandbox_escape.rs)
+      add_job test consent '' ;;
+    crates/aft-subc/tests/health_status/*|crates/aft-subc/src/subc/health.rs|crates/aft-subc/src/subc/health/*|\
+    crates/aft-subc/src/subc/health_*.rs|crates/aft-subc/src/subc/perf_sweep.rs|crates/aft-subc/src/subc/perf_sweep/*|\
+    crates/aft-subc/src/subc/push.rs|crates/aft-subc/src/subc/push/*|\
+    crates/aft-subc/src/subc/installed_routes.rs|crates/aft-subc/src/subc/installed_routes/*|\
+    crates/aft-subc/src/subc/diagnostics_findings.rs)
+      add_job test health_status '' ;;
+    crates/aft-subc/*)
+      add_subc_suites ;;
+  esac
+
   case "$path" in
     Cargo.toml|Cargo.lock|build.rs|crates/aft/Cargo.toml|crates/aft/build.rs|crates/aft/src/lib.rs|crates/aft/src/context.rs|crates/aft/src/db.rs|crates/aft/src/executor.rs|crates/aft/src/config*.rs|crates/aft/src/subc_config.rs|crates/aft/src/executor/*|crates/aft/src/db/*|crates/aft-tokenizer/*|crates/aft-base/*|crates/aft-db/*)
       shared=1 ;;
@@ -110,10 +133,6 @@ select_path() {
     crates/aft-inspect/src/*.rs|crates/aft-shell/src/*.rs)
       module=${path#*/src/}; module=${module%%/*}; module=${module%.rs}
       add_job lib '' "$module::" ;;
-    crates/aft-subc/tests/consent/*)
-      add_job test consent '' ;;
-    crates/aft-subc/tests/health_status/*)
-      add_job test health_status '' ;;
     crates/aft/tests/*.rs)
       rest=${path#crates/aft/tests/}; target=${rest%%/*}; test_file=${rest##*/}
       if [[ "$target" == helpers || "$target" == fixtures ]]; then
@@ -151,14 +170,12 @@ else
       job_kinds=("${kept_kinds[@]}"); job_targets=("${kept_targets[@]}"); job_filters=("${kept_filters[@]}")
     fi
     add_job lib '' ''
+    add_subc_suites
   fi
 fi
 
 if ((full)); then add_job lib '' ''; add_job test integration ''; fi
-if ((full)) && [[ -z "$filter" ]]; then
-  add_job test consent ''
-  add_job test health_status ''
-fi
+if ((full)) && [[ -z "$filter" ]]; then add_subc_suites; fi
 if [[ -n "$filter" ]]; then
   job_kinds=(); job_targets=(); job_filters=()
   add_job lib '' "$filter"
