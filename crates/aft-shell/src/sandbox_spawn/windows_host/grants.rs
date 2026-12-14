@@ -100,6 +100,11 @@ pub(in crate::sandbox_spawn) fn resolve(
             mismatch_class: Some("wrong_principal"),
         };
     }
+    if worker_jail_active() && attempt.is_none() {
+        // Only the rerun carrying a worker's approved escape grant may leave
+        // the sandbox. A host-tier request without it keeps the native refusal.
+        return worker_jail_refusal("the command asked to leave the sandbox");
+    }
     if task_kind == SandboxTaskKind::BashPty {
         return SpawnPlan::Refused {
             code: "sandbox_unavailable",
