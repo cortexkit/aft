@@ -75,11 +75,10 @@ async fn sandbox_escape_admission_returns_preflight_refusal_without_minting_a_gr
 
 #[test]
 fn sandbox_escape_decode_declines_run_once_without_person_provenance() {
-    let cases: Value =
-        serde_json::from_str(include_str!(
-            "../../../../src/subc/fixtures/sandbox-escape-v1/cases.json"
-        ))
-        .unwrap();
+    let cases: Value = serde_json::from_str(include_str!(
+        "../../../../src/subc/fixtures/sandbox-escape-v1/cases.json"
+    ))
+    .unwrap();
     let mut record = cases["report-execution"]["reply"]["result"].clone();
     assert_eq!(
         escape::decode_record(&record).unwrap(),
@@ -1817,9 +1816,10 @@ async fn sandbox_escape_run_once_reads_a_blocked_path_at_off() {
 async fn sandbox_escape_windows_is_refused_before_filing() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
-    f.ctx
-        .update_config(|config| config.sandbox.profile.head = crate::config::SandboxMode::Strict);
-    let catalog = super::super::remote_policy::catalog(json!({}), &f.head, &f.ctx).unwrap();
+    f.ctx.update_config(|config| {
+        config.sandbox.profile.head = aft_base::config::SandboxMode::Strict
+    });
+    let catalog = remote_policy::catalog(json!({}), &f.head, &f.ctx).unwrap();
     let bash = catalog["tools"]
         .as_array()
         .unwrap()
