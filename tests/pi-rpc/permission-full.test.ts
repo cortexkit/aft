@@ -219,7 +219,7 @@ describe("permission matrix (real Pi RPC)", () => {
       const target = join(outsideDir, "legacy-blocked-write.txt");
       let uiRequestSeen = false;
       const toolEnd = await withPiTool(
-        { name: "write", arguments: { filePath: target, content: "new content\n" } },
+        { name: "write", arguments: { path: target, content: "new content\n" } },
         {
           message: `Write ${target}.`,
           aftConfigOverrides: { restrict_to_project_root: true },
