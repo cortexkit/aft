@@ -25,7 +25,7 @@ fn register_context(root: &Path) -> Arc<crate::context::AppContext> {
         ctx.hashline_bindings()
             .register(
                 root,
-                DEFAULT_SESSION_ID.into(),
+                DEFAULT_SESSION_ID,
                 crate::hashline::integration::RegistrationRequest {
                     configured_enabled: true,
                     edit_slot_survives: true,

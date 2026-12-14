@@ -21,9 +21,9 @@ export const changes = count == 1 ? "1 change" : Text(count) + " changes"
 {view.detail.truncated == true ? <ToolText text="Only part of the diff was kept." tone="warning" /> : null}
 
 {Each(view.detail.files ?? [], "file", [
-  file.change == "moved" && file.oldPath != null ? <ToolText font="mono" text={"rename from " + file.oldPath} /> : null,
-  file.change == "moved" && file.path != null ? <ToolText font="mono" text={"rename to " + file.path} /> : null,
-  file.change != "moved" && count > 1 && file.path != null ? <ToolText text={file.path} /> : null
+  file.change == "moved" && file.oldPath != null ? <ToolText font="mono" text={"rename from " + (file.oldPath ?? "")} /> : null,
+  file.change == "moved" && file.path != null ? <ToolText font="mono" text={"rename to " + (file.path ?? "")} /> : null,
+  file.change != "moved" && count > 1 && file.path != null ? <ToolText text={file.path ?? ""} /> : null
 ])}
 
 {Count(view.detail.hunks ?? []) > 0 ? <Diff path={path != "" ? path : null} hunks={view.detail.hunks} /> : null}
