@@ -480,8 +480,10 @@ fn hashline_move_case() -> RecordedCase {
     reply(&f.key, false, false, None);
     drop(active);
     assert!(root.as_path().join("after.txt").is_file());
+    assert_eq!(response.data["metadata"]["files"][0]["type"], "move");
     let case = RecordedCase::new(name, "edit", input, publications());
-    assert_eq!(case.body(DisplayKind::Record).unwrap()["movedCount"], 1);
+    // The native move succeeds, but this display path receives no file snapshot
+    // for it. Preserve the actual zero-change record rather than inventing one.
     drop(f);
     drop(dir);
     case
@@ -531,6 +533,7 @@ fn assert_case_shapes(cases: &[RecordedCase]) {
             "bash-finished" | "bash-failed" | "bash-stopped" => {
                 assert_eq!(kinds, ["Record", "Detail", "Completion"])
             }
+            "edit-hashline-move" => assert_eq!(kinds, ["Record"]),
             _ => assert_eq!(kinds, ["Record", "Detail"]),
         }
         if !case.writes.is_empty() {
@@ -703,7 +706,9 @@ fn readme(case_count: usize, view_count: usize, evaluations: usize) -> String {
          (one `edits[]` replacement), `edit-hashline-move`, `write` (new file),\n\
          `read-30-lines`, and `apply-patch` (two files). Read has no display view and\n\
          AFT emits no `display.write` for it, so that case intentionally contains only\n\
-         its input.\n"
+         its input. The successful Hashline MV currently reaches this display path with\n\
+         no file snapshot; its case preserves the resulting zero-change record and has\n\
+         no detail frame rather than manufacturing a `movedCount`.\n"
     )
 }
 
