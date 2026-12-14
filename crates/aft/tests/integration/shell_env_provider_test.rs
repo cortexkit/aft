@@ -15,14 +15,26 @@ fn configure(
     command: Vec<String>,
     watch: &[&str],
 ) {
+    configure_level(aft, project, storage, command, watch, "strict", true);
+}
+
+fn configure_level(
+    aft: &mut AftProcess,
+    project: &Path,
+    storage: &Path,
+    command: Vec<String>,
+    watch: &[&str],
+    level: &str,
+    bash_permissions: bool,
+) {
     let result = aft.send(
         &json!({
             "id":"provider-config", "command":"configure", "harness":"opencode",
-            "project_root":project, "storage_dir":storage, "bash_permissions":true,
+            "project_root":project, "storage_dir":storage, "bash_permissions":bash_permissions,
             "config":user_config(json!({
                 "git":{"co_author":"off"},
                 "bash":{"background":true},
-                "sandbox":{"profile":{"head":"strict", "worker":"strict"}},
+                "sandbox":{"profile":{"head":level, "worker":level}},
                 "shell":{"env_provider":{"kind":"custom", "command":command, "watch":watch}}
             }))
         })
@@ -133,6 +145,56 @@ fn shell_env_provider_native_cache_ignores_temp_keys_but_never_replays_temp_valu
         );
         assert!(aft.shutdown().success());
     }
+}
+
+#[test]
+fn shell_env_provider_cache_distinguishes_private_gradle_home_from_unset() {
+    let (fixture, mut aft) = fixture();
+    let project = fixture.path().join("project");
+    let storage = fixture.path().join("storage");
+    let provider = "printf 'run\\n' >> provider-runs; case ${GRADLE_USER_HOME+x} in \
+                    x) printf '{\"GRADLE_HOME_KIND\":\"private\"}';; \
+                    *) printf '{\"GRADLE_HOME_KIND\":\"unset\"}';; esac";
+    for (phase, (level, expected)) in [
+        ("credentials", "unset"),
+        ("strict", "private"),
+        ("credentials", "unset"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        configure_level(
+            &mut aft,
+            &project,
+            &storage,
+            vec!["/bin/sh".into(), "-c".into(), provider.into()],
+            &["project.env"],
+            level,
+            false,
+        );
+        for call_number in 0..2 {
+            let result = call(
+                &mut aft,
+                &format!("provider-gradle-{phase}-{call_number}"),
+                json!({"command":"printf 'provider selected %s' \"$GRADLE_HOME_KIND\"", "foreground_orchestrate":true, "compressed":false}),
+            );
+            assert_eq!(result["status"], "completed", "{level}: {result}");
+            assert!(
+                result["output"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("provider selected {expected}")),
+                "{level}: {result}"
+            );
+        }
+    }
+    let runs = std::fs::read_to_string(project.join("provider-runs")).unwrap();
+    assert_eq!(
+        runs.lines().count(),
+        2,
+        "one provider run per Gradle home kind"
+    );
+    assert!(aft.shutdown().success());
 }
 
 #[test]

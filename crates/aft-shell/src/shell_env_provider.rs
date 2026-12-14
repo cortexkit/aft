@@ -72,6 +72,7 @@ struct CacheKey {
     provider: ShellEnvProvider,
     workdir: PathBuf,
     base: [u8; 32],
+    private_gradle_home: bool,
     watched: Vec<FileStamp>,
 }
 
@@ -184,6 +185,7 @@ fn cache_key(
     provider: &ShellEnvProvider,
     cwd: &Path,
     base: &BTreeMap<OsString, OsString>,
+    private_gradle_home: bool,
 ) -> Option<CacheKey> {
     if provider.kind == ShellEnvProviderKind::Custom && provider.watch.is_empty() {
         return None;
@@ -210,6 +212,7 @@ fn cache_key(
         watched: watched_files(provider, &workdir, &paths),
         workdir,
         base: *hash.finalize().as_bytes(),
+        private_gradle_home,
     })
 }
 
@@ -222,8 +225,8 @@ pub(crate) fn apply(
 ) -> Option<String> {
     clear_request_control(environment);
     let provider = provider.filter(|_| !remote)?;
-    let base = base_environment(plan, environment);
-    let key = cache_key(provider, cwd, &base);
+    let (base, private_gradle_home) = base_environment(plan, environment);
+    let key = cache_key(provider, cwd, &base, private_gradle_home);
     let hit = key
         .as_ref()
         .and_then(|key| cache().lock().unwrap_or_else(|e| e.into_inner()).get(key));
@@ -268,8 +271,9 @@ pub(crate) fn apply(
 fn base_environment(
     plan: &SpawnPlan,
     overrides: &HashMap<String, String>,
-) -> BTreeMap<OsString, OsString> {
+) -> (BTreeMap<OsString, OsString>, bool) {
     let mut base = crate::sandbox_spawn::provider_base_environment(plan, overrides);
+    let mut private_gradle_home = false;
     if let Some(private_temp) = plan.temp_dir() {
         // Each sandbox receives a fresh private temp directory. Hash the base
         // before installing its temp variables or prepending macOS's private
@@ -280,13 +284,13 @@ fn base_environment(
                 base.insert(name.into(), value);
             }
         }
-        // Ignore the scratch Gradle home, but keep a caller-supplied home in
-        // the key when the launcher did not replace it.
+        // Key on the presence of a private Gradle home, not its path. A
+        // provider can distinguish it from an unset or caller-supplied home.
         let gradle_key = OsStr::new(GRADLE_USER_HOME);
-        if base
+        private_gradle_home = base
             .get(gradle_key)
-            .is_some_and(|home| home == task_gradle_home(private_temp).as_os_str())
-        {
+            .is_some_and(|home| home == task_gradle_home(private_temp).as_os_str());
+        if private_gradle_home {
             base.remove(gradle_key);
         }
         if let Some(path) = base.get(OsStr::new("PATH")) {
@@ -297,7 +301,7 @@ fn base_environment(
             }
         }
     }
-    base
+    (base, private_gradle_home)
 }
 
 fn cacheable_export(export: &Export, private_temp: Option<&Path>) -> bool {
@@ -778,18 +782,18 @@ mod tests {
         let output = project.path().join("output");
         let provider = fake(ShellEnvProviderKind::Mise, &output);
         let base = BTreeMap::from([("PATH".into(), OsString::from("base"))]);
-        let first = cache_key(&provider, project.path(), &base).unwrap();
+        let first = cache_key(&provider, project.path(), &base, false).unwrap();
         let mut changed_base = base.clone();
         changed_base.insert("PATH".into(), "changed".into());
         assert_ne!(
             first,
-            cache_key(&provider, project.path(), &changed_base).unwrap()
+            cache_key(&provider, project.path(), &changed_base, false).unwrap()
         );
         let mut changed_provider = provider.clone();
         changed_provider.timeout_ms = 3000;
         assert_ne!(
             first,
-            cache_key(&changed_provider, project.path(), &base).unwrap()
+            cache_key(&changed_provider, project.path(), &base, false).unwrap()
         );
         let mut lru = Cache::default();
         for timeout in 100..164 {
