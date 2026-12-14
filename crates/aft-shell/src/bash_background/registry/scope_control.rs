@@ -2,6 +2,16 @@
 
 use super::*;
 
+#[cfg(unix)]
+fn remote_worker_needed(task: &BgTask) -> bool {
+    task.lock_state().is_ok_and(|state| {
+        // A refusal can replace the remote run with a local fallback. Its
+        // still-running task then has no remote job to follow.
+        state.metadata.remote.is_some()
+            && (!state.metadata.is_terminal() || remote::needs_terminal_recovery(&state.metadata))
+    })
+}
+
 impl BgTaskRegistry {
     #[cfg(unix)]
     pub fn secret_authorization_scope_stamps(&self) -> Vec<subc_protocol::scope::ScopeStamp> {
@@ -383,10 +393,7 @@ impl BgTaskRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         task.remote_worker_running.store(false, Ordering::Release);
-        let unfinished = task.lock_state().is_ok_and(|state| {
-            !state.metadata.is_terminal() || remote::needs_terminal_recovery(&state.metadata)
-        });
-        if !unfinished {
+        if !remote_worker_needed(task) {
             return;
         }
         let adopter = claims.get(&task.task_id).and_then(|claim| {
@@ -460,10 +467,7 @@ impl BgTaskRegistry {
                     && !held
                     && !self.holds_remote_workers()
                     && !task.remote_worker_running.load(Ordering::Acquire)
-                    && task.lock_state().is_ok_and(|state| {
-                        !state.metadata.is_terminal()
-                            || remote::needs_terminal_recovery(&state.metadata)
-                    })
+                    && remote_worker_needed(&task)
                 {
                     self.resume_remote_task(&task_id)?;
                 }
