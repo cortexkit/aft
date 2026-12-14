@@ -389,8 +389,8 @@ pub fn separator() -> char {
     }
 
     /// After a restart the checkout's records fill the symbol cache with
-    /// the tables a parse gives, and outline then answers as a context that
-    /// parses every file does, without parsing.
+    /// the tables a parse gives. Outline parses once to learn whether the
+    /// parser recovered from unreadable syntax; later outlines reuse that verdict.
     #[test]
     fn a_restart_fills_the_symbol_cache_from_records_with_todays_tables() {
         let dir = tempfile::tempdir().unwrap();
@@ -422,18 +422,21 @@ pub fn separator() -> char {
             assert_eq!(work_counters::tree_parses(), before, "{source} was parsed");
             assert_eq!(warm, parsed, "{source}");
 
-            // Rust outlines also show the module layout, which no store
-            // keeps: they parse once, as after a load of the disk cache.
-            let rust = source.ends_with(".rs");
             let before = work_counters::cached_parser_parses();
             let answer = outline(&ctx, &path);
-            if !rust {
-                assert_eq!(
-                    work_counters::cached_parser_parses(),
-                    before,
-                    "{source}: outline parsed"
-                );
-            }
+            let after = work_counters::cached_parser_parses();
+            assert_eq!(
+                after,
+                before + 1,
+                "{source}: first outline needs one verdict"
+            );
+            let repeated = outline(&ctx, &path);
+            assert_eq!(
+                work_counters::cached_parser_parses(),
+                after,
+                "{source}: warm outline parsed again"
+            );
+            assert_eq!(repeated.data, answer.data, "{source}");
             let today = outline(&cold, &path);
             assert!(answer.success, "{source}: {:?}", answer.data);
             assert_eq!(answer.data, today.data, "{source}");
