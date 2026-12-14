@@ -104,8 +104,7 @@ pub fn ranked_oversized_first_response(
         lexical_score: Some(1.0),
         hybrid_boosted: false,
         exact: true,
-        exact_phrase_count: 1,
-        exact_window_lines: None,
+        textual_evidence: true,
         fusion_score: 1.0,
         snippet: "first match".into(),
     };

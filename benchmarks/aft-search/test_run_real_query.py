@@ -37,6 +37,7 @@ from search_quality_lib import (
     choose_stop,
     invariance_requests,
     validate_profile_score,
+    validate_scored_population,
 )
 from setup_corpus import parse_corpus_toml
 from vector_pack import read_pack, write_pack
@@ -697,6 +698,20 @@ class RealQueryRunnerTests(unittest.TestCase):
         )
         self.assertTrue(capability["probe_pages_differ"])
         validate_profile_score({"profile": "paged", "capability": capability, "rows": rows})
+
+    def test_scoped_row_passes_path_to_every_page_but_not_to_readiness(self) -> None:
+        document = manifest()
+        document["rows"][0]["path"] = "src"
+        client = FakeClient(total=500)
+        rows = score_manifest_rows(document, "paged", paged_capability(), client, Path("."))
+        self.assertNotIn("path", make_readiness_request(document))
+        self.assertTrue(client.calls)
+        self.assertTrue(all(call.get("path") == "src" for call in client.calls))
+        score = {"rows": rows}
+        validate_scored_population(document, score)
+        rows[0]["invariance_requests"][0][0].pop("path")
+        with self.assertRaisesRegex(InputFault, "replay_scope_mismatch"):
+            validate_scored_population(document, score)
 
     def test_page_zero_paths_preserve_cross_boundary_duplicate_cut(self) -> None:
         capability = {
