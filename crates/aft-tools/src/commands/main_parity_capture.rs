@@ -460,13 +460,33 @@ fn align_intended_deltas(name: &str, reference: &Value, found: &mut Value) {
     }
     metrics.retain(|key, _| !additions.contains_key(key));
 
-    const FINDINGS: &str = concat!(
-        "Duplicates: 0 duplicated lines (0.0% of 6 analyzed lines) across 0 files, 0 groups\n",
-        "Complexity: 0 functions at 10 or more.\n",
-        "Dead code: 1 (TypeScript 1):\n  a.ts::origin\n",
-        "Unused exports: 1:\n  a.ts::origin\n",
-        "TODOs: 1 (BUG 0, FIXME 0, HACK 0, TODO 1, XXX 0)\n\n",
-        "Not checked:\n",
+    // The pinned recording also predates the flag that marks a
+    // JavaScript-and-TypeScript-only section in a project holding other
+    // languages. Only the invalid-UTF-8 case adds such a file (b.rs).
+    let flagged = remove_coverage_flags(found);
+    assert_eq!(
+        flagged > 0,
+        !symbols_complete,
+        "{name}: language coverage flags"
+    );
+    // The count line names the languages the check covers only when the
+    // fixture also holds a file it doesn't cover (the invalid-UTF-8 case adds
+    // a Rust file).
+    let unused_exports = if symbols_complete {
+        "Unused exports: 1:\n"
+    } else {
+        "Unused exports: 1 (JavaScript and TypeScript only)\n"
+    };
+    let findings = format!(
+        concat!(
+            "Duplicates: 0 duplicated lines (0.0% of 6 analyzed lines) across 0 files, 0 groups\n",
+            "Complexity: 0 functions at 10 or more.\n",
+            "Dead code: 1 (TypeScript 1):\n  a.ts::origin\n",
+            "{unused_exports}  a.ts::origin\n",
+            "TODOs: 1 (BUG 0, FIXME 0, HACK 0, TODO 1, XXX 0)\n\n",
+            "Not checked:\n",
+        ),
+        unused_exports = unused_exports,
     );
     let (header, gaps) = if symbols_complete {
         ("FRESH", "")
@@ -480,8 +500,25 @@ fn align_intended_deltas(name: &str, reference: &Value, found: &mut Value) {
             ),
         )
     };
-    let inspect_text = format!("{header}\n\n{FINDINGS}{gaps}- Diagnostics: off for this project.");
+    let inspect_text = format!("{header}\n\n{findings}{gaps}- Diagnostics: off for this project.");
     align_inspect_text(name, reference, found, &inspect_text);
+}
+
+/// Removes every `includes_other_source_languages: true` from a reply and
+/// returns how many it removed.
+fn remove_coverage_flags(value: &mut Value) -> usize {
+    match value {
+        Value::Object(map) => {
+            let mut removed = 0;
+            if map.get("includes_other_source_languages") == Some(&Value::Bool(true)) {
+                map.shift_remove("includes_other_source_languages");
+                removed += 1;
+            }
+            removed + map.values_mut().map(remove_coverage_flags).sum::<usize>()
+        }
+        Value::Array(items) => items.iter_mut().map(remove_coverage_flags).sum(),
+        _ => 0,
+    }
 }
 
 fn align_inspect_text(name: &str, reference: &Value, found: &mut Value, text: &str) {
