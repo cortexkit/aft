@@ -411,6 +411,54 @@ fn common_writers_report_the_files_they_write() {
 }
 
 #[test]
+fn gpg_auxiliary_outputs_are_writes_even_in_verify_mode() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let rows = [
+        (
+            "status",
+            "gpg --batch --status-file /usr/x --verify local.sig local.txt",
+        ),
+        (
+            "logger",
+            "gpg --batch --logger-file=/usr/x --verify local.sig local.txt",
+        ),
+        (
+            "attribute",
+            "gpg --batch --attribute-file /usr/x --verify local.sig local.txt",
+        ),
+        (
+            "primary-and-status",
+            "gpg --output local.gpg --status-file /usr/x --encrypt local.txt",
+        ),
+    ];
+    assert_rows(&rows, &scan, |asks| {
+        targets(asks).any(|target| {
+            target.path == Path::new("/usr/x") && target.operation == AccessOperation::Write
+        })
+    });
+}
+
+#[test]
+fn writer_option_values_do_not_fake_read_only_modes() {
+    let (_temp, project) = project();
+    let scan = scanner(&project);
+    let rows = [
+        (
+            "sqlite-separator",
+            "sqlite3 -separator -readonly /usr/x .tables",
+        ),
+        (
+            "sqlite-nullvalue",
+            "sqlite3 -nullvalue --readonly /usr/x .tables",
+        ),
+        ("gpg-comment", "gpg --comment --verify --sign /usr/x"),
+        ("gpg-recipient", "gpg -r -d --encrypt /usr/x"),
+    ];
+    assert_rows(&rows, &scan, writes_usr);
+}
+
+#[test]
 fn sqlite_uris_with_unmodeled_paths_require_exact_approval() {
     let (_temp, project) = project();
     let scan = scanner(&project);
