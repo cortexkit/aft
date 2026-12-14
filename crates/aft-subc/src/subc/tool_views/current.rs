@@ -162,6 +162,41 @@ pub(super) fn move_to_current_catalog(entry: &mut Shipped) {
     entry.history.push(manifest);
 }
 
+/// Keeps adjacent declarations out of occipital-lang 0.1.19's row-block parser.
+/// Earlier history remains byte-identical; only the newly served revision changes.
+pub(super) fn append_declaration_spacing(entry: &mut Shipped) {
+    let mut manifest = entry.history.last().expect("served view").clone();
+    for slot in ["row", "page"] {
+        let source = manifest.template[slot]["source"].as_str().unwrap();
+        manifest.template[slot]["source"] = json!(separate_declarations(source));
+    }
+    manifest.template_revision += 1;
+    entry.history.push(manifest);
+}
+
+pub(super) fn separate_declarations(source: &str) -> String {
+    let lines: Vec<_> = source.split('\n').collect();
+    let mut separated = String::with_capacity(source.len());
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        separated.push_str(line);
+        if line.starts_with("export const ") {
+            let next = (index + 1..lines.len()).find(|next| !lines[*next].trim().is_empty());
+            if next.is_some_and(|next| lines[next].starts_with("export const ")) {
+                separated.push_str("\n\n");
+                index = next.unwrap();
+                continue;
+            }
+        }
+        if index + 1 < lines.len() {
+            separated.push('\n');
+        }
+        index += 1;
+    }
+    separated
+}
+
 pub(in crate::subc) fn with_bash_title(template: &str) -> String {
     // Sessions and apps pin the bash row view's template digest. Expanding the
     // shared title in place leaves the row's hashed template source byte-identical.

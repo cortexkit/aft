@@ -159,6 +159,7 @@ pub(crate) static SHIPPED: LazyLock<BTreeMap<String, Shipped>> = LazyLock::new(|
         current::append_current_file_page(entry);
         current::append_shell_output_catalog(entry);
         current::move_to_current_catalog(entry);
+        current::append_declaration_spacing(entry);
     }
     shipped
 });
@@ -415,7 +416,10 @@ mod tests {
                 current.template[slot]["catalog"]["digest"],
                 current::CATALOG_DIGEST
             );
-            assert_eq!(current.template[slot]["source"], source);
+            assert_eq!(
+                current.template[slot]["source"],
+                json!(current::separate_declarations(source))
+            );
         }
         assert!(!current.template.to_string().contains("apply_patch"));
         assert!(bus_snapshot().iter().any(|(pin, _)| pin == &new_pin));
@@ -431,7 +435,7 @@ mod tests {
         let pin = hashline.schema_pin().encode().unwrap();
         assert!(VERSIONED_VIEW_PINS.contains(&pin));
         let view = view(&pin).unwrap();
-        assert_eq!(view.template_revision, 10);
+        assert_eq!(view.template_revision, 11);
         assert!(view.check_pin(&pin).unwrap());
         assert_eq!(
             view.tool.as_ref().unwrap().input_schema,
@@ -511,7 +515,17 @@ mod tests {
             occipital_registry::view::tool_catalog_digest()
         );
         for (pin, entry) in SHIPPED.iter() {
-            let (latest, history) = entry.history.split_last().unwrap();
+            let (spaced, history) = entry.history.split_last().unwrap();
+            let (latest, history) = history.split_last().unwrap();
+            assert_eq!(spaced.template_revision, latest.template_revision + 1);
+            assert_eq!(spaced.record_schema, latest.record_schema);
+            let mut expected = latest.template.clone();
+            for slot in ["row", "page"] {
+                expected[slot]["source"] = json!(current::separate_declarations(
+                    latest.template[slot]["source"].as_str().unwrap()
+                ));
+            }
+            assert_eq!(spaced.template, expected, "{pin}");
             let (previous, mut history) = history.split_last().unwrap();
             assert_eq!(latest.template_revision, previous.template_revision + 1);
             assert_eq!(latest.record_schema, previous.record_schema);
