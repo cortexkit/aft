@@ -349,7 +349,9 @@ impl AppContext {
 
     /// Shut down a deleted root's analyzers before reclaiming their on-disk state.
     pub(super) fn shutdown_deleted_root_lsp(&self) {
-        self.lsp_manager.lock().shutdown_all();
+        let cache_dir = self.cache_dir();
+        let mut manager = self.lsp_manager.lock();
+        manager.shutdown_all();
         let Some(root) = self
             .canonical_cache_root_opt()
             .or_else(|| self.config().project_root.clone())
@@ -358,7 +360,7 @@ impl AppContext {
         };
         // Removal is best effort so a foreign or busy directory cannot extend
         // shutdown after the deleted root's resources have been released.
-        let _ = crate::lsp::remove_sourcekit_scratch_for_deleted_root(&self.cache_dir(), &root);
+        let _ = manager.remove_sourcekit_scratch_for_deleted_root(&cache_dir, &root);
     }
 
     pub fn app(&self) -> Arc<App> {
@@ -433,9 +435,10 @@ mod sourcekit_scratch_tests {
             }
         }
         let scratch = |workspace: &Path| {
+            let workspace = crate::path_identity::canonicalize_normalized(workspace);
             ctx.cache_dir()
                 .join("inspect")
-                .join(crate::path_identity::project_scope_key(workspace))
+                .join(crate::path_identity::project_scope_key(&workspace))
                 .join("sourcekit-lsp")
         };
         let root_scratch = scratch(&root);

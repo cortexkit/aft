@@ -950,6 +950,10 @@ pub struct LspManager {
     background_pull_idle_waiters: Vec<Sender<()>>,
     rust_worker_policy: Arc<RustAnalyzerPolicy>,
     quiesced: std::sync::atomic::AtomicBool,
+    /// AFT-computed SourceKit scratch directories, keyed by the nearest Swift
+    /// package root. Deleted-checkout teardown uses these actual roots rather
+    /// than assuming the configured project root was the only Swift package.
+    sourcekit_scratch_paths: HashMap<PathBuf, super::sourcekit::ScratchPath>,
     /// Active server instances, keyed by (ServerKind, workspace_root).
     clients: HashMap<ServerKey, LspClient>,
     inspect_rust_checks: HashMap<
@@ -1291,6 +1295,7 @@ impl LspManager {
             retired_events_dropped: 0,
             rust_worker_policy: Arc::default(),
             quiesced: std::sync::atomic::AtomicBool::new(false),
+            sourcekit_scratch_paths: HashMap::new(),
             clients: HashMap::new(),
             #[cfg(test)]
             startup_finished_hook: None,
@@ -6330,7 +6335,7 @@ impl LspManager {
 
     #[cfg(test)]
     fn prepare_spawn(
-        &self,
+        &mut self,
         def: &ServerDef,
         root: &Path,
         source_file: &Path,
@@ -6348,7 +6353,7 @@ impl LspManager {
     /// Gather everything a spawn needs from manager state, so the spawn and
     /// its `initialize` handshake can run without the manager lock.
     fn prepare_spawn_with_folders(
-        &self,
+        &mut self,
         def: &ServerDef,
         root: &Path,
         source_file: &Path,
@@ -6362,6 +6367,15 @@ impl LspManager {
         }
         let mut initialization_options =
             initialization_options_for_spawn(def, source_file, root, config)?;
+        if let Some(scratch) = super::sourcekit::computed_scratch_for_spawn(
+            def,
+            root,
+            config,
+            initialization_options.as_ref(),
+        ) {
+            let workspace_root = crate::path_identity::canonicalize_normalized(root);
+            self.sourcekit_scratch_paths.insert(workspace_root, scratch);
+        }
         let has_binary_override = self.binary_overrides.contains_key(&def.kind)
             || (matches!(def.kind, ServerKind::TypeScript(_))
                 && self
@@ -6742,7 +6756,7 @@ fn initialization_options_for_spawn(
         return Ok(Some(options));
     }
     if def.kind != ServerKind::Astro {
-        return Ok(super::sourcekit::for_spawn(def, server_root, config));
+        return super::sourcekit::for_spawn(def, server_root, config);
     }
     if def
         .initialization_options
