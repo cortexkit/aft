@@ -1928,6 +1928,8 @@ fn handle_read_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     // cap can shorten those notices, never published rows.
     let render_options = crate::hashline::snapshot::RenderOptions {
         reserved_bytes: 10 * 1024,
+        max_raw_text_json_bytes: raw_text::wants_hashline_text(req)
+            .then_some(raw_text::MAX_HASHLINE_JSON_BYTES),
         ..Default::default()
     };
     #[cfg(test)]
@@ -4828,9 +4830,9 @@ mod hashline_wiring_tests {
         assert!(tagged.data["hashline_tag"].is_string());
         let content = tagged.data["content"].as_str().unwrap();
         assert!(!content.contains("\n23:"));
-        assert!(content.contains("\n24:short\n"));
+        assert!(!content.contains("\n24:short\n"));
         let notice = content.lines().next_back().unwrap();
-        assert!(notice.ends_with("lines 23-23 are not addressable)"));
+        assert!(notice.ends_with("lines 23-24 are not addressable)"));
         let raw = tagged.data["hashline_raw_text"].as_str().unwrap();
         assert_eq!(raw.len(), prefix.len() + notice.len() + 1);
         assert_eq!(raw, format!("{prefix}{notice}\n"));
@@ -4854,7 +4856,7 @@ mod hashline_wiring_tests {
         assert!(tagged.success, "read failed: {}", tagged.data["code"]);
         assert!(tagged.data["hashline_tag"].is_string());
         assert_eq!(tagged.data["hashline_tag"], display.data["hashline_tag"]);
-        assert_eq!(tagged.data["content"], display.data["content"]);
+        assert!(!tagged.data["content"].as_str().unwrap().contains("\n1:"));
         let raw = tagged.data["hashline_raw_text"].as_str().unwrap();
         assert_eq!(raw.len(), RAW_HASHLINE_BUDGET_NOTE.len());
         assert_eq!(raw, RAW_HASHLINE_BUDGET_NOTE);
@@ -4877,14 +4879,21 @@ mod hashline_wiring_tests {
         assert!(tagged.success, "read failed: {}", tagged.data["code"]);
         assert!(tagged.data["hashline_tag"].is_string());
         let content = tagged.data["content"].as_str().unwrap();
-        assert!(content.contains("\n2:ww"));
-        assert!(content.contains("\n3:after\n"));
+        assert!(!content.contains("\n2:ww"));
+        assert!(!content.contains("\n3:after\n"));
         let raw = tagged.data["hashline_raw_text"].as_str().unwrap();
         assert_eq!(
             raw.len(),
             "before\r\n".len() + RAW_HASHLINE_BUDGET_NOTE.len()
         );
         assert_eq!(raw, format!("before\r\n{RAW_HASHLINE_BUDGET_NOTE}"));
+        // Continuation starts after the text's last row, not after rows that
+        // only the numbered display and tag retained.
+        assert_eq!(tagged.data["start_line"], 1);
+        assert_eq!(tagged.data["end_line"], 1);
+        assert_eq!(tagged.data["lines_read"], 1);
+        assert_eq!(tagged.data["truncated"], true);
+        assert_eq!(tagged.data["complete"], false);
     }
 
     #[test]
@@ -4925,7 +4934,7 @@ mod hashline_wiring_tests {
         assert!(tagged.success, "read failed: {}", tagged.data["code"]);
         assert!(tagged.data["hashline_tag"].is_string());
         assert_eq!(tagged.data["hashline_tag"], display.data["hashline_tag"]);
-        assert_eq!(tagged.data["content"], display.data["content"]);
+        assert!(!tagged.data["content"].as_str().unwrap().contains("\n1:"));
         let raw = tagged.data["hashline_raw_text"].as_str().unwrap();
         assert_eq!(raw.len(), RAW_HASHLINE_BUDGET_NOTE.len());
         assert_eq!(raw, RAW_HASHLINE_BUDGET_NOTE);
