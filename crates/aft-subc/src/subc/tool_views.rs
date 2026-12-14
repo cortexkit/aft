@@ -160,6 +160,7 @@ pub(crate) static SHIPPED: LazyLock<BTreeMap<String, Shipped>> = LazyLock::new(|
         current::append_shell_output_catalog(entry);
         current::move_to_current_catalog(entry);
         current::append_declaration_spacing(entry);
+        current::append_bash_detail_output(entry);
     }
     shipped
 });
@@ -439,7 +440,7 @@ mod tests {
         let pin = hashline.schema_pin().encode().unwrap();
         assert!(VERSIONED_VIEW_PINS.contains(&pin));
         let view = view(&pin).unwrap();
-        assert_eq!(view.template_revision, 11);
+        assert_eq!(view.template_revision, 12);
         assert!(view.check_pin(&pin).unwrap());
         assert_eq!(
             view.tool.as_ref().unwrap().input_schema,
@@ -519,7 +520,20 @@ mod tests {
             occipital_registry::view::tool_catalog_digest()
         );
         for (pin, entry) in SHIPPED.iter() {
-            let (spaced, history) = entry.history.split_last().unwrap();
+            let mut history = entry.history.as_slice();
+            if entry.tool.name == "bash" {
+                let (retained, previous) = history.split_last().unwrap();
+                let spaced = previous.last().unwrap();
+                assert_eq!(retained.template_revision, spaced.template_revision + 1);
+                assert_eq!(retained.record_schema, spaced.record_schema);
+                assert_eq!(retained.template["row"], spaced.template["row"]);
+                assert_eq!(
+                    retained.template["page"]["catalog"],
+                    spaced.template["page"]["catalog"]
+                );
+                history = previous;
+            }
+            let (spaced, history) = history.split_last().unwrap();
             let (latest, history) = history.split_last().unwrap();
             assert_eq!(spaced.template_revision, latest.template_revision + 1);
             assert_eq!(spaced.record_schema, latest.record_schema);

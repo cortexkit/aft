@@ -203,6 +203,30 @@ pub(super) fn use_hashline_edit_templates(manifest: &mut ViewManifest) {
     manifest.template_revision += 1;
 }
 
+pub(super) fn append_bash_detail_output(entry: &mut Shipped) {
+    if entry.tool.name != "bash" {
+        return;
+    }
+    let mut manifest = entry.history.last().expect("served bash view").clone();
+    let has_tail = manifest
+        .record_schema
+        .completion_fields
+        .contains_key("tail");
+    let (tail, has_tail_expression) = if has_tail {
+        (
+            "{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" tone={line.tone ?? \"neutral\"} text={line.text} />)}",
+            "Count(view.completion.tail ?? []) > 0",
+        )
+    } else {
+        ("", "false")
+    };
+    manifest.template["page"]["source"] = json!(include_str!("bash-retained-output.page.ui")
+        .replace("$BASH_COMPLETION_TAIL", tail)
+        .replace("$BASH_HAS_TAIL", has_tail_expression));
+    manifest.template_revision += 1;
+    entry.history.push(manifest);
+}
+
 pub(in crate::subc) fn with_bash_title(template: &str) -> String {
     // Sessions and apps pin the bash row view's template digest. Expanding the
     // shared title in place leaves the row's hashed template source byte-identical.

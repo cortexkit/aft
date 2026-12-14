@@ -267,7 +267,7 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
 fn report_display_files(envelope: &TransactionEnvelope, files: &[DisplayFileBytes]) {
     let mut outcomes = envelope.files.iter();
     for file in files {
-        // The byte projection folds the source row into a completed move. Use
+        // The display file list folds the source row into a completed move. Use
         // the transaction's canonical paths, not the spellings in the patch.
         let outcome = outcomes
             .next()

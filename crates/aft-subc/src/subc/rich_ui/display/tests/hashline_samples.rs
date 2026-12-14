@@ -206,7 +206,10 @@ esac
                 concat!(
                     module_path!(),
                     "::hashline_display_reports_comment_edits_without_a_project_path"
-                ),
+                )
+                .split_once("::")
+                .unwrap()
+                .1,
             ])
             .env(CHILD, "1")
             .env("PATH", path)
