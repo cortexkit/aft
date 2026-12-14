@@ -455,7 +455,7 @@ export async function withOutsidePermissions<T extends Record<string, unknown>>(
         }>
       | undefined;
     // Only outside-path asks are answered here, and only they are ever
-    // approved without a prompt. Any other ask (a bash rule, an escalation, a
+    // approved without a prompt. Any other ask (a bash rule, a
     // kind a later engine adds) goes back to the caller untouched, so it can
     // never be approved silently.
     if (!asks?.length || !asks.every(isOutsideAccessAsk)) {

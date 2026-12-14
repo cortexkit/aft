@@ -64,18 +64,21 @@ pub(crate) static SHIPPED: LazyLock<BTreeMap<String, Shipped>> = LazyLock::new(|
         .find(|entry| entry.tool.name == "bash" && entry.tool.semantics == BASH_SEMANTICS)
         .expect("shipped bash tail view");
     let manifest = bash_tail.history.last().unwrap().clone();
-    // Bash majors 1 and 2 used these schemas. Freeze the last published metadata so
-    // older pins keep their view after the current Bash schema changes.
-    let previous: BTreeMap<String, Value> =
-        serde_json::from_str(include_str!("tool_views/bash-before-escape-schemas.json"))
-            .expect("previous bash view schemas");
-    for (digest, schema) in previous {
+    // Keep display views for records written before the escape schema and
+    // before the removal of the old host option.
+    let previous = [
+        include_str!("tool_views/bash-before-escape-schemas.json"),
+        include_str!("tool_views/bash-before-host-removal-schemas.json"),
+    ];
+    for (digest, schema) in previous.into_iter().flat_map(|source| {
+        serde_json::from_str::<BTreeMap<String, Value>>(source).expect("previous bash view schemas")
+    }) {
         assert_eq!(
             cortexkit_role_tool_provider::catalog::schema_digest(&schema).unwrap(),
             digest
         );
         let pin = SchemaPin::new("bash", digest, BASH_SEMANTICS);
-        assert!(versions::was_bash_1_1_legacy_pin(&pin));
+        assert!(versions::shipped_major(&pin.encode().unwrap()).is_some());
         shipped.insert(
             pin.encode().expect("previous bash schema pin"),
             Shipped {
@@ -738,7 +741,7 @@ mod tests {
                 .unwrap();
             assert_eq!(bash.semantics, 3);
             let current = bash.schema_pin().encode().unwrap();
-            assert!(current.ends_with(":1"), "{current}");
+            assert!(current.ends_with(":3"), "{current}");
             let old_major_one = ToolMajorPin::new("bash", old_digest, 1).encode().unwrap();
             let previous_major_one = ToolMajorPin::new("bash", major_two_digest, 1)
                 .encode()

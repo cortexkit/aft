@@ -125,11 +125,8 @@ fn shell_env_provider_native_cache_ignores_temp_keys_but_never_replays_temp_valu
 #[test]
 fn shell_env_provider_host_approval_freezes_environment_and_refuses_changed_input() {
     let (fixture, mut aft) = fixture();
-    let params = json!({"command":"project-node; printf '%s' \"$GIT_AUTHOR_NAME\"", "sandbox":"host", "foreground_orchestrate":true, "compressed":false});
-    let asked = call(&mut aft, "provider-host-ask", params.clone());
-    assert_eq!(asked["code"], "permission_required", "{asked}");
-    let grant = asked["asks"][0]["grant_id"].as_str().unwrap();
-    // Escalation and the command scanner are separate authorization boundaries.
+    let params = json!({"command":"project-node; printf '%s' \"$GIT_AUTHOR_NAME\"", "escape_sandbox":"Read the provider environment once.", "foreground_orchestrate":true, "compressed":false});
+    // The escape card and the command scanner are separate authorization boundaries.
     // Cover both printf spellings: the scanner checks the command as written
     // and the form with the literal format string unquoted.
     let grants = |grant: &str| {
@@ -141,6 +138,10 @@ fn shell_env_provider_host_approval_freezes_environment_and_refuses_changed_inpu
         ])
     };
     let mut retry = params.clone();
+    retry["permissions_granted"] = grants("");
+    let asked = call(&mut aft, "provider-host-ask", retry.clone());
+    assert_eq!(asked["code"], "sandbox_escape_required", "{asked}");
+    let grant = asked["sandbox_escape"]["grant_id"].as_str().unwrap();
     retry["permissions_granted"] = grants(grant);
     let ran = call(&mut aft, "provider-host-retry", retry);
     assert_eq!(ran["status"], "completed", "{ran}");
@@ -163,9 +164,10 @@ fn shell_env_provider_host_approval_freezes_environment_and_refuses_changed_inpu
         1,
         "the retry must use the approved environment without rerunning custom provider"
     );
-    let asked = call(&mut aft, "provider-host-ask-changed", params.clone());
-    let grant = asked["asks"][0]["grant_id"].as_str().unwrap();
     let mut changed = params;
+    changed["permissions_granted"] = grants("");
+    let asked = call(&mut aft, "provider-host-ask-changed", changed.clone());
+    let grant = asked["sandbox_escape"]["grant_id"].as_str().unwrap();
     changed["permissions_granted"] = grants(grant);
     changed["env"] = json!({"EXTRA":"changed after approval"});
     let refused = call(&mut aft, "provider-host-changed", changed);
@@ -197,9 +199,9 @@ fn shell_env_provider_host_temp_layout_lives_only_until_the_approved_task_ends()
         } else {
             "printf '%s' \"$GIT_AUTHOR_NAME\""
         };
-        let mut params = json!({"command":command, "sandbox":"host", "foreground_orchestrate":true, "compressed":false});
+        let mut params = json!({"command":command, "escape_sandbox":"Read the provider environment once.", "foreground_orchestrate":true, "compressed":false});
         let asked = call(&mut aft, "provider-temp-ask", params.clone());
-        assert_eq!(asked["code"], "permission_required", "{asked}");
+        assert_eq!(asked["code"], "sandbox_escape_required", "{asked}");
         let path = std::path::PathBuf::from(
             std::fs::read_to_string(fixture.path().join("project/preflight-path")).unwrap(),
         );
@@ -208,7 +210,7 @@ fn shell_env_provider_host_temp_layout_lives_only_until_the_approved_task_ends()
             references_temp,
             "only an exported scratch path needs a retained layout"
         );
-        params["permissions_granted"] = json!([asked["asks"][0]["grant_id"]]);
+        params["permissions_granted"] = json!([asked["sandbox_escape"]["grant_id"]]);
         let result = call(&mut aft, "provider-temp-retry", params);
         assert_eq!(result["status"], "completed", "{result}");
         assert!(
