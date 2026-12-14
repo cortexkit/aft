@@ -271,13 +271,32 @@ fn repull_on_new_server(
         Ok(_) => {}
         Err(err) => return Err(format!("could not open the file for analysis: {err}")),
     }
-    match pull_unlocked(ctx, key, file, deadline) {
-        Ok((PullFileOutcome::Full { .. } | PullFileOutcome::Unchanged, diagnostics)) => {
-            Ok(diagnostics)
+    // Pyright registers its document-diagnostics provider only after its
+    // startup has finished, so the new server can decline a pull at first.
+    // Wait for the registration within the budget, as the rest of the sweep
+    // does for a late registration, instead of taking the refusal as final.
+    loop {
+        let registered = {
+            let mut lsp = manager.lock();
+            lsp.drain_events();
+            lsp.server_supports_pull_for_file(key, file)
+        };
+        if registered {
+            match pull_unlocked(ctx, key, file, deadline) {
+                Ok((PullFileOutcome::Full { .. } | PullFileOutcome::Unchanged, diagnostics)) => {
+                    return Ok(diagnostics)
+                }
+                Ok((PullFileOutcome::PullNotSupported, _)) => {}
+                Ok((PullFileOutcome::RequestFailed { reason }, _)) => return Err(reason),
+                Ok((other, _)) => return Err(format!("{other:?}")),
+                Err(err) => return Err(err.to_string()),
+            }
         }
-        Ok((PullFileOutcome::RequestFailed { reason }, _)) => Err(reason),
-        Ok((other, _)) => Err(format!("{other:?}")),
-        Err(err) => Err(err.to_string()),
+        let now = Instant::now();
+        if now >= deadline || cancellation_requested() {
+            return Err(NO_PUBLISH_REASON.into());
+        }
+        std::thread::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(now)));
     }
 }
 
