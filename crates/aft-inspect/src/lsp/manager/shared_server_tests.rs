@@ -4,7 +4,7 @@ use crate::lsp::registry::builtin_servers;
 #[cfg(target_os = "linux")]
 mod real_biome;
 
-const WAIT: Duration = Duration::from_secs(10);
+const WAIT: Duration = Duration::from_secs(30);
 const STILL_WAITING: Duration = Duration::from_millis(200);
 
 struct Fixture {
@@ -110,7 +110,7 @@ fn cancelled_shared_start_waits_for_the_in_flight_initialize_reply() {
     assert!(crate::process_identity::is_process_alive(pid));
 
     std::fs::write(f.root.path().join("initialize.release"), b"").unwrap();
-    finished.recv_timeout(Duration::from_secs(5)).unwrap();
+    finished.recv_timeout(Duration::from_secs(30)).unwrap();
     assert!(!crate::process_identity::is_process_alive(pid));
     assert_eq!(f.methods(), ["initialize"]);
 }

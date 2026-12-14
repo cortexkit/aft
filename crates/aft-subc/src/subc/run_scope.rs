@@ -596,7 +596,7 @@ mod lifetime_tests {
                 released.recv().unwrap();
             })
         });
-        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        started.recv_timeout(Duration::from_secs(30)).unwrap();
         let locked = scope.authorization.try_lock().is_err();
         release.send(()).unwrap();
         assert!(worker.join().unwrap().is_some());

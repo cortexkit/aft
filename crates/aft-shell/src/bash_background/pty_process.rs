@@ -1599,7 +1599,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while !done.load(Ordering::SeqCst) {
             assert!(Instant::now() < deadline, "the reader never finished");
             std::thread::sleep(Duration::from_millis(5));

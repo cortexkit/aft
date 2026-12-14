@@ -8,11 +8,13 @@ use super::{
     indirect_word::Word,
 };
 use crate::bash_parse::decode_literal_word;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 mod allowed_options;
 mod git_options;
 mod tool_options;
+
+pub(super) use tool_options::sed_written_files;
 
 pub(super) const MAX_DEPTH: usize = 12;
 
@@ -46,15 +48,22 @@ impl CodeFile {
     /// Whether the file is an ordinary file, not a stream the shell serves.
     /// `project` is the scan's project folder, when the code runs there.
     pub(super) fn is_ordinary(&self, cwd: Option<&Path>, project: Option<&Path>) -> bool {
+        self.location(cwd, project).is_some()
+    }
+
+    /// The file's resolved path, read from `cwd` when relative and the code
+    /// runs in the launcher's folder. `None` for a stream the shell serves
+    /// (below `/dev` or `/proc`) or a relative path whose folder is unknown.
+    pub(super) fn location(&self, cwd: Option<&Path>, project: Option<&Path>) -> Option<PathBuf> {
         let path = Path::new(&self.path);
         let absolute = if path.is_absolute() {
             path.to_owned()
         } else if let Some(cwd) = cwd.filter(|_| self.same_directory) {
             cwd.join(path)
         } else {
-            return false;
+            return None;
         };
-        super::path_resolution::resolve_code_file(&absolute, project).is_some()
+        super::path_resolution::resolve_code_file(&absolute, project)
     }
 }
 
@@ -63,14 +72,48 @@ pub(super) struct Script {
     pub same_directory: bool,
     pub remote: bool,
     pub input_tail: bool,
+    /// Whether the words the launcher adds from its input are paths the
+    /// scan can't see (`find … | xargs rm`), so a command that writes them
+    /// writes places the scan can't name.
+    pub input_paths: bool,
     pub syntax: Option<ShellSyntax>,
     /// Only argv rendering adds quotes around `time` to avoid parsing a keyword.
     pub quoted_argv_time: bool,
+    /// Whether a launcher such as `env` or `nohup` runs the code's first word
+    /// as a program file. Such a launcher looks the name up in `PATH` itself,
+    /// so the builtins of the shell that parsed the launcher line don't apply.
+    pub runs_file: bool,
+    /// The folder a launcher moves to before it runs the code (`env -C`,
+    /// `sudo -D`, `chroot`), when it names one. `same_directory` is false
+    /// then.
+    pub folder: Option<Folder>,
+}
+
+/// A folder a launcher runs its code in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Folder {
+    /// A path, read from the launcher's own folder when relative.
+    Literal(String),
+    /// A value the scan can't spell out, such as `"$X"`.
+    Unknown,
+}
+
+impl Folder {
+    /// The folder an option value names: `None` when it isn't fixed text.
+    /// A leading `~` may have been a home folder the shell expanded.
+    fn of(value: Option<&str>) -> Self {
+        match value {
+            Some(path) if !path.is_empty() && !path.starts_with('~') => {
+                Self::Literal(path.to_owned())
+            }
+            _ => Self::Unknown,
+        }
+    }
 }
 
 pub(super) const QUOTED_ARGV_TIME: &str = "'time'";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ShellSyntax {
     Bash,
     Bun,
@@ -113,13 +156,32 @@ impl Delegation {
                 same_directory,
                 remote: false,
                 input_tail,
+                input_paths: false,
                 syntax,
                 quoted_argv_time: false,
+                runs_file: false,
+                folder: None,
             });
         }
     }
 
     fn argv(&mut self, args: Words<'_>, same_directory: bool) -> Known<()> {
+        // The launcher runs a file named exec, not the shell's exec builtin.
+        // Parsing its argv as shell code would check the builtin's operand
+        // and miss the file the launcher actually runs.
+        if args.first().and_then(Word::as_deref) == Some("exec") {
+            return Err(());
+        }
+        self.push_argv(args, same_directory, true)
+    }
+
+    /// An argv that a shell runs as a simple command, such as the operand of
+    /// the `command` builtin, so the shell's own builtins can still run it.
+    fn shell_argv(&mut self, args: Words<'_>, same_directory: bool) -> Known<()> {
+        self.push_argv(args, same_directory, false)
+    }
+
+    fn push_argv(&mut self, args: Words<'_>, same_directory: bool, runs_file: bool) -> Known<()> {
         if !args.is_empty() {
             // The executable must be known. Its arguments can keep their
             // shell spelling as input to the scanner, which applies the
@@ -151,8 +213,11 @@ impl Delegation {
                 same_directory,
                 remote: false,
                 input_tail: args.last().is_some_and(|word| word.input_placeholder),
+                input_paths: false,
                 syntax: None,
                 quoted_argv_time,
+                runs_file,
+                folder: None,
             });
         }
         Ok(())
@@ -165,10 +230,64 @@ impl Delegation {
         self.argv(args, same_directory)
     }
 
+    /// Direct launchers run an executable, not shell syntax or a builtin.
+    /// Reject heads a shell reparse could interpret as control flow or a
+    /// directory-change builtin that the scanner skips for shell rules.
+    fn executable_argv(&mut self, args: Words<'_>, same_directory: bool) -> Known<()> {
+        let target = word(args, 0)?;
+        if target.is_empty()
+            || target.starts_with('-')
+            || matches!(
+                target,
+                "cd" | "pushd"
+                    | "popd"
+                    | "if"
+                    | "then"
+                    | "else"
+                    | "elif"
+                    | "fi"
+                    | "for"
+                    | "while"
+                    | "until"
+                    | "do"
+                    | "done"
+                    | "case"
+                    | "in"
+                    | "esac"
+                    | "function"
+                    | "select"
+                    | "coproc"
+                    | "exec"
+            )
+        {
+            return Err(());
+        }
+        self.argv(args, same_directory)
+    }
+
+    /// Marks the scripts pushed from index `from` on as taking paths from
+    /// the launcher's input (see [`Script::input_paths`]).
+    fn mark_input_paths(&mut self, from: usize) {
+        for script in self.scripts.iter_mut().skip(from) {
+            script.input_paths |= script.input_tail;
+        }
+    }
+
     fn mark_remote(&mut self) {
         if let Some(script) = self.scripts.last_mut() {
             script.remote = true;
         }
+    }
+
+    /// Runs `args` like [`Self::argv`], in `folder` rather than the
+    /// launcher's own folder.
+    fn argv_in(&mut self, args: Words<'_>, folder: Folder) -> Known<()> {
+        let before = self.scripts.len();
+        self.argv(args, false)?;
+        if let Some(script) = self.scripts.get_mut(before) {
+            script.folder = Some(folder);
+        }
+        Ok(())
     }
 }
 
@@ -208,8 +327,12 @@ pub(super) fn inspect(
     // macOS ships executable wrappers for some shell builtins. Match those
     // by basename too, so using an explicit path does not change the model.
     let basename = program_name(basename(&head), names);
-    let Some(name) = launcher_name(&basename) else {
-        return result;
+    let name = match head.as_str() {
+        "exec" => "exec", // An explicit path is not the builtin.
+        _ => match launcher_name(&basename) {
+            Some(name) => name,
+            None => return result,
+        },
     };
     let mut args: Vec<_> = raw[1..]
         .iter()
@@ -223,6 +346,21 @@ pub(super) fn inspect(
     result
 }
 
+/// Inspect argv that another shell has already parsed. The caller supplies the
+/// executable's normalized basename and passes only known literal arguments.
+#[cfg(any(windows, test, feature = "test-support"))]
+pub(super) fn inspect_argv(name: &str, args: &[String], names: ExecutableNames) -> Delegation {
+    let mut result = Delegation {
+        environment_ignores_case: names.environment_ignores_case(),
+        ..Delegation::default()
+    };
+    if let Some(name) = launcher_name(name) {
+        let args: Vec<_> = args.iter().map(|arg| Word::from_literal(arg)).collect();
+        result.unreadable |= inspect_launcher(name, &args, &mut result, false).is_err();
+    }
+    result
+}
+
 fn inspect_launcher(
     name: &str,
     mut args: Words<'_>,
@@ -230,6 +368,7 @@ fn inspect_launcher(
     time_keyword: bool,
 ) -> Known<()> {
     match name {
+        "exec" => return result.executable_argv(args, true),
         "command" => {
             let target = word(args, 0)?;
             return if target == "-v" {
@@ -237,7 +376,7 @@ fn inspect_launcher(
             } else if target.is_empty() || target.starts_with('-') {
                 Err(())
             } else {
-                result.argv(args, true)
+                result.shell_argv(args, true)
             };
         }
         "jobs" => return allowed_options::Options::new("lnprs", "", &[], &[]).check(args),
@@ -693,18 +832,31 @@ fn direct(
         "time" if time_keyword && args.first().is_some_and(|arg| arg.raw == "!") => {
             // A bare `!` after the shell keyword negates the following
             // pipeline; it is not an executable name.
-            return result.argv(&args[1..], true);
+            return result.shell_argv(&args[1..], true);
         }
         "timeout" => {
             fixed_before_options(scalar(args, 0)?, &flags)?;
             args = &args[1..];
         }
         "chroot" => {
-            word(args, 0)?;
+            let root = word(args, 0)?;
             args = &args[1..];
             // chroot with no command opens an interactive shell.
             word(args, 0)?;
-            return result.literal_argv(args, false);
+            if has(&flags, "skip-chdir") {
+                return result.literal_argv(args, false);
+            }
+            // The code may write anywhere below the new root, and starts in
+            // it. Its absolute paths lead below the root too, so the root
+            // itself is the folder it writes.
+            let folder = Folder::of(Some(root));
+            if let Folder::Literal(root) = &folder {
+                result.write_dirs.push(root.clone());
+            }
+            if args.iter().any(|arg| arg.as_deref().is_none()) {
+                return Err(());
+            }
+            return result.argv_in(args, folder);
         }
         "sudo" => {
             if ["s", "i", "shell", "login"]
@@ -730,22 +882,48 @@ fn direct(
             same_directory = !["D", "R", "chdir", "chroot"]
                 .iter()
                 .any(|flag| has(&flags, flag));
+            // The last of each option counts. A new root holds every path the
+            // code names, so it is written as a whole, as for `chroot`.
+            let last = |names: [&str; 2]| {
+                flags
+                    .iter()
+                    .rev()
+                    .find(|(flag, _)| names.contains(flag))
+                    .map(|(_, value)| Folder::of(*value))
+            };
+            let root = last(["R", "chroot"]);
+            if let Some(Folder::Literal(root)) = &root {
+                result.write_dirs.push(root.clone());
+            }
+            if let Some(folder) = root.or_else(|| last(["D", "chdir"])) {
+                return result.argv_in(args, folder);
+            }
         }
         "xargs" => {
             if let Some((_, marker)) = flags
                 .iter()
                 .find(|(flag, _)| matches!(*flag, "I" | "J" | "replace"))
             {
-                return result.argv(&replace_tail(args, marker.ok_or(())?, false)?, true);
+                let before = result.scripts.len();
+                result.argv(&replace_tail(args, marker.ok_or(())?, false)?, true)?;
+                result.mark_input_paths(before);
+                return Ok(());
             } else if !args.is_empty() {
                 let mut target = args.to_vec();
                 target.push(input_word(true));
-                return result.argv(&target, true);
+                let before = result.scripts.len();
+                result.argv(&target, true)?;
+                result.mark_input_paths(before);
+                return Ok(());
             }
         }
         _ => {}
     }
-    result.argv(args, same_directory)
+    if time_keyword {
+        result.shell_argv(args, same_directory)
+    } else {
+        result.argv(args, same_directory)
+    }
 }
 
 fn assignment(word: &str) -> bool {
@@ -858,6 +1036,14 @@ fn env(mut args: Words<'_>, result: &mut Delegation) -> Known<()> {
     let relative = same_directory && word(args, 0).is_ok_and(|head| basename(head) == "cargo");
     for arg in assignments {
         environment_assignment(arg, result, relative)?;
+    }
+    // `env -C a -C b` moves to the last folder.
+    if let Some((_, value)) = flags
+        .iter()
+        .rev()
+        .find(|(flag, _)| matches!(*flag, "C" | "chdir"))
+    {
+        return result.argv_in(args, Folder::of(*value));
     }
     result.argv(args, same_directory)
 }
@@ -1103,6 +1289,7 @@ fn parallel(mut args: Words<'_>, result: &mut Delegation) -> Known<()> {
     let same_directory = !["S", "sshlogin", "sshloginfile", "workdir"]
         .iter()
         .any(|flag| has(&flags, flag));
+    let before = result.scripts.len();
     if has(&flags, "q") || has(&flags, "quote") {
         let mut target = args.to_vec();
         target.push(input_word(true));
@@ -1115,6 +1302,7 @@ fn parallel(mut args: Words<'_>, result: &mut Delegation) -> Known<()> {
             Some(ShellSyntax::Posix),
         );
     }
+    result.mark_input_paths(before);
     let mut explicit_hosts = flags
         .iter()
         .filter_map(|(flag, value)| {

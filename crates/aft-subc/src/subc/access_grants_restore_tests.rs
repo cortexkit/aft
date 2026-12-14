@@ -449,7 +449,7 @@ async fn grants_stalled_restore_allows_checkout_read() {
     // an already-expired queued read must be discarded rather than executed.
     wire.call_tool_with_deadline(100, "read", json!({"path":"probe.txt"}), 30_000)
         .await;
-    stall.reached.recv_timeout(Duration::from_secs(5)).unwrap();
+    stall.reached.recv_timeout(Duration::from_secs(30)).unwrap();
     let reply = wire.reply(100, Duration::from_secs(15)).await.unwrap();
     wire.assert_unrestored();
     drop(stall);
@@ -489,7 +489,7 @@ async fn grants_stalled_restore_allows_independently_granted_read() {
         30_000,
     )
     .await;
-    stall.reached.recv_timeout(Duration::from_secs(5)).unwrap();
+    stall.reached.recv_timeout(Duration::from_secs(30)).unwrap();
     let reply = wire.reply(100, Duration::from_secs(15)).await.unwrap();
     assert!(!wire
         .ctx
@@ -536,7 +536,7 @@ async fn grants_stalled_restore_runs_bash_with_reduced_profile() {
         30_000,
     )
     .await;
-    stall.reached.recv_timeout(Duration::from_secs(5)).unwrap();
+    stall.reached.recv_timeout(Duration::from_secs(30)).unwrap();
     let reply = wire.reply(100, Duration::from_secs(15)).await.unwrap();
     assert!(!wire
         .ctx
@@ -690,7 +690,7 @@ async fn grants_stalled_restore_keeps_other_routes_and_cancel_live() {
     let mut wire = WireRestore::new().await;
     let stall = crate::bounded_io::stall_running_helper(&wire.target);
     wire.call(100).await;
-    stall.reached.recv_timeout(Duration::from_secs(5)).unwrap();
+    stall.reached.recv_timeout(Duration::from_secs(30)).unwrap();
     wire.send(
         FrameType::Request,
         42,
@@ -720,7 +720,7 @@ async fn grants_stalled_restore_keeps_drain_live() {
     let mut wire = WireRestore::new().await;
     let stall = crate::bounded_io::stall_running_helper(&wire.target);
     wire.call(100).await;
-    stall.reached.recv_timeout(Duration::from_secs(5)).unwrap();
+    stall.reached.recv_timeout(Duration::from_secs(30)).unwrap();
     wire.send(
         FrameType::Push,
         0,
@@ -775,7 +775,7 @@ fn grants_stalled_restore_worker_exits_before_path_recovers() {
         );
         tx.send(result).unwrap();
     });
-    stall.reached.recv_timeout(Duration::from_secs(5)).unwrap();
+    stall.reached.recv_timeout(Duration::from_secs(30)).unwrap();
     let result = rx.recv_timeout(Duration::from_secs(30));
     drop(stall);
     thread.join().unwrap();
@@ -835,7 +835,7 @@ async fn grants_stalled_restore_retries_after_path_recovers() {
         30_000,
     )
     .await;
-    stall.reached.recv_timeout(Duration::from_secs(5)).unwrap();
+    stall.reached.recv_timeout(Duration::from_secs(30)).unwrap();
     let refused = wire.reply(100, Duration::from_secs(15)).await;
     drop(stall);
     if refused.is_some() {

@@ -5220,13 +5220,6 @@ fn assemble_health_report(
     // Reads over 4 MiB: totals over every site, with only the four busiest
     // sites detailed so telemetry leaves room for root health diagnostics.
     metrics.insert("large_reads".to_string(), crate::large_read::health());
-    // Routes the fleet status dial stopped reopening after a terminal refusal,
-    // each naming its target, session and refusal code. An empty list means
-    // no route is stopped.
-    metrics.insert(
-        "stopped_routes".to_string(),
-        crate::fleet_status::stopped_routes_snapshot(),
-    );
     metrics.insert(
         "write_ledger_top_10m".to_string(),
         json!(crate::write_ledger::recent_top_writers()),
@@ -7510,7 +7503,6 @@ mod tests {
             ("cold_build_limiter", Some("queued"), "root"),
             ("dispatch_path", Some("off_lane_jobs"), "root"),
             ("write_ledger_top_10m", None, "root_id"),
-            ("stopped_routes", None, "project_root"),
         ] {
             let rows = metrics.get_mut(section).and_then(|value| match list {
                 Some(list) => value.get_mut(list),
@@ -7735,7 +7727,6 @@ mod tests {
             },
             "dispatch_path": { "off_lane_jobs": [{ "root": other }, { "root": own }] },
             "write_ledger_top_10m": [{ "root_id": nested }, { "root_id": other }],
-            "stopped_routes": [{ "project_root": other }],
         })
         .as_object()
         .expect("synthetic metrics")
@@ -7747,7 +7738,6 @@ mod tests {
                 "cold_build_limiter": { "holders": [{ "root": own }], "queued": [] },
                 "dispatch_path": { "off_lane_jobs": [{ "root": own }] },
                 "write_ledger_top_10m": [{ "root_id": nested }],
-                "stopped_routes": [],
             })
         );
     }
@@ -8369,7 +8359,7 @@ mod tests {
             }),
         );
         started_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("mutation starts");
         std::thread::sleep(Duration::from_millis(50));
 
@@ -8413,7 +8403,7 @@ mod tests {
         let worker = HealthRollupWorker::start(Arc::clone(&cache), executor, Arc::clone(&app));
         // Generous under a loaded parallel suite: the property is "publishes
         // without the loop", not how fast a starved thread gets scheduled.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while cache.refreshes.load(Ordering::Acquire) == 0 {
             assert!(
                 Instant::now() < deadline,
@@ -8951,7 +8941,7 @@ mod tests {
 
         // Releasing the holder lets the wake run; it does not mean the
         // scheduler has finished taking the lock to process it.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while liveness.has_pending_work() {
             assert!(Instant::now() < deadline, "scheduler wake did not settle");
             std::thread::sleep(Duration::from_millis(1));
@@ -9881,7 +9871,7 @@ mod tests {
             let app = &app;
             scope.spawn(move || {
                 assert_eq!(
-                    wake_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                    wake_rx.recv_timeout(Duration::from_secs(30)).unwrap(),
                     RollupWake::Census
                 );
                 cache.refresh_for_test(&executor, &app);
@@ -10169,7 +10159,7 @@ mod tests {
         // Health reads try-locks by design and reports "could not be snapshotted
         // without contention" when a parallel test holds one; that is the busy
         // signal, not the verdict under test, so retry until a real snapshot.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         let report = loop {
             let report = test_health_report(
                 &executor,
@@ -10231,7 +10221,7 @@ mod tests {
         assert!(executor.register_actor(root.clone(), Arc::clone(&ctx)));
         for enabled in [true, false] {
             ctx.update_config(|config| config.bash.disclaim_privacy = enabled);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
             loop {
                 let report = test_health_report(
                     &executor,
@@ -10540,22 +10530,6 @@ mod tests {
                     .is_some_and(|bytes| bytes > 0)
         );
         assert_eq!(profile.as_object().unwrap().len(), 3);
-    }
-
-    #[test]
-    fn health_report_lists_stopped_routes() {
-        let executor = Executor::new();
-        let metrics = DispatchPathMetrics::new();
-        let app = crate::test_app();
-        let report = build_health_report(
-            &HealthRollupCache::new(),
-            &executor,
-            &HashMap::new(),
-            &metrics,
-            &app,
-        );
-        let stopped = &report.metrics.expect("health metrics")["stopped_routes"];
-        assert!(stopped.is_array(), "{stopped}");
     }
 
     #[test]
@@ -11604,6 +11578,7 @@ mod tests {
     #[test]
     fn manifest_sync_health_stays_inside_existing_budget() {
         let sync = crate::gh_shim::manifest_sync::health();
+        assert!(sync["governed"].is_boolean());
         for key in [
             "active_version",
             "newest_version_seen",

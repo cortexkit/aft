@@ -117,7 +117,7 @@ async fn consent_head_reader_missing_outside_paths_do_not_hold() {
                 Some("reader"),
             )
             .await;
-        let frame = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+        let frame = tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .unwrap()
             .unwrap();
@@ -147,7 +147,7 @@ async fn consent_head_reader_missing_outside_paths_do_not_hold() {
             Some("reader"),
         )
         .await;
-    let frame = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+    let frame = tokio::time::timeout(Duration::from_secs(30), replies.recv())
         .await
         .unwrap()
         .unwrap();

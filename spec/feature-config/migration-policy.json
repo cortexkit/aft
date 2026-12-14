@@ -27,7 +27,8 @@
     "experimental_bash_rewrite": "bash.rewrite",
     "experimental_bash_compress": "bash.compress",
     "experimental_bash_background": "bash.background",
-    "experimental.bash": "bash"
+    "experimental.bash": "bash",
+    "restrict_to_project_root": "file_access.outside_project"
   },
   "disabled_list_names": {
     "aft_read": "read",

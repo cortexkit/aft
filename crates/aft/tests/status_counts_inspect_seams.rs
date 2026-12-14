@@ -29,31 +29,14 @@ fn truthful_counts_and_inspect_payload_stay_out_of_agent_response_transport_seam
     assert!(!context.contains("todos: tier2.todos.unwrap_or(0)"));
 
     // The agent-visible AFT bar renders the truthful values (a category with no
-    // value shows `?`, never 0), and it does so in exactly one place: the
-    // finalizer's `status_bar_line`. The fleet publisher also needs a truthful
-    // observation so it can skip contention rather than clear its last segment.
-    // Formatting, transport dispatch and inspect must not bypass these publishers.
+    // value shows `?`, never 0). The runner's KV update shares the finalizer's
+    // count sample, so a busy snapshot cannot clear the last segment.
     assert_eq!(
         response_finalize
             .matches("ctx.try_status_bar_count_values()")
             .count(),
-        2,
-        "only the bar and fleet publishers may read the truthful counts"
-    );
-    let bar_line = response_finalize
-        .find("fn status_bar_line")
-        .expect("status_bar_line exists");
-    let values_read = response_finalize[bar_line..]
-        .find("ctx.try_status_bar_count_values()")
-        .map(|offset| bar_line + offset)
-        .expect("status_bar_line reads the truthful counts");
-    let next_fn = response_finalize[bar_line + 1..]
-        .find("\nfn ")
-        .map(|offset| bar_line + 1 + offset)
-        .unwrap_or(response_finalize.len());
-    assert!(
-        (bar_line..next_fn).contains(&values_read),
-        "the agent-visible bar must read its values in status_bar_line"
+        1,
+        "the bar and runner status must share one sample of the truthful counts"
     );
     assert!(
         !subc_format.contains("status_bar_count_values"),
@@ -80,18 +63,13 @@ fn truthful_counts_and_inspect_payload_stay_out_of_agent_response_transport_seam
 }
 
 #[test]
-fn inspect_outcomes_continue_to_feed_the_fleet_segment_without_freezing_text() {
+fn inspect_outcomes_refresh_status_counts_before_the_freshness_gate() {
     let inspect = include_str!("../../aft-tools/src/commands/inspect.rs");
-    let response_finalize = include_str!("../../aft-tools/src/response_finalize.rs");
 
     assert!(inspect.contains("refresh_status_bar_counts(ctx, &outcomes);"));
     assert!(inspect.contains("ctx.update_status_bar_todos("));
-    // The counts refresh must run on the OUTCOMES side of the freshness gate:
-    // truthful fleet values update from whatever the collection proved even when
-    // `fresh_payloads` refuses the payload. (During parallel campaign assembly
-    // this test asserted the freshness machinery was absent entirely; the two
-    // campaigns now share this module, so the seam contract is ordering, not
-    // absence.)
+    // Whatever the collection proved must feed the bar even if `fresh_payloads`
+    // refuses the inspect payload.
     let refresh_at = inspect
         .find("refresh_status_bar_counts(ctx, &outcomes);")
         .expect("counts refresh call site");
@@ -101,19 +79,5 @@ fn inspect_outcomes_continue_to_feed_the_fleet_segment_without_freezing_text() {
     assert!(
         refresh_at < gate_at,
         "counts must refresh before the freshness gate can refuse the payload"
-    );
-    let publish = response_finalize
-        .find("fn publish_fleet_status")
-        .expect("fleet publisher exists");
-    let publish_end = response_finalize[publish + 1..]
-        .find("\nfn ")
-        .map(|offset| publish + 1 + offset)
-        .unwrap_or(response_finalize.len());
-    let publish_body = &response_finalize[publish..publish_end];
-    assert!(
-        publish_body.contains("ctx.try_status_bar_count_values()")
-            && publish_body.contains(".legacy_projection()")
-            && publish_body.contains(".map(aft_status_segment)"),
-        "the fleet segment must still receive the values projection"
     );
 }

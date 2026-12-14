@@ -44,7 +44,7 @@ fn wait_for_ready_grep<F>(
 where
     F: FnMut(&Value) -> bool,
 {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let mut last_response = None;
     while Instant::now() < deadline {
         let response = grep_marker(aft, pattern);

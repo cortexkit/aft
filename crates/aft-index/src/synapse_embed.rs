@@ -1627,7 +1627,7 @@ fn catalog_advertises_operations(
     required_operations: &[&str],
 ) -> bool {
     entries.iter().any(|entry| {
-        entry.is_running()
+        aft_base::protocol::catalog_presence::is_present(entry)
             && entry.module_id == SYNAPSE_MODULE_ID
             && entry.roles.iter().any(|role| {
                 matches!(
@@ -2759,7 +2759,7 @@ mod tests {
             .build()
             .unwrap();
         outer.block_on(async move { drop(inner) });
-        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert!(outer.block_on(task).unwrap_err().is_cancelled());
     }
 

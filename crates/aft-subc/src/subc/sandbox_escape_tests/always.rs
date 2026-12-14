@@ -163,6 +163,7 @@ async fn sandbox_escape_always_requires_advertisement_analysis_and_a_usable_stor
             &args,
             &permission,
             None,
+            consent::CardCheck::Tap,
             Some((&f.ctx, advertised)),
         )
         .unwrap() else {
@@ -192,6 +193,7 @@ async fn sandbox_escape_always_requires_advertisement_analysis_and_a_usable_stor
             &args,
             &grant,
             None,
+            consent::CardCheck::Tap,
             Some((&f.ctx, true)),
         )
         .unwrap() else {
@@ -233,6 +235,7 @@ async fn sandbox_escape_always_resend_uses_live_member_and_never_rebuilds_after_
             &args,
             permission,
             None,
+            consent::CardCheck::Tap,
             Some((&f.ctx, advertised)),
         )
         .unwrap()

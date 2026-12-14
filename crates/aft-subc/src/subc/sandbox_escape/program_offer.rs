@@ -148,7 +148,12 @@ pub(super) fn watch(
             match decode_for_prep(&prep, &record, &elicitation) {
                 Ok((Settlement::Pending, _)) | Err(_) => continue,
                 Ok((_, Some(include))) => {
-                    save(&call, &prep, &elicitation, include).await;
+                    if call
+                        .card_check()
+                        .is_some_and(|check| presence::accepts(&prep.request, &record, check))
+                    {
+                        save(&call, &prep, &elicitation, include).await;
+                    }
                 }
                 Ok(_) => {}
             }

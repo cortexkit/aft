@@ -44,7 +44,7 @@ pub mod trust;
 pub mod tsc;
 pub mod vitest;
 
-use crate::harness::Harness;
+use crate::{config::ProjectFilters, harness::Harness};
 use biome::BiomeCompressor;
 use bun::BunCompressor;
 use caps::DropClass;
@@ -67,17 +67,115 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LockResult, PoisonError, RwLock, TryLockError};
 use toml_filter::{apply_filter_with_exit_code_prestripped, FilterRegistry};
 use tree::TreeCompressor;
 use tsc::TscCompressor;
 use vitest::VitestCompressor;
 
-/// Thread-safe handle to the TOML filter registry. Shared between
-/// `AppContext::filter_registry()` (for direct use in command handlers) and
-/// `BgTaskRegistry`'s output compression closure (for use from the watchdog
-/// thread).
-pub type SharedFilterRegistry = Arc<RwLock<FilterRegistry>>;
+/// Shared by command handlers and the background Bash compressor.
+#[derive(Clone, Default)]
+pub struct SharedFilterRegistry(Arc<RwLock<FilterRegistrySlot>>);
+
+#[derive(Clone)]
+pub struct FilterRegistryPaths {
+    pub harness: Harness,
+    pub storage_dir: Option<PathBuf>,
+    pub project_root: Option<PathBuf>,
+    pub project_filters: ProjectFilters,
+}
+
+#[derive(Default)]
+struct FilterRegistrySlot {
+    generation: u64,
+    pending: Option<FilterRegistryPaths>,
+    loaded: bool,
+    registry: Arc<FilterRegistry>,
+    rebuilds: u64,
+}
+
+impl SharedFilterRegistry {
+    /// Return the generation if inputs need to be supplied. An eager reset
+    /// always needs inputs, even if a registry is already in use.
+    pub fn generation_needing_paths(&self, eager: bool) -> Option<u64> {
+        let slot = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        (eager || (!slot.loaded && slot.pending.is_none())).then_some(slot.generation)
+    }
+
+    /// Invalidate without reading files. A caller that sampled the inputs
+    /// outside this lock can pass its generation to avoid reinstalling stale paths.
+    pub fn reset(&self, paths: FilterRegistryPaths, expected_generation: Option<u64>) {
+        let mut slot = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        if expected_generation.is_some_and(|generation| generation != slot.generation) {
+            return;
+        }
+        slot.generation = slot.generation.wrapping_add(1);
+        slot.pending = Some(paths);
+        slot.loaded = false;
+    }
+
+    /// Load pending inputs outside the lock. A newer reset or idle release
+    /// wins over a load still in progress.
+    pub fn read(&self) -> LockResult<Arc<FilterRegistry>> {
+        loop {
+            let (generation, paths) = {
+                let result = self.0.read();
+                let poisoned = result.is_err();
+                let slot = result.unwrap_or_else(PoisonError::into_inner);
+                match slot.pending.clone() {
+                    Some(paths) => (slot.generation, paths),
+                    None if poisoned => return Err(PoisonError::new(Arc::clone(&slot.registry))),
+                    None => return Ok(Arc::clone(&slot.registry)),
+                }
+            };
+            let registry = build_registry_for_paths(
+                paths.harness,
+                paths.storage_dir.as_deref(),
+                paths.project_root.as_deref(),
+                paths.project_filters,
+            );
+            self.install(generation, registry);
+        }
+    }
+
+    fn install(&self, generation: u64, registry: FilterRegistry) {
+        let mut slot = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        if slot.generation == generation && slot.pending.take().is_some() {
+            slot.registry = Arc::new(registry);
+            slot.loaded = true;
+            slot.rebuilds += 1;
+        }
+    }
+
+    /// Inspect memory without triggering a load or waiting on the cache lock.
+    pub fn try_read_cached(&self) -> Option<Arc<FilterRegistry>> {
+        match self.0.try_read() {
+            Ok(slot) => Some(Arc::clone(&slot.registry)),
+            Err(TryLockError::Poisoned(error)) => Some(Arc::clone(&error.into_inner().registry)),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+
+    pub fn release(&self) -> Arc<FilterRegistry> {
+        let mut slot = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        slot.generation = slot.generation.wrapping_add(1);
+        slot.pending = None;
+        slot.loaded = false;
+        std::mem::take(&mut slot.registry)
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.0.read().unwrap_or_else(PoisonError::into_inner).loaded
+    }
+
+    #[doc(hidden)]
+    pub fn rebuild_count_for_test(&self) -> u64 {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .rebuilds
+    }
+}
 
 /// How specifically a compressor identifies a command.
 ///
@@ -765,29 +863,26 @@ fn is_word_char(ch: char) -> bool {
 /// selected harness and configuration paths.
 ///
 /// Layering (highest priority first):
-/// 1. Project filters at `<project_root>/.cortexkit/aft/filters/*.toml` — loaded only
-///    when the project is in the trusted set (see [`trust`]).
+/// 1. Project filters at `<project_root>/.cortexkit/aft/filters/*.toml` — loaded if
+///    the policy is `always` or the project is in the trusted set (see [`trust`]).
 /// 2. User filters at `<storage_dir>/<harness>/filters/*.toml`.
 /// 3. Builtin filters compiled into the binary via [`builtin_filters`].
 pub fn build_registry_for_paths(
     harness: Harness,
     storage_dir: Option<&Path>,
     project_root: Option<&Path>,
+    project_filters: ProjectFilters,
 ) -> FilterRegistry {
     let user_dir = storage_dir.map(|dir| {
         repair_legacy_user_filter_dir(dir, harness.clone());
         user_filter_dir(dir, harness)
     });
-    let project_dir = match (project_root, storage_dir) {
-        (Some(root), Some(storage)) => {
-            if trust::is_project_trusted(Some(storage), root) {
-                Some(project_filter_dir(root))
-            } else {
-                None
-            }
-        }
-        _ => None,
-    };
+    let project_dir = project_root
+        .filter(|root| {
+            project_filters == ProjectFilters::Always
+                || trust::is_project_trusted(storage_dir, root)
+        })
+        .map(project_filter_dir);
 
     toml_filter::build_standard_registry(user_dir.as_deref(), project_dir.as_deref())
 }
@@ -1656,6 +1751,87 @@ pub fn project_filter_dir(project_root: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_filters_use_the_root_and_selected_trust_policy() {
+        let project = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let filters = project_filter_dir(project.path());
+        fs::create_dir_all(&filters).unwrap();
+        fs::write(
+            filters.join("project.toml"),
+            "[filter]\nmatches = [\"project-fixture\"]\n",
+        )
+        .unwrap();
+
+        let loads = |root, storage, policy| {
+            build_registry_for_paths(Harness::Opencode, storage, root, policy)
+                .lookup("project-fixture")
+                .is_some()
+        };
+        let root = Some(project.path());
+        let store = Some(storage.path());
+        for storage in [None, store] {
+            assert!(loads(root, storage, ProjectFilters::Always));
+            assert!(!loads(root, storage, ProjectFilters::TrustedOnly));
+            assert!(!loads(None, storage, ProjectFilters::Always));
+            assert!(!loads(None, storage, ProjectFilters::TrustedOnly));
+        }
+        trust::trust_project(storage.path(), project.path()).unwrap();
+        assert!(loads(root, store, ProjectFilters::TrustedOnly));
+        assert!(!loads(root, None, ProjectFilters::TrustedOnly));
+    }
+
+    #[test]
+    fn filter_registry_discards_inputs_and_builds_from_a_stale_generation() {
+        let shared = SharedFilterRegistry::default();
+        let paths = FilterRegistryPaths {
+            harness: Harness::Opencode,
+            storage_dir: None,
+            project_root: None,
+            project_filters: ProjectFilters::TrustedOnly,
+        };
+        shared.reset(paths.clone(), None);
+        let building = shared.generation_needing_paths(true).unwrap();
+        let stale = toml_filter::build_registry(
+            &[("stale", "[filter]\nmatches = [\"stale-command\"]\n")],
+            None,
+            None,
+        );
+        assert!(stale.lookup("stale-command").is_some());
+        shared.reset(paths.clone(), None);
+        let current = shared.generation_needing_paths(true).unwrap();
+        assert_ne!(current, building);
+
+        shared.reset(paths, Some(building));
+        shared.install(building, stale);
+        assert_eq!(shared.generation_needing_paths(true), Some(current));
+        assert!(!shared.is_loaded());
+        assert!(shared.read().unwrap().lookup("stale-command").is_none());
+        assert_eq!(shared.rebuild_count_for_test(), 1);
+    }
+
+    #[test]
+    fn filter_registry_lazy_load_recovers_poison_once() {
+        let shared = SharedFilterRegistry::default();
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = shared.0.write().unwrap();
+            panic!("poison registry");
+        });
+        shared.reset(
+            FilterRegistryPaths {
+                harness: Harness::Opencode,
+                storage_dir: None,
+                project_root: None,
+                project_filters: ProjectFilters::TrustedOnly,
+            },
+            None,
+        );
+        for _ in 0..2 {
+            assert!(!shared.read().unwrap_err().into_inner().all().is_empty());
+        }
+        assert_eq!(shared.rebuild_count_for_test(), 1);
+    }
 
     #[cfg(unix)]
     #[test]

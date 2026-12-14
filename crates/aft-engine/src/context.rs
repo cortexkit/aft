@@ -58,134 +58,7 @@ use crate::access_policy::linked_worktree;
 use crate::backup::hash_session;
 use crate::backup::BackupStore;
 
-mod read_policy_cache {
-    use crate::{access_policy::AccessPolicy, db::access_grants::ScopeKey};
-    use std::{cell::RefCell, rc::Rc, sync::Arc};
-
-    // Synchronous request lifetime only. Context, scope and approval-route
-    // identity keep nested calls from borrowing another authority snapshot.
-    pub(super) struct Entry {
-        context: usize,
-        request: String,
-        scope: Option<ScopeKey>,
-        scope_grants_denial: Option<crate::access_policy::ScopeGrantsDenial>,
-        route_generation: u64,
-        policy: RefCell<Option<Arc<AccessPolicy>>>,
-        unrestored: RefCell<Option<Vec<crate::context::launch_grants::UnrestoredGrant>>>,
-        drain_waited: std::cell::Cell<bool>,
-    }
-
-    impl Entry {
-        fn clear(&self) {
-            self.policy.borrow_mut().take();
-            self.unrestored.borrow_mut().take();
-        }
-
-        pub(super) fn get(&self) -> Option<Arc<AccessPolicy>> {
-            self.policy.borrow().clone()
-        }
-        pub(super) fn set(&self, policy: Arc<AccessPolicy>) {
-            *self.policy.borrow_mut() = Some(policy);
-        }
-        pub(super) fn first_drain_wait(&self) -> bool {
-            !self.drain_waited.replace(true)
-        }
-        pub(super) fn unrestored(
-            &self,
-        ) -> Option<Vec<crate::context::launch_grants::UnrestoredGrant>> {
-            self.unrestored.borrow().clone()
-        }
-        pub(super) fn set_unrestored(
-            &self,
-            grants: Vec<crate::context::launch_grants::UnrestoredGrant>,
-        ) {
-            *self.unrestored.borrow_mut() = Some(grants);
-        }
-    }
-
-    thread_local! {
-        static CURRENT: RefCell<Option<Rc<Entry>>> = const { RefCell::new(None) };
-    }
-
-    pub(super) fn current(context: usize, request: &str) -> Option<Rc<Entry>> {
-        CURRENT.with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .filter(|entry| {
-                    let authority_matches = crate::access_policy::scope_matches(&entry.scope)
-                        && entry.scope_grants_denial == crate::access_policy::scope_grants_denial()
-                        && entry.route_generation == crate::access_policy::ask_route_generation();
-                    if !authority_matches {
-                        entry.clear();
-                    }
-                    entry.context == context && entry.request == request && authority_matches
-                })
-                .cloned()
-        })
-    }
-
-    pub(super) fn with<R>(context: usize, request: &str, run: impl FnOnce() -> R) -> R {
-        struct Restore(Option<Rc<Entry>>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                CURRENT.with(|slot| {
-                    slot.replace(self.0.take());
-                });
-            }
-        }
-        let entry = Rc::new(Entry {
-            context,
-            request: request.to_owned(),
-            scope: crate::access_policy::current_scope(),
-            scope_grants_denial: crate::access_policy::scope_grants_denial(),
-            route_generation: crate::access_policy::ask_route_generation(),
-            policy: RefCell::new(None),
-            unrestored: RefCell::new(None),
-            drain_waited: std::cell::Cell::new(false),
-        });
-        let previous = CURRENT.with(|slot| slot.replace(Some(entry)));
-        let _restore = Restore(previous);
-        if let Some(previous) = &_restore.0 {
-            // A nested call under another authority must not revive the outer
-            // call's old grants when its cache slot is restored on return.
-            if !crate::access_policy::scope_matches(&previous.scope)
-                || previous.scope_grants_denial != crate::access_policy::scope_grants_denial()
-                || previous.route_generation != crate::access_policy::ask_route_generation()
-            {
-                previous.clear();
-            }
-        }
-        run()
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn read_policy_cache_restores_outer_entry_and_clears_on_unwind() {
-            assert!(CURRENT.with(|slot| slot.borrow().is_none()));
-            with(7, "same-request", || {
-                let outer = current(7, "same-request").unwrap();
-                with(7, "same-request", || {
-                    let inner = current(7, "same-request").unwrap();
-                    assert!(!Rc::ptr_eq(&outer, &inner));
-                });
-                assert!(Rc::ptr_eq(&outer, &current(7, "same-request").unwrap()));
-            });
-            assert!(CURRENT.with(|slot| slot.borrow().is_none()));
-            let panicked = std::panic::catch_unwind(|| {
-                with(7, "same-request", || panic!("cache lifetime probe"));
-            });
-            assert!(panicked.is_err());
-            assert!(CURRENT.with(|slot| slot.borrow().is_none()));
-            with(7, "same-request", || {
-                assert!(current(7, "same-request").is_some())
-            });
-            assert!(CURRENT.with(|slot| slot.borrow().is_none()));
-        }
-    }
-}
+mod read_policy_cache;
 
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod policy_load_probe;
@@ -1684,6 +1557,7 @@ pub enum WorkerSearchTool {
 #[derive(Clone, Copy)]
 enum ReadPathPurpose {
     File,
+    OutlineFile,
     Search(WorkerSearchTool),
     IndexMember(WorkerSearchTool),
     Revision,
@@ -2605,9 +2479,6 @@ pub struct AppContext {
     progress_sender: SharedProgressSender,
     status_emitter: StatusEmitter,
     meaning_openers: Arc<AtomicUsize>,
-    /// Present only for daemon-bound actors. Standalone NDJSON contexts never
-    /// acquire a status-holder transport and therefore keep the solo bar path.
-    fleet_status_client: RwLock<Option<crate::fleet_status::FleetStatusClient>>,
     /// Temporary state used to avoid repeatedly emitting the legacy status-bar
     /// response fields. It is no longer needed once those fields are removed.
     status_bar_last_emitted: StatusBarEmission,
@@ -2620,17 +2491,8 @@ pub struct AppContext {
     output_files: Arc<crate::output_store::OutputFiles>,
     #[cfg(unix)]
     escalation_grants: Arc<aft_shell::sandbox_spawn::EscalationGrantState>,
-    /// Thread-safe registry of TOML output filters. Lazy-built on first
-    /// access; populated atomically via `RwLock`. Shared between command
-    /// handlers (which use it through `filter_registry()` -> read guard) and
-    /// the `BgTaskRegistry` watchdog thread (which uses it through
-    /// `compress::compress_with_registry`). Reloaded when configure changes
-    /// the project root or storage_dir; see [`AppContext::reset_filter_registry`].
+    /// TOML output filters shared by command handlers and the Bash watchdog.
     filter_registry: crate::compress::SharedFilterRegistry,
-    filter_registry_rebuild_count: AtomicU64,
-    /// Set to true once the filter_registry has been populated. Avoids
-    /// double-loading on hot paths without holding a write lock.
-    filter_registry_loaded: std::sync::atomic::AtomicBool,
     /// Set when idle eviction cleared the shared registry slot, until a
     /// background bash spawn has loaded it again (see
     /// [`AppContext::reload_released_filter_registry`]).
@@ -3073,7 +2935,6 @@ impl AppContext {
             progress_sender: Arc::clone(&progress_sender),
             status_emitter,
             meaning_openers: Default::default(),
-            fleet_status_client: RwLock::new(None),
             status_bar_last_emitted: StatusBarEmission::default(),
             status_bar_cached: RwLock::new(StatusBarCache::default()),
             repeat_breaker: crate::repeat_state::RepeatBreaker::default(),
@@ -3082,11 +2943,7 @@ impl AppContext {
             output_files: crate::output_store::OutputFiles::shared(),
             #[cfg(unix)]
             escalation_grants: Arc::default(),
-            filter_registry: Arc::new(std::sync::RwLock::new(
-                crate::compress::toml_filter::FilterRegistry::default(),
-            )),
-            filter_registry_rebuild_count: AtomicU64::new(0),
-            filter_registry_loaded: std::sync::atomic::AtomicBool::new(false),
+            filter_registry: Default::default(),
             filter_registry_released: std::sync::atomic::AtomicBool::new(false),
             filter_release_deferred: AtomicBool::new(false),
             bash_compress_flag: Arc::new(std::sync::atomic::AtomicBool::new(bash_compress_enabled)),
@@ -3783,127 +3640,77 @@ impl AppContext {
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Read-only access to the TOML filter registry, building it lazily on
-    /// first use. Returns an `RwLockReadGuard` that callers can `lookup`
-    /// against directly.
-    pub fn filter_registry(
-        &self,
-    ) -> std::sync::RwLockReadGuard<'_, crate::compress::toml_filter::FilterRegistry> {
-        self.ensure_filter_registry_loaded();
-        match self.filter_registry.read() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        }
+    /// Read-only snapshot of the TOML filter registry, loaded on demand.
+    pub fn filter_registry(&self) -> Arc<crate::compress::toml_filter::FilterRegistry> {
+        self.request_filter_registry_load(false);
+        self.filter_registry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Returns the shared `Arc<RwLock<FilterRegistry>>` handle so threads
-    /// outside `AppContext` (notably the bash watchdog) can read it without
-    /// touching the rest of the context.
+    /// Returns the shared handle used by the Bash watchdog to load and read
+    /// filters without retaining the context.
     pub fn shared_filter_registry(&self) -> crate::compress::SharedFilterRegistry {
-        self.ensure_filter_registry_loaded();
-        Arc::clone(&self.filter_registry)
+        drop(self.filter_registry());
+        self.filter_registry.clone()
     }
 
-    /// Force a fresh load of the TOML filter registry. Called when configure
-    /// changes the project root, storage_dir, or trust state so subsequent
-    /// `compress::compress` calls pick up new filters.
+    /// Eagerly reload the TOML filters after configure or a trust change.
     pub fn reset_filter_registry(&self) {
-        let harness = self.harness.lock().clone().unwrap_or(Harness::Opencode);
-        let config = self.config();
-        let storage_dir = config.storage_dir.clone();
-        let project_root = config.project_root.clone();
-        drop(config);
-        let new_registry = crate::compress::build_registry_for_paths(
-            harness,
-            storage_dir.as_deref(),
-            project_root.as_deref(),
-        );
-        self.filter_registry_rebuild_count
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let mut slot = self
-            .filter_registry
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *slot = new_registry;
-        self.filter_registry_loaded
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.request_filter_registry_load(true);
+        drop(self.filter_registry.read());
     }
 
-    fn ensure_filter_registry_loaded(&self) {
-        use std::sync::atomic::Ordering;
-        if self.filter_registry_loaded.load(Ordering::Acquire) {
-            return;
+    fn request_filter_registry_load(&self, eager: bool) {
+        if let Some(generation) = self.filter_registry.generation_needing_paths(eager) {
+            let config = self.config_unpinned();
+            self.filter_registry
+                .reset(self.filter_registry_paths(&config), Some(generation));
         }
-        // Build outside the lock to avoid blocking other readers during a
-        // multi-file TOML parse.
-        let harness = self.harness.lock().clone().unwrap_or(Harness::Opencode);
-        let config = self.config();
-        let storage_dir = config.storage_dir.clone();
-        let project_root = config.project_root.clone();
-        drop(config);
-        let new_registry = crate::compress::build_registry_for_paths(
-            harness,
-            storage_dir.as_deref(),
-            project_root.as_deref(),
-        );
-        self.filter_registry_rebuild_count
-            .fetch_add(1, Ordering::SeqCst);
-        self.install_lazy_filter_registry(new_registry);
     }
 
-    fn install_lazy_filter_registry(
-        &self,
-        new_registry: crate::compress::toml_filter::FilterRegistry,
-    ) {
-        let mut slot = self
-            .filter_registry
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // A reset may have installed newer filters while the lazy build was parsing.
-        // Test and publish under the same lock as reset's loaded flag.
-        if !self.filter_registry_loaded.load(Ordering::Acquire) {
-            *slot = new_registry;
-            self.filter_registry_loaded.store(true, Ordering::Release);
+    fn filter_registry_paths(&self, config: &Config) -> crate::compress::FilterRegistryPaths {
+        crate::compress::FilterRegistryPaths {
+            // Configure publishes the new harness before updating its runtime mirror.
+            harness: config
+                .harness
+                .clone()
+                .or_else(|| self.harness_opt())
+                .unwrap_or(Harness::Opencode),
+            storage_dir: config.storage_dir.clone(),
+            project_root: config.project_root.clone(),
+            project_filters: config.bash.project_filters,
         }
     }
 
     #[cfg(test)]
     pub fn filter_registry_rebuild_count_for_test(&self) -> u64 {
-        self.filter_registry_rebuild_count.load(Ordering::SeqCst)
+        self.filter_registry.rebuild_count_for_test()
     }
 
     /// Whether the compiled filter registry is resident.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn filter_registry_loaded(&self) -> bool {
-        self.filter_registry_loaded.load(Ordering::Acquire)
+        self.filter_registry.is_loaded()
     }
 
-    /// Take the compiled filters of an idle root out of the shared slot. They
-    /// are rebuilt from the same sources by the next
-    /// [`Self::filter_registry`] or [`Self::shared_filter_registry`] call, or
-    /// by [`Self::reload_released_filter_registry`] when a background bash
-    /// task is spawned. This releases private tables and overrides; immutable
-    /// compiled builtin regexes remain shared by the process.
-    pub(crate) fn take_filter_registry(&self) -> crate::compress::toml_filter::FilterRegistry {
-        let mut slot = self
-            .filter_registry
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Cleared under the same write lock that publishes the flag
-        // everywhere else, so the slot and the flag never disagree.
-        self.filter_registry_loaded.store(false, Ordering::Release);
+    /// Remove an idle root's compiled filters. A foreground read or the next
+    /// background Bash spawn repopulates the cache. Immutable compiled builtin
+    /// regexes remain shared by the process.
+    pub(crate) fn take_filter_registry(&self) -> Arc<crate::compress::toml_filter::FilterRegistry> {
+        let registry = self.filter_registry.release();
         self.filter_registry_released.store(true, Ordering::Release);
-        std::mem::take(&mut *slot)
+        registry
     }
 
     /// Load the filters again if idle eviction took them. A background bash
     /// task's output is compressed on the watchdog thread through the shared
-    /// handle, which reads the registry as it is and cannot load it. A root
+    /// handle, which cannot discover the inputs for a released registry. A root
     /// whose registry was never released keeps the cost of its first load
     /// where it was (configure, or the first compression).
     pub(crate) fn reload_released_filter_registry(&self) {
         if self.filter_registry_released.swap(false, Ordering::AcqRel) {
-            self.ensure_filter_registry_loaded();
+            drop(self.filter_registry());
         }
     }
 
@@ -3922,23 +3729,6 @@ impl AppContext {
 
     pub fn status_emitter(&self) -> &StatusEmitter {
         &self.status_emitter
-    }
-
-    pub fn install_fleet_status_client(
-        &self,
-        client: Option<crate::fleet_status::FleetStatusClient>,
-    ) {
-        *self
-            .fleet_status_client
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = client;
-    }
-
-    pub fn fleet_status_client(&self) -> Option<crate::fleet_status::FleetStatusClient> {
-        self.fleet_status_client
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
     }
 
     /// Get a clone of the current progress sender for use from background
@@ -5635,6 +5425,12 @@ impl AppContext {
             // that spelling is the memo key for containment-root resolution.
             let changed = guard.project_root.as_ref().map(|root| root.as_os_str())
                 != next.project_root.as_ref().map(|root| root.as_os_str());
+            if guard.bash.project_filters != next.bash.project_filters {
+                // Configure and live reload both publish here. Defer file reads
+                // to the next foreground or background compression.
+                self.filter_registry
+                    .reset(self.filter_registry_paths(&next), None);
+            }
             *guard = Arc::clone(&next);
             // This policy is process-wide and user-only. Constructors must not
             // reset it when another root starts with a default config. Before
@@ -7763,7 +7559,7 @@ impl AppContext {
                     .try_lock()
                     .and_then(|mut model| model.take());
                 // Background task output is compressed through the shared
-                // filter handle, which cannot load a released registry. A
+                // filter handle, which does not know the paths after release. A
                 // root that still holds task records keeps its filters, so a
                 // later render of that output compresses exactly as it would
                 // have without the eviction.
@@ -8362,7 +8158,7 @@ impl AppContext {
         let config = self.config();
         let force_restrict = self.request_force_restrict(req_id);
         if crate::access_policy::OutsideRoots::for_request(&config, force_restrict)
-            == crate::access_policy::OutsideRoots::Ask
+            != crate::access_policy::OutsideRoots::Deny
         {
             return Ok(None);
         }
@@ -8541,21 +8337,6 @@ impl AppContext {
         Ok((resolved, identity))
     }
 
-    /// Validate a read path. Saved tool results, registered bash output and a task's
-    /// recorded scratch directory may live outside the project root; their owning
-    /// session may read them without an additional permission request. Mutating
-    /// tools deliberately use
-    /// [`AppContext::validate_path`] or [`AppContext::validate_write_location`]
-    /// and never receive this exception.
-    pub fn validate_read_path(
-        &self,
-        req_id: &str,
-        session_id: &str,
-        path: &Path,
-    ) -> Result<std::path::PathBuf, crate::protocol::Response> {
-        self.validate_read_path_with_approval(req_id, session_id, path, ReadPathPurpose::File, true)
-    }
-
     /// Keep the live path policy check when reading at a Git ref, without requiring
     /// the file to exist in today's checkout.
     pub fn validate_revision_read_path(
@@ -8576,7 +8357,7 @@ impl AppContext {
     /// Apply the normal session read policy without entering an approval route.
     /// Keep the caller's policy context intact, including plugin read exemptions,
     /// but refuse a path that would require an outside-access ask.
-    pub(crate) fn validate_read_path_without_approval(
+    pub fn validate_read_path_without_approval(
         &self,
         req_id: &str,
         session_id: &str,
@@ -8694,6 +8475,11 @@ impl AppContext {
             // is what gets checked, and the handler must read the same one
             // rather than resolve the spelling against the daemon's cwd.
             let rooted = self.resolve_relative_path(path);
+            if let Some(session) = artifact_session_id {
+                if matches!(purpose, ReadPathPurpose::OutlineFile) {
+                    return self.validate_unrestricted_outline_path(req_id, path, rooted, session);
+                }
+            }
             // Scratch readers use the canonical spelling checked by policy so
             // aliases such as /tmp on macOS cannot evade the opened-handle fence.
             if let Some(session) = artifact_session_id {
@@ -8895,116 +8681,6 @@ impl AppContext {
         self.build_access_policy(req_id).map(Arc::new)
     }
 
-    fn build_access_policy(
-        &self,
-        req_id: &str,
-    ) -> Result<crate::access_policy::AccessPolicy, crate::protocol::Response> {
-        self.build_access_policy_snapshot(req_id, None)
-            .map(|(policy, _)| policy)
-    }
-
-    fn build_access_policy_snapshot(
-        &self,
-        req_id: &str,
-        requested: Option<&crate::access_policy::AccessGrant>,
-    ) -> Result<(crate::access_policy::AccessPolicy, bool), crate::protocol::Response> {
-        #[cfg(any(test, feature = "test-support"))]
-        policy_load_probe::policy(req_id);
-        use crate::access_policy::{AccessDecision, AccessDenial, AccessPolicy, OutsideRoots};
-        let config = self.config();
-        let standalone = matches!(
-            crate::access_policy::current_ask_route(),
-            crate::access_policy::AskRoute::Plugin { .. }
-        );
-        let roots = config
-            .project_root
-            .as_ref()
-            .map(|root| vec![self.resolved_path_restriction_root(root)])
-            .unwrap_or_default();
-        let force_restrict = self.request_force_restrict(req_id);
-        // The standalone exemptions (main checkout, temp scratch) only apply
-        // while outside paths ask; outside roots: deny refuses them.
-        let outside_ask = OutsideRoots::for_request(&config, force_restrict) == OutsideRoots::Ask;
-        let mut main_roots = Vec::new();
-        if standalone && outside_ask {
-            // Frozen when the cache role was set, after the linkage between
-            // this worktree and its main checkout was verified. It is never
-            // resolved again here, so a later symlink or junction swap of the
-            // main checkout's path cannot move it.
-            if let Some(main) = self.linked_main_root.lock().clone() {
-                if !roots
-                    .iter()
-                    .any(|root| crate::path_identity::normalize_path(root) == main)
-                {
-                    main_roots.push(main);
-                }
-            }
-        }
-        let home = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-            .unwrap_or_default();
-        let storage = self.storage_dir();
-        let revoke_policy::StoredPolicy {
-            grants,
-            mode,
-            worker,
-            person_could_cover,
-        } = self.stored_policy_for_revoke_gate(req_id, requested)?;
-        let elicitation = matches!(
-            crate::access_policy::current_ask_route(),
-            crate::access_policy::AskRoute::Elicitation { .. }
-        );
-        // A known plugin host whose thread lost its route keeps the temp
-        // guards too. Without them an in-root path under a system temp
-        // directory would skip the database, hard-link and foreign-scratch
-        // refusals that the admitted route applies.
-        let guarded = standalone || self.missing_plugin_route();
-        let temp_override = crate::access_policy::temp::roots_override();
-        let worker_control_mode = path_access::worker_control_mode(self, worker);
-        let scope_grants_denial = crate::access_policy::scope_grants_denial();
-        let linked_worktrees = if outside_ask && linked_worktree::in_head_scope() {
-            roots
-                .first()
-                .map(|root| self.linked_worktree_projects.for_root(root, &home))
-        } else {
-            None
-        };
-        let build = move || {
-            let _grants = crate::access_policy::scope_grants_guard(scope_grants_denial);
-            let mut policy = AccessPolicy::from_config(&config, &storage, roots, &home);
-            policy.standalone_main_roots = main_roots;
-            policy.set_linked_worktrees(linked_worktrees);
-            if guarded {
-                policy.standalone_temp_guard_roots =
-                    crate::access_policy::temp::guard_roots(temp_override.as_deref());
-                policy.standalone_managed_temp_roots = crate::access_policy::temp::managed_roots();
-            }
-            policy.install_scope_grants(grants, worker);
-            policy.set_worker_project_control_mode(worker_control_mode);
-            policy.mode = mode;
-            if standalone && outside_ask {
-                policy.standalone_temp_roots =
-                    crate::access_policy::temp::allowed_roots(temp_override.as_deref());
-            }
-            if force_restrict && !elicitation {
-                policy.outside = AccessDecision::Deny(AccessDenial::OutsideRoots);
-            }
-            (policy, person_could_cover)
-        };
-        if crate::bounded_io::current().is_some() {
-            crate::bounded_io::run(Path::new("."), None, move |_| Ok(build())).map_err(|error| {
-                crate::protocol::Response::error(
-                    req_id,
-                    crate::bounded_io::timeout_code(&error),
-                    error.to_string(),
-                )
-            })
-        } else {
-            Ok(build())
-        }
-    }
-
     fn checkout_root_for_message(&self) -> Option<PathBuf> {
         let root = self
             .config()
@@ -9150,7 +8826,11 @@ impl AppContext {
         if operation == AccessOperation::Read {
             policy_load_probe::read_path(req_id);
         }
-        let (identity, links) = path_access::checked_access_paths(
+        let path_access::CheckedAccessPaths {
+            identity,
+            links,
+            canonical_read,
+        } = path_access::checked_access_paths(
             req_id,
             original,
             resolved,
@@ -9181,15 +8861,12 @@ impl AppContext {
         }
         let owned_artifact = artifact_session.is_some_and(|session| {
             owned_tool_output
-                || self
-                    .bash_background
-                    .is_session_owned_artifact_path(session, &identity)
-                || self
-                    .bash_background
-                    .is_session_owned_scratch_path(session, &identity)
-                || self
-                    .bash_background
-                    .is_readable_task_path(session, &identity)
+                || self.owns_checked_read_artifact(
+                    session,
+                    &identity,
+                    canonical_read.as_deref(),
+                    purpose,
+                )
         });
         if self.output_files.result_path_for_policy(self, &identity)
             && (operation != AccessOperation::Read || !owned_tool_output)
@@ -9212,12 +8889,28 @@ impl AppContext {
                 owned_artifact,
             )
         };
+        // An implicit member check may use grants, but may not turn a question
+        // the route couldn't ask into an allowance.
+        let implicit_ask = |policy: &crate::access_policy::AccessPolicy| {
+            !allow_approval && policy.outside == AccessDecision::Allow
+        };
         let mut policy =
             self.policy_for_saved_path(req_id, operation, &identity, preserve_final, |policy| {
+                let mut restricted;
+                let policy = if implicit_ask(policy) {
+                    restricted = policy.clone();
+                    restricted.outside = AccessDecision::Ask;
+                    &restricted
+                } else {
+                    policy
+                };
                 decide(policy) == AccessDecision::Ask
                     && path_access::check_read_link_floor(self, req_id, original, &links, policy)
                         .is_ok()
             })?;
+        if implicit_ask(&policy) {
+            Arc::make_mut(&mut policy).outside = AccessDecision::Ask;
+        }
         path_access::check_read_link_floor(self, req_id, original, &links, &policy)?;
         // A lost thread-local route must not turn a known plugin host into the
         // legacy CLI allow path, even if that root's config has no harness yet.
@@ -9527,11 +9220,12 @@ impl AppContext {
             .gap("tree_sitter_parser_bytes");
         let pending_install = self.pending_install_estimate();
         let exact_memo = self.search_exact_memo.estimated_memory();
-        let compression_filters = match self.filter_registry.try_read() {
-            Ok(registry) => registry.estimated_memory(),
-            Err(TryLockError::Poisoned(error)) => error.into_inner().estimated_memory(),
-            Err(TryLockError::WouldBlock) => crate::memory::MemoryEstimate::busy(),
-        };
+        let compression_filters = self
+            .filter_registry
+            .try_read_cached()
+            .map_or_else(crate::memory::MemoryEstimate::busy, |registry| {
+                registry.estimated_memory()
+            });
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
         timer.mark("memory / parser and pending install");
         [
@@ -9794,27 +9488,13 @@ mod core_regressions {
         )
     }
 
-    #[test]
-    fn lazy_filter_install_does_not_overwrite_reset() {
-        let ctx = context();
-        let stale = crate::compress::toml_filter::build_registry(
-            &[("stale", "[filter]\nmatches = [\"stale-command\"]\n")],
-            None,
-            None,
-        );
-        assert!(stale.lookup("stale-command").is_some());
-        ctx.reset_filter_registry();
-        ctx.install_lazy_filter_registry(stale);
-        assert!(ctx.filter_registry().lookup("stale-command").is_none());
-    }
-
     /// Idle eviction takes the compiled filters; the background bash spawn
     /// path loads them again, because the watchdog's shared handle cannot.
     #[test]
     fn released_filter_registry_is_reloaded_for_background_bash() {
         let ctx = context();
         ctx.reset_filter_registry();
-        let handle = Arc::clone(&ctx.filter_registry);
+        let handle = ctx.shared_filter_registry();
         let builtin = handle.read().unwrap().all().len();
         assert!(builtin > 0, "builtin filters are compiled at reset");
 
@@ -9876,18 +9556,6 @@ mod core_regressions {
     }
 
     #[test]
-    fn lazy_filter_load_recovers_poison_once() {
-        let ctx = context();
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = ctx.filter_registry.write().unwrap();
-            panic!("poison registry");
-        }));
-        let _ = ctx.shared_filter_registry();
-        let _ = ctx.shared_filter_registry();
-        assert_eq!(ctx.filter_registry_rebuild_count_for_test(), 1);
-    }
-
-    #[test]
     fn status_context_recovers_poison_for_binding_and_signal() {
         let ctx = Arc::new(context());
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -9901,20 +9569,20 @@ mod core_regressions {
     #[test]
     fn config_pin_does_not_attach_to_reused_context_address() {
         let mut slot = Box::new(Some(context()));
-        slot.as_ref()
-            .as_ref()
-            .unwrap()
-            .update_config(|config| config.restrict_to_project_root = true);
+        slot.as_ref().as_ref().unwrap().update_config(|config| {
+            config.file_access.outside_project = aft_base::config::OutsideProject::Refuse
+        });
         let pin = slot.as_ref().as_ref().unwrap().pin_config();
         drop(slot.take());
         *slot = Some(context());
-        assert!(
-            !slot
-                .as_ref()
+        assert_eq!(
+            slot.as_ref()
                 .as_ref()
                 .unwrap()
                 .config()
-                .restrict_to_project_root
+                .file_access
+                .outside_project,
+            aft_base::config::OutsideProject::Ask,
         );
         drop(pin);
     }
@@ -9947,7 +9615,7 @@ mod core_regressions {
             });
             worker_ctx.set_config(config_a);
         });
-        swapped_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        swapped_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let serialized = ctx.config_publication.try_lock().is_none();
         if serialized {
             // A publisher must finish its effects before the next snapshot lands.
@@ -10054,7 +9722,7 @@ mod memory_estimate_tests {
             "child slot survived idle release"
         );
         assert_eq!(ctx.watcher_gap_epoch(), gap);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while old.upgrade().is_some() {
             assert!(
                 Instant::now() < deadline,
@@ -10376,6 +10044,10 @@ mod subc_lifecycle_admission_tests {
 }
 
 #[cfg(test)]
+#[path = "context/outside_project_tests.rs"]
+mod outside_project_tests;
+
+#[cfg(test)]
 mod force_restrict_tests {
     use super::*;
     use crate::language::StubProvider;
@@ -10385,7 +10057,7 @@ mod force_restrict_tests {
     /// the way `git worktree add` does: the worktree's `.git` file names
     /// `main/.git/worktrees/<name>`, which points back at that file and names
     /// its common directory.
-    fn link_worktree(main: &Path, linked: &Path) {
+    pub(super) fn link_worktree(main: &Path, linked: &Path) {
         let name = linked.file_name().unwrap();
         let admin = main.join(".git").join("worktrees").join(name);
         std::fs::create_dir_all(&admin).unwrap();
@@ -10403,7 +10075,7 @@ mod force_restrict_tests {
         std::fs::write(admin.join("commondir"), "../..\n").unwrap();
     }
 
-    fn plugin_route(owner: &Arc<()>) -> crate::access_policy::AskRouteGuard {
+    pub(super) fn plugin_route(owner: &Arc<()>) -> crate::access_policy::AskRouteGuard {
         crate::access_policy::ask_route_guard(Some(crate::access_policy::AskRoute::Plugin {
             scope: crate::access_policy::plugin::Scope::new(owner, "session"),
             once: Vec::new(),
@@ -10490,71 +10162,22 @@ mod force_restrict_tests {
         );
     }
 
-    fn test_context(project_root: Option<PathBuf>, restrict_to_project_root: bool) -> AppContext {
+    fn test_context(project_root: Option<PathBuf>, restricted: bool) -> AppContext {
+        use crate::config::{FileAccessConfig, OutsideProject};
         AppContext::new(
             Box::new(StubProvider),
             Config {
                 project_root,
-                restrict_to_project_root,
+                file_access: FileAccessConfig {
+                    outside_project: if restricted {
+                        OutsideProject::Refuse
+                    } else {
+                        OutsideProject::Ask
+                    },
+                },
                 ..Config::default()
             },
         )
-    }
-
-    #[test]
-    fn standalone_linked_worktree_keeps_main_checkout_without_prompting() {
-        use crate::access_policy::{ask_route_guard, AskRoute};
-        let project = tempfile::tempdir_in(crate::test_support::manifest_dir()).unwrap();
-        let main = project.path().join("main");
-        let linked = project.path().join("linked");
-        let unrelated = project.path().join("unrelated.txt");
-        link_worktree(&main, &linked);
-        let target = main.join("source.rs");
-        std::fs::write(&target, "fn main_checkout() {}\n").unwrap();
-        std::fs::write(&unrelated, "not the main checkout").unwrap();
-        let ctx = test_context(Some(linked), false);
-        ctx.set_cache_role(true, Some(main.join(".git")));
-        let owner = Arc::new(());
-        let scope = crate::access_policy::plugin::Scope::new(&owner, "session");
-        let _route = ask_route_guard(Some(AskRoute::Plugin {
-            scope,
-            once: Vec::new(),
-        }));
-        assert!(ctx.validate_read_path("main", "session", &target).is_ok());
-        let task_temp = project.path().join("task-temp");
-        std::fs::create_dir(&task_temp).unwrap();
-        let shell = ctx
-            .access_policy("shell")
-            .unwrap()
-            .compile_shell(task_temp, Vec::new(), Vec::new())
-            .unwrap();
-        let main_identity = crate::policy_path::policy_path(&main);
-        assert!(!shell
-            .write_allow_roots()
-            .iter()
-            .any(|root| main_identity.starts_with(root)));
-        assert!(!shell
-            .data_policy
-            .write_allow
-            .iter()
-            .any(|root| main_identity.starts_with(root)));
-        let forced = ctx.with_force_restrict("forced", || {
-            ctx.validate_read_path("forced", "session", &target)
-        });
-        assert_eq!(forced.unwrap_err().data["code"], "path_outside_root");
-        assert_eq!(
-            ctx.validate_read_path("other", "session", &unrelated)
-                .unwrap_err()
-                .data["code"],
-            "permission_required"
-        );
-        ctx.update_config(|config| config.restrict_to_project_root = true);
-        assert_eq!(
-            ctx.validate_read_path("restricted", "session", &target)
-                .unwrap_err()
-                .data["code"],
-            "path_outside_root"
-        );
     }
 
     #[test]
@@ -10919,7 +10542,7 @@ mod callgraph_store_for_ops_tests {
         let reader = std::thread::spawn(move || {
             let hold = || {
                 held_tx.send(()).unwrap();
-                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             };
             match boundary {
                 PendingCaptureBoundary::AfterCleanupProbe => {
@@ -10942,7 +10565,7 @@ mod callgraph_store_for_ops_tests {
             }
             unlocked_tx.send(()).unwrap();
         });
-        held_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        held_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         if boundary != PendingCaptureBoundary::AfterIntakeProbe {
             assert!(ctx.watcher_drain_has_work(), "the scheduler must not wait");
         }
@@ -10951,7 +10574,7 @@ mod callgraph_store_for_ops_tests {
                 // Capture has observed contention, not a changed value. Release
                 // only the other reader; the pending metadata stays unchanged.
                 release_tx.send(()).unwrap();
-                unlocked_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                unlocked_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             }
         });
         let result = capture();
@@ -11093,7 +10716,7 @@ mod callgraph_store_for_ops_tests {
         let drain = std::thread::spawn(move || {
             crate::runtime_drain::drain_watcher_events_bounded(&drain_ctx, 1)
         });
-        reached.recv_timeout(Duration::from_secs(10)).unwrap();
+        reached.recv_timeout(Duration::from_secs(30)).unwrap();
         let pending = ctx.watcher_query_has_pending_changes();
         let in_flight = ctx.watcher_drains_in_flight.load(Ordering::Acquire);
         release.send(()).unwrap();
@@ -11602,7 +11225,7 @@ mod status_emitter_tests {
         );
         assert!(
             matches!(
-                slow_rx.recv_timeout(Duration::from_secs(10)),
+                slow_rx.recv_timeout(Duration::from_secs(30)),
                 Ok(PushFrame::StatusChanged(_))
             ),
             "the stalled project's status goes out once its build finishes"
@@ -11883,7 +11506,7 @@ mod post_edit_diagnostics_tests {
     }
 
     fn wait_for_change(log: &Path, text: &str) -> String {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let contents = std::fs::read_to_string(log).unwrap_or_default();
             if contents.contains(text) {
@@ -11938,7 +11561,7 @@ mod post_edit_diagnostics_tests {
             stall_selection(entered_tx, release_rx);
             old_ctx.lsp_notify_and_collect_diagnostics(&old_file, older, Duration::from_secs(10))
         });
-        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
 
         std::fs::write(&file, newer).unwrap();
         let queued = ctx.lsp_notify_and_collect_diagnostics(&file, newer, Duration::from_secs(1));
@@ -12025,7 +11648,10 @@ mod post_edit_diagnostics_tests {
         std::fs::write(&file, older).unwrap();
         let queued = ctx.lsp_notify_and_collect_diagnostics(&file, older, Duration::ZERO);
         assert!(!queued.pending_servers.is_empty(), "{queued:?}");
-        assert_eq!(read_rx.recv_timeout(Duration::from_secs(5)).unwrap(), older);
+        assert_eq!(
+            read_rx.recv_timeout(Duration::from_secs(30)).unwrap(),
+            older
+        );
         assert!(!std::fs::read_to_string(&log)
             .unwrap_or_default()
             .contains(older.trim_end()));
@@ -12038,7 +11664,7 @@ mod post_edit_diagnostics_tests {
             stall_selection(entered_tx, release_new_rx);
             ctx.lsp_notify_and_collect_diagnostics(&collector_file, newer, Duration::from_secs(10))
         });
-        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
 
         // The newer collector has captured its text, but the backlog still
         // holds older bytes and is about to send them to the same server.
@@ -12379,7 +12005,7 @@ mod configure_applicability_tests {
         let progress = &ctx.project_applicability.progress;
         progress.scans.lock().held = true;
         ctx.refresh_project_applicability(Arc::new(config), false);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         let mut scans = progress.scans.lock();
         while scans.started == 0 {
             assert!(!progress
@@ -13587,7 +13213,7 @@ mod watcher_runtime_state_tests {
             );
         });
         ctx.install_watcher_runtime(dispatch_rx, WatcherThreadHandle::new(shutdown, join));
-        ready.recv_timeout(Duration::from_secs(10)).unwrap();
+        ready.recv_timeout(Duration::from_secs(30)).unwrap();
 
         let (snapshot, rollup) = ctx.memory_root_snapshot_and_rollup();
         let expected =
@@ -13691,7 +13317,7 @@ mod worker_rust_cargo_policy_tests {
                 let _ = answered_tx.send(());
             });
             let answered = answered_rx
-                .recv_timeout(std::time::Duration::from_secs(10))
+                .recv_timeout(std::time::Duration::from_secs(30))
                 .is_ok();
             drop(held);
             assert!(

@@ -238,7 +238,7 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
             ReasonEntry {
                 reason: Reason::Walk,
                 kind: ReasonKind::Bounding,
-                predicate_name: "bounded_walk_search_envelope, fallback_search_envelope, walk_hit_limit, execute_fallback_mode, ExternalFallbackBody, external_fallback_response, external_exact::sweep, walk_truncated",
+                predicate_name: "bounded_walk_search_envelope, fallback_search_envelope, walk_hit_limit, execute_fallback_scoped, handle_external_unindexed_fallback, ExternalFallbackBody, external_fallback_response, external_exact::sweep, walk_truncated",
             },
             ReasonEntry {
                 reason: Reason::Depth,
@@ -432,7 +432,7 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
         reasons: &[ReasonEntry {
             reason: Reason::Cap,
             kind: ReasonKind::Selecting,
-            predicate_name: "attach_findings_page, attach_diagnostics_page, generated_details_for, test_only_details_for, uncovered_files_details_for, topk_limiting, write_skipped_files, filter_payload_for_scope, SKIPPED_FILES_LIMIT, attach_complexity_size_skips",
+            predicate_name: "attach_findings_page, attach_diagnostics_page, generated_details_for, test_only_details_for, attach_diagnostic_coverage_page, topk_limiting, write_skipped_files, filter_payload_for_scope, SKIPPED_FILES_LIMIT, attach_complexity_size_skips",
         }],
     },
     SurfaceEntry {
@@ -463,6 +463,12 @@ pub struct ExclusionEntry {
 
 /// Exclusions from the registry-free discovery scan with non-empty written reasons.
 pub static EXCLUSIONS: &[ExclusionEntry] = &[
+    ExclusionEntry {
+        file: "inspect/scoped_diagnostics_sweep.rs",
+        enclosing_item: "sweep_scoped_files_in_pass",
+        location_or_primitive: ".take(SCOPED_SWEEP_FILE_CAP)",
+        reason: "The sweep limits which files it opens, not which results it returns. Unexamined files remain named coverage gaps.",
+    },
     ExclusionEntry {
         file: "commands/inspect.rs",
         enclosing_item: "assert_timeout, walk_with_expired_phase_deadline_reports_real_truncation",
@@ -963,13 +969,13 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "aft_zoom displays at most 15 file-local call references per annotation section and counts omitted references with +N more; all annotation entries remain in the structured response",
     },
     ExclusionEntry {
-        file: "bash_background/registry.rs",
+        file: "bash_background/registry/task_index.rs",
         enclosing_item: "format_background_slot_refusal",
         location_or_primitive: "SLOT_REFUSAL_MAX_ROWS / SLOT_REFUSAL_COMMAND_CHARS .take()",
         reason: "a background-launch error previews at most eight of the caller's slot holders, counts omitted own holders and other sessions' holders, and shortens command labels with an ellipsis; this is actionable refusal context, not a paginated task-result list",
     },
     ExclusionEntry {
-        file: "bash_background/registry.rs",
+        file: "bash_background/registry/kill.rs",
         enclosing_item: "kill_survivors_line",
         location_or_primitive: "KILL_SURVIVORS_NAMED .take()",
         reason: "the one-line kill-survivor notice names the first three surviving processes and counts the rest with +N more; every listed survivor stays in the structured live_descendants field",
@@ -1035,7 +1041,7 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "per-root status wire scheduling budget; remaining route deliveries retain the latest state and resume on later turns without omitting recipients",
     },
     ExclusionEntry {
-        file: "bash_background/registry.rs",
+        file: "bash_background/registry/garbage_collection.rs",
         enclosing_item: "cleanup_finished_at_with, gc_harness_stores",
         location_or_primitive: "GC_ENTRY_BUDGET maintenance queue and namespace iterator",
         reason: "internal housekeeping advances bounded round-robin queues and resumable directory iterators; retained work is revisited on later passes, not truncated from an agent-visible list",
@@ -1215,7 +1221,7 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "startup value migration bounds source rows before copying and skips an oversized batch atomically; fallback reads select one authoritative row by identical key and deterministic recency, not an agent result list; originals remain available for rollback",
     },
     ExclusionEntry {
-        file: "bash_background/registry.rs",
+        file: "bash_background/registry/task_records.rs",
         enclosing_item: "try_scope_background_tasks",
         location_or_primitive: "remaining iterator budget",
         reason: "scope.background_tasks shares its bounded scan budget with saved records and returns complete false on exhaustion, never a complete empty done-gate snapshot",
@@ -1532,7 +1538,7 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "bash live-tail (bash_status polling) output is shown raw by design and carries no truncation envelope",
     },
     ExclusionEntry {
-        file: "bash_background/registry.rs",
+        file: "bash_background/registry/artifact_access.rs",
         enclosing_item: "read_artifact_page",
         location_or_primitive: "ARTIFACT_PAGE_BYTES",
         reason: "raw artifact transport is paged in bytes, not output lines or list records; callers continue at the actual returned byte offset and has_more discloses a captured backlog rather than claiming exhaustion",
@@ -1586,6 +1592,18 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "retains only the text prefix needed to render the output window; the read response discloses content truncation and reports the exact line count",
     },
     ExclusionEntry {
+        file: "commands/read/raw_text.rs",
+        enclosing_item: "take_line",
+        location_or_primitive: "single-line byte budget cut",
+        reason: "cuts the bytes of one selected line that alone exceeds the raw text budget and appends the read's existing size note; no files or result records are removed from a list",
+    },
+    ExclusionEntry {
+        file: "commands/read/raw_text.rs",
+        enclosing_item: "from_hashline_capture",
+        location_or_primitive: "structured text JSON byte budget",
+        reason: "bounds a single text field at whole rows and appends an existing read notice; the tagged display and the published snapshot are unchanged",
+    },
+    ExclusionEntry {
         file: "commands/lsp_diagnostics.rs",
         enclosing_item: "build_response, compute_unchecked_files, handle_directory_mode",
         location_or_primitive: "commands::lsp_diagnostics::DIRECTORY_FILE_CAP",
@@ -1608,6 +1626,18 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         enclosing_item: "suggest_close_symbols",
         location_or_primitive: "commands::zoom::resolve_zoom_symbol candidate suggestion",
         reason: "did-you-mean candidate suggestion trimming for invalid symbol error messages",
+    },
+    ExclusionEntry {
+        file: "commands/zoom/definition_hint.rs",
+        enclosing_item: "hint_before",
+        location_or_primitive: "MAX_ZOOM_SYMBOL_SUGGESTIONS definition preview",
+        reason: "previews possible targets in a symbol-not-found error, which already gives the count of all readable definitions",
+    },
+    ExclusionEntry {
+        file: "commands/zoom/definition_hint.rs",
+        enclosing_item: "hint_before",
+        location_or_primitive: "MAX_DEFINITION_FILES",
+        reason: "admission limit on a speculative name lookup; a broad lookup produces no suggestion, not a truncated result list",
     },
     ExclusionEntry {
         file: "commands/grep.rs",

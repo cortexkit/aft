@@ -159,12 +159,17 @@ fn copies_and_moves_read_every_way_the_tools_read_their_words() {
 }
 
 /// A copy's own operands are read before it makes anything, also when
-/// where it copies to can't be told.
+/// where it copies to can't be told. A destination the scan can't spell
+/// out may be anywhere, so that copy also asks for the exact command; with
+/// a known destination nothing is unknown.
 #[test]
 fn a_copy_reads_its_sources_before_its_own_links() {
     let (_temp, project) = layout();
     let scan = scan_in(&project);
     let asks = scan("w=sub; cp -R lnk/. $w/copy/");
+    assert!(asks_below(&asks, "workspace/other"), "{asks:?}");
+    assert!(unknown_cwd(&asks), "{asks:?}");
+    let asks = scan("cp -R lnk/. sub/copy/");
     assert!(asks_below(&asks, "workspace/other"), "{asks:?}");
     assert!(!unknown_cwd(&asks), "{asks:?}");
 }

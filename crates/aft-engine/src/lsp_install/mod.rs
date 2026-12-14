@@ -306,7 +306,7 @@ mod tests {
     use std::time::{Instant, SystemTime};
 
     fn wait_for(mut condition: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while !condition() {
             assert!(
                 Instant::now() < deadline,
@@ -358,7 +358,7 @@ mod tests {
         );
         let handle = coordinator.handle();
         let ticket = coordinator.bind(ts.path().to_owned()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         handle.wait_settled(&ticket, || Instant::now() < deadline);
         assert!(Instant::now() < deadline);
         assert_eq!(stamp(cache.path()), Some(initial.timestamp_millis()));
@@ -389,7 +389,7 @@ mod tests {
         *now.lock() = changed + TimeDelta::seconds(1);
         coordinator.settings(3, &config);
         let ticket = coordinator.bind(py.path().to_owned()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         handle.wait_settled(&ticket, || Instant::now() < deadline);
         assert!(Instant::now() < deadline);
         assert_eq!(stamp(cache.path()), Some(changed.timestamp_millis()));

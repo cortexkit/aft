@@ -31,6 +31,7 @@ pub fn handle_inspect(req: &RawRequest, ctx: &AppContext) -> Response {
     handle_inspect_payload(
         req,
         ctx,
+        None,
         false,
         false,
         &[],
@@ -43,6 +44,7 @@ pub fn handle_inspect(req: &RawRequest, ctx: &AppContext) -> Response {
         None,
         None,
         Vec::new(),
+        None,
     )
 }
 

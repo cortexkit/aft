@@ -676,6 +676,12 @@ def validate_scored_population(manifest: Mapping[str, Any], score: Mapping[str, 
                 f"replay_input_mismatch:{expected_id}:expected={manifest_row.get('include_tests')}/"
                 f"{manifest_row.get('include_tests_source')}:sent={sent}"
             )
+        if "path" in manifest_row:
+            scope = manifest_row["path"]
+            requests = [row.get("request", {}), *row.get("requests", [])]
+            requests.extend(request for plan in row.get("invariance_requests", []) for request in plan)
+            if not isinstance(scope, str) or not scope or any(request.get("path") != scope for request in requests):
+                raise InputFault(f"replay_scope_mismatch:{expected_id}")
         if "pattern" in manifest_row:
             form = row.get("input_form")
             request = row.get("request", {})
@@ -1013,6 +1019,8 @@ def resolve_descriptor(descriptor: Mapping[str, Any] | None, diff_paths: Sequenc
     missing_ranking = descriptor is None and derived == "ranking"
     if descriptor is None:
         return {"slice_class": derived, "targeted_mechanism": "none", "kind": "harness", "fixtures": ["harness-goldens"]}, missing_ranking
+    if "approved_split_losses" in descriptor:
+        raise InputFault("malformed_descriptor:approved_split_losses:gate_policy_only")
     validate_presentation_rows(descriptor)
     validate_pattern_counts(descriptor)
     validate_order_changes(descriptor, manifest)
@@ -1601,6 +1609,52 @@ def apply_unreachable_split_rows(
     return remaining, notes
 
 
+# Only losses explicitly approved by a repository maintainer belong here.
+APPROVED_SPLIT_LOSSES = {
+    "followup-census:910003": {
+        "approved_on": "2026-12-13",
+        "recorded_in": "fff5224962",
+        "reason": "Admitting header-named definitions after the top three moved the gold answer from rank 4 to 7.",
+        "mrr_delta_floor": 1 / 7 - 1 / 4,
+        "manifest_fields": {
+            "pinned_shape": "split",
+            "split_kind": "R2",
+            "answer_kind": "concept",
+            "query": "what does the subc module wait for before exiting after shutdown",
+            "pattern": "Error|Result",
+            "opened_file": "crates/aft/src/subc/mod.rs",
+        },
+    },
+}
+
+
+def validate_approved_split_losses(manifest: Mapping[str, Any], score: Mapping[str, Any]) -> None:
+    """An approved floor belongs to a specific split/prose pair, not just its ID."""
+    full_manifest = manifest.get("schema") == "aft-search-real-query-manifest-v1"
+    manifest_rows = {row.get("episode_id"): row for row in manifest.get("rows", [])}
+    score_rows = {row.get("episode_id"): row for row in score.get("rows", [])}
+    not_applicable = split_rows_not_applicable(score)
+    skipped = set(not_applicable["rows"]) if not_applicable else set()
+    for episode_id, approval in APPROVED_SPLIT_LOSSES.items():
+        # A synthetic fixture may cover a subset; the full manifest may not
+        # drop an approved row without a corresponding policy review.
+        if not full_manifest and episode_id not in manifest_rows and episode_id not in score_rows:
+            continue
+        expected = manifest_rows.get(episode_id)
+        measured = score_rows.get(episode_id)
+        if expected is None or "excluded_reason" in expected or measured is None:
+            raise InputFault(f"approved_split_loss_missing_row:{episode_id}")
+        for field, value in approval["manifest_fields"].items():
+            if expected.get(field) != value:
+                raise InputFault(f"approved_split_loss_shape_mismatch:{episode_id}:manifest.{field}")
+        for field in ("pinned_shape", "split_kind", "answer_kind"):
+            if measured.get(field) != expected[field]:
+                raise InputFault(f"approved_split_loss_shape_mismatch:{episode_id}:score.{field}")
+        form = measured.get("input_form")
+        if form != "split" and not (form == "joined" and episode_id in skipped):
+            raise InputFault(f"approved_split_loss_shape_mismatch:{episode_id}:score.input_form")
+
+
 def split_paired_failures(score: Mapping[str, Any]) -> list[str]:
     """Do not let aggregate gains hide harm to an individual concept answer."""
     failures = []
@@ -1616,7 +1670,13 @@ def split_paired_failures(score: Mapping[str, Any]) -> list[str]:
         prose = _metric_block(row.get("prose_only", {}).get("metrics"), f"prose_only:{row['episode_id']}")
         combined = _metric_block(row.get("metrics"), f"split:{row['episode_id']}")
         if row.get("answer_kind") == "concept" and combined["mrr_at_10"] < prose["mrr_at_10"]:
-            failures.append(f"split_paired_harm:{row['episode_id']}:mrr_delta={combined['mrr_at_10'] - prose['mrr_at_10']:.6f}")
+            delta = combined["mrr_at_10"] - prose["mrr_at_10"]
+            approval = APPROVED_SPLIT_LOSSES.get(row["episode_id"])
+            failure = f"split_paired_harm:{row['episode_id']}:mrr_delta={delta:.6f}"
+            if approval is None:
+                failures.append(failure)
+            elif delta < approval["mrr_delta_floor"]:
+                failures.append(f"{failure}:approved_floor={approval['mrr_delta_floor']:.6f}")
         kind = row.get("split_kind")
         if kind == "R1" and combined["hit_at_1"] != 1.0:
             failures.append(f"split_rank1_required:{row['episode_id']}")
@@ -1750,6 +1810,7 @@ def total_gate(reference: Mapping[str, Any], score: Mapping[str, Any], manifest:
                 f"semantic_building_rows_skipped:{','.join(skip_summary['rows'])}:{skip_summary['reason']}"
             )
         validate_candidate_page_invariance(reference, score, str(resolved["slice_class"]))
+        validate_approved_split_losses(manifest, score)
         order_changes = resolved.get("order_changes")
         if order_changes:
             validate_scored_population(manifest, score)

@@ -5,6 +5,16 @@ use crate::edit::report_file as file;
 mod file_page_samples;
 
 #[test]
+fn display_read_with_no_discovered_server_returns_module_warming() {
+    let reader = Principal::Reserved {
+        module_id: "reader".into(),
+    };
+    let error = check_reader(Some(&reader), None).unwrap_err();
+    assert_eq!(error.code, "module_warming");
+    assert_eq!(error, cortexkit_role_tool_display::not_ready());
+}
+
+#[test]
 fn display_read_authorizes_only_the_single_attested_display_module() {
     let display = Principal::Reserved {
         module_id: "reader".into(),
@@ -15,8 +25,8 @@ fn display_read_authorizes_only_the_single_attested_display_module() {
     assert!(check_reader(Some(&display), Some("reader")).is_ok());
     for (principal, discovered) in [
         (Some(&other), Some("reader")),
-        (Some(&display), None),
         (None, Some("reader")),
+        (None, None),
     ] {
         assert_eq!(
             check_reader(principal, discovered).unwrap_err().code,
@@ -24,12 +34,12 @@ fn display_read_authorizes_only_the_single_attested_display_module() {
         );
     }
     for principal in [Principal::Unverified, Principal::Direct] {
-        assert_eq!(
-            check_reader(Some(&principal), Some("reader"))
-                .unwrap_err()
-                .code,
-            cortexkit_role_tool_display::DISPLAY_READ_DENIED
-        );
+        for discovered in [Some("reader"), None] {
+            assert_eq!(
+                check_reader(Some(&principal), discovered).unwrap_err().code,
+                cortexkit_role_tool_display::DISPLAY_READ_DENIED
+            );
+        }
     }
 }
 
@@ -684,7 +694,7 @@ fn exactly_one_capability_declaration_including_warming_is_required() {
 
 #[test]
 fn catalog_state_gates_display_writer_claimants() {
-    let entries: Vec<subc_client_rs::CatalogEntry> = serde_json::from_value(json!([
+    let mut entries: Vec<subc_client_rs::CatalogEntry> = serde_json::from_value(json!([
         {"module_id":"stopped-display","state":"stopped","roles":[],"control_ops":[],
          "capabilities":{"provides":["tool-display/v1"],"requires":[]}},
         {"module_id":"running-display","state":"running","ready":false,"roles":[],"control_ops":[],
@@ -701,6 +711,16 @@ fn catalog_state_gates_display_writer_claimants() {
         declared_display(&entries).as_deref(),
         Some("running-display")
     );
+    for state in [
+        subc_client_rs::CatalogState::Restarting,
+        subc_client_rs::CatalogState::Starting,
+    ] {
+        entries[1].state = Some(state);
+        assert_eq!(
+            declared_display(&entries).as_deref(),
+            Some("running-display")
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -907,7 +927,7 @@ fn native_edit_write_and_patch_publish_unmasked_diffs_inside_and_outside_the_pro
             config.project_root = Some(f._dir.path().into());
             config.storage_dir = Some(f._dir.path().join("storage"));
             config.format_on_edit = false;
-            config.restrict_to_project_root = false;
+            config.file_access.outside_project = aft_base::config::OutsideProject::Ask;
         });
         let dir = if outside {
             external.path()
@@ -1227,7 +1247,7 @@ fn native_partial_patch_keeps_raw_errors_and_publishes_only_project_mismatches()
         config.project_root = Some(f._dir.path().into());
         config.storage_dir = Some(f._dir.path().join("storage"));
         config.format_on_edit = false;
-        config.restrict_to_project_root = false;
+        config.file_access.outside_project = aft_base::config::OutsideProject::Ask;
     });
     let first = f._dir.path().join("first.txt");
     let second = f._dir.path().join("second.txt");
@@ -1884,9 +1904,8 @@ async fn display_read_restart_reopens_identical_frozen_bytes_and_preserves_reade
     assert_eq!(
         read_for_reader(&restarted, Some(&reader), None, args, now, ack + 1)
             .await
-            .unwrap_err()
-            .code,
-        cortexkit_role_tool_display::DISPLAY_READ_DENIED
+            .unwrap_err(),
+        cortexkit_role_tool_display::not_ready()
     );
 }
 

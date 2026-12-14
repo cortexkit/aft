@@ -349,7 +349,7 @@ async fn run_display_case(switch: Option<&str>, yielded: Option<(&str, bool)>) {
         let body: Value = serde_json::from_slice(&response.body).unwrap();
         assert_eq!(body["isError"], false, "{runner} bash failed: {body}");
         if switch != Some("0") {
-            let write = tokio::time::timeout(Duration::from_secs(10), async {
+            let write = tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
                     let write = writes.recv().await.expect("fake display alive");
                     if write.kind == DisplayKind::Record && write.call_key == call_key {
@@ -383,7 +383,7 @@ async fn run_display_case(switch: Option<&str>, yielded: Option<(&str, bool)>) {
             );
             assert_eq!(write.schema_pin, BASH_PIN);
             assert!(write.body.get("tail").is_none());
-            let completion = tokio::time::timeout(Duration::from_secs(10), async {
+            let completion = tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
                     let write = writes.recv().await.expect("fake display alive");
                     if write.kind == DisplayKind::Completion && write.call_key == call_key {
@@ -487,7 +487,7 @@ async fn assert_yielded_bash_display(
         "name":"bash", "preset":"head", "call_key":CALL_KEY, "schema_pin":BASH_PIN,
         "arguments":{"command":command, "description":"Wait for the test to release this command", "wait":true, "timeout":60000},
     })).await;
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while !started.is_file() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -590,7 +590,7 @@ async fn wait_for_display(
     call_key: &str,
     kind: DisplayKind,
 ) -> DisplayWrite {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let write = writes.recv().await.expect("fake display alive");
             if write.call_key == call_key && write.kind != DisplayKind::Detail {

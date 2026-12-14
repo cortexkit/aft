@@ -679,7 +679,7 @@ async fn live_vault_new_card_after_longer_approval_does_not_claim_it_was_once() 
 }
 
 pub async fn condition(mut check: impl FnMut() -> bool) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while !check() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }

@@ -4,7 +4,7 @@
 use super::{
     executable_case::ExecutableNames,
     indirect::ShellSyntax,
-    scan::{scan_in_launch_shell, scan_with_syntax_and_names, windows_launch_syntax},
+    scan::{scan_in_launch_shell, scan_with_syntax_and_names, windows_launch_syntax, LaunchSyntax},
     PermissionAsk, PermissionKind,
 };
 use crate::windows_shell::WindowsShell;
@@ -395,18 +395,8 @@ fn git_bash(name: &str) -> WindowsShell {
 }
 
 #[test]
-fn review_ten_windows_powershell_and_cmd_commands_are_unreadable() {
+fn review_ten_windows_unsupported_shell_commands_are_unreadable() {
     for candidates in [
-        vec![
-            WindowsShell::Pwsh,
-            WindowsShell::Powershell,
-            WindowsShell::Cmd,
-        ],
-        vec![
-            WindowsShell::Powershell,
-            git_bash("bash.exe"),
-            WindowsShell::Cmd,
-        ],
         vec![WindowsShell::Cmd],
         // ksh and zsh read some words differently from Bash.
         vec![git_bash("ksh.exe"), WindowsShell::Cmd],
@@ -457,7 +447,11 @@ fn review_ten_windows_git_bash_commands_get_the_bash_scan() {
         ),
     ] {
         let syntax = windows_launch_syntax(&candidates);
-        assert!(syntax == Some(expected), "{candidates:?}");
+        assert_eq!(
+            syntax,
+            Some(LaunchSyntax::Posix(expected)),
+            "{candidates:?}"
+        );
         let cwd = Path::new(CWD);
         let asks = scan_in_launch_shell(
             "git.exe push --force",
@@ -489,7 +483,10 @@ fn windows_launch_does_not_replace_the_scanned_shell_when_it_is_missing() {
     let plan = windows_shell::bash_tool_candidates_with(BashShell::Bash, || {
         vec![selected.clone(), WindowsShell::Pwsh, WindowsShell::Cmd]
     });
-    assert!(windows_launch_syntax(&plan) == Some(ShellSyntax::Bash));
+    assert_eq!(
+        windows_launch_syntax(&plan),
+        Some(LaunchSyntax::Posix(ShellSyntax::Bash))
+    );
 
     let mut piped_attempts = Vec::new();
     let piped = windows_shell::spawn_piped_candidates(&plan, |shell, _| {

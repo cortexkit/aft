@@ -7,7 +7,7 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::Serialize;
 
@@ -31,6 +31,8 @@ const BINARY_SAMPLE_BYTES: usize = 4 * 1024;
 const OUTLINE_FILE_WALK_CAP: usize = 200;
 const OUTLINE_FILE_COLLECTION_CAP: usize = 10_000;
 const TYPE_MEMBER_PREVIEW_CAP: usize = 3;
+const HDL_FILE_SYMBOL_BUDGET: Duration = Duration::from_secs(5);
+const ANALYSIS_INCOMPLETE: &str = "analysis did not finish";
 
 fn detect_language(path: &Path) -> Option<LangId> {
     crate::parser::detect_language_any(path, cfg!(feature = "wasm-grammars"))
@@ -1679,7 +1681,7 @@ fn handle_outline_files_mode(
             .retain(|file| !is_read_excluded(&excluded, Path::new(file)));
         let mut admitted_files = Vec::new();
         for file in std::mem::take(&mut discovery.files) {
-            match ctx.validate_read_path(&req.id, req.session(), Path::new(&file)) {
+            match ctx.validate_discovered_outline_path(&req.id, req.session(), Path::new(&file)) {
                 Ok(_) => admitted_files.push(file),
                 Err(response) if response.data["code"] == "denied_floor" => {
                     skipped_files.push(SkippedFile::new(file, "denied_floor"));
@@ -1730,8 +1732,15 @@ fn handle_outline_files_mode(
         tree_roots.push(root);
     }
 
-    // Classify ambiguous files before computing directory rollups and rows.
-    let grammar_gaps = populate_downloaded_file_symbols(&mut file_entries, ctx, &mut skipped_files);
+    // Keep reporting gaps for other downloaded grammars even in rolled-up rows.
+    let mut grammar_gaps = populate_downloaded_file_symbols(
+        0..file_entries.len(),
+        &mut file_entries,
+        ctx,
+        &mut skipped_files,
+        |language| language != "systemverilog",
+        None,
+    );
     for root in &tree_roots {
         aggregate_outline_directory(*root, &mut directory_nodes, &file_entries);
     }
@@ -1741,7 +1750,25 @@ fn handle_outline_files_mode(
         &file_entries,
         max_output_bytes.saturating_sub(empty_targets.iter().map(String::len).sum::<usize>()),
     );
+    // Count ordinary symbols first so optional SystemVerilog work cannot
+    // exhaust the read budget before these rows are ready.
     populate_rendered_file_symbols(&rows, &mut file_entries, ctx);
+    let file_rows = rows.iter().filter_map(|row| match row {
+        OutlineTableRow::File(id) => Some(*id),
+        OutlineTableRow::Rollup(_) => None,
+    });
+    // Discovery has already used part of the request's read budget.
+    let hdl_deadline = Instant::now() + hdl_file_symbol_budget();
+    let hdl_deadline = crate::bounded_io::current()
+        .map_or(hdl_deadline, |budget| hdl_deadline.min(budget.deadline));
+    grammar_gaps.extend(populate_downloaded_file_symbols(
+        file_rows,
+        &mut file_entries,
+        ctx,
+        &mut skipped_files,
+        |language| language == "systemverilog",
+        Some(hdl_deadline),
+    ));
     let table = format_files_table(&rows, &directory_nodes, &file_entries, max_output_bytes);
     let mut text = table.into_string();
     for explanation in empty_targets {
@@ -1803,9 +1830,8 @@ fn handle_outline_files_mode(
         .filter_map(|row| match row {
             OutlineTableRow::File(file_id) => {
                 let entry = &file_entries[*file_id];
-                (downloaded_language(&entry.absolute_path).is_none()
-                    || entry.symbols.is_some())
-                .then(|| entry.absolute_path.clone())
+                (downloaded_language(&entry.absolute_path).is_none() || entry.symbols.is_some())
+                    .then(|| entry.absolute_path.clone())
             }
             OutlineTableRow::Rollup(_) => None,
         })
@@ -2213,7 +2239,8 @@ fn plan_outline_file_rows_with_length(
 fn outline_file_entry(path: &Path, display_root: &Path) -> Option<OutlineFileEntry> {
     let rel_path =
         relative_path_from_root(path, display_root).unwrap_or_else(|| path_to_slash(path));
-    let detected_language = if crate::parser::downloaded::ambiguous_hdl_path(path) {
+    let ambiguous = crate::parser::downloaded::ambiguous_hdl_path(path);
+    let detected_language = if ambiguous {
         None
     } else {
         crate::parser::detect_language_any(path, cfg!(feature = "wasm-grammars"))
@@ -2228,97 +2255,143 @@ fn outline_file_entry(path: &Path, display_root: &Path) -> Option<OutlineFileEnt
         outline_file_language(path, detected_language)
     };
 
+    // Treat hardware description language (HDL) candidates as potential code
+    // for rollup planning, without claiming a language until a rendered file's
+    // source has been checked.
+    let hdl_candidate = ambiguous && !content.binary && downloaded_language(path).is_some();
     Some(OutlineFileEntry {
         path: rel_path,
         language: language.to_string(),
         symbols: None,
         lines: content.lines,
         absolute_path: path.to_path_buf(),
-        data_doc: is_data_doc_outline_file(path, detected_language),
+        data_doc: !hdl_candidate && is_data_doc_outline_file(path, detected_language),
     })
 }
 
+fn hdl_file_symbol_budget() -> Duration {
+    #[cfg(feature = "test-hooks")]
+    if let Some(milliseconds) = std::env::var("AFT_TEST_OUTLINE_HDL_BUDGET_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+    {
+        return Duration::from_millis(milliseconds).min(HDL_FILE_SYMBOL_BUDGET);
+    }
+    HDL_FILE_SYMBOL_BUDGET
+}
+
+enum FileSymbolOutcome {
+    Count(usize),
+    Skip(&'static str),
+    GrammarGap(AftError),
+}
+
 fn populate_downloaded_file_symbols(
+    file_ids: impl Iterator<Item = usize>,
     file_entries: &mut [OutlineFileEntry],
     ctx: &AppContext,
     skipped_files: &mut Vec<SkippedFile>,
+    include_language: impl Fn(&str) -> bool,
+    deadline: Option<Instant>,
 ) -> Vec<serde_json::Value> {
     let mut gaps = Vec::new();
     let mut dynamic_parser = FileParser::with_symbol_cache(ctx.symbol_cache())
         .with_source_capture()
         .with_dynamic_languages(cfg!(feature = "wasm-grammars"));
-    // A directory rollup hides symbol rows, not the files' parse coverage.
-    for entry in file_entries {
-        let path = &entry.absolute_path;
-        if downloaded_language(path).is_none() || entry.symbols.is_some() {
+    for file_id in file_ids {
+        let entry = &mut file_entries[file_id];
+        if !downloaded_language(&entry.absolute_path).is_some_and(&include_language)
+            || entry.symbols.is_some()
+        {
             continue;
         }
-        let metadata = match crate::bounded_io::metadata(path) {
-            Ok(metadata) => metadata,
-            Err(_) => {
-                skipped_files.push(SkippedFile::new(&entry.path, "file_not_found"));
-                continue;
-            }
+        let mut analyze = || analyze_downloaded_file(entry, ctx, &mut dynamic_parser);
+        let outcome = match deadline {
+            // Metadata, grammar preparation, and extraction are all optional
+            // after discovery. A timeout on one row cannot discard the table.
+            Some(deadline) => crate::bounded_io::with_optional_read(|| {
+                aft_base::work_deadline::run(deadline, analyze)
+            })
+            .and_then(Result::ok)
+            .unwrap_or(FileSymbolOutcome::Skip(ANALYSIS_INCOMPLETE)),
+            None => analyze(),
         };
-        if let Err(error) = crate::parser::downloaded::check_source_size(path, metadata.len()) {
-            skipped_files.push(SkippedFile::new(&entry.path, outline_error_reason(&error)));
-            continue;
-        }
-        if metadata.len() > MAX_OUTLINE_FILE_BYTES {
-            skipped_files.push(SkippedFile::new(&entry.path, "too_large"));
-            continue;
-        }
-        if entry.language == "binary" {
-            entry.symbols = Some(0);
-            continue;
-        }
-        let ambiguous = crate::parser::downloaded::ambiguous_hdl_path(path);
-        if !ambiguous {
-            if let Some(count) = cached_symbol_count(ctx, path, &metadata) {
-                match dynamic_parser.cached_has_error(path) {
-                    Some(true) => {
-                        skipped_files.push(SkippedFile::new(&entry.path, "parse_error"));
-                        continue;
-                    }
-                    Some(false) => {
-                        entry.symbols = Some(count);
-                        continue;
-                    }
-                    // Index-store symbols do not carry a syntax verdict.
-                    None => (),
-                }
+        dynamic_parser.evict_parse_tree(&entry.absolute_path);
+        match outcome {
+            FileSymbolOutcome::Count(count) => entry.symbols = Some(count),
+            FileSymbolOutcome::Skip(reason) => {
+                skipped_files.push(SkippedFile::new(&entry.path, reason))
             }
-        }
-        let symbols = crate::data_layer::grammar::prepare_for_read(ctx, path).and_then(|_| {
-            let parsed = dynamic_parser.parse_snapshot(path)?;
-            if ambiguous {
-                entry.language = language_id(parsed.lang).to_string();
-                entry.data_doc = false;
-            }
-            if parsed.tree.root_node().has_error() {
-                skipped_files.push(SkippedFile::new(&entry.path, "parse_error"));
-                return Ok(None);
-            }
-            dynamic_parser
-                .extract_symbols_from_snapshot(path, &parsed)
-                .map(|symbols| Some(symbols.len()))
-        });
-        dynamic_parser.evict_parse_tree(path);
-        match symbols {
-            Ok(Some(count)) => entry.symbols = Some(count),
-            Ok(None) => (),
-            Err(AftError::InvalidRequest { .. }) if ambiguous => entry.symbols = Some(0),
-            Err(error) if crate::data_layer::grammar::is_grammar_error(&error) => {
+            FileSymbolOutcome::GrammarGap(error) => {
                 let mut gap = error.to_error_json();
-                gap["path"] = serde_json::json!(path);
+                gap["path"] = serde_json::json!(entry.absolute_path);
                 gaps.push(gap);
-            }
-            Err(error) => {
-                skipped_files.push(SkippedFile::new(&entry.path, outline_error_reason(&error)))
             }
         }
     }
     gaps
+}
+
+fn analyze_downloaded_file(
+    entry: &mut OutlineFileEntry,
+    ctx: &AppContext,
+    parser: &mut FileParser,
+) -> FileSymbolOutcome {
+    use FileSymbolOutcome::{Count, GrammarGap, Skip};
+
+    let path = &entry.absolute_path;
+    let Ok(metadata) = crate::bounded_io::metadata(path) else {
+        return Skip("file_not_found");
+    };
+    if let Err(error) = crate::parser::downloaded::check_source_size(path, metadata.len()) {
+        return Skip(outline_error_reason(&error));
+    }
+    if metadata.len() > MAX_OUTLINE_FILE_BYTES {
+        return Skip("too_large");
+    }
+    if entry.language == "binary" {
+        return Count(0);
+    }
+    let ambiguous = crate::parser::downloaded::ambiguous_hdl_path(path);
+    if !ambiguous {
+        if let Some(count) = cached_symbol_count(ctx, path, &metadata) {
+            match parser.cached_has_error(path) {
+                Some(true) => return Skip("parse_error"),
+                Some(false) => return Count(count),
+                // Index-store symbols do not carry a syntax verdict.
+                None => (),
+            }
+        }
+    }
+    #[cfg(feature = "test-hooks")]
+    if path.file_name().is_some_and(|name| {
+        std::env::var_os("AFT_TEST_OUTLINE_HDL_ROW_TIMEOUT").as_deref() == Some(name)
+    }) {
+        // Simulate the read deadline expiring inside this row, including the
+        // sticky I/O error that would normally replace the response.
+        if let Some(budget) = crate::bounded_io::current() {
+            let _ = crate::bounded_io::check_request_deadline(path, budget.deadline);
+        }
+    }
+    let symbols = crate::data_layer::grammar::prepare_for_read(ctx, path).and_then(|_| {
+        let parsed = parser.parse_snapshot(path)?;
+        if ambiguous {
+            entry.language = language_id(parsed.lang).to_string();
+            entry.data_doc = false;
+        }
+        if parsed.tree.root_node().has_error() {
+            return Ok(Skip("parse_error"));
+        }
+        parser
+            .extract_symbols_from_snapshot(path, &parsed)
+            .map(|symbols| Count(symbols.len()))
+    });
+    match symbols {
+        Ok(outcome) => outcome,
+        Err(AftError::InvalidRequest { .. }) if ambiguous => Count(0),
+        Err(error) if crate::data_layer::grammar::is_grammar_error(&error) => GrammarGap(error),
+        Err(error) => Skip(outline_error_reason(&error)),
+    }
 }
 
 fn populate_rendered_file_symbols(
@@ -2598,7 +2671,9 @@ fn files_table_fields(
                 format!(
                     "{:<language_width$} {:>5} syms",
                     entry.language,
-                    entry.symbols.unwrap_or(0)
+                    entry
+                        .symbols
+                        .map_or_else(|| "-".to_string(), |count| count.to_string())
                 ),
                 entry
                     .lines
@@ -4896,6 +4971,42 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
             .contains("URLs aren't directories"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn outline_files_mode_omits_symlinks_to_files_outside_the_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        let folder = root.join("src");
+        let outside = temp.path().join("outside.rs");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("public.rs"), "pub fn public() {}\n").unwrap();
+        std::fs::write(&outside, "pub fn outside_secret() {}\n").unwrap();
+        std::os::unix::fs::symlink(outside, folder.join("link.rs")).unwrap();
+        let ctx = crate::test_context(
+            Box::new(TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root),
+                file_access: aft_base::config::FileAccessConfig {
+                    outside_project: aft_base::config::OutsideProject::Refuse,
+                },
+                ..Default::default()
+            },
+        );
+        let req: RawRequest = serde_json::from_value(serde_json::json!({
+            "id": "outline-outside-link",
+            "command": "outline",
+            "files": true,
+            "directory": "src"
+        }))
+        .unwrap();
+        let response = handle_outline(&req, &ctx);
+        assert!(response.success, "{response:?}");
+        let files = response.data["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1, "{response:?}");
+        assert_eq!(files[0]["path"], "public.rs");
+        assert!(!response.data.to_string().contains("outside_secret"));
+    }
+
     fn navigation_fixture() -> (tempfile::TempDir, Vec<PathBuf>, AppContext) {
         let temp = tempfile::tempdir().unwrap();
         let sources = [
@@ -5002,7 +5113,9 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
                 Box::new(TreeSitterProvider::new()),
                 crate::config::Config {
                     project_root: Some(configured_root.clone()),
-                    restrict_to_project_root: true,
+                    file_access: aft_base::config::FileAccessConfig {
+                        outside_project: aft_base::config::OutsideProject::Refuse,
+                    },
                     ..crate::config::Config::default()
                 },
             );
@@ -6280,7 +6393,9 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
             Box::new(TreeSitterProvider::new()),
             crate::config::Config {
                 project_root: Some(root.to_path_buf()),
-                restrict_to_project_root: true,
+                file_access: aft_base::config::FileAccessConfig {
+                    outside_project: aft_base::config::OutsideProject::Refuse,
+                },
                 ..Default::default()
             },
         )
@@ -7002,7 +7117,12 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
             params["command"] = serde_json::json!("outline");
             let request: RawRequest = serde_json::from_value(params).unwrap();
             crate::bounded_io_command::COMMAND_INPUT_PROBES.with(|probes| probes.set(0));
-            let response = handle_outline(&request, &ctx);
+            // Count probes without letting the request or per-access timeout
+            // stop a slow runner before it reaches the file cap.
+            let timeout = std::time::Duration::from_secs(60);
+            let budget = crate::bounded_io::Budget::after(timeout).with_access_budget(timeout);
+            let response =
+                crate::bounded_io::with_budget(Some(budget), || handle_outline(&request, &ctx));
             assert!(response.success, "{response:?}");
             assert_eq!(
                 crate::bounded_io_command::COMMAND_INPUT_PROBES.with(std::cell::Cell::get),

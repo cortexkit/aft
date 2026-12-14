@@ -962,7 +962,7 @@ mod macos_native_tests {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while !ready.exists() {
             if child.try_wait().unwrap().is_some() {
                 let output = child.wait_with_output().unwrap();

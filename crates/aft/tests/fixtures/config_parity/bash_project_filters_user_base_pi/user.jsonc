@@ -1,0 +1,14 @@
+{
+  "bash": {
+    "project_filters": "always",
+    "compress": false
+  },
+  "harnesses": {
+    "pi": {
+      "bash": {
+        "project_filters": "trusted_only",
+        "background": false
+      }
+    }
+  }
+}

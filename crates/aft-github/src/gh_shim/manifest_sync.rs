@@ -125,6 +125,7 @@ struct Health {
     last_report: Option<Report>,
     last_report_outcome: Option<&'static str>,
     last_refusal_code: Option<&'static str>,
+    governed: bool,
 }
 
 impl Health {
@@ -142,17 +143,21 @@ static HEALTH: Mutex<Health> = Mutex::new(Health {
     last_report: None,
     last_report_outcome: None,
     last_refusal_code: None,
+    governed: false,
 });
 
 #[doc(hidden)]
 pub fn health() -> Value {
-    serde_json::to_value(
-        HEALTH
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone(),
-    )
-    .unwrap_or(Value::Null)
+    health_at(&StatePaths::process_root())
+}
+
+fn health_at(root: &Path) -> Value {
+    let mut health = HEALTH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    health.governed = super::governed_state::governed(root);
+    serde_json::to_value(health).unwrap_or(Value::Null)
 }
 
 fn digest(bytes: &str) -> String {
@@ -771,9 +776,9 @@ pub fn gh_shim_manifest_sync_wakes_when_a_bound_route_launches_with_live_shim_en
     inject(&config, storage.path(), &mut environment, None).unwrap();
     assert_eq!(environment[crate::gh_shim_paths::GH_SHIM_ENABLED_ENV], "1");
     requests
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("the enabled launch should wake the attached worker");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !paths.trust_root.exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }

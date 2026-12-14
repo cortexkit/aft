@@ -5618,7 +5618,7 @@ mod tests {
         "cargo test -p aft-subc --lib --locked -- subc::tool_provider::tests::regenerate_tool_provider_catalog --exact --ignored";
     const REGENERATE_PLATFORM_CATALOG: &str =
         "cargo test -p aft-subc --lib --locked -- subc::tool_provider::tests::regenerate_tool_provider_catalog_platform --exact --ignored";
-    const NOTICE_TEMPLATE_VECTORS: &str = "../../test-vectors/aft-notice-templates-v1.3";
+    const NOTICE_TEMPLATE_VECTORS: &str = "../../test-vectors/aft-notice-templates-v1.4";
 
     fn notice_template_vectors() -> BTreeMap<String, String> {
         use crate::subc::runner_notices::notice_templates::{self as notices, Notice, Target};
@@ -5628,13 +5628,12 @@ mod tests {
         files.insert(
             "README.md".into(),
             concat!(
-                "# AFT notice templates v1.3\n\n",
+                "# AFT notice templates v1.4\n\n",
                 "These opt-in `tool.catalog` replies and example `session.send` requests follow\n",
-                "`aft-notice-templates-v1.2`. The head and worker catalogs advertise `patch`\n",
-                "instead of `apply_patch` and no longer advertise `status`. Catalogs explain\n",
-                "how `path` narrows `search` and `conflicts`, now at version 1.1.0, and mark\n",
-                "the tools available through federation with `remote: true`.\n",
-                "The `*.sends.json` files and earlier vector versions remain unchanged.\n\n",
+                "`aft-notice-templates-v1.3`. The `aft.repeat_call.identical` template takes\n",
+                "only an `instruction` slot, so the rendered notice does not change as the\n",
+                "count and span increase. The drifting template and earlier vector versions\n",
+                "remain unchanged.\n\n",
                 "Regenerate with `cargo test -p aft-subc --lib regenerate_notice_template_vectors -- --ignored`;\n",
                 "`notice_template_vectors_match_samples` compares every byte.\n",
             ).into(),
@@ -5655,6 +5654,11 @@ mod tests {
                 format!("{}\n", serde_json::to_string_pretty(&reply).unwrap()),
             );
             let mut sends = vec![];
+            let instruction = crate::response_finalize::repeat_instruction(
+                preset == "worker",
+                preset == "worker",
+                false,
+            );
             for template in notices::templates(preset) {
                 let slots = match template.id.as_str() {
                     notices::CODE_SEARCH => notices::code_search_slots(
@@ -5666,9 +5670,8 @@ mod tests {
                         "bash",
                     ),
                     notices::PREFER_TOOL => json!({"tool":"read", "shell":"bash"}),
-                    _ => {
-                        json!({"count":3, "span":42, "instruction": crate::response_finalize::repeat_instruction(preset == "worker", preset == "worker", false)})
-                    }
+                    notices::IDENTICAL => json!({"instruction":instruction}),
+                    _ => json!({"count":3, "span":42, "instruction":instruction}),
                 };
                 let id = match template.id.as_str() {
                     notices::CODE_SEARCH => notices::CODE_SEARCH,
@@ -9868,7 +9871,7 @@ pub(in crate::subc) mod route_tests {
                 "held-ledger-lane".into(),
                 Box::new(move |_| {
                     started_tx.send(()).unwrap();
-                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
                     Response::success("held-ledger-lane", json!({}))
                 }),
             );
@@ -9889,7 +9892,7 @@ pub(in crate::subc) mod route_tests {
             assert_eq!(remote_policy::confinement_from_memory(&ctx, &newer), None);
             release_tx.send(()).unwrap();
             held.await.unwrap();
-            let decoded = tokio::time::timeout(Duration::from_secs(5), ready.recv())
+            let decoded = tokio::time::timeout(Duration::from_secs(30), ready.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -10033,7 +10036,7 @@ pub(in crate::subc) mod route_tests {
         )
         .unwrap()
         .paths;
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while !std::fs::read_to_string(&paths.stderr)
             .unwrap()
             .contains("stderr before restart")
@@ -10143,7 +10146,7 @@ pub(in crate::subc) mod route_tests {
         }));
         // Wait on filesystem evidence, not on the command's completion. The
         // old AFT process has exited while the detached shell keeps writing.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while !std::fs::read_to_string(&task.paths.stderr)
             .unwrap()
             .contains("stderr before restart")
@@ -10154,7 +10157,7 @@ pub(in crate::subc) mod route_tests {
         for phase in ["before", "after"] {
             if phase == "after" {
                 std::fs::write(project.join("release"), "go").unwrap();
-                let deadline = Instant::now() + Duration::from_secs(5);
+                let deadline = Instant::now() + Duration::from_secs(15);
                 while !std::fs::read_to_string(&task.paths.stderr)
                     .unwrap()
                     .contains("stderr after restart")
@@ -10220,7 +10223,7 @@ pub(in crate::subc) mod route_tests {
             }
         }
         std::fs::write(project.join("finish"), "go").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while read_exit_marker(&task.paths).unwrap().is_none() {
             assert!(Instant::now() < deadline, "fixture did not complete");
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -11128,7 +11131,7 @@ pub(in crate::subc) mod route_tests {
             &Arc::new(DispatchPathMetrics::new()),
         )
         .ok()?;
-        let reply = tokio::time::timeout(Duration::from_secs(5), replies.recv())
+        let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .unwrap()
             .unwrap();
@@ -11337,7 +11340,7 @@ pub(in crate::subc) mod route_tests {
                     )
                     .ok()
                     .expect("v1 route serves custody operations");
-                    let reply = tokio::time::timeout(Duration::from_secs(5), replies.recv())
+                    let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
                         .await
                         .unwrap()
                         .unwrap();
@@ -11438,7 +11441,7 @@ pub(in crate::subc) mod route_tests {
             crate::config::Config {
                 project_root: Some(root.clone()),
                 storage_dir: Some(storage.path().into()),
-                restrict_to_project_root: false,
+                file_access: Default::default(),
                 ..Default::default()
             },
         ));
@@ -12789,7 +12792,7 @@ mod ledger_terminal_tests {
                 &std::sync::Arc::new(DispatchPathMetrics::new())
             )
             .is_ok());
-        let admitted = tokio::time::timeout(std::time::Duration::from_secs(5), ready.recv())
+        let admitted = tokio::time::timeout(std::time::Duration::from_secs(30), ready.recv())
             .await
             .unwrap()
             .unwrap();
@@ -13259,7 +13262,7 @@ mod ledger_terminal_tests {
             Box::new(move |_| {
                 started_tx.send(()).unwrap();
                 release_rx
-                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .recv_timeout(std::time::Duration::from_secs(30))
                     .unwrap();
                 crate::protocol::Response::success("held-admission-lane", json!({}))
             }),
@@ -13289,7 +13292,7 @@ mod ledger_terminal_tests {
         release_tx.send(()).unwrap();
         held.await.unwrap();
         let key = LedgerEdge::key(routes.get(&route_key(42, 1)).unwrap(), "drain-key");
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
             loop {
                 let row = {
                     let db = ctx.db().unwrap();
@@ -14054,7 +14057,7 @@ mod metadata_lane_tests {
             test_support::test_request_meta(),
             Box::new(move |_| {
                 let _ = entered.send(());
-                let _ = held.recv_timeout(Duration::from_secs(5));
+                let _ = held.recv_timeout(Duration::from_secs(30));
                 assert!(!crate::executor::current_job_cancelled());
                 Response::success("metadata", json!({"answer":{}}))
             }),

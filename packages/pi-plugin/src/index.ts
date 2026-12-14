@@ -51,7 +51,6 @@ import {
 } from "@cortexkit/aft-bridge";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
-  appendToolResultBgCompletions,
   getActiveSessionId,
   handlePushedBgCompletion,
   handlePushedBgLongRunning,
@@ -89,6 +88,12 @@ import { loadOmpInternalUrlRouter } from "./omp-internal-urls.js";
 import { MAGIC_CONTEXT_SUBAGENT_ENV, skipsEagerStartup } from "./session-kind.js";
 import { registerShutdownCleanup } from "./shutdown-hooks.js";
 import {
+  handleToolCall,
+  handleToolResult,
+  type ToolCallEventLike,
+  type ToolResultEventLike,
+} from "./tool-hooks.js";
+import {
   piHashlineDowngrade,
   piHashlineEffective,
   refreshPiRevisionReadTools,
@@ -101,13 +106,7 @@ import { recordSessionCwd, resolveSessionId } from "./tools/_shared.js";
 import type { PluginContext } from "./types.js";
 import { registerWorkflowHints } from "./workflow-hints.js";
 
-type BashLongRunningPayload = {
-  session_id: string;
-  task_id: string;
-  command: string;
-  elapsed_ms: number;
-  mode?: "pipes" | "pty" | string;
-};
+type BashLongRunningPayload = import("./bg-notifications.js").BgLongRunningReminder;
 
 type BashPatternMatchPayload = {
   batch?: import("@cortexkit/aft-bridge").BashWatchLineBatch;
@@ -191,11 +190,11 @@ const PLUGIN_VERSION: string = (() => {
   }
 })();
 
-const ANNOUNCEMENT_VERSION = "0.73.0";
+const ANNOUNCEMENT_VERSION = "0.73.3";
 const ANNOUNCEMENT_FEATURES: string[] = [
-  "SystemVerilog and Verilog files now work in outline and zoom, contributed by @henry-hsieh.",
-  "On Linux without bubblewrap, the sandbox still enforces your read deny list.",
-  "Paid embedding and rerank providers report their token use to CortexKit's Spending Tracker.",
+  "aft_inspect no longer reports stale Pyright errors after an edit.",
+  "Hashline patches can edit existing GitHub comments.",
+  "SystemVerilog edits get syntax checks, and slang-server is supported.",
 ];
 
 /**
@@ -842,33 +841,24 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   // Slash command: /aft-status
   registerStatusCommand(pi, ctx);
 
+  // Code-mode scripts call tools through Pi; those nested calls carry
+  // `parentToolCallId` on this event (see nested-calls.ts).
+  (
+    pi.on as (
+      event: "tool_call",
+      handler: (event: ToolCallEventLike | undefined) => undefined,
+    ) => void
+  )("tool_call", handleToolCall);
+
   (
     pi.on as (
       event: "tool_result",
       handler: (
-        event: {
-          content: Array<
-            { type: "text"; text: string } | { type: "image"; data: string; mimeType: string }
-          >;
-          details: unknown;
-          isError: boolean;
-        },
+        event: ToolResultEventLike,
         ctx: Parameters<typeof resolveSessionId>[0] & { cwd: string },
       ) => unknown,
     ) => void
-  )("tool_result", async (event, extCtx) => {
-    const sessionID = resolveSessionId(extCtx);
-    setActiveSessionId(sessionID);
-    const bgContent = await appendToolResultBgCompletions(
-      { ctx, directory: extCtx.cwd, sessionID },
-      event.content,
-    );
-    // Start from the bg-completion-augmented content if present, else original.
-    const content = bgContent ?? event.content;
-    // Nothing to add → leave the tool result untouched.
-    if (content === event.content) return undefined;
-    return { content, details: event.details, isError: event.isError };
-  });
+  )("tool_result", (event, extCtx) => handleToolResult(ctx, event, extCtx));
 
   (
     pi.on as (

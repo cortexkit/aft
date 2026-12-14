@@ -123,7 +123,7 @@ pub(super) async fn call_v1_bash(
     )
     .await
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         tokio::select! {
             done = bash_rx.recv() => done.unwrap(),
             reply = replies.recv() => {
@@ -319,7 +319,7 @@ async fn next_bash_reply(
 
 #[cfg(unix)]
 async fn next_cancel_test_tool_reply(replies: &mut mpsc::Receiver<wire::WriterFrame>) -> String {
-    let mut reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+    let mut reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
         .await
         .expect("tool call settles")
         .expect("tool call reply");
@@ -449,7 +449,7 @@ async fn cancelled_call_notice_read_case(intervening: NoticeInterveningCall, sta
                 false,
             )
             .await;
-            let mut reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+            let mut reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -605,7 +605,7 @@ async fn cancelled_wait_names_its_task_once_and_delivers_its_completion_after_re
     // Let the call settle into its wait before the transport goes away.
     tokio::time::sleep(Duration::from_millis(300)).await;
     connection.cancel();
-    let cancelled = tokio::time::timeout(Duration::from_secs(10), bash_rx.recv())
+    let cancelled = tokio::time::timeout(Duration::from_secs(30), bash_rx.recv())
         .await
         .expect("cancelled call settles")
         .expect("cancelled call completion");

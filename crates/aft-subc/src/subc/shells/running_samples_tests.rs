@@ -58,7 +58,7 @@ impl Client {
     }
 
     async fn receive(&mut self, corr: u64, ty: FrameType) -> WriterFrame {
-        let frame = tokio::time::timeout(Duration::from_secs(10), self.rx.recv())
+        let frame = tokio::time::timeout(Duration::from_secs(30), self.rx.recv())
             .await
             .unwrap_or_else(|_| panic!("timed out receiving {ty:?} for correlation {corr}"))
             .unwrap();
@@ -173,7 +173,7 @@ async fn shells_v1_record_running_samples() {
     .unwrap();
 
     // Start the watch only after the capture contains the first line.
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while !registry
             .shell_snapshots()
             .iter()

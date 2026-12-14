@@ -19,9 +19,12 @@ use super::diagnostics_host::DiagnosticsHost;
 use crate::config::Config;
 use crate::lsp::client::RustCheckState;
 use crate::lsp::diagnostics::StoredDiagnostic;
-use crate::lsp::manager::PullFileOutcome;
+use crate::lsp::manager::checker_crash_restart::{
+    start_replacement_unlocked, RESTARTED_WHILE_PULLING_REASON,
+};
+use crate::lsp::manager::{PullFileOutcome, START_IN_PROGRESS_REASON};
 use crate::lsp::registry::{servers_for_file, ServerKind};
-use crate::lsp::roots::ServerKey;
+use crate::lsp::roots::{RootPathMode, ServerKey};
 use crate::lsp::tsconfig_membership::TsconfigMembershipCache;
 
 /// The maximum number of scoped files one inspect opens for analysis. Opening a document
@@ -59,13 +62,16 @@ pub(crate) fn producer_keys_for_file(
     file: &Path,
     config: &Config,
     project_root: &Path,
+    approved_folders: &[PathBuf],
 ) -> Vec<ServerKey> {
     servers_for_file(file, config)
         .into_iter()
         .filter_map(|def| {
-            let root = def.workspace_root_for_file_with_project_root(
+            let root = def.workspace_root_with_approved_folders(
                 file,
                 config.project_root.as_deref().or(Some(project_root)),
+                approved_folders,
+                RootPathMode::Resolve,
             )?;
             Some(ServerKey {
                 kind: def.kind.clone(),
@@ -126,7 +132,7 @@ impl ScopedSweep {
     /// open retain their synchronized versions, so the next request can resync
     /// changes rather than treating the server's old text as current.
     pub(crate) fn close_opened(&mut self, ctx: &dyn DiagnosticsHost) {
-        drop(self.push_reports.take());
+        self.push_reports = None;
         let opened = std::mem::take(&mut self.opened);
         if opened.is_empty() {
             return;
@@ -171,16 +177,31 @@ pub(crate) mod test_observer {
     }
 }
 
+/// A pulled report: the server's diagnostics for the file and the hash of
+/// the content they describe. The hash is read together with the rows
+/// because restarting the same server later in the sweep (after another
+/// file's checker crash) clears every report it stored.
+type PulledReport = (Vec<StoredDiagnostic>, Option<[u8; 32]>);
+
+fn pulled_report(
+    lsp: &crate::lsp::manager::LspManager,
+    key: &ServerKey,
+    file: &Path,
+) -> Option<PulledReport> {
+    let rows = lsp.server_file_diagnostics(key, file)?;
+    Some((rows, lsp.report_content_hash(key, file)))
+}
+
 /// Pull one server's diagnostics for an open document. The manager lock is
 /// held only to send the request and to store the reply, never while the
 /// server works on it, which can take seconds. Returns the outcome and, when
-/// a report was stored, that server's diagnostics for the file.
+/// a report was stored, that server's report for the file.
 fn pull_unlocked(
     ctx: &dyn DiagnosticsHost,
     key: &ServerKey,
     file: &Path,
     deadline: Instant,
-) -> Result<(PullFileOutcome, Option<Vec<StoredDiagnostic>>), crate::lsp::LspError> {
+) -> Result<(PullFileOutcome, Option<PulledReport>), crate::lsp::LspError> {
     let manager = ctx.lsp_manager();
     let pull = manager.lock().begin_document_pull(key, file, deadline)?;
     let pull = pull.wait();
@@ -191,9 +212,92 @@ fn pull_unlocked(
         outcome,
         PullFileOutcome::Full { .. } | PullFileOutcome::Unchanged
     )
-    .then(|| lsp.server_file_diagnostics(key, file))
+    .then(|| pulled_report(&lsp, key, file))
     .flatten();
     Ok((outcome, diagnostics))
+}
+
+/// The new server's answer for `file`: its diagnostics (`None` when the pull
+/// succeeded but stored no report), or why there is none.
+type Repull = Result<Option<PulledReport>, String>;
+
+/// Restart the server `key` when its checker keeps reporting a crash on `file`
+/// (see `LspManager::restart_after_checker_crash`), then ask the new server.
+/// `None` when no restart was made, so the caller retries as usual.
+fn repull_after_checker_crash(
+    ctx: &dyn DiagnosticsHost,
+    config: &Config,
+    sweep: &mut ScopedSweep,
+    key: &ServerKey,
+    file: &Path,
+    deadline: Instant,
+) -> Option<Repull> {
+    if !ctx
+        .lsp_manager()
+        .lock()
+        .restart_after_checker_crash(key, file, config)
+    {
+        return None;
+    }
+    Some(repull_on_new_server(
+        ctx, config, sweep, key, file, deadline,
+    ))
+}
+
+/// Wait for the server that replaced `key` after a checker crash (starting
+/// it once a language-server slot is free), open `file` in it (the new
+/// process has no open documents), and pull once.
+fn repull_on_new_server(
+    ctx: &dyn DiagnosticsHost,
+    config: &Config,
+    sweep: &mut ScopedSweep,
+    key: &ServerKey,
+    file: &Path,
+    deadline: Instant,
+) -> Repull {
+    let manager = ctx.lsp_manager();
+    if !start_replacement_unlocked(|| manager.lock(), key, file, config, deadline) {
+        return Err(if manager.lock().server_is_starting(key) {
+            START_IN_PROGRESS_REASON.into()
+        } else {
+            NO_PUBLISH_REASON.into()
+        });
+    }
+    match manager
+        .lock()
+        .open_document_for_servers(file, std::slice::from_ref(key))
+    {
+        Ok(opened) if !opened.is_empty() => sweep.opened.push((file.to_path_buf(), opened)),
+        Ok(_) => {}
+        Err(err) => return Err(format!("could not open the file for analysis: {err}")),
+    }
+    // Pyright registers its document-diagnostics provider only after its
+    // startup has finished, so the new server can decline a pull at first.
+    // Wait for the registration within the budget, as the rest of the sweep
+    // does for a late registration, instead of taking the refusal as final.
+    loop {
+        let registered = {
+            let mut lsp = manager.lock();
+            lsp.drain_events();
+            lsp.server_supports_pull_for_file(key, file)
+        };
+        if registered {
+            match pull_unlocked(ctx, key, file, deadline) {
+                Ok((PullFileOutcome::Full { .. } | PullFileOutcome::Unchanged, diagnostics)) => {
+                    return Ok(diagnostics)
+                }
+                Ok((PullFileOutcome::PullNotSupported, _)) => {}
+                Ok((PullFileOutcome::RequestFailed { reason }, _)) => return Err(reason),
+                Ok((other, _)) => return Err(format!("{other:?}")),
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline || cancellation_requested() {
+            return Err(NO_PUBLISH_REASON.into());
+        }
+        std::thread::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(now)));
+    }
 }
 
 /// Ask the running `producers` to analyze the scoped `candidates` and wait,
@@ -207,6 +311,30 @@ pub(crate) fn sweep_scoped_files(
     producers: &[ServerKey],
     covered_by_saved_check: impl Fn(&ServerKey, &Path) -> bool,
     deadline: Instant,
+) -> ScopedSweep {
+    sweep_scoped_files_in_pass(
+        ctx,
+        config,
+        project_root,
+        &[],
+        candidates,
+        producers,
+        covered_by_saved_check,
+        deadline,
+        None,
+    )
+}
+
+pub(crate) fn sweep_scoped_files_in_pass(
+    ctx: &dyn DiagnosticsHost,
+    config: &Config,
+    project_root: &Path,
+    approved_folders: &[PathBuf],
+    candidates: &[PathBuf],
+    producers: &[ServerKey],
+    covered_by_saved_check: impl Fn(&ServerKey, &Path) -> bool,
+    deadline: Instant,
+    mut pass_files: Option<&mut HashSet<PathBuf>>,
 ) -> ScopedSweep {
     let manager = ctx.lsp_manager();
     let mut sweep = ScopedSweep {
@@ -232,7 +360,7 @@ pub(crate) fn sweep_scoped_files(
             .collect::<HashSet<_>>()
     };
     let mut eligible = candidates.iter().filter_map(|file| {
-        let keys = producer_keys_for_file(file, config, project_root)
+        let keys = producer_keys_for_file(file, config, project_root, approved_folders)
             .into_iter()
             .filter(|key| {
                 producers.contains(key)
@@ -243,8 +371,19 @@ pub(crate) fn sweep_scoped_files(
             .collect::<Vec<_>>();
         (!keys.is_empty()).then(|| (file.clone(), keys))
     });
+    let mut over_pass_cap = Vec::new();
     let selected = eligible
         .by_ref()
+        .filter(|(file, keys)| {
+            if let Some(files) = &mut pass_files {
+                if files.len() == SCOPED_SWEEP_FILE_CAP && !files.contains(file) {
+                    over_pass_cap.push((file.clone(), keys[0].clone()));
+                    return false;
+                }
+                files.insert(file.clone());
+            }
+            true
+        })
         .take(SCOPED_SWEEP_FILE_CAP)
         .collect::<Vec<_>>();
     let rust_needing_compiler = selected
@@ -263,6 +402,8 @@ pub(crate) fn sweep_scoped_files(
         involved.extend(keys.iter().cloned());
         sweep.not_examined.insert(file, keys[0].clone());
     }
+    involved.extend(over_pass_cap.iter().map(|(_, key)| key.clone()));
+    sweep.not_examined.extend(over_pass_cap);
     sweep.eligible_files = selected
         .iter()
         .map(|(file, _)| file.clone())
@@ -318,7 +459,7 @@ pub(crate) fn sweep_scoped_files(
     // per step and never held while a server works on a pull, so other
     // requests (a concurrent `read`, another tool call) are not held off.
     let mut waiting: Vec<(PathBuf, ServerKey, Option<u64>)> = Vec::new();
-    let mut pulled: Vec<(PathBuf, ServerKey, Vec<StoredDiagnostic>)> = Vec::new();
+    let mut pulled: Vec<(PathBuf, ServerKey, PulledReport)> = Vec::new();
     let mut retry_pulls: Vec<(PathBuf, ServerKey, Option<u64>, String)> = Vec::new();
     let mut recheck: HashMap<ServerKey, PathBuf> = HashMap::new();
     let mut late_registrations = HashSet::new();
@@ -561,7 +702,7 @@ pub(crate) fn sweep_scoped_files(
                     outcome,
                     PullFileOutcome::Full { .. } | PullFileOutcome::Unchanged
                 )
-                .then(|| lsp.server_file_diagnostics(&key, &file))
+                .then(|| pulled_report(&lsp, &key, &file))
                 .flatten();
                 (outcome, diagnostics)
             };
@@ -610,13 +751,16 @@ pub(crate) fn sweep_scoped_files(
                     return false;
                 }
                 lsp.has_client(key)
-                    && (!lsp.analysis_progress_certifies_file(key, file)
+                    && (!lsp
+                        .diagnostic_epoch(key, file)
+                        .is_some_and(|epoch| before.is_none_or(|before| epoch > before))
+                        || (!lsp.analysis_progress_certifies_file(key, file)
+                            && lsp
+                                .failed_diagnostic_producer(file, |producer| producer == key)
+                                .is_none())
                         || lsp
                             .push_settles_at(key, file)
-                            .is_some_and(|at| at > through)
-                        || !lsp
-                            .diagnostic_epoch(key, file)
-                            .is_some_and(|epoch| before.is_none_or(|before| epoch > before)))
+                            .is_some_and(|at| at > through))
             });
             let mut checking = Vec::new();
             let mut unreported = Vec::new();
@@ -714,6 +858,30 @@ pub(crate) fn sweep_scoped_files(
     // pushes only compiler results. Those cannot settle a cancelled native
     // analysis request: retry it, or leave the file unknown if it fails again.
     for (file, key, epoch_before, first_failure) in retry_pulls {
+        // A pull that ended because a crash restart replaced its server, and a
+        // crash record that restarting the server can clear, are asked of the
+        // new server instead.
+        let in_budget = Instant::now() < deadline && !cancellation_requested();
+        let repulled = if first_failure == RESTARTED_WHILE_PULLING_REASON {
+            Some(if in_budget {
+                repull_on_new_server(ctx, config, &mut sweep, &key, &file, deadline)
+            } else {
+                Err(START_IN_PROGRESS_REASON.into())
+            })
+        } else if in_budget {
+            repull_after_checker_crash(ctx, config, &mut sweep, &key, &file, deadline)
+        } else {
+            None
+        };
+        if let Some(repulled) = repulled {
+            match repulled {
+                Ok(diagnostics) => pulled.extend(diagnostics.map(|rows| (file, key, rows))),
+                Err(reason) => {
+                    sweep.unanswered.insert(file, (key, reason));
+                }
+            }
+            continue;
+        }
         {
             let mut lsp = manager.lock();
             lsp.drain_events();
@@ -766,7 +934,7 @@ pub(crate) fn sweep_scoped_files(
     if !pulled.is_empty() {
         let mut lsp = manager.lock();
         lsp.drain_events();
-        for (file, key, diagnostics) in pulled {
+        for (file, key, (diagnostics, pulled_hash)) in pulled {
             if key.kind == ServerKind::Rust && lsp.has_client(&key) {
                 // Compiler errors that still cannot be matched to the file's
                 // content would be missing from the union, which would then
@@ -784,7 +952,7 @@ pub(crate) fn sweep_scoped_files(
                 .requested_reports
                 .contains_key(&(file.clone(), key.clone()))
             {
-                if let Some(hash) = lsp.report_content_hash(&key, &file) {
+                if let Some(hash) = lsp.report_content_hash(&key, &file).or(pulled_hash) {
                     sweep
                         .requested_content
                         .insert((file.clone(), key.clone()), hash);

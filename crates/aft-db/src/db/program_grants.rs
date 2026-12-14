@@ -40,7 +40,7 @@ pub fn writable_store(conn: &Connection) -> rusqlite::Result<bool> {
     Ok(grant_ids::writable(conn)? && present(conn)?)
 }
 
-pub(super) fn exists(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
+pub fn exists(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
     Ok(present(conn)?
         && conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM program_grants WHERE id=?1)",

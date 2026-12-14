@@ -371,7 +371,7 @@ impl StoreOwner for DaemonOwner {
 }
 
 async fn purge_via_daemon(connection_file: PathBuf, request: &PurgeRequest) -> OwnerReply {
-    let consumer = match aft::fleet_status::connect_subc_consumer(
+    let consumer = match aft_base::registration::connect_consumer(
         "cli_backups",
         &connection_file,
         ConsumerOptions::default(),
@@ -430,10 +430,9 @@ async fn purge_via_daemon(connection_file: PathBuf, request: &PurgeRequest) -> O
 }
 
 fn require_purge_owner(entries: &[subc_client_rs::CatalogEntry]) -> Result<(), OwnerReply> {
-    let Some(aft_entry) = entries
-        .iter()
-        .find(|entry| entry.is_running() && entry.module_id == "aft")
-    else {
+    let Some(aft_entry) = entries.iter().find(|entry| {
+        aft_base::protocol::catalog_presence::is_present(entry) && entry.module_id == "aft"
+    }) else {
         return Err(OwnerReply::NotOwned(
             "the daemon hosts no AFT module".to_string(),
         ));

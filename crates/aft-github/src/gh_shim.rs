@@ -45,6 +45,7 @@ mod cache_delete;
 mod captured_dispatch;
 mod enable_gate;
 mod environment_admin;
+pub(crate) mod governed_state;
 mod manifest_acceptance;
 use manifest_acceptance::{load_verified_manifest, manifest_acceptance_lock, resolve_manifest};
 mod manifest_guard;
@@ -52,7 +53,10 @@ mod manifest_guard;
 use manifest_guard::api_refusal_subject;
 use manifest_guard::unclassified_refusal_text;
 mod state_paths;
+#[cfg(test)]
+use state_paths::gh_shim_state_dir_from;
 use state_paths::StatePaths;
+mod local_text;
 pub mod manifest_sync;
 mod manifest_wire;
 mod native_guard;
@@ -69,6 +73,7 @@ pub mod trust_root;
 mod v22_rows;
 mod v23_queue;
 mod variable_rows;
+pub(crate) mod vocabulary;
 mod worker_reads;
 mod workflow_approval;
 
@@ -380,13 +385,12 @@ const READ_ONLY_ACTION_TUPLES: &[&str] = &[
     "cache list",
 ];
 /// Commands that may pass through to upstream `gh` even when the repository
-/// they name has no bot binding. The check for unbound targets is a safe list:
-/// anything not listed here or in `READ_ONLY_ACTION_TUPLES` (and not a `gh api`
-/// read) is refused on an unbound target, including verbs and subcommands this
-/// build does not know, so one added to a future `gh` cannot slip through under
-/// the operator's login. Every entry is exact: `verb subcommand`, or a bare
-/// `verb` for a command that takes no subcommand, matched as the shim reads
-/// the first two positional words (`command_head`).
+/// they name has no bot binding. The shim allows the tuples listed here,
+/// in `READ_ONLY_ACTION_TUPLES`, or in `local_text::UNBOUND_TUPLES`, plus
+/// `gh api` reads. New upstream verbs are not trusted automatically.
+/// Each entry is exact: `verb subcommand`, or a bare `verb` for a command
+/// that takes no subcommand. `command_head` reads the first two positional
+/// words to build the tuple.
 ///
 /// Not listed, on purpose: `extension exec` and any extension or alias invoked
 /// by name. Both run code the shim cannot inspect (an extension is a program,
@@ -425,11 +429,8 @@ const UNBOUND_SAFE_COMMANDS: &[&str] = &[
     "attestation verify",
     "extension list",
     "extension search",
-    // Local machine only. `auth status` without a token flag reports which
-    // account is logged in. `config` and `alias` edit the operator's local
-    // gh configuration; managing an alias does not run it. `completion`
-    // prints a shell script (the shell name reads as its subcommand), and
-    // `help` and `version` print text. None of them sends a write to GitHub.
+    // `auth status` reports the login; `config` and `alias` manage local gh
+    // settings. None of these commands writes to GitHub.
     "auth status",
     "config get",
     "config set",
@@ -439,47 +440,6 @@ const UNBOUND_SAFE_COMMANDS: &[&str] = &[
     "alias set",
     "alias delete",
     "alias import",
-    "completion",
-    "completion bash",
-    "completion zsh",
-    "completion fish",
-    "completion powershell",
-    "version",
-    // `help` alone, or `help <command or topic>`: the word names what to
-    // describe, and help never runs it.
-    "help",
-    "help alias",
-    "help api",
-    "help attestation",
-    "help auth",
-    "help browse",
-    "help cache",
-    "help codespace",
-    "help completion",
-    "help config",
-    "help environment",
-    "help exit-codes",
-    "help extension",
-    "help formatting",
-    "help gist",
-    "help gpg-key",
-    "help issue",
-    "help label",
-    "help mintty",
-    "help org",
-    "help pr",
-    "help project",
-    "help reference",
-    "help release",
-    "help repo",
-    "help ruleset",
-    "help run",
-    "help search",
-    "help secret",
-    "help ssh-key",
-    "help status",
-    "help variable",
-    "help workflow",
     // Local git work on a copy: cloning and checking out a pull request
     // fetch from GitHub and write only to the local disk.
     "repo clone",
@@ -803,7 +763,7 @@ fn run(args: &[OsString]) -> i32 {
     run_with_native(
         args,
         native_guard::delegate,
-        worker_reads::identity_for_command,
+        &mut worker_reads::identity_for_command,
     )
 }
 
@@ -811,32 +771,31 @@ fn run(args: &[OsString]) -> i32 {
 fn run_with(
     args: &[OsString],
     mut native_delegate: impl FnMut(&[OsString]) -> i32,
-    read_identity: impl FnMut(
+    mut read_identity: impl FnMut(
         &[OsString],
         &Manifest,
         &StatePaths,
-        &RelayContext,
+        &relay_client::CommandRelay,
     ) -> Result<Option<bool>, String>,
 ) -> i32 {
     run_with_native(
         args,
-        |guard, args| match guard {
+        |guard, args, _| match guard {
             Some(guard) => guard.delegate(args, &mut native_delegate),
             None => native_delegate(args),
         },
-        read_identity,
+        &mut read_identity,
     )
 }
 
 fn run_with_native(
     args: &[OsString],
-    mut native_dispatch: impl FnMut(Option<&manifest_guard::ManifestGuard<'_>>, &[OsString]) -> i32,
-    mut read_identity: impl FnMut(
+    mut native_dispatch: impl FnMut(
+        Option<&manifest_guard::ManifestGuard<'_>>,
         &[OsString],
-        &Manifest,
-        &StatePaths,
-        &RelayContext,
-    ) -> Result<Option<bool>, String>,
+        &relay_client::CommandRelay,
+    ) -> i32,
+    read_identity: &mut worker_reads::IdentityLookup<'_>,
 ) -> i32 {
     if aft_base::remote_shell_marker::active() {
         return refuse(
@@ -849,11 +808,15 @@ fn run_with_native(
         print_self_report(&paths, status_audit_requested(args));
         return 0;
     }
+    let relay = relay_client::CommandRelay::from_process();
     if enable_gate::operator_disabled() {
-        return native_dispatch(None, args);
+        return native_dispatch(None, args, &relay);
     }
     let manifest_guard = manifest_guard::ManifestGuard::new(&paths);
-    let mut delegate = |args: &[OsString]| native_dispatch(Some(&manifest_guard), args);
+    let mut delegate = |args: &[OsString]| native_dispatch(Some(&manifest_guard), args, &relay);
+    if local_text::for_captured_head(args) {
+        return delegate(args);
+    }
     if let Some(status) = cache_delete::dispatch(args, &paths, &manifest_guard, &mut delegate) {
         return status;
     }
@@ -914,9 +877,7 @@ fn run_with_native(
     // excluded here so they keep their existing operator-credentials refusal
     // below. Reads (`is_unbound_safe`) fall through to the governed-read path
     // unchanged.
-    if relay_client::RelayContext::from_process()
-        .worker_broker
-        .is_some()
+    if relay.relay.worker_broker.is_some()
         && operator_credential_use(args).is_none()
         && !is_unbound_safe(args)
     {
@@ -952,12 +913,18 @@ fn run_with_native(
     let initial_manifest = manifest_guard.initial();
     let invalid_manifest_problem = initial_manifest.invalid_problem().cloned();
     if let ManifestResolution::Regressed { manifest, problem } = initial_manifest {
-        match read_identity(args, manifest, &paths, &RelayContext::from_process()) {
+        match read_identity(args, manifest, &paths, &relay) {
             Ok(Some(true)) => {
                 return refuse(
                     RefusalCode::ManifestRegressed,
                     "worker reads require a valid signed manifest; repair the installed manifest",
                 )
+            }
+            Err(_) if worker_reads::refuse_unavailable_identity(&paths, &relay.relay) => {
+                return refuse(
+                    RefusalCode::GovernanceUnavailable,
+                    GOVERNANCE_UNAVAILABLE_TEXT,
+                );
             }
             Err(_) | Ok(Some(false) | None) => {}
         }
@@ -984,8 +951,7 @@ fn run_with_native(
     // compare against; the fallback checks manifest history before allowing
     // upstream execution.
     if let ManifestResolution::Active(manifest) = initial_manifest {
-        if let Some(status) =
-            worker_reads::dispatch(args, manifest, &cwd, &paths, &mut read_identity)
+        if let Some(status) = worker_reads::dispatch(args, manifest, &paths, &relay, read_identity)
         {
             return status;
         }
@@ -1302,6 +1268,14 @@ where
                     paths,
                     now,
                     delegate_to_upstream,
+                );
+            }
+            if !vocabulary::available() {
+                return refuse_governance_unavailable(
+                    paths,
+                    agent_binding,
+                    now,
+                    GOVERNANCE_UNAVAILABLE_TEXT,
                 );
             }
             // An API row is addressed by endpoint rather than by subcommand and
@@ -1723,6 +1697,7 @@ fn is_unbound_safe(args: &[OsString]) -> bool {
     }
     READ_ONLY_ACTION_TUPLES.contains(&tuple.as_str())
         || UNBOUND_SAFE_COMMANDS.contains(&tuple.as_str())
+        || local_text::UNBOUND_TUPLES.contains(&tuple.as_str())
 }
 
 /// How a `gh auth` command touches the operator's credentials.
@@ -2539,46 +2514,6 @@ fn read_last_probe(paths: &StatePaths) -> Option<LastProbeReport> {
     serde_json::from_slice(&fs::read(&paths.last_probe).ok()?).ok()
 }
 
-/// Resolve the one process-state directory used by every gh-shim reader and
-/// writer. The dedicated absolute override is for embedding callers and tests;
-/// otherwise the ladder is XDG state-home, then `$HOME/.local/state`.
-///
-/// This is a deliberate divergence from the daemon's storage ladder, and it
-/// must stay one: the shim is not the supervised module. It runs inside the
-/// agent's child process with the operator's environment, and every placed
-/// artifact of the governance protocol - the signed routing manifest, the
-/// version high-water that refuses rollbacks, the rung cache, the bypass
-/// audit - lives at this path on every governed seat, written there by the
-/// activation ceremony. Moving the rung silently would start every seat with
-/// an empty state directory: no manifest reads as "unmanifested", which is
-/// transparent passthrough under the operator's own credentials, so bot
-/// speech would post as the operator fleet-wide with nothing refusing.
-fn gh_shim_state_dir_from(
-    dedicated_override: Option<&OsStr>,
-    xdg_state_home: Option<&OsStr>,
-    home: Option<&OsStr>,
-) -> PathBuf {
-    if let Some(path) = dedicated_override
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-    {
-        return path;
-    }
-    xdg_state_home
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| {
-            home.filter(|value| !value.is_empty())
-                .map(|home| PathBuf::from(home).join(".local/state"))
-        })
-        .unwrap_or_else(std::env::temp_dir)
-        .join("cortexkit")
-        .join("aft")
-        .join("gh-shim")
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct RungRecord {
     rung: Rung,
@@ -3299,7 +3234,7 @@ struct RouteHolder {
 
 fn route_holder(entries: &[subc_client_rs::CatalogEntry]) -> RouteHolder {
     select_route_holder(entries.iter().filter_map(|entry| {
-        (entry.is_running()
+        (aft_base::protocol::catalog_presence::is_present(entry)
             && entry.roles.iter().any(|role| {
                 matches!(
                     role,

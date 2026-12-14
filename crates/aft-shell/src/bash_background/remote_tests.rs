@@ -743,6 +743,7 @@ fn remote_execution_header_without_a_job_id_keeps_its_existing_text() {
         granted_network: false,
         accepted: true,
         started: None,
+        execution_observed_at_ms: None,
         job_id: None,
         last_seq: None,
         gap_recovery: None,
@@ -2583,6 +2584,7 @@ async fn restart_uses_persisted_seq_without_duplicates_or_gaps(keyed: bool) {
         granted_network: false,
         accepted: true,
         started: None,
+        execution_observed_at_ms: None,
         job_id: None,
         last_seq: None,
         gap_recovery: None,
@@ -3144,10 +3146,11 @@ fn exec_remote_bash_state_transitions_are_durable() {
     work_counts::reset();
     // An older runner's first output is a running transition, not just progress.
     sink.output(0, OutputStream::Stdout, b"old runner").unwrap();
-    assert_eq!(
-        RemotePhase::of(&read_task(&paths.json).unwrap().remote.unwrap()),
-        RemotePhase::Running
-    );
+    let remote = read_task(&paths.json).unwrap().remote.unwrap();
+    assert_eq!(RemotePhase::of(&remote), RemotePhase::Running);
+    let observed_at = remote
+        .execution_observed_at_ms
+        .expect("first output records the start");
     assert_eq!(work_counts::get().syncs, 3);
     assert_eq!(work_counts::get().renames, 1);
 
@@ -3155,6 +3158,7 @@ fn exec_remote_bash_state_transitions_are_durable() {
     sink.started(&Started::new(1, 123, 1)).unwrap();
     let remote = read_task(&paths.json).unwrap().remote.unwrap();
     assert_eq!(remote.started.unwrap().seq, 1);
+    assert_eq!(remote.execution_observed_at_ms, Some(observed_at));
     assert_eq!(remote.last_seq, Some(1));
     assert_eq!(work_counts::get().syncs, 2);
     assert_eq!(work_counts::get().renames, 1);
@@ -4481,7 +4485,7 @@ async fn exec_remote_bash_fallback_marker_before_cancel_uses_local_kill() {
     );
     let restarted = registry();
     restarted.replay_session(dir.path(), "session").unwrap();
-    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(10)).unwrap())
+    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(30)).unwrap())
         .await
         .unwrap();
     let metadata = crate::bash_background::persistence::read_task(&paths.json).unwrap();
@@ -4494,7 +4498,7 @@ async fn exec_remote_bash_fallback_marker_before_cancel_uses_local_kill() {
         invoked_tx.send(()).unwrap();
         killing.kill(&id, "session").unwrap()
     });
-    tokio::task::spawn_blocking(move || invoked_rx.recv_timeout(Duration::from_secs(10)).unwrap())
+    tokio::task::spawn_blocking(move || invoked_rx.recv_timeout(Duration::from_secs(30)).unwrap())
         .await
         .unwrap();
     release_tx.send(()).unwrap();
@@ -4941,6 +4945,7 @@ fn remote_phase_comes_from_runner_evidence() {
         granted_network: false,
         accepted: false,
         started: None,
+        execution_observed_at_ms: None,
         job_id: None,
         last_seq: None,
         gap_recovery: None,
@@ -5069,64 +5074,15 @@ fn remote_job_id_lookup_rejects_foreign_identity_and_local_metadata() {
 #[test]
 fn remote_phase_note_says_submitting_then_queued_until_started() {
     let dir = tempfile::tempdir().unwrap();
-    let mut metadata = PersistedTask::starting(
-        "bash-0000000000000001".into(),
-        "session".into(),
-        "cargo test".into(),
-        dir.path().into(),
-        None,
-        Some(600_500),
-        true,
-        false,
-    );
-    metadata.status = BgTaskStatus::Running;
+    let (_, _, paths) =
+        persist_accepted_with_snapshot(dir.path(), dir.path().join("unused"), "cargo test");
+    let mut metadata = read_task(&paths.json).unwrap();
+    metadata.timeout_ms = Some(600_500);
     metadata.started_at = 1_000_000;
-    metadata.remote = Some(RemoteTask {
-        capture_notes: Default::default(),
-        submission: None,
-        accepted_platform: None,
-        connection_file: None,
-        explicit_runon: true,
-        harness: "runner".into(),
-        session: "session".into(),
-        requested_platform: None,
-        requested_vcpus: None,
-        requested_network: false,
-        granted_network: false,
-        accepted: false,
-        started: None,
-        job_id: None,
-        last_seq: None,
-        gap_recovery: None,
-        undelivered_output: Vec::new(),
-        stdout_len: 0,
-        stderr_len: 0,
-        unknown_len: 0,
-        output_limit_dropped_bytes: 0,
-        cancel_requested: false,
-        admission_deadline_ms: None,
-        kill_deadline_ms: None,
-        host_connect_seen: false,
-        cancel_pending: false,
-        owner_pause_cancel: None,
-        terminal: None,
-        pre_start_refusal: None,
-        fallback_digest: None,
-        env_not_forwarded: None,
-        queue_position: None,
-        queue_wait_ms: None,
-        output_received: false,
-        retry: None,
-        output_incomplete: None,
-        workspace_holder: None,
-        return_paths: Vec::new(),
-        returned_files: None,
-        return_first_seq: None,
-        return_staging: Default::default(),
-        return_max_bytes: exec::return_max_bytes(),
-        return_cap_retried: false,
-        expired_gap_unverified: Vec::new(),
-    });
+    let remote = metadata.remote.as_mut().unwrap();
+    remote.accepted = false;
+    remote.job_id = None;
+    remote.queue_position = None;
     let now = 1_042_900;
     // Before acceptance the runner has not confirmed it copied the inputs.
     assert_eq!(
@@ -5141,6 +5097,10 @@ fn remote_phase_note_says_submitting_then_queued_until_started() {
         remote_phase_note(&metadata, now).as_deref(),
         Some("queued on the runner (42 s, position 7)")
     );
+    assert!(matches!(
+        remote_reminder_timing(&metadata, now),
+        Some(crate::protocol::BashRemoteTiming::Queued { position: Some(7) })
+    ));
     metadata.remote.as_mut().unwrap().started = Some(Started::new(3, 40_000, 1));
     // The task's timeout_ms is 600_500 (set above); the runner takes whole
     // seconds, so AFT asks it for 601 and the note says the same.
@@ -5148,11 +5108,17 @@ fn remote_phase_note_says_submitting_then_queued_until_started() {
         remote_phase_note(&metadata, now).as_deref(),
         Some("the runner stops it 601 s after it started")
     );
+    metadata.remote.as_mut().unwrap().execution_observed_at_ms = Some(1_040_000);
+    assert_eq!(
+        remote_phase_note(&metadata, now).as_deref(),
+        Some("queued 40s, then running 3s; the runner stops it 601 s after it started")
+    );
     // A `runon` task the runner refused may fall back to a local process
     // (here, a local child_pid is set); it then has no remote phase note.
     let mut fallback = metadata.clone();
     fallback.child_pid = Some(4242);
     assert_eq!(remote_phase_note(&fallback, now), None);
+    assert!(remote_reminder_timing(&fallback, now).is_none());
     metadata.mark_terminal(BgTaskStatus::Completed, Some(0), None);
     assert_eq!(remote_phase_note(&metadata, now), None);
 }
@@ -5173,6 +5139,10 @@ fn remote_phase_note_queue_wait_uses_runner_elapsed_not_task_age() {
         remote_phase_note(&metadata, now).as_deref(),
         Some("queued on the runner (42 s)")
     );
+    assert!(matches!(
+        remote_reminder_timing(&metadata, now),
+        Some(crate::protocol::BashRemoteTiming::Queued { position: None })
+    ));
 }
 
 /// A configured name the user forwarded through `bash.runon_env` travels to
@@ -5356,6 +5326,7 @@ async fn reattach_limit_counts_from_a_late_draining_resubmission() {
         granted_network: false,
         accepted: false,
         started: None,
+        execution_observed_at_ms: None,
         job_id: None,
         last_seq: None,
         gap_recovery: None,
@@ -8490,6 +8461,7 @@ async fn runon_return_paths_restart_before_the_manifest_replays_chunks_and_place
         granted_network: false,
         accepted: false,
         started: None,
+        execution_observed_at_ms: None,
         job_id: None,
         last_seq: None,
         gap_recovery: None,

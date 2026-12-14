@@ -152,12 +152,22 @@ export async function createScenarioIsolation(options: {
   };
   await Promise.all(Object.values(paths).map((path) => mkdir(path, { recursive: true })));
   if (options.fixture) await cp(options.fixture, paths.project, { recursive: true });
+  // Parallel scenarios can delay fixture setup on a shared runner.
+  const gitInitTimeoutMs = 30_000;
   const gitInit = await runCommand("git", ["init", "-q"], {
     cwd: paths.project,
-    timeoutMs: 5_000,
+    timeoutMs: gitInitTimeoutMs,
   });
   if (gitInit.exit_code !== 0) {
-    fail("fixture_invalid", `git init failed for ${options.scenarioId}`, { output: gitInit });
+    const status =
+      gitInit.exit_code === null ? `signal ${gitInit.signal}` : `exit status ${gitInit.exit_code}`;
+    const timeout = gitInit.timed_out ? `; timed out after ${gitInitTimeoutMs}ms` : "";
+    const stderr = gitInit.stderr.trim() || "(empty)";
+    fail(
+      "fixture_invalid",
+      `git init failed for ${options.scenarioId} (${status}${timeout}); stderr: ${stderr}`,
+      { output: gitInit },
+    );
   }
   const gitAdd = await runCommand("git", ["add", "-A"], {
     cwd: paths.project,

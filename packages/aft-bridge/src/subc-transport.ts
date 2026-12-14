@@ -29,9 +29,7 @@ import {
   isConsumerReconnectTransient,
   type RequestOptions,
   type RouteOpenOptions,
-  type RouteScope,
   type RouteTarget,
-  routeCloseReason,
   SocketClosedError,
   SocketTimeoutError,
   StaleRouteHandleError,
@@ -432,124 +430,6 @@ export interface SubcClientLike {
 
 /** The subc module id AFT registers under (matches the daemon manifest). */
 const AFT_MODULE_ID = "aft";
-const PREFRONTAL_MODULE_ID = "prefrontal";
-const HOST_SCOPE_LOOKUP_TIMEOUT_MS = 2_000;
-const HOST_SCOPE_RETRY_FLOOR_MS = 5_000;
-const HOST_SCOPE_RETRY_CAP_MS = 300_000;
-
-function isHostScopeSyncRefusal(code: string): boolean {
-  // crates/aft-github/src/gh_shim_relay/mod.rs lists scope_not_synced and scope_changed as retryable.
-  // A live scope freshly reported by core can also be scope_not_live until the daemon applies it.
-  return code === "scope_not_live" || code === "scope_not_synced" || code === "scope_changed";
-}
-
-type HostScopeAnswer = { result: "scope"; scope: RouteScope } | { result: "no_scope" };
-type HostScopeResult =
-  | HostScopeAnswer
-  | { result: "error"; code: string; afterMs: number }
-  | { result: "timeout"; afterMs: number }
-  | { result: "malformed" };
-
-interface HostScopeDecision {
-  scope?: RouteScope;
-  reason: string;
-}
-
-type HostRouteChannel = "tool" | "bg_events" | "scope_probe";
-
-interface HostScopeState {
-  answer?: HostScopeAnswer;
-  promoteAfterBind?: boolean;
-  scopeBindPending?: boolean;
-  bindPending?: Promise<void>;
-  pending?: Promise<HostScopeDecision>;
-  unscopedReason?: string;
-  retryTimer?: ReturnType<typeof setTimeout>;
-  lookupAbort?: AbortController;
-  retryAt: number;
-  retryMs: number;
-}
-
-interface HostScopeServiceOutage {
-  reason: string;
-  retryAt: number;
-  retryMs: number;
-  probing: boolean;
-  timer?: ReturnType<typeof setTimeout>;
-  waiters: Map<HostScopeState, () => boolean>;
-}
-
-// A missing service is a process-wide fact, unlike the scope answer for any one session.
-let hostScopeServiceOutage: HostScopeServiceOutage | undefined;
-
-function isHostScopeServiceUnavailable(code: string): boolean {
-  // The daemon reports disabled or not-yet-registered targets as target_unavailable,
-  // and an undeployed module as unknown_module.
-  return code === "unknown_method" || code === "target_unavailable" || code === "unknown_module";
-}
-
-function scheduleHostScopeServiceProbe(outage: HostScopeServiceOutage): void {
-  if (outage.probing || outage.timer || outage.waiters.size === 0) return;
-  outage.timer = setTimeout(
-    () => {
-      outage.timer = undefined;
-      if (Date.now() < outage.retryAt) {
-        scheduleHostScopeServiceProbe(outage);
-        return;
-      }
-      for (const [state, retry] of outage.waiters) {
-        outage.waiters.delete(state);
-        if (retry()) break;
-      }
-    },
-    Math.max(0, outage.retryAt - Date.now()),
-  );
-  outage.timer.unref();
-}
-
-function finishHostScopeServiceLookup(
-  probe: HostScopeServiceOutage | undefined,
-  outcome?: HostScopeResult,
-): void {
-  if (!probe) {
-    // Independent lookups already in flight when the outage started must not extend the backoff.
-    if (
-      outcome?.result === "error" &&
-      isHostScopeServiceUnavailable(outcome.code) &&
-      !hostScopeServiceOutage
-    ) {
-      hostScopeServiceOutage = {
-        reason: `lookup_error code=${outcome.code}`,
-        retryAt: Date.now() + HOST_SCOPE_RETRY_FLOOR_MS,
-        retryMs: HOST_SCOPE_RETRY_FLOOR_MS * 2,
-        probing: false,
-        waiters: new Map(),
-      };
-    }
-    return;
-  }
-  probe.probing = false;
-  if (outcome?.result === "scope" || outcome?.result === "no_scope") {
-    hostScopeServiceOutage = undefined;
-    // The probe only answers for its own session; each other session still needs its own lookup.
-    for (const retry of probe.waiters.values()) retry();
-    probe.waiters.clear();
-    return;
-  }
-  if (outcome) {
-    if (outcome.result === "error" && isHostScopeServiceUnavailable(outcome.code))
-      probe.reason = `lookup_error code=${outcome.code}`;
-    probe.retryAt = Date.now() + probe.retryMs;
-    probe.retryMs = Math.min(probe.retryMs * 2, HOST_SCOPE_RETRY_CAP_MS);
-  }
-  scheduleHostScopeServiceProbe(probe);
-}
-
-export function __resetHostScopeServiceForTests(): void {
-  clearTimeout(hostScopeServiceOutage?.timer);
-  hostScopeServiceOutage = undefined;
-}
-
 /**
  * A run of consecutive per-call failures that got no answer (timeout / route
  * GOODBYE / refusal) on the SAME client raises the suspicion of a dead half-open
@@ -649,8 +529,6 @@ export interface SubcTransportPoolOptions {
    * production identity; null is used by hermetic tests that run inside another module.
    */
   consumerIdentity?: ConsumerIdentity | null;
-  /** Resolve existing host scopes before binding tool routes; enabled by the OpenCode and Pi plugins. */
-  hostScopes?: boolean;
   /** Handshake timeout forwarded to SubcClient.connect. */
   handshakeTimeoutMs?: number;
   /**
@@ -832,7 +710,6 @@ class BgSubscription {
   private current: SubcSubscriptionLike | null = null;
   /** Client carrying the live subscription route, counted when that client is dropped. */
   private attached: SubcClientLike | null = null;
-  private route: RouteHandle | null = null;
   private readonly loop: Promise<void>;
   private readonly lifecycleLogState = new Map<
     string,
@@ -860,7 +737,6 @@ class BgSubscription {
       client: SubcClientLike,
       cause: ClientDropCause,
     ) => void = () => undefined,
-    private readonly onRouteAttached: () => void = () => undefined,
   ) {
     this.loop = this.run();
   }
@@ -868,10 +744,6 @@ class BgSubscription {
   /** The client whose route currently carries this subscription, if any. */
   get attachedClient(): SubcClientLike | null {
     return this.attached;
-  }
-
-  get attachedRoute(): RouteHandle | null {
-    return this.route;
   }
 
   private cancelBackoff: (() => void) | null = null;
@@ -1076,8 +948,6 @@ class BgSubscription {
         });
         this.current = sub;
         this.attached = client;
-        this.route = route;
-        this.onRouteAttached();
         stopDispatchProbe = this.startDispatchProbe(client, routeId);
         this.info("subscription-open", `subscription open channel=${routeId}`);
         if (reconnecting) {
@@ -1128,7 +998,6 @@ class BgSubscription {
         stopDispatchProbe();
         this.current = null;
         this.attached = null;
-        this.route = null;
         safeCloseRoute(client, route);
       }
     }
@@ -1304,7 +1173,6 @@ interface DetachedSession {
  */
 interface RouteEntry {
   /** Scope used to bind this tool carrier; absent on a fallback route. */
-  hostScope?: RouteScope;
   /** Route provenance prevents late work from touching a successor generation. */
   readonly canonicalRoot: CanonicalRootPath;
   readonly generation?: RootGeneration;
@@ -1577,11 +1445,6 @@ export class SubcTransportPool implements AftTransportPool {
   private readonly clock: BridgeClock;
   private readonly waitClock: WaitClock;
   private readonly consumerIdentity: ConsumerIdentity | null | undefined;
-  private readonly hostScopes: boolean;
-  /** Scope identity is host-session-wide, even when the session uses multiple project roots. */
-  private readonly hostScopeCache = new Map<string, HostScopeState>();
-  private readonly hostScopeRefusals = new Map<string, string>();
-  private readonly hostScopeOutcomes = new Map<string, string>();
   private readonly connectFn: (opts: {
     connectionFile: string;
     handshakeTimeoutMs?: number;
@@ -1619,8 +1482,6 @@ export class SubcTransportPool implements AftTransportPool {
   private routeReopenRetryMs: number | null = null;
   /** Per-session records keyed by the opaque identity key. */
   private readonly sessions = new Map<IdentityKey, SessionRecord>();
-  /** Keep global insertion order so a session using several roots selects the same first live route. */
-  private readonly sessionIndex = new Map<string, Set<SessionRecord>>();
   // Pending host creation events are bounded. Forgetting one only makes that
   // session unknown (retained), never falsely eligible for eviction.
   private readonly observedStarts = new Set<IdentityKey>();
@@ -1668,7 +1529,6 @@ export class SubcTransportPool implements AftTransportPool {
     this.harness = options.harness;
     this.handshakeTimeoutMs = options.handshakeTimeoutMs;
     this.consumerIdentity = options.consumerIdentity;
-    this.hostScopes = options.hostScopes ?? false;
     this.connectFn = options.connect ?? ((opts) => SubcClient.connect(opts));
     this.onBgEventsNudge = options.onBgEventsNudge;
     this.onBgEventsNudgeRef = options.onBgEventsNudgeRef;
@@ -2095,12 +1955,6 @@ export class SubcTransportPool implements AftTransportPool {
       pendingDetach: false,
     };
     this.sessions.set(key, record);
-    let records = this.sessionIndex.get(identity.session);
-    if (!records) {
-      records = new Set<SessionRecord>();
-      this.sessionIndex.set(identity.session, records);
-    }
-    records.add(record);
     let keys = this.rootIndex.get(root);
     if (!keys) {
       keys = new Set<IdentityKey>();
@@ -2364,9 +2218,6 @@ export class SubcTransportPool implements AftTransportPool {
   }
 
   private removeIndexMembership(record: SessionRecord): void {
-    const records = this.sessionIndex.get(record.identity.session);
-    records?.delete(record);
-    if (records?.size === 0) this.sessionIndex.delete(record.identity.session);
     const keys = this.rootIndex.get(record.canonicalRoot);
     if (!keys) return;
     keys.delete(record.identityKey);
@@ -2390,7 +2241,6 @@ export class SubcTransportPool implements AftTransportPool {
       this.sessions.delete(record.identityKey);
       this.removeIndexMembership(record);
     }
-    this.stopUnusedHostScopeRetry(record.identity.session);
   }
 
   /**
@@ -2416,7 +2266,6 @@ export class SubcTransportPool implements AftTransportPool {
     const routeEntry = record.routeEntry;
     record.routeEntry = null;
     if (routeEntry) routeEntry.closed = true;
-    this.stopUnusedHostScopeRetry(record.identity.session);
     return { record, bgSub, routeEntry };
   }
 
@@ -2484,7 +2333,6 @@ export class SubcTransportPool implements AftTransportPool {
     record.routeEntry = null;
     record.retiredRoutes.add(entry);
     this.closeRetiredRoute(record, entry);
-    this.stopUnusedHostScopeRetry(record.identity.session);
   }
 
   /** Open or reuse a route while guarding every lifecycle boundary. */
@@ -2699,9 +2547,6 @@ export class SubcTransportPool implements AftTransportPool {
           this.isCurrentSession(key, record) &&
           this.client === client &&
           !this.isReapInduced(record);
-        if (ownsClient && error instanceof SubcError && error.closeReason?.startsWith("scope_")) {
-          this.invalidateHostScope(identity.session);
-        }
         if (!aborted && ownsClient && isSocketDeathError(error)) {
           // Dropped before the route is cleared so the drop log counts it.
           this.dropClient(client, {
@@ -2826,13 +2671,6 @@ export class SubcTransportPool implements AftTransportPool {
           );
           if (this.isReapInduced(record)) throw this.annotateReapError(error, record);
           const ownsRoute = this.isCurrentSession(key, record) && this.client === client;
-          if (
-            ownsRoute &&
-            ((error instanceof SubcError && error.code === "stale_route_epoch") ||
-              error instanceof StaleRouteHandleError)
-          ) {
-            this.invalidateHostScope(identity.session);
-          }
           // A route that was bound before a module reload started gets its
           // requests refused by the daemon for as long as the drain lasts. The
           // refusal happens before the request is forwarded, so it is handled
@@ -2936,7 +2774,7 @@ export class SubcTransportPool implements AftTransportPool {
       handshakeTimeoutMs: this.handshakeTimeoutMs,
       sleepGraceMs: RESUME_ALLOWANCE_MS,
       onControlPush: (push) => {
-        if (owner && this.client === owner) this.onScopeRouteClose(push);
+        if (owner && this.client === owner) this.onRouteClose(push);
       },
     })
       .then((client) => {
@@ -2990,7 +2828,7 @@ export class SubcTransportPool implements AftTransportPool {
       closedBy: null,
     };
     this.assertRootCanAttach(record.canonicalRoot);
-    const opening = this.openHostToolRoute(client, identity, record, entry)
+    const opening = this.openHostToolRoute(client, identity)
       .then((route) => {
         if (
           !this.isCurrentSession(record.identityKey, record) ||
@@ -3007,16 +2845,6 @@ export class SubcTransportPool implements AftTransportPool {
         entry.handle = route;
         entry.opening = null;
         this.noteClientAlive(client);
-        const state = this.hostScopeCache.get(identity.session);
-        if (state) this.scheduleHostScopeRetry(identity.session, state);
-        if (
-          state?.answer?.result === "scope" &&
-          !state.scopeBindPending &&
-          !entry.hostScope &&
-          !this.hostScopeRefusals.has(identity.session)
-        ) {
-          this.promoteHostScope(identity.session);
-        }
         return route;
       })
       .catch((error) => {
@@ -3026,7 +2854,6 @@ export class SubcTransportPool implements AftTransportPool {
           entry.closed = true;
           record.routeEntry = null;
         }
-        this.stopUnusedHostScopeRetry(identity.session);
         if (
           !this.isCurrentSession(record.identityKey, record) &&
           !(error instanceof RouteTornDownError)
@@ -3043,609 +2870,24 @@ export class SubcTransportPool implements AftTransportPool {
     return { route: await opening, entry };
   }
 
-  private hostScope(client: SubcClientLike, identity: BindIdentity): Promise<HostScopeDecision> {
-    let state = this.hostScopeCache.get(identity.session);
-    let lookupReason = state ? "retry_due" : "cache_miss";
-    const refused = this.hostScopeRefusals.get(identity.session);
-    if (refused) {
-      // A refusal applies to one route-binding attempt, not to the session's future scope.
-      // Look up the host scope again on the next bind instead of leaving later routes unscoped.
-      if (state) this.cancelHostScopeRetry(state);
-      state = undefined;
-      this.hostScopeRefusals.delete(identity.session);
-      lookupReason = `previous_bind_refusal code=${refused}`;
-    }
-    if (!state) {
-      state = { retryAt: 0, retryMs: HOST_SCOPE_RETRY_FLOOR_MS };
-      this.hostScopeCache.set(identity.session, state);
-    }
-    if (state.answer) {
-      const reason = state.scopeBindPending
-        ? "scope_sync_pending"
-        : `cached_${state.answer.result}`;
-      log(`subc head scope: session=${identity.session} lookup=skipped reason=${reason}`);
-      return Promise.resolve({
-        scope:
-          state.answer.result === "scope" && !state.scopeBindPending
-            ? state.answer.scope
-            : undefined,
-        reason,
-      });
-    }
-    const probe = hostScopeServiceOutage;
-    if (state.pending && !probe) {
-      log(`subc head scope: session=${identity.session} lookup=skipped reason=inflight_lookup`);
-      return state.pending;
-    }
-    // Backoff skips the lookup, not the bind, so an unavailable core cannot delay every root.
-    if (Date.now() < state.retryAt) {
-      log(
-        `subc head scope: session=${identity.session} lookup=skipped reason=backoff retry_in=${state.retryAt - Date.now()}ms`,
-      );
-      return Promise.resolve({ reason: state.unscopedReason ?? "lookup_backoff" });
-    }
-    if (probe) {
-      if (state.pending || probe.probing || Date.now() < probe.retryAt) {
-        log(
-          `subc head scope: session=${identity.session} lookup=skipped reason=scope_service_unavailable`,
-        );
-        state.unscopedReason = probe.reason;
-        this.scheduleHostScopeRetry(identity.session, state);
-        return Promise.resolve({ reason: probe.reason });
-      }
-      probe.probing = true;
-      clearTimeout(probe.timer);
-      probe.timer = undefined;
-      probe.waiters.delete(state);
-    }
-    log(`subc head scope: session=${identity.session} lookup=started reason=${lookupReason}`);
-    const current = state;
-    clearTimeout(current.retryTimer);
-    current.retryTimer = undefined;
-    const abort = new AbortController();
-    current.lookupAbort = abort;
-    const lookup = this.readHostScope(client, identity, abort.signal).then((outcome) => {
-      // A scope-close push may invalidate the session while the management request is in flight.
-      if (this.hostScopeCache.get(identity.session) !== current) {
-        finishHostScopeServiceLookup(probe);
-        return { reason: "lookup_invalidated" };
-      }
-      current.pending = undefined;
-      current.lookupAbort = undefined;
-      if (abort.signal.aborted) {
-        finishHostScopeServiceLookup(probe);
-        return { reason: "lookup_cancelled" };
-      }
-      this.logHostScopeOutcome(identity.session, outcome);
-      const reason =
-        outcome.result === "error"
-          ? `lookup_error code=${outcome.code}`
-          : `lookup_${outcome.result}`;
-      if (outcome.result === "scope" || outcome.result === "no_scope") {
-        current.answer = outcome;
-        current.retryAt = 0;
-        current.retryMs = HOST_SCOPE_RETRY_FLOOR_MS;
-        if (outcome.result === "scope") {
-          // After a refusal, confirm daemon acceptance before replacing working fallback routes.
-          current.promoteAfterBind = Boolean(refused);
-          if (!current.promoteAfterBind) this.promoteHostScope(identity.session);
-        }
-      } else {
-        current.unscopedReason = reason;
-        if (outcome.result !== "error" || !isHostScopeServiceUnavailable(outcome.code)) {
-          current.retryAt = Date.now() + current.retryMs;
-          current.retryMs = Math.min(current.retryMs * 2, HOST_SCOPE_RETRY_CAP_MS);
-        }
-      }
-      finishHostScopeServiceLookup(probe, outcome);
-      if (!current.answer) this.scheduleHostScopeRetry(identity.session, current);
-      return {
-        scope: outcome.result === "scope" ? outcome.scope : undefined,
-        reason,
-      };
-    });
-    current.pending = lookup;
-    return lookup;
-  }
-
-  private unscopedHostRecord(session: string): SessionRecord | undefined {
-    for (const record of this.sessionIndex.get(session) ?? []) {
-      const entry = record.routeEntry;
-      if (
-        record.identity.session === session &&
-        !record.closed &&
-        ((entry &&
-          !entry.closed &&
-          !entry.hostScope &&
-          entry.client === this.client &&
-          (entry.handle || entry.opening)) ||
-          (record.bgSub?.attachedClient === this.client && record.bgSub?.attachedRoute))
-      )
-        return record;
-    }
-    return undefined;
-  }
-
-  private cancelHostScopeRetry(state: HostScopeState): void {
-    clearTimeout(state.retryTimer);
-    state.retryTimer = undefined;
-    state.lookupAbort?.abort();
-    const outage = hostScopeServiceOutage;
-    if (outage?.waiters.delete(state) && outage.waiters.size === 0) {
-      clearTimeout(outage.timer);
-      outage.timer = undefined;
-    }
-  }
-
-  private stopUnusedHostScopeRetry(session: string): void {
-    const state = this.hostScopeCache.get(session);
-    if (state && !this.unscopedHostRecord(session)) {
-      if (state.retryTimer || (state.scopeBindPending && state.bindPending))
-        log(`subc head scope: session=${session} retry stopped reason=route_closed`);
-      this.cancelHostScopeRetry(state);
-      state.scopeBindPending = false;
-    }
-  }
-
-  private scheduleHostScopeRetry(session: string, state: HostScopeState): void {
-    if (
-      this.shuttingDown ||
-      this.hostScopeCache.get(session) !== state ||
-      (state.answer && !state.scopeBindPending) ||
-      state.pending ||
-      state.bindPending ||
-      state.retryTimer ||
-      this.hostScopeRefusals.has(session) ||
-      !this.unscopedHostRecord(session)
-    )
-      return;
-    // A head can keep its tool route for its whole life, so recovery cannot rely on another bind.
-    const outage = hostScopeServiceOutage;
-    if (outage && !state.answer && Date.now() >= state.retryAt) {
-      outage.waiters.set(state, () => {
-        const record = this.unscopedHostRecord(session);
-        const client = this.client;
-        if (this.shuttingDown || this.hostScopeCache.get(session) !== state || !record || !client)
-          return false;
-        const retry = this.hostScope(client, record.identity).finally(() => {
-          this.scheduleHostScopeRetry(session, state);
-        });
-        this.reportHostScopeRetryError(session, retry);
-        return true;
-      });
-      scheduleHostScopeServiceProbe(outage);
-      return;
-    }
-    state.retryTimer = setTimeout(
-      () => {
-        state.retryTimer = undefined;
-        const record = this.unscopedHostRecord(session);
-        const client = record?.routeEntry?.client ?? record?.bgSub?.attachedClient;
-        if (this.shuttingDown || this.hostScopeCache.get(session) !== state || !record || !client)
-          return;
-        let retry: Promise<unknown>;
-        if (state.scopeBindPending && state.answer?.result === "scope") {
-          state.bindPending = this.retryHostScopeBind(
-            client,
-            record.identity,
-            state,
-            state.answer.scope,
-          ).finally(() => {
-            state.bindPending = undefined;
-            this.scheduleHostScopeRetry(session, state);
-          });
-          retry = state.bindPending;
-        } else {
-          retry = this.hostScope(client, record.identity).finally(() => {
-            // A timer can wake before retryAt. Re-arm even when the lookup only saw backoff,
-            // otherwise a session with persistent routes would never try core again.
-            this.scheduleHostScopeRetry(session, state);
-          });
-        }
-        this.reportHostScopeRetryError(session, retry);
-      },
-      Math.max(0, state.retryAt - Date.now()),
-    );
-    state.retryTimer.unref();
-  }
-
-  private reportHostScopeRetryError(session: string, retry: Promise<unknown>): void {
-    void retry.catch((error) => {
-      warn(
-        `subc head scope: session=${session} background retry failed code=${error instanceof Error ? error.name : "Error"}`,
-      );
+  private openHostToolRoute(client: SubcClientLike, identity: BindIdentity): Promise<RouteHandle> {
+    return client.routeOpen({ kind: "tool_provider", module_id: AFT_MODULE_ID }, identity, {
+      consumerIdentity: this.consumerIdentity,
     });
   }
 
-  private deferHostScopeBind(session: string, state: HostScopeState, code: string): void {
-    state.scopeBindPending = true;
-    if (Date.now() >= state.retryAt) {
-      state.retryAt = Date.now() + state.retryMs;
-      state.retryMs = Math.min(state.retryMs * 2, HOST_SCOPE_RETRY_CAP_MS);
-    }
-    warn(
-      `subc head scope: session=${session} scoped bind refused code=${code}; binding unscoped; retry in=${Math.max(0, state.retryAt - Date.now())}ms`,
-    );
-    this.scheduleHostScopeRetry(session, state);
-  }
-
-  private refuseHostScopeBind(
-    session: string,
-    state: HostScopeState | undefined,
-    code: string,
-  ): void {
-    if (!this.hostScopeRefusals.has(session)) {
-      this.hostScopeRefusals.set(session, code);
-      warn(
-        `subc head scope: session=${session} scoped bind refused code=${code}; retry stopped until next bind lookup`,
-      );
-    }
-    if (state) {
-      state.scopeBindPending = false;
-      this.cancelHostScopeRetry(state);
-    }
-    // Remember the downgrade without misreporting it as core's no_scope answer.
-  }
-
-  private async retryHostScopeBind(
-    client: SubcClientLike,
-    identity: BindIdentity,
-    state: HostScopeState,
-    scope: RouteScope,
-  ): Promise<void> {
-    try {
-      // Validate daemon acceptance before retiring a working fallback route or its held requests.
-      const route = await this.bindHostToolRoute(
-        client,
-        identity,
-        "scope_probe",
-        "scope_sync_retry",
-        scope,
-      );
-      safeCloseRoute(client, route);
-      if (
-        this.hostScopeCache.get(identity.session) !== state ||
-        !state.scopeBindPending ||
-        this.shuttingDown ||
-        client !== this.client ||
-        !this.unscopedHostRecord(identity.session)
-      )
-        return;
-      state.scopeBindPending = false;
-      state.promoteAfterBind = false;
-      state.retryAt = 0;
-      state.retryMs = HOST_SCOPE_RETRY_FLOOR_MS;
-      log(
-        `subc head scope: session=${identity.session} scoped bind recovered ref=${scope.ref.slice(0, 8)} epoch=${scope.scopeEpoch}`,
-      );
-      this.promoteHostScope(identity.session);
-    } catch (error) {
-      if (
-        this.hostScopeCache.get(identity.session) !== state ||
-        !state.scopeBindPending ||
-        this.shuttingDown ||
-        !this.unscopedHostRecord(identity.session)
-      )
-        return;
-      if (
-        error instanceof SubcError &&
-        error.code &&
-        !isSocketDeathError(error) &&
-        !isRouteOpenReloadWindowError(error) &&
-        !isHostScopeSyncRefusal(error.code)
-      ) {
-        this.refuseHostScopeBind(identity.session, state, error.code);
-      } else {
-        this.deferHostScopeBind(
-          identity.session,
-          state,
-          error instanceof SubcError ? (error.code ?? error.name) : "Error",
-        );
-      }
-    }
-  }
-
-  private promoteHostScope(session: string): void {
-    for (const record of this.sessions.values()) {
-      const entry = record.routeEntry;
-      if (record.identity.session !== session) continue;
-      // Retirement stops new dispatches; the existing request counter defers closure of held waits.
-      if (entry?.handle && !entry.hostScope) this.retireHostToolRoute(record);
-      const sub = record.bgSub;
-      if (!sub?.attachedRoute) continue;
-      // The old subscription must finish closing before its normal attach path opens a scoped one.
-      void sub.stop().then(() => {
-        if (record.bgSub !== sub) return;
-        record.bgSub = null;
-        this.ensureBgSubscription(record.identity, record);
-      });
-    }
-  }
-
-  private logHostScopeOutcome(session: string, outcome: HostScopeResult): void {
-    let key: string;
-    let detail: string;
-    switch (outcome.result) {
-      case "scope":
-        key = JSON.stringify([outcome.result, outcome.scope.ref, outcome.scope.scopeEpoch]);
-        detail = `scope ref=${outcome.scope.ref.slice(0, 8)} epoch=${outcome.scope.scopeEpoch}`;
-        break;
-      case "error":
-        key = JSON.stringify([outcome.result, outcome.code]);
-        detail = `error code=${outcome.code} after=${outcome.afterMs}`;
-        break;
-      case "timeout":
-        key = outcome.result;
-        detail = `timeout after=${outcome.afterMs}`;
-        break;
-      default:
-        key = outcome.result;
-        detail = outcome.result;
-    }
-    // Elapsed time varies on every retry; only a changed answer or error code merits another line.
-    if (this.hostScopeOutcomes.get(session) === key) return;
-    this.hostScopeOutcomes.set(session, key);
-    log(`subc head scope: session=${session} result=${detail}`);
-  }
-
-  private async readHostScope(
-    client: SubcClientLike,
-    identity: BindIdentity,
-    signal: AbortSignal,
-  ): Promise<HostScopeResult> {
-    const startedAt = Date.now();
-    const timeout = (): HostScopeResult => ({ result: "timeout", afterMs: Date.now() - startedAt });
-    let expired = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const abort = new AbortController();
-    let cancel!: () => void;
-    const cancelled = new Promise<HostScopeResult>((resolve) => {
-      cancel = () => {
-        expired = true;
-        abort.abort();
-        resolve({ result: "error", code: "AbortError", afterMs: Date.now() - startedAt });
-      };
-      signal.addEventListener("abort", cancel, { once: true });
-    });
-    const read = async (): Promise<HostScopeResult> => {
-      let route: RouteHandle | undefined;
-      try {
-        if (expired) return timeout();
-        route = await client.routeOpen(
-          { kind: "management_surface", module_id: PREFRONTAL_MODULE_ID },
-          identity,
-          { consumerIdentity: this.consumerIdentity },
-        );
-        if (expired) return timeout();
-        const envelope = await client.request(
-          route,
-          {
-            // Core decodes every management request as {method, params}.
-            method: "session.scope_identity",
-            params: { harness: identity.harness, session: identity.session },
-          },
-          { timeoutMs: HOST_SCOPE_LOOKUP_TIMEOUT_MS, signal: abort.signal },
-        );
-        // Core answers a management request as {result: <answer>}.
-        const reply = isRecord(envelope) ? envelope.result : undefined;
-        if (isRecord(reply) && reply.answer === "no_scope") return { result: "no_scope" };
-        if (
-          !isRecord(reply) ||
-          !isRecord(reply.owner) ||
-          reply.owner.kind !== "reserved" ||
-          reply.owner.module_id !== PREFRONTAL_MODULE_ID ||
-          typeof reply.ref !== "string" ||
-          reply.ref.length === 0 ||
-          !Number.isSafeInteger(reply.scope_epoch) ||
-          (reply.scope_epoch as number) < 0
-        )
-          return { result: "malformed" };
-        return {
-          result: "scope",
-          scope: {
-            owner: { kind: "reserved", module_id: PREFRONTAL_MODULE_ID },
-            ref: reply.ref,
-            scopeEpoch: reply.scope_epoch as number,
-          },
-        };
-      } catch (error) {
-        // A missing or unavailable scope service must not disable the host's tools.
-        if (expired) return timeout();
-        return {
-          result: "error",
-          code:
-            error instanceof SubcError && error.code
-              ? error.code
-              : error instanceof Error
-                ? error.name
-                : "Error",
-          afterMs: Date.now() - startedAt,
-        };
-      } finally {
-        if (route) safeCloseRoute(client, route);
-      }
-    };
-    try {
-      // Keep the two-second bind budget during core startup; fallback routes retry in the background.
-      return await Promise.race([
-        read(),
-        cancelled,
-        new Promise<HostScopeResult>((resolve) => {
-          timer = setTimeout(() => {
-            expired = true;
-            abort.abort();
-            resolve(timeout());
-          }, HOST_SCOPE_LOOKUP_TIMEOUT_MS);
-        }),
-      ]);
-    } finally {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", cancel);
-    }
-  }
-
-  private openHostToolRoute(
-    client: SubcClientLike,
-    identity: BindIdentity,
-    record: SessionRecord,
-    entry?: Pick<RouteEntry, "hostScope">,
-    channel: HostRouteChannel = "tool",
-  ): Promise<RouteHandle> {
-    if (
-      !this.hostScopes ||
-      !["opencode", "pi"].includes(identity.harness) ||
-      identity.session === DEFAULT_SESSION_ID
-    ) {
-      const reason = !this.hostScopes
-        ? "host_scopes_disabled"
-        : identity.session === DEFAULT_SESSION_ID
-          ? "default_session"
-          : "unsupported_harness";
-      log(`subc head scope: session=${identity.session} lookup=skipped reason=${reason}`);
-      return this.bindHostToolRoute(client, identity, channel, reason);
-    }
-    return this.openScopedHostToolRoute(client, identity, record, entry, channel);
-  }
-
-  private async bindHostToolRoute(
-    client: SubcClientLike,
-    identity: BindIdentity,
-    channel: HostRouteChannel,
-    reason: string,
-    scope?: RouteScope,
-  ): Promise<RouteHandle> {
-    log(
-      `subc head scope: session=${identity.session} bind=${scope ? "scoped" : "unscoped"} channel=${channel} root=${identity.project_root} reason=${reason}` +
-        (scope ? ` ref=${scope.ref.slice(0, 8)} epoch=${scope.scopeEpoch}` : ""),
-    );
-    const route = await client.routeOpen(
-      { kind: "tool_provider", module_id: AFT_MODULE_ID },
-      identity,
-      {
-        consumerIdentity: this.consumerIdentity,
-        ...(scope ? { scope } : {}),
-      },
-    );
-    const state = this.hostScopeCache.get(identity.session);
-    if (
-      scope &&
-      state?.unscopedReason &&
-      state.answer?.result === "scope" &&
-      state.answer.scope === scope
-    ) {
-      log(
-        `subc head scope: session=${identity.session} route=upgraded from=unscoped ref=${scope.ref.slice(0, 8)} epoch=${scope.scopeEpoch}`,
-      );
-      state.unscopedReason = undefined;
-    }
-    return route;
-  }
-
-  private async openScopedHostToolRoute(
-    client: SubcClientLike,
-    identity: BindIdentity,
-    record: SessionRecord,
-    entry?: Pick<RouteEntry, "hostScope">,
-    channel: HostRouteChannel = "tool",
-  ): Promise<RouteHandle> {
-    const decision = await this.hostScope(client, identity);
-    const scope = decision.scope;
-    let reason = decision.reason;
-    this.assertRecordLive(record);
-    if (scope) {
-      try {
-        const route = await this.bindHostToolRoute(client, identity, channel, reason, scope);
-        if (entry) entry.hostScope = scope;
-        const state = this.hostScopeCache.get(identity.session);
-        if (
-          state?.promoteAfterBind &&
-          state.answer?.result === "scope" &&
-          state.answer.scope === scope
-        ) {
-          state.promoteAfterBind = false;
-          this.promoteHostScope(identity.session);
-        }
-        return route;
-      } catch (error) {
-        log(
-          `subc head scope: session=${identity.session} bind=failed channel=${channel} reason=scoped_open_error code=${error instanceof SubcError ? (error.code ?? error.name) : "Error"}`,
-        );
-        if (!(error instanceof SubcError) || !error.code || isSocketDeathError(error)) throw error;
-        // A restarting provider has not rejected the scope. Keep it for the normal reopen retry.
-        if (isRouteOpenReloadWindowError(error)) throw error;
-        this.assertRecordLive(record);
-        const state = this.hostScopeCache.get(identity.session);
-        if (state && isHostScopeSyncRefusal(error.code)) {
-          this.deferHostScopeBind(identity.session, state, error.code);
-          reason = `scope_sync_pending code=${error.code}`;
-        } else {
-          this.refuseHostScopeBind(identity.session, state, error.code);
-          // Look up the host scope again after a cached scoped route is refused,
-          // before opening an unscoped route.
-          if (decision.reason === "cached_scope") {
-            return this.openScopedHostToolRoute(client, identity, record, entry, channel);
-          }
-          reason = `scoped_bind_refused code=${error.code}`;
-        }
-      }
-    }
-    this.assertRecordLive(record);
-    const route = await this.bindHostToolRoute(client, identity, channel, reason);
-    // Scope recovery can finish while a fallback bind waits for the provider, including bg_events.
-    if (
-      this.hostScopeCache.get(identity.session)?.answer?.result === "scope" &&
-      !this.hostScopeCache.get(identity.session)?.scopeBindPending &&
-      !this.hostScopeRefusals.has(identity.session)
-    ) {
-      safeCloseRoute(client, route);
-      return this.openScopedHostToolRoute(client, identity, record, entry, channel);
-    }
-    return route;
-  }
-
-  private invalidateHostScope(session: string): void {
-    const state = this.hostScopeCache.get(session);
-    if (state) {
-      if (state.scopeBindPending)
-        log(`subc head scope: session=${session} retry stopped reason=scope_route_closed`);
-      this.cancelHostScopeRetry(state);
-    }
-    this.hostScopeCache.delete(session);
-    this.hostScopeRefusals.delete(session);
-    for (const record of this.sessions.values()) {
-      if (record.identity.session !== session || !record.routeEntry) continue;
-      this.retireHostToolRoute(record);
-    }
-  }
-
-  private onScopeRouteClose(push: ControlPush): void {
+  private onRouteClose(push: ControlPush): void {
     if (push.op !== "route.closed") return;
-    const reason = routeCloseReason(push);
-    if (!reason?.startsWith("scope_")) {
-      for (const record of this.sessions.values()) {
-        const route = record.routeEntry?.handle;
-        if (!route) continue;
-        if (
-          (Array.isArray(push.body.channels) && push.body.channels.includes(route.channel)) ||
-          (!Array.isArray(push.body.channels) && push.body.module_id === AFT_MODULE_ID)
-        )
-          this.retireHostToolRoute(record);
-      }
-      return;
-    }
-    const sessions = new Set<string>();
     for (const record of this.sessions.values()) {
-      const routes = [record.routeEntry?.handle, record.bgSub?.attachedRoute].filter(
-        (route): route is RouteHandle => route != null,
-      );
+      const route = record.routeEntry?.handle;
+      if (!route) continue;
       if (
-        (Array.isArray(push.body.channels) &&
-          routes.some((route) => (push.body.channels as unknown[]).includes(route.channel))) ||
-        (!Array.isArray(push.body.channels) && push.body.module_id === AFT_MODULE_ID)
+        Array.isArray(push.body.channels)
+          ? push.body.channels.includes(route.channel)
+          : push.body.module_id === AFT_MODULE_ID
       )
-        sessions.add(record.identity.session);
+        this.retireHostToolRoute(record);
     }
-    for (const session of sessions) this.invalidateHostScope(session);
   }
 
   private ensureBgSubscription(identity: BindIdentity, record: SessionRecord): void {
@@ -3714,7 +2956,6 @@ export class SubcTransportPool implements AftTransportPool {
         `nudge dropped cause=generation-provenance-unavailable-and-root-session-handler-unwired root=${currentRecord.canonicalRoot}`,
       );
     };
-    const binding: Pick<RouteEntry, "hostScope"> = {};
     let sub: BgSubscription | null = null;
     const clearDormantSubscription = (): void => {
       if (sub && record.bgSub === sub) record.bgSub = null;
@@ -3723,10 +2964,7 @@ export class SubcTransportPool implements AftTransportPool {
       identity,
       () => this.ensureClient(),
       (client, cause) => this.dropClient(client, cause),
-      (client) => {
-        binding.hostScope = undefined;
-        return this.openHostToolRoute(client, identity, record, binding, "bg_events");
-      },
+      (client) => this.openHostToolRoute(client, identity),
       onNudge,
       this.bgReattach,
       () => this.rootCanAttach(record.canonicalRoot),
@@ -3743,18 +2981,6 @@ export class SubcTransportPool implements AftTransportPool {
         this.isCurrentLiveGeneration(record.canonicalRoot, record.generation),
       (client) => this.noteClientAlive(client),
       (client, cause) => this.noteUnansweredCall(client, cause),
-      () => {
-        const state = this.hostScopeCache.get(identity.session);
-        if (state) this.scheduleHostScopeRetry(identity.session, state);
-        if (
-          state?.answer?.result === "scope" &&
-          !state.scopeBindPending &&
-          !binding.hostScope &&
-          !this.hostScopeRefusals.has(identity.session)
-        ) {
-          this.promoteHostScope(identity.session);
-        }
-      },
     );
     record.bgSub = sub;
     if (!this.rootCanAttach(record.canonicalRoot)) {
@@ -3803,7 +3029,6 @@ export class SubcTransportPool implements AftTransportPool {
       record.routeEntry = null;
       this.deleteSessionIfEmpty(record.identityKey, record);
     }
-    for (const session of this.hostScopeCache.keys()) this.stopUnusedHostScopeRetry(session);
     this.transportFailures = 0;
     try {
       client.close();
@@ -3984,13 +3209,6 @@ export class SubcTransportPool implements AftTransportPool {
     this.generationRejections.clear();
     this.observedStarts.clear();
     this.dormantRoots.clear();
-    const scopeLookups = [...this.hostScopeCache.values()].flatMap((state) => {
-      this.cancelHostScopeRetry(state);
-      return state.pending ? [state.pending] : [];
-    });
-    this.hostScopeCache.clear();
-    this.hostScopeRefusals.clear();
-    this.hostScopeOutcomes.clear();
 
     // Deregistration synchronously tombstones all registered roots and invokes
     // closeProjectRoot before this method reaches its first await.
@@ -4004,17 +3222,12 @@ export class SubcTransportPool implements AftTransportPool {
       if (owner) detached.push(owner);
     }
     this.rootIndex.clear();
-    this.sessionIndex.clear();
     this.transports.clear();
 
     const client = this.client;
     this.client = null;
     const pending = [...this.pendingRootCleanups];
-    await Promise.allSettled([
-      ...detached.map((owner) => this.cleanupDetached(owner)),
-      ...pending,
-      ...scopeLookups,
-    ]);
+    await Promise.allSettled([...detached.map((owner) => this.cleanupDetached(owner)), ...pending]);
     if (client) {
       try {
         client.close();
@@ -4031,12 +3244,6 @@ export class SubcTransportPool implements AftTransportPool {
       session: session && session.length > 0 ? session : DEFAULT_SESSION_ID,
     };
     const owner = this.detachSession(identityKey(identity), "session_closed");
-    if (!this.sessionIndex.has(identity.session)) {
-      const state = this.hostScopeCache.get(identity.session);
-      if (state) this.cancelHostScopeRetry(state);
-      this.hostScopeCache.delete(identity.session);
-      this.hostScopeRefusals.delete(identity.session);
-    }
     if (owner) await this.cleanupDetached(owner);
   }
 }

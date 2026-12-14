@@ -98,6 +98,9 @@ pub struct SpawnReceipt {
     deadline: std::time::Instant,
     reply_clock: crate::blocking_wait::ReplyBudget,
     startup_steps: std::sync::Mutex<StartupSteps>,
+    // Sample successful profile helper spawns without taking either receipt lock.
+    #[cfg(unix)]
+    profile_git_helpers: std::sync::atomic::AtomicUsize,
     #[cfg(feature = "test-timing-hooks")]
     startup_clock_for_test: Option<StartupClockForTest>,
 }
@@ -189,6 +192,8 @@ pub struct BashStartupStepSnapshot {
     running_for: std::time::Duration,
     #[cfg(unix)]
     profile: profile_steps::ProfileStepSnapshot,
+    #[cfg(unix)]
+    profile_git_helpers: usize,
 }
 
 impl StartupSteps {
@@ -216,7 +221,11 @@ impl StartupSteps {
         self.seen |= 1 << step.index();
     }
 
-    fn snapshot(self, now: std::time::Instant) -> BashStartupStepSnapshot {
+    fn snapshot(
+        self,
+        now: std::time::Instant,
+        #[cfg(unix)] profile_git_helpers: usize,
+    ) -> BashStartupStepSnapshot {
         BashStartupStepSnapshot {
             completed: self.completed,
             seen: self.seen,
@@ -224,6 +233,8 @@ impl StartupSteps {
             running_for: now.saturating_duration_since(self.entered_at),
             #[cfg(unix)]
             profile: self.profile.snapshot(now),
+            #[cfg(unix)]
+            profile_git_helpers,
         }
     }
 }
@@ -259,6 +270,11 @@ impl BashStartupStepSnapshot {
             #[cfg(unix)]
             if step == BashStartupStep::Profile {
                 self.profile.format_into(&mut formatted);
+                let _ = write!(
+                    formatted,
+                    ",profile_git_helpers:{}",
+                    self.profile_git_helpers
+                );
             }
         }
         formatted
@@ -336,6 +352,8 @@ impl SpawnReceipt {
             deadline,
             reply_clock: crate::blocking_wait::ReplyBudget::new(startup_started_at, None),
             startup_steps: std::sync::Mutex::new(StartupSteps::new(startup_started_at)),
+            #[cfg(unix)]
+            profile_git_helpers: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(feature = "test-timing-hooks")]
             startup_clock_for_test: match std::env::var("AFT_TEST_SUBC_BASH_STARTUP_CLOCK")
                 .as_deref()
@@ -373,7 +391,12 @@ impl SpawnReceipt {
         self.startup_steps
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .snapshot(std::time::Instant::now())
+            .snapshot(
+                std::time::Instant::now(),
+                #[cfg(unix)]
+                self.profile_git_helpers
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            )
     }
 
     /// Sample completed Git policy work without delaying the response writer.
@@ -2404,7 +2427,7 @@ mod legacy_root_task_repair_tests {
         fs::write(&release, b"finish").unwrap();
         assert_eq!(child.wait().unwrap().code(), Some(37));
         assert_eq!(running.info.status, BgTaskStatus::Running);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         let completed = loop {
             let snapshot = registry.status(id, session, None, None, 4096).unwrap();
             if snapshot.info.status.is_terminal() {

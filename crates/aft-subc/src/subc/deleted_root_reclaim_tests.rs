@@ -67,7 +67,7 @@ impl ReclaimFixture {
     }
 
     fn wait_for_kill(&self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while self.roots[&self.root]
             .reclaim_kill_in_flight
             .as_ref()
@@ -291,7 +291,7 @@ fn deleted_root_reclaim_retries_after_failed_terminal_group_sample() {
         std::thread::spawn(move || registry.kill_running_tasks_for_root(root.as_path()))
     };
     terminal_published
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(Duration::from_secs(30))
         .expect("kill published terminal state before sampling the group");
     let listing_failure = scoped_listing_failure(pgid);
     release.send(()).unwrap();

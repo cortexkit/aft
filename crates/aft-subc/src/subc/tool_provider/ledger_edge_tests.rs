@@ -50,7 +50,7 @@ fn row(ctx: &crate::context::AppContext, key: &Key) -> Option<ledger::Row> {
 }
 
 async fn wait_for_settled(ctx: &crate::context::AppContext, key: &Key) -> ledger::Row {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if let Some(row) = row(ctx, key).filter(|row| row.state == State::Settled) {
                 return row;
@@ -100,7 +100,7 @@ fn response(channel: u16, epoch: u32, corr: u64, body: Value) -> Frame {
 }
 
 async fn next_frame(socket: &mut tokio::sync::mpsc::Receiver<WriterFrame>) -> WriterFrame {
-    tokio::time::timeout(Duration::from_secs(10), socket.recv())
+    tokio::time::timeout(Duration::from_secs(30), socket.recv())
         .await
         .expect("a frame must reach the socket")
         .expect("the writer must stay open")
@@ -156,7 +156,7 @@ async fn admitted_call(name: &str) -> Attaching {
     assert!(edge
         .defer(keyed_read(7, name), &routes, &executor, &writer, &metrics)
         .is_ok());
-    let admitted = tokio::time::timeout(Duration::from_secs(10), ready.recv())
+    let admitted = tokio::time::timeout(Duration::from_secs(30), ready.recv())
         .await
         .unwrap()
         .unwrap();

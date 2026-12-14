@@ -78,7 +78,8 @@ impl BgTaskRegistry {
                     metadata.pgid,
                     metadata.task_scope_runtime_ms.is_some(),
                 );
-            let note = saved.restore(paths, &project).finish(stopped);
+            use super::super::control_rollback::PendingCapture;
+            let note = PendingCapture::Recovered(saved).finish(paths, &project, stopped);
             append_rollback_note(metadata, note);
         }
         self.persist_task(paths, metadata)

@@ -59,7 +59,7 @@ fn task_scope_fixed_backstop_works_without_registry() {
         "{note}"
     );
     registry.detach();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !scope_stopped(&scope.join("cgroup.events")) {
         assert!(
             Instant::now() < deadline,

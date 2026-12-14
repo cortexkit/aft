@@ -7,6 +7,13 @@ pub(super) const RAN_REMOTELY_NOTE: &str = "ran remotely on ck-motor";
 #[cfg(unix)]
 pub(super) const NEVER_STARTED_NOTE: &str = "command never started on ck-motor";
 
+pub(super) fn remote_refusal_heading(job_id: Option<crate::exec_remote::types::Uuid>) -> String {
+    job_id.map_or_else(
+        || "remote executor refused before start".into(),
+        |job_id| format!("remote executor refused before start (job {job_id})"),
+    )
+}
+
 #[cfg(unix)]
 pub(super) fn windows_pause_never_started(metadata: &PersistedTask) -> bool {
     metadata.status == BgTaskStatus::Killed
@@ -78,6 +85,9 @@ pub(super) fn rendered_execution_note(metadata: &PersistedTask) -> Option<String
     };
     #[cfg(unix)]
     let note = runon_capture::render_warning(metadata, note);
+    if metadata.status == BgTaskStatus::Completed && metadata.exit_code == Some(0) {
+        return note;
+    }
     match (metadata.memory_policy.as_ref(), note) {
         (Some(policy), Some(note)) => Some(format!("{}\n{note}", policy.note())),
         (Some(policy), None) => Some(policy.note()),
@@ -96,6 +106,86 @@ pub(super) fn completion_note(metadata: &PersistedTask) -> Option<String> {
         }
     }
     note
+}
+
+impl BgCompletion {
+    pub(super) fn with_single_remote_refusal(
+        mut self,
+        registry: &BgTaskRegistry,
+        metadata: &PersistedTask,
+    ) -> Self {
+        let Some(remote) = metadata.remote.as_ref() else {
+            return self;
+        };
+        let refused_terminal = remote.terminal.as_ref().filter(|record| {
+            matches!(
+                crate::exec_remote::grade(record),
+                crate::exec_remote::Verdict::RunLocally { .. }
+            )
+        });
+        let pre_dispatch =
+            remote.explicit_runon && remote.job_id.is_none() && remote.terminal.is_none();
+        if self.status != BgTaskStatus::Failed || !(pre_dispatch || refused_terminal.is_some()) {
+            return self;
+        }
+        let Some(reason) = self
+            .status_reason
+            .as_deref()
+            .filter(|reason| !reason.is_empty())
+        else {
+            return self;
+        };
+
+        // Match against the masked preview before publishing a refusal. Keep a
+        // runner-proven refusal in the status reason alone; keep a pre-dispatch
+        // refusal in the first preview copy alone so preview-only readers see it.
+        let mut masked_reason = reason.to_owned();
+        registry.mask_completion_text(&metadata.task_id, &mut masked_reason);
+        let text = &self.output_preview;
+        let mut copies =
+            text.match_indices(masked_reason.as_str())
+                .filter_map(|(start, matched)| {
+                    let end = start + matched.len();
+                    let newline = text.as_bytes().get(end) == Some(&b'\n');
+                    ((start == 0 || text.as_bytes()[start - 1] == b'\n')
+                        && (end == text.len() || newline))
+                        .then_some((start, end + usize::from(newline)))
+                });
+        let Some(first) = copies.next() else {
+            // After restart the live secret values may not be available. The
+            // comparison is safe, but publishing the reason must fail closed.
+            self.status_reason = Some(registry.mask_notice_text(metadata, reason));
+            return self;
+        };
+        let mut preview = String::new();
+        let mut offset = 0;
+        for (start, end) in (!pre_dispatch).then_some(first).into_iter().chain(copies) {
+            preview.push_str(&text[offset..start]);
+            offset = end;
+        }
+        if offset != 0 {
+            preview.push_str(&text[offset..]);
+            self.output_preview = preview;
+        }
+        if let Some(record) = refused_terminal {
+            let job_id = remote.job_id.unwrap_or(record.job_id);
+            // The generic heading adds nothing when the detailed refusal
+            // already names this job. Older saved previews can have both.
+            if reason.contains(&job_id.to_string()) {
+                let mut heading = remote_refusal_heading(Some(job_id));
+                registry.mask_completion_text(&metadata.task_id, &mut heading);
+                if heading != masked_reason {
+                    self.output_preview = self
+                        .output_preview
+                        .split_inclusive('\n')
+                        .filter(|line| line.strip_suffix('\n').unwrap_or(line) != heading)
+                        .collect();
+                }
+            }
+        }
+        self.status_reason = (!pre_dispatch).then_some(masked_reason);
+        self
+    }
 }
 
 /// Print what a remote run's report says about the workspace after the

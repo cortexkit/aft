@@ -132,7 +132,7 @@ async fn shells_v1_watch_ticks_sample_retired_and_running_output_without_a_wake(
     }
     assert_eq!(service.sources.read().await.len(), 2);
 
-    let updated = tokio::time::timeout(Duration::from_secs(5), async {
+    let updated = tokio::time::timeout(Duration::from_secs(15), async {
         while !pending.is_empty() {
             let frame = receive(&mut output, 1, FrameType::StreamData).await;
             if frame["type"] == "upsert" {

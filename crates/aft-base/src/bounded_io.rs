@@ -998,6 +998,39 @@ pub fn with_budget<T>(budget: Option<Budget>, work: impl FnOnce() -> T) -> T {
     work()
 }
 
+/// Treat a sticky I/O failure as an omitted value instead of failing the
+/// request. Keep the active deadline, permission observations, and any
+/// previously recorded failure.
+pub fn with_optional_read<T>(work: impl FnOnce() -> T) -> Option<T> {
+    if prior_failure().is_some() {
+        return None;
+    }
+    struct Restore(Option<(Arc<Mutex<Option<Failure>>>, Arc<AtomicBool>)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some((failure, failed)) = self.0.take() {
+                CURRENT.with(|current| {
+                    if let Some(budget) = current.borrow_mut().as_mut() {
+                        budget.failure = failure;
+                        budget.failed = failed;
+                    }
+                });
+            }
+        }
+    }
+    let failed = Arc::new(AtomicBool::new(false));
+    let _restore = Restore(CURRENT.with(|current| {
+        current.borrow_mut().as_mut().map(|budget| {
+            (
+                std::mem::take(&mut budget.failure),
+                std::mem::replace(&mut budget.failed, Arc::clone(&failed)),
+            )
+        })
+    }));
+    let result = work();
+    (!failed.load(Ordering::Acquire)).then_some(result)
+}
+
 /// Keep the request deadline and caches, but do not disclose the path of a
 /// candidate that the caller may omit rather than return as an I/O failure.
 pub fn with_private_read_diagnostics<T>(work: impl FnOnce() -> T) -> T {
@@ -2907,9 +2940,12 @@ pub mod tests {
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let first_pool = limiter.clone();
         let first = std::thread::spawn(move || {
+            // The deadline also covers the helper's start. On a loaded runner a
+            // 150 ms deadline can pass before the helper runs the closure, which
+            // drops `started_tx` and fails the test without a blocked read.
             run_with_limiter(
                 Path::new("blocked"),
-                Some(Instant::now() + Duration::from_millis(150)),
+                Some(Instant::now() + Duration::from_secs(3)),
                 first_pool,
                 move |_| {
                     started_tx.send(()).unwrap();

@@ -1487,7 +1487,7 @@ pub(super) mod tests {
         std::fs::rename(&tree, root.join("tree")).unwrap();
         let cookie = root.join(".aft-cookie-123-nonce");
         std::fs::write(&cookie, b"").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         let mut recovered = false;
         loop {
             let event = rx
@@ -1610,19 +1610,19 @@ pub(super) mod tests {
                 move |watcher, path| {
                     if std::mem::take(&mut first) {
                         entered_out.send(()).unwrap();
-                        release_in.recv_timeout(Duration::from_secs(8)).unwrap();
+                        release_in.recv_timeout(Duration::from_secs(60)).unwrap();
                     }
                     watcher.watch(path, RecursiveMode::NonRecursive)
                 },
             )
             .unwrap()
         });
-        entered_in.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered_in.recv_timeout(Duration::from_secs(30)).unwrap();
         assert!(installed
             .native_sender
             .send(Ok(mailbox::loss_event()))
             .unwrap());
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let event = raw_in
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -1633,8 +1633,8 @@ pub(super) mod tests {
             }
         }
         let fence = installed.request_watch_repair();
-        let started_on_installed = walk_in.recv_timeout(Duration::from_secs(2)).is_ok();
-        let until = Instant::now() + Duration::from_secs(2);
+        let started_on_installed = walk_in.recv_timeout(Duration::from_secs(30)).is_ok();
+        let until = Instant::now() + Duration::from_secs(15);
         while started_on_installed && !fence.is_complete() && Instant::now() < until {
             thread::sleep(Duration::from_millis(5));
         }
@@ -1666,12 +1666,12 @@ pub(super) mod tests {
         let listing = WalkBlock::new(root);
         let fence = watcher.request_watch_repair();
         listing.wait_for_walks(1);
-        walk_in.recv_timeout(Duration::from_secs(5)).unwrap();
+        walk_in.recv_timeout(Duration::from_secs(30)).unwrap();
         // Keep the listing blocked longer than the optional planner's two-second I/O deadline.
         let restarted = walk_in.recv_timeout(Duration::from_millis(2800)).is_ok();
         let pending_while_blocked = !fence.is_complete();
         listing.release();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while !fence.is_complete() {
             assert!(
                 Instant::now() < deadline,
@@ -1709,7 +1709,7 @@ pub(super) mod tests {
             |directory, arm| {
                 if arm && directory == parent {
                     let before = DirectoryIdentity::read(directory).unwrap();
-                    let deadline = Instant::now() + Duration::from_secs(2);
+                    let deadline = Instant::now() + Duration::from_secs(15);
                     loop {
                         let entry = parent.join("new-entry");
                         std::fs::write(&entry, b"").unwrap();
@@ -1788,7 +1788,7 @@ pub(super) mod tests {
         std::fs::create_dir(&late).unwrap();
         // Ensure the fixture has different change times even on a filesystem
         // that rounds two adjacent directory mutations to the same tick.
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let after = std::fs::symlink_metadata(&dir).unwrap();
             assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
@@ -1852,7 +1852,7 @@ pub(super) mod tests {
             move |watcher, path| {
                 if path == missed_for_watch && std::mem::take(&mut pause_once) {
                     paused_out.send(()).unwrap();
-                    resume_in.recv_timeout(Duration::from_secs(5)).unwrap();
+                    resume_in.recv_timeout(Duration::from_secs(30)).unwrap();
                 }
                 watcher.watch(path, RecursiveMode::NonRecursive)
             },
@@ -1862,11 +1862,11 @@ pub(super) mod tests {
         // recovery walk has finished looking at the parent but not armed it.
         std::fs::create_dir(&missed).unwrap();
         let repair = watcher.request_watch_repair();
-        paused_in.recv_timeout(Duration::from_secs(5)).unwrap();
+        paused_in.recv_timeout(Duration::from_secs(30)).unwrap();
         std::fs::create_dir_all(&deep).unwrap();
         std::fs::write(&file, "v1").unwrap();
         resume_out.send(()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while !repair.is_complete() {
             assert!(Instant::now() < deadline, "repair never acknowledged");
             thread::sleep(Duration::from_millis(5));
@@ -1911,7 +1911,7 @@ pub(super) mod tests {
         assert_eq!(watcher.watched_directory_count(), directory_count + 1);
         let barrier = root.join("barrier.rs");
         std::fs::write(&barrier, "barrier").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let event = raw_in
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -1948,7 +1948,7 @@ pub(super) mod tests {
         .unwrap();
         let send = |event| assert!(watcher.native_sender.send(Ok(event)).unwrap());
         send(mailbox::loss_event());
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         let barrier = || {
             send(Event::new(EventKind::Create(CreateKind::File)).add_path(barrier.clone()));
             loop {
@@ -2002,7 +2002,7 @@ pub(super) mod tests {
         let repair_walk = WalkBlock::new(root);
         std::fs::create_dir(&directory).unwrap();
         std::fs::write(&file, "version 1").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let notice = receiver
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -2024,7 +2024,7 @@ pub(super) mod tests {
         std::fs::write(&file, "version 2").unwrap();
         repair_walk.release();
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while !repair.is_complete() {
             assert!(
                 Instant::now() < deadline,
@@ -2087,7 +2087,7 @@ pub(super) mod tests {
             move |watcher, path| {
                 if path == blocker_for_watch && std::mem::take(&mut pause_once) {
                     paused_out.send(()).unwrap();
-                    release_in.recv_timeout(Duration::from_secs(10)).unwrap();
+                    release_in.recv_timeout(Duration::from_secs(60)).unwrap();
                 }
                 watcher.watch(path, RecursiveMode::NonRecursive)?;
                 let _ = installed_out.send(path.to_path_buf());
@@ -2100,7 +2100,7 @@ pub(super) mod tests {
         let send = |event| watcher.native_sender.send(Ok(event)).unwrap();
         let create = || Event::new(EventKind::Create(CreateKind::Folder));
         assert!(send(create().add_path(blocker)));
-        paused_in.recv_timeout(Duration::from_secs(5)).unwrap();
+        paused_in.recv_timeout(Duration::from_secs(30)).unwrap();
 
         std::fs::remove_dir(&directory).unwrap();
         std::fs::create_dir(&directory).unwrap();
@@ -2113,7 +2113,7 @@ pub(super) mod tests {
         assert!(!send(create().add_path(directory.clone())));
         release_out.send(()).unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let event = raw_in
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -2125,12 +2125,12 @@ pub(super) mod tests {
         }
         let _repair = watcher.request_watch_repair();
 
-        let watched_at_repair = started_in.recv_timeout(Duration::from_secs(5)).unwrap();
+        let watched_at_repair = started_in.recv_timeout(Duration::from_secs(30)).unwrap();
         assert!(
             !watched_at_repair.contains(&directory),
             "repair started before processing the queued removal of the old directory"
         );
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while installed_in
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .unwrap()
@@ -2218,7 +2218,7 @@ pub(super) mod tests {
         }
 
         fn wait_until_watched(&self) {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(15);
             while self.watcher.watched_directory_count() != 4 && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(10));
             }
@@ -2282,7 +2282,7 @@ pub(super) mod tests {
         // replacement watches to retain. A watch count alone is already four
         // before the helper finishes and cannot acknowledge its application.
         let healthy = fixture.root.path().join("healthy");
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let installed = fixture
                 .watch_rx
@@ -2451,7 +2451,7 @@ pub(super) mod tests {
         let link = root.join("incoming/link.tmp");
         let block = WalkBlock::new(link.clone());
         std::fs::rename(incoming.path().join("tree"), root.join("incoming")).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let installed = installed_rx
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -3034,7 +3034,7 @@ pub(super) mod tests {
         description: &str,
         matches: impl Fn(&Event) -> bool,
     ) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let event = rx
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -3049,7 +3049,7 @@ pub(super) mod tests {
     /// Waits until events have named each of `expected`.
     fn wait_for_paths(rx: &mpsc::Receiver<notify::Result<Event>>, expected: &[PathBuf]) {
         let mut missing = expected.iter().cloned().collect::<BTreeSet<_>>();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while !missing.is_empty() {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let event = rx

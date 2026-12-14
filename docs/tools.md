@@ -1083,8 +1083,8 @@ How it behaves:
   of home are refused for an unindexed plain-folder scan. Use a narrower path or grep with
   path instead.
 
-Under `restrict_to_project_root: true` (and always for untrusted MCP callers), cross-project
-search outside the session's root is denied.
+Under `file_access.outside_project: refuse`, cross-project search outside the session's root
+needs a covering grant. Untrusted MCP callers cannot search outside the session's root.
 
 #### Embedding backends
 
@@ -1203,6 +1203,17 @@ Categories run in two tiers:
   whose inputs are unchanged answers quickly. The status bar does not show their counts. The
   in-memory dead-code graph is released after 10 minutes without a dead-code request; the next
   request builds it again.
+
+With `scope`, the project-wide checks (`dead_code`, `unused_exports`, `duplicates`, `cycles`,
+`complexity`) report only a verified earlier project result and never start a new scan; omit
+`scope` to run them.
+
+| Check | Language coverage |
+|---|---|
+| `cycles`, `unused_exports` | JavaScript and TypeScript only |
+| `dead_code` | JavaScript, TypeScript, Rust, Go, C, C++, CUDA, Metal, Zig, C# |
+| `duplicates` | JavaScript, TypeScript, Python, Rust, Go, C, C++, CUDA, Metal, Zig, C#, YAML, TOML; not Java, Kotlin, Swift, Ruby, PHP, Scala or Lua |
+| `complexity` | Most languages |
 
 Response shape:
 

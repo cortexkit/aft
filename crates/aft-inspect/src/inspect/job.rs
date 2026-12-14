@@ -5,6 +5,7 @@ pub(crate) use crate::data_layer::dead_code_snapshot::{
     CALLGRAPH_PROVENANCE_REEXPORT, CALLGRAPH_PROVENANCE_TREESITTER, DISPATCHED_CALLEE_SEPARATOR,
 };
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -133,6 +134,7 @@ impl JobKey {
 #[derive(Clone)]
 pub struct InspectSnapshot {
     pub project_root: PathBuf,
+    pub approved_project_folders: Vec<PathBuf>,
     pub inspect_dir: PathBuf,
     pub config: Arc<Config>,
     pub symbol_cache: SharedSymbolCache,
@@ -160,12 +162,22 @@ impl InspectSnapshot {
     ) -> Self {
         Self {
             project_root,
+            approved_project_folders: Vec::new(),
             inspect_dir,
             config,
             symbol_cache,
             inspect_writer,
             callgraph_writer,
         }
+    }
+
+    /// Boundary for a normalized file path, or none if no project folder covers it.
+    pub fn diagnostics_project_folder(&self, file: &Path) -> Option<Cow<'_, Path>> {
+        crate::lsp::roots::project_folder_for_file(
+            file,
+            Some(&self.project_root),
+            &self.approved_project_folders,
+        )
     }
 }
 
@@ -229,6 +241,55 @@ pub(crate) fn is_js_ts_language(language: LangId) -> bool {
 
 pub(crate) fn dead_code_supports_language(language: LangId) -> bool {
     is_js_ts_language(language) || callgraph_store_dead_code_supports_language(language)
+}
+
+/// A non-JS/TS program source that one of the project checks can analyze.
+/// Documentation and data files can contribute to metrics without implying
+/// that the JavaScript and TypeScript graph checks missed a program source.
+#[doc(hidden)]
+pub fn is_non_js_ts_project_analysis_file(path: &Path) -> bool {
+    use super::scanners::{complexity, duplicates};
+
+    aft_base::lang_id::language_by_extension(path).is_some_and(|language| {
+        !is_js_ts_language(language)
+            && !matches!(
+                language,
+                LangId::Html | LangId::Markdown | LangId::Json | LangId::Yaml | LangId::Toml
+            )
+            && (complexity::supports_language(language)
+                || duplicates::is_supported_language(language)
+                || dead_code_supports_language(language))
+    })
+}
+
+#[cfg(test)]
+mod language_coverage_tests {
+    use super::*;
+
+    #[test]
+    fn graph_coverage_counts_program_sources_not_documents_or_data() {
+        for path in ["lib.rs", "main.py", "Example.java", "setup.sh"] {
+            assert!(
+                is_non_js_ts_project_analysis_file(Path::new(path)),
+                "{path}"
+            );
+        }
+        for path in [
+            "index.tsx",
+            "index.jsx",
+            "README.md",
+            "config.json",
+            "config.yaml",
+            "config.toml",
+            "index.html",
+            "notes.txt",
+        ] {
+            assert!(
+                !is_non_js_ts_project_analysis_file(Path::new(path)),
+                "{path}"
+            );
+        }
+    }
 }
 
 pub(crate) fn dead_code_skipped_language(file: &Path) -> Option<&'static str> {

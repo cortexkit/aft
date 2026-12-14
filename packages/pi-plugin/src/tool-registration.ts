@@ -5,6 +5,7 @@ import type { TSchema } from "typebox";
 import type { AftConfig } from "./config.js";
 import { resolveBashConfig, resolvedDisabledTools } from "./config.js";
 import { detectPiHarness, type PiHarness } from "./harness.js";
+import { forgetToolCall } from "./nested-calls.js";
 import { withOmpInternalUrls } from "./omp-internal-urls.js";
 import {
   outsideAccessPolicyFor,
@@ -163,7 +164,7 @@ export function piHashlineDowngrade(
 export function withLiveRestriction(surface: PiToolSurface, ctx: PluginContext): PiToolSurface {
   return Object.defineProperty({ ...surface }, "restrictToProjectRoot", {
     enumerable: true,
-    get: () => ctx.config.restrict_to_project_root ?? false,
+    get: () => ctx.config.file_access?.outside_project === "refuse",
   });
 }
 
@@ -186,7 +187,7 @@ export function resolvePiToolSurface(config: AftConfig, pi?: ExtensionAPI): PiTo
     hoistWrite: ok("write"),
     hoistEdit: ok("edit"),
     hoistGrep: ok("grep"),
-    restrictToProjectRoot: config.restrict_to_project_root ?? false,
+    restrictToProjectRoot: config.file_access?.outside_project === "refuse",
     outline: ok("aft_outline"),
     zoom: ok("aft_zoom"),
     semantic: ok("aft_search"),
@@ -283,7 +284,7 @@ export function bindToolRegistrationFunnel(
           signal,
           // Read per call: a live config reload replaces `ctx.config`.
           outsideAccessPolicyFor(ctx, effectiveHarness),
-        );
+        ).finally(() => forgetToolCall(toolCallId));
       },
     } as ToolDefinition<TParams, TDetails, TState>);
   };

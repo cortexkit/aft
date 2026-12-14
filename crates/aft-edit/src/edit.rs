@@ -40,6 +40,8 @@ use std::path::Path;
 pub mod delete_tree_win;
 
 #[doc(hidden)]
+pub mod case_rename;
+#[doc(hidden)]
 pub mod remote_links;
 
 use crate::config::Config;
@@ -48,7 +50,10 @@ use crate::error::AftError;
 
 use crate::format;
 
-use crate::parser::{detect_language, parse_source_with_cached_parser, FileParser, LangId};
+use crate::parser::{
+    detect_language, detect_language_any, dynamic_language_for_extension,
+    parse_source_with_cached_parser, FileParser, LangId,
+};
 
 use ports::{BackupSnapshots, SnapshotRequest};
 
@@ -1346,26 +1351,29 @@ pub fn validate_syntax_str(content: &str, path: &Path) -> Option<bool> {
     Some(first_tree_syntax_error_line(&tree, content, lang).is_none())
 }
 
-/// [`validate_syntax`] for a file an edit just wrote. It adds the checks that
-/// [`validate_syntax_str`] makes beyond tree-sitter's ERROR and MISSING nodes
-/// (Python block indentation), so an edit is judged the same way whichever
-/// path validates it. Outline keeps using [`validate_syntax`]: it only needs
-/// to know whether tree-sitter could recover the symbols.
+/// Check a file an edit just wrote. Downloaded grammars are local-only;
+/// Python also needs the indentation check that a tree-sitter tree can miss.
 
 #[doc(hidden)]
-pub fn validate_edited_file_syntax(path: &Path) -> Result<Option<bool>, AftError> {
-    if matches!(detect_language(path), None | Some(LangId::Markdown)) {
-        return Ok(None);
-    }
-    let verdict = validate_syntax(path)?;
-    if verdict != Some(true) || detect_language(path) != Some(LangId::Python) {
-        return Ok(verdict);
+pub fn check_edited_file_syntax(path: &Path) -> Result<SyntaxVerdict, AftError> {
+    if dynamic_language_for_extension(path, true).is_none() {
+        let lang = detect_language(path);
+        if matches!(lang, None | Some(LangId::Markdown)) {
+            return Ok(SyntaxVerdict::default());
+        }
+        let valid = validate_syntax(path)?;
+        if valid != Some(true) || lang != Some(LangId::Python) {
+            return Ok(SyntaxVerdict {
+                valid,
+                skipped_reason: None,
+            });
+        }
     }
     let source = read_edit_text(path).map_err(|error| AftError::IoError {
         path: path.display().to_string(),
         message: error.to_string(),
     })?;
-    Ok(validate_syntax_str(&source, path))
+    Ok(check_edited_source_syntax(path, &source))
 }
 
 /// 1-based line of the first syntax error in a parsed edit result, or `None`
@@ -2536,6 +2544,7 @@ pub fn write_format_validate(
         false,
         None,
         None,
+        false,
     )
 }
 
@@ -2592,6 +2601,7 @@ pub fn write_format_validate_bytes_observed<'a>(
         false,
         Some(locks),
         None,
+        false,
     )
 }
 
@@ -2621,6 +2631,34 @@ pub fn write_format_validate_admitted<'a>(
         created,
         None,
         Some(after_syntax),
+        false,
+    )
+}
+
+/// Like `write_format_validate_admitted`, without replacing a destination that
+/// appeared after the caller checked it.
+#[doc(hidden)]
+pub fn create_format_validate_admitted<'a>(
+    tool_policy: &dyn crate::edit::tool_launcher::ToolLauncher,
+    path: &Path,
+    content: &str,
+    config: impl Into<WriteConfig<'a>>,
+    params: &serde_json::Value,
+    created: bool,
+    after_syntax: &dyn Fn(),
+) -> Result<WriteResult, AftError> {
+    write_format_validate_impl(
+        tool_policy,
+        path,
+        content,
+        config.into(),
+        params,
+        true,
+        None,
+        created,
+        None,
+        Some(after_syntax),
+        true,
     )
 }
 
@@ -2643,13 +2681,16 @@ fn write_format_validate_impl(
     syntax_checked_by_caller: bool,
     file_locks: Option<Vec<mutation::FileLock>>,
     after_syntax: Option<&dyn Fn()>,
+    exclusive_create: bool,
 ) -> Result<WriteResult, AftError> {
     // A file this call creates has no prior content: it cannot be rolled back
     // to anything, so an invalid result is kept and reported through
     // `syntax_error_line` instead. With `syntax_checked_by_caller`, the file
     // was created earlier in the caller's own multi-step operation: it also
     // has no prior content to protect, and the caller checks its syntax.
-    let existed = !syntax_checked_by_caller && (captured_original.is_some() || path.exists());
+    let existed = !exclusive_create
+        && !syntax_checked_by_caller
+        && (captured_original.is_some() || path.exists());
     let pre_write_content = if let Some(source) = captured_original {
         Some(std::borrow::Cow::Borrowed(source))
     } else if existed {
@@ -2664,7 +2705,7 @@ fn write_format_validate_impl(
     // and invalid syntax is reported without rollback.
     let mut was_syntax_valid = pre_write_content
         .as_deref()
-        .and_then(|source| validate_captured_syntax(path, source));
+        .and_then(|source| check_edited_source_syntax(path, source).valid);
     #[cfg(all(test, unix))]
     swift::rollback_diagnostics::record(
         path,
@@ -2675,7 +2716,12 @@ fn write_format_validate_impl(
     let _view_intent = crate::write_intent::record_paths([path]);
     // Step 1: Write
     let write_phase = crate::logging::time_edit_phase(crate::logging::EditPhase::Write);
-    let mut write_warnings = atomic_write_source(path, content.as_bytes())
+    let write = if exclusive_create {
+        atomic_create_source(path, content.as_bytes())
+    } else {
+        atomic_write_source(path, content.as_bytes())
+    };
+    let mut write_warnings = write
         .map_err(|e| AftError::InvalidRequest {
             message: format!("failed to write file: {}", e),
         })?
@@ -2713,7 +2759,9 @@ fn write_format_validate_impl(
                 syntax_skipped_reason = check.skipped_reason;
                 return check.valid;
             }
-            let syntax_valid = validate_captured_syntax(path, source);
+            let check = check_edited_source_syntax(path, source);
+            syntax_skipped_reason = check.skipped_reason;
+            let syntax_valid = check.valid;
             #[cfg(all(test, unix))]
             swift::rollback_diagnostics::record(path, "edited tree-sitter validity", syntax_valid);
             if bash::applies(path) {
@@ -2847,14 +2895,46 @@ fn write_format_validate_impl(
     })
 }
 
-fn validate_captured_syntax(path: &Path, source: &str) -> Option<bool> {
-    parse_captured_syntax_with_lang(path, source)
-        .map(|(tree, lang)| first_tree_syntax_error_line(&tree, source, lang).is_none())
+#[derive(Clone, Copy, Default)]
+#[doc(hidden)]
+pub struct SyntaxVerdict {
+    pub valid: Option<bool>,
+    pub skipped_reason: Option<&'static str>,
+}
+
+impl SyntaxVerdict {
+    fn from_parse_error(error: &AftError) -> Self {
+        let skipped_reason = match error {
+            AftError::GrammarUnavailable { .. } | AftError::GrammarParseTimeout { .. } => {
+                Some(error.code())
+            }
+            _ => None,
+        };
+        Self {
+            valid: None,
+            skipped_reason,
+        }
+    }
+}
+
+#[doc(hidden)]
+pub fn check_edited_source_syntax(path: &Path, source: &str) -> SyntaxVerdict {
+    match parse_captured_syntax_with_lang(path, source) {
+        Ok(Some((tree, lang))) => SyntaxVerdict {
+            valid: Some(first_tree_syntax_error_line(&tree, source, lang).is_none()),
+            skipped_reason: None,
+        },
+        Ok(None) => SyntaxVerdict::default(),
+        Err(error) => SyntaxVerdict::from_parse_error(&error),
+    }
 }
 
 #[cfg(test)]
 fn parse_captured_syntax(path: &Path, source: &str) -> Option<tree_sitter::Tree> {
-    parse_captured_syntax_with_lang(path, source).map(|(tree, _)| tree)
+    parse_captured_syntax_with_lang(path, source)
+        .ok()
+        .flatten()
+        .map(|(tree, _)| tree)
 }
 
 /// Parse an edit result for syntax checking, returning the language too so
@@ -2863,19 +2943,21 @@ fn parse_captured_syntax(path: &Path, source: &str) -> Option<tree_sitter::Tree>
 fn parse_captured_syntax_with_lang(
     path: &Path,
     source: &str,
-) -> Option<(tree_sitter::Tree, LangId)> {
-    let lang = detect_language(path)?;
+) -> Result<Option<(tree_sitter::Tree, LangId)>, AftError> {
+    let Some(lang) = detect_language_any(path, true) else {
+        return Ok(None);
+    };
     // Markdown renderers recover from block-grammar errors. They do not make
     // the document invalid or justify undoing a prose edit.
     if lang == LangId::Markdown {
-        return None;
+        return Ok(None);
     }
     #[cfg(any(test, feature = "test-support"))]
     A03_SYNTAX_PARSES.with(|count| count.set(count.get() + 1));
     let _phase = crate::logging::time_edit_phase(crate::logging::EditPhase::Syntax);
-    crate::parser::parse_source_with_cached_parser(path, source, lang)
-        .ok()
-        .map(|tree| (tree, lang))
+    // The parser loads only verified local bytes, applies the downloaded
+    // grammar's deadline, and rejects .v/.vh that are not confirmed as SystemVerilog.
+    parse_source_with_cached_parser(path, source, lang).map(|tree| Some((tree, lang)))
 }
 
 /// Name the first table row containing an unescaped pipe inside a paired code
@@ -3000,12 +3082,17 @@ pub fn check_created_file_syntax(
     path: &Path,
     source: &str,
 ) -> CreatedFileSyntax {
-    let Some((tree, lang)) = parse_captured_syntax_with_lang(path, source) else {
-        return CreatedFileSyntax {
-            valid: None,
-            skipped_reason: None,
-            first_error_line: None,
-        };
+    let (tree, lang) = match parse_captured_syntax_with_lang(path, source) {
+        Ok(Some(parsed)) => parsed,
+        unparsed => {
+            return CreatedFileSyntax {
+                valid: None,
+                skipped_reason: unparsed
+                    .err()
+                    .and_then(|error| SyntaxVerdict::from_parse_error(&error).skipped_reason),
+                first_error_line: None,
+            }
+        }
     };
     // tree-sitter's verdict, including the Python indentation check, is
     // computed once; the bash and Swift confirmations below re-judge only a
@@ -3097,7 +3184,7 @@ mod tests {
             "fixture must exercise a parser error"
         );
         assert_eq!(validate_syntax_str(source, path), None);
-        assert_eq!(validate_captured_syntax(path, source), None);
+        assert_eq!(check_edited_source_syntax(path, source).valid, None);
         assert_eq!(markdown_table_advisory(path, source), None);
     }
 

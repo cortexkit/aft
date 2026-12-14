@@ -8,6 +8,7 @@ pub fn handle_inspect_warm_for_test(req: &RawRequest, ctx: &AppContext) -> Respo
     handle_inspect_payload(
         req,
         ctx,
+        None,
         false,
         false,
         &[],
@@ -20,6 +21,7 @@ pub fn handle_inspect_warm_for_test(req: &RawRequest, ctx: &AppContext) -> Respo
         None,
         None,
         Vec::new(),
+        None,
     )
 }
 

@@ -115,7 +115,6 @@ pub(crate) use aft_base::error;
 pub(crate) use aft_base::executable_cache;
 #[cfg(test)]
 pub(crate) use aft_base::file_identity;
-pub(crate) use aft_base::fleet_status;
 pub(crate) use aft_base::gh_shim_paths;
 pub(crate) use aft_base::git_head;
 pub(crate) use aft_base::git_probe;
@@ -171,7 +170,7 @@ pub(crate) use aft_parse::fuzzy_match;
 mod nested_worktree_tests;
 pub(crate) use aft_base::pattern_compile;
 pub(crate) use aft_base::pending_response;
-#[cfg(any(not(windows), test))]
+#[cfg(test)]
 pub(crate) use aft_base::pinned_dir;
 pub(crate) use aft_base::policy_path;
 pub(crate) use aft_base::privacy_spawn;

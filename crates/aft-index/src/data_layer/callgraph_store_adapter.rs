@@ -2725,11 +2725,6 @@ pub fn response_with_admitted_view(
                     .as_str(),
             )
         };
-        let family = |label: &str| match label {
-            "typescript" | "tsx" | "javascript" => 0,
-            "c" | "cpp" | "cuda" | "metal" | "objc" => 1,
-            _ => 2,
-        };
         let languages: BTreeSet<_> = queried_paths
             .iter()
             .filter_map(|path| language(path))
@@ -2742,8 +2737,7 @@ pub fn response_with_admitted_view(
                 |path| {
                     language(path).is_some_and(|label| {
                         languages.iter().any(|queried| {
-                            *queried == label
-                                || (family(label) != 2 && family(label) == family(queried))
+                            *queried == label || coverage::family(queried).contains(&label)
                         })
                     }) && admitted(path)
                 },
@@ -2752,6 +2746,9 @@ pub fn response_with_admitted_view(
     }
     response
 }
+
+#[doc(hidden)]
+pub mod coverage;
 
 pub fn serialization_error_response(
     req_id: &str,
@@ -2988,7 +2985,7 @@ pub fn building_response(req_id: &str) -> Response {
     callgraph_index_refusal(
         req_id,
         "callgraph_building",
-        "Call graph is building in the background. Use zoom on the symbol or grep for its name; neither gives a resolved call graph.".into(),
+        "The call graph for this folder is still being built. Retry in about a minute; meanwhile zoom on the symbol or grep for its name, which don't give resolved callers.".into(),
         IndexObservation::building(),
     )
 }

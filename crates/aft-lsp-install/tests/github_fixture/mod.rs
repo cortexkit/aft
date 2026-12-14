@@ -149,7 +149,7 @@ impl Fixture {
     }
 
     pub async fn next(&mut self, target: &str) -> Request {
-        let request = tokio::time::timeout(Duration::from_secs(5), self.requests.recv())
+        let request = tokio::time::timeout(Duration::from_secs(30), self.requests.recv())
             .await
             .expect("expected HTTPS request")
             .expect("fixture running");

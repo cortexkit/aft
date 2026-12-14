@@ -36,7 +36,7 @@ import {
 } from "./disk-state.js";
 import { HarnessError, type HarnessFailureCode } from "./errors.js";
 import { expectedIgnoredEntriesDisclosure, IGNORED_ENTRIES_SURFACE_ID } from "./ignored-entries-t6.js";
-import { parseArtifactRetention, pruneOldRunRoots } from "./forensics.js";
+import { parseArtifactRetention, pruneOldRunRoots, ScenarioForensics } from "./forensics.js";
 import {
   awaitControlToolCall,
   findToolCalled,
@@ -496,6 +496,51 @@ async function expectCode(
 }
 
 describe("scenario isolation and liveness", () => {
+  test("git init failure reports exit status and stderr in the summary and forensics", async () => {
+    const parent = await root();
+    const fixture = join(parent, "fixture");
+    await mkdir(fixture);
+    await writeFile(join(fixture, ".git"), "not a gitfile\n");
+    const scenarioId = "read/T1/bad-fixture";
+    const error = await createScenarioIsolation({
+      parent: join(parent, "runs"),
+      scenarioId,
+      fixture,
+      pluginTarball: join(parent, "plugin.tgz"),
+      pluginDirectory: join(parent, "installed-plugin"),
+      pluginVersion: "1.2.3-test",
+      hostGeneration: "v2",
+      mockBaseUrl: "http://127.0.0.1:1234",
+      providerConfig: {},
+      providerConfigKey: "providers",
+    }).catch((failure: unknown) => failure);
+
+    const summary = expect.stringContaining(
+      "fixture_invalid:git init failed for read/T1/bad-fixture (exit status 128); stderr: fatal: invalid gitfile format",
+    );
+    const forensics = new ScenarioForensics(parent, scenarioId);
+    await mkdir(forensics.directory, { recursive: true });
+    await forensics.recordFailure(error);
+
+    expect(error).toBeInstanceOf(HarnessError);
+    expect(error).toMatchObject({ message: summary });
+    const record = JSON.parse(await readFile(join(forensics.directory, "failure.json"), "utf8"));
+    expect(record).toMatchObject({
+      name: "HarnessError",
+      code: "fixture_invalid",
+      message: summary,
+      details: {
+        output: {
+          command: ["git", "init", "-q"],
+          exit_code: 128,
+          signal: null,
+          stderr: expect.stringContaining("fatal: invalid gitfile format"),
+          timed_out: false,
+        },
+      },
+    });
+  });
+
   test("all host roots are private and the plugin source is a tarball", async () => {
     const parent = await root();
     const fixture = join(parent, "fixture");

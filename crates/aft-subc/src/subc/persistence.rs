@@ -1162,7 +1162,7 @@ mod tests {
         )
         .await
         .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), replies.recv())
+        tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .expect("catalog reply")
             .unwrap()

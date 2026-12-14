@@ -858,8 +858,8 @@ class LightPREventGateTests(unittest.TestCase):
                     self.assertEqual(work[1], WINDOWS_UNIT_NATIVE_STATE_SETUP if platform == "windows" else NATIVE_STATE_SETUP)
                     self.assertEqual(work[2]["uses"], "./.github/actions/setup-bun")
                     self.assertEqual(work[3]["uses"], "actions/setup-node@v5")
-                    self.assertEqual(work[4], step)
-                    self.assertEqual(work[-1], step)
+                    setup = [{"uses": WINDOWS_PAGEFILE_ACTION}] if platform == "windows" else []
+                    self.assertEqual(work[4:], [*setup, step])
         action = workflow_gates.parse_workflow(str(root / ".github/actions/integration-shard/action.yml"))
         self.assertEqual(action["runs"]["using"], "composite")
         steps = action["runs"]["steps"]
@@ -1433,7 +1433,71 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
         self.assertEqual(gate["env"]["AFT_GATE_PHASES"], "watcher,conformance")
 
 
+WINDOWS_PAGEFILE_ACTION = "./.github/actions/windows-ci-pagefile"
+HOSTED_WINDOWS_LABEL = re.compile(r"\bwindows-(?:latest|\d+)(?:-[\w-]+)?\b")
+
+
+def uses_hosted_windows(job: dict) -> bool:
+    runner = job.get("runs-on", "")
+    if isinstance(runner, dict):
+        runner = runner.get("labels", "")
+    if "self-hosted" in runner:
+        return False
+    if HOSTED_WINDOWS_LABEL.search(str(runner)):
+        return True
+    matrix = (job.get("strategy") or {}).get("matrix") or {}
+    if not isinstance(matrix, dict):
+        return False
+    for axis in re.findall(r"\bmatrix\.(\w+)", str(runner)):
+        labels = [matrix.get(axis, []), *(row.get(axis, "") for row in matrix.get("include", []))]
+        if HOSTED_WINDOWS_LABEL.search(str(labels)):
+            return True
+    return False
+
+
+def step_uses_hosted_cargo(step: dict) -> bool:
+    for nested in expanded_steps([step]):
+        condition = nested.get("if") or ""
+        if "runner.environment == 'self-hosted'" in condition and "||" not in condition:
+            continue
+        if CARGO_STEP.search(nested.get("run") or ""):
+            return True
+        if (nested.get("uses") or "").startswith("Swatinem/rust-cache@"):
+            return True
+    return False
+
+
 class WindowsUnitWorkflowTests(unittest.TestCase):
+    def test_windows_pagefile_setup_precedes_cargo_in_every_hosted_workflow(self) -> None:
+        # Reusable workflows own their runner and steps; scanning them directly also
+        # covers jobs reached through Tests, the advisory workflow, and the nightly soak.
+        for path in sorted((REPO_ROOT / ".github/workflows").glob("*.y*ml")):
+            workflow = workflow_gates.parse_workflow(str(path))
+            for name, job in workflow["jobs"].items():
+                if not uses_hosted_windows(job):
+                    continue
+                steps = job.get("steps") or []
+                first_cargo = next((i for i, step in enumerate(steps) if step_uses_hosted_cargo(step)), None)
+                if first_cargo is None:
+                    continue
+                with self.subTest(workflow=path.name, job=name):
+                    calls = [i for i, step in enumerate(steps) if step.get("uses") == WINDOWS_PAGEFILE_ACTION]
+                    self.assertEqual(len(calls), 1, "expected one shared Windows pagefile setup step")
+                    pagefile = calls[0]
+                    self.assertLess(pagefile, first_cargo, "configure the pagefile before Cargo")
+                    self.assertIn(steps[pagefile].get("if"), (None, "runner.os == 'Windows'"))
+                    self.assertNotIn("continue-on-error", steps[pagefile])
+
+    def test_windows_pagefile_setup_is_restricted_to_disposable_windows_runners(self) -> None:
+        path = REPO_ROOT / WINDOWS_PAGEFILE_ACTION.removeprefix("./") / "action.yml"
+        runs = workflow_gates.parse_workflow(str(path))["runs"]
+        self.assertEqual(runs["using"], "composite")
+        steps = runs["steps"]
+        self.assertEqual(len(steps), 1)
+        self.assertEqual(steps[0]["if"], "runner.os == 'Windows' && runner.environment == 'github-hosted'")
+        self.assertEqual(steps[0]["shell"], "pwsh")
+        self.assertNotIn("continue-on-error", steps[0])
+
     def test_windows_defender_tuning_is_shared_and_hosted_only(self) -> None:
         root = Path(__file__).resolve().parents[2]
         path = root / ".github/actions/windows-ci-defender/action.yml"
@@ -3451,12 +3515,12 @@ class CortexkitTrackingGateTests(unittest.TestCase):
                 ".cortexkit/internal-docs/investigations/note.md",
                 ".cortexkit/scripts/tool.sh",
                 ".cortexkit/new-private-folder/file.txt",
+                ".cortexkit/skills/example/SKILL.md",
             ):
                 with self.subTest(private=path):
                     self.assertTrue(ignored(path))
             for path in (
                 ".cortexkit/release-notes/v1.0.0.md",
-                ".cortexkit/skills/example/SKILL.md",
                 ".cortexkit/rules/example.md",
                 ".cortexkit/WORKER.md",
                 ".cortexkit/aft.jsonc",
@@ -3500,6 +3564,19 @@ class CortexkitTrackingGateTests(unittest.TestCase):
             self.assertIn(".cortexkit/notes.md", red.stderr)
             self.assertIn("outside the .cortexkit/ allowlist", red.stderr)
 
+    def test_check_rejects_a_force_added_legacy_skill(self) -> None:
+        # Skills now live in .agents/skills; .cortexkit/skills is no longer shared.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._fixture(Path(tmp))
+            legacy = repo / ".cortexkit/skills/example/SKILL.md"
+            legacy.parent.mkdir(parents=True)
+            legacy.write_text("skill\n")
+            self._git(repo, "add", "-f", ".cortexkit/skills/example/SKILL.md")
+
+            red = self._check(repo)
+            self.assertEqual(red.returncode, 1, red.stdout + red.stderr)
+            self.assertIn(".cortexkit/skills/example/SKILL.md", red.stderr)
+
     def test_check_rejects_jsonc_settings_in_subfolders(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = self._fixture(Path(tmp))
@@ -3531,7 +3608,6 @@ class CortexkitTrackingGateTests(unittest.TestCase):
         for path in (
             ".cortexkit/release-notes/v1.0.0.md",
             ".cortexkit/release-notes/日本語.md",
-            ".cortexkit/skills/example/SKILL.md",
             ".cortexkit/rules/example.md",
             ".cortexkit/WORKER.md",
             ".cortexkit/aft.jsonc",
@@ -3682,12 +3758,17 @@ class ArtifactRetryTests(unittest.TestCase):
         ):
             self.assertIn(expected, files)
 
-    def test_download_verification_rejects_a_truncated_zstd_frame(self) -> None:
+    def test_download_verification_checks_producer_size_and_zstd_frame(self) -> None:
         document = workflow_gates.parse_workflow(str(_local_target(DOWNLOAD_RETRY)))
         steps = document["runs"]["steps"]
         verifications = [step for step in steps if str(step.get("id", "")).startswith("verify-")]
         self.assertEqual(len(verifications), 3)
         self.assertEqual([step.get("continue-on-error") for step in verifications], ["true", "true", None])
+        scratch = REPO_ROOT / "target/scratch"
+        scratch.mkdir(parents=True, exist_ok=True)
+        compressed = subprocess.run(["zstd", "-q", "-c"], input=b"nextest test executable" * 1000,
+                                    capture_output=True, check=True).stdout
+        runner_os = {"darwin": "macOS", "win32": "Windows"}.get(sys.platform, "Linux")
         for index, verify in enumerate(verifications, 1):
             with self.subTest(attempt=index):
                 self.assertEqual(verify["id"], f"verify-{index}")
@@ -3696,16 +3777,61 @@ class ArtifactRetryTests(unittest.TestCase):
                 self.assertEqual(verify["env"]["ARCHIVE_PATH"], "${{ inputs.path }}/${{ inputs.verify-zstd }}")
                 self.assertLess(steps.index(next(step for step in steps if step.get("id") == f"attempt-{index}")),
                                 steps.index(verify))
-                with tempfile.TemporaryDirectory() as temp:
+                with tempfile.TemporaryDirectory(dir=scratch) as temp:
                     archive = Path(temp) / "archive with spaces.tar.zst"
-                    compressed = subprocess.run(["zstd", "-q", "-c"], input=b"nextest test executable" * 1000,
-                                                capture_output=True, check=True).stdout
-                    env = dict(os.environ, ARCHIVE_PATH=str(archive))
-                    for payload, valid in ((compressed, True), (compressed[:-1], False)):
+                    sidecar = archive.with_suffix(".zst.size")
+                    env = dict(os.environ, ARCHIVE_PATH=str(archive), RUNNER_OS=runner_os)
+                    for payload, size, error in (
+                        (compressed, None, "Missing archive or producer size record"),
+                        (compressed, len(compressed), None),
+                        (compressed, len(compressed) + 1, "Archive size mismatch"),
+                        (compressed[:-1], len(compressed) - 1, "premature end"),
+                    ):
                         archive.write_bytes(payload)
-                        result = subprocess.run(["bash", "-c", verify["run"]], env=env,
+                        if size is not None:
+                            sidecar.write_text(str(size), encoding="ascii")
+                        result = subprocess.run(["bash", "-c", verify["run"]], env=env, cwd=REPO_ROOT,
                                                 text=True, capture_output=True, check=False)
-                        self.assertEqual(result.returncode == 0, valid, result.stdout + result.stderr)
+                        self.assertEqual(result.returncode == 0, error is None, result.stdout + result.stderr)
+                        if error is not None:
+                            self.assertIn(error, result.stderr)
+
+    def test_download_retries_remove_partial_archive_and_size_only(self) -> None:
+        steps = workflow_gates.parse_workflow(str(_local_target(DOWNLOAD_RETRY)))["runs"]["steps"]
+        waits = [step for step in steps if step.get("name", "").startswith("Wait ")]
+        self.assertEqual(len(waits), 2)
+        scratch = REPO_ROOT / "target/scratch"
+        scratch.mkdir(parents=True, exist_ok=True)
+        for wait in waits:
+            with self.subTest(wait=wait["name"]), tempfile.TemporaryDirectory(dir=scratch) as temp:
+                archive = Path(temp) / "archive with spaces.tar.zst"
+                sidecar = archive.with_suffix(".zst.size")
+                archive.write_bytes(b"partial archive")
+                sidecar.write_text("100", encoding="ascii")
+                other = Path(temp) / "unrelated-artifact.json"
+                other.touch()
+                env = dict(os.environ, ARCHIVE_NAME=archive.name, ARCHIVE_PATH=str(archive))
+                subprocess.run(["bash", "-ec", "sleep() { :; }\n" + wait["run"]], env=env, check=True)
+                self.assertFalse(archive.exists())
+                self.assertFalse(sidecar.exists())
+                self.assertTrue(other.is_file())
+                self.assertEqual(wait["env"]["ARCHIVE_NAME"], "${{ inputs.verify-zstd }}")
+                self.assertEqual(wait["env"]["ARCHIVE_PATH"], "${{ inputs.path }}/${{ inputs.verify-zstd }}")
+
+    def test_nextest_archive_uploads_include_the_producer_size(self) -> None:
+        archives = set()
+        for relative, _, step in self.calls(UPLOAD_RETRY):
+            if relative != ".github/workflows/_unit-suite.yml":
+                continue
+            paths = step["with"]["path"].splitlines()
+            for path in paths:
+                if path.endswith("-nextest.tar.zst"):
+                    archives.add(path.rsplit("/", 1)[-1])
+                    self.assertIn(f"{path}.size", paths)
+        self.assertEqual(archives, {
+            "linux-nextest.tar.zst", "macos-nextest.tar.zst", "macos-libtest-nextest.tar.zst",
+            "macos-bin-nextest.tar.zst", "windows-nextest.tar.zst",
+        })
 
     def test_required_check_artifact_steps_use_the_retrying_actions(self) -> None:
         wrappers = {str(_local_target(action).relative_to(REPO_ROOT)) for action in RETRY_ACTIONS}
@@ -3753,19 +3879,24 @@ class ArtifactRetryTests(unittest.TestCase):
                 self.assertEqual(document["runs"]["using"], "composite")
                 steps = document["runs"]["steps"]
                 transfer_steps = [step for step in steps if not str(step.get("id", "")).startswith("verify-")]
-                kinds = ["attempt" if step.get("uses") == inner else step.get("run") for step in transfer_steps]
+                kinds = ["attempt" if step.get("uses") == inner else step["run"].splitlines()[0]
+                         for step in transfer_steps]
                 self.assertEqual(kinds, ["attempt", "sleep 60", "attempt", "sleep 120", "attempt"])
                 attempts = [step for step in steps if step.get("uses") == inner]
                 self.assertEqual([step["id"] for step in attempts], ["attempt-1", "attempt-2", "attempt-3"])
                 self.assertEqual(attempts[0]["if"], "${{ !cancelled() }}")
                 for index in (1, 2):
                     failure = f"steps.attempt-{index}.outcome == 'failure'"
+                    wait = transfer_steps[2 * index - 1]
                     if action == DOWNLOAD_RETRY:
                         failure = f"({failure} || steps.verify-{index}.outcome == 'failure')"
+                        self.assertEqual(wait["id"], f"wait-{index + 1}")
+                        self.assertNotIn("continue-on-error", wait)
                     retry_if = f"${{{{ !cancelled() && {failure} }}}}"
-                    self.assertEqual(attempts[index]["if"], retry_if)
-                    self.assertEqual(transfer_steps[2 * index - 1]["if"], retry_if)
-                    self.assertEqual(transfer_steps[2 * index - 1]["shell"], "bash")
+                    self.assertEqual(wait["if"], retry_if)
+                    self.assertEqual(wait["shell"], "bash")
+                    download_after_cleanup = f"${{{{ !cancelled() && steps.wait-{index + 1}.outcome == 'success' }}}}"
+                    self.assertEqual(attempts[index]["if"], download_after_cleanup if action == DOWNLOAD_RETRY else retry_if)
                 # Only the last attempt may fail the action: that is what keeps
                 # a missing artifact failing the job.
                 self.assertEqual([step.get("continue-on-error") for step in attempts], ["true", "true", None])

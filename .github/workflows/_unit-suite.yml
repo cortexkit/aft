@@ -130,6 +130,7 @@ jobs:
       - name: Report nextest archive size
         run: |
           bytes=$(stat -c %s "$LINUX_NEXTEST_ARCHIVE")
+          printf '%s\n' "$bytes" > "$LINUX_NEXTEST_ARCHIVE.size"
           printf 'Linux nextest archive: %.2f MiB (%s bytes)\n' "$(awk "BEGIN { print $bytes / 1048576 }")" "$bytes"
         env:
           LINUX_NEXTEST_ARCHIVE: ${{ runner.temp }}/linux-nextest.tar.zst
@@ -140,6 +141,7 @@ jobs:
           name: linux-nextest-archive
           path: |
             ${{ runner.temp }}/linux-nextest.tar.zst
+            ${{ runner.temp }}/linux-nextest.tar.zst.size
             ${{ runner.temp }}/linux-nextest.tar.json
           compression-level: 0
           if-no-files-found: error
@@ -729,7 +731,7 @@ jobs:
           broker_listing="$(cargo test "${broker[@]}" --list)"
           [[ "$broker_listing" == *"gh_shim_worker_broker::tests::gh_shim_broker_reply_shapes_keep_the_decoder_contract: test"* ]] || { echo 'missing aft-github worker broker regression' >&2; exit 1; }
           [[ "$broker_listing" == *"gh_shim_worker_broker::tests::gh_shim_broker_t1_allowlist_precedes_authentication_and_upstream: test"* ]] || { echo 'missing aft-shell worker broker regression' >&2; exit 1; }
-          [[ "$broker_listing" == *"subc::gh_relay_wait::gh_shim_relay_tests::cancellation_and_drain_interrupt_the_reply_wait_with_one_terminal: test"* ]] || { echo 'missing aft-subc worker broker regression' >&2; exit 1; }
+          [[ "$broker_listing" == *"subc::management_wait::gh_shim_relay_tests::cancellation_and_drain_interrupt_the_reply_wait_with_one_terminal: test"* ]] || { echo 'missing aft-subc worker broker regression' >&2; exit 1; }
           seatbelt_listing="$(cargo test "${seatbelt[@]}" --list)"
           [[ "$seatbelt_listing" == *"gh_shim_broker_seatbelt_root_uses_the_shared_namespace_definition: test"* ]] || { echo 'missing aft-tools seatbelt regression' >&2; exit 1; }
           cargo test "${broker[@]}" --test-threads=1
@@ -1027,6 +1029,7 @@ jobs:
       - name: Report nextest archive size
         run: |
           bytes=$(stat -f %z "$MACOS_NEXTEST_ARCHIVE")
+          printf '%s\n' "$bytes" > "$MACOS_NEXTEST_ARCHIVE.size"
           printf 'macOS nextest archive: %.2f MiB (%s bytes)\n' "$(awk "BEGIN { print $bytes / 1048576 }")" "$bytes"
         env:
           MACOS_NEXTEST_ARCHIVE: ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-nextest.tar.zst
@@ -1037,6 +1040,7 @@ jobs:
           name: macos-nextest-archive
           path: |
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-nextest.tar.zst
+            ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-nextest.tar.zst.size
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-integration-inventory.json
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-doctest-inventory.txt
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-doctest-inventory.txt.stderr
@@ -1136,6 +1140,7 @@ jobs:
       - name: Report macOS libtest archive size
         run: |
           bytes=$(stat -f %z "$MACOS_LIBTEST_ARCHIVE")
+          printf '%s\n' "$bytes" > "$MACOS_LIBTEST_ARCHIVE.size"
           printf 'macOS libtest archive: %.2f MiB (%s bytes)\n' "$(awk "BEGIN { print $bytes / 1048576 }")" "$bytes"
         env:
           MACOS_LIBTEST_ARCHIVE: ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-libtest-nextest.tar.zst
@@ -1146,6 +1151,7 @@ jobs:
           name: macos-libtest-archive
           path: |
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-libtest-nextest.tar.zst
+            ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-libtest-nextest.tar.zst.size
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-libtest-inventory.json
           compression-level: 0
           if-no-files-found: error
@@ -1282,6 +1288,7 @@ jobs:
       - name: Report macOS bin archive size
         run: |
           bytes=$(stat -f %z "$MACOS_BIN_ARCHIVE")
+          printf '%s\n' "$bytes" > "$MACOS_BIN_ARCHIVE.size"
           printf 'macOS bin archive: %.2f MiB (%s bytes)\n' "$(awk "BEGIN { print $bytes / 1048576 }")" "$bytes"
         env:
           MACOS_BIN_ARCHIVE: ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-bin-nextest.tar.zst
@@ -1292,6 +1299,7 @@ jobs:
           name: macos-bin-archive
           path: |
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-bin-nextest.tar.zst
+            ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-bin-nextest.tar.zst.size
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-bin-inventory.json
           compression-level: 0
           if-no-files-found: error
@@ -1910,6 +1918,7 @@ jobs:
           package-manager-cache: false
 
       - uses: ./.github/actions/windows-ci-defender
+      - uses: ./.github/actions/windows-ci-pagefile
 
       - uses: ./.github/actions/windows-unit-rust
 
@@ -1963,6 +1972,7 @@ jobs:
       - name: Report nextest archive size
         run: |
           $bytes = (Get-Item $env:WINDOWS_NEXTEST_ARCHIVE).Length
+          Set-Content -LiteralPath "${env:WINDOWS_NEXTEST_ARCHIVE}.size" -Value $bytes -Encoding ascii -NoNewline
           "Windows nextest archive: {0:N2} MiB ({1:N0} bytes)" -f ($bytes / 1MB), $bytes
         shell: pwsh
         env:
@@ -1976,6 +1986,7 @@ jobs:
           name: ${{ runner.arch == 'ARM64' && 'windows-arm64' || 'windows' }}-nextest-archive
           path: |
             ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.zst
+            ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.zst.size
             ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.json
           compression-level: 0
           if-no-files-found: error
@@ -2013,6 +2024,7 @@ jobs:
           node-version: "24"
           package-manager-cache: false
       - uses: ./.github/actions/windows-ci-defender
+      - uses: ./.github/actions/windows-ci-pagefile
       - uses: ./.github/actions/windows-unit-rust
       - name: Check CMake for wasm-grammars
         shell: bash
@@ -2073,6 +2085,7 @@ jobs:
           node-version: "24"
           package-manager-cache: false
       - uses: ./.github/actions/windows-ci-defender
+      - uses: ./.github/actions/windows-ci-pagefile
       - uses: ./.github/actions/windows-unit-rust
       - uses: ./.github/actions/setup-nextest
       - uses: ./.github/actions/download-artifact-retry
@@ -2133,6 +2146,7 @@ jobs:
           package-manager-cache: false
 
       - uses: ./.github/actions/windows-ci-defender
+      - uses: ./.github/actions/windows-ci-pagefile
 
       - uses: ./.github/actions/windows-unit-rust
 
@@ -2237,6 +2251,7 @@ jobs:
           package-manager-cache: false
 
       - uses: ./.github/actions/windows-ci-defender
+      - uses: ./.github/actions/windows-ci-pagefile
 
       - uses: ./.github/actions/windows-unit-rust
 
@@ -2311,6 +2326,7 @@ jobs:
         with:
           node-version: "24"
           package-manager-cache: false
+      - uses: ./.github/actions/windows-ci-pagefile
       - uses: ./.github/actions/integration-shard
         with:
           platform: windows
@@ -2342,6 +2358,7 @@ jobs:
         with:
           node-version: "24"
           package-manager-cache: false
+      - uses: ./.github/actions/windows-ci-pagefile
       - uses: ./.github/actions/integration-shard
         with:
           platform: windows
@@ -2373,6 +2390,7 @@ jobs:
         with:
           node-version: "24"
           package-manager-cache: false
+      - uses: ./.github/actions/windows-ci-pagefile
       - uses: ./.github/actions/integration-shard
         with:
           platform: windows
@@ -2417,6 +2435,7 @@ jobs:
           package-manager-cache: false
 
       - uses: ./.github/actions/windows-ci-defender
+      - uses: ./.github/actions/windows-ci-pagefile
 
       - uses: ./.github/actions/windows-unit-rust
 
@@ -2518,6 +2537,7 @@ jobs:
           package-manager-cache: false
 
       - uses: ./.github/actions/windows-ci-defender
+      - uses: ./.github/actions/windows-ci-pagefile
 
       - uses: ./.github/actions/windows-unit-rust
 

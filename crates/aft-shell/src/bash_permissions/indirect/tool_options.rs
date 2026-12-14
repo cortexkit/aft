@@ -3,8 +3,11 @@ use super::{
 };
 
 mod cargo;
+mod docker;
 mod runners;
 mod sed;
+
+pub(in crate::bash_permissions) use sed::written_files as sed_written_files;
 
 pub(super) enum Model {
     Opaque,
@@ -12,18 +15,20 @@ pub(super) enum Model {
     Options(Options),
     Runner(runners::Runner),
     Cargo,
+    Docker,
     Tar,
     Make,
     Sed,
     Sort,
+    Split,
 }
 
 impl Model {
     pub(super) fn for_name(name: &str) -> Option<Self> {
         Some(match name {
-            "doas" | "su" | "runuser" | "pkexec" | "unshare" | "nsenter" | "ionice" | "chrt"
-            | "taskset" | "prlimit" | "setpriv" | "systemd-run" | "caffeinate" | "arch"
-            | "sandbox-exec" | "strace" | "ltrace" | "valgrind" | "gdb" | "xvfb-run"
+            "doas" | "su" | "runuser" | "pkexec" | "unshare" | "nsenter" | "bwrap" | "ionice"
+            | "chrt" | "taskset" | "prlimit" | "setpriv" | "systemd-run" | "caffeinate"
+            | "arch" | "sandbox-exec" | "strace" | "ltrace" | "valgrind" | "gdb" | "xvfb-run"
             | "dbus-run-session" | "fakeroot" | "eatmydata" | "unbuffer" | "ssh-agent"
             | "script" | "expect" | "tmux" | "screen" | "at" | "entr" | "hyperfine"
             | "nix-shell" => Self::Opaque,
@@ -32,7 +37,7 @@ impl Model {
             "mise" => Self::Commands(&[&["ls"], &["version"]]),
             "kubectl" => Self::Commands(&[&["get"], &["version"]]),
             "nix" => Self::Commands(&[&["flake", "show"]]),
-            "docker" => Self::Commands(&[&["images"], &["ps"], &["compose", "ps"]]),
+            "docker" | "podman" => Self::Docker,
             "tar" | "gtar" | "bsdtar" => Self::Tar,
             "make" | "gmake" => Self::Make,
             "cargo" => Self::Cargo,
@@ -43,6 +48,7 @@ impl Model {
             "man" => Self::Options(MAN),
             "sed" | "gsed" => Self::Sed,
             "sort" | "gsort" => Self::Sort,
+            "split" | "gsplit" => Self::Split,
             _ => Self::Runner(runners::Runner::for_name(name)?),
         })
     }
@@ -54,10 +60,12 @@ impl Model {
             Self::Options(options) => options.check(args),
             Self::Runner(runner) => runner.check(args, result),
             Self::Cargo => cargo::check(args),
+            Self::Docker => docker::check(args, result),
             Self::Tar => check_tar(args),
             Self::Make => check_make(args, result),
             Self::Sed => sed::check(args),
             Self::Sort => check_sort(args, result),
+            Self::Split => check_split(args),
         }
     }
 }
@@ -81,10 +89,17 @@ fn check_commands(args: Words<'_>, commands: &[&[&str]]) -> Known<()> {
 }
 
 const TAR: Options = Options::new(
-    "cxtvpzjJOh",
-    "bCf",
+    "cruAxtvpzjJOh",
+    "bCfg",
     &[
         "create",
+        "append",
+        "update",
+        "catenate",
+        "concatenate",
+        "delete",
+        "seek",
+        "no-seek",
         "extract",
         "list",
         "verbose",
@@ -95,7 +110,15 @@ const TAR: Options = Options::new(
         "help",
         "version",
     ],
-    &["blocking-factor", "directory", "file", "exclude"],
+    &[
+        "blocking-factor",
+        "directory",
+        "file",
+        "exclude",
+        "index-file",
+        "listed-incremental",
+        "volno-file",
+    ],
 );
 
 fn check_tar(mut args: Words<'_>) -> Known<()> {
@@ -193,6 +216,15 @@ const RSYNC: Options = Options::new(
         "files-from",
         "bwlimit",
         "port",
+        "log-file",
+        "write-batch",
+        "only-write-batch",
+        "backup-dir",
+        "partial-dir",
+        "temp-dir",
+        "compare-dest",
+        "copy-dest",
+        "link-dest",
     ],
 );
 
@@ -321,6 +353,60 @@ fn check_sort(args: Words<'_>, result: &mut Delegation) -> Known<()> {
         result.literal_argv(std::slice::from_ref(&program), true)?;
     }
     Ok(())
+}
+
+/// `split --filter=COMMAND` (any abbreviation from `--f`, the value
+/// attached or in the next word) runs COMMAND with `$SHELL -c` for each
+/// piece, which the scan doesn't read. A word with an expansion may expand
+/// to that option, since GNU split reads options after operands too.
+fn check_split(args: Words<'_>) -> Known<()> {
+    const OPTION: &str = "--filter";
+    let names_option = |name: &str| name.starts_with("--f") && OPTION.starts_with(name);
+    let mut index = 0;
+    while let Some(arg) = args.get(index) {
+        index += 1;
+        let Some(text) = arg.as_deref() else {
+            let prefix = arg.scalar_prefix().ok_or(())?;
+            let name = prefix.split_once('=').map_or(prefix, |(name, _)| name);
+            if OPTION.starts_with(name) || names_option(name) {
+                return Err(());
+            }
+            continue;
+        };
+        if text == "--" {
+            break;
+        }
+        if names_option(text.split_once('=').map_or(text, |(name, _)| name)) {
+            return Err(());
+        }
+        if split_takes_next(text) {
+            index += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Whether the option word `option` takes the next word as its value.
+fn split_takes_next(option: &str) -> bool {
+    if let Some(long) = option.strip_prefix("--") {
+        return !long.contains('=')
+            && !long.is_empty()
+            && [
+                "lines",
+                "bytes",
+                "line-bytes",
+                "number",
+                "suffix-length",
+                "additional-suffix",
+                "separator",
+            ]
+            .iter()
+            .any(|name| name.starts_with(long));
+    }
+    option.strip_prefix('-').is_some_and(|flags| {
+        let mut flags = flags.chars();
+        flags.find(|flag| "abClnt".contains(*flag)).is_some() && flags.as_str().is_empty()
+    })
 }
 
 fn sort_takes_next(option: &str) -> bool {

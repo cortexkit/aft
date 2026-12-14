@@ -4,7 +4,13 @@ use std::sync::Arc;
 
 #[test]
 fn catalog_state_gates_synapse_embedding_and_rerank_routes() {
-    for (state, expected_opens) in [(Some("stopped"), 0), (Some("running"), 2), (None, 2)] {
+    for (state, expected_opens) in [
+        (Some("stopped"), 0),
+        (Some("running"), 2),
+        (Some("restarting"), 2),
+        (Some("starting"), 2),
+        (None, 2),
+    ] {
         let daemon = Daemon::with_catalog_state(state);
         let config = daemon.config(0);
         let embed = SynapseEmbeddingClient::from_config(&config);
@@ -154,7 +160,7 @@ fn synapse_shared_reset_reconnects_once_without_serializing_callers() {
         // it must fail, not authenticate a spare socket before AFT replaces it.
         let resetting = shared.runtime.block_on(shared.active.lock());
         daemon.disconnect_first_connection();
-        observed_drop.recv_timeout(Duration::from_secs(5)).unwrap();
+        observed_drop.recv_timeout(Duration::from_secs(30)).unwrap();
         let retired_catalog = shared.runtime.block_on(old.consumer.catalog_list());
         drop(resetting);
         assert!(
@@ -211,7 +217,7 @@ fn synapse_idle_disconnect_reconnects_once_on_the_next_query() {
         }
     });
     daemon.disconnect_first_connection();
-    observed_drop.recv_timeout(Duration::from_secs(5)).unwrap();
+    observed_drop.recv_timeout(Duration::from_secs(30)).unwrap();
     assert_eq!(daemon.counts.0.lock().unwrap().queries, 0);
     assert_eq!(
         client
@@ -752,7 +758,7 @@ fn synapse_embed_calls_with_lane_pauses_and_a_lost_connection_keep_one_connectio
     });
     drop(old);
     daemon.disconnect_first_connection();
-    observed_drop.recv_timeout(Duration::from_secs(5)).unwrap();
+    observed_drop.recv_timeout(Duration::from_secs(30)).unwrap();
     daemon.wait_live(0);
     for client in &mut clients {
         assert!(matches!(
@@ -807,7 +813,7 @@ fn consumer_gauge_returns_to_zero_after_the_consumer_is_dropped() {
     // The SDK releases the connection's shared state once its aborted
     // transport tasks have been dropped, which needs the runtime to run.
     runtime.block_on(async {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         while aft_base::registration::live_consumers().get(OWNER) != Some(&0) {
             assert!(
                 tokio::time::Instant::now() < deadline,

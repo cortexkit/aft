@@ -1,4 +1,5 @@
 //! Display wakes share the process-lived bus connection, never the reply path.
+use aft_base::protocol::catalog_presence::{advertises, CatalogPresence};
 use cortexkit_bus_client::BusClient;
 use cortexkit_role_tool_display::{
     DisplayRecordReady, DISPLAY_RECORD_READY_EVENT, DISPLAY_RECORD_READY_VERSION,
@@ -8,6 +9,7 @@ use std::sync::{
     Arc, LazyLock,
 };
 use std::time::Duration;
+use tokio::sync::Notify;
 
 use super::{DisplayPublish, Hooks};
 
@@ -15,14 +17,7 @@ use super::{DisplayPublish, Hooks};
 pub fn display_claimants(modules: &[subc_client_rs::CatalogEntry]) -> impl Iterator<Item = &str> {
     modules
         .iter()
-        .filter(|module| {
-            module.is_running()
-                && module.capabilities.as_ref().is_some_and(|capabilities| {
-                    capabilities.provides.iter().any(|capability| {
-                        capability == cortexkit_role_tool_display::TOOL_DISPLAY_CAPABILITY
-                    })
-                })
-        })
+        .filter(|module| advertises(module, cortexkit_role_tool_display::TOOL_DISPLAY_CAPABILITY))
         .map(|module| module.module_id.as_str())
 }
 
@@ -37,31 +32,71 @@ pub fn declared_display(modules: &[subc_client_rs::CatalogEntry]) -> Option<Stri
 #[derive(Default)]
 struct ReaderCache {
     epoch: u64,
+    refreshing: bool,
+    presence: CatalogPresence,
     module: Option<Option<String>>,
     notice_capable: bool,
 }
 
+#[doc(hidden)]
+pub struct DisplayReader {
+    pub module_id: String,
+    pub notice_capable: bool,
+}
+
 impl ReaderCache {
-    fn invalidate(&mut self) {
+    fn refresh(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
+        self.refreshing = true;
+    }
+
+    fn invalidate(&mut self) {
+        self.refresh();
+        self.presence = CatalogPresence::default();
         self.module = None;
         self.notice_capable = false;
     }
 
-    fn update(&mut self, epoch: u64, modules: &[subc_client_rs::CatalogEntry]) {
+    fn update(&mut self, epoch: u64, modules: &mut [subc_client_rs::CatalogEntry]) {
         if self.epoch == epoch {
+            self.presence.update(modules);
             self.module = Some(declared_display(modules));
             self.notice_capable = modules.iter().any(|entry| {
-                entry.is_running()
-                    && self.module.as_ref().and_then(Option::as_deref)
-                        == Some(entry.module_id.as_str())
-                    && entry.capabilities.as_ref().is_some_and(|caps| {
-                        caps.provides.iter().any(|capability| {
-                            capability
-                                == cortexkit_role_tool_display::NOTICE_RECORD_DISPLAY_CAPABILITY
-                        })
-                    })
+                self.module.as_ref().and_then(Option::as_deref) == Some(entry.module_id.as_str())
+                    && advertises(
+                        entry,
+                        cortexkit_role_tool_display::NOTICE_RECORD_DISPLAY_CAPABILITY,
+                    )
             });
+            self.refreshing = false;
+        }
+    }
+
+    fn confirmed_reader(&self) -> Result<&Option<String>, subc_protocol::ErrorBody> {
+        if self.refreshing {
+            return Err(cortexkit_role_tool_display::not_ready());
+        }
+        self.module
+            .as_ref()
+            .ok_or_else(cortexkit_role_tool_display::not_ready)
+    }
+
+    fn for_read(
+        &mut self,
+        refresh: &Notify,
+    ) -> Result<Option<DisplayReader>, subc_protocol::ErrorBody> {
+        match self.confirmed_reader()? {
+            None => {
+                // A new display instance can read before its catalog update arrives.
+                // Invalidate once so concurrent reads share the same refresh.
+                self.refresh();
+                refresh.notify_one();
+                Ok(None)
+            }
+            Some(module_id) => Ok(Some(DisplayReader {
+                module_id: module_id.clone(),
+                notice_capable: self.notice_capable,
+            })),
         }
     }
 }
@@ -76,6 +111,7 @@ pub(super) fn notice_reader() -> Result<Option<String>, subc_protocol::ErrorBody
 }
 
 static READER: LazyLock<parking_lot::Mutex<ReaderCache>> = LazyLock::new(Default::default);
+static REFRESH_READER: Notify = Notify::const_new();
 
 pub(super) fn invalidate_reader() {
     READER.lock().invalidate();
@@ -86,11 +122,18 @@ pub(super) fn reader() -> Result<Option<String>, subc_protocol::ErrorBody> {
     if let Some(reader) = TEST_READER.with(|reader| reader.borrow().clone()) {
         return Ok(reader);
     }
-    READER
-        .lock()
-        .module
-        .clone()
-        .ok_or_else(cortexkit_role_tool_display::not_ready)
+    READER.lock().confirmed_reader().cloned()
+}
+
+pub(super) fn reader_for_read() -> Result<Option<DisplayReader>, subc_protocol::ErrorBody> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(reader) = TEST_READER.with(|reader| reader.borrow().clone()) {
+        return Ok(reader.map(|module_id| DisplayReader {
+            module_id,
+            notice_capable: false,
+        }));
+    }
+    READER.lock().for_read(&REFRESH_READER)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -126,7 +169,7 @@ pub(super) async fn watch_reader(
                 {
                     loop {
                         let epoch = READER.lock().epoch;
-                        let Ok(Ok(catalog)) =
+                        let Ok(Ok(mut catalog)) =
                             tokio::time::timeout(super::IO_TIMEOUT, consumer.catalog_list()).await
                         else {
                             break;
@@ -134,7 +177,7 @@ pub(super) async fn watch_reader(
                         if !connected.load(Ordering::Relaxed) {
                             break;
                         }
-                        READER.lock().update(epoch, &catalog.modules);
+                        READER.lock().update(epoch, &mut catalog.modules);
                         delay = Duration::from_secs(1);
                         let changed = loop {
                             tokio::select! {
@@ -143,13 +186,16 @@ pub(super) async fn watch_reader(
                                     Ok(Some(_)) => break true,
                                     _ => break false,
                                 },
+                                _ = REFRESH_READER.notified() => break true,
                                 _ = tokio::time::sleep(Duration::from_secs(5 * 60)) => break true,
                             }
                         };
-                        invalidate_reader();
                         if !changed {
                             break;
                         }
+                        // Keep discovery through a drain, but do not admit a
+                        // display caller while a newer catalog is unread.
+                        READER.lock().refresh();
                     }
                 }
             }
@@ -257,6 +303,7 @@ fn completed(hooks: &Hooks, id: &str, result: Result<(), &'static str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
 
     #[test]
     fn catalog_state_gates_display_reader_and_notice_capability() {
@@ -275,20 +322,53 @@ mod tests {
             serde_json::from_value(module).unwrap()
         };
         let mut cache = ReaderCache::default();
-        let stopped = entry(Some("stopped"), true);
-        cache.update(0, std::slice::from_ref(&stopped));
+        let mut stopped = entry(Some("stopped"), true);
+        cache.update(0, std::slice::from_mut(&mut stopped));
         assert_eq!(cache.module, Some(None));
         assert!(!cache.notice_capable);
         for state in [Some("running"), None] {
-            cache.update(0, &[entry(state, false), stopped.clone()]);
+            cache.update(0, &mut [entry(state, false), stopped.clone()]);
             assert_eq!(cache.module, Some(Some("display".into())));
             assert!(
                 !cache.notice_capable,
                 "a stopped entry cannot supply the notice capability"
             );
-            cache.update(0, &[entry(state, true)]);
+            cache.update(0, &mut [entry(state, true)]);
             assert!(cache.notice_capable);
         }
+        let refresh = Notify::new();
+        for state in [
+            Some("restarting"),
+            Some("starting"),
+            Some("running"),
+            Some("restarting"),
+        ] {
+            cache.refresh();
+            assert!(cache.confirmed_reader().is_err());
+            assert!(cache.for_read(&refresh).is_err());
+            assert!(cache.notice_capable, "refetch must not drop discovery");
+            // A drain without the notice declaration still keeps the running one.
+            cache.update(cache.epoch, &mut [entry(state, state == Some("running"))]);
+            let reader = cache.for_read(&refresh).unwrap().unwrap();
+            assert_eq!(reader.module_id, "display");
+            assert!(reader.notice_capable);
+            assert_eq!(refresh.notified().now_or_never(), None);
+        }
+        cache.update(cache.epoch, &mut [stopped]);
+        assert_eq!(cache.module, Some(None));
+        assert!(!cache.notice_capable);
+        cache.update(cache.epoch, &mut [entry(Some("restarting"), false)]);
+        assert!(
+            !cache.notice_capable,
+            "stopped cleared the last running entry"
+        );
+        cache.update(cache.epoch, &mut [entry(Some("running"), true)]);
+        cache.invalidate();
+        cache.update(cache.epoch, &mut [entry(Some("restarting"), false)]);
+        assert!(
+            !cache.notice_capable,
+            "disconnect cleared the last running entry"
+        );
     }
 
     #[test]
@@ -300,21 +380,36 @@ mod tests {
         })).unwrap()
         };
         let mut cache = ReaderCache::default();
-        cache.update(0, &[module("arbitrary-display")]);
+        cache.update(0, &mut [module("arbitrary-display")]);
         for _ in 0..100 {
             assert_eq!(cache.module, Some(Some("arbitrary-display".into())));
         }
         cache.invalidate();
         assert!(cache.module.is_none());
-        cache.update(0, &[module("stale")]);
+        cache.update(0, &mut [module("stale")]);
         assert!(
             cache.module.is_none(),
             "disconnected or superseded snapshots cannot restore authority"
         );
-        cache.update(cache.epoch, &[module("one"), module("two")]);
+        cache.update(cache.epoch, &mut [module("one"), module("two")]);
         assert_eq!(cache.module, Some(None));
-        cache.update(cache.epoch, &[]);
+        cache.update(cache.epoch, &mut []);
         assert_eq!(cache.module, Some(None));
+    }
+
+    #[test]
+    fn display_read_requests_one_refresh_for_a_listed_catalog_without_a_reader() {
+        let refresh = Notify::new();
+        let mut cache = ReaderCache::default();
+        cache.update(0, &mut []);
+        assert!(cache.for_read(&refresh).unwrap().is_none());
+        assert_eq!(refresh.notified().now_or_never(), Some(()));
+
+        assert!(matches!(
+            cache.for_read(&refresh),
+            Err(error) if error == cortexkit_role_tool_display::not_ready()
+        ));
+        assert_eq!(refresh.notified().now_or_never(), None);
     }
 
     #[test]
@@ -332,21 +427,25 @@ mod tests {
         let mut cache = ReaderCache::default();
         cache.update(
             0,
-            &[
+            &mut [
                 module("display", &[TOOL_DISPLAY_CAPABILITY]),
                 module("other", &[NOTICE_RECORD_DISPLAY_CAPABILITY]),
             ],
         );
         assert_eq!(cache.module, Some(Some("display".into())));
-        assert!(!cache.notice_capable);
+        let refresh = Notify::new();
+        let reader = cache.for_read(&refresh).unwrap().unwrap();
+        assert_eq!(reader.module_id, "display");
+        assert!(!reader.notice_capable);
+        assert_eq!(refresh.notified().now_or_never(), None);
         cache.update(
             0,
-            &[module(
+            &mut [module(
                 "display",
                 &[TOOL_DISPLAY_CAPABILITY, NOTICE_RECORD_DISPLAY_CAPABILITY],
             )],
         );
-        assert!(cache.notice_capable);
+        assert!(cache.for_read(&refresh).unwrap().unwrap().notice_capable);
         cache.invalidate();
         assert!(!cache.notice_capable);
     }

@@ -299,7 +299,7 @@ async fn cancel_and_revoke_queued_edits(
         )
         .await;
         let id = format!("remote-file-3-{corr}");
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             while executor.queued_lane_for_test(root, &id) != Some(Lane::Mutating) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }

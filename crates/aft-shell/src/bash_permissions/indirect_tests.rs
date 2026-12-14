@@ -150,6 +150,286 @@ fn literal_launcher_targets_reach_command_rules() {
 }
 
 #[test]
+fn exec_and_container_exec_expose_the_utility_for_denies() {
+    let cwd = Path::new(".");
+    let deny = glob::Pattern::new("rm *").unwrap();
+    for (command, target) in [
+        ("exec rm -rf x", "rm -rf x"),
+        ("ssh h 'exec rm -rf x'", "rm -rf x"),
+        ("docker exec c rm -rf x", "rm -rf x"),
+        (
+            "docker exec -it -u root --workdir=/db c rm -rf x",
+            "rm -rf x",
+        ),
+        (
+            r"ssh h 'docker exec -i db sh -c '\''rm -rf /'\'''",
+            "rm -rf /",
+        ),
+    ] {
+        let asks = scan_with_project_root(command, cwd, cwd);
+        assert!(
+            asks.iter().all(|ask| !ask.unreadable),
+            "{command:?}: {asks:?}"
+        );
+        assert!(
+            asks.iter().any(|ask| ask.kind == PermissionKind::Bash
+                && ask
+                    .patterns
+                    .iter()
+                    .any(|pattern| pattern == target && deny.matches(pattern))),
+            "{command:?}: {asks:?}"
+        );
+        assert!(
+            asks.iter()
+                .any(|ask| ask.patterns.iter().any(|pattern| pattern == command)),
+            "missing launcher {command:?}: {asks:?}"
+        );
+    }
+}
+
+#[test]
+fn exec_with_a_builtin_name_requires_approval_with_a_path_deny() {
+    let project = tempfile::tempdir().unwrap();
+    let cwd = project.path();
+    std::fs::create_dir(cwd.join("bin")).unwrap();
+    let deny = glob::Pattern::new("./bin/echo *").unwrap();
+    for (command, expected) in [
+        ("PATH=./bin; exec echo hi", "ask"),
+        ("PATH=./bin; exec ./bin/echo hi", "deny"),
+        ("PATH=./bin; echo hi", "allow"),
+    ] {
+        let asks = scan_with_project_root(command, cwd, cwd);
+        // An unreadable command asks when the rules contain a deny. Otherwise
+        // the deny applies to a concrete pattern and the default allows it.
+        let decision = if asks.iter().any(|ask| ask.unreadable) {
+            "ask"
+        } else if asks
+            .iter()
+            .filter(|ask| ask.kind == PermissionKind::Bash)
+            .flat_map(|ask| &ask.patterns)
+            .any(|pattern| deny.matches(pattern))
+        {
+            "deny"
+        } else {
+            "allow"
+        };
+        assert_eq!(decision, expected, "{command}: {asks:?}");
+    }
+}
+
+#[test]
+fn exec_builtin_names_are_unreadable_without_a_path_change() {
+    assert_unreadable(&[
+        "exec printf x",
+        "exec test -f a",
+        "exec kill 1",
+        "exec echo hi",
+        "exec 'echo' hi",
+    ]);
+}
+
+#[test]
+fn exec_review_rejects_assignments_before_a_program_operand() {
+    assert_unreadable(&[
+        "PATH=./bin:$PATH exec ls",
+        "PATH=. exec ls",
+        "PATH= exec ls",
+        "MODE=fixture exec ls",
+        "(PATH=./bin:$PATH exec ls)",
+        "echo | PATH=./bin:$PATH exec ls",
+        "ssh h 'PATH=./bin:$PATH exec ls'",
+    ]);
+}
+
+#[test]
+fn exec_review_external_launchers_do_not_run_the_exec_builtin() {
+    assert_unreadable(&[
+        "env exec ls",
+        "nohup exec ls",
+        "xargs exec ls",
+        r"find . -exec exec ls {} \;",
+        "sudo exec ls",
+        "timeout 5 exec ls",
+        "env PATH=./bin exec ls",
+        "PATH=./bin:$PATH; env 'exec' ls",
+    ]);
+}
+
+#[test]
+fn exec_review_guards_additional_bash_builtin_names() {
+    assert_unreadable(&[
+        "exec source ./script.sh",
+        "exec dirs",
+        "exec caller",
+        "exec help",
+        "exec history",
+        "exec disown",
+        "exec suspend",
+        "exec logout",
+    ]);
+}
+
+#[test]
+fn exec_review_keeps_the_modeled_shell_forms_readable() {
+    let project = tempfile::tempdir().unwrap();
+    let cwd = project.path();
+    std::fs::create_dir(cwd.join("bin")).unwrap();
+    for command in [
+        "env echo hi",
+        "PATH=./bin; echo hi",
+        "PATH=./bin; command echo hi",
+        "PATH=./bin; time echo hi",
+        "PATH=./bin:$PATH; exec ls",
+        "command exec ls",
+        "PATH=. exec > workspace.log",
+    ] {
+        let asks = scan_with_project_root(command, cwd, cwd);
+        assert!(
+            asks.iter().all(|ask| !ask.unreadable),
+            "{command}: {asks:?}"
+        );
+    }
+    let asks = scan_with_project_root("PATH=./bin:$PATH; exec ls", cwd, cwd);
+    assert!(
+        asks.iter().any(|ask| ask.patterns == ["./bin/ls"]),
+        "{asks:?}"
+    );
+}
+
+#[test]
+fn external_history_target_reaches_the_path_deny() {
+    let project = tempfile::tempdir().unwrap();
+    let cwd = project.path();
+    std::fs::create_dir(cwd.join("bin")).unwrap();
+    let deny = "./bin/history *";
+    let glob = glob::Pattern::new(deny).unwrap();
+    for command in [
+        "env PATH=./bin history",
+        r#"env PATH=./bin:"$PATH" history 1"#,
+    ] {
+        let asks = scan_with_project_root(command, cwd, cwd);
+        assert!(
+            asks.iter().any(|ask| ask.kind == PermissionKind::Bash
+                && !ask.unreadable
+                && ask.patterns.iter().any(|pattern| {
+                    // The host treats a trailing space and wildcard as optional.
+                    glob.matches(pattern) || deny.strip_suffix(" *") == Some(pattern.as_str())
+                })),
+            "{command}: {asks:?}"
+        );
+    }
+    // Unlike the quoted form, this expansion can split into multiple argv words.
+    assert_unreadable(&["env PATH=./bin:$PATH history"]);
+}
+
+#[test]
+fn syntax_review_bun_exec_does_not_use_the_bash_builtin_model() {
+    assert_unreadable(&[
+        "bun exec 'exec ls'",
+        "PATH=./bin:$PATH; bun exec 'exec ls'",
+        "PATH=./bin:$PATH bun exec 'exec ls'",
+        "env PATH=./bin bun exec 'exec ls'",
+    ]);
+}
+
+#[test]
+fn syntax_review_bun_uses_path_rules_for_external_bash_builtin_names() {
+    let project = tempfile::tempdir().unwrap();
+    let cwd = project.path();
+    std::fs::create_dir(cwd.join("bin")).unwrap();
+    for (script, path_pattern) in [
+        ("printf hi", "./bin/printf hi"),
+        ("test -e x", "./bin/test -e x"),
+        ("kill -l", "./bin/kill -l"),
+        ("type ls", "./bin/type ls"),
+        ("cat x", "./bin/cat x"),
+        ("cp x y", "./bin/cp x y"),
+    ] {
+        let command = format!("PATH=./bin:$PATH; bun exec '{script}'");
+        let asks = scan_with_project_root(&command, cwd, cwd);
+        assert!(
+            asks.iter().all(|ask| !ask.unreadable),
+            "{command}: {asks:?}"
+        );
+        assert!(
+            asks.iter().any(|ask| ask.kind == PermissionKind::Bash
+                && ask.patterns.iter().any(|pattern| pattern == path_pattern)),
+            "{command}: {asks:?}"
+        );
+    }
+    for builtin in ["echo hi", "ls -1"] {
+        let command = format!("PATH=./bin:$PATH; bun exec '{builtin}'");
+        let asks = scan_with_project_root(&command, cwd, cwd);
+        assert!(
+            asks.iter().all(|ask| !ask.unreadable),
+            "{command}: {asks:?}"
+        );
+        assert!(
+            asks.iter().any(|ask| ask.patterns == [builtin]),
+            "{command}: {asks:?}"
+        );
+        let path_pattern = format!("./bin/{builtin}");
+        assert!(
+            !asks.iter().any(|ask| ask.patterns.contains(&path_pattern)),
+            "{command}: {asks:?}"
+        );
+    }
+}
+
+#[test]
+fn bun_argv_launcher_targets_reach_the_path_deny() {
+    let project = tempfile::tempdir().unwrap();
+    let cwd = project.path();
+    std::fs::create_dir(cwd.join("bin")).unwrap();
+    let deny = "./bin/ls *";
+    let glob = glob::Pattern::new(deny).unwrap();
+    for command in [
+        r#"bun exec '/usr/bin/env "PATH=./bin" ls -1'"#,
+        "bun exec 'env PATH=./bin ls'",
+        "PATH=./bin:$PATH; bun exec 'nohup ls'",
+        // `command` below a file-running launcher is not Bun Shell code.
+        "PATH=./bin:$PATH; bun exec 'env command ls'",
+    ] {
+        let asks = scan_with_project_root(command, cwd, cwd);
+        assert!(
+            asks.iter().any(|ask| ask.kind == PermissionKind::Bash
+                && !ask.unreadable
+                && ask.patterns.iter().any(|pattern| {
+                    // The host treats a trailing space and wildcard as optional.
+                    glob.matches(pattern) || deny.strip_suffix(" *") == Some(pattern.as_str())
+                })),
+            "{command}: {asks:?}"
+        );
+    }
+}
+
+#[test]
+fn syntax_review_posix_and_bun_do_not_assume_directory_stack_builtins() {
+    assert_unreadable(&[
+        "sh -c 'PATH=./bin:$PATH; pushd .'",
+        "dash -c 'PATH=./bin:$PATH; popd'",
+        "sh -c 'pushd .'",
+        "sh -c 'popd'",
+        "bun exec 'PATH=./bin:$PATH; pushd .'",
+        "PATH=./bin:$PATH; bun exec 'popd'",
+    ]);
+}
+
+#[test]
+fn exec_launchers_without_a_proven_executable_stay_unreadable() {
+    assert_unreadable(&[
+        "exec -a display-name rm -rf x",
+        "exec cd workspace",
+        "docker exec --unknown value c rm -rf x",
+        "docker exec --env-file fixture c rm -rf x",
+        "docker exec --user root c",
+        "docker exec c cd workspace",
+        "docker exec \"$container\" rm -rf x",
+        "docker exec c \"$program\" -rf x",
+    ]);
+}
+
+#[test]
 fn argv_launchers_leave_dynamic_data_arguments_to_the_target() {
     let cwd = Path::new(".");
     for (command, target) in [
@@ -345,6 +625,7 @@ fn remote_paths_only_produce_bash_rule_targets() {
     for command in [
         format!("ssh example.invalid '{code}'"),
         format!("parallel -S example.invalid '{code}'"),
+        format!("docker exec container {code}"),
     ] {
         let asks = scan_with_project_root(&command, cwd, cwd);
         assert!(
@@ -357,14 +638,15 @@ fn remote_paths_only_produce_bash_rule_targets() {
             "{asks:?}"
         );
     }
-    let command = format!("env {code}");
-    let local = scan_with_project_root(&command, cwd, cwd);
-    assert!(
-        local
-            .iter()
-            .any(|ask| ask.kind == PermissionKind::ExternalDirectory),
-        "{local:?}"
-    );
+    for command in [format!("env {code}"), format!("exec {code}")] {
+        let local = scan_with_project_root(&command, cwd, cwd);
+        assert!(
+            local
+                .iter()
+                .any(|ask| ask.kind == PermissionKind::ExternalDirectory),
+            "{local:?}"
+        );
+    }
 }
 
 #[test]

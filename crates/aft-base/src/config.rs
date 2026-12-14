@@ -704,6 +704,16 @@ impl Default for SandboxRoles {
     }
 }
 
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxEscape {
+    Allow,
+    #[default]
+    Ask,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct SandboxConfig {
@@ -714,6 +724,23 @@ pub struct SandboxConfig {
     pub write_allow: Vec<PathBuf>,
     /// Extra paths that native backends should deny reading.
     pub read_deny: Vec<PathBuf>,
+    pub escape: SandboxEscape,
+}
+
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CardCheck {
+    #[default]
+    Tap,
+    TapAndCheck,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApprovalsConfig {
+    pub card_check: CardCheck,
 }
 
 impl SandboxConfig {
@@ -750,11 +777,23 @@ pub enum BashChangedFiles {
     Diff,
 }
 
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectFilters {
+    Always,
+    #[default]
+    TrustedOnly,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BashConfig {
     /// Optional watcher-based reporting after shell commands. Disabled by default.
     pub changed_files: BashChangedFiles,
+    /// Which projects may supply output filters when compression is enabled.
+    pub project_filters: ProjectFilters,
     /// Runtime gate for every bash-execution operation, including the
     /// background companions. When false those operations report
     /// `bash_disabled`; registration is decided by `disabled_tools` alone.
@@ -892,6 +931,7 @@ impl Default for BashConfig {
     fn default() -> Self {
         Self {
             changed_files: BashChangedFiles::Off,
+            project_filters: ProjectFilters::default(),
             enabled: true,
             host_fallback: false,
             detach_on_user_message: default_bash_detach_on_user_message(),
@@ -996,6 +1036,34 @@ impl UserFormatting {
     }
 }
 
+/// Ordered from least to most restrictive for live configuration reloads.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum OutsideProject {
+    Allow,
+    #[default]
+    Ask,
+    Refuse,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileAccessConfig {
+    pub outside_project: OutsideProject,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -1070,9 +1138,7 @@ pub struct Config {
     /// Per-language type checker overrides. Keys: "typescript", "python", "rust", "go".
     /// Values: "tsc", "tsgo", "biome", "pyright", "ruff", "cargo", "go", "staticcheck", "none".
     pub checker: HashMap<String, String>,
-    /// Whether to restrict file operations to within `project_root` (default: false).
-    /// When true, write-capable commands reject paths outside the project root.
-    pub restrict_to_project_root: bool,
+    pub file_access: FileAccessConfig,
     /// Background index switches (all default on).
     pub indexes: IndexesConfig,
     /// User-tier standing roots. Empty by default, so normal session indexing is unchanged.
@@ -1111,6 +1177,7 @@ pub struct Config {
     pub bash_permissions: bool,
     /// Native sandbox policy for first-party bash and PTY processes.
     pub sandbox: SandboxConfig,
+    pub approvals: ApprovalsConfig,
     /// Remote runs requested per bash call with `runon`. Off by default.
     pub remote_exec: RemoteExecConfig,
     /// Maximum file size to fully index in bytes (default: 1MB).
@@ -1219,9 +1286,7 @@ impl Default for Config {
             validate_on_edit: None,
             formatter: HashMap::new(),
             checker: HashMap::new(),
-            // Default to false to match OpenCode's existing permission-based model.
-            // The plugin opts into root restriction explicitly when desired.
-            restrict_to_project_root: false,
+            file_access: FileAccessConfig::default(),
             indexes: IndexesConfig::default(),
             index: IndexConfig::default(),
             aft_search_registered: true,
@@ -1236,6 +1301,7 @@ impl Default for Config {
             shell: ShellConfig::default(),
             bash_permissions: false,
             sandbox: SandboxConfig::default(),
+            approvals: ApprovalsConfig::default(),
             remote_exec: RemoteExecConfig::default(),
             search_index_max_file_size: 1_048_576,
             semantic: SemanticBackendConfig::default(),

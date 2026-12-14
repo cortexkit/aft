@@ -1,18 +1,27 @@
 import { hostWildcardMatches } from "@cortexkit/aft-bridge";
 import type { PluginContext } from "../types.js";
 
-/**
- * Check one ruleset at a time: OpenCode's recorded responses do not establish
- * which ruleset wins when agent and session rules conflict.
- */
-export function hasBashRestrictions(rows: unknown, version: 1 | 2): boolean | undefined {
+export type HostRuleEffect = "allow" | "deny" | "ask";
+
+export interface HostPermissionRule {
+  action: string;
+  resource: string;
+  effect: HostRuleEffect;
+}
+
+export interface HostPermissionRuleSets {
+  agent: HostPermissionRule[];
+  session: HostPermissionRule[];
+}
+
+/** An unrecognized row is not evidence that the policy is allow-only. */
+export function readHostPermissionRules(
+  rows: unknown,
+  version: 1 | 2,
+): HostPermissionRule[] | undefined {
   if (!Array.isArray(rows)) return undefined;
-  const [nativeName, legacyName] = version === 1 ? ["bash", "shell"] : ["shell", "bash"];
-  const allowed = new Set<string>();
-  let restricted = false;
-  for (let i = rows.length - 1; i >= 0; i--) {
-    const row: unknown = rows[i];
-    // Keep validating after finding a restriction: an unknown row makes the ruleset unreliable.
+  const rules: HostPermissionRule[] = [];
+  for (const row of rows) {
     if (typeof row !== "object" || row === null) return undefined;
     const rule = row as Record<string, unknown>;
     const action = version === 2 ? rule.action : rule.permission;
@@ -25,6 +34,26 @@ export function hasBashRestrictions(rows: unknown, version: 1 | 2): boolean | un
     ) {
       return undefined;
     }
+    rules.push({ action, resource, effect });
+  }
+  return rules;
+}
+
+export function hasBashRestrictions(rows: unknown, version: 1 | 2): boolean | undefined {
+  const rules = readHostPermissionRules(rows, version);
+  return rules && rulesRestrictBash(rules, version);
+}
+
+/** Whether either ruleset restricts bash. An allow only shadows rules in its own set. */
+export function hostRuleSetsRestrictBash(rules: HostPermissionRuleSets, version: 1 | 2): boolean {
+  return rulesRestrictBash(rules.agent, version) || rulesRestrictBash(rules.session, version);
+}
+
+function rulesRestrictBash(rules: HostPermissionRule[], version: 1 | 2): boolean {
+  const [nativeName, legacyName] = version === 1 ? ["bash", "shell"] : ["shell", "bash"];
+  const allowed = new Set<string>();
+  for (let i = rules.length - 1; i >= 0; i--) {
+    const { action, resource, effect } = rules[i];
     const matchesNative = hostWildcardMatches(nativeName, action);
     const matchesLegacy = hostWildcardMatches(legacyName, action);
     if (effect === "allow") {
@@ -38,16 +67,40 @@ export function hasBashRestrictions(rows: unknown, version: 1 | 2): boolean | un
       // A wildcard deny belongs to the native action. An explicit legacy
       // restriction still counts, but only an allow for that name clears it.
       const name = matchesNative ? nativeName : matchesLegacy ? legacyName : undefined;
-      if (name !== undefined && !allowed.has(name)) restricted = true;
+      if (name !== undefined && !allowed.has(name)) return true;
     }
   }
-  return restricted;
+  return false;
 }
 
-export async function v1BashRestrictions(
+/** Last match wins. Return null if no rule matched, undefined if rules were unavailable. */
+export function hostRuleEffect(
+  rules: HostPermissionRule[] | undefined,
+  action: string,
+  resource: string,
+): HostRuleEffect | null | undefined {
+  if (!rules) return undefined;
+  for (let i = rules.length - 1; i >= 0; i--) {
+    const rule = rules[i];
+    if (hostWildcardMatches(action, rule.action) && hostWildcardMatches(resource, rule.resource)) {
+      return rule.effect;
+    }
+  }
+  return null;
+}
+
+export async function v1HostPermissionRules(
   client: PluginContext["client"],
   context: { sessionID?: string; agent?: string; directory?: string },
-): Promise<boolean | undefined> {
+): Promise<HostPermissionRule[] | undefined> {
+  const rules = await v1HostPermissionRuleSets(client, context);
+  return rules && [...rules.agent, ...rules.session];
+}
+
+async function v1HostPermissionRuleSets(
+  client: PluginContext["client"],
+  context: { sessionID?: string; agent?: string; directory?: string },
+): Promise<HostPermissionRuleSets | undefined> {
   if (!context.sessionID || !client?.session?.get || !client.app?.agents) return undefined;
   const signal = AbortSignal.timeout(1_000);
   try {
@@ -68,15 +121,21 @@ export async function v1BashRestrictions(
     const { data } = await client.app.agents({ query: { directory: session.directory }, signal });
     const agent = Array.isArray(data) ? data.find((row) => row?.name === agentName) : undefined;
     if (!agent) return undefined;
-    const fromAgent = hasBashRestrictions(agent.permission, 1);
-    const fromSession = hasBashRestrictions(
+    const fromAgent = readHostPermissionRules(agent.permission, 1);
+    const fromSession = readHostPermissionRules(
       session.permission === undefined ? [] : session.permission,
       1,
     );
-    return fromAgent === undefined || fromSession === undefined
-      ? undefined
-      : fromAgent || fromSession;
+    return fromAgent && fromSession ? { agent: fromAgent, session: fromSession } : undefined;
   } catch {
     return undefined;
   }
+}
+
+export async function v1BashRestrictions(
+  client: PluginContext["client"],
+  context: { sessionID?: string; agent?: string; directory?: string },
+): Promise<boolean | undefined> {
+  const rules = await v1HostPermissionRuleSets(client, context);
+  return rules && hostRuleSetsRestrictBash(rules, 1);
 }

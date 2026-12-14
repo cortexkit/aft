@@ -9,8 +9,8 @@ use aft_store::ids::ContentKey;
 use aft_store::scan::{scan, ContentKind, ContentSink};
 
 use super::callgraph::{resolve_checkout, CheckoutInputs};
-use super::content::{blob_from_record, language_for, record_key};
-use super::grammar::extract;
+use super::content::{blob_from_record, language_for_extraction, record_key};
+use super::grammar::extract_with_hdl_parse;
 use crate::callgraph_store::join::CallgraphBlob;
 
 #[derive(Default)]
@@ -28,17 +28,22 @@ impl ContentSink for Records {
         let Ok(path) = std::str::from_utf8(path) else {
             return;
         };
-        let Some(language) = language_for(path, bytes) else {
+        let Some(classified) = language_for_extraction(path, bytes) else {
             return;
         };
-        let key = record_key(content, &language);
+        let key = record_key(content, &classified.name);
         let known = self
             .by_key
             .lock()
             .expect("no panics while holding it")
             .contains_key(&key);
         if !known {
-            match extract(bytes, &language, Path::new(path)) {
+            match extract_with_hdl_parse(
+                bytes,
+                &classified.name,
+                Path::new(path),
+                classified.hdl_parse,
+            ) {
                 Ok(record) => {
                     self.by_key
                         .lock()

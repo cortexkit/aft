@@ -10,9 +10,12 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { BridgePool } from "@cortexkit/aft-bridge";
+import type { ToolContext } from "@opencode-ai/plugin";
 import { Effect } from "effect";
+import { acquireEnv } from "../../../../aft-bridge/src/__tests__/test-utils/env-guard.js";
+import { buildConfigTierConfigureParams, loadAftConfig } from "../../config.js";
 import { callToolCall } from "../../tools/_shared.js";
 import { projectV2Tool } from "../../tools/definitions/v2.js";
 import { hoistedV2ToolConsumers } from "../../tools/hoisted/v2.js";
@@ -49,10 +52,68 @@ async function stdoutPath(storage: string, id: string): Promise<string> {
 }
 
 describe.skipIf(!binary.binaryPath)("real engine outside exemptions", () => {
+  test("OpenCode still hard-blocks an outside read after configure rewrites the retired flag", async () => {
+    const h = await createHarness(binary, { fixtureNames: [] });
+    const outside = await mkdtemp(join(dirname(h.tempDir), "outside-cutover-"));
+    const xdg = h.path("config");
+    const releaseEnv = await acquireEnv({ HOME: h.path("home"), XDG_CONFIG_HOME: xdg });
+    try {
+      const user = join(xdg, "cortexkit", "aft.jsonc");
+      await mkdir(dirname(user), { recursive: true });
+      await writeFile(user, '{ "restrict_to_project_root": true }\n');
+      const file = join(outside, "file.txt");
+      await writeFile(file, "outside-cutover canary");
+
+      const configure = await h.bridge.send("configure", {
+        project_root: h.tempDir,
+        harness: "opencode",
+        ...buildConfigTierConfigureParams(h.tempDir),
+      });
+      expect(configure.success).not.toBe(false);
+      const rewritten = JSON.parse(await readFile(user, "utf8"));
+      expect(rewritten).not.toHaveProperty("restrict_to_project_root");
+      expect(rewritten.file_access.outside_project).toBe("refuse");
+      const ctx = {
+        pool: { getBridge: () => h.bridge } as unknown as BridgePool,
+        config: loadAftConfig(h.tempDir),
+        client: { session: { get: async () => ({ data: { directory: h.tempDir } }) } },
+        storageDir: h.path(".aft-storage"),
+      } as unknown as PluginContext;
+      const asks: string[] = [];
+      const readContext: ToolContext = {
+        directory: h.tempDir,
+        worktree: h.tempDir,
+        sessionID: "outside-cutover",
+        messageID: "message",
+        agent: "build",
+        abort: new AbortController().signal,
+        metadata: () => {},
+        ask: async ({ permission }) => {
+          asks.push(permission);
+        },
+      };
+      const result = await hoistedTools(ctx).read.execute({ path: file }, readContext);
+      expect(JSON.parse(String(result))).toMatchObject({
+        success: false,
+        code: "permission_denied",
+        message: expect.stringContaining(
+          "is outside the project. This call cannot ask for access.",
+        ),
+      });
+      expect(asks).not.toContain("external_directory");
+    } finally {
+      releaseEnv();
+      await h.cleanup();
+      await rm(outside, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   test("grep honors outside directory approval through a symlinked scratch parent", async () => {
     const h = await createHarness(binary, {
       fixtureNames: [],
-      configOverrides: configureParamsFromLegacyOverrides({ restrict_to_project_root: false }),
+      configOverrides: configureParamsFromLegacyOverrides({
+        file_access: { outside_project: "ask" },
+      }),
     });
     const outside = await mkdtemp(join(homedir(), ".cache", "aft-outside-grep-"));
     try {
@@ -99,7 +160,9 @@ describe.skipIf(!binary.binaryPath)("real engine outside exemptions", () => {
   test("mixed delete waits for every outside approval before any unlink", async () => {
     const h = await createHarness(binary, {
       fixtureNames: [],
-      configOverrides: configureParamsFromLegacyOverrides({ restrict_to_project_root: false }),
+      configOverrides: configureParamsFromLegacyOverrides({
+        file_access: { outside_project: "ask" },
+      }),
     });
     const outside = await mkdtemp(join(homedir(), ".cache", "aft-outside-delete-"));
     try {
@@ -142,7 +205,7 @@ describe.skipIf(!binary.binaryPath)("real engine outside exemptions", () => {
         childEnvironmentRoot: environment,
         fixtureNames: [],
         configOverrides: configureParamsFromLegacyOverrides({
-          restrict_to_project_root: false,
+          file_access: { outside_project: "ask" },
           bash_permissions: false,
         }),
         bridgeOptions: {
@@ -160,7 +223,7 @@ describe.skipIf(!binary.binaryPath)("real engine outside exemptions", () => {
             project_root: h.tempDir,
             harness: "opencode",
             storage_dir: storage,
-            restrict_to_project_root: false,
+            file_access: { outside_project: "ask" },
             bash_permissions: false,
           }),
         );
@@ -266,7 +329,9 @@ describe.skipIf(!binary.binaryPath)("real engine outside exemptions", () => {
   test("OpenCode 1 outside-file inspect asks, runs once approved, and a denial ends it", async () => {
     const h = await createHarness(binary, {
       fixtureNames: [],
-      configOverrides: configureParamsFromLegacyOverrides({ restrict_to_project_root: false }),
+      configOverrides: configureParamsFromLegacyOverrides({
+        file_access: { outside_project: "ask" },
+      }),
     });
     const cache = join(homedir(), ".cache");
     await mkdir(cache, { recursive: true });
@@ -311,7 +376,9 @@ describe.skipIf(!binary.binaryPath)("real engine outside exemptions", () => {
   test("OpenCode 2 outside-file inspect asks, runs once approved, and a denial ends it", async () => {
     const h = await createHarness(binary, {
       fixtureNames: [],
-      configOverrides: configureParamsFromLegacyOverrides({ restrict_to_project_root: false }),
+      configOverrides: configureParamsFromLegacyOverrides({
+        file_access: { outside_project: "ask" },
+      }),
     });
     const cache = join(homedir(), ".cache");
     await mkdir(cache, { recursive: true });

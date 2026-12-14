@@ -1,0 +1,47 @@
+{
+  "name": "bot-request-mismatching",
+  "reply": {
+    "content": [
+      {
+        "text": "{\n  \"repo_binding_generation\": 1,\n  \"result\": {\n    \"code\": \"action_digest_unsupported\",\n    \"refusal_code\": \"action_digest_unsupported\",\n    \"retry_same_nonce\": false,\n    \"retryable\": false,\n    \"status\": \"refused\",\n    \"transmission\": \"not_sent\"\n  }\n}",
+        "type": "text"
+      }
+    ],
+    "isError": false,
+    "repo_binding_generation": 1,
+    "result": {
+      "code": "action_digest_unsupported",
+      "refusal_code": "action_digest_unsupported",
+      "retry_same_nonce": false,
+      "retryable": false,
+      "status": "refused",
+      "transmission": "not_sent"
+    },
+    "structuredContent": {
+      "code": "action_digest_unsupported",
+      "refusal_code": "action_digest_unsupported",
+      "retry_same_nonce": false,
+      "retryable": false,
+      "status": "refused",
+      "transmission": "not_sent"
+    }
+  },
+  "request": {
+    "arguments": {
+      "action_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+      "op": "bot_request",
+      "request": {
+        "action": "issue comment",
+        "body": {
+          "body": "verified"
+        },
+        "repository": "org/repo",
+        "target": {
+          "number": "42"
+        }
+      },
+      "request_nonce": "contract-mismatching"
+    },
+    "name": "github"
+  }
+}

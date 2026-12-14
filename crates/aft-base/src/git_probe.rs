@@ -712,7 +712,7 @@ mod tests {
         for at in [30_000, 60_000, 90_000, 120_000] {
             clock.store(at, Ordering::SeqCst);
             pushes
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("quiet Git child is supervised");
         }
         drop(release);

@@ -19,7 +19,7 @@
  * symbolic links, reads patch targets, and reports `exec` when a path cannot
  * be resolved or a patch's targets cannot be read. (Arguments the tool's own
  * preparation rejects keep the tool's tier: that call fails before running.)
- * The engine still enforces its floors and `restrict_to_project_root`.
+ * The engine still enforces its floors and `file_access.outside_project`.
  *
  * Upstream Pi has no approval gate and gets no `approval` field.
  */
@@ -163,11 +163,18 @@ export function pathArguments(args: unknown): string[] {
   return out;
 }
 
-function unquote(value: string): string {
-  const first = value[0];
-  return value.length >= 2 && (first === '"' || first === "'") && value.endsWith(first)
-    ? value.slice(1, -1)
-    : value;
+function parseHashlineMoveDestination(remainder: string): string | undefined {
+  // Rust's whitespace rules follow Unicode White_Space, unlike JS trim() and \s.
+  const argument = remainder.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+  const first = argument[0];
+  let destination = argument;
+  if (first === '"' || first === "'") {
+    if (!argument.endsWith(first)) return undefined;
+    destination = argument.slice(1, -1);
+  } else if (/\p{White_Space}/u.test(argument)) {
+    return undefined;
+  }
+  return destination.length > 0 && !/["']/.test(destination) ? destination : undefined;
 }
 
 /** One `[path#TAG]` section of a hashline patch and the `MV` destinations it names. */
@@ -179,6 +186,7 @@ export interface HashlinePatchSection {
 /**
  * The sections of a hashline patch, in patch order: each `[path#TAG]` section
  * header with the `MV` destinations that follow it (grammar: docs/hashline.md).
+ * The last `#` in the header separates the tag from the path.
  * Lines are classified in the engine parser's order (envelope, header,
  * directive, `+` body row), so every path the engine would act on is listed. It
  * extracts targets and does not validate the rest of the grammar, so it may
@@ -198,19 +206,19 @@ export function hashlinePatchSections(patch: string): HashlinePatchSection[] | u
     if (trimmed === "*** Begin Patch" || trimmed === "*** End Patch") continue;
     if (trimmed.length >= 2 && trimmed.startsWith("[") && trimmed.endsWith("]")) {
       const inner = trimmed.slice(1, -1);
-      const hash = inner.indexOf("#");
+      const hash = inner.lastIndexOf("#");
       if (hash <= 0) return undefined;
       sections.push({ path: inner.slice(0, hash), moves: [] });
       continue;
     }
-    const directive = /^(PUT|CUT|REM|MV)(?:\s|$)/.exec(line);
+    const directive = /^(PUT|CUT|REM|MV)(?:\p{White_Space}|$)/u.exec(line);
     if (directive) {
       const current = sections[sections.length - 1];
       if (current === undefined) return undefined;
       if (directive[1] === "MV") {
-        const destination = line.slice(2).trim();
-        if (destination.length === 0 || /\s/.test(destination)) return undefined;
-        current.moves.push(unquote(destination));
+        const destination = parseHashlineMoveDestination(line.slice(2));
+        if (destination === undefined) return undefined;
+        current.moves.push(destination);
       }
       continue;
     }

@@ -124,6 +124,24 @@ fn script_word(arg: &Word) -> Known<()> {
 }
 
 fn script(source: &str) -> Known<()> {
+    parse(source, &mut Vec::new())
+}
+
+/// The files the `w` and `W` commands of the sed script `source` write,
+/// or `None` when the script can't be read (the command is then
+/// unreadable). GNU sed writes `/dev/stdout` and `/dev/stderr` to its own
+/// output, so those names are left out.
+pub(in crate::bash_permissions) fn written_files(source: &str) -> Option<Vec<String>> {
+    let mut files = Vec::new();
+    parse(source, &mut files).ok()?;
+    files.retain(|file| !matches!(file.as_str(), "/dev/stdout" | "/dev/stderr"));
+    Some(files)
+}
+
+/// Reads the sed script `source`, adding the file each `w` or `W` command
+/// names to `files`. A script with a command that runs code, or one the
+/// parser can't follow, is `Err`.
+fn parse(source: &str, files: &mut Vec<String>) -> Known<()> {
     let mut input = Script(source.as_bytes());
     loop {
         input.skip(|ch| matches!(ch, b' ' | b'\t' | b';' | b'\n'));
@@ -170,12 +188,23 @@ fn script(source: &str) -> Known<()> {
                 input.blanks();
                 input.skip(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'.' | b'_' | b'-'));
             }
-            b'a' | b'c' | b'i' | b'r' | b'R' | b'w' | b'W' => {
+            op @ (b'a' | b'c' | b'i' | b'r' | b'R' | b'w' | b'W') => {
                 // Simple text and file operands run to the end of the line.
                 // Leave escapes and possible command separators to approval.
+                let operand = input.0;
                 input.skip(|ch| !matches!(ch, b'\n' | b'\\' | b';' | b'}'));
                 if input.peek().is_some_and(|ch| ch != b'\n') {
                     return Err(());
+                }
+                if matches!(op, b'w' | b'W') {
+                    // sed skips the blanks before the file name and opens
+                    // the file while it reads the script.
+                    let name = &operand[..operand.len() - input.0.len()];
+                    let name = String::from_utf8_lossy(name);
+                    let name = name.trim_start_matches([' ', '\t']);
+                    if !name.is_empty() {
+                        files.push(name.to_owned());
+                    }
                 }
             }
             _ => return Err(()),

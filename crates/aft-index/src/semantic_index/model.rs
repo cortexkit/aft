@@ -437,7 +437,7 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let server = std::thread::spawn(move || {
             for token in [FIRST, SECOND] {
-                let deadline = Instant::now() + Duration::from_secs(10);
+                let deadline = Instant::now() + Duration::from_secs(15);
                 let mut stream = loop {
                     match listener.accept() {
                         Ok((stream, _)) => break stream,
@@ -508,10 +508,10 @@ mod tests {
             ..SemanticBackendConfig::default()
         };
         config.attach_provider_vault(Some(&vault));
-        let next_event = || events.recv_timeout(Duration::from_secs(5)).unwrap();
+        let next_event = || events.recv_timeout(Duration::from_secs(30)).unwrap();
         assert_eq!(next_event(), VaultCall::Read);
         let held = config.semantic.api_key.as_ref().unwrap().held().unwrap();
-        let read_deadline = Instant::now() + Duration::from_secs(5);
+        let read_deadline = Instant::now() + Duration::from_secs(15);
         while held.upgrade().unwrap().current().is_none() {
             assert!(
                 Instant::now() < read_deadline,

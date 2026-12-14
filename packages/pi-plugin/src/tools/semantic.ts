@@ -36,6 +36,12 @@ import {
   shortenPath,
 } from "./render-helpers.js";
 
+import {
+  SEARCH_OUTPUT_SCHEMA,
+  searchStructuredContent,
+  withStructuredContent,
+} from "./structured-results.js";
+
 /** Search-status note for an answer read from files directly, with no index. */
 const FILESYSTEM_SCAN_STATUS = "answered by a filesystem scan";
 
@@ -330,6 +336,7 @@ export function registerSemanticTool(pi: ExtensionAPI, ctx: PluginContext): void
         "When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
       ].join("\n\n"),
       parameters: SearchParams,
+      outputSchema: SEARCH_OUTPUT_SCHEMA,
       async execute(
         _toolCallId: string,
         params: Static<typeof SearchParams>,
@@ -391,7 +398,10 @@ export function registerSemanticTool(pi: ExtensionAPI, ctx: PluginContext): void
             params.topK,
           ),
         );
-        return textResult(text, text === response.text ? response : { ...response, text });
+        return withStructuredContent(
+          textResult(text, text === response.text ? response : { ...response, text }),
+          searchStructuredContent(response),
+        );
       },
       renderCall(args, theme, context) {
         return renderSemanticCall(args, theme, context);

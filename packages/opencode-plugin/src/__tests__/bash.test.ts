@@ -1974,13 +1974,25 @@ describe("bash_status tool", () => {
     expect(text).toContain(`Task bash-hidden: timed_out (exit 124) · ${sentence}`);
   });
 
-  test("default sync cap rejects 120001 with the valid range in milliseconds", async () => {
+  test("default sync cap clamps 600000 to the session wait limit instead of refusing", async () => {
     const { watchTool } = makeCtx(() => ({ success: true, status: "completed", exit_code: 0 }));
-
+    const metadata = mock(() => {});
+    const result = await watchTool.execute(
+      { taskId: "bash-cap-default", timeoutMs: 600_000 },
+      createMockSdkContext({ sessionID: "ses_watch_cap_clamp", metadata: metadata as never }),
+    );
+    expect(result).toContain("task exited");
+    expect(
+      (metadata.mock.calls.at(-1)?.[0] as { metadata: { effectiveWaitMs: number } }).metadata
+        .effectiveWaitMs,
+    ).toBe(120_000);
     await expect(
-      watchTool.execute({ taskId: "bash-cap-default", timeoutMs: 120_001 }, createMockSdkContext()),
+      watchTool.execute(
+        { taskId: "bash-cap-default", timeoutMs: 2_000_000 },
+        createMockSdkContext(),
+      ),
     ).rejects.toThrow(
-      "`timeoutMs` must be a whole number from 1 to 120000 milliseconds. Omit it if you do not need a specific duration.",
+      "`timeoutMs` must be a whole number from 1 to 1800000 milliseconds. Omit it if you do not need a specific duration.",
     );
   });
 
@@ -1994,18 +2006,23 @@ describe("bash_status tool", () => {
     ).resolves.toContain("task exited");
   });
 
-  test("project-resolved sync cap is used at runtime", async () => {
+  test("project-resolved sync cap clamps to the cap at runtime", async () => {
     const { calls, watchTool } = makeCtx(
       () => ({ success: true, status: "completed", exit_code: 0 }),
       { bash: { watch_sync_max_ms: 1_000 } } as PluginContext["config"],
     );
+    const metadata = mock(() => {});
 
-    await expect(
-      watchTool.execute({ taskId: "bash-cap-project", timeoutMs: 1_001 }, createMockSdkContext()),
-    ).rejects.toThrow(
-      "`timeoutMs` must be a whole number from 1 to 1000 milliseconds. Omit it if you do not need a specific duration.",
+    const result = await watchTool.execute(
+      { taskId: "bash-cap-project", timeoutMs: 600_000 },
+      createMockSdkContext({ sessionID: "ses_watch_cap_project", metadata: metadata as never }),
     );
-    expect(calls).toHaveLength(0);
+    expect(result).toContain("task exited");
+    expect(
+      (metadata.mock.calls.at(-1)?.[0] as { metadata: { effectiveWaitMs: number } }).metadata
+        .effectiveWaitMs,
+    ).toBe(1_000);
+    expect(calls).toHaveLength(1);
   });
 
   test("bash-family control RPCs keep the bridge on transport timeout", async () => {

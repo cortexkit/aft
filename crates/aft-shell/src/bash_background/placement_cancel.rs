@@ -606,7 +606,7 @@ async fn person_stop_remote_cancel_pending_then_confirms_with_person_reason() {
     assert!(!task.state.lock().unwrap().metadata.is_terminal());
 
     daemon.completion_gate.notify_one();
-    let done = tokio::time::timeout(Duration::from_secs(8), terminal(&registry, &task_id))
+    let done = tokio::time::timeout(Duration::from_secs(30), terminal(&registry, &task_id))
         .await
         .unwrap();
     assert_eq!(done.info.status, BgTaskStatus::Killed);

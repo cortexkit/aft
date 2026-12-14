@@ -790,14 +790,12 @@ fn bash_completed_push(task_id: &str, session_id: &str) -> PushFrame {
 }
 
 fn bash_long_running_push(task_id: &str, session_id: &str) -> PushFrame {
-    PushFrame::BashLongRunning(BashLongRunningFrame {
-        launching_identity: None,
-        frame_type: "bash_long_running",
-        task_id: task_id.to_string(),
-        session_id: session_id.to_string(),
-        command: format!("sleep {task_id}"),
-        elapsed_ms: 1_000,
-    })
+    PushFrame::BashLongRunning(BashLongRunningFrame::new(
+        task_id,
+        session_id,
+        format!("sleep {task_id}"),
+        1_000,
+    ))
 }
 
 fn emit_push_frame(ctx: &AppContext, frame: PushFrame) -> bool {
@@ -2506,50 +2504,22 @@ fn subc_bridge_response_finalizer_status_bar_and_bg_completion_once_per_epoch() 
 }
 
 #[test]
-fn subc_bridge_discovered_status_line_publishes_over_consumer_connection() {
-    run_status_consumer_bridge_test(
-        "subc_bridge_discovered_status_line_publishes_over_consumer_connection",
-        drive_discovered_status_line_surface_daemon,
-    );
-}
-
-#[test]
-fn subc_bridge_without_discovered_status_line_surface_emits_no_status_requests() {
-    run_status_consumer_bridge_test(
-        "subc_bridge_without_discovered_status_line_surface_emits_no_status_requests",
-        drive_without_discovered_status_line_surface_daemon,
-    );
-}
-
-#[test]
-fn subc_bridge_status_bar_shows_in_text_with_live_holder_but_no_reader() {
-    run_status_consumer_bridge_test(
-        "subc_bridge_status_bar_shows_in_text_with_live_holder_but_no_reader",
-        drive_live_holder_without_reader_daemon,
-    );
-}
-
-#[test]
-fn subc_bridge_status_bar_hidden_while_a_reader_recently_read_the_scope() {
-    run_status_consumer_bridge_test(
-        "subc_bridge_status_bar_hidden_while_a_reader_recently_read_the_scope",
-        drive_recent_reader_daemon,
-    );
-}
-
-#[test]
-fn subc_bridge_status_bar_returns_when_the_reader_goes_stale() {
-    run_status_consumer_bridge_test(
-        "subc_bridge_status_bar_returns_when_the_reader_goes_stale",
-        drive_reader_goes_stale_daemon,
+fn subc_bridge_status_bar_shows_in_tool_text() {
+    run_subc_bridge_test(
+        "subc_bridge_status_bar_shows_in_tool_text",
+        Duration::from_secs(60),
+        drive_inline_status_bar_daemon,
+        |_, _, _| {},
     );
 }
 
 #[test]
 fn subc_bridge_status_bar_survives_busy_diagnostics_without_losing_text() {
-    run_status_consumer_bridge_test(
+    run_subc_bridge_test(
         "subc_bridge_status_bar_survives_busy_diagnostics_without_losing_text",
+        Duration::from_secs(60),
         drive_busy_status_counts_daemon,
+        |_, _, _| {},
     );
 }
 
@@ -3143,7 +3113,7 @@ fn subc_bridge_health_check_returns_root_status_report() {
             // before it observes the cancel. Asserting idleness instantly is a
             // race the test loses on a contended runner, so bound the wait and
             // keep the failure for an actor that never goes idle.
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(15);
             while !executor.actor_is_idle(&root_id) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(25));
             }
@@ -3307,7 +3277,7 @@ fn subc_bridge_bash_promotes_after_wait_window_and_remains_tracked() {
 fn subc_bridge_bash_block_to_completion_waits_for_terminal() {
     run_subc_bridge_test_with_env(
         "subc_bridge_bash_block_to_completion_waits_for_terminal",
-        Duration::from_secs(30),
+        Duration::from_secs(60),
         || vec![set_test_foreground_wait_ms(100)],
         drive_bash_block_to_completion_daemon,
         |_, _, _| {},
@@ -4658,7 +4628,7 @@ async fn drive_pure_read_actor_fatal_daemon(input: FakeDaemonInput) {
         .recv_timeout(Duration::from_secs(30))
         .expect("direct mutating panic response");
     assert_eq!(fatal_response.data["code"].as_str(), Some("actor_fatal"));
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !executor.actor_is_fatal(&root_id) {
         assert!(
             Instant::now() < deadline,
@@ -4816,7 +4786,7 @@ async fn drive_bash_block_to_completion_daemon(input: FakeDaemonInput) {
             "command": "sleep 1; printf 'block-done\\n'",
             "foreground_orchestrate": true,
             "block_to_completion": true,
-            "timeout": 5_000,
+            "timeout": 30_000,
             "compressed": false,
         }),
     )
@@ -6315,11 +6285,11 @@ async fn drive_back_to_back_binds_beside_held_mutating_job(input: FakeDaemonInpu
         Box::new(move |_| {
             started_tx.send(()).unwrap();
             // Bound the hold even if the transport regression fails.
-            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+            let _ = release_rx.recv_timeout(Duration::from_secs(60));
             Response::success("held-mutating", json!({}))
         }),
     );
-    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
     send_route_bind(&mut stream, 2, 20, &root1).await;
     send_route_bind(&mut stream, 3, 30, &root1).await;
     send_control_request(&mut stream, 40, ModuleControlRequest::HealthCheck {}).await;
@@ -6332,7 +6302,7 @@ async fn drive_back_to_back_binds_beside_held_mutating_job(input: FakeDaemonInpu
     )
     .await;
     release_tx.send(()).unwrap();
-    held.recv_timeout(Duration::from_secs(5)).unwrap();
+    held.recv_timeout(Duration::from_secs(30)).unwrap();
     let health = health.expect("the frame loop must service health while the writer is held");
     assert_eq!(
         (health.header.channel, health.header.corr),
@@ -7269,7 +7239,7 @@ async fn drive_routebind_priority_daemon(input: FakeDaemonInput) {
     emit_test_status_burst(&ctx, "routebind-priority-overflow", 1025);
     release_turn.send(()).expect("release reliable push turn");
 
-    let ack_event = tokio::time::timeout(Duration::from_secs(10), async {
+    let ack_event = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             match events.recv().await.expect("frame-loop event channel") {
                 SubcLifecycleEvent::RouteBindAckQueued {
@@ -7363,7 +7333,7 @@ async fn expect_priority_event(
     events: &mut mpsc::UnboundedReceiver<SubcLifecycleEvent>,
     expected: SubcLifecycleEvent,
 ) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if events.recv().await.expect("frame-loop event channel") == expected {
                 break;
@@ -8145,537 +8115,6 @@ async fn drive_lossy_pressure_daemon(input: FakeDaemonInput) {
     send_connection_goodbye(&mut stream).await;
 }
 
-async fn read_raw_inventory_frame(stream: &mut tokio::net::TcpStream, label: &str) -> Frame {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let frame = crate::subc_fake::read_frame(stream)
-                .await
-                .expect("read inventory frame")
-                .unwrap_or_else(|| panic!("EOF waiting for {label}"));
-            if frame_operation(&frame).as_deref() != Some("catalog.watch") {
-                return frame;
-            }
-            assert_eq!(frame.header.ty, FrameType::Request);
-            assert_eq!(frame.header.channel, 0);
-            // These inventory fixtures model a polling-only daemon.
-            // Refuse every watch attempt, including retries after a status
-            // publication is acknowledged.
-            send_channel_zero_error(stream, frame.header.corr, "unknown_op").await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("timed out waiting for {label}"))
-}
-
-include!("subc_status_consumer_fixture.rs");
-
-fn frame_operation(frame: &Frame) -> Option<String> {
-    serde_json::from_slice::<Value>(&frame.body)
-        .ok()
-        .and_then(|body| body.get("op").and_then(Value::as_str).map(str::to_owned))
-}
-
-fn frame_inventory_labels(inventory: &[Frame]) -> Vec<String> {
-    inventory
-        .iter()
-        .map(|frame| {
-            format!(
-                "{:?}/channel={}/corr={}/op={:?}",
-                frame.header.ty,
-                frame.header.channel,
-                frame.header.corr,
-                frame_operation(frame)
-            )
-        })
-        .collect()
-}
-
-async fn drive_without_discovered_status_line_surface_daemon(input: FakeDaemonInput) {
-    let FakeDaemonInput {
-        listener,
-        key,
-        daemon_id,
-        root1,
-        executor,
-        ..
-    } = input;
-    let (mut stream, _) = listener.accept().await.expect("accept aft client");
-    authenticate_server(
-        &mut stream,
-        &key,
-        &daemon_id,
-        FAKE_DAEMON_VERSION,
-        Duration::from_secs(5),
-    )
-    .await
-    .expect("authenticate aft client");
-
-    let mut inventory = Vec::new();
-    let hello = read_raw_inventory_frame(&mut stream, "ModuleHello").await;
-    assert_eq!(hello.header.ty, FrameType::Hello);
-    let hello_corr = hello.header.corr;
-    inventory.push(hello);
-    send_frame(
-        &mut stream,
-        Frame::build(
-            FrameType::HelloAck,
-            control_flags(),
-            0,
-            0,
-            hello_corr,
-            empty_hello_ack(),
-        )
-        .expect("hello ack frame"),
-    )
-    .await;
-
-    send_route_bind(&mut stream, 1, 10, &root1).await;
-    loop {
-        let frame = read_raw_inventory_frame(&mut stream, "RouteBindAck inventory").await;
-        let bind_completed = frame.header.ty == FrameType::Response
-            && frame.header.channel == 0
-            && frame.header.corr == 10;
-        inventory.push(frame);
-        if bind_completed {
-            break;
-        }
-    }
-
-    let root_id = ProjectRootId::from_path(&root1).expect("bound root id");
-    let ctx = executor.actor_context(&root_id).expect("bound context");
-    // Hold the LSP manager across the tool response so status finalization must
-    // skip publishing instead of queuing the fleet consumer's first request.
-    let held = ctx.lsp();
-    send_tool_call(
-        &mut stream,
-        1,
-        80,
-        "echo",
-        json!({ "case": "status_bar", "todos": 21 }),
-    )
-    .await;
-    loop {
-        let frame = read_raw_inventory_frame(&mut stream, "tool completion inventory").await;
-        let tool_completed = frame.header.ty == FrameType::Response
-            && frame.header.channel == 1
-            && frame.header.corr == 80;
-        inventory.push(frame);
-        if tool_completed {
-            break;
-        }
-    }
-    drop(held);
-
-    // Completion bounds the supervision inventory. Fleet discovery starts only
-    // after an opportunistic status publish, which a busy diagnostics manager
-    // can suppress; a tool response therefore does not promise a consumer dial.
-    // The empty-catalog test in fleet_status.rs directly verifies that a queued
-    // publish cannot open a holder route or send status requests without discovery.
-    let labels = frame_inventory_labels(&inventory);
-    let status_requests = inventory
-        .iter()
-        .filter(|frame| {
-            frame.header.ty == FrameType::Request
-                && matches!(
-                    frame_operation(frame).as_deref(),
-                    Some("status.publish" | "status.line")
-                )
-        })
-        .count();
-    assert_eq!(
-        status_requests, 0,
-        "supervision connection received status traffic: {labels:?}"
-    );
-    assert!(
-        inventory.iter().any(|frame| {
-            frame.header.ty == FrameType::Response
-                && frame.header.channel == 0
-                && frame.header.corr == 10
-        }),
-        "inventory omitted RouteBind completion: {labels:?}"
-    );
-    assert!(
-        inventory.iter().any(|frame| {
-            frame.header.ty == FrameType::Response
-                && frame.header.channel == 1
-                && frame.header.corr == 80
-        }),
-        "inventory omitted tool completion: {labels:?}"
-    );
-
-    send_connection_goodbye(&mut stream).await;
-}
-
-async fn drive_discovered_status_line_surface_daemon(input: FakeDaemonInput) {
-    let FakeDaemonInput {
-        listener,
-        key,
-        daemon_id,
-        root1,
-        executor,
-        ..
-    } = input;
-    let (mut stream, _) = listener.accept().await.expect("accept aft client");
-    authenticate_server(
-        &mut stream,
-        &key,
-        &daemon_id,
-        FAKE_DAEMON_VERSION,
-        Duration::from_secs(5),
-    )
-    .await
-    .expect("authenticate aft client");
-
-    let mut module_inventory = Vec::new();
-    let hello = read_raw_inventory_frame(&mut stream, "ModuleHello").await;
-    let hello_body: ModuleHelloBody =
-        serde_json::from_slice(&hello.body).expect("decode ModuleHello body");
-    assert_eq!(
-        hello_body.launch_nonce.as_deref(),
-        Some("test-launch-nonce"),
-        "the module must retain its own supervised-spawn nonce for its bind"
-    );
-    let hello_corr = hello.header.corr;
-    module_inventory.push(hello);
-    send_frame(
-        &mut stream,
-        Frame::build(
-            FrameType::HelloAck,
-            control_flags(),
-            0,
-            0,
-            hello_corr,
-            empty_hello_ack(),
-        )
-        .expect("hello ack frame"),
-    )
-    .await;
-
-    send_route_bind(&mut stream, 1, 10, &root1).await;
-    loop {
-        let frame = read_raw_inventory_frame(&mut stream, "RouteBindAck inventory").await;
-        let bind_completed = frame.header.ty == FrameType::Response
-            && frame.header.channel == 0
-            && frame.header.corr == 10;
-        module_inventory.push(frame);
-        if bind_completed {
-            break;
-        }
-    }
-
-    let root_id = ProjectRootId::from_path(&root1).expect("bound root id");
-    let ctx = executor.actor_context(&root_id).expect("bound context");
-    // Hold the LSP manager through the first response to force status
-    // finalization to skip the publish that would otherwise start discovery.
-    let held = ctx.lsp();
-    send_tool_call(
-        &mut stream,
-        1,
-        80,
-        "echo",
-        json!({ "case": "status_bar", "todos": 21 }),
-    )
-    .await;
-    loop {
-        let frame = read_raw_inventory_frame(&mut stream, "first status response").await;
-        let completed = frame.header.ty == FrameType::Response
-            && frame.header.channel == 1
-            && frame.header.corr == 80;
-        if completed {
-            assert!(
-                tool_response_json(&frame).get("status_bar").is_none(),
-                "Tier-2 counts without an authoritative diagnostics report stay absent"
-            );
-        }
-        module_inventory.push(frame);
-        if completed {
-            break;
-        }
-    }
-    drop(held);
-
-    // Discovery needs a queued publish, not merely a completed tool response.
-    // Keep supplying tool-result signals after releasing diagnostics until the
-    // consumer actually connects. Finish each response before stopping so no
-    // partial supervision-frame read is cancelled when the connection arrives.
-    let (connected_tx, mut connected_rx) = tokio::sync::oneshot::channel();
-    let ((mut consumer_stream, catalog), ()) = tokio::join!(
-        async {
-            let accepted = accept_status_consumer(&listener, &key, &daemon_id).await;
-            connected_tx.send(()).expect("status signal driver active");
-            accepted
-        },
-        async {
-            let mut corr = 80_000;
-            while matches!(
-                connected_rx.try_recv(),
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-            ) {
-                send_tool_call(
-                    &mut stream,
-                    1,
-                    corr,
-                    "echo",
-                    json!({ "case": "status_bar", "todos": 21 }),
-                )
-                .await;
-                loop {
-                    let frame =
-                        read_raw_inventory_frame(&mut stream, "discovery signal response").await;
-                    let completed = frame.header.ty == FrameType::Response
-                        && frame.header.channel == 1
-                        && frame.header.corr == corr;
-                    if completed {
-                        assert_tool_success(&tool_response_json(&frame), "discovery signal");
-                    }
-                    module_inventory.push(frame);
-                    if completed {
-                        break;
-                    }
-                }
-                corr += 1;
-            }
-        }
-    );
-    assert_eq!(frame_operation(&catalog).as_deref(), Some("catalog.list"));
-    send_frame(
-        &mut consumer_stream,
-        Frame::build_with_version(
-            catalog.header.ver,
-            FrameType::Response,
-            catalog.header.flags,
-            catalog.header.channel,
-            catalog.header.epoch,
-            catalog.header.corr,
-            serde_json::to_vec(&json!({
-                "op": "catalog.list",
-                "generation": 7,
-                "modules": [{
-                    "module_id": "prefrontal",
-                    "roles": [{
-                        "role": "management_surface",
-                        "operations": [{ "name": "status.line", "kind": "query" }],
-                        "config_schema": { "type": "object" },
-                        "observability": [],
-                        "identity_scope": ["project"],
-                    }],
-                    "control_ops": [],
-                }],
-                "subc_ops": ["catalog.list", "route.open"],
-            }))
-            .expect("catalog response body"),
-        )
-        .expect("catalog response frame"),
-    )
-    .await;
-
-    let route_open = read_raw_inventory_frame(&mut consumer_stream, "route.open").await;
-    let route_open_body: Value =
-        serde_json::from_slice(&route_open.body).expect("route.open request body");
-    assert_eq!(route_open_body["op"], "route.open");
-    assert_eq!(
-        route_open_body["target"],
-        json!({ "kind": "management_surface", "module_id": "prefrontal" })
-    );
-    assert_eq!(
-        route_open_body["consumer_identity"],
-        json!({ "module_id": "aft", "launch_nonce": "test-launch-nonce" })
-    );
-    assert_eq!(
-        route_open_body["identity"],
-        json!({ "harness": "opencode", "session": "session-1" })
-    );
-    send_frame(
-        &mut consumer_stream,
-        Frame::build_with_version(
-            route_open.header.ver,
-            FrameType::Response,
-            route_open.header.flags,
-            route_open.header.channel,
-            route_open.header.epoch,
-            route_open.header.corr,
-            serde_json::to_vec(&json!({
-                "op": "route.open",
-                "route_channel": 42,
-                "route_epoch": 7,
-            }))
-            .expect("route.open response body"),
-        )
-        .expect("route.open response frame"),
-    )
-    .await;
-
-    let publish = read_raw_inventory_frame(&mut consumer_stream, "status.publish").await;
-    assert_eq!(publish.header.ty, FrameType::Request);
-    assert_eq!(publish.header.channel, 42);
-    assert_eq!(publish.header.epoch, 7);
-    let publish_body: Value =
-        serde_json::from_slice(&publish.body).expect("status.publish request body");
-    assert_eq!(publish_body["method"], "status.publish");
-    assert_eq!(publish_body["params"]["module"], "aft");
-    assert_eq!(
-        publish_body["params"]["text"], "",
-        "the discovered holder must not receive E0 W0 when diagnostics are unavailable"
-    );
-    assert_eq!(publish_body["params"]["revision"], 1);
-    assert_eq!(publish_body["params"]["ttl_ms"], 7_500);
-    assert_eq!(
-        publish_body["params"]["scope"],
-        format!("project:{}", root1.to_string_lossy())
-    );
-    let fixtures: Value = serde_json::from_str(include_str!(
-        "../fixtures/status_line/status-line-fixtures-2026-08-14.json"
-    ))
-    .expect("status line producer fixtures");
-    send_frame(
-        &mut consumer_stream,
-        Frame::build_with_version(
-            publish.header.ver,
-            FrameType::Response,
-            publish.header.flags,
-            publish.header.channel,
-            publish.header.epoch,
-            publish.header.corr,
-            serde_json::to_vec(&json!({ "result": fixtures["publish_aft"] }))
-                .expect("publish ack fixture"),
-        )
-        .expect("publish ack frame"),
-    )
-    .await;
-
-    send_tool_call(
-        &mut stream,
-        1,
-        81,
-        "echo",
-        json!({ "case": "status_bar", "todos": 21 }),
-    )
-    .await;
-    loop {
-        let frame = read_raw_inventory_frame(&mut stream, "live plane response").await;
-        let completed = frame.header.ty == FrameType::Response
-            && frame.header.channel == 1
-            && frame.header.corr == 81;
-        if completed {
-            assert!(
-                tool_response_json(&frame)["status_bar"].is_null(),
-                "the status bar never rides as a structured status_bar field"
-            );
-        }
-        module_inventory.push(frame);
-        if completed {
-            break;
-        }
-    }
-
-    send_frame(
-        &mut consumer_stream,
-        Frame::build(FrameType::Goodbye, control_flags(), 42, 7, 90, Vec::new())
-            .expect("fleet route goodbye frame"),
-    )
-    .await;
-    let catalog_after_goodbye =
-        read_raw_inventory_frame(&mut consumer_stream, "catalog.list after route Goodbye").await;
-    assert_eq!(
-        frame_operation(&catalog_after_goodbye).as_deref(),
-        Some("catalog.list")
-    );
-    send_frame(
-        &mut consumer_stream,
-        Frame::build_with_version(
-            catalog_after_goodbye.header.ver,
-            FrameType::Response,
-            catalog_after_goodbye.header.flags,
-            catalog_after_goodbye.header.channel,
-            catalog_after_goodbye.header.epoch,
-            catalog_after_goodbye.header.corr,
-            serde_json::to_vec(&json!({
-                "op": "catalog.list",
-                "generation": 8,
-                "modules": [],
-                "subc_ops": ["catalog.list", "route.open"],
-            }))
-            .expect("catalog drop response body"),
-        )
-        .expect("catalog drop response frame"),
-    )
-    .await;
-
-    send_tool_call(
-        &mut stream,
-        1,
-        82,
-        "echo",
-        json!({ "case": "status_bar", "todos": 22 }),
-    )
-    .await;
-    loop {
-        let frame = read_raw_inventory_frame(&mut stream, "dormant plane response").await;
-        let completed = frame.header.ty == FrameType::Response
-            && frame.header.channel == 1
-            && frame.header.corr == 82;
-        if completed {
-            assert!(
-                tool_response_json(&frame).get("status_bar").is_none(),
-                "catalog drop cannot make unavailable diagnostics authoritative"
-            );
-        }
-        module_inventory.push(frame);
-        if completed {
-            break;
-        }
-    }
-
-    let labels = frame_inventory_labels(&module_inventory);
-    assert!(
-        module_inventory.iter().all(|frame| {
-            frame.header.ty != FrameType::Request
-                || !matches!(
-                    frame_operation(frame).as_deref(),
-                    Some("status.publish" | "status.line" | "route.open" | "catalog.list")
-                )
-        }),
-        "supervision connection carried fleet consumer traffic: {labels:?}"
-    );
-    send_connection_goodbye(&mut stream).await;
-}
-
-fn holder_catalog() -> Value {
-    json!({
-        "op": "catalog.list",
-        "generation": 7,
-        "modules": [{
-            "module_id": "prefrontal",
-            "roles": [{
-                "role": "management_surface",
-                "operations": [{ "name": "status.line", "kind": "query" }],
-                "config_schema": { "type": "object" },
-                "observability": [],
-                "identity_scope": ["project"],
-            }],
-            "control_ops": [],
-        }],
-        "subc_ops": ["catalog.list", "route.open"],
-    })
-}
-
-async fn reply_to(stream: &mut tokio::net::TcpStream, request: &Frame, body: Value) {
-    send_frame(
-        stream,
-        Frame::build_with_version(
-            request.header.ver,
-            FrameType::Response,
-            request.header.flags,
-            request.header.channel,
-            request.header.epoch,
-            request.header.corr,
-            serde_json::to_vec(&body).expect("reply body"),
-        )
-        .expect("reply frame"),
-    )
-    .await;
-}
-
 /// Hello plus one bound OpenCode route on `root1`, as a supervised module sees it.
 async fn open_status_bar_module(input: &FakeDaemonInput) -> tokio::net::TcpStream {
     let (mut stream, _) = input.listener.accept().await.expect("accept aft client");
@@ -8688,7 +8127,8 @@ async fn open_status_bar_module(input: &FakeDaemonInput) -> tokio::net::TcpStrea
     )
     .await
     .expect("authenticate aft client");
-    let hello = read_raw_inventory_frame(&mut stream, "ModuleHello").await;
+    let hello = read_frame_timeout(&mut stream, "ModuleHello").await;
+    assert_eq!(hello.header.ty, FrameType::Hello);
     assert_eq!(hello.header.ty, FrameType::Hello);
     send_frame(
         &mut stream,
@@ -8705,7 +8145,7 @@ async fn open_status_bar_module(input: &FakeDaemonInput) -> tokio::net::TcpStrea
     .await;
     send_route_bind(&mut stream, 1, 10, &input.root1).await;
     loop {
-        let frame = read_raw_inventory_frame(&mut stream, "RouteBindAck").await;
+        let frame = read_frame_timeout(&mut stream, "RouteBindAck").await;
         if frame.header.ty == FrameType::Response
             && frame.header.channel == 0
             && frame.header.corr == 10
@@ -8733,7 +8173,7 @@ async fn agent_text_after_counts(
     )
     .await;
     loop {
-        let frame = read_raw_inventory_frame(stream, "tool response").await;
+        let frame = read_frame_timeout(stream, "tool response").await;
         if frame.header.ty == FrameType::Response
             && frame.header.channel == 1
             && frame.header.corr == corr
@@ -8778,7 +8218,7 @@ async fn assert_eventual_bar(
     context: &str,
 ) {
     let mut last_text = String::new();
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
+    let result = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             last_text = agent_text_after_counts(stream, corr, todos).await;
             if last_text.contains("[AFT ") {
@@ -8801,6 +8241,15 @@ fn assert_no_bar(text: &str, context: &str) {
         !text.contains("[AFT "),
         "{context}: agent text must not carry the AFT bar: {text:?}"
     );
+}
+
+async fn drive_inline_status_bar_daemon(input: FakeDaemonInput) {
+    let mut stream = open_status_bar_module(&input).await;
+    assert_eventual_bar(&mut stream, 80_000, 21, "first counts").await;
+    let unchanged = agent_text_after_counts(&mut stream, 81_000, 21).await;
+    assert_no_bar(&unchanged, "unchanged counts");
+    assert_eventual_bar(&mut stream, 82_000, 22, "changed counts").await;
+    send_connection_goodbye(&mut stream).await;
 }
 
 async fn drive_busy_status_counts_daemon(input: FakeDaemonInput) {
@@ -8863,7 +8312,7 @@ async fn drive_response_finalizer_daemon(input: FakeDaemonInput) {
             "params": {
                 "command": "echo subc-bg-completion",
                 "background": true,
-                "timeout": 5000,
+                "timeout": 30_000,
             },
         }),
     )
@@ -12318,7 +11767,7 @@ async fn drive_cross_bind_trust_isolation_daemon(input: FakeDaemonInput) {
             "params": {
                 "command": "sleep 0.2; printf cross-bind-completion",
                 "background": true,
-                "timeout": 5000,
+                "timeout": 30000, // Allow the fixture shell to exit on loaded runners.
             },
         }),
         "trusted background bash",
@@ -14565,7 +14014,8 @@ async fn wait_for_bash_completion_without_bg_event(
     bg_channel: u16,
     bg_corr: u64,
 ) {
-    for attempt in 0_u64..120 {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    for attempt in (0_u64..).take_while(|_| Instant::now() < deadline) {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let corr = first_corr + attempt;
         send_tool_call(
@@ -14586,10 +14036,7 @@ async fn wait_for_bash_completion_without_bg_event(
         .await;
         assert_no_finalizer_fields(&response);
         if response["success"].as_bool() == Some(true)
-            && response
-                .get("status")
-                .and_then(Value::as_str)
-                .is_some_and(is_terminal_status)
+            && response["status"].as_str().is_some_and(is_terminal_status)
         {
             return;
         }

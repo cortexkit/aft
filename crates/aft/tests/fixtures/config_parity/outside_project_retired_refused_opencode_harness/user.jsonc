@@ -1,0 +1,8 @@
+{
+  "harnesses": {
+    "opencode": {
+      "restrict_to_project_root": true,
+      "file_access": false
+    }
+  }
+}

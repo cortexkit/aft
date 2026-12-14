@@ -75,7 +75,6 @@ async fn exhausted_bind(tool: bool, completion_capacity: bool) {
         reliable_tx,
         lossy_overflow: Arc::default(),
         lossy_seq: Arc::new(AtomicU64::new(0)),
-        fleet_status_client: FleetStatusClient::channel(1).0,
     };
     let mut live = HashMap::new();
     let mut pending = HashMap::new();

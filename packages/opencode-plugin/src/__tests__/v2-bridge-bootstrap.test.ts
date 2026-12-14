@@ -357,7 +357,10 @@ describe.serial("OpenCode 2 live config reload", () => {
           yield* makeServerEffect(dependencies)(v2Host(project));
           yield* Effect.sync(() => {
             expect(reloadOptions?.directory).toBe(project);
-            const swapped = { disabled_tools: [], restrict_to_project_root: true };
+            const swapped = {
+              disabled_tools: [],
+              file_access: { outside_project: "refuse" as const },
+            };
             reloadOptions?.setConfig(swapped);
             // Tools read the Location's tool context on every call.
             expect(toolContext?.config).toBe(swapped);

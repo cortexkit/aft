@@ -1,0 +1,8 @@
+{
+  "harnesses": {
+    "pi": {
+      "restrict_to_project_root": true,
+      "file_access": false
+    }
+  }
+}

@@ -71,6 +71,12 @@ import {
   type RenderResultOptionsLike,
   renderNumberedDiff,
 } from "./render-helpers.js";
+import {
+  GREP_OUTPUT_SCHEMA,
+  grepStructuredContent,
+  READ_OUTPUT_SCHEMA,
+  withStructuredContent,
+} from "./structured-results.js";
 
 function isGithubResourcePath(value: string): boolean {
   return value.startsWith("issue://") || value.startsWith("pr://");
@@ -85,6 +91,29 @@ function githubWriteDisabledError(): Error {
   return new Error(
     "GitHub comment writes are off. Nothing was posted or written locally. Ask the person to enable GitHub comment writes and reconnect the session.",
   );
+}
+
+async function executeGithubCommentEdit(
+  ctx: PluginContext,
+  extCtx: ExtensionContext,
+  bridge: ReturnType<typeof bridgeFor>,
+  rawArgs: Record<string, unknown>,
+  sessionId: string | undefined,
+): Promise<AgentToolResult<FileMutationDetails>> {
+  if (!resolveGithubConfig(ctx.config).write) throw githubWriteDisabledError();
+  const preview = await callToolCallForSession(bridge, "edit", rawArgs, sessionId, extCtx, {
+    preview: true,
+  });
+  if (preview.success === false) throw toolErrorFromResponse("edit", preview);
+  const body = typeof preview.preview_diff === "string" ? preview.preview_diff : preview.text;
+  if (!extCtx.hasUI || typeof extCtx.ui?.confirm !== "function") {
+    throw new Error("Permission denied: editing a GitHub comment requires an interactive UI.");
+  }
+  const approved = await extCtx.ui.confirm("Edit GitHub comment?", body, { signal: extCtx.signal });
+  if (!approved) throw new Error("Permission denied: GitHub comment was not edited.");
+  const response = await callToolCallForSession(bridge, "edit", rawArgs, sessionId, extCtx);
+  if (response.success === false) throw toolErrorFromResponse("edit", response);
+  return buildMutationResult(response);
 }
 
 type ReadAttachment = {
@@ -226,49 +255,52 @@ async function bridgeSearchPathArg(cwd: string, paths: string[]): Promise<string
 }
 
 /**
- * Enforce AFT's `restrict_to_project_root` isolation for an out-of-root target.
- *
- * Pi has no host-level permission/allow-list system to bubble to. So the knob
- * is binary: when `restrict_to_project_root` is false (Pi default) the path is
- * allowed (Rust accepts it); when true, the path is hard-blocked with a clear,
- * actionable error — never a prompt. A per-call grant could never override the
- * Rust-side boundary anyway, which is exactly the issue #125 footgun this
- * avoids. The thrown error surfaces as the tool result (Pi's user surface).
+ * Under `refuse`, only an engine-confirmed saved grant passes the precheck.
+ * Under `ask` and `allow`, the engine handles access on the tool call itself.
  */
 export async function assertExternalDirectoryPermission(
-  extCtx: { cwd: string },
+  ctx: PluginContext,
+  extCtx: ExtensionContext,
   target: string,
-  options: { restrictToProjectRoot?: boolean } = {},
+  options: {
+    restrictToProjectRoot?: boolean;
+    operation?: "read" | "write";
+    kind?: "file" | "subtree";
+  } = {},
 ): Promise<void> {
   if (!target) return;
   const expanded = normalizePathInput(target);
   const absoluteTarget = isAbsolute(expanded) ? expanded : resolve(extCtx.cwd, expanded);
   if (containsPath(extCtx.cwd, absoluteTarget)) return;
 
-  // User has explicitly opted out of path restriction (the Pi default).
-  // Pi has no host-level external_directory allow-list to consult, so a
-  // ui.confirm prompt has no policy behind it — it would just nag the
-  // user on every external path. Defer to Rust, which will accept the
-  // path because `restrict_to_project_root` is false.
   if (options.restrictToProjectRoot === false) return;
 
-  // restrict_to_project_root is AFT's full-isolation knob — NOT a per-call
-  // permission. When it's on, an out-of-root path is hard-blocked: do NOT
-  // prompt (a grant could never override the Rust-side boundary anyway — that
-  // produced issue #125's "approved but still fails"). Throw the clear,
-  // actionable denial; Pi renders it as the tool result, which IS the user
-  // surface here (no separate ignored-panel channel like OpenCode).
+  try {
+    const grant = await callBridge(
+      bridgeFor(ctx, extCtx.cwd),
+      "outside_grant_covers",
+      {
+        path: absoluteTarget,
+        operation: options.operation ?? "write",
+        kind: options.kind ?? "file",
+      },
+      extCtx,
+    );
+    if (grant.success === true && grant.covered === true) return;
+  } catch {
+    // An unavailable or older bridge cannot confirm a saved grant.
+  }
   throw new Error(
-    "The path is outside the allowed project. Use a project path, or ask the person to allow access outside the project. This call cannot override the restriction.",
+    `Blocked: '${absoluteTarget}' is outside the project. This call cannot ask for access.`,
   );
 }
 
-/** Allow only Rust-confirmed, exact session-owned artifacts outside a restricted root. */
+/** Also allow Rust-confirmed session-owned artifacts for reads. */
 export async function assertExternalReadPermission(
   ctx: PluginContext,
   extCtx: ExtensionContext,
   target: string,
-  restrictToProjectRoot = ctx.config.restrict_to_project_root ?? false,
+  restrictToProjectRoot = ctx.config.file_access?.outside_project === "refuse",
 ): Promise<void> {
   const expanded = normalizePathInput(target);
   const absoluteTarget = isAbsolute(expanded) ? expanded : resolve(extCtx.cwd, expanded);
@@ -286,7 +318,10 @@ export async function assertExternalReadPermission(
   } catch {
     // An unavailable ownership check must not relax the plugin's root restriction.
   }
-  await assertExternalDirectoryPermission(extCtx, absoluteTarget, { restrictToProjectRoot });
+  await assertExternalDirectoryPermission(ctx, extCtx, absoluteTarget, {
+    restrictToProjectRoot,
+    operation: "read",
+  });
 }
 
 // OpenAI-compatible tool calling requires a root JSON Schema object.
@@ -348,6 +383,7 @@ const ReadParams = Type.Object({
     Number.MAX_SAFE_INTEGER,
     "1-based line or directory entry to start reading from (use with limit). Ignored if startLine is provided",
   ),
+  with_hashline_tag: Type.Optional(Type.Boolean()),
 });
 
 const WriteParams = Type.Object({
@@ -426,7 +462,7 @@ const HASHLINE_EDIT_GRAMMAR = [
   "- Same canonical path: multiple sections compose in patch order against pre-request coordinates.",
   "- Addresses: `0` (BOF), `N` (one line), `N.=M` (range; `N..=M`/`N..M` also work), `<N`/`>N` (gap before/after), `N*`/`<N*`/`>N*` (block), and `$`/`$-K` (EOF-relative). A plain `N` PUT replaces; use `<N` or `>N` to insert.",
   "- PUT text: `PUT <address>:` followed by one or more `+` body rows (`+` alone is blank). A final patch newline is allowed. PUT without `:` copies `@name` (or the anonymous register) and takes no body; names use `@` plus ASCII letters, digits, `_`, or `-`.",
-  "- CUT: `CUT <address> [@name]`. REM: bare `REM` only, removing the whole file. MV: `MV <destination>` (one whitespace-free path, optional matching quotes), once and after any line operations. `*** Begin Patch`/`*** End Patch` is an optional envelope.",
+  "- CUT: `CUT <address> [@name]`. REM: bare `REM` only, removing the whole file. MV: `MV <destination>` (one path; put a path with spaces in matching quotes), once and after any line operations. `*** Begin Patch`/`*** End Patch` is an optional envelope.",
 ].join("\n");
 
 /**
@@ -486,18 +522,7 @@ export interface ToolSurfaceFlags {
   hoistWrite: boolean;
   hoistEdit: boolean;
   hoistGrep: boolean;
-  /**
-   * Mirrors the user's `restrict_to_project_root` AFT config (Pi default
-   * `false`). When false, the user has explicitly opted into "no
-   * restriction" — Pi has no host-level external_directory allow-list, so
-   * a `ui.confirm` prompt has no policy to consult and would only annoy
-   * the user. When true, Rust hard-rejects out-of-root paths before the
-   * plugin layer sees them anyway, so the prompt is also unreachable. We
-   * pass this through so `assertExternalDirectoryPermission` can skip the
-   * prompt in the false case (the common one) and the helper stays in
-   * place as a safety net for unusual contexts that opt into restriction
-   * but still want a chance to allow a one-off external write.
-   */
+  /** True when `file_access.outside_project` is `refuse`. */
   restrictToProjectRoot: boolean;
 }
 
@@ -517,6 +542,8 @@ interface FileMutationDetails {
    * surface this explicitly rather than silently showing a summary.
    */
   truncated?: boolean;
+  diffPreviewOmitted?: boolean;
+  rolledBack?: boolean;
   /**
    * Whether AFT's auto-formatter ran on the post-write content. Mirrors the
    * `data.formatted` field from the Rust write/edit response. When true,
@@ -547,6 +574,11 @@ interface FileMutationDetails {
    * own header.
    */
   files?: MutationFileDetails[];
+  complete?: boolean;
+  partial?: boolean;
+  stop_reason?: string;
+  classifications?: Record<string, unknown>[];
+  partialSummary?: string;
 }
 
 /** One file of a hashline `edit` result (see `buildHashlineMutationResult`). */
@@ -660,6 +692,7 @@ export function registerHoistedTools(
         get parameters() {
           return withRevisionRefParam(ReadParams, ctx.config);
         },
+        outputSchema: READ_OUTPUT_SCHEMA,
         async execute(
           _toolCallId: string,
           params: Static<typeof ReadParams>,
@@ -698,11 +731,36 @@ export function registerHoistedTools(
           if (ref !== undefined) rawArgs.ref = ref;
           const visionCapability = visionCapabilityForPiModel(extCtx);
           if (visionCapability !== undefined) rawArgs.vision_capability = visionCapability;
-          const response = await callToolCall(bridge, "read", rawArgs, extCtx);
+          const wantsTag = params.with_hashline_tag === true;
+          // The tagged result needs text from the same capture that minted the
+          // tag; ordinary raw_text can come from a separate open.
+          rawArgs.raw_text = wantsTag ? "hashline" : true;
+          const {
+            raw_text: rawText,
+            hashline_raw_text: hashlineRawText,
+            ...response
+          } = await callToolCall(bridge, "read", rawArgs, extCtx);
           if (response.success === false) {
             throw new Error(response.text || response.message || "read failed");
           }
           const agentText = response.text;
+          if (wantsTag) {
+            const tag = response.hashline_tag;
+            if (
+              typeof tag !== "string" ||
+              tag.length === 0 ||
+              typeof hashlineRawText !== "string"
+            ) {
+              const reason = response.hashline_tag_unavailable_reason;
+              throw new Error(
+                `read: Hashline tag unavailable${typeof reason === "string" ? `: ${reason}` : " for this read"}`,
+              );
+            }
+            return withStructuredContent(textResult(agentText, response), {
+              text: hashlineRawText,
+              hashline_tag: tag,
+            });
+          }
           const attachments = readAttachments(response);
           if (attachments.length > 0) {
             const first = attachments[0];
@@ -712,23 +770,35 @@ export function registerHoistedTools(
                 ? agentText
                 : formatReadAttachmentText(first);
             if (first.kind === "image" || mime.startsWith("image/")) {
+              const image = (text: string) =>
+                typeof first.data === "string"
+                  ? { type: "image", data: first.data, mimeType: mime, note: text }
+                  : text;
               if (typeof first.data === "string" && modelSupportsImages(extCtx)) {
-                return contentResult(
-                  [
-                    { type: "text", text: note },
-                    { type: "image", data: first.data, mimeType: mime },
-                  ],
-                  response,
+                return withStructuredContent(
+                  contentResult(
+                    [
+                      { type: "text", text: note },
+                      { type: "image", data: first.data, mimeType: mime },
+                    ],
+                    response,
+                  ),
+                  image(note),
                 );
               }
-              return textResult(`${note}\n${NON_VISION_IMAGE_NOTE}`, response);
+              const text = `${note}\n${NON_VISION_IMAGE_NOTE}`;
+              return withStructuredContent(textResult(text, response), image(text));
             }
             if (first.kind === "pdf" || mime === "application/pdf") {
-              return textResult(`${note}\nPDFs aren't supported on the Pi harness yet.`, response);
+              const text = `${note}\nPDFs aren't supported on the Pi harness yet.`;
+              return withStructuredContent(textResult(text, response), text);
             }
-            return textResult(note, response);
+            return withStructuredContent(textResult(note, response), note);
           }
-          return textResult(agentText, response);
+          return withStructuredContent(
+            textResult(agentText, response),
+            typeof rawText === "string" ? rawText : agentText,
+          );
         },
         renderCall(args, theme, context) {
           return renderReadCall(args, theme, context);
@@ -790,7 +860,7 @@ export function registerHoistedTools(
           // original path string in the request so the path the agent receives
           // stays exactly as provided.
           const filePath = await resolvePathArg(extCtx.cwd, filePathArg);
-          await assertExternalDirectoryPermission(extCtx, filePath, {
+          await assertExternalDirectoryPermission(ctx, extCtx, filePath, {
             restrictToProjectRoot: surface.restrictToProjectRoot,
           });
           const bridge = bridgeFor(ctx, extCtx.cwd);
@@ -843,11 +913,16 @@ export function registerHoistedTools(
           extCtx,
         );
         if (preflight.success === false) throw toolErrorFromResponse("edit", preflight);
-        for (const target of [
+        const targets = [
           ...stringList(preflight.affected_paths),
           ...stringList(preflight.mv_destinations),
-        ]) {
+        ];
+        if (targets.some(isGithubResourcePath)) {
+          return executeGithubCommentEdit(ctx, extCtx, bridge, rawArgs, sessionId);
+        }
+        for (const target of targets) {
           await assertExternalDirectoryPermission(
+            ctx,
             extCtx,
             await resolvePathArg(extCtx.cwd, target),
             {
@@ -917,34 +992,20 @@ export function registerHoistedTools(
                 "edit: GitHub resources support only edits[] find/replace entries with oldString and optional newString",
               );
             }
-            const bridge = bridgeFor(ctx, extCtx.cwd);
-            const rawArgs: Record<string, unknown> = { path: filePathArg, edits };
-            if (!resolveGithubConfig(ctx.config).write) {
-              throw githubWriteDisabledError();
-            }
-            const preview = await callToolCall(bridge, "edit", rawArgs, extCtx, { preview: true });
-            if (preview.success === false) throw toolErrorFromResponse("edit", preview);
-            const body =
-              typeof preview.preview_diff === "string" ? preview.preview_diff : preview.text;
-            if (!extCtx.hasUI || typeof extCtx.ui?.confirm !== "function") {
-              throw new Error(
-                "Permission denied: editing a GitHub comment requires an interactive UI.",
-              );
-            }
-            const approved = await extCtx.ui.confirm("Edit GitHub comment?", body, {
-              signal: extCtx.signal,
-            });
-            if (!approved) throw new Error("Permission denied: GitHub comment was not edited.");
-            const response = await callToolCall(bridge, "edit", rawArgs, extCtx);
-            if (response.success === false) throw toolErrorFromResponse("edit", response);
-            return buildMutationResult(response);
+            return executeGithubCommentEdit(
+              ctx,
+              extCtx,
+              bridgeFor(ctx, extCtx.cwd),
+              { path: filePathArg, edits },
+              resolveSessionId(extCtx),
+            );
           }
           if (params.edits !== undefined) validateBatchEdits(params.edits);
           // Resolve ~ and relative paths before the permission check. Pass the
           // original path string in the request so the path the agent receives
           // stays exactly as provided.
           const filePath = await resolvePathArg(extCtx.cwd, filePathArg);
-          await assertExternalDirectoryPermission(extCtx, filePath, {
+          await assertExternalDirectoryPermission(ctx, extCtx, filePath, {
             restrictToProjectRoot: surface.restrictToProjectRoot,
           });
           const bridge = bridgeFor(ctx, extCtx.cwd);
@@ -979,6 +1040,7 @@ export function registerHoistedTools(
         promptSnippet: "Fast regex search across files (trigram-indexed inside the project root)",
         promptGuidelines: [`Prefer ${grepName} over bash-invoked find/rg for in-project searches.`],
         parameters: GrepParams,
+        outputSchema: GREP_OUTPUT_SCHEMA,
         async execute(_toolCallId: string, params: GrepRuntimeParams, _signal, _onUpdate, extCtx) {
           const bridge = bridgeFor(ctx, extCtx.cwd);
           const req: Record<string, unknown> = { pattern: params.pattern };
@@ -1006,7 +1068,10 @@ export function registerHoistedTools(
           if (response.success === false) {
             throw new Error(response.text || response.message || "grep failed");
           }
-          return textResult((response.text as string | undefined) ?? "", response);
+          return withStructuredContent(
+            textResult((response.text as string | undefined) ?? "", response),
+            grepStructuredContent(response),
+          );
         },
       }),
     );
@@ -1040,6 +1105,7 @@ export function buildMutationResult(
   const editsApplied = response.edits_applied as number | undefined;
   const diagnostics = response.lsp_diagnostics as unknown[] | undefined;
   const truncated = diffObj?.truncated === true;
+  const rolledBack = response.rolled_back === true;
   // Rust v0.27.1: `no_op: true` when the file content is byte-identical to
   // the pre-write state — either the agent passed `oldString === newString`,
   // a formatter normalized the change away, or the replacement matched the
@@ -1078,7 +1144,7 @@ export function buildMutationResult(
     // Fallback only for unit tests and legacy cases where response.text is
     // missing. Normally the caller has already provided the summary text.
     text = formatEditSummary(response as Record<string, unknown>);
-    if (noOp && response.rolled_back !== true) {
+    if (noOp && !rolledBack) {
       text +=
         "\n\nNote: no net file change \u2014 the match was found and applied, but the file content is byte-identical to before. Likely causes: oldString and newString are identical, or a formatter normalized the change away.";
     }
@@ -1102,6 +1168,7 @@ export function buildMutationResult(
       editsApplied,
       diagnostics,
       truncated: truncated || undefined,
+      rolledBack: rolledBack || undefined,
       formatted,
       formatSkippedReason,
       noOp: noOp || undefined,
@@ -1120,9 +1187,14 @@ export function buildHashlineMutationResult(
   response: Record<string, unknown>,
 ): AgentToolResult<FileMutationDetails> {
   const result = buildMutationResult(response);
-  const rows = asRecords(asRecord(response.metadata)?.files);
+  // Only unconfirmed display rows carry a mutation state. They remain in the
+  // classifications below, not in the file list used to render diffs and counts.
+  const rows = asRecords(asRecord(response.metadata)?.files).filter(
+    (row) => row.mutation_state === undefined || row.mutation_state === "applied",
+  );
   const files = rows.map(hashlineFileDetails);
-  if (files.length === 0) return result;
+  const output = asString(response.output);
+  const partialSummary = response.partial === true ? output?.split("\n", 1)[0] : undefined;
 
   const changed = files.filter((file) => file.diff !== undefined);
   // With several files each diff restarts its line numbers, so the combined
@@ -1147,10 +1219,16 @@ export function buildHashlineMutationResult(
     details: {
       ...result.details,
       diff,
+      diffPreviewOmitted: response.diff_preview_omitted === true || undefined,
       firstChangedLine,
       additions: files.reduce((sum, file) => sum + file.additions, 0),
       deletions: files.reduce((sum, file) => sum + file.deletions, 0),
       files,
+      complete: typeof response.complete === "boolean" ? response.complete : undefined,
+      partial: typeof response.partial === "boolean" ? response.partial : undefined,
+      stop_reason: asString(response.stop_reason),
+      classifications: asRecords(response.classifications),
+      partialSummary,
     },
   };
 }
@@ -1198,6 +1276,11 @@ function mutationFileName(file: MutationFileDetails): string {
 /** `path (+a/-d)`: the line above each file's part of a multi-file diff. */
 function mutationFileHeader(file: MutationFileDetails): string {
   return `${mutationFileName(file)} (+${file.additions}/-${file.deletions})`;
+}
+
+function styledMutationFileHeader(file: MutationFileDetails, theme: Theme): string {
+  const counts = theme.fg("muted", ` (+${file.additions}/-${file.deletions})`);
+  return `${theme.fg("accent", mutationFileName(file))}${counts}`;
 }
 
 /** The first file's name plus how many more files there are, for one-line summaries. */
@@ -1350,7 +1433,14 @@ export function renderMutationResult(
   }
 
   const details = result.details;
+  if (details?.rolledBack) {
+    const text = reuseText(context.lastComponent);
+    text.setText(`\n${theme.fg("warning", formatEditSummary({ rolled_back: true }))}`);
+    return text;
+  }
   const diff = typeof details?.diff === "string" ? details.diff : undefined;
+  const counts = `+${details?.additions ?? 0}/-${details?.deletions ?? 0}`;
+  const partialSummary = details?.partialSummary && `${details.partialSummary} (${counts})`;
 
   // No diff (no-op edit or truncated diff): one-line summary. Truncation is
   // surfaced explicitly in muted text so the user isn't misled into thinking
@@ -1359,7 +1449,7 @@ export function renderMutationResult(
   // `+0/-0` so the user can tell the agent's edit matched but produced no
   // file change (oldString === newString, or formatter reverted the diff).
   // See GitHub #45.
-  if (!diff) {
+  if (!diff || details?.diffPreviewOmitted) {
     const additions = details?.additions ?? 0;
     const deletions = details?.deletions ?? 0;
     const countDetail =
@@ -1368,17 +1458,28 @@ export function renderMutationResult(
         : typeof details?.replacements === "number" && details.replacements > 1
           ? `, ${details.replacements} replacements`
           : "";
-    const summary = theme.fg("success", `+${additions}/-${deletions}${countDetail}`);
+    const summary =
+      partialSummary || theme.fg("success", `+${additions}/-${deletions}${countDetail}`);
     let suffix = "";
     if (details?.truncated) {
       suffix = ` ${theme.fg("muted", "(diff truncated)")}`;
     } else if (details?.noOp) {
       suffix = ` ${theme.fg("muted", "(no net change)")}`;
     }
+    const notice = details?.diffPreviewOmitted
+      ? theme.fg("muted", "Diff preview omitted: exceeds the response budget.")
+      : undefined;
+    const lines = [`${summary}${suffix}`];
+    if (notice) lines.push(notice);
+    if (options.expanded) {
+      for (const file of details?.files ?? []) {
+        if (file.sourcePath) lines.push(styledMutationFileHeader(file, theme));
+      }
+    }
     const full = reuseText(context.lastComponent);
-    full.setText(`\n${summary}${suffix}`);
+    full.setText(`\n${lines.join("\n")}`);
     return collapsibleResult({
-      summary: `${summary}${suffix}`,
+      summary: notice ? `${summary}${suffix} ${notice}` : `${summary}${suffix}`,
       full,
       expanded: options.expanded,
       context,
@@ -1389,13 +1490,13 @@ export function renderMutationResult(
   const container = reuseContainer(context.lastComponent);
   container.clear();
   container.addChild(new Spacer(1));
+  if (partialSummary) container.addChild(new Text(partialSummary, 0, 0));
   const files = details?.files ?? [];
   if (files.length > 1) {
     // A multi-file hashline patch: each file's diff restarts its line
     // numbers, so name every file above its diff.
     for (const file of files) {
-      const counts = theme.fg("muted", ` (+${file.additions}/-${file.deletions})`);
-      container.addChild(new Text(`${theme.fg("accent", mutationFileName(file))}${counts}`, 1, 0));
+      container.addChild(new Text(styledMutationFileHeader(file, theme), 1, 0));
       if (file.diff !== undefined) {
         container.addChild(new Text(renderNumberedDiff(file.diff, theme), 1, 0));
       }
@@ -1412,7 +1513,7 @@ export function renderMutationResult(
   // Hashline calls carry no `path` argument; their result names the files.
   const summaryLabel = rawPath ? shortenPath(rawPath) : mutationFilesLabel(details?.files);
   const summaryPath = summaryLabel ? ` ${summaryLabel}` : "";
-  const summary = `edited${summaryPath} (+${details?.additions ?? 0}/-${details?.deletions ?? 0})`;
+  const summary = partialSummary || `edited${summaryPath} (${counts})`;
   return collapsibleResult({
     summary,
     full: container,

@@ -34,6 +34,8 @@ fn catalog_state_gates_gh_routing_and_relay_holders() {
     for (state, expected) in [
         (Some("stopped"), false),
         (Some("running"), true),
+        (Some("restarting"), true),
+        (Some("starting"), true),
         (None, true),
     ] {
         let router = entry(ROUTING_HOLDER_MODULE_ID, ROUTING_OPERATION, state);
@@ -728,6 +730,55 @@ fn refusal_explanation_table_covers_bot_request_codes() {
             "status": "refused", "refusal_code": code, "retry_same_nonce": false,
         }})), format!("Plexus refused the bot write: {code}. A permission or service check stopped the current step. Earlier reads or writes may have reached GitHub. The agent must change the request. Check GitHub before rerunning; a rerun may repeat the steps that were sent."));
     }
+}
+
+#[test]
+fn plexus_bot_request_digest_reply_vectors() {
+    let matching: Value = serde_json::from_str(include_str!(
+        "../fixtures/test-vectors/plexus-action-digest-replies/bot-request-matching.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        parse_reply(&ok_envelope(matching["reply"].clone())),
+        Reply::Completed {
+            result: json!({"id":123}),
+            generation: Some(1)
+        }
+    );
+    let mismatching: Value = serde_json::from_str(include_str!(
+        "../fixtures/test-vectors/plexus-action-digest-replies/bot-request-mismatching.json"
+    ))
+    .unwrap();
+    let reply = &mismatching["reply"];
+    assert_eq!(refusal_explanation(reply.clone()), "Plexus refused the bot write: action_digest_unsupported. This request action or shape is not supported. Nothing reached GitHub. An operator must fix the setup, grants, or policy.");
+
+    let ticket = crate::gh_shim_ticket::ScopedTicket::issue("ses-digest", "call-digest", "/p");
+    let harness = harness(ticket_gated(vec![
+        json!({"op":BOT_REQUEST_OPERATION,"status":"ok","data":reply}),
+        plexus_completed(),
+    ]));
+    assert_eq!(
+        dispatch_comment(&harness, ticket.value(), "verified"),
+        (REFUSAL_EXIT_STATUS, false)
+    );
+    assert_eq!(nonces(&harness).len(), 1, "a mismatch is not a downgrade");
+}
+
+#[test]
+fn digest_mismatch_uses_existing_unsupported_action_text() {
+    let code = crate::gh_shim_relay::ACTION_DIGEST_UNSUPPORTED;
+    let facts =
+        RefusalFacts::from_reply(&json!({"transmission":"not_sent", "retry_same_nonce": false}));
+    let text = refusal_text("Plexus", code, &facts, None);
+    assert!(
+        text.contains("This request action or shape is not supported. Nothing reached GitHub."),
+        "{text}"
+    );
+    assert!(
+        text.contains("An operator must fix the setup, grants, or policy."),
+        "{text}"
+    );
+    assert!(!text.contains("Rerunning"), "{text}");
 }
 
 /// Every refusal code in the vendored Plexus reply vectors has its own

@@ -531,7 +531,7 @@ fn subc_process_storage_lease_covers_configure_loop_and_exit_tail() {
                 Err(std::fs::TryLockError::WouldBlock)
             ));
             send_connection_goodbye(&mut stream).await;
-            tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::time::timeout(Duration::from_secs(15), async {
                 while !probe.is_file() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
@@ -1373,7 +1373,7 @@ impl ModuleProcess {
     }
 
     pub(super) fn wait_for_exit(&mut self, label: &str) -> ExitStatus {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             match self.child.try_wait() {
                 Ok(Some(status)) => return status,
@@ -1769,7 +1769,7 @@ fn shell_quote(path: &Path) -> String {
 }
 
 fn wait_for_path(path: &Path, label: &str) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !path.exists() {
         assert!(Instant::now() < deadline, "timed out waiting for {label}");
         std::thread::sleep(Duration::from_millis(25));

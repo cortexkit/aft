@@ -128,7 +128,7 @@ maybeDescribe("e2e bash command (OpenCode adapter + bridge + Rust)", () => {
         configureParamsFromLegacyOverrides({
           project_root: created.tempDir,
           harness: "opencode",
-          restrict_to_project_root: true,
+          file_access: { outside_project: "refuse" },
           bash_permissions: false,
           storage_dir: join(created.tempDir, ".aft-storage"),
           ...configOverrides,
@@ -148,7 +148,7 @@ maybeDescribe("e2e bash command (OpenCode adapter + bridge + Rust)", () => {
       h.binaryPath,
       { timeoutMs: 20_000, ...bridgeOptions },
       configureParamsFromLegacyOverrides({
-        restrict_to_project_root: true,
+        file_access: { outside_project: "refuse" },
         bash_permissions: false,
         storage_dir: join(h.tempDir, ".aft-storage"),
         harness: "opencode",
@@ -844,7 +844,7 @@ maybeDescribe("e2e bash command (OpenCode adapter + bridge + Rust)", () => {
       configureParamsFromLegacyOverrides({
         project_root: h.tempDir,
         harness: "opencode",
-        restrict_to_project_root: true,
+        file_access: { outside_project: "refuse" },
         bash_permissions: false,
         storage_dir: join(h.tempDir, ".aft-storage"),
         experimental_bash_background: true,
@@ -1055,7 +1055,7 @@ maybeDescribe("e2e bash command (OpenCode adapter + bridge + Rust)", () => {
   );
 
   test.skipIf(!IS_WINDOWS)(
-    "PowerShell-backed bash is unreadable under a restrictive Bash policy",
+    "PowerShell-backed bash denies unreadable commands and prompts for readable ones",
     async () => {
       const started = performance.now();
       // The watch fixture caches its worker role by session ID, across bridge pools.
@@ -1089,8 +1089,10 @@ maybeDescribe("e2e bash command (OpenCode adapter + bridge + Rust)", () => {
         app: { agents },
       } as unknown as PluginContext["client"];
 
-      const command = "git --git-dir=missing-repository status";
-      const args = { command, description: "Check a missing git repository" };
+      const args = {
+        command: "Invoke-Expression 'Write-Output fixture'",
+        description: "Run PowerShell text as code",
+      };
       const response = await pool.getBridge(h.tempDir).send("bash", {
         ...args,
         permissions_requested: true,
@@ -1136,6 +1138,36 @@ maybeDescribe("e2e bash command (OpenCode adapter + bridge + Rust)", () => {
       expect(denied).toBeInstanceOf(Error);
       expect((denied as Error).message).toContain("permission_denied: bash");
       expect(ask).not.toHaveBeenCalled();
+
+      const gitCommand = "git --git-dir=missing-repository status";
+      const gitArgs = { command: gitCommand, description: "Check a missing git repository" };
+      const gitResponse = await pool.getBridge(h.tempDir).send("bash", {
+        ...gitArgs,
+        permissions_requested: true,
+      });
+      expect(gitResponse).toMatchObject({ success: false, code: "permission_required" });
+      const gitAsk = {
+        patterns: [gitCommand],
+        always: ["git --git-dir=missing-repository *"],
+      };
+      expect(gitResponse.asks).toEqual([{ kind: "bash", ...gitAsk }]);
+
+      // The git push deny rule must not block a prompt for git status. Stop at
+      // the prompt because Git is intentionally absent from the daemon's PATH.
+      const stopAtPrompt = "Stop before launching Git";
+      const askForGit = mock(async (_request: unknown) => {
+        throw new Error(stopAtPrompt);
+      });
+      let stopped: unknown;
+      try {
+        await callPluginBash(bash, h, gitArgs, { ask: askForGit, sessionID });
+      } catch (error) {
+        stopped = error;
+      }
+      expect(stopped).toBeInstanceOf(Error);
+      expect((stopped as Error).message).toContain(stopAtPrompt);
+      expect(askForGit).toHaveBeenCalledTimes(1);
+      expect(askForGit.mock.calls[0][0]).toMatchObject({ permission: "bash", ...gitAsk });
     },
     E2E_TEST_TIMEOUT_MS,
   );

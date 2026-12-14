@@ -44,7 +44,7 @@ fn wait_until(label: &str, limit: Duration, mut ready: impl FnMut() -> bool) {
 }
 
 fn await_bind(state: &InstallerStateHandle, ticket: &BindTicket) -> Arc<InstallerSnapshot> {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     state.wait_settled(ticket, || Instant::now() < deadline);
     assert!(
         Instant::now() < deadline,

@@ -120,29 +120,6 @@ async fn prepare_for_display(writer: &Writer, record: PullRecord) -> Option<Stri
     stored.then_some(id)
 }
 
-#[cfg(test)]
-async fn stage_for_display(
-    writer: &Writer,
-    record: PullRecord,
-    budget: Duration,
-) -> Option<String> {
-    let id = tokio::time::timeout(budget, prepare_for_display(writer, record))
-        .await
-        .ok()??;
-    writer
-        .store
-        .commit_awaited_notice(id.clone())
-        .await
-        .ok()?
-        .then_some(())?;
-    writer
-        .store
-        .activate_awaited_notice(id.clone())
-        .await
-        .ok()?;
-    Some(id)
-}
-
 pub(super) async fn restore_awaited() {
     let writer = SENDER.get().expect("display writer started");
     match writer.store.restore_awaited_count().await {

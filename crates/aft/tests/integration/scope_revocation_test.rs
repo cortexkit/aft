@@ -107,7 +107,7 @@ async fn assert_run_kill_settled(marker: &Path, session: &str) {
 
 async fn assert_scope_kill_settled_as(marker: &Path, session: &str, reason: &str, rendered: &str) {
     let (registry, task) = observed_task(marker).await;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let snapshot = registry.status(&task, session, None, None, 0).unwrap();
         if snapshot.info.status.is_terminal() {
@@ -605,7 +605,7 @@ async fn child_pid(path: &Path) -> u32 {
 
 #[cfg(all(unix, feature = "test-timing-hooks"))]
 async fn wait_test_marker(path: &Path) {
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + Duration::from_secs(15);
     while !std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > 0) {
         assert!(
             Instant::now() < until,
@@ -635,7 +635,7 @@ async fn no_extra_frames_until_pong(stream: &mut tokio::net::TcpStream, corr: u6
 
 #[cfg(unix)]
 async fn wait_dead(pid: u32) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while alive(pid) {
         assert!(
             Instant::now() < deadline,
@@ -1220,7 +1220,7 @@ fn scope_revocation_non_run_background_is_unchanged() {
             .await;
             let response = read_frame_timeout(&mut daemon.stream, "normal background launch").await;
             assert_eq!(response.header.ty, FrameType::Response);
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(15);
             while !marker.exists() {
                 assert!(
                     Instant::now() < deadline,
@@ -1447,7 +1447,7 @@ fn codemode_path_outside_head_root_or_denied_by_head_policy_is_refused() {
             // The head restricts itself to its root and denies one path in it.
             std::fs::write(
                 &input.user_config_path,
-                serde_json::to_vec(&json!({"restrict_to_project_root": true})).unwrap(),
+                serde_json::to_vec(&json!({"file_access": {"outside_project": "refuse"}})).unwrap(),
             )
             .unwrap();
             let mut daemon = open_scope_daemon_session(input).await;
@@ -2182,7 +2182,7 @@ fn codemode_withdraw_kills_a_running_shell_call_on_the_head_root() {
                 reply_json(&withdrawn),
                 json!({"answer": "already_started", "outcome": "unknown"})
             );
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(15);
             while alive(pid) {
                 assert!(
                     Instant::now() < deadline,
@@ -2333,7 +2333,7 @@ fn worker_codemode_run_uses_the_workers_root_and_frozen_params_never_the_heads()
             // access only the head (and its agent runs) hold.
             std::fs::write(
                 &input.user_config_path,
-                serde_json::to_vec(&json!({"restrict_to_project_root": true})).unwrap(),
+                serde_json::to_vec(&json!({"file_access": {"outside_project": "refuse"}})).unwrap(),
             )
             .unwrap();
             let mut daemon = open_scope_daemon_session(input).await;

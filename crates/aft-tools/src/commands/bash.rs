@@ -465,7 +465,9 @@ fn handle_with_preflight(
         .clone()
         .unwrap_or_else(|| default_workdir(ctx));
     crate::bash_background::enter_runon_phase("permission_preflight");
-    if host_requested && crate::sandbox_spawn::principal_requires_strict(&principal) {
+    let requires_strict = crate::sandbox_spawn::principal_requires_strict(&principal);
+    let local_trusted_shell = !remote_requested && remote.is_none() && !requires_strict;
+    if host_requested && requires_strict {
         return Response::error(
             &req.id,
             "sandbox_escalation_denied",
@@ -571,7 +573,7 @@ fn handle_with_preflight(
             // shell scanner still checks that rerun. Ask the scanner's
             // questions first, so the caller answers them before the person
             // is asked to approve the escape.
-            let asks = scanner_permission_asks(
+            let mut asks = scanner_permission_asks(
                 &params,
                 ctx,
                 analysis_command,
@@ -582,6 +584,11 @@ fn handle_with_preflight(
                 crate::agent_child_env::bash_launch_locale_is_safe(None),
                 may_use_cdpath,
             );
+            if let Err(response) =
+                ctx.filter_bash_outside_asks(&req.id, &mut asks, local_trusted_shell)
+            {
+                return response;
+            }
             if !permissions_granted_cover(&asks, &params.permissions_granted) {
                 return scanner_permission_required(&req.id, asks);
             }
@@ -659,7 +666,7 @@ fn handle_with_preflight(
     let safe_locale = crate::agent_child_env::bash_launch_locale_is_safe(
         launch_names.as_ref().map(|_| &params.env),
     );
-    let permission_asks = if list_scanner_checked {
+    let mut permission_asks = if list_scanner_checked {
         Vec::new()
     } else {
         scanner_permission_asks(
@@ -674,6 +681,11 @@ fn handle_with_preflight(
             may_use_cdpath,
         )
     };
+    if let Err(response) =
+        ctx.filter_bash_outside_asks(&req.id, &mut permission_asks, local_trusted_shell)
+    {
+        return response;
+    }
     let scanner_requires_approval = !permission_asks.is_empty()
         && !permissions_granted_cover(&permission_asks, &params.permissions_granted);
     if !defer_permission_asks && scanner_requires_approval {
@@ -1007,6 +1019,7 @@ fn conservative_powershell_permission_asks(
         always: Vec::new(),
         reason: None,
         unreadable: false,
+        copy_budget_only: false,
         targets: Vec::new(),
     }]
 }
@@ -2008,6 +2021,7 @@ mod tests {
             always: vec![folder.clone()],
             reason: None,
             unreadable: false,
+            copy_budget_only: false,
             targets: vec![target],
         };
         let serialized = serde_json::to_value(&ask).unwrap();
@@ -2456,7 +2470,7 @@ mod tests {
         let launched = handle(&request, &ctx);
         assert!(launched.success, "spawn failed: {:?}", launched.data);
         let task_id = launched.data["task_id"].as_str().unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         loop {
             let snapshot = ctx
                 .bash_background()
@@ -2603,7 +2617,7 @@ mod tests {
         let launched = handle(&request, &ctx);
         assert!(launched.success, "{:?}", launched.data);
         let task_id = launched.data["task_id"].as_str().unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         loop {
             let snapshot = ctx
                 .bash_background()

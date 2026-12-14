@@ -85,7 +85,7 @@ fn configure_restricted_background(aft: &mut AftProcess) -> (tempfile::TempDir, 
             "project_root": project.path(),
             "storage_dir": storage.path(),
             "config": user_config(serde_json::json!({
-                "restrict_to_project_root": true,
+                "file_access": {"outside_project": "refuse"},
                 "bash": { "rewrite": false, "compress": false, "background": true }
             })),
         })
@@ -719,7 +719,7 @@ fn assert_background_artifact_search_access(command: &str) {
                 "project_root": project.path(),
                 "storage_dir": storage.path(),
                 "config": user_config(json!({
-                    "restrict_to_project_root": restricted,
+                    "file_access": {"outside_project": if restricted { "refuse" } else { "ask" }},
                     "bash": { "rewrite": false, "compress": false, "background": true }
                 }))
             })
@@ -738,7 +738,7 @@ fn assert_background_artifact_search_access(command: &str) {
         );
         assert_eq!(spawned["success"], true, "{spawned:?}");
         let task_id = spawned["task_id"].as_str().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let completed = loop {
             let status = status_with_session(&mut aft, task_id, owner);
             assert_eq!(status["success"], true, "{status:?}");

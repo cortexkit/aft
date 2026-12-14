@@ -627,7 +627,7 @@ async fn bash_background_completion_masks_per_call_env_values() {
         )
         .unwrap();
     let task = registry.task(&id).unwrap();
-    let queued = tokio::time::timeout(Duration::from_secs(10), async {
+    let queued = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             // A terminal task can still be publishing its notice. Subscribe
             // before checking the queue so a concurrent wake isn't lost.

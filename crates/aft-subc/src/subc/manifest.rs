@@ -434,9 +434,9 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
     // is added at HELLO time by `declare_provenance`, because where the launch
     // nonce came from is a fact about the running process, not the build.
     //
-    // `consumes` lists the service routes AFT can open: Prefrontal for fleet
-    // status, Synapse for configured inference, and Astrocyte for paid usage
-    // reporting. These are not `capabilities.requires` entries:
+    // `consumes` lists the service routes AFT declares for configured inference
+    // (Synapse) and paid usage reporting (Astrocyte). These are not
+    // `capabilities.requires` entries:
     // their absence must not hold AFT not-ready.
     //
     // The Subconscious transport requires daemon 0.39 for project-free route
@@ -710,6 +710,7 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
             vec![super::permissions::LIST_OPERATION.into()],
         )
         .expect("permissions.revoke depends on a declared operation")
+        .confirm_operations(Some(vec![super::permissions::REVOKE_OPERATION.into()]))
         // shells/v1's watch and output replies are streams that stay open
         // until the caller cancels. Declaring them as watches lets the daemon
         // catalog say so, and Callosum relays a phone subscription only to an
@@ -736,9 +737,6 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
             },
         }))
         .consumes(vec![
-            ConsumerRole::ServiceClient {
-                of: vec![crate::access_policy::prefrontal::MODULE_ID.to_string()],
-            },
             ConsumerRole::ServiceClient {
                 of: vec!["synapse".to_string()],
             },
@@ -1433,7 +1431,6 @@ mod tests {
         top.insert(
             "consumes".to_string(),
             json!([
-                {"role": "service_client", "of": ["prefrontal"]},
                 {"role": "service_client", "of": ["synapse"]},
                 {"role": "service_client", "of": ["astrocyte"]}
             ]),

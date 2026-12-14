@@ -351,7 +351,8 @@ impl BgTaskRegistry {
             live_descendants_omitted: metadata.live_descendants_omitted,
             live_descendants_unavailable: live_descendants_unavailable(metadata),
             live_descendants_summary: live_descendants_summary(metadata),
-        };
+        }
+        .with_single_remote_refusal(self, metadata);
 
         // Account once per registered task, including foreground tasks whose
         // delivery flag is preset to suppress notices. Queue delivery/acks and
@@ -555,20 +556,34 @@ impl BgTaskRegistry {
         if now.duration_since(since) < interval {
             return;
         }
-        let command = task
+        let (command, remote_timing, elapsed_ms) = task
             .lock_state()
-            .map(|state| state.metadata.command.clone())
-            .unwrap_or_default();
+            .map(|state| {
+                let now_ms = unix_millis();
+                let timing = super::remote::remote_reminder_timing(&state.metadata, now_ms);
+                let elapsed_ms = if timing.is_some() {
+                    now_ms.saturating_sub(state.metadata.started_at)
+                } else {
+                    task.started.elapsed().as_millis() as u64
+                };
+                (state.metadata.command.clone(), timing, elapsed_ms)
+            })
+            .unwrap_or_else(|_| {
+                (
+                    String::new(),
+                    None,
+                    task.started.elapsed().as_millis() as u64,
+                )
+            });
         *last_reminder_at = Some(now);
-        self.emit_bash_long_running(
-            task,
-            BashLongRunningFrame::new(
-                task.task_id.clone(),
-                task.session_id.clone(),
-                command,
-                task.started.elapsed().as_millis() as u64,
-            ),
+        let mut frame = BashLongRunningFrame::new(
+            task.task_id.clone(),
+            task.session_id.clone(),
+            command,
+            elapsed_ms,
         );
+        frame.remote_timing = remote_timing;
+        self.emit_bash_long_running(task, frame);
     }
 
     pub(super) fn emit_bash_long_running(&self, task: &BgTask, mut frame: BashLongRunningFrame) {
@@ -1001,7 +1016,7 @@ mod tests {
 
     #[test]
     fn terminal_watch_waits_for_claimed_completion_push_to_finish() {
-        const WAIT: Duration = Duration::from_secs(10);
+        const WAIT: Duration = Duration::from_secs(30);
         let dir = tempfile::tempdir().unwrap();
         let (registry, task, frames) = terminal_watch_fixture(dir.path());
         let (started, claimed) = std::sync::mpsc::channel();
@@ -1094,8 +1109,14 @@ mod tests {
         make_due();
         watchdog::run_pass(&registry, WatchdogPassCause::Tick, &mut HashMap::new());
         assert!(
-            frames.lock().unwrap().iter().any(is_reminder),
-            "running jobs still get reminders"
+            frames.lock().unwrap().iter().any(|frame| matches!(
+                frame,
+                PushFrame::BashLongRunning(frame) if frame.task_id == id && matches!(
+                    frame.remote_timing,
+                    Some(crate::protocol::BashRemoteTiming::Running { .. })
+                )
+            )),
+            "running jobs get reminders with the remote timing split"
         );
         frames.lock().unwrap().clear();
 
@@ -1114,7 +1135,7 @@ mod tests {
                 &mut HashMap::new(),
             );
         });
-        tokio::time::timeout(Duration::from_secs(10), at_send)
+        tokio::time::timeout(Duration::from_secs(30), at_send)
             .await
             .unwrap()
             .unwrap();

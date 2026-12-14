@@ -3,7 +3,6 @@
 //! the checkout's view when the data layer is on, through the same result
 //! builders that answer from today's store.
 
-use crate::data_layer::query::READ_WAIT;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -44,7 +43,7 @@ pub(crate) enum Access {
 }
 
 /// The data layer's call graph for `ctx`'s root, once no recorded edit
-/// waits for it, or [`Access::Building`] after [`READ_WAIT`].
+/// waits for it, or [`Access::Building`] if the wait expires.
 pub(crate) fn access(ctx: &AppContext) -> Access {
     if ctx.watcher_gap_pending() && ctx.config().indexes.callgraph {
         return Access::Building;
@@ -61,7 +60,7 @@ pub(crate) fn access(ctx: &AppContext) -> Access {
 }
 
 fn fresh_graph(checkout: &DataCheckout) -> Access {
-    match checkout.fresh_view(READ_WAIT) {
+    match checkout.fresh_callgraph_view() {
         Fresh::Ready(view) => Access::Ready(view.callgraph(), view, None),
         Fresh::Building => Access::Building,
         Fresh::Failed(failure) => Access::Failed(
@@ -213,6 +212,9 @@ pub(super) fn ops_graph<'a>(
             let view = graph.view();
             for file in std::iter::once(target.path.as_path()).chain(destination) {
                 if let Some(response) = grammar_gap(req_id, view, file) {
+                    return Err(graph.answer(|| response));
+                }
+                if let Some(response) = graph.coverage_refusal(req_id, file) {
                     return Err(graph.answer(|| response));
                 }
                 if !covers(view, file) {

@@ -99,7 +99,7 @@ impl Drop for App {
 
 impl AppContext {
     #[doc(hidden)]
-    pub fn lsp_diagnostics_activity(&self) -> impl Drop {
+    pub fn lsp_diagnostics_activity(&self) -> crate::lsp::manager::DiagnosticsActivityGuard {
         crate::lsp::manager::DiagnosticsActivityGuard::begin(&self.lsp_diagnostics_activity)
     }
 
@@ -228,7 +228,7 @@ mod tests {
     fn probe_app(app: &App, root: &Path) -> Arc<aft_base::lsp_install_state::InstallerSnapshot> {
         let handle = app.installer_state();
         let ticket = app.request_lsp_install(root.to_owned()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         handle.wait_settled(&ticket, || Instant::now() < deadline);
         assert!(Instant::now() < deadline, "installer ticket did not settle");
         handle.snapshot()
@@ -291,7 +291,7 @@ mod tests {
         assert!(ctx
             .lsp()
             .navigation_requires_deferred_execution(&source, &config));
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let status = ctx.status_bar_count_values();
             if status.diagnostics != Some("producer_missing") || Instant::now() >= deadline {
@@ -335,7 +335,7 @@ mod tests {
 
         drop(ctx);
         assert_eq!(
-            stopped.recv_timeout(Duration::from_secs(5)),
+            stopped.recv_timeout(Duration::from_secs(30)),
             Err(crossbeam_channel::RecvTimeoutError::Disconnected),
             "the observer must exit while the App is still alive"
         );

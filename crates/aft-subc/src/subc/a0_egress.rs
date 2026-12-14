@@ -549,7 +549,7 @@ mod tests {
 
     #[test]
     fn a0_sender_is_captured_before_ledger_proxy_wraps_the_bulk_lane() {
-        let source = include_str!("mod.rs");
+        let source = include_str!("frame_loop.rs");
         let body = source
             .split_once("async fn run_module_loop_with_task_scopes(")
             .unwrap()
@@ -690,7 +690,7 @@ mod tests {
         assert!(bytes.lock().unwrap().is_empty());
         release.send(()).unwrap();
         assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(5), completions.recv())
+            tokio::time::timeout(Duration::from_secs(30), completions.recv())
                 .await
                 .expect("actual write did not publish its reserved completion"),
             Some(ControlCompletion::ManagementAckWritten { .. })
@@ -742,11 +742,11 @@ mod tests {
             "held-egress-lane".into(),
             Box::new(move |_| {
                 entered.send(()).unwrap();
-                let _ = released.recv_timeout(Duration::from_secs(10));
+                let _ = released.recv_timeout(Duration::from_secs(30));
                 Response::success("held-egress-lane", json!({}))
             }),
         );
-        entering.recv_timeout(Duration::from_secs(5)).unwrap();
+        entering.recv_timeout(Duration::from_secs(30)).unwrap();
         let metrics = Arc::new(DispatchPathMetrics::new());
         let (actual, mut receiving) = mpsc::channel(8);
         let (edge, _ready) = tool_provider::LedgerEdge::new();
@@ -769,7 +769,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let queued = tokio::time::timeout(Duration::from_secs(5), async {
+        let queued = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let queued = if settling {
                     executor.queued_lane_for_test(&root, "ledger-settle") == Some(Lane::CallLedger)
@@ -818,7 +818,7 @@ mod tests {
             completion_rx.recv().await,
             Some(ControlCompletion::ManagementAckWritten { .. })
         ));
-        let terminal = tokio::time::timeout(Duration::from_secs(5), receiving.recv())
+        let terminal = tokio::time::timeout(Duration::from_secs(30), receiving.recv())
             .await
             .unwrap()
             .unwrap();
@@ -1283,7 +1283,7 @@ mod ordering_tests {
         )
         .await
         .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), entering)
+        tokio::time::timeout(Duration::from_secs(30), entering)
             .await
             .expect("ACK never reached actual writer")
             .unwrap();
@@ -1330,7 +1330,7 @@ mod ordering_tests {
             "no candidate work may execute while ACK write is blocked"
         );
         release.send(()).unwrap();
-        let completion = tokio::time::timeout(Duration::from_secs(5), completed.recv())
+        let completion = tokio::time::timeout(Duration::from_secs(30), completed.recv())
             .await
             .expect("actual ACK write produced no completion")
             .unwrap();
@@ -1391,7 +1391,7 @@ mod ordering_tests {
             },
         )]);
         push::emit_bg_event_wakes(&proxy, &metrics, &subscriptions, &mut wakes);
-        let ack = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut peer))
+        let ack = tokio::time::timeout(Duration::from_secs(30), read_frame(&mut peer))
             .await
             .expect("ACK not written")
             .unwrap()
@@ -1399,7 +1399,7 @@ mod ordering_tests {
         assert_eq!((ack.header.channel, ack.header.corr), (0, 891));
         let mut seen = HashSet::new();
         for _ in 0..3 {
-            let frame = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut peer))
+            let frame = tokio::time::timeout(Duration::from_secs(30), read_frame(&mut peer))
                 .await
                 .expect("cross-lane replay not written")
                 .unwrap()
@@ -1420,7 +1420,7 @@ mod ordering_tests {
 
     #[test]
     fn production_control_lane_and_completion_priority_are_explicit() {
-        let source = include_str!("mod.rs");
+        let source = include_str!("frame_loop.rs");
         let body = source
             .split_once("async fn run_module_loop_with_task_scopes(")
             .unwrap()

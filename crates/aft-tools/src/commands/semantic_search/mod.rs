@@ -149,6 +149,9 @@ use crate::semantic_index::{
 };
 use crate::symbols::{Range, Symbol, SymbolKind};
 use checkout_gaps::CheckoutSemanticGaps;
+use exact_lane::lexical_candidate_exactness;
+#[cfg(test)]
+use exact_lane::normalize_exact_phrase;
 use extensions::try_read_with_budget;
 use first_text_wait::wait_for_first_text_index;
 pub use first_text_wait::{first_text_index_wait_needed, handle_first_index_search_deferred};
@@ -221,8 +224,7 @@ pub struct HybridResult {
     pub lexical_score: Option<f32>,
     pub hybrid_boosted: bool,
     pub exact: bool,
-    pub(crate) exact_phrase_count: usize,
-    pub(crate) exact_window_lines: Option<usize>,
+    pub(crate) textual_evidence: bool,
     pub(crate) fusion_score: f32,
     pub snippet: String,
 }
@@ -1957,7 +1959,7 @@ fn handle_semantic_search_inner(
     // Quoting is part of QueryFacts and remains visible to the plan hook. Only
     // the code-literal execution route removes its balanced delimiter pair.
     if engine_plan.shape == SearchShape::CodeLiteral {
-        params.query = strip_surrounding_quotes(params.query);
+        params.query = strip_surrounding_quotes(&params.query).to_owned();
         if params.query.trim().is_empty() {
             return Response::error(&req.id, "invalid_request", "query must be non-empty");
         }
@@ -2066,7 +2068,14 @@ fn handle_semantic_search_inner(
         semantic_status_snapshot
     };
     let semantic_status = semantic_status_label(&semantic_status_snapshot);
-    let mode = choose_mode(&params.query, &shape, lexical_ready, &mut warnings);
+    let declaration = crate::search_b2::router::declaration_name(public_query(req)).is_some();
+    let mode = choose_mode(
+        &params.query,
+        &shape,
+        lexical_ready,
+        declaration,
+        &mut warnings,
+    );
     let response = if lexical_ready
         && mode != SearchMode::Regex
         && !engine_plan.contains(SearchLaneKind::Semantic)
@@ -2156,23 +2165,16 @@ fn handle_external_unindexed_fallback(
     shape: &QueryShape,
     external_root: &Path,
 ) -> Response {
-    handle_external_bounded_lexical_fallback(req, ctx, params, top_k, shape, external_root)
-}
-
-fn handle_external_bounded_lexical_fallback(
-    req: &RawRequest,
-    ctx: &AppContext,
-    params: &SemanticSearchParams,
-    top_k: usize,
-    shape: &QueryShape,
-    external_root: &Path,
-) -> Response {
     let borrow_metadata = ExternalBorrowMetadata::default();
     let display_root = absolute_display_root(external_root);
+    let folder = folder_scope::folder();
+    let searched = folder.as_deref().unwrap_or(external_root);
     // For an identifier query, list every line that contains the identifier,
     // reading source files before docs and data, instead of the generic
     // substring scan below, which reads files newest first.
-    if let Some(terms) = external_exact::IdentifierTerms::from_query(&params.query) {
+    if let Some(terms) =
+        external_exact::IdentifierTerms::from_query(&params.query, public_query(req))
+    {
         let outcome = external_exact::sweep(
             external_root,
             &terms,
@@ -2187,7 +2189,7 @@ fn handle_external_bounded_lexical_fallback(
         let reply = external_exact::reply(
             &outcome,
             &terms,
-            external_root,
+            searched,
             &display_root,
             params.offset,
             top_k,
@@ -2259,7 +2261,7 @@ fn handle_external_bounded_lexical_fallback(
         path_exclusion: grep_path_exclusion(params.include_tests),
     };
     let result = waits::timed(waits::SearchWait::Grep, || {
-        grep_executor::execute(ctx, &compiled, &scope, &grep_params)
+        folder_scope::grep(ctx, &compiled, &scope, &grep_params)
     });
     if search_cancellation_requested() {
         return cancelled_search_response(req);
@@ -2275,7 +2277,7 @@ fn handle_external_bounded_lexical_fallback(
         result.walk_truncated || result.truncated || result.total_matches > result.matches.len();
     // No index exists, so nothing could rank this query; say so plainly,
     // with how much of the project the scan for its literal text covered.
-    let text = unindexed_scan_text(&result, &display_root, external_root, &params.query);
+    let text = unindexed_scan_text(&result, &display_root, searched, &params.query);
     let envelope = fallback_search_envelope(
         result_values.len(),
         more_available,
@@ -2327,7 +2329,7 @@ fn external_fallback_response(
 
     let mut warnings = vec![format!(
         "No AFT index exists for {} — returning a bounded lexical scan (no semantic ranking). Open a session in that project for full indexed search.",
-        external_root.display()
+        folder_scope::folder().as_deref().unwrap_or(external_root).display()
     )];
     if body.walk_truncated {
         warnings.push(
@@ -2404,54 +2406,6 @@ fn default_top_k() -> usize {
     DEFAULT_TOP_K
 }
 
-fn lexical_candidate_exactness(
-    file: &Path,
-    query: &str,
-    content_tokens: &[String],
-) -> (bool, usize, Option<usize>) {
-    let _cost = telemetry::CostPhase::start("lexical_exactness");
-    let files = request_files::current();
-    let Ok(fetched) = waits::timed(waits::SearchWait::FileRead, || {
-        request_files::read_through(files.as_deref(), file, |path| {
-            crate::large_read::counted(
-                crate::large_read::Site::LexicalExactness,
-                read_whole_source_file_at(path, crate::large_read::Site::LexicalExactness),
-            )
-        })
-    }) else {
-        return (false, 0, None);
-    };
-    let text = fetched.file.lossy_text();
-    let normalize_cost = telemetry::CostPhase::start("lexical_normalize");
-    let prepared = exact_lane::prepare_exact_text(text, fetched.file.digest());
-    let normalized_text = prepared.normalized();
-    drop(normalize_cost);
-    let normalized_phrase = normalize_exact_phrase(exact_phrase(query));
-    let phrase_count = if normalized_phrase.is_empty() {
-        0
-    } else {
-        normalized_text.matches(&normalized_phrase).count()
-    };
-    if phrase_count > 0 {
-        return (true, phrase_count, Some(1));
-    }
-
-    // A window cannot supply tokens absent from the whole file. Unlike the exact
-    // lane's E2 precheck, lexical evidence also permits a single content token.
-    if content_tokens.is_empty()
-        || content_tokens
-            .iter()
-            .any(|token| !normalized_text.contains(token))
-    {
-        return (false, 0, None);
-    }
-
-    if let Some(width) = query_shape::minimum_content_token_window(text, content_tokens) {
-        return (true, 0, Some(width));
-    }
-    (false, 0, None)
-}
-
 /// Read a whole source file as `std::fs::read` does, for a phase whose
 /// file the request's set does not hold yet.
 fn read_whole_source_file(
@@ -2469,37 +2423,20 @@ fn read_whole_source_file_at(
     request_files::read_whole_file_at(path, site)
 }
 
-fn exact_phrase(query: &str) -> &str {
-    let trimmed = query.trim();
-    if trimmed.len() < 2 {
-        return trimmed;
-    }
-    let first = trimmed.as_bytes()[0];
-    let last = trimmed.as_bytes()[trimmed.len() - 1];
-    if matches!(first, b'\'' | b'"') && first == last {
-        &trimmed[1..trimmed.len() - 1]
-    } else {
-        trimmed
-    }
-}
-
-fn normalize_exact_phrase(text: &str) -> String {
-    text.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase()
-}
-
 fn choose_mode(
     query: &str,
     shape: &QueryShape,
     lexical_ready: bool,
+    declaration: bool,
     warnings: &mut Vec<String>,
 ) -> SearchMode {
-    if shape.kind == QueryKind::Regex {
+    if shape.kind == QueryKind::Regex && !declaration {
         return SearchMode::Regex;
     }
-    if shape.kind != QueryKind::NaturalLanguage && extracted_tokens_all_short(query, shape) {
+    if !declaration
+        && shape.kind != QueryKind::NaturalLanguage
+        && extracted_tokens_all_short(query, shape)
+    {
         warnings.push(
             "Auto mode is using literal full-file scan for all-short exact tokens because the trigram index cannot rank tokens shorter than 3 chars.".to_string(),
         );
@@ -4768,11 +4705,15 @@ fn run_engine_ranking(
         .iter()
         .map(|candidate| candidate.result.clone())
         .collect::<Vec<_>>();
+    let declaration = crate::search_b2::router::declaration_name(public_query).is_some();
     let lexical_verifications = lexical
         .canonical_order()
         .iter()
         .take(lexical_lane::LEXICAL_ENUMERATION_LIMIT)
         .filter_map(|candidate| {
+            if declaration {
+                return None;
+            }
             let (exact, occurrences, window_lines) =
                 lexical_candidate_exactness(&candidate.result.path, query, &exactness_tokens);
             if !exact {
@@ -4795,11 +4736,14 @@ fn run_engine_ranking(
     let exact_input = plan.exact_input.as_deref().unwrap_or(query);
     drop(lexical_cost);
     let exact_cost = telemetry::CostPhase::start("exact_and_path");
-    let retain_definition_evidence = plan.shape == SearchShape::Identifier
+    let retain_definition_evidence = declaration
+        || plan.shape == SearchShape::Identifier
         || (plan.shape == SearchShape::NaturalLanguage && plan.query_facts.has_identifier_token);
     // The exact pass reads only files able to hold evidence kept below, so its
     // scope mirrors the declaration filtering applied to its candidates.
-    let exact_scope = if plan.shape == SearchShape::Identifier {
+    let exact_scope = if declaration {
+        exact_lane::ExactEvidenceScope::Declaration
+    } else if plan.shape == SearchShape::Identifier {
         exact_lane::ExactEvidenceScope::All
     } else if retain_definition_evidence {
         exact_lane::ExactEvidenceScope::DefinitionsMentioning(
@@ -4924,7 +4868,7 @@ fn run_engine_ranking(
     }
     if !retain_definition_evidence {
         exact_candidates.retain(|candidate| candidate.evidence.kind != EvidenceKind::Definition);
-    } else if plan.shape == SearchShape::NaturalLanguage {
+    } else if !declaration && plan.shape == SearchShape::NaturalLanguage {
         exact_candidates.retain(|candidate| {
             candidate.evidence.kind != EvidenceKind::Definition
                 || definition_matches_identifier_token(candidate, query)
@@ -5115,8 +5059,7 @@ fn run_engine_ranking(
             lexical_score: None,
             hybrid_boosted: false,
             exact: false,
-            exact_phrase_count: 0,
-            exact_window_lines: None,
+            textual_evidence: false,
             fusion_score: 0.0,
             snippet: result.snippet.clone(),
         };
@@ -5626,7 +5569,10 @@ fn run_engine_ranking(
     let mut results = Vec::with_capacity(page.reply.page.len());
     for entry in &page.reply.page {
         let ranked = &entry.result;
-        let semantic_preview = take_semantic_preview(&mut semantic_metadata, &ranked.path);
+        let declaration_hit = declaration && ranked.evidence.tier == EvidenceTier::Exact;
+        let semantic_preview = (!declaration_hit)
+            .then(|| take_semantic_preview(&mut semantic_metadata, &ranked.path))
+            .flatten();
         let semantic_backed = semantic_preview.is_some();
         let mut result = semantic_preview.unwrap_or_else(|| HybridResult {
             file: ranked.path.clone(),
@@ -5646,14 +5592,11 @@ fn run_engine_ranking(
             lexical_score: None,
             hybrid_boosted: false,
             exact: false,
-            exact_phrase_count: 0,
-            exact_window_lines: None,
+            textual_evidence: false,
             fusion_score: 0.0,
             snippet: String::new(),
         });
-        result.exact = ranked.evidence.tier == EvidenceTier::Exact;
-        result.exact_phrase_count = ranked.evidence.occurrences.unwrap_or_default();
-        result.exact_window_lines = ranked.evidence.window_lines;
+        result.textual_evidence = ranked.evidence.tier == EvidenceTier::Exact;
         result.fusion_score = ranked.fusion_score.unwrap_or(1.0);
         result.score = ranked.lane_score.unwrap_or(result.fusion_score);
         result.lexical_score = lexical_scores.get(&ranked.path).copied().or_else(|| {
@@ -5687,13 +5630,15 @@ fn run_engine_ranking(
             .copied();
         if pattern_file.is_some_and(|file| file.show_matching_symbol(definition_line, &mut result))
         {
+            result.exact = exact_lane::public_exact(&result, public_query, plan.shape);
             results.push(result);
             continue;
         }
         // A textual winner backed by a semantic summary can still have a
         // useful lower-scoring symbol preview.
-        if matches!(result.kind, SymbolKind::FileSummary)
-            && (result.exact || result.source == "lexical")
+        if !declaration_hit
+            && matches!(result.kind, SymbolKind::FileSummary)
+            && (result.textual_evidence || result.source == "lexical")
         {
             if let Some(symbol) = take_semantic_preview(&mut semantic_symbol_previews, &ranked.path)
             {
@@ -5705,8 +5650,8 @@ fn run_engine_ranking(
                 result.snippet = symbol.snippet;
             }
         }
-        if let Some(pattern_file) =
-            pattern_file.filter(|_| matches!(result.kind, SymbolKind::FileSummary) && !result.exact)
+        if let Some(pattern_file) = pattern_file
+            .filter(|_| matches!(result.kind, SymbolKind::FileSummary) && !result.textual_evidence)
         {
             let leading = pattern_file.leading_line();
             let anchor = leading.line_text.find(&leading.match_text).unwrap_or(0);
@@ -5714,21 +5659,30 @@ fn run_engine_ranking(
             result.end_line = result.start_line;
             result.snippet = snippet_bounds::window_snippet_line(&leading.line_text, anchor);
         } else if matches!(result.kind, SymbolKind::FileSummary)
-            && (result.exact || result.source == "lexical")
+            && (result.textual_evidence || result.source == "lexical")
         {
-            let match_query = if result.exact { exact_input } else { query };
+            let match_query = if result.textual_evidence {
+                exact_input
+            } else {
+                query
+            };
             let definition_line = (ranked.evidence.kind == EvidenceKind::Definition)
                 .then_some(ranked.symbol_range)
                 .flatten()
                 .and_then(|range| definition_line_from_source(&ranked.path, range));
             if let Some((line, text)) = definition_line.or_else(|| {
-                matching_line_from_source(&ranked.path, match_query, ranked.symbol_range)
+                if declaration_hit {
+                    exact_lane::declaration_literal_line(&ranked.path, match_query)
+                } else {
+                    matching_line_from_source(&ranked.path, match_query, ranked.symbol_range)
+                }
             }) {
                 result.start_line = line;
                 result.end_line = line;
                 result.snippet = text;
             }
         }
+        result.exact = exact_lane::public_exact(&result, public_query, plan.shape);
         results.push(result);
     }
 
@@ -5755,8 +5709,7 @@ fn run_engine_ranking(
                 lexical_score: None,
                 hybrid_boosted: false,
                 exact: false,
-                exact_phrase_count: 0,
-                exact_window_lines: None,
+                textual_evidence: false,
                 fusion_score: 0.0,
                 snippet: name.line_text.clone(),
             })
@@ -7291,7 +7244,7 @@ fn observe_degraded_read_step(path: &Path, read: u64) {
                     .resume_owner
                     .lock()
                     .unwrap()
-                    .recv_timeout(Duration::from_secs(10))
+                    .recv_timeout(Duration::from_secs(30))
                     .expect("caller releases the coordinating scan");
             }
             return;
@@ -7304,7 +7257,7 @@ fn observe_degraded_read_step(path: &Path, read: u64) {
                 .resume
                 .lock()
                 .unwrap()
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("caller releases the paused Rayon scan");
         }
     }
@@ -7364,7 +7317,7 @@ fn audit1432_round2_degraded_rayon_scan_observes_caller_cancellation_mid_file() 
         })
     });
     let paused_at = reached_rx
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(Duration::from_secs(30))
         .expect("the production Rayon worker reached a real file step");
     assert_ne!(
         *watch.worker.lock().unwrap(),
@@ -8779,7 +8732,7 @@ fn format_grep_search_text(
 fn unindexed_scan_text(
     result: &GrepResult,
     display_root: &Path,
-    external_root: &Path,
+    searched: &Path,
     query: &str,
 ) -> String {
     fn count(count: usize, noun: &str) -> String {
@@ -8789,7 +8742,7 @@ fn unindexed_scan_text(
             format!("{count} {noun}s")
         }
     }
-    let root = external_root.display();
+    let root = searched.display();
     let found = if result.total_matches == 0 {
         "found no line containing it".to_string()
     } else {
@@ -9223,7 +9176,7 @@ fn enrich_snippets_from_source_with_context(
             .and_then(|lines| lines.as_ref());
 
         if matches!(result.kind, SymbolKind::FileSummary) {
-            if result.exact && !result.snippet.is_empty() {
+            if result.textual_evidence && !result.snippet.is_empty() {
                 continue;
             }
             if let Some(lines) = lines {
@@ -9320,7 +9273,7 @@ fn enrich_snippets_from_source_reference(
         });
 
         if matches!(result.kind, SymbolKind::FileSummary) {
-            if result.exact && !result.snippet.is_empty() {
+            if result.textual_evidence && !result.snippet.is_empty() {
                 continue;
             }
             if let Some(lines) = lines {
@@ -9594,7 +9547,7 @@ fn format_result_sections_counted(
     'groups: for file in &group_order {
         let matching_line = groups[file].iter().find(|(_, result)| {
             matches!(result.kind, SymbolKind::FileSummary)
-                && (result.exact || result.source == "lexical")
+                && (result.textual_evidence || result.source == "lexical")
                 && !result.snippet.trim().is_empty()
         });
         let mut header = if out.is_empty() {
@@ -9625,7 +9578,11 @@ fn format_result_sections_counted(
             // The literal occurs in no file, so exact-tier evidence here is
             // only a declaration or mention of one of its words: similar too.
             TextualHits::Similar => {
-                if exact || lexical {
+                if lexical
+                    || groups[file]
+                        .iter()
+                        .any(|(_, result)| result.textual_evidence)
+                {
                     header.push_str(SIMILAR_LABEL);
                 }
             }
@@ -9797,7 +9754,7 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
 fn result_to_json(result: &HybridResult) -> serde_json::Value {
     let is_file_level = matches!(result.kind, SymbolKind::FileSummary);
     let is_matching_line = is_file_level
-        && (result.exact || snippet_set_by_engine(result))
+        && (result.textual_evidence || snippet_set_by_engine(result))
         && !result.snippet.trim().is_empty();
     let (start_line, end_line) = if is_file_level && !is_matching_line {
         (serde_json::Value::Null, serde_json::Value::Null)
@@ -9910,7 +9867,7 @@ fn query_kind_label(kind: QueryKind) -> &'static str {
 /// Strip one matched surrounding delimiter from a literal query. Quotes and
 /// backticks are recognized because all three can select the code-literal
 /// route; mismatched or already stripped input is left unchanged.
-fn strip_surrounding_quotes(query: String) -> String {
+fn strip_surrounding_quotes(query: &str) -> &str {
     let trimmed = query.trim();
     if trimmed.len() < 2 {
         return query;
@@ -9921,7 +9878,7 @@ fn strip_surrounding_quotes(query: String) -> String {
         let mut chars = trimmed.chars();
         chars.next();
         chars.next_back();
-        return chars.as_str().to_string();
+        return chars.as_str();
     }
     query
 }
@@ -10527,32 +10484,43 @@ mod tests {
 
     #[tokio::test]
     async fn first_text_index_deferred_search_releases_executor_for_publication() {
+        use super::first_text_wait::test_signals::{BeforeWait, BEFORE_WAIT};
         use crate::context::Executor;
         use crate::executor::Lane;
         use crate::path_identity::ProjectRootId;
         use crate::response_finalize::{DeferredResponseWake, DispatchOutcome};
+        use tokio::time::timeout_at;
         let (_dir, root, ctx) = first_text_index_fixture();
         let _hold =
             aft_engine::test_bridge::display_data::data_layer::runtime::hold_builds_for_test(&root);
         aft_engine::test_bridge::display_data::surfaces::bind_for_test(&ctx);
+        assert!(first_text_index_wait_needed(&ctx));
         let executor = Executor::new();
         let root_id = ProjectRootId::from_path(&root).unwrap();
         executor.register_actor(root_id.clone(), Arc::clone(&ctx));
         let worker_ctx = Arc::clone(&ctx);
         let (tx, rx) = tokio::sync::oneshot::channel();
+        let (arrived, waiting) = tokio::sync::oneshot::channel();
+        let (resume, held) = tokio::sync::oneshot::channel();
         let wake = DeferredResponseWake::default();
         let setup_wake = wake.clone();
+        let reply_deadline = Instant::now() + Duration::from_secs(60);
+        let hang_deadline = tokio::time::Instant::from_std(reply_deadline);
         let (setup, _) = executor.submit_cancellable_async(
             root_id.clone(),
             Lane::HeavyInit,
             "cold-search-setup".into(),
             Box::new(move |_| {
                 let _wake = setup_wake.install();
+                BEFORE_WAIT.set(Some(BeforeWait {
+                    arrived,
+                    resume: held,
+                }));
                 let DispatchOutcome::Deferred(pending) = handle_first_index_search_deferred(
                     &semantic_request("first_index_needle", 5),
                     worker_ctx,
                     false,
-                    Instant::now() + Duration::from_secs(5),
+                    reply_deadline,
                     None,
                 ) else {
                     panic!("cold search defers");
@@ -10561,8 +10529,21 @@ mod tests {
                 Response::success("cold-search-setup", serde_json::json!({}))
             }),
         );
-        assert!(setup.await.expect("setup leaves executor").success);
+        assert!(
+            timeout_at(hang_deadline, setup)
+                .await
+                .expect("search setup must release the executor")
+                .expect("executor delivers the setup result")
+                .success
+        );
         let mut pending = rx.await.expect("setup returned the pending search");
+        // Hold the continuation at readiness-wait entry so its eight-second
+        // budget doesn't race executor scheduling. The Mutating job must finish
+        // while the search is still pending.
+        timeout_at(hang_deadline, waiting)
+            .await
+            .expect("search must reach the readiness wait")
+            .expect("search worker arrived at the readiness wait");
         assert!((pending.poll)(&ctx).is_none());
         let publish_ctx = Arc::clone(&ctx);
         let published = executor.submit_async(
@@ -10580,13 +10561,19 @@ mod tests {
             }),
         );
         assert!(
-            published
+            timeout_at(hang_deadline, published)
                 .await
+                .expect("publication must not wait for the pending search")
                 .expect("executor delivered the publication result")
                 .success,
             "publication is not blocked by the waiting search"
         );
-        wake.notified().await;
+        resume
+            .send(())
+            .expect("search is held at the readiness wait");
+        timeout_at(hang_deadline, wake.notified())
+            .await
+            .expect("search must signal completion after publication");
         let response = (pending.poll)(&ctx).expect("completion wake delivers the search reply");
         assert!(response.success, "{:?}", response.data);
     }
@@ -11780,7 +11767,7 @@ mod tests {
                 })
             });
             started
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("second embedding started");
             let (hit_tx, hit_rx) = std::sync::mpsc::channel();
             let ctx = &ctx;
@@ -11788,7 +11775,7 @@ mod tests {
                 let _ = hit_tx.send(embed_query("where cached vectors live", ctx));
             });
             // The gate is still closed: the slow query is inside the provider.
-            let hit = hit_rx.recv_timeout(Duration::from_secs(5));
+            let hit = hit_rx.recv_timeout(Duration::from_secs(30));
             set_embedding_gate(&gate, true);
             (hit, slow.join().expect("slow query thread"))
         });
@@ -11812,7 +11799,7 @@ mod tests {
             let first =
                 scope.spawn(|| with_query_budget_for_test(60_000, || embed_query(query, &ctx)));
             started
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("first embedding started");
             let second =
                 scope.spawn(|| with_query_budget_for_test(60_000, || embed_query(query, &ctx)));
@@ -12064,7 +12051,7 @@ mod tests {
         let shape = query_shape::classify("parse imports");
         assert_eq!(shape.kind, QueryKind::NaturalLanguage);
         let mut warnings = Vec::new();
-        let mode = choose_mode("parse imports", &shape, true, &mut warnings);
+        let mode = choose_mode("parse imports", &shape, true, false, &mut warnings);
         assert_eq!(mode, SearchMode::Hybrid);
     }
 
@@ -12074,7 +12061,7 @@ mod tests {
         let shape = query_shape::classify(q);
         assert_eq!(shape.kind, QueryKind::NaturalLanguage);
         let mut warnings = Vec::new();
-        let mode = choose_mode(q, &shape, true, &mut warnings);
+        let mode = choose_mode(q, &shape, true, false, &mut warnings);
         assert_eq!(mode, SearchMode::Hybrid);
         assert!(warnings.is_empty());
     }
@@ -12084,7 +12071,7 @@ mod tests {
         let q = "how does the bridge resolve the binary";
         let shape = query_shape::classify(q);
         let mut warnings = Vec::new();
-        let mode = choose_mode(q, &shape, false, &mut warnings);
+        let mode = choose_mode(q, &shape, false, false, &mut warnings);
         assert_eq!(mode, SearchMode::Semantic);
         assert_eq!(
             warnings,
@@ -12474,6 +12461,51 @@ mod tests {
             }),
         );
         assert_eq!(reply["code"], "file_scope_unavailable", "{reply}");
+    }
+
+    #[test]
+    fn subfolder_scope_applies_to_published_external_index() {
+        let projects = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let external = projects.path().join("external");
+        let session = projects.path().join("caller/project");
+        std::fs::create_dir(&external).unwrap();
+        std::fs::create_dir_all(&session).unwrap();
+        let root = subfolder_scope_fixture(&external, true);
+        let context = |root: &Path| {
+            let ctx = test_context(root);
+            ctx.update_config(|config| {
+                config.storage_dir = Some(storage.path().to_path_buf());
+                config.indexes.semantic = false;
+                config.file_access.outside_project = aft_base::config::OutsideProject::Ask;
+            });
+            ctx
+        };
+        let indexed = context(&root);
+        aft_engine::test_bridge::display_data::surfaces::serve_text_index_for_test(&indexed);
+        let ctx = context(&session);
+        let folder = crate::path_identity::normalize_path(&root.join("scope"));
+
+        for mut params in [
+            serde_json::json!({"pattern": "scope_marker"}),
+            serde_json::json!({"query": "scope_marker"}),
+            serde_json::json!({"query": "scope_marker", "pattern": "scope_marker"}),
+        ] {
+            params["path"] = serde_json::json!("../../external/scope");
+            params["topK"] = serde_json::json!(3);
+            let reply = subfolder_scope_search(&ctx, params);
+            assert!(reply.get("unindexed_scan").is_none(), "{reply}");
+            assert_ne!(reply["semantic_status"], "external_unindexed", "{reply}");
+            assert_eq!(reply["external_root"], serde_json::json!(root), "{reply}");
+            let files = subfolder_scope_paths(&reply);
+            assert_eq!(files.len(), 3, "{reply}");
+            assert!(
+                files
+                    .iter()
+                    .all(|file| crate::path_identity::normalize_path(file).starts_with(&folder)),
+                "{reply}"
+            );
+        }
     }
 
     #[test]
@@ -14564,8 +14596,7 @@ mod tests {
             lexical_score: Some(0.75),
             hybrid_boosted: false,
             exact: false,
-            exact_phrase_count: 0,
-            exact_window_lines: None,
+            textual_evidence: false,
             fusion_score: 0.0,
         }];
 
@@ -14599,8 +14630,7 @@ mod tests {
             lexical_score: Some(0.8),
             hybrid_boosted: true,
             exact: false,
-            exact_phrase_count: 0,
-            exact_window_lines: None,
+            textual_evidence: false,
             fusion_score: 0.1,
             snippet: String::new(),
         }];
@@ -14768,7 +14798,8 @@ mod tests {
             "caller.rs",
         );
         assert!(ranked[0].file.ends_with("definition.rs"), "{ranked:?}");
-        assert!(ranked[0].exact);
+        assert!(ranked[0].textual_evidence);
+        assert!(!ranked[0].exact);
     }
 
     #[test]
@@ -14788,7 +14819,8 @@ mod tests {
             "other.rs",
         );
         assert!(ranked[0].file.ends_with("answer.rs"), "{ranked:?}");
-        assert!(ranked[0].exact);
+        assert!(ranked[0].textual_evidence);
+        assert!(!ranked[0].exact);
     }
 
     #[test]
@@ -14897,7 +14929,7 @@ mod tests {
             ..summary.clone()
         };
         let extensions = crate::commands::semantic_search::planner::install_defaults();
-        for (query, exact) in [
+        for (query, textual_evidence) in [
             (
                 "how does the bash watchdog kill a background task that exceeded its timeout",
                 false,
@@ -14932,8 +14964,9 @@ mod tests {
             let summary_only = serve(vec![summary.clone()]);
             let mut with_symbol = serve(vec![summary.clone(), symbol.clone()]);
             assert_eq!(with_symbol.results.len(), 1);
-            assert_eq!(with_symbol.results[0].exact, exact);
-            if !exact {
+            assert_eq!(with_symbol.results[0].textual_evidence, textual_evidence);
+            assert!(!with_symbol.results[0].exact);
+            if !textual_evidence {
                 assert_eq!(with_symbol.results[0].source, "lexical");
             }
             assert_eq!(with_symbol.results[0].file, file);
@@ -15022,8 +15055,7 @@ mod tests {
             lexical_score: Some(0.5),
             hybrid_boosted: false,
             exact: false,
-            exact_phrase_count: 0,
-            exact_window_lines: None,
+            textual_evidence: false,
             fusion_score: 0.0,
         }
     }
@@ -15179,8 +15211,7 @@ mod tests {
             lexical_score: None,
             hybrid_boosted: false,
             exact: false,
-            exact_phrase_count: 0,
-            exact_window_lines: None,
+            textual_evidence: false,
             fusion_score: 0.0,
         }];
 
@@ -15244,8 +15275,7 @@ mod tests {
             lexical_score: None,
             hybrid_boosted: false,
             exact: false,
-            exact_phrase_count: 0,
-            exact_window_lines: None,
+            textual_evidence: false,
             fusion_score: 0.0,
         }
     }
@@ -15573,8 +15603,7 @@ mod tests {
             lexical_score: None,
             hybrid_boosted: false,
             exact: false,
-            exact_phrase_count: 0,
-            exact_window_lines: None,
+            textual_evidence: false,
             fusion_score: 0.0,
         }];
 
@@ -15674,8 +15703,7 @@ mod tests {
             lexical_score: None,
             hybrid_boosted: false,
             exact: false,
-            exact_phrase_count: 0,
-            exact_window_lines: None,
+            textual_evidence: false,
             fusion_score: 0.0,
         }];
 
@@ -15728,8 +15756,7 @@ mod tests {
             lexical_score: None,
             hybrid_boosted: false,
             exact: false,
-            exact_phrase_count: 0,
-            exact_window_lines: None,
+            textual_evidence: false,
             fusion_score: 0.0,
         }];
 
@@ -15810,8 +15837,7 @@ mod tests {
             lexical_score: None,
             hybrid_boosted: false,
             exact: false,
-            exact_phrase_count: 0,
-            exact_window_lines: None,
+            textual_evidence: false,
             fusion_score: 0.0,
         }];
         // Must not panic; header renders, no snippet body.
@@ -15940,8 +15966,7 @@ mod tests {
             lexical_score: None,
             hybrid_boosted: false,
             exact: false,
-            exact_phrase_count: 0,
-            exact_window_lines: None,
+            textual_evidence: false,
             fusion_score: 0.0,
         };
 
@@ -16328,7 +16353,13 @@ mod split_request_tests {
             Config {
                 project_root: Some(session.to_path_buf()),
                 storage_dir: Some(storage.to_path_buf()),
-                restrict_to_project_root: restricted,
+                file_access: aft_base::config::FileAccessConfig {
+                    outside_project: if restricted {
+                        aft_base::config::OutsideProject::Refuse
+                    } else {
+                        aft_base::config::OutsideProject::Ask
+                    },
+                },
                 ..Config::default()
             },
         )

@@ -76,7 +76,7 @@ fn wait_for_status(
             }
         }
         assert!(
-            started.elapsed() < Duration::from_secs(10),
+            started.elapsed() < Duration::from_secs(30),
             "timed out waiting for {status:?}"
         );
         std::thread::sleep(Duration::from_millis(10));

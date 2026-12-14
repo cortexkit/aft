@@ -521,7 +521,7 @@ impl AppContext {
             "features": {
                 "format_on_edit": config.format_on_edit,
                 "validate_on_edit": config.validate_on_edit.as_deref().unwrap_or("off"),
-                "restrict_to_project_root": config.restrict_to_project_root,
+                "file_access": config.file_access,
                 "search_index": config.indexes.trigram,
                 "semantic_search": config.indexes.semantic,
                 "callgraph_store": config.indexes.callgraph,

@@ -1,6 +1,8 @@
 //! Agent-facing tool → native command translation (subc edge only).
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
@@ -42,6 +44,42 @@ fn invalid_request(message: impl Into<String>) -> TranslateError {
         code: "invalid_request",
         message: message.into(),
     }
+}
+
+fn trim_argument_keys(
+    map: &mut Map<String, Value>,
+    context: fmt::Arguments<'_>,
+    accepts: impl Fn(&str) -> bool,
+) -> Result<(), TranslateError> {
+    let mut padded = BTreeMap::new();
+    for key in map.keys() {
+        let trimmed = key.trim();
+        if trimmed == key.as_str() {
+            continue;
+        }
+        let first = if map.contains_key(trimmed) {
+            Some(trimmed)
+        } else {
+            padded.insert(trimmed, key.as_str())
+        };
+        if let Some(first) = first {
+            return Err(invalid_request(format!(
+                "{context}Duplicate keys after trimming whitespace: {first:?}, {key:?}"
+            )));
+        }
+    }
+
+    // Keep an unrecognized key's spelling for the existing validation error.
+    let renames: Vec<_> = padded
+        .into_iter()
+        .filter(|(trimmed, _)| accepts(trimmed))
+        .map(|(trimmed, original)| (trimmed.to_owned(), original.to_owned()))
+        .collect();
+    for (trimmed, original) in renames {
+        let value = map.remove(&original).expect("key collected from this map");
+        map.insert(trimmed, value);
+    }
+    Ok(())
 }
 
 fn path_string<'a>(value: Option<&'a Value>, property: &str) -> Result<&'a str, TranslateError> {
@@ -189,6 +227,13 @@ fn parse_stringified_collection(
 
 /// Normalize the aliases accepted by zoom and reject conflicts.
 pub fn normalize_zoom_aliases(map: &mut Map<String, Value>) -> Result<(), TranslateError> {
+    normalize_zoom_arguments(map, false)
+}
+
+fn normalize_zoom_arguments(
+    map: &mut Map<String, Value>,
+    trim_keys: bool,
+) -> Result<(), TranslateError> {
     let mut batch = Vec::new();
     if let Some(mut value) = map.remove("batch") {
         parse_stringified_collection(&mut value, "batch", "an array of {target, symbols}", false)?;
@@ -199,6 +244,9 @@ pub fn normalize_zoom_aliases(map: &mut Map<String, Value>) -> Result<(), Transl
                 invalid_request("'batch' must be a non-empty array of {target, symbols}")
             })?;
         for (index, entry) in entries.iter_mut().enumerate() {
+            if trim_keys {
+                trim_zoom_entry_keys(entry, format_args!("zoom: batch[{index}] contains "))?;
+            }
             normalize_zoom_entry(entry, &format!("batch[{index}]."))?;
         }
         batch.append(entries);
@@ -232,6 +280,9 @@ pub fn normalize_zoom_aliases(map: &mut Map<String, Value>) -> Result<(), Transl
             }
         };
         for (index, mut entry) in entries.into_iter().enumerate() {
+            if trim_keys {
+                trim_zoom_entry_keys(&mut entry, format_args!("zoom: targets[{index}] contains "))?;
+            }
             if zoom_target_entry_is_empty(&entry) {
                 continue;
             }
@@ -248,24 +299,94 @@ pub fn normalize_zoom_aliases(map: &mut Map<String, Value>) -> Result<(), Transl
     Ok(())
 }
 
+fn trim_zoom_entry_keys(
+    entry: &mut Value,
+    context: fmt::Arguments<'_>,
+) -> Result<(), TranslateError> {
+    if let Some(item) = entry.as_object_mut() {
+        trim_argument_keys(item, context, |key| {
+            matches!(
+                key,
+                "target" | "path" | "filePath" | "url" | "symbol" | "symbols"
+            )
+        })?;
+    }
+    Ok(())
+}
+
 /// Normalize the path and option aliases accepted in an agent tool call.
-pub fn normalize_path_arguments(bare_name: &str, args: Value) -> Result<Value, TranslateError> {
-    let mut map = match args {
-        Value::Object(map) => map,
-        _ => return Err(invalid_request("tool arguments must be an object")),
-    };
+pub fn normalize_path_arguments(bare_name: &str, mut args: Value) -> Result<Value, TranslateError> {
+    normalize_tool_arguments(bare_name, &mut args, false)?;
+    Ok(args)
+}
+
+fn trim_tool_argument_keys(
+    bare_name: &str,
+    map: &mut Map<String, Value>,
+) -> Result<(), TranslateError> {
+    trim_argument_keys(map, format_args!(""), |key| match bare_name {
+        "edit" => is_edit_root_key(key),
+        // These translators pass arguments through to the native command.
+        // Do not turn unknown keys into request metadata or other native fields.
+        "bash_status" => matches!(
+            key,
+            "taskId"
+                | "task_id"
+                | "params"
+                | "outputMode"
+                | "output_mode"
+                | "outputOffset"
+                | "output_offset"
+                | "stderrOffset"
+                | "stderr_offset"
+                | "structured_output"
+        ),
+        "bash_kill" => matches!(key, "taskId" | "task_id" | "params"),
+        "bash_write" => matches!(key, "taskId" | "task_id" | "params" | "input"),
+        "bash_watch" => matches!(
+            key,
+            "taskId"
+                | "task_id"
+                | "params"
+                | "timeoutMs"
+                | "timeout_ms"
+                | "deliver"
+                | "pattern"
+                | "background"
+                | "once"
+        ),
+        _ => true,
+    })
+}
+
+pub(crate) fn normalize_tool_arguments(
+    bare_name: &str,
+    args: &mut Value,
+    effective_hashline: bool,
+) -> Result<(), TranslateError> {
+    if bare_name == "edit" && effective_hashline {
+        if let Some(map) = args.as_object_mut() {
+            trim_argument_keys(map, format_args!(""), |key| key == "patch")?;
+        }
+        // The hashline grammar owns its shape errors, including a non-object root.
+        return Ok(());
+    }
+    let map = args
+        .as_object_mut()
+        .ok_or_else(|| invalid_request("tool arguments must be an object"))?;
+    trim_tool_argument_keys(bare_name, map)?;
 
     match bare_name {
         "read" | "write" | "move" => {
-            normalize_path_alias_pair(&mut map, "path", "filePath", false)?;
+            normalize_path_alias_pair(map, "path", "filePath", false)?;
         }
-        "edit" => normalize_edit_arguments(&mut map)?,
-        "zoom" => normalize_zoom_aliases(&mut map)?,
+        "edit" => normalize_edit_arguments(map)?,
+        "zoom" => normalize_zoom_arguments(map, true)?,
         "callgraph" => {
-            normalize_path_alias_pair(&mut map, "path", "filePath", false)?;
-            normalize_path_alias_pair(&mut map, "toPath", "toFile", false)?;
+            normalize_path_alias_pair(map, "path", "filePath", false)?;
+            normalize_path_alias_pair(map, "toPath", "toFile", false)?;
         }
-        "safety" => normalize_path_alias_pair(&mut map, "path", "filePath", false)?,
+        "safety" => normalize_path_alias_pair(map, "path", "filePath", false)?,
         "grep" if map.get("path").is_some_and(Value::is_array) => {
             let paths = map["path"].as_array().expect("checked by the guard");
             if paths.is_empty() {
@@ -290,7 +411,32 @@ pub fn normalize_path_arguments(bare_name: &str, args: Value) -> Result<Value, T
         _ => {}
     }
 
-    Ok(Value::Object(map))
+    Ok(())
+}
+
+/// A deferred shell call needs the same key spellings for permission checks,
+/// observation, and dispatch, even though it doesn't use the shared runner.
+pub fn normalize_deferred_shell_argument_keys(args: &mut Value) -> Result<(), TranslateError> {
+    if let Some(map) = args.as_object_mut() {
+        trim_tool_argument_keys("bash", map)?;
+    }
+    Ok(())
+}
+
+fn is_edit_root_key(key: &str) -> bool {
+    matches!(
+        key,
+        "path"
+            | "filePath"
+            | "appendContent"
+            | "edits"
+            | "symbol"
+            | "content"
+            | "oldString"
+            | "newString"
+            | "replaceAll"
+            | "occurrence"
+    )
 }
 
 fn normalize_edit_arguments(map: &mut Map<String, Value>) -> Result<(), TranslateError> {
@@ -313,21 +459,7 @@ fn normalize_edit_arguments(map: &mut Map<String, Value>) -> Result<(), Translat
 
     let unknown_root_keys = map
         .keys()
-        .filter(|key| {
-            !matches!(
-                key.as_str(),
-                "path"
-                    | "filePath"
-                    | "appendContent"
-                    | "edits"
-                    | "symbol"
-                    | "content"
-                    | "oldString"
-                    | "newString"
-                    | "replaceAll"
-                    | "occurrence"
-            )
-        })
+        .filter(|key| !is_edit_root_key(key))
         .cloned()
         .collect::<Vec<_>>();
     if !unknown_root_keys.is_empty() {
@@ -335,7 +467,7 @@ fn normalize_edit_arguments(map: &mut Map<String, Value>) -> Result<(), Translat
     }
 
     validate_symbol_mode_pair(map)?;
-    let modes = edit_modes_present(map);
+    let modes = edit_modes_present(map)?;
     if modes.len() > 1 {
         return Err(invalid_request(format!(
             "edit: conflicting modes: {}. Omit unused optional fields entirely; do not send empty strings or empty arrays for them.",
@@ -460,7 +592,7 @@ fn validate_symbol_mode_pair(map: &Map<String, Value>) -> Result<(), TranslateEr
     }
 }
 
-fn edit_modes_present(map: &mut Map<String, Value>) -> Vec<&'static str> {
+fn edit_modes_present(map: &mut Map<String, Value>) -> Result<Vec<&'static str>, TranslateError> {
     // Some hosts serialize every optional field with an empty sentinel. Remove
     // fields that cannot select a mode so later translation cannot revive them.
     let has_append_content = is_non_empty_string(map.get("appendContent"));
@@ -468,7 +600,7 @@ fn edit_modes_present(map: &mut Map<String, Value>) -> Vec<&'static str> {
         map.remove("appendContent");
     }
 
-    let has_edits = normalize_edit_array_sentinels(map);
+    let has_edits = normalize_edit_array_sentinels(map)?;
     if !has_edits {
         map.remove("edits");
     }
@@ -509,7 +641,7 @@ fn edit_modes_present(map: &mut Map<String, Value>) -> Vec<&'static str> {
     if has_single_edit {
         modes.push("oldString/newString");
     }
-    modes
+    Ok(modes)
 }
 
 fn is_non_empty_string(value: Option<&Value>) -> bool {
@@ -583,43 +715,32 @@ fn is_default_occurrence(value: Option<&Value>) -> bool {
 /// whether any real edit items remain, i.e. whether the `edits` mode is still
 /// claimed. A non-empty malformed string (or a non-array root) stays an edits
 /// claim so the existing parser can report its specific validation error.
-fn normalize_edit_array_sentinels(map: &mut Map<String, Value>) -> bool {
-    let Some(value) = map.get("edits") else {
-        return false;
+fn normalize_edit_array_sentinels(map: &mut Map<String, Value>) -> Result<bool, TranslateError> {
+    let Some(value) = map.get_mut("edits") else {
+        return Ok(false);
     };
-    match value {
-        Value::Array(items) => {
-            let survivors: Vec<Value> = items
-                .iter()
-                .filter(|item| !is_edit_sentinel_item(item))
-                .cloned()
-                .collect();
-            if survivors.is_empty() {
-                false
-            } else {
-                map.insert("edits".to_string(), Value::Array(survivors));
-                true
-            }
-        }
-        Value::String(raw) if raw.is_empty() => false,
-        Value::String(raw) => match serde_json::from_str::<Value>(raw) {
-            Ok(Value::Array(items)) => {
-                let survivors: Vec<Value> = items
-                    .iter()
-                    .filter(|item| !is_edit_sentinel_item(item))
-                    .cloned()
-                    .collect();
-                if survivors.is_empty() {
-                    false
-                } else {
-                    map.insert("edits".to_string(), Value::Array(survivors));
-                    true
-                }
-            }
-            _ => true,
-        },
-        _ => false,
+    if let Value::String(raw) = value {
+        let Ok(parsed @ Value::Array(_)) = serde_json::from_str(raw) else {
+            return Ok(!raw.is_empty());
+        };
+        *value = parsed;
     }
+    let Value::Array(items) = value else {
+        return Ok(false);
+    };
+    // Padded fields can carry real payload or collide even in an item that
+    // would otherwise be discarded as an omitted-value sentinel.
+    for (index, item) in items.iter_mut().enumerate() {
+        if let Some(item) = item.as_object_mut() {
+            trim_argument_keys(
+                item,
+                format_args!("edit: edits[{index}] contains "),
+                |key| is_edit_item_key(key) || matches!(key, "oldText" | "newText"),
+            )?;
+        }
+    }
+    items.retain(|item| !is_edit_sentinel_item(item));
+    Ok(!items.is_empty())
 }
 
 fn format_unknown_keys(mut keys: Vec<String>) -> String {
@@ -819,21 +940,23 @@ fn normalize_item_alias(item: &mut Map<String, Value>, canonical: &str, legacy: 
     }
 }
 
+fn is_edit_item_key(key: &str) -> bool {
+    matches!(
+        key,
+        "oldString"
+            | "newString"
+            | "replaceAll"
+            | "occurrence"
+            | "startLine"
+            | "endLine"
+            | "content"
+    )
+}
+
 fn validate_edit_item_keys(item: &Map<String, Value>, index: usize) -> Result<(), TranslateError> {
     let unknown = item
         .keys()
-        .filter(|key| {
-            !matches!(
-                key.as_str(),
-                "oldString"
-                    | "newString"
-                    | "replaceAll"
-                    | "occurrence"
-                    | "startLine"
-                    | "endLine"
-                    | "content"
-            )
-        })
+        .filter(|key| !is_edit_item_key(key))
         .cloned()
         .collect::<Vec<_>>();
     if unknown.is_empty() {
@@ -1206,6 +1329,23 @@ fn spelling_only_edit_target(_resolved: &str) -> bool {
 /// take, so a real glob is refused before any request is dispatched.
 pub fn subc_translate_owned_with_edit_target_probe(
     bare_name: &str,
+    mut agent_args: Value,
+    project_root: &Path,
+    ctx: TranslateContext,
+    edit_target_is_glob: &dyn Fn(&str) -> bool,
+) -> Result<Translated, TranslateError> {
+    normalize_tool_arguments(bare_name, &mut agent_args, ctx.effective_hashline)?;
+    translate_normalized_arguments(
+        bare_name,
+        agent_args,
+        project_root,
+        ctx,
+        edit_target_is_glob,
+    )
+}
+
+pub(crate) fn translate_normalized_arguments(
+    bare_name: &str,
     agent_args: Value,
     project_root: &Path,
     ctx: TranslateContext,
@@ -1236,7 +1376,6 @@ pub fn subc_translate_owned_with_edit_target_probe(
                 ),
             });
     }
-    let agent_args = normalize_path_arguments(bare_name, agent_args)?;
     match bare_name {
         "bash" => translate_bash(agent_args, project_root),
         "powershell" => translate_powershell(agent_args, project_root),
@@ -1431,6 +1570,12 @@ fn translate_bash(args: Value, project_root: &Path) -> Result<Translated, Transl
         "block_to_completion".to_string(),
         Value::Bool(block_to_completion),
     );
+    if let Some(structured_output) = map_in.get("structured_output") {
+        out.insert(
+            "structured_output".to_string(),
+            Value::Bool(coerce_boolean(structured_output)),
+        );
+    }
 
     if let Some(permissions_granted) = map_in.get("permissions_granted") {
         out.insert(
@@ -1710,6 +1855,17 @@ fn translate_read(args: Value, project_root: &Path) -> Result<Translated, Transl
             "vision_capability".to_string(),
             Value::Bool(vision_capability),
         );
+    }
+    // Code-mode callers may need the plain lines from the same capture as the
+    // Hashline tag, rather than ordinary raw text from a separate open.
+    let raw_text = map_in.get("raw_text");
+    if raw_text.and_then(Value::as_str) == Some(crate::commands::read::HASHLINE_RAW_TEXT_MODE) {
+        out.insert(
+            "raw_text".to_string(),
+            Value::from(crate::commands::read::HASHLINE_RAW_TEXT_MODE),
+        );
+    } else if raw_text.and_then(model_boolean) == Some(true) {
+        out.insert("raw_text".to_string(), Value::Bool(true));
     }
 
     Ok(Translated {
@@ -2877,6 +3033,10 @@ fn translate_inspect(args: Value, project_root: &Path) -> Result<Translated, Tra
 
     if let Some(top_k) = coerce_optional_int_result(map_in.get("topK"), "topK", 1, 100)? {
         out.insert("topK".to_string(), Value::Number(top_k.into()));
+    }
+
+    if let Some(include_tests) = map_in.get("includeTests").and_then(Value::as_bool) {
+        out.insert("includeTests".into(), Value::Bool(include_tests));
     }
 
     Ok(Translated {
@@ -4795,6 +4955,22 @@ mod tests {
     }
 
     #[test]
+    fn bash_foreground_structured_output_preserves_explicit_boolean() {
+        for flag in [true, false] {
+            let translated = subc_translate_owned(
+                "bash",
+                serde_json::json!({"command": "printf ok", "structured_output": flag}),
+                Path::new("/project"),
+            )
+            .expect("bash must translate");
+            assert_eq!(
+                translated.args.get("structured_output"),
+                Some(&Value::Bool(flag))
+            );
+        }
+    }
+
+    #[test]
     fn bash_companion_translation_maps_catalog_keys_and_keeps_native_ones() {
         // Catalog spelling from a model.
         let translated = subc_translate_owned(
@@ -4864,6 +5040,7 @@ mod model_boolean_tests {
             ("bash", json!({"command": "true"}), "block_to_completion"),
             ("bash", json!({"command": "true"}), "permissions_requested"),
             ("read", json!({"path": "file.ts"}), "vision_capability"),
+            ("read", json!({"path": "file.ts"}), "raw_text"),
             ("search", json!({"query": "needle"}), "includeTests"),
             ("outline", json!({"target": "src"}), "files"),
             ("outline", json!({"target": "src"}), "includeTests"),
@@ -5140,11 +5317,129 @@ mod hashline_translation_tests {
             .split("if bare_name == \"edit\" && ctx.effective_hashline")
             .nth(1)
             .unwrap()
-            .split("let agent_args = normalize_path_arguments")
+            .split("match bare_name")
             .next()
             .unwrap();
         assert!(branch.contains("let Value::Object(mut args) = translation.to_native_args()"));
         assert!(!branch.contains(".cloned()"));
+    }
+}
+
+#[cfg(test)]
+mod padded_argument_key_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn search_accepts_padded_root_keys_without_trimming_values() {
+        let translated = subc_translate_owned(
+            "search",
+            json!({"\t query ": "  find the client  ", "topK\n": 2}),
+            Path::new("/project"),
+        )
+        .unwrap();
+        assert_eq!(translated.args["query"], "  find the client  ");
+        assert_eq!(translated.args["top_k"], 2);
+    }
+
+    #[test]
+    fn zoom_accepts_padded_batch_item_keys_in_array_and_string_forms() {
+        let items = json!([{ " target": "https://example.test/docs", "symbols ": ["Overview"] }]);
+        for batch in [items.clone(), json!(items.to_string())] {
+            let translated =
+                subc_translate_owned("zoom", json!({ "batch ": batch }), Path::new("/project"))
+                    .unwrap();
+            assert_eq!(
+                translated.args["targets"],
+                json!([{
+                    "file": "https://example.test/docs",
+                    "symbols": ["Overview"],
+                    "target_label": "https://example.test/docs"
+                }])
+            );
+        }
+    }
+
+    #[test]
+    fn edit_accepts_padded_aliases_in_a_stringified_batch() {
+        let translated = subc_translate_owned(
+            "edit",
+            json!({
+                " path ": "edit.json",
+                "edits ": r#"[{"oldText  ":"before"," newText":"after"}]"#,
+            }),
+            Path::new("/project"),
+        )
+        .unwrap();
+        assert_eq!(translated.command, "batch");
+        assert_eq!(
+            translated.args["edits"],
+            json!([{"match": "before", "replacement": "after"}])
+        );
+    }
+
+    #[test]
+    fn hashline_edit_accepts_a_padded_patch_key() {
+        let translated = subc_translate_owned_with_context(
+            "edit",
+            json!({ "patch ": "patch text" }),
+            Path::new("/project"),
+            TranslateContext {
+                effective_hashline: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(translated.command, "hashline_edit");
+        assert_eq!(translated.args["patch"], "patch text");
+    }
+
+    #[test]
+    fn trimming_collisions_are_refused_with_both_spellings() {
+        let project = Path::new("/project");
+        let root =
+            subc_translate_owned("search", json!({" query": "one", "query ": "two"}), project)
+                .unwrap_err();
+        assert_eq!(root.code, "invalid_request");
+        assert!(root.message.contains(r#"" query""#), "{root:?}");
+        assert!(root.message.contains(r#""query ""#), "{root:?}");
+
+        let item = subc_translate_owned(
+            "edit",
+            json!({"path": "edit.json", "edits": [{"oldString": "", "newString": "", "newString  ": ""}]}),
+            project,
+        )
+        .unwrap_err();
+        assert_eq!(item.code, "invalid_request");
+        assert_eq!(
+            item.message,
+            r#"edit: edits[0] contains Duplicate keys after trimming whitespace: "newString", "newString  ""#
+        );
+    }
+
+    #[test]
+    fn unrecognized_edit_keys_keep_their_original_refusal_text() {
+        let project = Path::new("/project");
+        let root = subc_translate_owned(
+            "edit",
+            json!({"path": "edit.json", "appendContent": "text", "oops ": true}),
+            project,
+        )
+        .unwrap_err();
+        assert_eq!(root.code, "invalid_request");
+        assert_eq!(root.message, r#"Unrecognized keys: "oops ""#);
+
+        let item = subc_translate_owned(
+            "edit",
+            json!({"path": "edit.json", "edits": [{"oldString": "before", "newString": "after", "oops": true, " typo ": true}]}),
+            project,
+        )
+        .unwrap_err();
+        assert_eq!(item.code, "invalid_request");
+        assert_eq!(
+            item.message,
+            r#"edit: edits[0] contains Unrecognized keys: " typo ", "oops""#
+        );
     }
 }
 

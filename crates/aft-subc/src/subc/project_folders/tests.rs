@@ -333,7 +333,6 @@ async fn spend_usage_project_stamp_lives_for_the_extra_folder_hold() {
         reliable_tx,
         lossy_overflow: Arc::default(),
         lossy_seq: Arc::default(),
-        fleet_status_client: FleetStatusClient::channel(1).0,
     };
     let storage = extra_dir.path().join("storage");
     let runtime = || Runtime {
@@ -437,7 +436,6 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
         reliable_tx,
         lossy_overflow: Arc::default(),
         lossy_seq: Arc::default(),
-        fleet_status_client: FleetStatusClient::channel(1).0,
     };
     let runtime = || Runtime {
         app: &app,
@@ -550,6 +548,10 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
         },
     );
     caller.set_canonical_cache_root(primary.as_path().to_path_buf());
+    let approved = caller.approved_project_folders("first");
+    assert!(approved.contains(&nested.as_path().to_path_buf()));
+    assert!(approved.contains(&parent.to_path_buf()));
+    assert!(caller.approved_project_folders("other-session").is_empty());
     let _approval =
         crate::access_policy::ask_route_guard(Some(crate::access_policy::AskRoute::Consent {
             once: vec![crate::access_policy::AccessGrant {
@@ -710,6 +712,12 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
         assert_eq!(
             live[&added].project_holds.len(),
             if keep_added { 2 } else { 0 }
+        );
+        assert_eq!(
+            caller
+                .approved_project_folders("first")
+                .contains(&added.as_path().to_path_buf()),
+            keep_added,
         );
     }
     while live[&added].project_bind.is_some() {
@@ -949,7 +957,6 @@ async fn denied_chat_gets_no_index_answer_from_a_held_folder_publication() {
         reliable_tx,
         lossy_overflow: Arc::default(),
         lossy_seq: Arc::default(),
-        fleet_status_client: FleetStatusClient::channel(1).0,
     };
     let runtime = || Runtime {
         app: &app,

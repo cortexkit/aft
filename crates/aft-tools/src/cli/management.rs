@@ -39,7 +39,7 @@ pub(super) fn fetch_management(
         .build()
         .map_err(|error| format!("could not start daemon client: {error}"))?;
     runtime.block_on(async move {
-        let consumer = aft::fleet_status::connect_subc_consumer(
+        let consumer = aft_base::registration::connect_consumer(
             owner,
             &connection_file,
             ConsumerOptions::default(),
@@ -110,7 +110,9 @@ pub(super) fn fetch_management(
 fn require_operation(entries: &[CatalogEntry], operation: &str) -> Result<(), ManagementError> {
     let mut modules = entries
         .iter()
-        .filter(|entry| entry.is_running() && entry.module_id == "aft")
+        .filter(|entry| {
+            aft_base::protocol::catalog_presence::is_present(entry) && entry.module_id == "aft"
+        })
         .peekable();
     if modules.peek().is_none() {
         return Err(ManagementError::ModuleNotRunning);
@@ -130,7 +132,13 @@ fn require_operation(entries: &[CatalogEntry], operation: &str) -> Result<(), Ma
 #[test]
 fn catalog_state_gates_cli_management_operations() {
     use super::doctor_index_pauses::OPERATION;
-    for state in [Some("stopped"), Some("running"), None] {
+    for state in [
+        Some("stopped"),
+        Some("running"),
+        Some("restarting"),
+        Some("starting"),
+        None,
+    ] {
         let mut entry = json!({"module_id":"aft","roles":[{"role":"management_surface",
             "operations":[{"name":OPERATION,"kind":"query"}],"config_schema":{},
             "observability":[],"identity_scope":[]}],"control_ops":[]});

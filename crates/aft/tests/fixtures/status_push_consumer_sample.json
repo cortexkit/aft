@@ -2,7 +2,7 @@
   "version":"0.61.0","project_root":"/project","canonical_root":"/project","cache_role":"main",
   "degraded":true,"degraded_reasons":["root_too_broad"],"message":"project status",
   "config_error":{"source":"project","path":"/project/.aftconfig.json","message":"invalid configured option","line":3,"column":2},
-  "features":{"format_on_edit":true,"validate_on_edit":"syntax","restrict_to_project_root":true,"search_index":true,"experimental_search_index":true,"semantic_search":true,"experimental_semantic_search":true,"callgraph_store":true},
+  "features":{"format_on_edit":true,"validate_on_edit":"syntax","file_access":{"outside_project":"refuse"},"search_index":true,"experimental_search_index":true,"semantic_search":true,"experimental_semantic_search":true,"callgraph_store":true},
   "search_index":{"status":"ready","files":6200,"trigrams":250000},
   "semantic_index":{"status":"loading","backend":"onnx","model":"fixture-model","stage":"embedding","files":6200,"entries_done":40000,"entries_total":52000,"refreshing_count":3,"entries":52000,"dimension":384,"error":"retryable error","reason":"retry pending","backend_url":"http://127.0.0.1:11434"},
   "semantic":{"backend":"onnx","model":"fixture-model"},"semantic_config":{"backend":"onnx","model":"fixture-model"},

@@ -105,13 +105,7 @@ type BashPatternMatchPayload = {
   once: boolean;
 };
 
-type BashLongRunningPayload = {
-  session_id: string;
-  task_id: string;
-  command: string;
-  elapsed_ms: number;
-  mode?: "pipes" | "pty" | string;
-};
+type BashLongRunningPayload = import("./bg-notifications.js").BgLongRunningReminder;
 
 type BridgePendingState = {
   hasPendingRequests(): boolean;
@@ -195,11 +189,11 @@ const PLUGIN_VERSION: string = resolvePluginVersion(import.meta.url);
  * dismisses an announcement, patch releases that don't bump ANNOUNCEMENT_VERSION
  * will not re-show it.
  */
-const ANNOUNCEMENT_VERSION = "0.73.0";
+const ANNOUNCEMENT_VERSION = "0.73.3";
 const ANNOUNCEMENT_FEATURES: string[] = [
-  "SystemVerilog and Verilog files now work in outline and zoom, contributed by @henry-hsieh.",
-  "On Linux without bubblewrap, the sandbox still enforces your read deny list.",
-  "Paid embedding and rerank providers report their token use to CortexKit's Spending Tracker.",
+  "aft_inspect no longer reports stale Pyright errors after an edit.",
+  "Hashline patches can edit existing GitHub comments.",
+  "SystemVerilog edits get syntax checks, and slang-server is supported.",
 ];
 
 /**

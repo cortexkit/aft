@@ -1414,7 +1414,7 @@ mod tests {
                 let _held = caller_lock.lock();
                 held_tx.send(()).expect("test receives the held signal");
                 entered_rx
-                    .recv_timeout(Duration::from_secs(5))
+                    .recv_timeout(Duration::from_secs(30))
                     .expect("predicate starts while the caller lock is held");
                 let permit = try_acquire_classified_with_limiter(&limiter, &contender_request);
                 let _ = answer_tx.send(permit.is_some());
@@ -1422,7 +1422,7 @@ mod tests {
             })
         };
         held_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("contender holds its lock");
 
         let predicate = {
@@ -1436,7 +1436,12 @@ mod tests {
             })
         };
 
-        let answer = answer_rx.recv_timeout(Duration::from_secs(2));
+        // The predicate's lock attempt eventually times out. Require the
+        // contender to answer before that fallback can unwind the test.
+        let answer_bound = Duration::from_secs(2);
+        let started = Instant::now();
+        let answer = answer_rx.recv_timeout(Duration::from_secs(30));
+        let elapsed = started.elapsed();
         let contender_permit = contender.join().expect("contender joins");
         let predicate_permit = predicate.join().expect("predicate thread joins");
         assert_eq!(
@@ -1444,6 +1449,10 @@ mod tests {
             Ok(true),
             "a slot request stalled while another request's admission predicate waited on \
              the caller's lock: the limiter held its internal lock across the predicate"
+        );
+        assert!(
+            elapsed < answer_bound,
+            "the contender took {elapsed:?} to answer; expected less than {answer_bound:?}"
         );
         assert!(
             predicate_permit.is_some(),
@@ -1519,12 +1528,12 @@ mod tests {
                     .send(())
                     .expect("test receives the entered signal");
                 gate_rx
-                    .recv_timeout(Duration::from_secs(10))
+                    .recv_timeout(Duration::from_secs(30))
                     .expect("test opens the predicate gate")
             })
         });
         entered_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("gated predicate starts");
         (gate_tx, handle)
     }

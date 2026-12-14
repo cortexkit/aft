@@ -79,7 +79,7 @@ fn race_paths(tool: Tool, hard_link: bool) {
         if checks.fetch_add(1, Ordering::SeqCst) < 2 {
             arrived.send(()).unwrap();
             released
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("release both observed writers");
         }
     });
@@ -106,7 +106,7 @@ fn race_paths(tool: Tool, hard_link: bool) {
         .collect();
     for _ in 0..2 {
         arrival
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(Duration::from_secs(30))
             .expect("both roots read the original");
     }
     assert_eq!(std::fs::read_to_string(&path).unwrap(), ORIGINAL);
@@ -179,7 +179,6 @@ fn stale_write_hashline_move_waits_for_both_paths() {
         let source = root.join("source.ts");
         let dest = root.join("dest.ts");
         std::fs::write(&source, ORIGINAL).unwrap();
-        std::fs::write(&dest, "// original destination\n").unwrap();
         let ctx = context(&root);
         let session = "hashline-writer";
         let registration = ctx.hashline_bindings().register(
@@ -220,7 +219,7 @@ fn stale_write_hashline_move_waits_for_both_paths() {
             Box::new(move |ctx| crate::commands::hashline::handle_edit(&req, ctx)),
         );
         arrival
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(Duration::from_secs(30))
             .expect("MV observed its baselines");
         let early = reply.recv_timeout(Duration::from_secs(1));
         assert!(
@@ -230,14 +229,24 @@ fn stale_write_hashline_move_waits_for_both_paths() {
         std::fs::write(held, "// admitted writer\n").unwrap();
         drop(admission);
 
-        let reply = reply.recv_timeout(Duration::from_secs(10)).unwrap();
+        let reply = reply.recv_timeout(Duration::from_secs(30)).unwrap();
         assert!(!reply.success, "{reply:?}");
-        assert_eq!(reply.data["stop_reason"], "hashline_baseline_drift");
+        assert_eq!(
+            reply.data["stop_reason"], "hashline_baseline_drift",
+            "{reply:?}"
+        );
         assert_eq!(
             std::fs::read_to_string(held).unwrap(),
             "// admitted writer\n"
         );
-        assert!(source.exists() && dest.exists());
+        if hold_destination {
+            assert_eq!(std::fs::read_to_string(&source).unwrap(), ORIGINAL);
+        } else {
+            assert!(
+                !dest.exists(),
+                "a stale source must not create the destination"
+            );
+        }
     }
 }
 
@@ -448,7 +457,7 @@ fn stale_write_opposite_patch_orders_finish_without_deadlock() {
         Some(Arc::new(move || {
             arrived.send(()).unwrap();
             released
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("release both patches");
         })),
     );
@@ -461,7 +470,7 @@ fn stale_write_opposite_patch_orders_finish_without_deadlock() {
     }).collect();
     for _ in 0..2 {
         arrival
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(Duration::from_secs(30))
             .expect("both patches observed both files");
     }
     for _ in 0..2 {

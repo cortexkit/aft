@@ -21,6 +21,17 @@ import {
 } from "../shared/status.js";
 
 describe("shared status helpers", () => {
+  test("status reports the outside_project mode and ignores the retired flag", () => {
+    for (const outside_project of ["allow", "ask", "refuse"]) {
+      const file_access = { outside_project };
+      const status = coerceAftStatus({ features: { file_access } });
+      expect(status.features.file_access).toEqual(file_access);
+    }
+    const status = coerceAftStatus({ features: { restrict_to_project_root: true } });
+    expect(status.features.file_access).toEqual({ outside_project: "ask" });
+    expect(status.features).not.toHaveProperty("restrict_to_project_root");
+  });
+
   test("preserves known checkpoint counts and keeps null or missing counts unknown", () => {
     for (const [input, expected] of [
       [7, 7],

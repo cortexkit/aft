@@ -1,0 +1,15 @@
+{
+  "approvals": {
+    "card_check": "tap_and_check"
+  },
+  "harnesses": {
+    "pi": {
+      "approvals": {
+        "card_check": "tap"
+      },
+      "bash": {
+        "compress": false
+      }
+    }
+  }
+}

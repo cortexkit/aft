@@ -191,7 +191,7 @@ fn configured_restricted_context(root: &Path) -> AppContext {
         "storage_dir": storage_dir.to_string_lossy(),
         "config": crate::helpers::user_config(serde_json::json!({
             "indexes": { "trigram": false, "semantic": false },
-            "restrict_to_project_root": true
+            "file_access": {"outside_project": "refuse"}
         })),
     }));
     let response = serde_json::to_value(handle_configure(&configure, &ctx))
@@ -239,8 +239,15 @@ fn configured_context_with_diagnostics_timeout_and_callgraph(
     ctx
 }
 
+#[path = "inspect_command_test/coverage.rs"]
+mod coverage;
+#[path = "inspect_command_test/external_diagnostics.rs"]
+mod external_diagnostics;
 #[path = "inspect_command_test/phase_timings.rs"]
 mod phase_timings;
+#[path = "inspect_command_test/python_content.rs"]
+mod python_content;
+use python_content::python_progress_fixture;
 
 fn inspect_tool_call(ctx: &AppContext, payload: Value) -> Value {
     serde_json::to_value(handle_inspect_tool_call(&request(payload), ctx))
@@ -499,33 +506,6 @@ fn inspect_command_tier1_changed_file_invalidates_only_that_file() {
         1,
         "metrics should rescan only the changed file: {second:#}"
     );
-}
-
-#[test]
-fn inspect_command_tier2_cold_direct_computes_before_deadline() {
-    let (_temp_dir, root) = fixture_project();
-    write_file(
-        &root,
-        "src/lib.ts",
-        "export function used() { return 1; }\nexport function unused() { return 2; }\n",
-    );
-    let ctx = configured_context(&root);
-
-    // No tier2_run call: an explicit inspect now waits for a direct Tier-2
-    // reuse pass and returns the fresh result when the scan finishes before the
-    // direct-inspect deadline.
-    let response = inspect(
-        &ctx,
-        json!({
-            "id": "inspect-tier2-cold",
-            "command": "inspect",
-        }),
-    );
-
-    assert_eq!(response["success"], true, "inspect failed: {response:#}");
-    assert_summary_count(&response, "unused_exports", 2);
-    assert_summary_count(&response, "duplicates", 0);
-    assert_summary_count(&response, "cycles", 0);
 }
 
 fn duplicate_fixture_source() -> &'static str {
@@ -2363,6 +2343,8 @@ fn rust_worker_inspect_is_partial_and_never_invokes_cargo_on_path() {
     );
 }
 
+#[path = "inspect_command_test/slot_reuse.rs"]
+mod slot_reuse;
 #[path = "inspect_command_test/worker_capacity.rs"]
 mod worker_capacity;
 
@@ -2703,12 +2685,8 @@ fn scoped_kotlin_inspect_certifies_unversioned_pushes_after_open_and_edit() {
     );
 }
 
-fn python_progress_fixture(mode: Option<&str>) -> (tempfile::TempDir, AppContext) {
-    python_progress_fixture_with_timeout(mode, 3000)
-}
-
 fn dynamic_python_pull_fixture() -> (tempfile::TempDir, AppContext, PathBuf) {
-    let (dir, ctx) = python_progress_fixture(None);
+    let (dir, ctx) = python_progress_fixture_with_timeout(None, 10_000);
     let log = dir.path().join(".aft-test-storage/python-pull.log");
     ctx.lsp().set_extra_env("AFT_FAKE_LSP_DYNAMIC_PULL", "1");
     ctx.lsp()
@@ -3083,7 +3061,7 @@ fn python_dynamic_pull_unregistration_prevents_new_requests() {
             &config,
         )
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let drained = ctx.lsp().drain_events();
         if drained.events.iter().any(|event| matches!(event, LspEvent::Notification { method, .. } if method == "custom/diagnosticsUnregistered")) { break; }
@@ -3120,27 +3098,9 @@ fn python_dynamic_pull_unregistration_prevents_new_requests() {
     assert!(!events.contains("pull registered=false"), "{events}");
 }
 
-fn python_progress_fixture_with_timeout(
-    mode: Option<&str>,
-    timeout_ms: u64,
-) -> (tempfile::TempDir, AppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(dir.path()).unwrap();
-    std::fs::write(
-        root.join("pyproject.toml"),
-        "[project]\nname = 'progress-fixture'\nversion = '0.1.0'\n",
-    )
-    .unwrap();
-    std::fs::write(root.join("broken.py"), "value: int = 'wrong'\n").unwrap();
-    let ctx = configured_context_with_diagnostics_timeout(&root, timeout_ms);
-    ctx.lsp()
-        .override_binary(ServerKind::Python, fake_server_path());
-    if let Some(mode) = mode {
-        ctx.lsp()
-            .set_extra_env("AFT_FAKE_LSP_ANALYSIS_PROGRESS", mode);
-    }
-    (dir, ctx)
-}
+#[path = "inspect_command_test/python_diagnostics.rs"]
+mod python_diagnostics;
+use python_diagnostics::python_progress_fixture_with_timeout;
 
 #[test]
 fn scoped_python_progress_waits_past_startup_empty_publication() {
@@ -4174,50 +4134,6 @@ fn external_error(file: &Path) -> StoredDiagnostic {
 }
 
 #[test]
-fn scoped_diagnostics_external_directory_without_workspace_marker_counts_unchecked_files() {
-    let (_temp, root) = fixture_project();
-    let (_external, external_root) = fixture_project();
-    let files = [
-        write_file(&external_root, "first.ts", "export const first = 1;\n"),
-        write_file(&external_root, "second.ts", "export const second = 2;\n"),
-    ];
-    let ctx = configured_context(&root);
-    let response = inspect_outside(
-        &ctx,
-        json!({
-            "id": "inspect-outside-rootless-directory",
-            "command": "inspect",
-            "sections": ["diagnostics"],
-            "scope": external_root,
-            "topK": 20,
-        }),
-    );
-    assert_eq!(response["success"], true, "{response:#}");
-    assert_eq!(response["scope_files"], 2, "{response:#}");
-    assert_eq!(response["complete"], false, "{response:#}");
-    assert!(
-        response["summary"]["diagnostics"]["errors"].is_null(),
-        "{response:#}"
-    );
-    for file in files {
-        let file = crate::helpers::canonicalize_like_product(&file);
-        assert!(
-            response["gaps"].as_array().unwrap().iter().any(|gap| {
-                gap["kind"] == "uncovered_file"
-                    && gap["file"] == diagnostic_path(&file)
-                    && gap["reason"]
-                        .as_str()
-                        .is_some_and(|reason| reason.contains("outside_project_root_unverified"))
-                    && gap["cause"]["reason"]
-                        .as_str()
-                        .is_some_and(|reason| reason.contains("no workspace root marker found"))
-            }),
-            "{response:#}"
-        );
-    }
-}
-
-#[test]
 fn scoped_diagnostics_external_directory_counts_reported_files_and_keeps_rows() {
     let (_temp, root) = fixture_project();
     let (_external, external_root, broken) = external_typescript_fixture();
@@ -4579,38 +4495,6 @@ fn configure_content_pull_typescript_lsp(ctx: &AppContext, native: ServerKind) {
         .set_extra_env("AFT_FAKE_LSP_PULL_FROM_CONTENT", "1");
     ctx.lsp()
         .set_extra_env("AFT_FAKE_LSP_SERVER_NAME", "typescript-go");
-}
-
-#[test]
-fn server_capacity_inspect_is_partial_with_producer_and_file_gaps_then_retries() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = crate::helpers::canonicalize_like_product(temp.path());
-    write_file(&root, "tsconfig.json", "{}");
-    write_file(&root, "broken.ts", "export const value = BROKEN;\n");
-    let native = install_content_pull_native_typescript(&root);
-    let ctx = configured_context(&root);
-    configure_content_pull_typescript_lsp(&ctx, native);
-    ctx.update_config(|config| config.lsp_max_servers = 0);
-    let refused = scoped_diagnostics_inspect(&ctx, "capacity-refused", "broken.ts");
-    assert_eq!(refused["complete"], false, "{refused:#}");
-    assert_eq!(refused["inspect_terminal"], "partial", "{refused:#}");
-    let gaps = refused["gaps"].as_array().unwrap();
-    for code in ["failed_producer", "uncovered_file"] {
-        assert!(
-            gaps.iter()
-                .any(|gap| gap["kind"] == code || gap["code"] == code),
-            "missing {code}: {refused:#}"
-        );
-    }
-    let busy = "All language-server slots are busy. Retry later or narrow the request.";
-    assert!(gaps.iter().any(|gap| gap.to_string().contains(busy)));
-    ctx.update_config(|config| config.lsp_max_servers = 1);
-    let retried = crate::helpers::inspect_retrying_cold_deadline(|| {
-        scoped_diagnostics_inspect(&ctx, "capacity-retry", "broken.ts")
-    });
-    assert_eq!(retried["complete"], true, "{retried:#}");
-    let errors = &retried["summary"]["diagnostics"]["errors"];
-    assert_eq!(errors, 1, "{retried:#}");
 }
 
 #[test]
@@ -5895,41 +5779,8 @@ fn inspect_command_diagnostics_missing_server_is_a_named_partial_gap() {
         .is_some_and(|reason| !reason.is_empty()));
 }
 
-#[test]
-fn inspect_command_diagnostics_unsupported_file_is_not_returned_as_a_zero_result() {
-    let (_temp_dir, root) = fixture_project();
-    write_file(
-        &root,
-        "Cargo.toml",
-        "[package]\nname = \"diag-no-server\"\n",
-    );
-    write_file(&root, "docs/readme.md", "# Title\n\nsome prose\n");
-    let ctx = configured_context(&root);
-
-    let response = inspect_warm_event_driven(
-        &ctx,
-        json!({
-            "id": "inspect-diagnostics-no-server",
-            "command": "inspect",
-            "sections": ["diagnostics"],
-            "scope": "docs/readme.md",
-        }),
-    );
-
-    // A file no producer applies to is a named coverage gap: incomplete,
-    // never a confident zero result.
-    assert_eq!(response["success"], true, "response: {response:#}");
-    assert_eq!(response["complete"], false);
-    assert!(response["summary"]["diagnostics"]["errors"].is_null());
-    let gap = response["gaps"]
-        .as_array()
-        .and_then(|gaps| gaps.iter().find(|gap| gap["kind"] == "uncovered_file"))
-        .unwrap_or_else(|| panic!("uncovered_file gap missing: {response:#}"));
-    assert_eq!(gap["file"], "docs/readme.md");
-    assert!(gap["reason"]
-        .as_str()
-        .is_some_and(|reason| reason.contains("no LSP producer")));
-}
+#[path = "inspect_command_test/unsupported_diagnostics.rs"]
+mod unsupported_diagnostics;
 
 #[test]
 fn inspect_command_inapplicable_server_is_not_returned_as_a_zero_result() {

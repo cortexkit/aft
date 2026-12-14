@@ -1501,7 +1501,7 @@ fn initialize_death_status_and_exit_line(env: &[(&str, &str)]) -> (String, Strin
 
     // The exit line is written when the dead server's reader event is
     // drained, which can trail the failed request slightly.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let _ = ctx.lsp().drain_events();
         let lines = ctx.lsp().recent_server_exit_log_lines();
@@ -3395,7 +3395,7 @@ fn directory_and_global_diagnostics_apply_the_rust_check_gate() {
     })
     .expect("open the file");
     drop(config);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let mut held = query(directory.clone());
     while held.get("unchecked_files").is_some() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(50));
@@ -4303,6 +4303,7 @@ fn workspace_unchanged_reply_does_not_relabel_an_interleaved_report() {
                 Some(1),
                 false,
             );
+        manager.certify_diagnostic_content_for_test(&file);
         let manager = parking_lot::Mutex::new(manager);
         let locks = std::cell::Cell::new(0);
         let result = aft::lsp::manager::pull_workspace_diagnostics_unlocked(

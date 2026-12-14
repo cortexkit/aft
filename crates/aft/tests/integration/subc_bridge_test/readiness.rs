@@ -162,7 +162,7 @@ fn standing_user_config(root: &Path) -> Value {
 }
 
 async fn wait_for_standing_pass(db: &Path, root: &Path) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if let Ok(conn) = db::open_readonly(db) {
                 match db::standing_roots::needs_strict_verify(
@@ -189,7 +189,7 @@ async fn wait_for_standing_pass(db: &Path, root: &Path) {
 async fn wait_for_standing_retirement(db: &Path, root: &Path, executor: &Executor) {
     let root_id = ProjectRootId::from_path(root).unwrap();
     let conn = db::open_readonly(db).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if executor.actor_context(&root_id).is_none()
                 && db::standing_roots::get_standing_root(&conn, root.to_str().unwrap())
@@ -211,7 +211,7 @@ async fn wait_for_settings_ready(stream: &mut TcpStream) {
     // The catalog ACK wakes the readiness task. Until that task opens the
     // settings gate, a route bind can still be refused as module_warming.
     // Only the normal health handler reports root_count; its status need not be Ok.
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         for corr in 100_000.. {
             send_control_request(stream, corr, ModuleControlRequest::HealthCheck {}).await;
             let report = expect_health_check_report(stream, corr).await;

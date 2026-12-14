@@ -246,6 +246,14 @@ fn new(manifest: &GrammarManifest, root: Option<std::path::PathBuf>) -> Arc<Self
         &self.manifest.sha256
     }
 
+    /// Path to observe for storage changes, whether or not the artifact exists.
+    pub fn stored_artifact_path(&self) -> Option<std::path::PathBuf> {
+        Some(storage::stored_path(
+            self.storage_root.read().as_deref()?,
+            &self.manifest,
+        ))
+    }
+
     pub fn compile_ms(&self) -> f64 {
         self.entry.lock().compile_ms
     }

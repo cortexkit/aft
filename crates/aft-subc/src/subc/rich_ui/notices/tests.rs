@@ -119,6 +119,65 @@ fn notice_records_cover_each_send_and_fold_only_task_reminders_and_completions()
 }
 
 #[test]
+#[cfg(unix)]
+fn runner_refusal_in_status_reason_is_kept_once_in_rich_ui_preview() {
+    use crate::bash_background::persistence::read_task;
+    use crate::exec_remote::types::{Outcome, RefusalReason, TerminalRecord};
+    use aft_engine::test_bridge::bash_remote::remote_support::persist_accepted_with_snapshot;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_registry, _, paths) =
+        persist_accepted_with_snapshot(dir.path(), dir.path().join("connection"), "uname -s");
+    let mut metadata = read_task(&paths.json).unwrap();
+    metadata.status = BgTaskStatus::Failed;
+    let remote = metadata.remote.as_mut().unwrap();
+    let job_id = remote.job_id.unwrap();
+    remote.terminal = Some(TerminalRecord::new(
+        job_id,
+        Outcome::RefusedBeforeStart {
+            reason: RefusalReason::Unreachable,
+        },
+        0,
+        0,
+        0,
+    ));
+
+    let reason = format!("runon refused: remote refused: unreachable; command was not run; retry on the same platform; remote job {job_id}");
+    let note = "AFT stripped env names: [\"TEST_TOKEN\"]";
+    let expected = format!("{reason}\n{note}");
+    let render = |preview: &str, metadata: &PersistedTask| {
+        let mut frame = BashCompletedFrame::new(
+            &metadata.task_id,
+            "session",
+            BgTaskStatus::Failed,
+            None,
+            "uname -s",
+            preview,
+            false,
+            None,
+            None,
+            false,
+        );
+        frame.status_reason = Some(reason.clone());
+        body(
+            &PushFrame::BashCompleted(frame),
+            metadata,
+            metadata.started_at,
+            str::to_owned,
+        )
+        .unwrap()
+    };
+    assert_eq!(render(note, &metadata).data["output_preview"], expected);
+    assert_eq!(
+        render(&expected, &metadata).data["output_preview"],
+        expected
+    );
+
+    metadata.remote.as_mut().unwrap().terminal = None;
+    assert_eq!(render(note, &metadata).data["output_preview"], note);
+}
+
+#[test]
 fn notice_records_cut_tail_on_utf8_boundaries_and_budget_for_json_escapes() {
     let mut data = super::super::records::object(json!({"command":"kept"}));
     data.insert(
