@@ -19,6 +19,19 @@ pub(super) fn fixed(node: Node<'_>, source: &str) -> Option<String> {
     decode_literal_word(text(node, source))
 }
 
+pub(in crate::bash_permissions) fn locale_quote(node: Node<'_>) -> bool {
+    // The grammar can split a locale string glued to a word into `$` and a
+    // plain string. Bash can translate it in either spelling.
+    node.kind() == "translated_string"
+        || (node.kind() == "$"
+            && node
+                .parent()
+                .is_some_and(|parent| parent.kind() == "concatenation")
+            && node
+                .next_sibling()
+                .is_some_and(|next| next.kind() == "string"))
+}
+
 pub(super) fn name(text: &str) -> bool {
     let mut bytes = text.bytes();
     bytes
@@ -201,13 +214,7 @@ impl Checker<'_> {
                 for child in children(node) {
                     match child.kind() {
                         "$" => {
-                            // The grammar splits a locale string glued to a word
-                            // into `$` and a plain string. Bash can translate it.
-                            if node.kind() == "concatenation"
-                                && child
-                                    .next_sibling()
-                                    .is_some_and(|next| next.kind() == "string")
-                            {
+                            if locale_quote(child) {
                                 return None;
                             }
                         }

@@ -213,19 +213,19 @@ fn spec(head: &str) -> Option<Spec> {
 /// into through an option or, for `git`, an operand, and the files and
 /// folders it writes that `outputs` reads.
 pub(super) fn write_folders(head: &str, words: &[&str]) -> Vec<FolderWord> {
-    write_folders_with_sed_prefix(head, words, false)
+    write_folders_inner(head, words, false)
 }
 
-pub(super) fn write_folders_with_sed_prefix(
-    head: &str,
-    words: &[&str],
-    keep_sed_prefix: bool,
-) -> Vec<FolderWord> {
+pub(super) fn write_folders_for_refusal(head: &str, words: &[&str]) -> Vec<FolderWord> {
+    write_folders_inner(head, words, true)
+}
+
+fn write_folders_inner(head: &str, words: &[&str], refusal_only: bool) -> Vec<FolderWord> {
     if head == "git" {
         return git(words);
     }
-    let mut out = outputs::output_paths(head, words);
-    out.extend(file_writes::written_paths(head, words, keep_sed_prefix));
+    let mut out = outputs::output_paths(head, words, refusal_only);
+    out.extend(file_writes::written_paths(head, words, refusal_only));
     out.extend(writers::written_paths(head, words));
     if matches!(head, "pip" | "pip3") {
         out.extend(pip_cache(words));

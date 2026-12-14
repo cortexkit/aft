@@ -177,6 +177,12 @@ fn parse(source: &str, files: &mut Vec<String>) -> Known<()> {
                 input.delimited(delim, false)?;
                 if substitute {
                     input.substitute_flags();
+                    if input.eat(b'w') {
+                        input.line_operand(Some(files))?;
+                        // Keep the command unreadable; only refusal uses the
+                        // file name that was recovered from the flag.
+                        return Err(());
+                    }
                 }
             }
             b'd' | b'D' | b'p' | b'P' | b'n' | b'N' | b'h' | b'H' | b'g' | b'G' | b'x' | b'F'
@@ -190,23 +196,7 @@ fn parse(source: &str, files: &mut Vec<String>) -> Known<()> {
                 input.skip(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'.' | b'_' | b'-'));
             }
             op @ (b'a' | b'c' | b'i' | b'r' | b'R' | b'w' | b'W') => {
-                // Simple text and file operands run to the end of the line.
-                // Leave escapes and possible command separators to approval.
-                let operand = input.0;
-                input.skip(|ch| !matches!(ch, b'\n' | b'\\' | b';' | b'}'));
-                if input.peek().is_some_and(|ch| ch != b'\n') {
-                    return Err(());
-                }
-                if matches!(op, b'w' | b'W') {
-                    // sed skips the blanks before the file name and opens
-                    // the file while it reads the script.
-                    let name = &operand[..operand.len() - input.0.len()];
-                    let name = String::from_utf8_lossy(name);
-                    let name = name.trim_start_matches([' ', '\t']);
-                    if !name.is_empty() {
-                        files.push(name.to_owned());
-                    }
-                }
+                input.line_operand(matches!(op, b'w' | b'W').then_some(&mut *files))?;
             }
             _ => return Err(()),
         }
@@ -256,6 +246,26 @@ impl Script<'_> {
 
     fn digits(&mut self) {
         self.skip(|ch| ch.is_ascii_digit());
+    }
+
+    fn line_operand(&mut self, files: Option<&mut Vec<String>>) -> Known<()> {
+        // Text and file operands run to the end of the line. Escapes and
+        // possible command separators make the script unreadable here.
+        let operand = self.0;
+        self.skip(|ch| !matches!(ch, b'\n' | b'\\' | b';' | b'}'));
+        if self.peek().is_some_and(|ch| ch != b'\n') {
+            return Err(());
+        }
+        if let Some(files) = files {
+            // sed skips blanks before the file name and opens the file
+            // while it reads the script.
+            let name = String::from_utf8_lossy(&operand[..operand.len() - self.0.len()]);
+            let name = name.trim_start_matches([' ', '\t']);
+            if !name.is_empty() {
+                files.push(name.to_owned());
+            }
+        }
+        Ok(())
     }
 
     fn substitute_flags(&mut self) {

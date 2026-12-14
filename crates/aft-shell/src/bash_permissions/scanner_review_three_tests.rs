@@ -574,8 +574,11 @@ fn rsync_expanded_destination_stays_unreadable_to_the_scanner() {
     let (_temp, project) = project();
     let scan = scanner(&project);
     for (line, literal) in [
-        (r#"rsync --temp-dir /usr/temp f "$PWD/dest/""#, "/usr/temp"),
-        (r#"rsync --link-dest /usr/link f "$receiver""#, "/usr/link"),
+        (
+            r#"rsync --temp-dir /usr/temp f "$PWD/dest/""#,
+            Some("/usr/temp"),
+        ),
+        (r#"rsync --link-dest /usr/link f "$receiver""#, None),
     ] {
         let asks = scan(line);
         assert_eq!(
@@ -583,10 +586,12 @@ fn rsync_expanded_destination_stays_unreadable_to_the_scanner() {
             serde_json::json!([{"kind": "bash", "patterns": ["*"], "always": [], "unreadable": true}]),
             "{line}: {asks:?}"
         );
-        let [target] = asks[0].targets.as_slice() else {
-            panic!("expected only the named option value for {line}: {asks:?}");
-        };
-        assert_eq!(target.path, Path::new(literal), "{line}: {asks:?}");
+        let paths: Vec<_> = asks[0]
+            .targets
+            .iter()
+            .map(|target| target.path.as_path())
+            .collect();
+        assert_eq!(paths, literal.map(Path::new).as_slice(), "{line}: {asks:?}");
     }
 }
 

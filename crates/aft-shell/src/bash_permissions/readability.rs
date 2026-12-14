@@ -13,7 +13,7 @@ mod words;
 use super::{executable_case::ExecutableNames, indirect::ShellSyntax};
 use commands::Assignment;
 pub(super) use numbers::integer;
-pub(super) use words::bare_comparison_word;
+pub(super) use words::{bare_comparison_word, locale_quote};
 use words::{children, fields, fixed, name, text};
 
 #[derive(Default)]
@@ -158,6 +158,33 @@ pub(super) fn check(
     } else {
         Some(readable)
     }
+}
+
+/// Interpret one command using the same rules as the full readability check.
+/// Surrounding code may be unknown, so this check does not assume anything
+/// about inherited exports or the current directory.
+pub(super) fn check_command<'a>(
+    node: Node<'_>,
+    source: &'a str,
+    input_tail: bool,
+    syntax: ShellSyntax,
+    names: ExecutableNames,
+    functions: HashSet<&'a str>,
+    local: bool,
+) -> Option<Readable> {
+    let mut checker = Checker {
+        source,
+        syntax,
+        input_tail,
+        names,
+        launch_names: None,
+        check_local_paths: true,
+        functions,
+        may_change_cwd: false,
+        readable: Readable::default(),
+    };
+    checker.command(node, local)?;
+    Some(checker.readable)
 }
 
 fn bun_simple_commands(node: Node<'_>, source: &str) -> bool {

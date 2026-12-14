@@ -437,12 +437,8 @@ fn scan_at_depth(
     // `super::heredoc::opener`). Words, redirect targets and readability come
     // from `source`; command patterns keep the text as written, because the
     // owning statement spans the same bytes in both.
-    let (tree, repaired) = match parse_tree(command) {
-        Some(tree) => (tree, None),
-        None => match super::heredoc::opener::repair(command) {
-            Some((tree, copy)) => (tree, Some(copy)),
-            None => return vec![parse_failed_ask(true)],
-        },
+    let Some((tree, repaired)) = permission_tree(command) else {
+        return vec![parse_failed_ask(true)];
     };
     let source = repaired.as_deref().unwrap_or(command);
 
@@ -464,14 +460,19 @@ fn scan_at_depth(
     ) else {
         let mut ask = parse_failed_ask(true);
         if let Some(project_root) = local_project {
-            ask.targets = unreadable_paths::known_targets(
+            ask.targets = unreadable_paths::Recovery {
+                project_root,
+                read_exemption,
+                names,
+            }
+            .known_targets(
                 root,
                 source,
                 &command_nodes,
                 &heredoc_args,
-                project_root,
-                read_exemption,
-                names,
+                syntax,
+                input_tail,
+                depth,
             );
         }
         return vec![ask];
@@ -1409,6 +1410,14 @@ pub(super) fn parse_failed_ask(unreadable: bool) -> PermissionAsk {
         unreadable,
         copy_budget_only: false,
         targets: Vec::new(),
+    }
+}
+
+fn permission_tree(command: &str) -> Option<(Tree, Option<String>)> {
+    if let Some(tree) = parse_tree(command) {
+        Some((tree, None))
+    } else {
+        super::heredoc::opener::repair(command).map(|(tree, repaired)| (tree, Some(repaired)))
     }
 }
 
