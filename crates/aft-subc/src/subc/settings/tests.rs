@@ -670,12 +670,12 @@ async fn settings_first_declaration_timeout_is_retried_without_a_push() {
 }
 
 #[test]
-fn settings_startup_permanent_get_refusal_is_degraded_without_retry() {
+fn settings_startup_permanent_get_refusal_waits_for_change_then_recovers() {
     check_permanent_startup_refusal("config.get", "value_invalid");
 }
 
 #[test]
-fn settings_startup_permanent_declare_refusal_is_degraded_without_retry() {
+fn settings_startup_permanent_declare_refusal_waits_for_change_then_recovers() {
     check_permanent_startup_refusal("config.declare", "declaration_order");
 }
 
@@ -716,6 +716,7 @@ async fn permanent_startup_refusal(op: &str, code: &str) {
             2,
         );
         let ctx = crate::subc::test_support::test_ctx();
+        assert!(!ctx.config_unpinned().format_on_edit);
         let schema = sample_schema();
         let declaration = ConfigDeclareRequest::new(schema.clone(), "/config/aft.jsonc", vec![]);
         let (boot, ()) = tokio::join!(
@@ -773,10 +774,58 @@ async fn permanent_startup_refusal(op: &str, code: &str) {
                     !line.contains("/old_setting"),
                     "health must name only the code"
                 );
-                drop(incoming_tx);
+
+                incoming(
+                    &incoming_tx,
+                    frame(
+                        FrameType::Push,
+                        0,
+                        json!({"op":"config.changed", "generation":4, "fields":["/format_on_edit"]}),
+                    ),
+                )
+                .await;
+                if op == "config.declare" {
+                    let (corr, redeclare) = next(&mut written).await;
+                    assert_eq!(redeclare, first);
+                    incoming(
+                        &incoming_tx,
+                        frame(
+                            FrameType::Response,
+                            corr,
+                            json_as(golden!("config_declare_reply")),
+                        ),
+                    )
+                    .await;
+                }
+                let (corr, get) = next(&mut written).await;
+                assert_eq!(get, json_as::<Value>(golden!("config_get_request")));
+                let mut recovered: Value = json_as(golden!("config_get_reply_first_delivery"));
+                recovered["pending"]["effective"] = json!({"format_on_edit":true});
+                recovered["pending"]["sources"] = json!({"/format_on_edit":"user"});
+                recovered["pending"]["layers"] = json!([]);
+                incoming(&incoming_tx, frame(FrameType::Response, corr, recovered)).await;
+
+                let (corr, catalog) = next(&mut written).await;
+                assert_eq!(catalog["op"], "catalog.update");
+                incoming(
+                    &incoming_tx,
+                    frame(FrameType::Response, corr, json!({"op":"catalog.update"})),
+                )
+                .await;
+                let (corr, applied) = next(&mut written).await;
+                assert_eq!(applied, json_as::<Value>(golden!("config_applied_request_ack")));
+                incoming(
+                    &incoming_tx,
+                    frame(FrameType::Response, corr, json_as(golden!("config_applied_reply"))),
+                )
+                .await;
             },
         );
-        assert!(matches!(boot, Ok(Err(ModuleLoopExit::ConnectionLost))));
+        let session = boot.unwrap().ok().expect("startup resumed on config.changed");
+        assert!(ctx.config_unpinned().format_on_edit);
+        let mut report = subc_protocol::session::HealthReport::ok();
+        note_health(&mut report, Some(&session));
+        assert_eq!(report.detail, None);
     })
     .await
     .unwrap();
