@@ -741,6 +741,10 @@ async fn sandbox_escape_head_scanner_asks_before_the_card_and_keeps_its_approval
 #[tokio::test]
 async fn sandbox_escape_broca_classic_head_files_one_card_and_preserves_refusals() {
     use super::super::{bash, remote_policy, Flags, Priority, PROTOCOL_VERSION};
+    use crate::sandbox_spawn::{
+        clear_sandbox_spawn_test_seam, install_sandbox_spawn_test_seam,
+        sandbox_spawn_test_observations, RequestedSandboxTier,
+    };
     use crate::{config_resolve, db::call_ledger, harness::Harness};
 
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -790,6 +794,7 @@ async fn sandbox_escape_broca_classic_head_files_one_card_and_preserves_refusals
     assert!(identity.run_owner.is_none());
     assert!(!identity.consumer_elicitation_capable);
     access_grants::register(&identity, &f.ctx).unwrap();
+    install_sandbox_spawn_test_seam(root.clone());
 
     let call_key = "broca-first-card";
     let ledger_key = super::super::tool_provider::LedgerEdge::key(&identity, call_key);
@@ -882,6 +887,7 @@ async fn sandbox_escape_broca_classic_head_files_one_card_and_preserves_refusals
     let card_key = card["sandbox_escape"]["call_key"].as_str().unwrap();
     assert!(completed.try_recv().is_err());
     assert!(f.fake.calls("consent.report_execution").is_empty());
+    assert!(sandbox_spawn_test_observations(&root).is_empty());
     f.fake
         .answer(card_key, answer(&card, "answered", Some("run_once")));
     let done = escape_reply(completed).await;
@@ -893,6 +899,9 @@ async fn sandbox_escape_broca_classic_head_files_one_card_and_preserves_refusals
         1
     );
     assert_eq!(f.fake.calls("consent.report_execution").len(), 1);
+    let launched = sandbox_spawn_test_observations(&root);
+    assert_eq!(launched.len(), 1);
+    assert_eq!(launched[0].requested_tier, RequestedSandboxTier::Host);
 
     let invoke = |command: &str, escape: bool| {
         let mut args = json!({"command": command, "wait": true});
@@ -906,12 +915,18 @@ async fn sandbox_escape_broca_classic_head_files_one_card_and_preserves_refusals
     };
 
     let ordinary = escape_reply(invoke("echo ordinary", false)).await;
-    assert!(
-        ordinary.response_for_test().success,
-        "{:?}",
-        ordinary.response_for_test()
-    );
-    assert!(ordinary.text_for_test().unwrap().contains("ordinary"));
+    let launched = sandbox_spawn_test_observations(&root);
+    assert_eq!(launched.len(), 2);
+    assert_eq!(launched[1].requested_tier, RequestedSandboxTier::Native);
+    clear_sandbox_spawn_test_seam(&root);
+    let ordinary_response = ordinary.response_for_test();
+    if ordinary_response.success {
+        assert!(ordinary.text_for_test().unwrap().contains("ordinary"));
+    } else {
+        // The unit binary cannot re-exec as an AFT sandbox launcher. Reaching
+        // the native plan still proves the ordinary call did not get a host ask.
+        assert_eq!(ordinary_response.data["code"], "sandbox_unavailable");
+    }
 
     let outside = f.dir.path().join("elsewhere.txt");
     let outside_cmd = format!("cat '{}'", outside.display());
