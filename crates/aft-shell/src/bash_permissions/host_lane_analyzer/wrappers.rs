@@ -323,7 +323,7 @@ fn shell(name: &str) -> bool {
 
 /// Programs refused by exact name (or with a trailing version removed). This
 /// is a list of known runners rather than an allowlist of reviewed programs
-/// on purpose: Ufuk accepted build tools, package managers and similar
+/// on purpose: the product accepts build tools, package managers and similar
 /// programs that run project code under the card's warning ("an allowed
 /// program can still start any child process with host access"), so the
 /// "Always" offer stays open to them. Names here are the ones that exist to
@@ -483,7 +483,7 @@ const FIXED: &[&str] = &[
     "sccache",
     "distcc",
     "libtool",
-    // HPC launchers.
+    // High-performance computing launchers.
     "mpirun",
     "mpiexec",
     "srun",

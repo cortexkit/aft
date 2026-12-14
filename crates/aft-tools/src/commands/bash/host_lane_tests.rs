@@ -65,7 +65,7 @@ fn request(command: &str) -> RawRequest {
 /// folders the list check rightly refuses as places an agent could plant a
 /// program (a cargo or bun install folder, a job's temporary shims), which
 /// would turn every list launch into a card. `/usr/sbin` stays in: on macOS
-/// it holds a link into a root-only folder, which the check once refused.
+/// it holds a link into a root-only folder, which the check must accept.
 /// Set the way an environment provider sets it.
 const LAUNCH_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
