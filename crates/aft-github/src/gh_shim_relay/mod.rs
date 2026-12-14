@@ -2042,20 +2042,24 @@ async fn open_and_send(
         };
         match capabilities::description(reply) {
             Ok(description) => {
-                if capabilities::advertises(&description, capabilities::ACTION_DIGEST_CAPABILITY) {
-                    match crate::gh_shim::vocabulary::read_request_digest(&body["arguments"]) {
-                        Ok(Some(digest)) => {
-                            body["arguments"]["action_digest"] = json!(digest);
-                            digest_arguments = Some("arguments");
-                        }
-                        Ok(None) => {}
-                        Err(()) => {
-                            return Ok(json!({"error": {
-                                "code": ACTION_DIGEST_UNSUPPORTED,
-                                "transmission": "not_sent"
-                            }}));
-                        }
+                // Run the read send gate where it decides: it inserts the
+                // digest and logs the decision with the action and repository
+                // that match the relay line for this read.
+                let outcome =
+                    capabilities::WriteCapabilities::prepare_read(&mut body, &description);
+                match &outcome {
+                    capabilities::ActionDigestOutcome::Sent { .. } => {
+                        digest_arguments = Some("arguments");
                     }
+                    capabilities::ActionDigestOutcome::Omitted { reason }
+                        if *reason == capabilities::REASON_UNSUPPORTED_ACTION =>
+                    {
+                        return Ok(json!({"error": {
+                            "code": ACTION_DIGEST_UNSUPPORTED,
+                            "transmission": "not_sent"
+                        }}));
+                    }
+                    _ => {}
                 }
                 if capabilities::advertises_read_bulk(&description) {
                     // Plexus's own audit can't tell this op from the tool call, so
@@ -2067,9 +2071,18 @@ async fn open_and_send(
                     crate::slog_info!("gh_shim relay: plexus doesn't advertise github.read.bulk; sending github_read as a tool call");
                 }
             }
-            Err(reason) => crate::slog_warn!(
-                "gh_shim relay: plexus role.describe failed ({reason}); using the legacy request"
-            ),
+            Err(reason) => {
+                crate::slog_warn!(
+                    "gh_shim relay: plexus role.describe failed ({reason}); using the legacy request"
+                );
+                // No gate ran, but a legacy read without a digest is still
+                // sent: log the fallback decision with the same keys so the
+                // send is not mistaken for an undocumented `sent`.
+                capabilities::WriteCapabilities::log_read_fallback(
+                    &body,
+                    capabilities::REASON_DESCRIBE_UNAVAILABLE,
+                );
+            }
         }
     }
     let deadline = tokio::time::Instant::now() + reply_timeout;
@@ -2080,9 +2093,15 @@ async fn open_and_send(
         }
         // Old providers reject extra read fields before sending to GitHub. Keep
         // the route and operation, and retry once without extending the deadline.
+        // Log the fallback send: the gate said `sent`, but this send carries
+        // no digest.
         if let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) {
             if let Some(object) = body[key].as_object_mut() {
                 object.remove("action_digest");
+                capabilities::WriteCapabilities::log_read_fallback(
+                    &body,
+                    capabilities::REASON_PROVIDER_REJECTED,
+                );
                 return send_on_route(consumer, &route, &body, remaining, canceled).await;
             }
         }

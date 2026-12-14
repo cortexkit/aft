@@ -6178,7 +6178,7 @@ fn restore_regular_file(
     {
         std::fs::remove_file(path)?;
     }
-    let write = crate::edit::atomic_write_source_with_mode(path, content_bytes, mode)?;
+    let write = crate::edit::case_rename::restore_source(path, content_bytes, mode)?;
     for warning in write.warnings {
         crate::slog_warn!("undo restore {}: {warning}", path.display());
     }

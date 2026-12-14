@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["packages/pi-plugin/src/__tests__/e2e/codemode-hashline.test.ts"],
+  "note": "Pi code-mode read can opt into a Hashline tag and plain text from the same capture. No search ranking or routing paths change."
+}

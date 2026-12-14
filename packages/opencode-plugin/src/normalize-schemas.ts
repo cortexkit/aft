@@ -1,4 +1,5 @@
 import {
+  ESCAPE_SANDBOX_NO_CARD,
   ESCAPE_SANDBOX_UNAVAILABLE,
   prepareCanonicalEditArguments,
   prepareCanonicalPathArguments,
@@ -60,6 +61,14 @@ function bareToolName(toolName: string): string {
 export interface OpenCodeArgumentPreparation {
   hashlineEffective?: boolean;
   sandboxEscapeAvailable?: boolean;
+  sandboxEscapeNoCard?: boolean;
+}
+
+export function requestsSandboxEscape(toolName: string, args: unknown): boolean {
+  return (
+    bareToolName(toolName) === "bash" &&
+    (args as Record<string, unknown> | null | undefined)?.escape_sandbox !== undefined
+  );
 }
 
 /** Prepare raw OpenCode arguments against the schema arm registered for this session. */
@@ -69,12 +78,9 @@ export function prepareOpenCodeArguments(
   preparation: OpenCodeArgumentPreparation = {},
 ): Record<string, unknown> {
   const bare = bareToolName(toolName);
-  if (
-    bare === "bash" &&
-    preparation.sandboxEscapeAvailable === false &&
-    (rawArguments as Record<string, unknown> | null | undefined)?.escape_sandbox !== undefined
-  ) {
-    throw new Error(ESCAPE_SANDBOX_UNAVAILABLE);
+  if (requestsSandboxEscape(toolName, rawArguments)) {
+    if (preparation.sandboxEscapeNoCard) throw new Error(ESCAPE_SANDBOX_NO_CARD);
+    if (preparation.sandboxEscapeAvailable === false) throw new Error(ESCAPE_SANDBOX_UNAVAILABLE);
   }
   if (bare === "edit" && preparation.hashlineEffective === true) {
     return rawArguments as Record<string, unknown>;

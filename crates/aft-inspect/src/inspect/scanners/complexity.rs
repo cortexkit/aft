@@ -500,7 +500,11 @@ fn scan_file(project_root: &Path, path: &Path) -> Result<Option<FileComplexitySc
 }
 
 pub(crate) fn analyzable(path: &Path) -> bool {
-    detect_language(path).is_some_and(|language| language_spec(language).is_some())
+    detect_language(path).is_some_and(supports_language)
+}
+
+pub(crate) fn supports_language(language: LangId) -> bool {
+    language_spec(language).is_some()
 }
 
 /// A file whose read failed. Its freshness carries no real mtime and no

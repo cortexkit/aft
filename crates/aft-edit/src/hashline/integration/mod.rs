@@ -11,6 +11,8 @@ mod preflight;
 mod schema;
 mod transport;
 
+use std::path::{Component, Path};
+
 #[cfg(any(test, feature = "test-support"))]
 pub use transport::build_display_metadata;
 
@@ -38,6 +40,37 @@ pub use transport::{
     transports_preserve_carriers, DisplayFileBytes, MutationRenderInput,
     RejectionTransportContract, TransportKind,
 };
+
+fn relativize(project_root: Option<&Path>, requested: &str) -> String {
+    if aft_base::github_address::is_github_resource_path(requested) {
+        return requested.to_owned();
+    }
+    let path = Path::new(requested);
+    let relative = project_root
+        .filter(|_| path.is_absolute())
+        .and_then(|root| path.strip_prefix(root).ok())
+        .unwrap_or(path);
+
+    // Keep the prefix and root if the requested path could not be made relative.
+    // Join name components without rewriting literal backslashes on Unix.
+    let mut components = relative.components().peekable();
+    let mut display = String::new();
+    if let Some(Component::Prefix(prefix)) = components.peek() {
+        display.push_str(&prefix.as_os_str().to_string_lossy().replace('\\', "/"));
+        components.next();
+    }
+    if matches!(components.peek(), Some(Component::RootDir)) {
+        display.push('/');
+        components.next();
+    }
+    display.push_str(
+        &components
+            .map(|component| component.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/"),
+    );
+    display
+}
 
 #[cfg(test)]
 mod tests {
@@ -507,6 +540,26 @@ After navigation, call `read` on every file and range the patch addresses."
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn hashline_edit_result_paths_use_slashes_on_windows() {
+        let root = std::path::Path::new(r"C:\project");
+        for requested in [r"C:\project\a\b.txt", r"a\b.txt"] {
+            let patch = format!("[{requested}#ABCD]\nPUT 1:\n+new\n");
+            let preflight = hashline_preflight(&patch, Some(root)).unwrap();
+            assert_eq!(preflight.affected_rel_paths, ["a/b.txt"]);
+
+            let display = [DisplayFileBytes {
+                requested_path: requested.into(),
+                before: Some(b"old\n".to_vec()),
+                after: Some(b"new\n".to_vec()),
+                ..Default::default()
+            }];
+            let (_, files, _) = build_display_metadata(&display, Some(root));
+            assert_eq!(files[0]["relativePath"], "a/b.txt");
+        }
+    }
+
     #[test]
     fn hashline_partial_display_diffs_only_applied_files() {
         let files = vec![
@@ -563,7 +616,7 @@ After navigation, call `read` on every file and range the patch addresses."
     }
 
     #[test]
-    fn a14_mv_displays_destination_diff_and_names_source() {
+    fn hashline_completed_move_displays_source_relative_diff_and_names_source() {
         let dest = FileOutcome {
             canonical_path: PathBuf::from("dest.rs"),
             requested_path: "dest.rs".into(),
@@ -596,8 +649,9 @@ After navigation, call `read` on every file and range the patch addresses."
         };
         let envelope =
             synthetic_envelope(true, true, vec![dest, source], Some("op-mv".into()), false);
+        // MV refuses overwrites, so the original source is the useful baseline.
         let display =
-            display_files_from_envelope(&envelope, &[("src.rs".into(), b"moved\n".to_vec())]);
+            display_files_from_envelope(&envelope, &[("src.rs".into(), b"original\n".to_vec())]);
         let payload = render_mutation_response(MutationRenderInput {
             envelope: &envelope,
             display_files: &display,
@@ -610,11 +664,11 @@ After navigation, call `read` on every file and range the patch addresses."
         assert_eq!(entry["sourcePath"], json!("src.rs"));
         assert_eq!(entry["movePath"], json!("src.rs"));
         assert_eq!(entry["additions"], 1);
-        assert_eq!(entry["deletions"], 0);
+        assert_eq!(entry["deletions"], 1);
         assert!(entry["patch"]
             .as_str()
             .unwrap()
-            .contains("@@ -0,0 +1 @@\n+moved\n"));
+            .contains("@@ -1 +1 @@\n-original\n+moved\n"));
         assert!(payload["output"]
             .as_str()
             .unwrap()
@@ -636,6 +690,9 @@ After navigation, call `read` on every file and range the patch addresses."
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["type"], "add");
         assert!(rows[0].get("sourcePath").is_none());
+        assert_eq!(rows[0]["additions"], 1);
+        assert_eq!(rows[0]["deletions"], 0);
+        assert!(diff.contains("@@ -0,0 +1 @@\n+moved\n"));
         assert_eq!(diff, rows[0]["patch"].as_str().unwrap());
         assert_eq!(rows[1]["relativePath"], "src.rs");
         assert_eq!(rows[1]["mutation_state"], "partial_mv");
@@ -806,7 +863,7 @@ PUT 1:
 +hello
 [src/b.rs#EF01]
 CUT 2
-MV dest/b.rs";
+MV 'dest/new name.rs'";
         let result = hashline_preflight(patch, Some(root().as_path())).expect("preflight");
         assert_eq!(result.files.len(), 2);
         assert_eq!(result.affected_rel_paths, vec!["src/a.rs", "src/b.rs"]);
@@ -814,14 +871,14 @@ MV dest/b.rs";
         assert!(result
             .mv_destinations
             .iter()
-            .any(|p| p.ends_with("dest/b.rs")));
+            .any(|p| p.ends_with("dest/new name.rs")));
         assert_eq!(result.files[0].operations[0].kind, "PUT");
         assert_eq!(result.files[1].operations[0].kind, "CUT");
         assert_eq!(result.files[1].operations[1].kind, "MV");
 
         let patterns = result.permission_patterns();
         assert!(patterns.iter().any(|p| p.contains("src/a.rs")));
-        assert!(patterns.iter().any(|p| p.contains("dest/b.rs")));
+        assert!(patterns.iter().any(|p| p.contains("dest/new name.rs")));
 
         let meta = permission_metadata(&result);
         assert_eq!(meta["surface"], json!("hashline"));

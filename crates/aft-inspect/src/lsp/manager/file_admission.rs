@@ -113,3 +113,43 @@ where
         };
     }
 }
+
+/// Wait through spawn and replay until a final startup outcome or the deadline.
+pub(super) fn wait_for_startup_outcome<G>(
+    lock: impl Fn() -> G,
+    signal: &StartSignal,
+    deadline: Instant,
+) -> Option<ServerAttemptResult>
+where
+    G: std::ops::DerefMut<Target = LspManager>,
+{
+    loop {
+        lock().publish_completed_starts();
+        if let Some(outcome) = signal.outcome.lock().clone() {
+            return Some(outcome);
+        }
+        if !signal.wait_until(deadline) {
+            return None;
+        }
+    }
+}
+
+/// Join existing startups for a workspace diagnostics request without
+/// starting servers for files the request has not opened.
+pub fn wait_for_pending_startups_unlocked<G>(lock: impl Fn() -> G, scope: Option<&Path>) -> bool
+where
+    G: std::ops::DerefMut<Target = LspManager>,
+{
+    let deadline = Instant::now() + HANDSHAKE_REQUEST_TIMEOUT + INITIALIZE_EXIT_WAIT;
+    let signals: Vec<_> = lock()
+        .starting
+        .iter()
+        .filter(|(key, _)| {
+            scope.is_none_or(|scope| key.root.starts_with(scope) || scope.starts_with(&key.root))
+        })
+        .map(|(_, reservation)| Arc::clone(&reservation.signal))
+        .collect();
+    signals
+        .iter()
+        .all(|signal| wait_for_startup_outcome(&lock, signal, deadline).is_some())
+}

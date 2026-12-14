@@ -1,0 +1,2 @@
+- The `bash` tool lists its sandbox escape only to sessions whose commands run in a sandbox, and the old `sandbox: "host"` argument is removed.
+- Workers can ask to run a command outside the sandbox; the person approves it on a card.
