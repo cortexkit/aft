@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use super::applicability_cache::observe_path;
@@ -22,6 +23,43 @@ impl RootPathMode {
             Self::WalkEntry => path.to_path_buf(),
         }
     }
+}
+
+/// Select the diagnostics boundary for a resolved file path. The session root
+/// keeps its own tree; elsewhere the closest approved folder bounds the search.
+/// Compare Windows paths in the same spelling even if only one caller stripped
+/// the verbatim prefix, and return the selected boundary in that spelling too.
+pub(crate) fn project_folder_for_file<'a>(
+    file: &Path,
+    project_root: Option<&'a Path>,
+    approved_folders: &'a [PathBuf],
+) -> Option<Cow<'a, Path>> {
+    fn normalize(path: &Path) -> Cow<'_, Path> {
+        #[cfg(windows)]
+        return Cow::Owned(crate::path_identity::normalize_path(path));
+        #[cfg(not(windows))]
+        Cow::Borrowed(path)
+    }
+    project_folder_for_file_with(file, project_root, approved_folders, normalize)
+}
+
+fn project_folder_for_file_with<'a>(
+    file: &Path,
+    project_root: Option<&'a Path>,
+    approved_folders: &'a [PathBuf],
+    normalize: for<'path> fn(&'path Path) -> Cow<'path, Path>,
+) -> Option<Cow<'a, Path>> {
+    let file = normalize(file);
+    project_root
+        .map(normalize)
+        .filter(|root| file.starts_with(root))
+        .or_else(|| {
+            approved_folders
+                .iter()
+                .map(|root| normalize(root))
+                .filter(|root| file.starts_with(root))
+                .max_by_key(|root| root.components().count())
+        })
 }
 
 pub fn find_workspace_root<S>(file_path: &Path, markers: &[S]) -> Option<PathBuf>
@@ -333,13 +371,23 @@ pub(crate) fn outermost_marker_root_with_mode(
 /// still gets its servers. Ignore files (`.gitignore`, `.aftignore`) are
 /// applied by the walker itself.
 pub fn skip_in_server_walk(name: &str, depth: usize) -> bool {
+    skip_in_server_walk_with_tests(name, depth, false)
+}
+
+pub(crate) fn skip_in_server_walk_with_tests(
+    name: &str,
+    depth: usize,
+    include_tests: bool,
+) -> bool {
     if matches!(
         name,
         ".git" | "node_modules" | "target" | "dist" | "build" | ".next" | ".turbo"
     ) {
         return true;
     }
-    depth > 0 && (name == "spikes" || crate::file_kind::is_test_support_dir_name(name))
+    depth > 0
+        && (name == "spikes"
+            || (!include_tests && crate::file_kind::is_test_support_dir_name(name)))
 }
 
 /// Composite key for caching server instances.
@@ -352,16 +400,57 @@ pub struct ServerKey {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use tempfile::tempdir;
 
     use super::{
-        find_rust_workspace_root, find_workspace_root, find_workspace_root_within, ServerKey,
+        find_rust_workspace_root, find_workspace_root, find_workspace_root_within,
+        project_folder_for_file_with, ServerKey,
     };
     use crate::lsp::registry::ServerKind;
     use crate::path_identity::canonicalize_normalized;
+
+    #[test]
+    fn project_folder_matches_windows_spellings_and_preserves_folder_boundaries() {
+        fn windows_comparison_path(path: &Path) -> Cow<'_, Path> {
+            let path = aft_base::windows_path::normalize_windows_path(path);
+            // Let the host's component parser see Windows separators on Unix.
+            #[cfg(not(windows))]
+            let path = PathBuf::from(path.to_str().unwrap().replace('\\', "/"));
+            Cow::Owned(crate::path_identity::lexical_normalize(&path))
+        }
+
+        let session = Path::new(r"\\?\c:\session");
+        let folders = [
+            PathBuf::from(r"\\?\c:\side"),
+            PathBuf::from(r"c:/side/member"),
+            PathBuf::from(r"C:\session\nested"),
+        ];
+        let select = |file| {
+            project_folder_for_file_with(
+                Path::new(file),
+                Some(session),
+                &folders,
+                windows_comparison_path,
+            )
+        };
+        assert_eq!(
+            select(r"\\?\C:\side\member\lib.rs"),
+            Some(windows_comparison_path(&folders[1]))
+        );
+        assert_eq!(
+            select(r"C:/side/lib.rs"),
+            Some(windows_comparison_path(&folders[0]))
+        );
+        assert_eq!(
+            select(r"c:\session\nested\lib.rs"),
+            Some(windows_comparison_path(session))
+        );
+        assert!(select(r"C:\side-other\lib.rs").is_none());
+    }
 
     #[test]
     fn rust_workspace_root_includes_implicit_path_dependency_members() {

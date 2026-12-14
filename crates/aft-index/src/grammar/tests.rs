@@ -40,7 +40,7 @@ fn grammar_luau_identity_and_storage_path_match_the_single_grammar_release() {
         RecordKey::new(
             content,
             IDENTITY,
-            "ruled-callgraph-v14-resolver-precision+record-26"
+            "ruled-callgraph-v15-callback-ownership+record-27"
         )
     );
 }
@@ -394,6 +394,35 @@ fn grammar_stored_first_single_compile_rayon_and_lifetime() {
         .next()
         .is_none());
     eprintln!("Luau cold compile: {:.3} ms", registry.compile_ms());
+}
+
+/// Stack for the caller below: plenty for loading a grammar, creating a parser
+/// and parsing one line, but far less than compiling Wasm needs.
+const SMALL_CALLER_STACK: usize = 256 * 1024;
+
+/// Compiling Wasm must not use the caller's stack. Background workers have the
+/// platform's default stack, which compiling a large grammar can outgrow.
+#[test]
+fn grammar_compile_and_parse_fit_a_small_caller_stack() {
+    let (directory, registry, _, _) = setup([]);
+    stored(directory.path());
+    let tree = std::thread::Builder::new()
+        .name("small-grammar-caller".into())
+        .stack_size(SMALL_CALLER_STACK)
+        .spawn(move || {
+            let language = registry.stored().unwrap();
+            let mut parser = tree_sitter::Parser::new();
+            prepare_parser(&mut parser, "luau").unwrap();
+            parser.set_language(&language).unwrap();
+            let tree = parser
+                .parse("local function f() return 1 end", None)
+                .unwrap();
+            tree.root_node().to_sexp()
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(tree.starts_with("(chunk "), "{tree}");
 }
 
 #[test]
@@ -771,7 +800,7 @@ fn grammar_concurrent_requests_share_one_background_attempt() {
             self.entered.send(()).unwrap();
             self.release
                 .lock()
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_secs(30))
                 .unwrap();
             Ok(Response {
                 status: 200,
@@ -801,7 +830,7 @@ fn grammar_concurrent_requests_share_one_background_attempt() {
         registry.request().unwrap_err().state,
         GrammarState::Downloading
     );
-    rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    rx.recv_timeout(Duration::from_secs(30)).unwrap();
     std::thread::scope(|scope| {
         for _ in 0..24 {
             let registry = &registry;

@@ -1,4 +1,5 @@
 use super::*;
+use crate::lsp::registry::TeardownMode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Completion flag for a server start running without the manager lock. A
@@ -28,10 +29,16 @@ impl StartSignal {
 
     pub(super) fn complete(&self, result: Result<LspClient, SpawnFailure>) {
         let mut completion = self.completion.lock();
-        if !self.cancelled.load(Ordering::Acquire) {
+        let discarded = if self.cancelled.load(Ordering::Acquire) {
+            Some(result)
+        } else {
             *completion = Some(result);
-        }
+            None
+        };
         drop(completion);
+        if let Some(Err(failure)) = discarded.as_ref() {
+            Self::log_cancelled_failure(failure);
+        }
         self.finish();
     }
 
@@ -40,6 +47,27 @@ impl StartSignal {
     }
 
     pub(super) fn cancel_before(&self, initialize_cutoff: Option<Instant>) {
+        self.cancel_with_client(initialize_cutoff, |client| {
+            if let Some(client) = client {
+                if self.initialize_cancellation.is_some() {
+                    // A ready proxy may finish before the manager takes ownership.
+                    std::thread::spawn(move || drop(client));
+                } else {
+                    drop(client);
+                }
+            }
+        });
+    }
+
+    pub(super) fn cancel_and_take_client(&self) -> Option<LspClient> {
+        self.cancel_with_client(None, std::convert::identity)
+    }
+
+    fn cancel_with_client<T>(
+        &self,
+        initialize_cutoff: Option<Instant>,
+        handle_client: impl FnOnce(Option<LspClient>) -> T,
+    ) -> T {
         let _replay = self.replay_gate.lock();
         if let Some(cancellation) = &self.initialize_cancellation {
             cancellation.cancel(initialize_cutoff);
@@ -47,12 +75,23 @@ impl StartSignal {
         self.cancelled.store(true, Ordering::Release);
         *self.outcome.lock() = Some(ServerAttemptResult::ProjectClosed);
         let completed = self.completion.lock().take();
-        if let (Some(_), Some(Ok(client))) = (&self.initialize_cancellation, completed) {
-            // Startup may have returned a ready proxy before the manager takes
-            // ownership. Reap it off-lock just like an installed client.
-            std::thread::spawn(move || drop(client));
+        if let Some(Err(failure)) = completed.as_ref() {
+            Self::log_cancelled_failure(failure);
         }
+        let result = handle_client(completed.and_then(Result::ok));
         self.finish();
+        result
+    }
+
+    fn log_cancelled_failure(failure: &SpawnFailure) {
+        // The manager will not publish a cancelled start. Preserve any stderr
+        // already captured from a server that failed its initialize handshake.
+        if let SpawnFailure::Initialize { report, .. } = failure {
+            slog_info!(
+                "{}",
+                report.log_line("startup cancelled before publication")
+            );
+        }
     }
 
     pub(super) fn finish(&self) {
@@ -82,6 +121,50 @@ impl StartSignal {
                 .wait_timeout(finished, deadline - now)
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_start_preserves_failed_initialize_stderr() {
+        const MARKER: &str = "fixture server could not initialize";
+        for cancel_first in [false, true] {
+            let signal = StartSignal::default();
+            let failure = Err(SpawnFailure::Initialize {
+                instance: ServerInstanceId::next(),
+                error: LspError::ServerNotReady("initialize disconnected".into()),
+                report: Box::new(ServerExitReport {
+                    kind: ServerKind::TypeScript(None),
+                    root: PathBuf::from("project"),
+                    pid: 123,
+                    phase: ServerPhase::Initialize,
+                    status: None,
+                    killed_by_aft: false,
+                    elapsed: Duration::ZERO,
+                    command: "typescript-language-server --stdio".into(),
+                    stderr_tail: MARKER.into(),
+                }),
+                durability: FailureDurability::Transient,
+            });
+            let (_, logs) = crate::logging::capture_log_lines(|| {
+                if cancel_first {
+                    signal.cancel();
+                    signal.complete(failure);
+                } else {
+                    signal.complete(failure);
+                    signal.cancel();
+                }
+            });
+            assert!(signal.completion.lock().is_none());
+            assert_eq!(
+                logs.iter().filter(|line| line.contains(MARKER)).count(),
+                1,
+                "failed start report must be logged once (cancel_first={cancel_first}): {logs:?}"
+            );
         }
     }
 }

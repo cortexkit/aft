@@ -498,17 +498,19 @@ fn cortexkit_floor_background_output_is_captured() {
     );
 }
 
-fn foreground_with_env(aft: &mut AftProcess, id: &str, command: &str, env: Value) -> Value {
+fn foreground_env(aft: &mut AftProcess, id: &str, env: Value) -> Value {
     aft.send(
         &json!({
             "id": id,
             "method": "bash",
             "session_id": "native-sandbox-session",
             "params": {
-                "command": command,
+                "command": "/usr/bin/env",
                 "foreground_orchestrate": true,
                 "permissions_requested": true,
-                "permissions_granted": [command],
+                // Approve both the original spelling and the program name
+                // the scanner checks against host rules.
+                "permissions_granted": ["/usr/bin/env", "env"],
                 "compressed": false,
                 "env": env,
             },
@@ -837,12 +839,7 @@ fn native_sandbox_filters_ambient_environment_but_disabled_mode_preserves_it() {
         "SUBC_REQUEST_CREDENTIAL": "request-smuggled-future-secret"
     });
 
-    let sandboxed = foreground_with_env(
-        &mut aft,
-        "native-filtered-environment",
-        "/usr/bin/env",
-        request_env.clone(),
-    );
+    let sandboxed = foreground_env(&mut aft, "native-filtered-environment", request_env.clone());
     assert_eq!(
         sandboxed["status"], "completed",
         "sandboxed env: {sandboxed:?}"
@@ -934,12 +931,7 @@ fn native_sandbox_filters_ambient_environment_but_disabled_mode_preserves_it() {
 
     let disabled = configure_native(&mut aft, &project, &storage, false);
     assert_eq!(disabled["success"], true, "disable failed: {disabled:?}");
-    let unsandboxed = foreground_with_env(
-        &mut aft,
-        "disabled-inherited-environment",
-        "/usr/bin/env",
-        request_env,
-    );
+    let unsandboxed = foreground_env(&mut aft, "disabled-inherited-environment", request_env);
     assert_eq!(
         unsandboxed["status"], "completed",
         "unsandboxed env: {unsandboxed:?}"
@@ -1244,6 +1236,7 @@ fn linked_worktree_reads_shared_git_metadata_but_not_hooks() {
 #[cfg(target_os = "linux")]
 #[test]
 fn native_secret_floor_refuses_home_write_allow_and_home_project_root() {
+    const REFUSAL: &str = "Sandbox setup failed before the command ran. Ask the person to repair sandboxing or authorize a safe alternative.";
     skip_if_landlock_absent!();
     let fixture = tempfile::tempdir().unwrap();
     let project = fixture.path().join("project");
@@ -1268,10 +1261,13 @@ fn native_secret_floor_refuses_home_write_allow_and_home_project_root() {
     );
     let write_allow = foreground(&mut aft, "home-write-allow-refusal", "true");
     assert_eq!(write_allow["code"], "sandbox_unavailable");
-    assert!(write_allow["message"]
-        .as_str()
-        .is_some_and(|message| message.contains("overlaps mandatory secret floor")));
-    assert!(aft.shutdown().success());
+    assert_eq!(write_allow["message"], REFUSAL);
+    let (exit, stderr) = aft.stderr_output();
+    assert!(exit.success(), "{stderr}");
+    assert!(
+        stderr.contains("overlaps mandatory secret floor"),
+        "{stderr}"
+    );
 
     let mut aft = AftProcess::spawn_with_env(&[("HOME", OsStr::new(&home))]);
     let configured = configure_native(&mut aft, &home, &storage, true);
@@ -1281,10 +1277,13 @@ fn native_secret_floor_refuses_home_write_allow_and_home_project_root() {
     );
     let project_root = foreground(&mut aft, "home-project-refusal", "true");
     assert_eq!(project_root["code"], "sandbox_unavailable");
-    assert!(project_root["message"]
-        .as_str()
-        .is_some_and(|message| message.contains("overlaps mandatory secret floor")));
-    assert!(aft.shutdown().success());
+    assert_eq!(project_root["message"], REFUSAL);
+    let (exit, stderr) = aft.stderr_output();
+    assert!(exit.success(), "{stderr}");
+    assert!(
+        stderr.contains("overlaps mandatory secret floor"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -1357,6 +1356,8 @@ fn native_sandbox_pty_denies_outside_write_and_renders_screen() {
 /// Linux the launcher's own warning line comes before the echo and must stay.
 #[test]
 fn native_sandbox_gated_pty_starts_on_its_token_and_hides_it() {
+    use aft::bash_background::persistence::{resolve_task_layout, session_tasks_dir};
+
     skip_if_landlock_absent!();
     let fixture = tempfile::tempdir().unwrap();
     let project = fixture.path().join("project");
@@ -1410,10 +1411,17 @@ fn native_sandbox_gated_pty_starts_on_its_token_and_hides_it() {
         "gated PTY did not start: {raw:?}"
     );
     assert_eq!(raw["exit_code"], 0, "gated PTY did not start: {raw:?}");
+    let session_dir = session_tasks_dir(&storage, "native-sandbox-session");
+    let paths = resolve_task_layout(&session_dir, task_id).unwrap().paths;
+    let saved: Value = serde_json::from_slice(&std::fs::read(paths.json).unwrap()).unwrap();
+    assert_eq!(
+        saved["memory_policy"]["mib"], 512,
+        "launch was not memory-capped"
+    );
     let rendered = format!("{raw}\n{screen}");
     assert!(
-        rendered.contains("Memory cap:"),
-        "the launch was not memory-capped, so not gated: {raw:?}"
+        !rendered.contains("Memory cap:"),
+        "successful PTY status still contains a memory cap note: {rendered}"
     );
     let capture_path = raw["output_path"].as_str().expect("PTY capture path");
     let capture = String::from_utf8_lossy(&std::fs::read(capture_path).unwrap()).into_owned();

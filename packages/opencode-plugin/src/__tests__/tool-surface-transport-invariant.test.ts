@@ -4,7 +4,6 @@ import type { PluginContext } from "../shared/types.js";
 import { astTools } from "../tools/ast.js";
 import { conflictTools } from "../tools/conflicts.js";
 import { hoistedTools } from "../tools/hoisted.js";
-import { importTools } from "../tools/imports.js";
 import { inspectTools } from "../tools/inspect.js";
 import { navigationTools } from "../tools/navigation.js";
 import { readingTools } from "../tools/reading.js";
@@ -53,7 +52,6 @@ function buildSurface(pool: PluginContext["pool"]): Record<string, unknown> {
     ...hoistedTools(ctx),
     ...readingTools(ctx),
     ...safetyTools(ctx),
-    ...importTools(ctx),
     ...navigationTools(ctx),
     ...astTools(ctx),
     ...semanticTools(ctx),

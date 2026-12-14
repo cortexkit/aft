@@ -496,38 +496,6 @@ impl BgTaskRegistry {
         Ok(())
     }
 
-    fn enqueue_replay_completion_if_needed(
-        &self,
-        metadata: &mut PersistedTask,
-        paths: &TaskPaths,
-        binding_session_id: &str,
-    ) -> Result<(), String> {
-        if metadata.status.is_terminal()
-            && !metadata.completion_delivered
-            && metadata.launching_identity.is_none()
-            && self.should_retire_foreign_delivery(&metadata.session_id, binding_session_id)
-        {
-            metadata.completion_delivered = true;
-            self.persist_task(paths, metadata).map_err(|error| {
-                format!(
-                    "failed to retire orphaned background completion {}: {error}",
-                    metadata.task_id
-                )
-            })?;
-            let _ = self.remove_pending_completion(&metadata.task_id);
-            self.ack_persisted_watches_for_task(&metadata.session_id, &metadata.task_id, true);
-            crate::slog_info!(
-                "retired orphaned background completion: task_id={} originating_session={}",
-                metadata.task_id,
-                metadata.session_id
-            );
-            return Ok(());
-        }
-
-        self.enqueue_completion_if_needed(metadata, Some(paths), false);
-        Ok(())
-    }
-
     pub(super) fn replay_session_inner(
         &self,
         storage_dir: &Path,
@@ -1275,28 +1243,13 @@ impl BgTaskRegistry {
         match metadata.status {
             BgTaskStatus::Starting => {
                 let completion_was_delivered = metadata.completion_delivered;
-                if let Some(marker) = marker {
-                    metadata = scope_runtime::replay_terminal_metadata(
-                        metadata,
-                        &paths,
-                        marker,
-                        None,
-                        memory_reason,
-                    );
-                } else if process_alive {
-                    crate::slog_info!("background task {} replay Starting -> Running: durable child identity child_pid={:?} pgid={:?}", metadata.task_id, metadata.child_pid, metadata.pgid);
-                    metadata.status = BgTaskStatus::Running;
-                } else if metadata.child_pid.is_some() || metadata.pgid.is_some() {
-                    let reason = restart_fate_unknown_reason(&metadata, &paths);
-                    metadata.mark_terminal(BgTaskStatus::FateUnknown, None, Some(reason));
-                } else {
-                    crate::slog_warn!("background task {} replay Starting -> Failed: spawn aborted; no child identity was released", metadata.task_id);
-                    metadata.mark_terminal(
-                        BgTaskStatus::Failed,
-                        None,
-                        Some("spawn aborted".to_string()),
-                    );
-                }
+                metadata = scope_runtime::replay_starting_metadata(
+                    metadata,
+                    &paths,
+                    marker,
+                    process_alive,
+                    memory_reason,
+                );
                 metadata.completion_delivered |= completion_was_delivered;
                 let _ = self.persist_task(&paths, &metadata);
                 self.enqueue_replay_completion_if_needed(&mut metadata, &paths, session_id)?;

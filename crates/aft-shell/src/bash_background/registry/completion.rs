@@ -89,7 +89,7 @@ fn read_for_token_count_from_disk(
     }
 }
 
-fn read_file_tail_capped(
+pub(super) fn read_file_tail_capped(
     paths: &TaskPaths,
     artifact: TaskArtifact,
     max_bytes: usize,
@@ -174,6 +174,8 @@ impl BgTaskRegistry {
             }
         };
 
+        #[cfg(target_os = "linux")]
+        self.settle_project_controls(task);
         if let Some(capture) = &task.changed_files {
             capture.finish();
         }
@@ -235,6 +237,8 @@ impl BgTaskRegistry {
         emit_frame: bool,
         token_policy: CompletionTokenPolicy,
     ) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        self.settle_project_controls(task);
         #[cfg(unix)]
         task.provider_preflight
             .lock()
@@ -294,32 +298,6 @@ impl BgTaskRegistry {
         release_terminal_io_handles(task);
         self.cleanup_terminal_task_image(task).report();
         Ok(())
-    }
-
-    pub(super) fn publish_uncaptured_drain_terminal(
-        &self,
-        task: &Arc<BgTask>,
-        metadata: &PersistedTask,
-    ) {
-        if metadata
-            .remote
-            .as_ref()
-            .is_some_and(|remote| remote.explicit_runon && !remote.accepted)
-        {
-            // Publish the terminal diagnostics, hints and bounded-output metadata
-            // in the snapshot. The caller renders the reply without taking
-            // task-state locks.
-            let snapshot = self.snapshot_with_terminal_cache(
-                task,
-                super::super::output::RUNNING_OUTPUT_PREVIEW_BYTES,
-            );
-            let reply = Arc::new(snapshot);
-            task.drain_reply
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .uncaptured_terminal = Some(reply);
-        }
     }
 
     pub(super) fn settle_recovered_call(
@@ -1046,41 +1024,6 @@ impl BgTaskRegistry {
         });
     }
 
-    pub(super) fn sync_memory_watches_from_persistence(&self, task_id: &str) {
-        let Some(task) = self.task(task_id) else {
-            return;
-        };
-        let Some((harness, pool)) = self.db_harness_and_pool_for_task(&task) else {
-            return;
-        };
-        let session_id = task.session_id.clone();
-        let Ok(conn) = pool.lock() else {
-            return;
-        };
-        let Ok(rows) = crate::db::bash_watches::list_bash_pattern_watches_for_task(
-            &conn,
-            &harness,
-            &session_id,
-            task_id,
-        ) else {
-            return;
-        };
-        let has_pending_match = rows.iter().any(|row| {
-            row.pending_match
-                && row
-                    .match_batch
-                    .as_deref()
-                    .and_then(|value| {
-                        serde_json::from_str::<super::super::watch_lines::LineBatch>(value).ok()
-                    })
-                    .is_none_or(|batch| batch.has_matches())
-        });
-        let remaining: HashSet<String> = rows.into_iter().map(|row| row.watch_id).collect();
-        if let Ok(mut registry) = self.inner.watch_registry.lock() {
-            registry.reconcile_watch_ids(task_id, &remaining, has_pending_match);
-        }
-    }
-
     pub fn runner_completion_delivery_cutover(&self) -> Result<u64, String> {
         self.inner
             .runner_completion_delivery_cutover
@@ -1288,7 +1231,7 @@ impl BgTaskRegistry {
                             .unwrap_or_else(|| (String::new(), false, None, None))
                     };
                 if let Ok(state) = task.lock_state() {
-                    if let Some(note) = rendered_execution_note(&state.metadata) {
+                    if let Some(note) = completion_preview::completion_note(&state.metadata) {
                         output_preview = format!("{note}\n{output_preview}");
                     }
                 }
@@ -1313,7 +1256,7 @@ impl BgTaskRegistry {
                     saved.bash_output_list_envelope,
                 )
             };
-        Some(BgCompletion {
+        let completion = BgCompletion {
             ingress_missed: Default::default(),
             changed_files: self.changed_files_report(&metadata.task_id),
             task_id: snapshot.info.task_id,
@@ -1335,7 +1278,8 @@ impl BgTaskRegistry {
             live_descendants_omitted: snapshot.live_descendants_omitted,
             live_descendants_unavailable: snapshot.live_descendants_unavailable,
             live_descendants_summary: snapshot.live_descendants_summary,
-        })
+        };
+        Some(completion.with_single_remote_refusal(self, &metadata))
     }
 
     /// Whether a watchdog wake is queued and not yet consumed by a pass.

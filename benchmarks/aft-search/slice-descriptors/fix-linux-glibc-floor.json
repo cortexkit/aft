@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Linux release binaries call renameat2 and memfd_create through raw syscalls so they link at the glibc 2.23 floor, and CI checks glibc imports. No search ranking changes."
+}

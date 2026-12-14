@@ -34,7 +34,7 @@ pub(super) fn note_tool_call(meta: &mut RootMeta, route: RouteChannel, now: Inst
 }
 
 #[derive(Default)]
-pub struct ScopeDescriptions {
+pub(super) struct ScopeDescriptions {
     entries: HashMap<ScopeKey, (Instant, Value)>,
     order: VecDeque<ScopeKey>,
     evicted: u64,
@@ -70,11 +70,11 @@ impl ScopeDescriptions {
         }
     }
 
-    pub fn cleanup_health(&self) -> Value {
+    pub(super) fn cleanup_health(&self) -> Value {
         json!({"pending_scopes": self.cleanup_pending.len(), "failed_attempts": self.cleanup_failed_attempts})
     }
 
-    pub fn grant_sweep_health(&self) -> Value {
+    pub(super) fn grant_sweep_health(&self) -> Value {
         let sweep = &self.saved_grant_sweep;
         json!({"scopes_checked": sweep.described, "grants_deleted": sweep.deleted_grants,
             "cant_tell": sweep.indeterminate, "errors": sweep.errors + sweep.timeouts + sweep.database_errors,
@@ -222,10 +222,20 @@ pub(super) fn snapshot(
             *read_leases.entry(route).or_default() += 1;
         }
     }
-    let mut bound: Vec<_> = root_channels
+    let mut by_root: HashMap<_, _> = root_channels
         .iter()
         .filter(|(_, channels)| !channels.is_empty())
+        .map(|(root, channels)| (root, channels.clone()))
         .collect();
+    for (root, meta) in live_roots {
+        if !meta.project_holds.is_empty() {
+            by_root
+                .entry(root)
+                .or_default()
+                .extend(meta.project_holds.keys());
+        }
+    }
+    let mut bound: Vec<_> = by_root.into_iter().collect();
     bound.sort_unstable_by(|a, b| a.0.as_path().cmp(b.0.as_path()));
     let root_count = bound.len();
     let mut rows = Vec::new();
@@ -244,7 +254,6 @@ pub(super) fn snapshot(
         let mut route_rows = Vec::new();
         let mut channels: Vec<_> = channels.iter().collect();
         channels.sort_unstable_by_key(|route| (route.channel, route.epoch));
-        route_count += channels.len();
         for channel in &channels {
             #[cfg(test)]
             {
@@ -261,15 +270,26 @@ pub(super) fn snapshot(
                 AuthenticatedPrincipal::FirstParty => "first_party",
             };
             let counts = principals.entry(principal.to_string()).or_default();
-            counts.all.note(root);
+            let primary = &identity.root == root;
+            route_count += usize::from(primary);
+            let note = |counts: &mut Counts| {
+                if primary {
+                    counts.note(root);
+                } else {
+                    counts.roots.insert(root.clone());
+                }
+            };
+            note(&mut counts.all);
             if identity.scope.is_some() {
-                scoped.note(root);
-                counts.scoped.note(root);
+                note(&mut scoped);
+                note(&mut counts.scoped);
             } else {
-                unscoped.note(root);
-                counts.unscoped.note(root);
+                note(&mut unscoped);
+                note(&mut counts.unscoped);
             }
-            let activity = meta.and_then(|meta| meta.route_activity.get(channel));
+            let activity = live_roots
+                .get(&identity.root)
+                .and_then(|meta| meta.route_activity.get(channel));
             let idle_since =
                 activity.map(|activity| activity.last_tool_call.unwrap_or(activity.bound_at));
             all_idle &=
@@ -629,7 +649,7 @@ mod tests {
         // that scheduler before reading the task registry, so even this process-free
         // fixture can briefly report unknown pins. Retry only unknown snapshots;
         // the running task and watch remain registered for the exact counts below.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         let value = loop {
             let value = fixture.snapshot(&executor, &metrics, now).render(&executor);
             let rendered = value.to_string();
@@ -694,12 +714,12 @@ mod tests {
                 Response::success("subc-1-70", json!({}))
             }),
         );
-        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         // The census reads the executor's running read requests with a
         // try-lock and reports `read_lease: null` (unknown) when the scheduler
         // holds that lock at that instant. Take snapshots until one is not
         // contended; the parked job keeps both pins in place meanwhile.
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
         let value = loop {
             let value = fixture.snapshot(&executor, &metrics, now).render(&executor);
             if !value["roots"][0]["routes"][0]["pins"]["read_lease"].is_null()

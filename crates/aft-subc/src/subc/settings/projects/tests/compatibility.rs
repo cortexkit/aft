@@ -92,6 +92,7 @@ impl Fixture {
         );
         let session = Arc::new(Session::new(
             schema,
+            crate::subc::test_support::test_ctx(),
             validate_user(&user_view.effective).unwrap(),
             user_view,
             project_views,

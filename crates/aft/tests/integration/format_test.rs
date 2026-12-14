@@ -848,49 +848,6 @@ exit 1
     assert!(status.success());
 }
 
-/// add_import on a .rs file → verify response has formatted field.
-
-#[test]
-fn format_integration_add_import_with_format() {
-    let dir = format_test_dir("add_import");
-    fs::write(dir.join("Cargo.toml"), "[package]\nname = \"test\"").unwrap();
-    let target = dir.join("format_add_import.rs");
-    // Write a valid Rust file with a function
-    fs::write(&target, "fn main() {\n    println!(\"hello\");\n}\n").unwrap();
-
-    let mut aft = AftProcess::spawn();
-    aft.configure(&dir);
-    let resp = aft.send(&format!(
-        r#"{{"id":"fmt-4","command":"add_import","file":{},"module":"std::collections::HashMap"}}"#,
-        crate::helpers::json_string(&target.display())
-    ));
-
-    assert_eq!(
-        resp["success"], true,
-        "add_import should succeed: {:?}",
-        resp
-    );
-    assert_eq!(resp["added"], true);
-    // The formatted field must always be present
-    assert!(
-        resp.get("formatted").is_some() && !resp["formatted"].is_null(),
-        "formatted field must be present in add_import response: {:?}",
-        resp
-    );
-
-    // Verify the import was actually added to the file
-    let on_disk = fs::read_to_string(&target).unwrap();
-    assert!(
-        on_disk.contains("use std::collections::HashMap"),
-        "import should be in file, got: {}",
-        on_disk
-    );
-
-    let _ = fs::remove_file(&target);
-    let status = aft.shutdown();
-    assert!(status.success());
-}
-
 /// edit_symbol on a .rs file → verify formatted field in response.
 
 #[test]
@@ -1528,40 +1485,6 @@ fn validate_full_checker_not_installed() {
     assert_eq!(
         resp["validate_skipped_reason"], "checker_not_installed",
         "should report missing checker binary: {:?}",
-        resp
-    );
-
-    let _ = fs::remove_file(&target);
-    let status = aft.shutdown();
-    assert!(status.success());
-}
-
-/// Send write with validate:"full" via add_import to verify validate param flows through
-/// all mutation commands (not just write).
-#[test]
-fn validate_full_flows_through_add_import() {
-    let dir = format_test_dir("validate_import");
-    let target = dir.join("validate_import.rs");
-    // Create a valid Rust file first
-    fs::write(&target, "fn main() {\n    println!(\"hello\");\n}\n").unwrap();
-
-    let mut aft = AftProcess::spawn();
-    let resp = aft.send(&format!(
-        r#"{{"id":"val-4","command":"add_import","file":{},"module":"std::collections::HashMap","validate":"full"}}"#,
-        crate::helpers::json_string(&target.display())
-    ));
-
-    assert_eq!(
-        resp["success"], true,
-        "add_import should succeed: {:?}",
-        resp
-    );
-    // Validate param should flow through — either errors or skip reason
-    let has_validation =
-        resp.get("validation_errors").is_some() || resp.get("validate_skipped_reason").is_some();
-    assert!(
-        has_validation,
-        "validate:full should produce validation_errors or validate_skipped_reason via add_import: {:?}",
         resp
     );
 

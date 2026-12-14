@@ -50,7 +50,9 @@ impl ApprovedUser {
     }
 
     pub fn user_lsp_limits(&self) -> (Option<usize>, Option<usize>) {
-        let config = crate::config_resolve::resolve_config(&[self.user_snapshot()]).config;
+        use crate::config_resolve::{resolve_config_for_mode, ConfigMode};
+        let config =
+            resolve_config_for_mode(&[self.user_snapshot()], None, ConfigMode::Subc(None)).config;
         (
             config.lsp_user_max_servers,
             config.lsp_user_worker_rust_analyzers,
@@ -74,5 +76,24 @@ impl ApprovedUser {
 impl fmt::Debug for ApprovedUser {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("ApprovedUser(..)")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approved_vault_reference_keeps_user_lsp_limits() {
+        let approved = ApprovedUser::new(ConfigTier {
+            tier: "user".into(),
+            source: "approved settings".into(),
+            doc: serde_json::json!({
+                "semantic": {"api_key": "{vault:embed}"},
+                "lsp": {"max_servers": 12, "worker_rust_analyzers": 4},
+            })
+            .to_string(),
+        });
+        assert_eq!(approved.user_lsp_limits(), (Some(12), Some(4)));
     }
 }

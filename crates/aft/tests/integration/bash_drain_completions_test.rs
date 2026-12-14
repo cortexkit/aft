@@ -44,11 +44,7 @@ fn ack(aft: &mut AftProcess, task_id: &str) -> Value {
 }
 
 fn echo_text_command(text: &str) -> String {
-    if cfg!(windows) {
-        format!("cmd /c echo {text}")
-    } else {
-        format!("echo {text}")
-    }
+    format!("echo {text}")
 }
 
 #[test]

@@ -103,7 +103,7 @@ export interface PoolOptions extends BridgeOptions {
    *   - Existing bridges keep the overrides they were spawned with — this is
    *     intentional so reloads don't blow away warm trigram/LSP/semantic state.
    *   - The loader should ONLY return per-project-overridable fields. Truly
-   *     global fields (storage_dir, _ort_dylib_dir, harness, lsp_paths_extra)
+   *     global fields (storage_dir, _ort_dylib_dir, harness)
    *     belong in the pool's static `configOverrides` constructor argument.
    *
    * If the loader throws, the bridge falls back to global overrides only and

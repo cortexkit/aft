@@ -126,8 +126,8 @@ impl DeadCodeGraph {
 
 /// Binds a fresh index-store checkout of `project_root` in its own storage
 /// folder, so its call graph is built from the files on disk now, and waits
-/// until that graph is published. One `inspect` request then hands the
-/// checkout to the context's inspect manager, as every `inspect` does.
+/// until that graph is published. Bind it without running inspect so the
+/// fixture cannot prepopulate the per-file facts measured by the test.
 fn dead_code_graph(project_root: &Path) -> DeadCodeGraph {
     crate::helpers::disable_in_process_file_watcher();
     let storage = tempfile::tempdir().expect("storage dir");
@@ -172,18 +172,9 @@ fn dead_code_graph(project_root: &Path) -> DeadCodeGraph {
             }
         }
     }
-    // The reply itself is not this helper's concern: without a language
-    // server its diagnostics never complete. Before it looks at diagnostics,
-    // the request hands the root's index-store checkout to the context's
-    // inspect manager, which then reads dead code from its call graph.
-    let _ = aft::commands::inspect::handle_inspect_warm_for_test(
-        &request(serde_json::json!({
-            "id": "bind-dead-code",
-            "command": "inspect",
-            "sections": ["dead_code"],
-        })),
-        &ctx,
-    );
+    let checkout = ctx.data_checkout().expect("bound checkout");
+    ctx.inspect_manager()
+        .bind_data_checkout(project_root, &checkout);
     DeadCodeGraph {
         ctx,
         _storage: storage,
@@ -816,6 +807,181 @@ fn inspect_tier2_reuse_skips_fresh_files_and_rescans_stale_file() {
         third.aggregate, cold.aggregate,
         "stat-diff incremental aggregate must match a cold hash-all scan after an mtime-advancing edit"
     );
+}
+
+#[test]
+fn inspect_tier2_reuses_content_across_worktrees_but_not_rollups() {
+    use aft_engine::test_bridge::display_data::surfaces::bind_for_test;
+
+    let temp = tempfile::tempdir().expect("fixture");
+    let root = aft::path_identity::canonicalize_normalized(temp.path());
+    let a = root.join("a");
+    let b = root.join("b");
+    fs::create_dir(&a).unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&a)
+            .args([
+                "-c",
+                "user.name=Inspect Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                // Family facts are keyed by file bytes. Keep Git from
+                // checking out the LF sources with CRLF in the sibling.
+                "-c",
+                "core.autocrlf=false",
+            ])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    write_file(&a, "src/first.ts", &duplicate_source());
+    write_file(&a, "src/second.ts", "export const second = 2;\n");
+    git(&["add", "src"]);
+    git(&["commit", "-qm", "fixture"]);
+    let bind = |manager: &InspectManager, path: &Path, storage: &Path| {
+        let mut config = Config {
+            project_root: Some(path.to_path_buf()),
+            storage_dir: Some(storage.to_path_buf()),
+            ..Config::default()
+        };
+        config.indexes.trigram = true;
+        config.indexes.callgraph = true;
+        config.indexes.semantic = false;
+        let ctx = aft::context::AppContext::new(
+            Box::new(aft::parser::TreeSitterProvider::new()),
+            crate::context_storage::isolate(config),
+        )
+        .with_test_checkpoint_store();
+        ctx.set_canonical_cache_root(path.to_path_buf());
+        bind_for_test(&ctx);
+        let checkout = ctx.data_checkout().expect("bound checkout");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !checkout
+            .view()
+            .is_some_and(|view| view.status().callgraph_published)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "call graph did not publish at {}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        manager.bind_data_checkout(path, &checkout);
+        ctx
+    };
+    let storage = root.join("storage");
+    let a_mgr = InspectManager::new();
+    let a_ctx = bind(&a_mgr, &a, &storage);
+    let categories = [
+        InspectCategory::DeadCode,
+        InspectCategory::UnusedExports,
+        InspectCategory::Duplicates,
+        InspectCategory::Cycles,
+        InspectCategory::Complexity,
+    ];
+    for category in categories {
+        let (first, _) =
+            run_reuse_category(&a_mgr, snapshot(&a, &root.join("inspect-a")), category);
+        assert_eq!(first.scanned_files.len(), 2, "cold A {category}");
+    }
+
+    git(&[
+        "worktree",
+        "add",
+        "-q",
+        "--detach",
+        b.to_str().unwrap(),
+        "HEAD",
+    ]);
+    for relative in ["src/first.ts", "src/second.ts"] {
+        assert!(
+            fs::read(a.join(relative)).unwrap() == fs::read(b.join(relative)).unwrap(),
+            "sibling checkout changed the source bytes of {relative}"
+        );
+    }
+    let b_mgr = InspectManager::new();
+    let b_ctx = bind(&b_mgr, &b, &storage);
+    let a_checkout = a_ctx.data_checkout().unwrap();
+    let b_checkout = b_ctx.data_checkout().unwrap();
+    assert_eq!(
+        a_checkout.checkout().family_dir(),
+        b_checkout.checkout().family_dir()
+    );
+    let cold_mgr = InspectManager::new();
+    let _cold_checkout = bind(&cold_mgr, &b, &root.join("cold-storage"));
+    for category in categories {
+        let (reused, _) =
+            run_reuse_category(&b_mgr, snapshot(&b, &root.join("inspect-b")), category);
+        assert!(
+            reused.scanned_files.is_empty(),
+            "sibling B rescanned files for {category}: {:?}",
+            reused.scanned_files
+        );
+        let (cold, _) =
+            run_reuse_category(&cold_mgr, snapshot(&b, &root.join("cold-before")), category);
+        assert_eq!(cold.scanned_files.len(), 2, "cold B {category}");
+        assert_eq!(reused.aggregate, cold.aggregate, "sibling B {category}");
+        if category == InspectCategory::UnusedExports {
+            assert!(reused.aggregate.to_string().contains("calculate"));
+        }
+    }
+
+    let edited = write_file(
+        &b,
+        "src/first.ts",
+        "export function newer() { return 'edited'; }\n",
+    );
+    b_checkout.note_paths(std::slice::from_ref(&edited));
+    let edited_cold_mgr = InspectManager::new();
+    let _edited_cold_checkout = bind(&edited_cold_mgr, &b, &root.join("cold-edited-storage"));
+    for category in categories {
+        let (reused, _) =
+            run_reuse_category(&b_mgr, snapshot(&b, &root.join("inspect-b")), category);
+        assert_eq!(
+            reused.scanned_files,
+            [edited.clone()],
+            "edited sibling B {category}"
+        );
+        let (cold, _) = run_reuse_category(
+            &edited_cold_mgr,
+            snapshot(&b, &root.join("cold-after")),
+            category,
+        );
+        assert_eq!(
+            reused.aggregate, cold.aggregate,
+            "edited sibling B {category}"
+        );
+        assert!(
+            !reused.aggregate.to_string().contains("calculate"),
+            "stale finding for {category}"
+        );
+        if category == InspectCategory::UnusedExports {
+            assert!(reused.aggregate.to_string().contains("newer"));
+        }
+    }
+
+    let old_name = b.join("src/second.ts");
+    let new_name = b.join("src/renamed.ts");
+    fs::rename(&old_name, &new_name).unwrap();
+    b_checkout.note_paths(&[old_name, new_name]);
+    let (renamed, _) = run_reuse_category(
+        &b_mgr,
+        snapshot(&b, &root.join("inspect-b")),
+        InspectCategory::UnusedExports,
+    );
+    assert!(renamed.scanned_files.is_empty());
+    assert!(renamed.aggregate.to_string().contains("src/renamed.ts"));
+    assert!(!renamed.aggregate.to_string().contains("src/second.ts"));
 }
 
 #[test]

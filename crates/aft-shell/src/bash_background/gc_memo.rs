@@ -133,6 +133,7 @@ struct Verdict {
     task_dir: Option<Stamp>,
     metadata: Stamp,
     wait: Wait,
+    image_absent_until: Option<SystemTime>,
 }
 
 impl Verdict {
@@ -354,6 +355,7 @@ pub(crate) fn metadata_written(path: &Path) {
     }
     entry.deadline = Some(UNIX_EPOCH);
     entry.provisional_retry = false;
+    entry.verdict.image_absent_until = None;
     state
         .deadlines
         .insert((UNIX_EPOCH, session.to_path_buf(), id.to_string()));
@@ -466,10 +468,8 @@ impl GcMemo {
     }
 
     /// True when the task was judged not deletable earlier and nothing it was
-    /// judged on has changed. Opens nothing: at most two `stat` calls, plus
-    /// two for the worktree checks of an undelivered result old enough to be
-    /// abandoned, or a probe of a running task's recorded process. A verdict
-    /// that no longer holds is forgotten.
+    /// judged on has changed. Independently checks the startup image unless
+    /// its absence was confirmed recently for this unchanged terminal record.
     pub(crate) fn still_waiting(
         &self,
         session_dir: &Path,
@@ -477,24 +477,48 @@ impl GcMemo {
         task_id: &str,
         grace: Duration,
         now: SystemTime,
+        check_image: impl FnOnce() -> bool,
     ) -> bool {
         let Some(session) = session else {
+            check_image();
             return false;
         };
         let verdict = with_root(&self.root, |state| {
             let lap = state.lap;
             let entry = state.sessions.get_mut(session_dir)?.get_mut(task_id)?;
             entry.seen_lap = lap;
-            Some(entry.verdict.clone())
+            Some((entry.verdict.clone(), state.write_generation))
         });
-        let Some(verdict) = verdict else {
+        let Some((verdict, generation)) = verdict else {
+            check_image();
             return false;
         };
         // The stats run without the lock held: other roots' sweeps share it.
         let waiting = verdict.still_waiting(session_dir, session, task_id, grace, now);
         if !waiting {
             self.forget(session_dir, task_id);
+            check_image();
         } else {
+            // A running launch can still install its image. Only a terminal
+            // record can remember absence, and periodic probes still discover
+            // images placed under its IO directory without a metadata change.
+            const IMAGE_RECHECK: Duration = Duration::from_secs(60 * 60);
+            let image_absent_until = if verdict.image_absent_until.is_none_or(|until| now >= until)
+            {
+                let absent = check_image();
+                if absent
+                    && matches!(
+                        verdict.wait,
+                        Wait::Abandonment { .. } | Wait::ScratchOwner { .. }
+                    )
+                {
+                    now.checked_add(IMAGE_RECHECK)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             // A still-valid verdict goes back to its natural deadline, or to
             // validation for conditions without a future deadline. Do not turn
             // an unchanged task into minute polling or erase a newer writer's
@@ -506,6 +530,9 @@ impl GcMemo {
                     .get_mut(session_dir)
                     .and_then(|tasks| tasks.get_mut(task_id))
                 {
+                    if image_absent_until.is_some() && state.write_generation == generation {
+                        entry.verdict.image_absent_until = image_absent_until;
+                    }
                     if entry.provisional_retry {
                         entry.provisional_retry = false;
                         if let Some(deadline) = entry.deadline.take() {
@@ -623,6 +650,7 @@ impl GcMemo {
                             task_dir: evidence.task_dir,
                             metadata: evidence.metadata,
                             wait,
+                            image_absent_until: None,
                         },
                         seen_lap: lap,
                     },
@@ -853,6 +881,7 @@ mod tests {
             task_dir: Some(Stamp::of(&task).unwrap()),
             metadata: Stamp::of(&metadata).unwrap(),
             wait: Wait::Grace,
+            image_absent_until: None,
         };
         let now = SystemTime::now();
         let grace = super::super::registry::PERSISTED_GC_GRACE;
@@ -932,7 +961,8 @@ mod tests {
             Some(&session_stamp),
             "bash-0000000000000001",
             super::super::registry::PERSISTED_GC_GRACE,
-            due
+            due,
+            || false,
         ));
         assert!(memo.due_batches(due + Duration::from_secs(60)).is_empty());
     }
@@ -967,7 +997,8 @@ mod tests {
             Some(&Stamp::of(&session).unwrap()),
             "bash-0000000000000001",
             super::super::registry::PERSISTED_GC_GRACE,
-            now + Duration::from_secs(1)
+            now + Duration::from_secs(1),
+            || false,
         ));
         assert!(
             memo.due_batches(now + Duration::from_secs(60)).is_empty(),

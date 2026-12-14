@@ -60,21 +60,39 @@ class LandingIdentityTests(unittest.TestCase):
                                "--event", event, "--event-path", str(event_path)],
                               cwd=repo, env=env, capture_output=True, text=True)
 
-    def fake_gh(self, repo: Path, env: dict, pr: dict, commits: list[dict] | None) -> dict:
-        (repo / ".policy-api.json").write_text(json.dumps({"pr": pr, "commits": commits}))
+    def fake_gh(self, repo: Path, env: dict, pr: dict, commits: list[dict] | None, *,
+                associated: list[dict] | None = None, head_lookup_fails: bool = False,
+                earlier_pr: dict | None = None, numbered_pr: dict | None = None) -> dict:
+        base_repo = pr["base"]["repo"]["full_name"]
+        head = pr["head"]["sha"]
+        associations = {f"repos/{base_repo}/commits/{head}/pulls?per_page=100":
+                        [pr] if associated is None else associated}
+        if earlier_pr is not None:
+            earlier_head = earlier_pr["head"]["sha"]
+            associations[f"repos/{base_repo}/commits/{earlier_head}/pulls?per_page=100"] = [earlier_pr]
+        (repo / ".policy-api.json").write_text(json.dumps({
+            "pr": pr, "commits": commits, "associations": associations,
+            "head_lookup_fails": head_lookup_fails, "numbered_pr": numbered_pr or pr,
+        }))
         bin_dir = repo / ".policy-bin"
         bin_dir.mkdir()
         gh = bin_dir / "gh"
         gh.write_text(
             f"#!{sys.executable}\n"
             "import json, pathlib, sys\n"
+            "pathlib.Path('.policy-api-called').touch()\n"
             "fixture = json.loads(pathlib.Path('.policy-api.json').read_text())\n"
             "pr = fixture['pr']\n"
             "base_repo = pr['base']['repo']['full_name']\n"
-            "head = pr['head']['sha']\n"
             "number = pr['number']\n"
-            "if sys.argv[1:] == ['api', f'repos/{base_repo}/commits/{head}/pulls?per_page=100']:\n"
-            "    print(json.dumps([pr]))\n"
+            "if len(sys.argv) == 3 and sys.argv[1] == 'api' and sys.argv[2] in fixture['associations']:\n"
+            "    if fixture['head_lookup_fails']:\n"
+            f"        sys.exit('gh: lookup failed for {OTHER_PRIVATE} (HTTP 403)')\n"
+            "    print(json.dumps(fixture['associations'][sys.argv[2]]))\n"
+            "elif len(sys.argv) == 3 and sys.argv[1] == 'api' and sys.argv[2].startswith(f'repos/{base_repo}/pulls/'):\n"
+            "    if sys.argv[2] != f'repos/{base_repo}/pulls/{number}':\n"
+            "        sys.exit('gh: Not Found (HTTP 404)')\n"
+            "    print(json.dumps(fixture['numbered_pr']))\n"
             "elif sys.argv[1:] == ['api', '--paginate', '--slurp', f'repos/{base_repo}/pulls/{number}/commits?per_page=100']:\n"
             "    if fixture['commits'] is None:\n"
             f"        sys.exit('gh: lookup failed for {OTHER_PRIVATE} (HTTP 503)')\n"
@@ -85,12 +103,15 @@ class LandingIdentityTests(unittest.TestCase):
         gh.chmod(0o755)
         return {**env, "PATH": str(bin_dir) + os.pathsep + env["PATH"]}
 
+    def pull_request(self, head: str, fork: bool, branch: str = "feature/manual") -> dict:
+        return {"number": 17, "user": {"login": "contributor"},
+                "base": {"sha": self.base, "ref": "main", "repo": {"full_name": REPOSITORY}},
+                "head": {"sha": head, "ref": branch,
+                         "repo": {"full_name": "contributor/aft" if fork else REPOSITORY}}}
+
     def pr_check(self, commits: list[dict] | None, *, fork: bool = True,
                  branch: str = "feature/manual") -> subprocess.CompletedProcess:
-        pr = {"number": 17, "user": {"login": "contributor"},
-              "base": {"sha": self.base, "repo": {"full_name": REPOSITORY}},
-              "head": {"sha": self.git("rev-parse", "HEAD"), "ref": branch,
-                       "repo": {"full_name": "contributor/aft" if fork else REPOSITORY}}}
+        pr = self.pull_request(self.git("rev-parse", "HEAD"), fork, branch)
         return self.event_check("pull_request", {"pull_request": pr}, self.repo,
                                 self.fake_gh(self.repo, self.env, pr, commits))
 
@@ -182,6 +203,154 @@ class LandingIdentityTests(unittest.TestCase):
         result = self.pr_check([self.github_commit(head, "contributor")], branch="land/contributor")
         self.assertEqual(result.returncode, 1)
         self.assertIn(f"{head}: land/contributor agent commit missing alfonso-aft", result.stderr)
+
+    def merge_train_member(self, member_head: str, *, first_parent: str | None = None,
+                           trailer: str | None = None) -> str:
+        self.git("checkout", "-q", "--detach", first_parent or self.base)
+        message = () if trailer is None else ("-m", f"Merge train member\n\n{trailer}")
+        self.git("merge", "-q", "--no-ff", "--no-edit", *message, member_head)
+        return self.git("rev-parse", "HEAD")
+
+    def train_check(self, commits: list[dict] | None, *, fork: bool = True,
+                    associated: list[dict] | None = None, head_lookup_fails: bool = False,
+                    first_parent: str | None = None, earlier_pr: dict | None = None,
+                    trailer: str | None = None, numbered_pr: dict | None = None) -> subprocess.CompletedProcess:
+        original = self.git("rev-parse", "HEAD")
+        pr = self.pull_request(original, fork)
+        self.git("update-ref", "refs/remotes/origin/main", self.base)
+        self.merge_train_member(original, first_parent=first_parent, trailer=trailer)
+        head = self.commit("train descriptor")
+        payload = {"repository": {"full_name": REPOSITORY}, "ref": "refs/heads/train/fixture",
+                   "before": "0" * 40, "after": head}
+        env = self.fake_gh(self.repo, self.env, pr, commits,
+                           associated=associated, head_lookup_fails=head_lookup_fails,
+                           earlier_pr=earlier_pr, numbered_pr=numbered_pr)
+        return self.event_check("push", payload, self.repo, env)
+
+    def test_train_accepts_a_fork_pr_authors_public_email(self) -> None:
+        own = self.commit(author=CONTRIBUTOR, committer=CONTRIBUTOR, name="Contributor")
+        tip = self.commit("PR tip")
+        self.git("checkout", "-q", "--detach", self.base)
+        other = self.commit("unrelated member")
+        previous = self.merge_train_member(other)
+        self.git("checkout", "-q", "--detach", tip)
+        result = self.train_check([self.github_commit(own, "contributor", "contributor"),
+                                   self.github_commit(tip, "ualtinok")], first_parent=previous)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("6 original commits checked", result.stdout)
+
+    def test_train_uses_recorded_fork_pr_when_base_repo_has_no_head_association(self) -> None:
+        own = self.commit(author=CONTRIBUTOR, committer=CONTRIBUTOR, name="Contributor")
+        self.commit("PR tip")
+        result = self.train_check([self.github_commit(own, "contributor", "contributor")],
+                                  associated=[], trailer="Train-PR: 17")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("4 original commits checked", result.stdout)
+
+    def test_train_refuses_recorded_pr_with_mismatched_head_without_fallback(self) -> None:
+        own = self.commit(author=CONTRIBUTOR, name="Contributor")
+        moved_pr = self.pull_request(self.base, fork=True)
+        result = self.train_check([self.github_commit(own, "contributor")],
+                                  trailer="Train-PR: 17", numbered_pr=moved_pr)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"{own}: author email must be GitHub noreply", result.stderr)
+
+    def test_train_refuses_recorded_same_repository_pr_without_fallback(self) -> None:
+        own = self.commit(author=CONTRIBUTOR, name="Contributor")
+        same_repo_pr = self.pull_request(own, fork=False)
+        result = self.train_check([self.github_commit(own, "contributor")],
+                                  trailer="Train-PR: 17", numbered_pr=same_repo_pr)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"{own}: author email must be GitHub noreply", result.stderr)
+
+    def test_train_refuses_missing_recorded_pr_without_fallback(self) -> None:
+        own = self.commit(author=CONTRIBUTOR, name="Contributor")
+        result = self.train_check([self.github_commit(own, "contributor")], trailer="Train-PR: 99")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"{own}: GitHub train PR lookup failed for merged head {own}", result.stderr)
+
+    def test_train_refuses_without_a_record_or_a_head_association(self) -> None:
+        own = self.commit(author=CONTRIBUTOR, name="Contributor")
+        result = self.train_check([self.github_commit(own, "contributor")], associated=[])
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"{own}: author email must be GitHub noreply", result.stderr)
+
+    def test_train_refuses_when_no_pr_matches_the_merged_head(self) -> None:
+        own = self.commit(author=CONTRIBUTOR, committer=CONTRIBUTOR, name="Contributor")
+        moved_pr = self.pull_request(self.base, fork=True)
+        result = self.train_check([self.github_commit(own, "contributor", "contributor")],
+                                  associated=[moved_pr])
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"{own}: author email must be GitHub noreply", result.stderr)
+        self.assertNotIn(CONTRIBUTOR, result.stderr)
+
+    def test_train_refuses_ambiguous_exact_head_matches(self) -> None:
+        own = self.commit(author=CONTRIBUTOR, name="Contributor")
+        fork_pr = self.pull_request(own, fork=True)
+        same_repo_pr = {**self.pull_request(own, fork=False), "number": 18}
+        result = self.train_check([self.github_commit(own, "contributor")],
+                                  associated=[fork_pr, same_repo_pr])
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"{own}: ambiguous GitHub train PRs for merged head {own}", result.stderr)
+        self.assertNotIn(CONTRIBUTOR, result.stderr)
+
+    def test_train_refuses_same_repository_pr_private_email(self) -> None:
+        own = self.commit(author=OTHER_PRIVATE, name="Contributor")
+        result = self.train_check([self.github_commit(own, "contributor")], fork=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"{own}: author email must be GitHub noreply", result.stderr)
+        self.assertNotIn(OTHER_PRIVATE, result.stderr)
+
+    def test_train_refuses_a_fork_pr_commit_attributed_to_someone_else(self) -> None:
+        other = self.commit(author=OTHER_PRIVATE, name="Other")
+        result = self.train_check([self.github_commit(other, "other")])
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"{other}: author email must be GitHub noreply", result.stderr)
+        self.assertNotIn(OTHER_PRIVATE, result.stderr)
+
+    def test_train_refuses_and_redacts_a_failed_pr_lookup(self) -> None:
+        own = self.commit(author=CONTRIBUTOR, name="Contributor")
+        tip = self.commit("PR tip")
+        result = self.train_check([], head_lookup_fails=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"{own}: GitHub train PR lookup failed for merged head {tip}", result.stderr)
+        self.assertNotIn(OTHER_PRIVATE, result.stdout + result.stderr)
+        self.assertNotIn(CONTRIBUTOR, result.stdout + result.stderr)
+
+    def test_train_refuses_and_redacts_a_failed_commit_author_lookup(self) -> None:
+        own = self.commit(author=CONTRIBUTOR, name="Contributor")
+        result = self.train_check(None)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"{own}: GitHub PR commit author lookup failed", result.stderr)
+        self.assertNotIn(OTHER_PRIVATE, result.stdout + result.stderr)
+        self.assertNotIn(CONTRIBUTOR, result.stdout + result.stderr)
+
+    def test_train_cannot_exempt_a_direct_commit_through_a_later_fork_pr(self) -> None:
+        direct = self.commit(author=CONTRIBUTOR, committer=CONTRIBUTOR, name="Contributor")
+        self.commit("PR tip")
+        result = self.train_check([self.github_commit(direct, "contributor")], first_parent=direct)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"{direct}: author email must be GitHub noreply", result.stderr)
+        self.assertNotIn(CONTRIBUTOR, result.stdout + result.stderr)
+
+    def test_train_cannot_exempt_an_earlier_member_commit_through_a_later_fork_pr(self) -> None:
+        shared = self.commit(author=OTHER_PRIVATE, name="Contributor")
+        earlier_pr = {**self.pull_request(shared, fork=False), "number": 18}
+        previous = self.merge_train_member(shared)
+        self.git("checkout", "-q", "--detach", shared)
+        self.commit("fork PR tip")
+        result = self.train_check([self.github_commit(shared, "contributor")],
+                                  first_parent=previous, earlier_pr=earlier_pr)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"{shared}: author email must be GitHub noreply", result.stderr)
+        self.assertNotIn(OTHER_PRIVATE, result.stdout + result.stderr)
+
+    def test_train_with_only_noreply_emails_needs_no_pr_lookup(self) -> None:
+        self.commit("PR tip")
+        result = self.train_check(None, head_lookup_fails=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("3 original commits checked", result.stdout)
+        self.assertFalse((self.repo / ".policy-api-called").exists())
 
     def group_check(self, agent: bool = False, *, fork: bool = False,
                     event: str = "merge_group") -> subprocess.CompletedProcess:

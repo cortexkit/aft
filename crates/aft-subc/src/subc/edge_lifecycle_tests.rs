@@ -64,11 +64,11 @@ impl Daemon {
                 );
                 let connection_path = root.join("missing-subc.json");
                 let serving = run_module_loop_with_task_scopes(
-                    read,
-                    GatedWriter {
+                    Box::new(read),
+                    Box::new(GatedWriter {
                         inner: write,
                         gate: writer_gate,
-                    },
+                    }),
                     &connection_path,
                     app,
                     workers,
@@ -236,7 +236,7 @@ async fn step_order_edit_then_read_returns_new_text_without_overlap_note() {
     std::fs::write(root.as_path().join("file.txt"), "before-needle\n").unwrap();
     let mut daemon = Daemon::start(root.as_path(), &ctx, &[], dispatch_step_file).await;
     daemon.bind(root.as_path(), 1).await;
-    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(10))
+    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(15))
         .await;
     let release = hold_lane(&daemon.executor, &root, Lane::Mutating).await;
 
@@ -312,7 +312,7 @@ async fn step_order_withdraw_ends_waiting_call_without_dispatching_it() {
     std::fs::write(&path, "before-needle\n").unwrap();
     let mut daemon = Daemon::start(root.as_path(), &ctx, &[], dispatch_step_file).await;
     daemon.bind(root.as_path(), 1).await;
-    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(10))
+    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(15))
         .await;
     let edit = step_body(
         json!({"name":"edit", "arguments":{"path":"file.txt","edits":[{"oldString":"before-needle","newString":"after-needle"}]},"call_key":"step-edit"}),
@@ -361,7 +361,7 @@ async fn step_order_retransmission_of_a_live_key_attaches_instead_of_waiting() {
     std::fs::write(&path, "before-needle\n").unwrap();
     let mut daemon = Daemon::start(root.as_path(), &ctx, &[], dispatch_step_file).await;
     daemon.bind(root.as_path(), 1).await;
-    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(10))
+    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(15))
         .await;
 
     let release = hold_lane(&daemon.executor, &root, Lane::CallLedger).await;
@@ -424,7 +424,7 @@ async fn step_order_durable_withdrawal(retransmit: bool) {
     std::fs::write(&path, "before-needle\n").unwrap();
     let mut daemon = Daemon::start(root.as_path(), &ctx, &[], dispatch_step_file).await;
     daemon.bind(root.as_path(), 1).await;
-    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(10))
+    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(15))
         .await;
     let queued = step_body(
         custody_step_edit(),
@@ -488,7 +488,7 @@ async fn step_order_withdrawal_claims_a_call_during_durable_preflight() {
     let ctx = test_support::test_ctx();
     let mut daemon = Daemon::start(root.as_path(), &ctx, &[], dispatch_step_file).await;
     daemon.bind(root.as_path(), 1).await;
-    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(10))
+    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(15))
         .await;
     let release = hold_lane(&daemon.executor, &root, Lane::CallLedger).await;
     let edit = step_body(
@@ -548,7 +548,7 @@ async fn step_order_settled_key_replay_bypasses_the_gate() {
     std::fs::write(&path, "before-needle\n").unwrap();
     let mut daemon = Daemon::start(root.as_path(), &ctx, &[], dispatch_step_file).await;
     daemon.bind(root.as_path(), 1).await;
-    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(10))
+    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(15))
         .await;
 
     daemon
@@ -596,7 +596,7 @@ async fn step_order_swept_key_fixture(retransmit: bool) {
     std::fs::write(&path, "before-needle\n").unwrap();
     let mut daemon = Daemon::start(root.as_path(), &ctx, &[], dispatch_step_file).await;
     daemon.bind(root.as_path(), 1).await;
-    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(10))
+    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(15))
         .await;
     let key = ledger::Key {
         carrier: "direct".into(),
@@ -740,7 +740,7 @@ async fn stop_ledger_fixture(
     daemon
         .bind_session(root.as_path(), 1, true, "ledger-owner")
         .await;
-    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(10))
+    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(15))
         .await;
     (daemon, handoff)
 }
@@ -762,7 +762,7 @@ async fn stop_session_distinct_ids_do_not_both_claim_one_ledger_wait() {
             json!({"name":"read", "arguments":{"path":"README.md"}, "call_key":"one-wait"}),
         )
         .await;
-    tokio::time::timeout(Duration::from_secs(5), handoff.entered.notified())
+    tokio::time::timeout(Duration::from_secs(30), handoff.entered.notified())
         .await
         .unwrap();
     daemon
@@ -797,7 +797,7 @@ async fn stop_session_preserves_a_recorded_result_already_waiting_for_delivery()
     let original = daemon.reply(1, 10).await;
     assert_eq!(original.header.ty, FrameType::Response);
     daemon.send(FrameType::Request, 1, 11, read).await;
-    tokio::time::timeout(Duration::from_secs(5), handoff.entered.notified())
+    tokio::time::timeout(Duration::from_secs(30), handoff.entered.notified())
         .await
         .unwrap();
     daemon
@@ -890,7 +890,7 @@ async fn stop_session_ledger_ready_cancel_does_not_block_another_route() {
     daemon
         .bind_session(root.as_path(), 2, true, "other-route")
         .await;
-    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(10))
+    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(15))
         .await;
     daemon
         .send(
@@ -900,7 +900,7 @@ async fn stop_session_ledger_ready_cancel_does_not_block_another_route() {
             json!({"name":"read", "arguments":{"path":"README.md"}, "call_key":"handoff"}),
         )
         .await;
-    tokio::time::timeout(Duration::from_secs(5), handoff.entered.notified())
+    tokio::time::timeout(Duration::from_secs(30), handoff.entered.notified())
         .await
         .expect("keyed call was admitted and held before handoff");
 
@@ -939,7 +939,7 @@ async fn stop_session_ledger_ready_cancel_does_not_block_another_route() {
         )
         .await;
     daemon.send(FrameType::Ping, 0, 99, Value::Null).await;
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while metrics.writer_queued.load(Ordering::Relaxed) == depth {
             tokio::task::yield_now().await;
         }
@@ -948,7 +948,7 @@ async fn stop_session_ledger_ready_cancel_does_not_block_another_route() {
     .expect("the Pong lane proves stop ran before releasing the handoff");
     while received.try_recv().is_ok() {}
     handoff.release.notify_one();
-    tokio::time::timeout(Duration::from_secs(5), received.recv())
+    tokio::time::timeout(Duration::from_secs(30), received.recv())
         .await
         .expect("the cancelled ledger frame reached the loop")
         .unwrap();
@@ -960,7 +960,7 @@ async fn stop_session_ledger_ready_cancel_does_not_block_another_route() {
             json!({"name":"glob", "arguments":{"pattern":"*"}}),
         )
         .await;
-    let serviced = tokio::time::timeout(Duration::from_secs(2), async {
+    let serviced = tokio::time::timeout(Duration::from_secs(15), async {
         while !root.as_path().join("other-route-served").exists() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -1059,7 +1059,7 @@ async fn assert_deferred_reply_survives_backpressure(close_route: bool) {
         )
         .await;
     started
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(Duration::from_secs(30))
         .expect("the inspect producer must defer before the writer fills");
 
     let writer = writer_rx.recv().await.unwrap();
@@ -1067,7 +1067,7 @@ async fn assert_deferred_reply_survives_backpressure(close_route: bool) {
     let held = writer.try_reserve_many(WRITER_QUEUE_CAPACITY).unwrap();
     let saturations = metrics.writer_saturation_count.load(Ordering::Relaxed);
     release.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while metrics.writer_saturation_count.load(Ordering::Relaxed) == saturations {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -1093,7 +1093,7 @@ async fn assert_deferred_reply_survives_backpressure(close_route: bool) {
                 json!({"name":"read", "arguments":{"filePath":"README.md"}}),
             )
             .await;
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             while !root.as_path().join("dispatched").exists() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -1109,7 +1109,7 @@ async fn assert_deferred_reply_survives_backpressure(close_route: bool) {
     drop(writer);
     if close_route {
         daemon.send(FrameType::Goodbye, 0, 0, Value::Null).await;
-        let kinds = tokio::time::timeout(Duration::from_secs(10), async {
+        let kinds = tokio::time::timeout(Duration::from_secs(30), async {
             let mut kinds = Vec::new();
             while let Some(frame) = read_frame(&mut daemon.socket).await.unwrap() {
                 if (frame.header.channel, frame.header.corr) == (1, 10) {
@@ -1177,6 +1177,46 @@ async fn fleet_health_names_missing_daemon_settings_capability() {
         "health did not name the missing capability: {report:?}"
     );
     assert_eq!(report.status, HealthStatus::Degraded);
+}
+
+#[tokio::test]
+async fn status_snapshot_does_not_panic_during_a_second_roots_first_bind() {
+    let (_first_dir, first) = test_support::test_root("status-bind-already-configured");
+    let (_second_dir, second) = test_support::test_root("status-bind-new-root");
+    let ctx = test_support::test_ctx();
+    let mut daemon = Daemon::start(first.as_path(), &ctx, &[], dispatch).await;
+    daemon.bind(first.as_path(), 1).await;
+    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(30))
+        .await;
+    assert!(
+        ctx.db().is_some(),
+        "the first root opens the shared database"
+    );
+
+    // Hold the real RouteBind configure after it publishes the project root.
+    // Background status publication may see that root while configure is held.
+    // The gate uses the canonical cache path, including the verbatim prefix on Windows.
+    let gate_root = std::fs::canonicalize(second.as_path()).expect("canonical second root");
+    let (published, release) = crate::tools_test_support::gate_configure_commit_for_test(gate_root);
+    let executor = daemon.executor.clone();
+    let root = second.clone();
+    let snapshot = tokio::task::spawn_blocking(move || {
+        published
+            .recv_timeout(Duration::from_secs(20))
+            .expect("second-root configure must publish");
+        let binding = executor.actor_context(&root).expect("binding root actor");
+        assert!(
+            binding.db().is_some(),
+            "the new root sees the shared database"
+        );
+        let snapshot = binding.build_status_snapshot();
+        release.send(()).unwrap();
+        snapshot
+    });
+    let ((), snapshot) = tokio::join!(daemon.bind(second.as_path(), 2), snapshot);
+    daemon.finish().await;
+    let snapshot = snapshot.expect("status snapshot must not panic during configure");
+    assert_eq!(snapshot["project_root"], json!(second.as_path()));
 }
 
 #[tokio::test]

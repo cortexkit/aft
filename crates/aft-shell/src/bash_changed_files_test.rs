@@ -665,7 +665,12 @@ fn bash_changed_files_flush_native_catches_exit_write() {
     let native = NativeWatcher::new(root.path(), false);
     native.ready();
     for i in 0..5 {
-        let capture = native.capture();
+        let mut capture = native.capture();
+        let capture = Arc::get_mut(&mut capture).unwrap();
+        // Check the ordering of real native notifications, not the production
+        // latency budget. The missing-ack test checks the bounded fallback.
+        capture.flush_time_for_test = Duration::from_secs(30);
+        capture.render_time_for_test = capture.flush_time_for_test + MAX_RENDER_TIME;
         let name = format!("last-write-{i}.txt");
         std::fs::write(root.path().join(&name), "last write before exit\n").unwrap();
         let report = capture.finish();
@@ -695,7 +700,6 @@ fn bash_changed_files_production_marker_budget_reports_missing_ack() {
     let root = tempfile::tempdir().unwrap();
     let (journal, mut capture) = capture(root.path(), BashChangedFiles::List);
     let capture = Arc::get_mut(&mut capture).unwrap();
-    capture.render_time_for_test = MAX_RENDER_TIME;
     // Nothing observes the marker, but a change already in the journal should
     // still appear in the report alongside the incomplete notice.
     capture.flush = Some(Arc::new(

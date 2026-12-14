@@ -145,18 +145,17 @@ fn scoped_blocking_inspect_caps_the_files_it_opens() {
 }
 
 fn assert_sweep_cap_header(response: &Value) {
-    const CAP: &str = "PARTIAL — diagnostics unknown: rust-analyzer @ .: not examined: a scoped inspect opens at most 1000 files; narrow the scope (1 file)";
+    const CAP: &str = "PARTIAL: Diagnostics: 1 file not examined; narrow the scope.";
     const FRESHNESS: &str = "file freshness verification exceeded the request budget";
-    const RETRY: &str = "retry aft_inspect.";
     let gaps = response["gaps"].as_array().expect("structured gaps");
     let freshness = gaps
         .iter()
         .find(|gap| gap["kind"] == "stat_verification_incomplete");
     let expected = if let Some(gap) = freshness {
         assert_eq!(gap["reason"], format!("{FRESHNESS}; retry aft_inspect"));
-        format!("{CAP}; file freshness unverified: {FRESHNESS}; {RETRY}")
+        format!("{CAP} 1 more gap at the end.")
     } else {
-        format!("{CAP}; {RETRY}")
+        CAP.to_string()
     };
     let text = response["text"].as_str().expect("rendered text");
     assert_eq!(text.lines().next(), Some(expected.as_str()), "{text}");
@@ -166,13 +165,13 @@ fn assert_sweep_cap_header(response: &Value) {
 fn sweep_cap_header_can_explain_a_later_freshness_deadline() {
     assert_sweep_cap_header(&json!({
         "gaps": [],
-        "text": "PARTIAL — diagnostics unknown: rust-analyzer @ .: not examined: a scoped inspect opens at most 1000 files; narrow the scope (1 file); retry aft_inspect.\nscope: 1 root, 1001 files"
+        "text": "PARTIAL: Diagnostics: 1 file not examined; narrow the scope.\nscope: 1 root, 1001 files"
     }));
     assert_sweep_cap_header(&json!({
         "gaps": [{
             "kind": "stat_verification_incomplete",
             "reason": "file freshness verification exceeded the request budget; retry aft_inspect"
         }],
-        "text": "PARTIAL — diagnostics unknown: rust-analyzer @ .: not examined: a scoped inspect opens at most 1000 files; narrow the scope (1 file); file freshness unverified: file freshness verification exceeded the request budget; retry aft_inspect.\nscope: 1 root, 1001 files"
+        "text": "PARTIAL: Diagnostics: 1 file not examined; narrow the scope. 1 more gap at the end.\nscope: 1 root, 1001 files"
     }));
 }

@@ -266,7 +266,7 @@ describe("bash tool adapter", () => {
       .properties;
     expect(properties?.wait).toMatchObject({
       description:
-        "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
+        "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
     });
     expect(properties?.timeout).toMatchObject({
       description:
@@ -290,10 +290,12 @@ describe("bash tool adapter", () => {
       ).properties;
       return properties?.pty?.description ?? "";
     };
-    expect(describePty({} as PluginContext["config"])).not.toContain("worker");
+    expect(describePty({} as PluginContext["config"])).not.toContain(
+      "Unavailable to delegated sessions here",
+    );
     expect(
       describePty({ bash: { subagent_background: false } } as PluginContext["config"]),
-    ).toContain("Unavailable in worker sessions because bash.subagent_background is false.");
+    ).toContain("Unavailable to delegated sessions here; run the command without a PTY.");
   });
 
   test("schema omits wait, background and PTY params when bash.background is disabled", () => {
@@ -365,7 +367,7 @@ describe("bash tool adapter", () => {
         hasUI: false,
       }),
     ).rejects.toThrow(
-      "runon refused: remote_exec.enabled is off or remote execution is unavailable in this session",
+      "Remote execution is unavailable for this session. Run locally if appropriate, or ask the person to provide remote build access.",
     );
     expect(calls).toHaveLength(0);
   });
@@ -1733,7 +1735,9 @@ describe("bash tool adapter", () => {
           cwd: projectRoot,
           hasUI: false,
         }),
-    ).rejects.toThrow("bash.memory_limit_mib");
+    ).rejects.toThrow(
+      "The fallback shell cannot enforce the configured memory limit. Nothing started. Retry when the AFT shell is available again.",
+    );
   });
 
   test("secret placeholders refuse host fallback before confirmation", async () => {
@@ -2208,23 +2212,32 @@ describe("bash tool adapter", () => {
     ).rejects.toThrow("Permission ask reached Pi adapter");
   });
 
-  test("default sync cap rejects 120001 with the config knob in the error", async () => {
+  test("default sync cap clamps 600000 to the session wait limit instead of refusing", async () => {
     const tools = new Map<string, MockToolDef>();
     const api = makeMockApi(tools);
     const { bridge } = makeTrackableMockBridge({ status: "completed", exit_code: 0 });
     registerBashTool(api, makeMockContext(bridge));
 
+    const result = (await tools
+      .get("bash_watch")!
+      .execute("call", { task_id: "bash-cap-default", timeout_ms: 600_000 }, undefined, undefined, {
+        cwd: projectRoot,
+      })) as { content: Array<{ text: string }>; details: { effectiveWaitMs: number } };
+    expect(toolText(result)).toContain("task exited");
+    expect(result.details.effectiveWaitMs).toBe(120_000);
     await expect(
       tools
         .get("bash_watch")!
         .execute(
           "call",
-          { task_id: "bash-cap-default", timeout_ms: 120_001 },
+          { task_id: "bash-cap-default", timeout_ms: 2_000_000 },
           undefined,
           undefined,
           { cwd: projectRoot },
         ),
-    ).rejects.toThrow("timeoutMs must be between 1 and 120000 (bash.watch_sync_max_ms)");
+    ).rejects.toThrow(
+      "`timeout_ms` must be a whole number from 1 to 1800000 milliseconds. Omit it if you do not need a specific duration.",
+    );
   });
 
   test("configured 30-minute sync cap accepts 1800000", async () => {
@@ -2251,7 +2264,7 @@ describe("bash tool adapter", () => {
     });
   });
 
-  test("project-resolved sync cap is used at runtime", async () => {
+  test("project-resolved sync cap clamps to the cap at runtime", async () => {
     const tools = new Map<string, MockToolDef>();
     const api = makeMockApi(tools);
     const { bridge, calls } = makeTrackableMockBridge({ status: "completed", exit_code: 0 });
@@ -2260,14 +2273,14 @@ describe("bash tool adapter", () => {
       makeMockContext(bridge, { bash: { watch_sync_max_ms: 1_000 } } as PluginContext["config"]),
     );
 
-    await expect(
-      tools
-        .get("bash_watch")!
-        .execute("call", { task_id: "bash-cap-project", timeout_ms: 1_001 }, undefined, undefined, {
-          cwd: projectRoot,
-        }),
-    ).rejects.toThrow("timeoutMs must be between 1 and 1000 (bash.watch_sync_max_ms)");
-    expect(calls).toHaveLength(0);
+    const result = (await tools
+      .get("bash_watch")!
+      .execute("call", { task_id: "bash-cap-project", timeout_ms: 600_000 }, undefined, undefined, {
+        cwd: projectRoot,
+      })) as { content: Array<{ text: string }>; details: { effectiveWaitMs: number } };
+    expect(toolText(result)).toContain("task exited");
+    expect(result.details.effectiveWaitMs).toBe(1_000);
+    expect(calls).toHaveLength(1);
   });
 
   test("bash-family control RPCs keep the bridge on transport timeout", async () => {
@@ -3328,7 +3341,9 @@ describe("bash tool description (agent-facing wording)", () => {
     const ctx = makeMockContext({} as BinaryBridge);
     const watch = createBashWatchTool(ctx);
     expect(watch.description).toContain("short remaining wait on a task");
-    expect(watch.description).toContain("120s by default");
+    expect(watch.description).toContain(
+      "In a main session, use a synchronous watch for a short remaining wait. In a delegated session, omit the duration unless you need a shorter wait; if the task is still running when the watch returns, call it again",
+    );
     expect(watch.description).toContain(
       "first do the work that doesn't need the result, end the turn only when everything left needs it",
     );

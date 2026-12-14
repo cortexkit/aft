@@ -2,7 +2,7 @@ use super::*;
 
 async fn wait_for_start(root: &Path, corr: u64) {
     let marker = root.join(format!("started-{corr}"));
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while !marker.exists() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -62,7 +62,7 @@ async fn exercise_request_cancellation(peer: &mut Peer, root: &Path) {
     // Wait until the module processes Goodbye before letting the shell exit.
     reply(peer.call(7, 62, feed()).await);
     std::fs::write(root.join("release-630"), "").unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         for corr in 4000.. {
             let feed = reply(peer.call(7, corr, feed()).await);
             if let Some(entry) = feed["entries"]

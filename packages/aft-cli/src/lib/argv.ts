@@ -75,11 +75,6 @@ export const CLI_LEVELS = [
   },
   { path: "cache", description: "Manage AFT caches." },
   {
-    path: "cache prune-legacy",
-    description: "Preview or remove index folders used before AFT 0.64.",
-    options: [flag("--yes -y", "Remove folders instead of previewing the removal.")],
-  },
-  {
     path: "cache clean-old",
     description: "Remove old caches after moving them to a separate device.",
     options: [flag("--yes", "Confirm removal without prompting.")],

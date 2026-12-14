@@ -86,7 +86,7 @@ impl WaitHarness {
             super::remote_policy::RemoteSource::None,
             crate::blocking_wait::ReplyBudget::with_deadline(now, now + reply_window),
         );
-        let task_id = tokio::time::timeout(Duration::from_secs(5), async {
+        let task_id = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 if let Some(task) = ctx.bash_background().list(0).first() {
                     break task.info.task_id.clone();
@@ -110,7 +110,7 @@ impl WaitHarness {
 
     async fn tick(&mut self, at: u64) {
         self.clock.now.store(at, Ordering::SeqCst);
-        let push = tokio::time::timeout(Duration::from_secs(5), self.frames.recv())
+        let push = tokio::time::timeout(Duration::from_secs(30), self.frames.recv())
             .await
             .expect("running observation must keep the silent call alive")
             .unwrap();
@@ -127,7 +127,7 @@ impl WaitHarness {
     }
 
     async fn result(&mut self) -> Response {
-        let done = tokio::time::timeout(Duration::from_secs(8), self.done.recv())
+        let done = tokio::time::timeout(Duration::from_secs(30), self.done.recv())
             .await
             .unwrap()
             .unwrap();

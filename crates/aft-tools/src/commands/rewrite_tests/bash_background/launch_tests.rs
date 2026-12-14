@@ -173,7 +173,6 @@ fn committed_spawn_failure_preserves_visible_record() {
 }
 
 fn with_live_task(run: impl FnOnce(&crate::context::AppContext, &str)) {
-    let _storage_env = crate::test_env::without_storage_override();
     let storage = tempfile::tempdir().unwrap();
     let mut config = crate::config::Config {
         project_root: Some(storage.path().into()),
@@ -184,7 +183,7 @@ fn with_live_task(run: impl FnOnce(&crate::context::AppContext, &str)) {
     let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
     let request = serde_json::from_value(serde_json::json!({
         "id": "typed-error-spawn", "command": "bash", "session_id": "typed-error",
-        "params": { "command": if cfg!(windows) { "ping -n 31 127.0.0.1" } else { "sleep 30" } }
+        "params": { "command": "sleep 30" }
     }))
     .unwrap();
     let launched = crate::commands::bash::handle(&request, &ctx);
@@ -258,7 +257,6 @@ fn detach_persistence_failure_is_not_task_absence() {
 
 #[test]
 fn spawn_storage_error_text_cannot_impersonate_slot_refusal() {
-    let _storage_env = crate::test_env::without_storage_override();
     let storage = tempfile::tempdir().unwrap();
     let mut config = crate::config::Config {
         project_root: Some(storage.path().into()),

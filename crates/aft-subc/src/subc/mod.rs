@@ -30,7 +30,6 @@ use crate::config::Config;
 use crate::context::Executor;
 use crate::context::{App, AppContext, ProgressSender, RootHealthSnapshot};
 use crate::executor::{JobCancellation, Lane, PreExecutionCancelOutcome};
-use crate::fleet_status::{spawn_fleet_status_dial, FleetStatusClient};
 use crate::log_ctx;
 use crate::path_identity::ProjectRootId;
 use crate::protocol::{ProgressKind, PushFrame, RawRequest, Response};
@@ -98,8 +97,6 @@ mod bash_selector_tests;
 mod codemode;
 mod codemode_owners;
 mod consent;
-#[cfg(any(test, feature = "test-hooks"))]
-mod consent_fixtures;
 mod deferred_reply;
 #[cfg(test)]
 use deferred_reply::deliver_resolved_subc_response;
@@ -119,10 +116,12 @@ mod health;
 mod installed_routes;
 #[cfg(test)]
 use installed_routes::{insert_route_channel, remove_root_channel};
-use installed_routes::{remove_route_channel, RootChannels, RouteIdentity};
+use installed_routes::{
+    register_actor_for_bind, remove_route_channel, RootChannels, RouteIdentity,
+};
 mod legacy_root;
 mod management;
-use management::{ManagementIdentity, ShellsRouteLifetime};
+use management::{ManagementIdentity, ManagementRouteLifetime};
 mod metadata_route;
 mod remote_calls;
 use legacy_root::*;
@@ -165,6 +164,7 @@ mod permissions;
 mod persistence;
 #[cfg(test)]
 mod prepared_bind_tests;
+mod project_folders;
 mod push;
 mod queued_call;
 use queued_call::AdmissionWait;
@@ -252,7 +252,9 @@ use root_presence::{RootPresence, RootPresenceProbe};
 /// none of it runs on the frame loop.
 mod maintenance_probes;
 
-use installed_routes::{process_route_bind_completion, RouteBindCompletion};
+use installed_routes::{
+    process_route_bind_completion, start_post_ack_configure_services, RouteBindCompletion,
+};
 
 #[path = "task_scope_runtime.rs"]
 mod task_scope_runtime;
@@ -263,7 +265,7 @@ pub use task_scope_runtime::{run_subc_mode, run_subc_mode_with_registration};
 pub(crate) mod registration;
 pub use registration::AdoptedRegistration;
 
-mod gh_relay_wait;
+mod management_wait;
 
 #[cfg(test)]
 #[path = "../../../aft/tests/helpers/fake_lsp.rs"]
@@ -308,8 +310,6 @@ mod route_bind_tests;
 mod route_state;
 #[cfg(test)]
 mod route_state_tests;
-#[cfg(any(test, feature = "test-hooks"))]
-mod route_test_fixtures;
 mod route_trust;
 #[cfg(test)]
 mod route_trust_tests;
@@ -320,8 +320,6 @@ mod standing_loop_tests;
 mod terminal_lifecycle_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
-#[cfg(feature = "test-hooks")]
-pub(crate) mod testing;
 mod tool_dispatch;
 mod writer;
 #[cfg(test)]
@@ -357,5 +355,7 @@ pub use shutdown::exit_log_flush_wait;
 pub use shutdown::exit_tail_remaining;
 pub use shutdown::EXIT_TAIL_BUDGET;
 use shutdown::*;
+#[cfg(test)]
+pub(super) use tool_dispatch::PLAIN_RUN_IO_BUDGET_FOR_TEST;
 use tool_dispatch::*;
 use writer::*;

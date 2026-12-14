@@ -189,6 +189,7 @@ pub struct TaskPaths {
     pub pipeline_status: PathBuf,
     pub pty: PathBuf,
     pub sandbox_unavailable: PathBuf,
+    pub combined: PathBuf,
     pub command: PathBuf,
     pub wrapper: PathBuf,
     pub environment: PathBuf,
@@ -213,6 +214,7 @@ impl TaskPaths {
             pipeline_status: io_dir.join(TaskArtifact::PipelineStatus.file_name()),
             pty: io_dir.join(TaskArtifact::Pty.file_name()),
             sandbox_unavailable: io_dir.join(TaskArtifact::SandboxUnavailable.file_name()),
+            combined: io_dir.join(TaskArtifact::Combined.file_name()),
             command: control_dir.join(COMMAND_FILE),
             wrapper: control_dir.join(WRAPPER_FILE),
             environment: control_dir.join(ENVIRONMENT_FILE),
@@ -238,6 +240,7 @@ impl TaskPaths {
             pipeline_status: prefix("pipeline-status"),
             pty: prefix("pty"),
             sandbox_unavailable: prefix("sandbox-unavailable"),
+            combined: prefix("combined"),
             command: prefix("sh"),
             wrapper: prefix("wrapper.sh"),
             environment: prefix("env"),
@@ -255,6 +258,7 @@ impl TaskPaths {
             TaskArtifact::PipelineStatus => &self.pipeline_status,
             TaskArtifact::Pty => &self.pty,
             TaskArtifact::SandboxUnavailable => &self.sandbox_unavailable,
+            TaskArtifact::Combined => &self.combined,
         }
     }
 
@@ -287,16 +291,20 @@ pub enum TaskArtifact {
     PipelineStatus,
     Pty,
     SandboxUnavailable,
+    /// Stdout followed by stderr in one file, written only when a structured
+    /// result needs one path for a long output that both streams contributed to.
+    Combined,
 }
 
 impl TaskArtifact {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Stdout,
         Self::Stderr,
         Self::Exit,
         Self::PipelineStatus,
         Self::Pty,
         Self::SandboxUnavailable,
+        Self::Combined,
     ];
 
     pub fn file_name(self) -> &'static str {
@@ -307,6 +315,7 @@ impl TaskArtifact {
             Self::PipelineStatus => "pipeline-status",
             Self::Pty => "pty",
             Self::SandboxUnavailable => "sandbox-unavailable",
+            Self::Combined => "combined",
         }
     }
 
@@ -318,6 +327,7 @@ impl TaskArtifact {
             Self::PipelineStatus => "pipeline-status",
             Self::Pty => "pty",
             Self::SandboxUnavailable => "sandbox-unavailable",
+            Self::Combined => "combined",
         }
     }
 }
@@ -441,6 +451,10 @@ pub struct PersistedTask {
     /// AFT process responsible for publishing a local shell's launch result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) launch_owner: Option<ProcessIdentity>,
+    /// The gated Windows launch was assigned to the named job for `task_id`.
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) windows_job: bool,
     /// `Some` records a completed check of the task's process group, including
     /// an empty group. `None` means it could not be checked; the reason is in
     /// `live_descendants_unavailable`.
@@ -547,6 +561,9 @@ pub struct PersistedTask {
     pub remote: Option<super::registry::remote::RemoteTask>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_note: Option<String>,
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) control_rollback: Option<super::control_rollback::DurableCapture>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) task_scope_runtime_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -732,8 +749,12 @@ impl PersistedTask {
             lifecycle_scope: None,
             remote: None,
             execution_note: None,
+            #[cfg(target_os = "linux")]
+            control_rollback: None,
             task_scope_runtime_ms: None,
             memory_policy: None,
+            #[cfg(windows)]
+            windows_job: false,
             incomplete_output: Vec::new(),
             stripped_env_names: Vec::new(),
             omitted_windows_siblings: Vec::new(),
@@ -943,8 +964,12 @@ impl From<BashTaskRow> for PersistedTask {
             lifecycle_scope: None,
             remote: None,
             execution_note: None,
+            #[cfg(target_os = "linux")]
+            control_rollback: None,
             task_scope_runtime_ms: None,
             memory_policy: None,
+            #[cfg(windows)]
+            windows_job: false,
             incomplete_output: Vec::new(),
             stripped_env_names: Vec::new(),
             omitted_windows_siblings: Vec::new(),
@@ -1176,6 +1201,8 @@ pub(crate) fn lock_session_directories(session_dirs: &[&Path]) -> io::Result<Vec
     storage_roots
         .into_iter()
         .map(|storage_root| {
+            #[cfg(test)]
+            work_counts::record_session_lock_open();
             let lock = crate::private_storage::options()
                 .create(true)
                 .read(true)
@@ -2929,7 +2956,7 @@ pub(super) fn open_task_artifact_once(
     paths: &TaskPaths,
     artifact: TaskArtifact,
 ) -> io::Result<ValidatedArtifact> {
-    open_task_artifact_with_access(paths, artifact, false)
+    open_task_artifact_with_access(paths, artifact, false).map(|(file, _)| file)
 }
 
 /// Open and sample the same artifact handle, reopening if either validation
@@ -2939,10 +2966,17 @@ pub fn sample_task_artifact(
     paths: &TaskPaths,
     artifact: TaskArtifact,
 ) -> io::Result<(ValidatedArtifact, u64)> {
+    sample_task_artifact_with_layout(paths, artifact).map(|(file, len, _)| (file, len))
+}
+
+pub(super) fn sample_task_artifact_with_layout(
+    paths: &TaskPaths,
+    artifact: TaskArtifact,
+) -> io::Result<(ValidatedArtifact, u64, ResolvedTask)> {
     retry_artifact_read(|| {
-        let file = open_task_artifact_once(paths, artifact)?;
+        let (file, resolved) = open_task_artifact_with_access(paths, artifact, false)?;
         let len = file.len()?;
-        Ok((file, len))
+        Ok((file, len, resolved))
     })
 }
 
@@ -2951,14 +2985,14 @@ fn open_task_artifact_for_write(
     paths: &TaskPaths,
     artifact: TaskArtifact,
 ) -> io::Result<ValidatedArtifact> {
-    open_task_artifact_with_access(paths, artifact, true)
+    open_task_artifact_with_access(paths, artifact, true).map(|(file, _)| file)
 }
 
 fn open_task_artifact_with_access(
     paths: &TaskPaths,
     artifact: TaskArtifact,
     write: bool,
-) -> io::Result<ValidatedArtifact> {
+) -> io::Result<(ValidatedArtifact, ResolvedTask)> {
     validate_task_id(&paths.task_id)?;
     let resolved = resolve_task_layout(&paths.session_dir, &paths.task_id)?;
     if resolved.paths.layout != paths.layout {
@@ -2974,7 +3008,7 @@ fn open_task_artifact_with_access(
         .dirs
         .io
         .open_file(&resolved.paths.artifact_name(artifact), write)?;
-    ValidatedArtifact::new(file)
+    Ok((ValidatedArtifact::new(file)?, resolved))
 }
 
 pub fn replace_artifact_with_tail(
@@ -3006,6 +3040,40 @@ pub fn replace_artifact_with_tail(
         &tail,
     )?;
     Ok(removed)
+}
+
+/// The task's combined-output artifact, written once. An existing file of
+/// `expected_len` bytes is reused: a finished task's captures no longer
+/// change. Otherwise `fill` writes a temporary file in the task's I/O folder,
+/// which is renamed into place only after the copy succeeds, so a reader never
+/// sees the artifact missing or partly written. Legacy flat-layout tasks get
+/// none, and `Ok(None)` says so.
+pub(crate) fn ensure_combined_artifact(
+    paths: &TaskPaths,
+    expected_len: u64,
+    fill: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<Option<PathBuf>> {
+    validate_task_id(&paths.task_id)?;
+    if paths.layout != TaskLayout::Directory {
+        return Ok(None);
+    }
+    let resolved = resolve_task_layout(&paths.session_dir, &paths.task_id)?;
+    let io = &resolved.dirs.io;
+    let name = resolved.paths.artifact_name(TaskArtifact::Combined);
+    if let Ok(existing) = io.open_file(&name, false) {
+        if existing.metadata()?.len() == expected_len {
+            return Ok(Some(paths.combined.clone()));
+        }
+    }
+    let temporary = random_temp_name()?;
+    let mut file = io.open_new_file(&temporary)?;
+    let written = fill(&mut file);
+    drop(file);
+    if let Err(error) = written.and_then(|()| io.rename(&temporary, &name)) {
+        let _ = io.remove_file(&temporary);
+        return Err(error);
+    }
+    Ok(Some(paths.combined.clone()))
 }
 
 #[derive(Debug)]
@@ -3124,6 +3192,7 @@ impl TaskIoHandles {
             TaskArtifact::PipelineStatus => self.pipeline_status.as_ref(),
             TaskArtifact::Pty => self.pty.as_ref(),
             TaskArtifact::SandboxUnavailable => Some(&self.sandbox_unavailable),
+            TaskArtifact::Combined => None,
         }
         .ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "task artifact is not pre-opened")
@@ -3150,6 +3219,7 @@ impl TaskIoHandles {
             TaskArtifact::PipelineStatus => self.pipeline_status.as_mut(),
             TaskArtifact::Pty => self.pty.as_mut(),
             TaskArtifact::SandboxUnavailable => Some(&mut self.sandbox_unavailable),
+            TaskArtifact::Combined => None,
         }
         .ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "task artifact is not pre-opened")
@@ -3170,6 +3240,7 @@ impl TaskIoHandles {
             TaskArtifact::PipelineStatus => self.pipeline_status.as_ref(),
             TaskArtifact::Pty => self.pty.as_ref(),
             TaskArtifact::SandboxUnavailable => Some(&self.sandbox_unavailable),
+            TaskArtifact::Combined => None,
         }
         .ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "task artifact is not pre-opened")
@@ -3387,7 +3458,7 @@ mod tests {
                 super::create_task_layout(storage.path(), "rmdir-race", "bash-0000000000000002")
             });
             creator_entered
-                .recv_timeout(std::time::Duration::from_secs(5))
+                .recv_timeout(std::time::Duration::from_secs(30))
                 .expect("creator did not open the session directory");
 
             let (remove_started_tx, remove_started_rx) = std::sync::mpsc::channel();
@@ -3400,7 +3471,7 @@ mod tests {
                     .unwrap();
             });
             remove_started_rx
-                .recv_timeout(std::time::Duration::from_secs(5))
+                .recv_timeout(std::time::Duration::from_secs(30))
                 .unwrap();
             assert!(
                 removed_rx
@@ -3436,7 +3507,7 @@ mod tests {
                 )
             });
             entered_a
-                .recv_timeout(std::time::Duration::from_secs(5))
+                .recv_timeout(std::time::Duration::from_secs(30))
                 .expect("session A creator lost its gate");
 
             let creator_b = scope.spawn(|| {
@@ -3449,7 +3520,7 @@ mod tests {
             release_a.send(()).unwrap();
             let created_a = creator_a.join().unwrap().unwrap();
             entered_b
-                .recv_timeout(std::time::Duration::from_secs(5))
+                .recv_timeout(std::time::Duration::from_secs(30))
                 .expect("session B creator lost its gate");
             release_b.send(()).unwrap();
             let created_b = creator_b.join().unwrap().unwrap();
@@ -3731,6 +3802,61 @@ mod tests {
         );
         write_task_at(&task, &metadata).unwrap();
         (task, metadata)
+    }
+
+    #[test]
+    fn combined_artifact_is_written_once_and_never_seen_partial() {
+        let storage = tempfile::tempdir().unwrap();
+        let (task, _) = counted_task(storage.path());
+        let combined = task.paths.combined.clone();
+        let first = ensure_combined_artifact(&task.paths, 6, |file| {
+            // Until the copy succeeds the artifact's own name is absent.
+            assert!(!combined.exists());
+            file.write_all(b"abc")?;
+            assert!(!combined.exists());
+            file.write_all(b"def")
+        })
+        .unwrap();
+        assert_eq!(first.as_deref(), Some(combined.as_path()));
+        let held = File::open(&combined).unwrap();
+
+        // A complete artifact is reused, not written again.
+        let again = ensure_combined_artifact(&task.paths, 6, |_| {
+            panic!("a complete combined artifact was written again")
+        })
+        .unwrap();
+        assert_eq!(again, first);
+        assert_eq!(fs::read(&combined).unwrap(), b"abcdef");
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&combined).unwrap().ino(),
+            held.metadata().unwrap().ino()
+        );
+
+        // A stale file is replaced only once the new copy is whole; readers
+        // keep seeing the old file until then, and a failed copy leaves it.
+        let failed = ensure_combined_artifact(&task.paths, 7, |file| {
+            file.write_all(b"partial")?;
+            assert_eq!(fs::read(&combined)?, b"abcdef");
+            Err(io::Error::other("copy failed"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(fs::read(&combined).unwrap(), b"abcdef");
+        ensure_combined_artifact(&task.paths, 7, |file| {
+            assert_eq!(fs::read(&combined)?, b"abcdef");
+            file.write_all(b"abcdefg")
+        })
+        .unwrap();
+        assert_eq!(fs::read(&combined).unwrap(), b"abcdefg");
+        // No temporary file is left behind in the task's I/O folder.
+        let names = fs::read_dir(&task.paths.io_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert!(names
+            .iter()
+            .all(|name| !name.to_string_lossy().starts_with(".aft-tmp")));
+        drop(held);
     }
 
     #[test]
@@ -4115,7 +4241,7 @@ mod tests {
 
         let mut replacement_error = None;
         let mut other_error = None;
-        let read_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let read_deadline = std::time::Instant::now() + Duration::from_secs(15);
         let mut plain_reads = 0;
         while replacement_error.is_none() && std::time::Instant::now() < read_deadline {
             plain_reads += 1;

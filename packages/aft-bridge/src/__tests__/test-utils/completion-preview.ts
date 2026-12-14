@@ -38,8 +38,7 @@ export async function printedCredentialCompletion(): Promise<BashCompletedPayloa
     });
     if (!configured.success) throw new Error(`configure failed: ${JSON.stringify(configured)}`);
     const started = await bridge.send("bash", {
-      command:
-        process.platform === "win32" ? `Write-Output '${token}'` : `printf '%s\\n' '${token}'`,
+      command: `echo ${token}`,
       background: true,
       compressed: false,
     });

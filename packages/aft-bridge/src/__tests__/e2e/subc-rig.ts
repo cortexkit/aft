@@ -937,9 +937,10 @@ function isAftProcessCommand(command: string, aftBinaryPath: string): boolean {
   );
 }
 
-function isAftToolProvider(entry: CatalogEntry): boolean {
+export function isAftToolProvider(entry: CatalogEntry & { state?: unknown }): boolean {
   return (
     entry.module_id === "aft" &&
+    (entry.state === undefined || entry.state === "running") &&
     Array.isArray(entry.roles) &&
     entry.roles.some((role) => {
       if (!role || typeof role !== "object") return false;

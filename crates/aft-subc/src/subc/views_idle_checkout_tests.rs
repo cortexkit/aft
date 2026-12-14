@@ -21,7 +21,7 @@ fn idle_connected_checkout_ages_by_use_blocks_in_flight_and_reopens_on_first_rep
     )
     .unwrap();
     let git = |args: &[&str]| {
-        let output = std::process::Command::new("git")
+        let output = crate::git_test_support::git_command()
             .current_dir(&root)
             .args([
                 "-c",

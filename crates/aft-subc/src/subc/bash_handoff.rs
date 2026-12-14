@@ -3,6 +3,57 @@
 
 use super::*;
 
+pub(in crate::subc) struct DisplayHandoff {
+    registry: crate::bash_background::BgTaskRegistry,
+    task_id: String,
+    status: Option<String>,
+}
+
+impl DisplayHandoff {
+    pub(super) fn running(
+        registry: &crate::bash_background::BgTaskRegistry,
+        task_id: &str,
+    ) -> Self {
+        Self {
+            registry: registry.clone(),
+            task_id: task_id.to_owned(),
+            status: Some("running".to_owned()),
+        }
+    }
+
+    pub(super) fn for_reply(
+        registry: &crate::bash_background::BgTaskRegistry,
+        response: &Response,
+    ) -> Option<Self> {
+        Some(Self {
+            registry: registry.clone(),
+            task_id: response.data["task_id"].as_str()?.to_owned(),
+            status: response.data["status"].as_str().map(str::to_owned),
+        })
+    }
+
+    pub(super) fn matches_reply(&self, response: &Response) -> bool {
+        response.data["task_id"].as_str() == Some(self.task_id.as_str())
+    }
+
+    pub(in crate::subc) fn publish(
+        self,
+        key: crate::db::call_ledger::Key,
+        held: bool,
+        error: bool,
+        reason: Option<String>,
+    ) {
+        // A deadline can end the foreground wait while task state or output is
+        // still slow to read. Work off the route writer, and publish display
+        // only after capture attaches the task facts to the original call.
+        tokio::task::spawn_blocking(move || {
+            self.registry
+                .capture_display_reply_for_task(&self.task_id, self.status.as_deref());
+            super::super::rich_ui::display::reply(&key, held, error, reason.as_deref());
+        });
+    }
+}
+
 /// The terminal reply of a held bash call whose command now runs in the
 /// background: `message`, then the task's kill deadline.
 pub(super) fn background_handoff_frame(
@@ -13,14 +64,16 @@ pub(super) fn background_handoff_frame(
     message: String,
 ) -> Result<WriterFrame, SubcError> {
     let result = background_handoff_result(target, message);
-    build_tool_response_frame(
+    let mut frame = build_tool_response_frame(
         target.ver,
         route,
         corr,
         target.flags,
         &result,
         identity.reply_policy(),
-    )
+    )?;
+    frame.bash_display_handoff = DisplayHandoff::for_reply(&target.registry, &result.response);
+    Ok(frame)
 }
 
 /// The tool result [`background_handoff_frame`] sends. A held call released

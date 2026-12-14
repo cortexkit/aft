@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Status compression totals wait until a binding root has its harness instead of panicking when another root already opened the shared database. No search ranking changes."
+}

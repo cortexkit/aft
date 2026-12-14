@@ -1082,30 +1082,6 @@
         "wire_body": "{\"content\":[{\"type\":\"text\",\"text\":\"ast_replace: anonymous `$$$` in rewrite is not supported by ast-grep (it would be emitted as the literal string `$$$` instead of expanding the captured nodes). Use a NAMED variadic in BOTH pattern and rewrite, e.g. pattern: `test($NAME, () => { $$$BODY })`, rewrite: `test($NAME, async () => { $$$BODY })`. Single-node `$VAR` and named variadic `$$$VAR` work as expected.\"}],\"isError\":true,\"structuredContent\":{\"id\":\"conformance-result-probe\",\"success\":false,\"code\":\"invalid_rewrite\",\"message\":\"ast_replace: anonymous `$$$` in rewrite is not supported by ast-grep (it would be emitted as the literal string `$$$` instead of expanding the captured nodes). Use a NAMED variadic in BOTH pattern and rewrite, e.g. pattern: `test($NAME, () => { $$$BODY })`, rewrite: `test($NAME, async () => { $$$BODY })`. Single-node `$VAR` and named variadic `$$$VAR` work as expected.\",\"text\":\"ast_replace: anonymous `$$$` in rewrite is not supported by ast-grep (it would be emitted as the literal string `$$$` instead of expanding the captured nodes). Use a NAMED variadic in BOTH pattern and rewrite, e.g. pattern: `test($NAME, () => { $$$BODY })`, rewrite: `test($NAME, async () => { $$$BODY })`. Single-node `$VAR` and named variadic `$$$VAR` work as expected.\"}}"
       },
       {
-        "tool": "import",
-        "arguments": {
-          "op": "organize",
-          "path": ".cortexkit/aft.jsonc"
-        },
-        "reply": {
-          "content": [
-            {
-              "type": "text",
-              "text": "organize_imports: import management not yet supported for Json"
-            }
-          ],
-          "isError": true,
-          "structuredContent": {
-            "id": "conformance-result-probe",
-            "success": false,
-            "code": "unsupported_language",
-            "message": "organize_imports: import management not yet supported for Json",
-            "text": "organize_imports: import management not yet supported for Json"
-          }
-        },
-        "wire_body": "{\"content\":[{\"type\":\"text\",\"text\":\"organize_imports: import management not yet supported for Json\"}],\"isError\":true,\"structuredContent\":{\"id\":\"conformance-result-probe\",\"success\":false,\"code\":\"unsupported_language\",\"message\":\"organize_imports: import management not yet supported for Json\",\"text\":\"organize_imports: import management not yet supported for Json\"}}"
-      },
-      {
         "tool": "safety",
         "arguments": {
           "op": "restore",
@@ -1951,30 +1927,6 @@
           }
         },
         "wire_body": "{\"content\":[{\"type\":\"text\",\"text\":\"ast_replace: anonymous `$$$` in rewrite is not supported by ast-grep (it would be emitted as the literal string `$$$` instead of expanding the captured nodes). Use a NAMED variadic in BOTH pattern and rewrite, e.g. pattern: `test($NAME, () => { $$$BODY })`, rewrite: `test($NAME, async () => { $$$BODY })`. Single-node `$VAR` and named variadic `$$$VAR` work as expected.\"}],\"isError\":true,\"structuredContent\":{\"id\":\"conformance-result-probe\",\"success\":false,\"code\":\"invalid_rewrite\",\"message\":\"ast_replace: anonymous `$$$` in rewrite is not supported by ast-grep (it would be emitted as the literal string `$$$` instead of expanding the captured nodes). Use a NAMED variadic in BOTH pattern and rewrite, e.g. pattern: `test($NAME, () => { $$$BODY })`, rewrite: `test($NAME, async () => { $$$BODY })`. Single-node `$VAR` and named variadic `$$$VAR` work as expected.\",\"text\":\"ast_replace: anonymous `$$$` in rewrite is not supported by ast-grep (it would be emitted as the literal string `$$$` instead of expanding the captured nodes). Use a NAMED variadic in BOTH pattern and rewrite, e.g. pattern: `test($NAME, () => { $$$BODY })`, rewrite: `test($NAME, async () => { $$$BODY })`. Single-node `$VAR` and named variadic `$$$VAR` work as expected.\"}}"
-      },
-      {
-        "tool": "import",
-        "arguments": {
-          "op": "organize",
-          "path": ".cortexkit/aft.jsonc"
-        },
-        "reply": {
-          "content": [
-            {
-              "type": "text",
-              "text": "organize_imports: import management not yet supported for Json"
-            }
-          ],
-          "isError": true,
-          "structuredContent": {
-            "id": "conformance-result-probe",
-            "success": false,
-            "code": "unsupported_language",
-            "message": "organize_imports: import management not yet supported for Json",
-            "text": "organize_imports: import management not yet supported for Json"
-          }
-        },
-        "wire_body": "{\"content\":[{\"type\":\"text\",\"text\":\"organize_imports: import management not yet supported for Json\"}],\"isError\":true,\"structuredContent\":{\"id\":\"conformance-result-probe\",\"success\":false,\"code\":\"unsupported_language\",\"message\":\"organize_imports: import management not yet supported for Json\",\"text\":\"organize_imports: import management not yet supported for Json\"}}"
       },
       {
         "tool": "safety",

@@ -34,6 +34,41 @@ impl WatcherDrainSource {
 }
 
 impl AppContext {
+    pub fn watcher_runtime_active(&self) -> bool {
+        #[cfg(not(test))]
+        let _runtime_guard = self.watcher_runtime_lock.lock();
+        #[cfg(test)]
+        let _runtime_guard = self.watcher_runtime_lock.try_lock().unwrap_or_else(|| {
+            WATCHER_RUNTIME_WAIT_PROBE.with(|slot| {
+                if let Some(waiting) = slot.take() {
+                    let _ = waiting.send(());
+                }
+            });
+            self.watcher_runtime_lock.lock()
+        });
+        // A finished thread is a dead runtime even while its handle is still
+        // installed (the backend can fail while drains are suppressed for an
+        // unbound root, leaving the queued error undrained). Treating it as
+        // active would block watcher restoration on rebind.
+        let thread_live = self
+            .watcher_thread
+            .lock()
+            .as_ref()
+            .is_some_and(|runtime| !runtime.is_finished());
+        thread_live && self.watcher_rx.lock().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_watcher_runtime_lock_for_test(&self, run: impl FnOnce()) {
+        let _runtime_guard = self.watcher_runtime_lock.lock();
+        run();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notify_on_watcher_runtime_wait_for_test(sender: crossbeam_channel::Sender<()>) {
+        WATCHER_RUNTIME_WAIT_PROBE.with(|slot| slot.set(Some(sender)));
+    }
+
     pub(super) fn watcher_drain_has_work_inner(&self, wait_for_metadata: bool) -> bool {
         let cleanup_pending = watcher_metadata_probe(&self.deleted_root_cleanup, wait_for_metadata, || {
             #[cfg(any(test, feature = "test-support"))]
@@ -269,6 +304,11 @@ impl AppContext {
         });
         true
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static WATCHER_RUNTIME_WAIT_PROBE: std::cell::Cell<Option<crossbeam_channel::Sender<()>>> = const { std::cell::Cell::new(None) };
 }
 
 #[derive(Debug)]

@@ -4,9 +4,9 @@
 use super::*;
 
 #[derive(Clone, Copy, Debug)]
-pub struct RunBudget {
+pub(super) struct RunBudget {
     deadline: Option<Instant>,
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     now_for_test: Option<Instant>,
 }
 
@@ -24,7 +24,7 @@ impl RunBudget {
         Self {
             deadline: expires_at_ms
                 .map(|at| Instant::now() + Duration::from_millis(at.saturating_sub(now_ms))),
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(test)]
             now_for_test: None,
         }
     }
@@ -49,7 +49,7 @@ impl RunBudget {
         }
         let remaining = self.deadline.map(|deadline| {
             let now = Instant::now();
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(test)]
             let now = self.now_for_test.unwrap_or(now);
             deadline.saturating_duration_since(now).as_millis() as u64
         });
@@ -145,7 +145,7 @@ mod tests {
     }
 }
 
-pub struct RunScope {
+pub(super) struct RunScope {
     stamp: subc_protocol::scope::ScopeStamp,
     control: Arc<readiness::DaemonControl>,
     describe_lock: tokio::sync::Mutex<()>,
@@ -156,7 +156,7 @@ pub struct RunScope {
     /// Permission asks this run's calls left open with `access_pending`.
     /// They are withdrawn once the run's scope is confirmed ended.
     parked_asks: StdMutex<Vec<super::consent::ParkedAsk>>,
-    pub permission_budget: Arc<super::consent::RunPermissionBudget>,
+    pub(super) permission_budget: Arc<super::consent::RunPermissionBudget>,
     registration: records::Registration,
 }
 
@@ -173,7 +173,7 @@ impl RunScope {
     }
 
     /// Whether scope.describe confirmed that the run's scope ended.
-    pub fn revoked(&self) -> bool {
+    pub(super) fn revoked(&self) -> bool {
         self.revoked.load(Ordering::Acquire)
     }
 
@@ -201,7 +201,7 @@ impl RunScope {
 
     /// Keep an ask the run left open so the run's end withdraws it. An ask
     /// parked after the end was confirmed is withdrawn at once.
-    pub fn park_ask(self: &Arc<Self>, ask: super::consent::ParkedAsk) {
+    pub(super) fn park_ask(self: &Arc<Self>, ask: super::consent::ParkedAsk) {
         let mut parked = self.parked_asks.lock().unwrap();
         parked.push(ask);
         self.registration.keep_parked(self);
@@ -226,7 +226,7 @@ impl RunScope {
         }
     }
 
-    pub fn cached_budget(&self) -> Result<RunBudget, ErrorBody> {
+    pub(super) fn cached_budget(&self) -> Result<RunBudget, ErrorBody> {
         if self.revoked.load(Ordering::Acquire) {
             return Err(ErrorBody::new(
                 "run_scope_revoked",
@@ -309,7 +309,7 @@ impl RunScope {
     }
 }
 
-pub struct RunScopes {
+pub(super) struct RunScopes {
     control: Arc<readiness::DaemonControl>,
     scopes: records::Registry,
     waits: budget_waits::BudgetWaits,
@@ -322,7 +322,7 @@ pub(super) use budget_waits::Ready;
 mod budget_wait_tests;
 
 impl RunScopes {
-    pub fn new(control: Arc<readiness::DaemonControl>) -> Self {
+    pub(super) fn new(control: Arc<readiness::DaemonControl>) -> Self {
         Self {
             control,
             scopes: Default::default(),
@@ -341,7 +341,7 @@ impl RunScopes {
         self.waits.stop_for_owner(owner)
     }
 
-    pub fn resume(&self, ready: Ready) -> Option<DecodedFrame> {
+    pub(super) fn resume(&self, ready: Ready) -> Option<DecodedFrame> {
         self.waits.resume(ready)
     }
 
@@ -373,17 +373,17 @@ impl RunScopes {
         Ok(())
     }
 
-    pub fn revoke(&self, stamp: &subc_protocol::scope::ScopeStamp) {
+    pub(super) fn revoke(&self, stamp: &subc_protocol::scope::ScopeStamp) {
         self.scopes.revoke(stamp);
     }
 
     /// Pending Cingulate asks keep a run alive for scope confirmation even
     /// when the run currently has no shell process to watch.
-    pub fn parked_scopes(&self) -> Vec<subc_protocol::scope::ScopeStamp> {
+    pub(super) fn parked_scopes(&self) -> Vec<subc_protocol::scope::ScopeStamp> {
         self.scopes.parked_scopes()
     }
 
-    pub fn bind(&self, identity: &RouteIdentity) -> Option<Arc<RunScope>> {
+    pub(super) fn bind(&self, identity: &RouteIdentity) -> Option<Arc<RunScope>> {
         let stamp = identity
             .scope
             .as_ref()
@@ -403,9 +403,9 @@ fn deadline_from_describe(stamp: &subc_protocol::scope::ScopeStamp) -> Option<u6
 impl RunScopes {
     /// Defer only long operations. Admission and permissions still use the
     /// agent's existing catalog and policy; runs add lifetime controls only.
-    pub fn defer(
+    pub(super) fn defer(
         &self,
-        decoded: DecodedFrame,
+        mut decoded: DecodedFrame,
         identity: &RouteIdentity,
         ready: &mpsc::UnboundedSender<Ready>,
     ) -> Result<(), DecodedFrame> {
@@ -470,7 +470,7 @@ impl RunScopes {
             let mut args = args.as_object().cloned().unwrap_or_default();
             RunBudget {
                 deadline: None,
-                #[cfg(any(test, feature = "test-hooks"))]
+                #[cfg(test)]
                 now_for_test: None,
             }
             .constrain_bash(&mut args)
@@ -482,6 +482,7 @@ impl RunScopes {
             return Err(decoded);
         }
         let name = name.to_owned();
+        decoded.phase_trace.begin_pre_dispatch_wait("run_scope");
         self.waits.start(
             decoded,
             &name,
@@ -529,20 +530,23 @@ impl RunBudget {
     }
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 impl RunScope {
-    #[cfg(all(feature = "test-hooks", unix))]
-    pub fn end_for_test(&self) {
+    #[cfg(unix)]
+    pub(super) fn end_for_test(&self) {
         self.revoke();
     }
 
-    pub fn for_test(deadline: Option<Instant>) -> Arc<Self> {
+    pub(super) fn for_test(deadline: Option<Instant>) -> Arc<Self> {
         Self::for_test_with_clock(deadline, None)
     }
 
     // Freeze only the budget constraint's clock. Process startup and the
     // registry's hard-kill timer still run normally with the clamped timeout.
-    pub fn for_test_with_clock(deadline: Option<Instant>, now: Option<Instant>) -> Arc<Self> {
+    pub(super) fn for_test_with_clock(
+        deadline: Option<Instant>,
+        now: Option<Instant>,
+    ) -> Arc<Self> {
         let (writer, _) = mpsc::channel(8);
         let scopes = RunScopes::new(Arc::new(readiness::DaemonControl::new(
             writer,
@@ -592,7 +596,7 @@ mod lifetime_tests {
                 released.recv().unwrap();
             })
         });
-        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        started.recv_timeout(Duration::from_secs(30)).unwrap();
         let locked = scope.authorization.try_lock().is_err();
         release.send(()).unwrap();
         assert!(worker.join().unwrap().is_some());

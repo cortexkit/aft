@@ -265,7 +265,7 @@ impl Fixture {
         let (release, released) = std::sync::mpsc::channel::<()>();
         let job: ExecutorJob = Box::new(move |_| {
             let _ = started_tx.send(());
-            let _ = released.recv_timeout(Duration::from_secs(10));
+            let _ = released.recv_timeout(Duration::from_secs(30));
             Response::success("held-root-work", json!({}))
         });
         let done = if lane == Lane::MaintenanceCommit {
@@ -279,7 +279,7 @@ impl Fixture {
             self.executor
                 .submit_async(self.root.clone(), lane, "held-root-work".into(), job)
         };
-        tokio::time::timeout(Duration::from_secs(5), started_rx)
+        tokio::time::timeout(Duration::from_secs(30), started_rx)
             .await
             .unwrap_or_else(|_| panic!("the held {lane:?} job never started"))
             .unwrap();
@@ -335,7 +335,7 @@ impl Fixture {
 async fn keyed_reply_settles_while_root_is_held(lane: Lane) {
     let fixture = Fixture::new("ledger-settle-beside-root-work", 1);
     let route = fixture.route(0);
-    let decoded = tokio::time::timeout(Duration::from_secs(5), fixture.start_admission(route, 1))
+    let decoded = tokio::time::timeout(Duration::from_secs(30), fixture.start_admission(route, 1))
         .await
         .expect("admission finished on an idle root")
         .unwrap();

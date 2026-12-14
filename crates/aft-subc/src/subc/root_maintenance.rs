@@ -61,7 +61,7 @@ pub(super) const INITIAL_MAINTENANCE_JOB_COUNT: usize = INITIAL_MAINTENANCE_DRAI
 /// Any future logic that evicts roots based on idle time must not evict a root
 /// while this count is greater than zero, because a foreground bash response may
 /// still arrive later.
-pub struct RootMeta {
+pub(super) struct RootMeta {
     pub(super) maintenance_pending: bool,
     pub(super) maintenance_jobs_in_flight: usize,
     pub(super) maintenance_queued_kinds: VecDeque<MaintenanceDrainKind>,
@@ -108,6 +108,11 @@ pub struct RootMeta {
     /// in flight, and quiescing the root cancels it, as route teardown
     /// cancels a route's own pending bind.
     pub(super) identity_replay: Option<JobCancellation>,
+    pub(super) project_holds: HashMap<RouteChannel, project_folders::RouteHold>,
+    pub(super) project_owner: Option<RouteChannel>,
+    pub(super) project_bind: Option<project_folders::Bind>,
+    pub(super) project_meaning: Option<project_folders::MeaningHold>,
+    pub(super) project_retry_at: Option<Instant>,
 }
 
 pub(super) struct MaintenanceCompletion {
@@ -184,6 +189,11 @@ impl RootMeta {
             ttl_retention_logged: None,
             configure_tail_in_flight: false,
             identity_replay: None,
+            project_holds: HashMap::new(),
+            project_owner: None,
+            project_bind: None,
+            project_meaning: None,
+            project_retry_at: None,
         }
     }
 
@@ -586,7 +596,7 @@ pub(super) fn roots_with_bind_in_flight(
         .chain(
             live_roots
                 .iter()
-                .filter(|(_, meta)| meta.identity_replay.is_some())
+                .filter(|(_, meta)| meta.identity_replay.is_some() || meta.project_bind.is_some())
                 .map(|(root_id, _)| root_id.clone()),
         )
         .collect()

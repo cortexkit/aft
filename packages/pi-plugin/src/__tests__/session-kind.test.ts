@@ -146,7 +146,7 @@ describe("Pi bash.subagent_background", () => {
   test("false refuses pty for a worker instead of running it in the foreground", async () => {
     const { calls, bash } = bashTools(completed, disabled);
     await expect(run(bash, { command: "python", pty: true }, false)).rejects.toThrow(
-      "bash.subagent_background is false",
+      "Interactive terminals are unavailable to this delegated session. Run the command without `pty`.",
     );
     expect(calls).toHaveLength(0);
   });

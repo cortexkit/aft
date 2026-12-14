@@ -134,6 +134,9 @@ fn sweep_entries(
 mod tests {
     use super::*;
 
+    // These passes exercise file age, locks, and entry limits, not the clock.
+    const PASS_BUDGET: Duration = Duration::from_secs(60);
+
     fn old_file(root: &Path, name: &str, now: SystemTime) -> PathBuf {
         let path = root.join(name);
         let file = File::create(&path).unwrap();
@@ -159,12 +162,7 @@ mod tests {
         // lock (POSIX record locks would incorrectly allow that).
         assert!(fs::read(&live).is_ok());
         let mut entries = fs::read_dir(root.path()).unwrap();
-        let stats = sweep_entries(
-            &mut entries,
-            now,
-            100,
-            Instant::now() + Duration::from_secs(1),
-        );
+        let stats = sweep_entries(&mut entries, now, 100, Instant::now() + PASS_BUDGET);
         assert_eq!(stats.examined, 4);
         assert_eq!(stats.removed, 1);
         assert!(stats.exhausted);
@@ -178,7 +176,7 @@ mod tests {
             &mut fs::read_dir(root.path()).unwrap(),
             now,
             100,
-            Instant::now() + Duration::from_secs(1),
+            Instant::now() + PASS_BUDGET,
         );
         assert_eq!(stats.removed, 1);
         assert!(!live.exists());
@@ -195,24 +193,14 @@ mod tests {
         let mut entries = fs::read_dir(root.path())
             .unwrap()
             .inspect(|_| advances += 1);
-        let stats = sweep_entries(
-            &mut entries,
-            now,
-            3,
-            Instant::now() + Duration::from_secs(1),
-        );
+        let stats = sweep_entries(&mut entries, now, 3, Instant::now() + PASS_BUDGET);
         assert_eq!(
             (stats.examined, stats.removed, stats.exhausted),
             (3, 3, false)
         );
         let expired = sweep_entries(&mut entries, now, 100, Instant::now());
         assert_eq!((expired.examined, expired.removed), (0, 0));
-        let resumed = sweep_entries(
-            &mut entries,
-            now,
-            100,
-            Instant::now() + Duration::from_secs(1),
-        );
+        let resumed = sweep_entries(&mut entries, now, 100, Instant::now() + PASS_BUDGET);
         assert_eq!(
             (resumed.examined, resumed.removed, resumed.exhausted),
             (5, 5, true)

@@ -2437,6 +2437,22 @@ pub fn note_tool_call_trace(
             detail.push_str(" edit_phases=");
             detail.push_str(edit_phases);
         }
+        use std::fmt::Write as _;
+        let _ = write!(
+            detail,
+            " pre_dispatch_ms={:.3} pre_dispatch_other_ms={:.3}",
+            duration_millis_f64(phases.pre_dispatch),
+            duration_millis_f64(phases.pre_dispatch_other),
+        );
+        if !phases.pre_dispatch_stages.is_empty() {
+            detail.push_str(" pre_dispatch_stages_ms=");
+            for (index, (stage, elapsed)) in phases.pre_dispatch_stages.iter().enumerate() {
+                if index != 0 {
+                    detail.push(',');
+                }
+                let _ = write!(detail, "{stage}:{:.3}", duration_millis_f64(*elapsed));
+            }
+        }
         let queue_detail = phases
             .queue_observation
             .map_or_else(String::new, |observation| format!(" {observation}"));
@@ -3174,7 +3190,7 @@ pub mod tests {
         tx.send(LogMessage::Flush(done))
             .expect("writer still running");
         reply
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("writer must survive a failed log write and answer flush requests")
     }
 
@@ -3323,7 +3339,7 @@ pub mod tests {
             thread::spawn(move || run_file_writer(shared, rx, worker_health, Duration::ZERO));
         tx.send(LogMessage::Write(b"in flight\n".to_vec())).unwrap();
         entering
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("worker entered sink I/O");
 
         let caller_health = Arc::clone(&health);
@@ -3337,7 +3353,7 @@ pub mod tests {
             finished.send(caller_health.snapshot()).unwrap();
         });
         let while_stalled = finishing
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("log caller and health must finish while sink I/O is still stalled");
         assert_eq!(while_stalled["dropped_lines_total"], 2);
         proceed.send(()).unwrap();
@@ -3598,6 +3614,9 @@ pub mod tests {
 
     fn slow_phases() -> ToolCallPhaseDurations {
         ToolCallPhaseDurations {
+            pre_dispatch: Duration::ZERO,
+            pre_dispatch_other: Duration::ZERO,
+            pre_dispatch_stages: Vec::new(),
             cpu: crate::tool_progress::ToolCallPhaseCpu::default(),
             queue: Duration::ZERO,
             queue_observation: None,

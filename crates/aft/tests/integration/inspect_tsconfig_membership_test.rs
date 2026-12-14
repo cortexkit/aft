@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use aft::commands::configure::handle_configure;
+use aft::commands::inspect::handle_inspect_warm_for_test;
 use aft::config::Config;
 use aft::context::AppContext;
 use aft::lsp::registry::ServerKind;
@@ -76,7 +77,8 @@ fn configure_fake_typescript_lsp(ctx: &AppContext) {
 }
 
 fn inspect(ctx: &AppContext, payload: Value) -> Value {
-    crate::helpers::inspect_reasking_tier1_deadline(ctx, payload)
+    let response = handle_inspect_warm_for_test(&request(payload), ctx);
+    serde_json::to_value(response).expect("inspect response serializes")
 }
 
 fn diagnostics_details(response: &Value) -> &[Value] {

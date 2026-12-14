@@ -8,7 +8,7 @@ use crate::exec_remote::types::{Platform, RunRequest};
 use crate::sandbox_spawn::SpawnPlan;
 
 const PROGRAMS: [&str; 2] = ["yes", "stress"];
-const PATH_MARKER: &str = "AFT_WORKER_SHIMS_DIR";
+pub(super) const PATH_MARKER: &str = "AFT_WORKER_SHIMS_DIR";
 const REFUSAL: &str = "is refused in worker shells: synthetic CPU load is not allowed. Prove timing with a paused clock or an awaited event instead.";
 
 fn script(program: &str) -> String {

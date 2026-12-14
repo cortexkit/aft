@@ -107,7 +107,7 @@ pub(crate) fn trust_for_bind(harness: &str, principal: &Option<Principal>) -> Bi
     }
 }
 
-pub fn principal_id(principal: &Option<Principal>) -> Option<String> {
+pub(super) fn principal_id(principal: &Option<Principal>) -> Option<String> {
     match principal {
         Some(Principal::Direct) => Some("direct".to_string()),
         Some(Principal::Reserved { module_id }) => Some(format!("reserved:{module_id}")),

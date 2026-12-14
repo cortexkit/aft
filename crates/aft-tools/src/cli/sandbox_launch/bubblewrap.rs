@@ -8,9 +8,9 @@ use aft::sandbox_profile::{LinuxMountPolicy, SandboxProfile, WorkerGhFence};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, Seek, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod mounts;
@@ -52,10 +52,12 @@ fn launch_with_probe(
         seal_failure_fd(fd).map_err(SandboxLaunchError::unavailable)?;
     }
     if let Some(reason) = probe().map_err(SandboxLaunchError::unavailable)? {
-        let mounts = profile.linux_mounts.as_ref().expect("local mount policy");
-        for_blocked_mount_layer(&profile, mounts, reason);
-        let profile = fallback_profile(profile)?;
-        super::apply_sandbox(&profile)?;
+        let (profile, listing_dirs) = fallback_profile(profile, reason)?;
+        super::apply_linux_sandbox(
+            &profile,
+            &listing_dirs,
+            fallback_exact_write_denies(&profile),
+        )?;
         return exec_target(&args.command);
     }
     exec_bwrap(args, profile)
@@ -103,30 +105,114 @@ fn probe_at(path: &Path) -> Result<Option<Fallback>, String> {
     ))
 }
 
-fn fallback_profile(mut profile: SandboxProfile) -> Result<SandboxProfile, SandboxLaunchError> {
-    if let Some(mounts) = profile.linux_mounts.take() {
-        profile.write_deny.extend(mounts.fallback_write_deny);
-    }
-    if matches!(
+fn fallback_profile(
+    mut profile: SandboxProfile,
+    reason: Fallback,
+) -> Result<(SandboxProfile, Vec<PathBuf>), SandboxLaunchError> {
+    let broad_writes = matches!(
         profile.mode,
         SandboxMode::Credentials | SandboxMode::Standard
-    ) && profile.worker_gh_fence.is_some()
-    {
-        // Relaxed Landlock cannot hide the file the gh shim uses to tell worker
-        // shells from head shells.
+    );
+    let mut mounts = profile.linux_mounts.take();
+    if let Some(mounts) = &mut mounts {
+        profile.write_deny.append(&mut mounts.fallback_write_deny);
+        if broad_writes {
+            // Standard carries configured read denies in the mount policy.
+            // Keep socket masks separate: Landlock cannot block a connection.
+            profile.read_deny.extend(
+                mounts
+                    .credential_masks
+                    .iter()
+                    .filter(|path| !landlock_backend::is_unix_socket(path))
+                    .cloned(),
+            );
+        }
+    }
+    if broad_writes && profile.worker_gh_fence.is_some() {
+        // The direct Landlock read split does not install the marker the gh
+        // shim uses to tell worker shells from head shells.
         profile.worker_gh_fence = Some(WorkerGhFence::Unenforced);
     }
-    profile
+    let profile = profile
         .canonicalize_for_launch()
-        .map_err(|error| SandboxLaunchError::unavailable(error.to_string()))
+        .map_err(|error| SandboxLaunchError::unavailable(error.to_string()))?;
+    if let Some(mounts) = &mounts {
+        for_blocked_mount_layer(&profile, mounts, reason);
+    }
+    let listing_dirs = hook_listing_roots(&profile, mounts.as_ref());
+    Ok((profile, listing_dirs))
+}
+
+fn fallback_exact_write_denies(profile: &SandboxProfile) -> &[PathBuf] {
+    if profile.mode == SandboxMode::Strict {
+        &profile.write_deny_nested
+    } else {
+        &[]
+    }
+}
+
+fn hook_listing_roots(profile: &SandboxProfile, mounts: Option<&LinuxMountPolicy>) -> Vec<PathBuf> {
+    let Some(mounts) = mounts else {
+        return Vec::new();
+    };
+    if profile.mode != SandboxMode::Strict || profile.worker_jail {
+        return Vec::new();
+    }
+    // Landlock READ_DIR is recursive. Allow listing only when the default
+    // hooks directory is the sole read exclusion that overlaps the checkout.
+    profile
+        .writable_roots
+        .iter()
+        .filter(|root| {
+            let hooks = root.join(".git/hooks");
+            let overlaps = |path: &PathBuf| super::paths_overlap(root, path);
+            profile.data_policy.read_allow.contains(root)
+                && mounts.read_masks.contains(&hooks)
+                && profile.read_deny.contains(&hooks)
+                && !profile
+                    .read_deny
+                    .iter()
+                    .chain(&mounts.read_masks)
+                    .any(|path| *path != hooks && overlaps(path))
+                && !profile.data_policy.deny.iter().any(overlaps)
+                && !mounts.credential_masks.iter().any(overlaps)
+                && !profile.deny_prefixes.iter().any(|prefix| {
+                    prefix.starts_with(root)
+                        || root
+                            .as_os_str()
+                            .as_encoded_bytes()
+                            .starts_with(prefix.as_os_str().as_encoded_bytes())
+                })
+        })
+        .cloned()
+        .collect()
 }
 
 fn for_blocked_mount_layer(profile: &SandboxProfile, policy: &LinuxMountPolicy, reason: Fallback) {
     let mut unenforced = vec![reason.code().to_string()];
     for path in policy.credential_masks.iter().chain(&policy.read_masks) {
+        if matches!(
+            profile.mode,
+            SandboxMode::Credentials | SandboxMode::Standard
+        ) && profile.read_deny.contains(path)
+            && !landlock_backend::is_unix_socket(path)
+        {
+            // The direct Landlock report covers these read denies instead.
+            continue;
+        }
         unenforced.push(format!("mask:{}", path.display()));
     }
+    let exact_write_denies = fallback_exact_write_denies(profile);
+    let write_roots = profile.write_allow_roots();
     for path in policy.read_only.iter().chain(&policy.deferred_read_only) {
+        // Omitting an exact write rule protects the file only if no directory
+        // grant still allows writes to it.
+        if exact_write_denies.contains(path)
+            && profile.writable_files.contains(path)
+            && !write_roots.iter().any(|root| path.starts_with(root))
+        {
+            continue;
+        }
         unenforced.push(format!("read_only_bind:{}", path.display()));
     }
     for path in &profile.data_policy.deny {
@@ -150,6 +236,15 @@ fn for_blocked_mount_layer(profile: &SandboxProfile, policy: &LinuxMountPolicy, 
 struct InnerProfile {
     profile: SandboxProfile,
     unenforced: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    listing_dirs: Vec<PathBuf>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct InnerLaunch {
+    #[serde(flatten)]
+    inner: InnerProfile,
+    signals: handoff::PayloadSignals,
 }
 
 impl InnerProfile {
@@ -182,6 +277,7 @@ fn prepare_inner(mut profile: SandboxProfile, snapshot: &Snapshot) -> InnerProfi
             .find_map(|ancestor| snapshot.mounts.get(ancestor))
             .is_some_and(|mount| !matches!(mount, Mount::Guard | Mount::WriteException))
     };
+    let listing_dirs = hook_listing_roots(&profile, profile.linux_mounts.as_ref());
     profile.linux_mounts = None;
     profile.write_deny_nested.retain(|path| !protected(path));
     profile.socket_deny.retain(|path| !protected(path));
@@ -210,6 +306,7 @@ fn prepare_inner(mut profile: SandboxProfile, snapshot: &Snapshot) -> InnerProfi
     InnerProfile {
         profile,
         unenforced,
+        listing_dirs,
     }
 }
 
@@ -240,10 +337,7 @@ fn exec_bwrap(args: &LaunchArgs, mut profile: SandboxProfile) -> Result<(), Sand
         Snapshot::take(&profile, &executable).map_err(SandboxLaunchError::unavailable)?;
     let inner = prepare_inner(profile, &snapshot);
     let handoff = handoff::Handoff::new().map_err(unavailable)?;
-    let mut profile_fd = memfd(c"aft-bwrap-profile").map_err(unavailable)?;
-    serde_json::to_writer(&mut profile_fd, &inner)
-        .map_err(|error| SandboxLaunchError::unavailable(error.to_string()))?;
-    profile_fd.rewind().map_err(unavailable)?;
+    let profile_fd = write_inner_launch(inner, handoff.payload_signals())?;
 
     let mut command = bwrap_command(Path::new(BWRAP));
     let (_mount_args, _empty_files) = append_mounts(&mut command, snapshot).map_err(unavailable)?;
@@ -260,8 +354,19 @@ fn exec_bwrap(args: &LaunchArgs, mut profile: SandboxProfile) -> Result<(), Sand
         .arg(handoff::INNER_FD.to_string())
         .arg("--")
         .args(&args.command);
-    let status = handoff.supervise(&mut command)?;
-    handoff::exit_with_status(status)
+    handoff.supervise(&mut command)
+}
+
+fn write_inner_launch(
+    inner: InnerProfile,
+    signals: handoff::PayloadSignals,
+) -> Result<File, SandboxLaunchError> {
+    let unavailable = |error: io::Error| SandboxLaunchError::unavailable(error.to_string());
+    let mut fd = memfd(c"aft-bwrap-profile").map_err(unavailable)?;
+    serde_json::to_writer(&mut fd, &InnerLaunch { inner, signals })
+        .map_err(|error| SandboxLaunchError::unavailable(error.to_string()))?;
+    fd.rewind().map_err(unavailable)?;
+    Ok(fd)
 }
 
 fn append_mounts(command: &mut Command, snapshot: Snapshot) -> io::Result<(File, Vec<File>)> {
@@ -329,12 +434,15 @@ fn append_mounts(command: &mut Command, snapshot: Snapshot) -> io::Result<(File,
 }
 
 fn memfd(name: &std::ffi::CStr) -> io::Result<File> {
-    // These descriptors must survive the immediately following bubblewrap exec.
-    let fd = unsafe { libc::memfd_create(name.as_ptr(), 0) };
+    // The glibc wrapper was added in 2.27. Leave MFD_CLOEXEC unset so the
+    // descriptor survives the immediately following bubblewrap exec.
+    // SAFETY: name is a C string and zero is a valid flag bitmask.
+    let fd = unsafe { libc::syscall(libc::SYS_memfd_create, name.as_ptr(), 0u32) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(unsafe { File::from_raw_fd(fd) })
+    // SAFETY: memfd_create returns a new file descriptor on success.
+    Ok(unsafe { File::from_raw_fd(fd as RawFd) })
 }
 
 pub(super) fn apply_inner(args: &LaunchArgs) -> Result<(), SandboxLaunchError> {
@@ -347,12 +455,14 @@ pub(super) fn apply_inner(args: &LaunchArgs) -> Result<(), SandboxLaunchError> {
         .ok_or_else(|| {
             SandboxLaunchError::unavailable("--bwrap-inner needs its setup descriptor")
         })?;
-    let inner: InnerProfile =
+    let InnerLaunch { inner, signals } =
         read_profile(fd).map_err(|error| SandboxLaunchError::unavailable(error.to_string()))?;
     let profile = &inner.profile;
-    let applied = landlock_backend::apply(profile).map_err(|error| {
-        SandboxLaunchError::unavailable(format!("failed to apply Landlock ruleset: {error}"))
-    })?;
+    let applied = landlock_backend::apply_inside_bubblewrap(profile, &inner.listing_dirs).map_err(
+        |error| {
+            SandboxLaunchError::unavailable(format!("failed to apply Landlock ruleset: {error}"))
+        },
+    )?;
     verify_worker_gh_fence(profile)?;
     if profile.mode == SandboxMode::Strict {
         emit_linux_warning(profile, applied);
@@ -363,10 +473,17 @@ pub(super) fn apply_inner(args: &LaunchArgs) -> Result<(), SandboxLaunchError> {
         );
     }
     eprintln!("{}", inner.mount_report());
+    seal_failure_fd(failure_fd).map_err(SandboxLaunchError::unavailable)?;
+    // A terminal interrupt after acknowledgement is a payload exit, not a
+    // sandbox setup failure. Keep the ignores until setup has been reported.
     super::write_marker_fd(failure_fd, handoff::COMPLETE).map_err(|error| {
         SandboxLaunchError::unavailable(format!("cannot acknowledge bubblewrap setup: {error}"))
     })?;
-    seal_failure_fd(failure_fd).map_err(SandboxLaunchError::unavailable)
+    signals.restore().map_err(|error| {
+        SandboxLaunchError::unavailable(format!(
+            "cannot restore payload signal dispositions: {error}"
+        ))
+    })
 }
 
 pub(super) fn mark_inner_failure(fd: i32) -> io::Result<()> {

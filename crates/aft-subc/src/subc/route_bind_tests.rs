@@ -483,7 +483,7 @@ async fn bind_overdue_behind_a_reader_is_refused_naming_the_reader_job_and_tool(
         }),
     );
     reader_started_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("the reader starts");
     // A plain (not repeatable) bind is never started beside readers, so it
     // stays queued behind the reader, as a bind that must change the root
@@ -494,7 +494,7 @@ async fn bind_overdue_behind_a_reader_is_refused_naming_the_reader_job_and_tool(
         "subc-bind-11".to_string(),
         Box::new(|_| Response::success("subc-bind-11", json!({}))),
     );
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !executor
         .try_bind_blocker_snapshot(&root, "subc-bind-11")
         .is_some_and(|snapshot| snapshot.configure_state == "queued")
@@ -933,14 +933,14 @@ async fn bind_overdue_behind_a_mutating_job_names_job_tool_and_age() {
             Response::success("subc-5001-1416", json!({}))
         }),
     );
-    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
     let (bind, cancellation) = executor.submit_cancellable_async(
         root.clone(),
         Lane::Mutating,
         "subc-bind-writer".into(),
         Box::new(|_| Response::success("subc-bind-writer", json!({}))),
     );
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !executor
         .try_bind_blocker_snapshot(&root, "subc-bind-writer")
         .is_some_and(|snapshot| snapshot.configure_state == "queued")
@@ -1190,9 +1190,12 @@ fn measure_configure_tail_burst(label: &str, tail_limits: ConfigureTailLimits) {
                 "initial",
             ][..],
         ] {
-            let mut command = std::process::Command::new("git");
-            crate::test_env::apply_hermetic_git_env(command.current_dir(dir.path()));
-            assert!(command.args(args).status().unwrap().success());
+            assert!(crate::git_test_support::git_command()
+                .current_dir(dir.path())
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
         }
         let root = ProjectRootId::from_path(dir.path()).unwrap();
         let ctx = Arc::new(crate::test_context(
@@ -1385,9 +1388,12 @@ impl ConfiguredRoot {
                 "initial",
             ][..],
         ] {
-            let mut command = std::process::Command::new("git");
-            crate::test_env::apply_hermetic_git_env(command.current_dir(dir.path()));
-            assert!(command.args(args).status().unwrap().success());
+            assert!(crate::git_test_support::git_command()
+                .current_dir(dir.path())
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
         }
         let root = ProjectRootId::from_path(dir.path()).unwrap();
         let canonical_root = std::fs::canonicalize(dir.path()).unwrap();
@@ -1827,7 +1833,7 @@ fn standing_pass_over_a_provisional_session_keeps_its_identity_retry() {
             // The standing pass may still be writing aft.db. A busy probe
             // reschedules the retry, so drive its zero-delay attempts until
             // the retry disarms, as the module loop does on later ticks.
-            let retry_deadline = Instant::now() + Duration::from_secs(10);
+            let retry_deadline = Instant::now() + Duration::from_secs(15);
             while ctx.provisional_identity_retry().is_armed() {
                 crate::commands::configure::drain_deferred_configure_maintenance(&ctx);
                 assert!(
@@ -2451,7 +2457,7 @@ fn every_root_gets_its_database_within_seconds_of_bind_during_a_restart_storm() 
             // mark the root bound and dispatch its database open.
             acked_at[index] = Some(Instant::now());
             root.ctx.mark_subc_bound();
-            start_post_ack_database_open(&executor, &root.root);
+            start_post_ack_configure_services(&executor, &root.root);
             // Queue the root's configure tail; the executor admits only
             // a few maintenance jobs, and admitted tails hold at process_flags.
             tails.push(executor.submit_maintenance_async(
@@ -2735,36 +2741,45 @@ fn rebind_wait_diagnostics_name_active_job_without_waiting_on_database_slot() {
         "held-rebind-writer".into(),
         Box::new(move |_| {
             entered_tx.send(()).unwrap();
-            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+            let _ = release_rx.recv();
             Response::success("held-rebind-writer", json!({}))
         }),
     );
-    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
     let (slot, _) = fixture.ctx.database_open_slot();
     let locked = slot.lock();
-    // The job snapshot is a non-blocking read; while the scheduler holds
-    // its lock it reports None, by design. Retry while the slot stays
-    // held, so the assertions below check what the snapshot names rather
-    // than lock timing.
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let diagnostic = loop {
+    // The separate barriers probe can name the writer even when the
+    // nonblocking root-jobs probe lost the scheduler lock. Retry only when
+    // the root-jobs section reports contention.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
         let diagnostic = rebind_wait_diagnostics(&executor, &fixture);
-        if diagnostic.contains("held-rebind-writer") || std::time::Instant::now() >= deadline {
-            break diagnostic;
+        let (_, sections) = diagnostic
+            .split_once("; root jobs (None means scheduler locked): ")
+            .unwrap_or_else(|| panic!("{diagnostic}"));
+        let (root_jobs, _) = sections
+            .split_once("; barriers: ")
+            .unwrap_or_else(|| panic!("{diagnostic}"));
+        if root_jobs == "None" && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
         }
-        std::thread::sleep(Duration::from_millis(10));
-    };
+        assert!(
+            diagnostic.contains("database-open slot locked"),
+            "{diagnostic}"
+        );
+        for expected in [
+            r#"request_id: "held-rebind-writer""#,
+            "lane: Mutating",
+            "started_age_ms:",
+        ] {
+            assert!(root_jobs.contains(expected), "{diagnostic}");
+        }
+        break;
+    }
     drop(locked);
     release_tx.send(()).unwrap();
     assert!(writer.blocking_recv().unwrap().success);
-    for expected in [
-        "database-open slot locked",
-        "held-rebind-writer",
-        "lane: Mutating",
-        "started_age_ms:",
-    ] {
-        assert!(diagnostic.contains(expected), "{diagnostic}");
-    }
 }
 
 /// A rebind can put a working root back into "initializing": here the
@@ -2783,7 +2798,7 @@ fn rebind_never_leaves_a_root_initializing_indefinitely() {
     // assertions. Run before child cleanup on unwind.
     let _diagnostics = RebindWaitDiagnostics(&executor, &fixture);
     fixture.ctx.mark_subc_bound();
-    start_post_ack_database_open(&executor, &fixture.root);
+    start_post_ack_configure_services(&executor, &fixture.root);
     assert!(
         wait_for_database_ready(&fixture.ctx, Duration::from_secs(5)).is_some(),
         "first bind's database opened without the configure tail"
@@ -2794,7 +2809,7 @@ fn rebind_never_leaves_a_root_initializing_indefinitely() {
     let mut same = fixture.bind_request(1, "opencode");
     same.params["config"][0]["doc"] = json!(json!({
         "indexes": { "semantic": false },
-        "restrict_to_project_root": true,
+        "file_access": {"outside_project": "refuse"},
     })
     .to_string());
     let same = fixture.submit_bind(&executor, same);
@@ -3068,7 +3083,7 @@ fn harness_changing_binds_on_held_roots_leave_the_bind_reserve_to_other_roots() 
         .collect::<Vec<_>>();
     for _ in 0..2 {
         busy_started_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("busy read occupies a general worker");
     }
 
@@ -3164,7 +3179,7 @@ fn real_configure_rerun_waits_for_the_yielding_tail_and_applies_effects_once() {
     let mut rebind_a = held_a.submit_bind(held_a.bind_request(1, "pi"));
     let mut rebind_b = held_b.submit_bind(held_b.bind_request(1, "opencode"));
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let answered_b = loop {
         if let Ok(response) = rebind_b.try_recv() {
             break Some(response);

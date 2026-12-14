@@ -45,7 +45,8 @@ use aft_store::graph::TermKind;
 
 use super::callgraph::{
     bind_all_checked, dispatch_targets, resolve_files, resolve_files_checked, resolver_index,
-    BindCache, CheckoutFacts, CheckoutInputs, FileResolution, MethodCallInputs, Resolutions,
+    BindCache, CheckoutFacts, CheckoutInputs, FileResolution, MethodCallInputs, OwnedHeapMemo,
+    Resolutions,
 };
 use super::graph_store::StoredSlices;
 use super::refresh_budget::{RefreshBudget, RefreshLimit, Stage};
@@ -144,6 +145,7 @@ struct Readers {
     keys_of: HashMap<String, BTreeSet<String>>,
     /// Files whose stored terms of this kind no longer apply.
     replaced: HashSet<String>,
+    owned_heap: OwnedHeapMemo,
 }
 
 impl Readers {
@@ -153,6 +155,7 @@ impl Readers {
             by_key: HashMap::new(),
             keys_of: HashMap::new(),
             replaced: HashSet::new(),
+            owned_heap: OwnedHeapMemo::default(),
         }
     }
 
@@ -168,6 +171,8 @@ impl Readers {
     }
 
     fn remove(&mut self, file: &str) {
+        // `set` also comes through here, including when a file is first seen.
+        self.owned_heap.invalidate();
         self.replaced.insert(file.to_string());
         let Some(keys) = self.keys_of.remove(file) else {
             return;
@@ -1389,19 +1394,13 @@ impl LiveCheckout {
         sites.retain(|path| inputs.parses.contains_key(path));
         admit(&mut budget, Stage::Sites, &sites)?;
         let paths = sites.iter().collect::<Vec<_>>();
-        for (path, kept, dependencies) in
+        for (path, (encoded, dependencies)) in
             self.calls
-                .resolve_sites_checked(inputs, &self.resolved, &paths, guard)?
+                .resolve_sites_encoded(inputs, &self.resolved, &paths, guard)?
         {
             guard.file()?;
-            let file = self.resolved.get_mut(&path).ok_or_else(|| {
-                ManifestJoinError::Parse(format!("stored resolution of {path} could not be read"))
-            })?;
-            file.sites = kept;
-            file.site_dependencies = dependencies;
-            self.reverse
-                .sites
-                .set(&path, file.site_dependencies.clone());
+            self.resolved.set_encoded_sites(&path, encoded);
+            self.reverse.sites.set(&path, dependencies);
         }
         stats.sites_resolved = paths.len();
         stats.sites_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -1436,12 +1435,23 @@ impl LiveCheckout {
     }
 }
 
-aft_store::heap_bytes_of_fields!(Readers {
-    kind,
-    by_key,
-    keys_of,
-    replaced,
-});
+impl aft_store::heap::HeapBytes for Readers {
+    fn heap_bytes(&self, seen: &mut aft_store::heap::Seen) -> usize {
+        let Self {
+            kind,
+            by_key,
+            keys_of,
+            replaced,
+            owned_heap,
+        } = self;
+        owned_heap.measure(|| {
+            kind.heap_bytes(seen)
+                + by_key.heap_bytes(seen)
+                + keys_of.heap_bytes(seen)
+                + replaced.heap_bytes(seen)
+        })
+    }
+}
 aft_store::heap_bytes_of_fields!(ReverseInputs {
     binding,
     resolution,

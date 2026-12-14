@@ -7,6 +7,7 @@ pub fn config(connection_file: std::path::PathBuf) -> SemanticBackendConfig {
         model: "embedding".into(),
         base_url: None,
         api_key_env: None,
+        api_key: None,
         timeout_ms: 1500,
         query_timeout_ms: 1500,
         query_instruction: "off".into(),

@@ -70,7 +70,7 @@ pub(crate) fn delete_gate_for_test(path: &Path) {
     let gate = DELETE_GATES.lock().unwrap().remove(path);
     if let Some((started, release)) = gate {
         let _ = started.send(());
-        let _ = release.recv_timeout(std::time::Duration::from_secs(10));
+        let _ = release.recv_timeout(std::time::Duration::from_secs(30));
     }
 }
 

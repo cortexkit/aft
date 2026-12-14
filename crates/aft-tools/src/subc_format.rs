@@ -52,10 +52,6 @@ pub struct FormatContext {
     pub callgraph_include_unresolved: bool,
     pub zoom_target_label: Option<String>,
     pub ast_dry_run: bool,
-    pub import_op: Option<String>,
-    pub import_remove_name: Option<String>,
-    pub import_file_arg: Option<String>,
-    pub import_module_arg: Option<String>,
     pub move_file_arg: Option<String>,
     pub move_dest_arg: Option<String>,
     pub safety_op: Option<String>,
@@ -163,10 +159,6 @@ impl Default for FormatContext {
             callgraph_include_unresolved: false,
             zoom_target_label: None,
             ast_dry_run: false,
-            import_op: None,
-            import_remove_name: None,
-            import_file_arg: None,
-            import_module_arg: None,
             move_file_arg: None,
             move_dest_arg: None,
             safety_op: None,
@@ -183,6 +175,28 @@ impl Default for FormatContext {
 }
 
 impl FormatContext {
+    /// Recompute argument-derived fields without losing server-owned reply settings.
+    pub fn with_normalized_arguments(
+        &self,
+        bare_name: &str,
+        arguments: &Value,
+        project_root: &Path,
+    ) -> Self {
+        let mut context = Self::from_tool_call(bare_name, arguments, project_root);
+        context.worker_session = self.worker_session;
+        context.bash_watch_available = self.bash_watch_available;
+        context.host_tool_names = self.host_tool_names.clone();
+        context.bash_code_search_hint = self.bash_code_search_hint.clone();
+        context.runner_notice = self.runner_notice.clone();
+        if bare_name == "move" {
+            context.move_file_arg = move_string_arg_for_call(bare_name, arguments, "path");
+        }
+        if bare_name == "safety" {
+            context.safety_file_arg = safety_string_arg_for_call(bare_name, arguments, "path");
+        }
+        context
+    }
+
     pub fn from_tool_call(bare_name: &str, arguments: &Value, project_root: &Path) -> Self {
         Self {
             agent_specified_range: agent_specified_read_range(arguments),
@@ -193,10 +207,6 @@ impl FormatContext {
             ),
             zoom_target_label: zoom_target_label_for_call(bare_name, arguments),
             ast_dry_run: ast_replace_dry_run_for_call(bare_name, arguments),
-            import_op: import_string_arg_for_call(bare_name, arguments, "op"),
-            import_remove_name: import_string_arg_for_call(bare_name, arguments, "removeName"),
-            import_file_arg: import_string_arg_for_call(bare_name, arguments, "filePath"),
-            import_module_arg: import_string_arg_for_call(bare_name, arguments, "module"),
             move_file_arg: move_string_arg_for_call(bare_name, arguments, "filePath"),
             move_dest_arg: move_string_arg_for_call(bare_name, arguments, "destination"),
             safety_op: safety_string_arg_for_call(bare_name, arguments, "op"),
@@ -216,9 +226,9 @@ fn bash_output_mode_for_call(bare_name: &str, arguments: &Value) -> Option<Strin
     if bare_name != "bash_status" {
         return None;
     }
-    let obj = arguments.as_object()?;
-    obj.get("outputMode")
-        .or_else(|| obj.get("output_mode"))
+    let obj = arguments.get("params").unwrap_or(arguments).as_object()?;
+    obj.get("output_mode")
+        .or_else(|| obj.get("outputMode"))
         .and_then(Value::as_str)
         .map(str::to_string)
 }
@@ -312,17 +322,6 @@ fn ast_replace_dry_run_for_call(bare_name: &str, arguments: &Value) -> bool {
         .as_object()
         .and_then(|obj| obj.get("dryRun").or_else(|| obj.get("dry_run")))
         .is_some_and(coerce_boolean)
-}
-
-fn import_string_arg_for_call(bare_name: &str, arguments: &Value, key: &str) -> Option<String> {
-    if bare_name != "import" {
-        return None;
-    }
-    arguments
-        .as_object()
-        .and_then(|obj| obj.get(key))
-        .and_then(Value::as_str)
-        .map(str::to_string)
 }
 
 fn move_string_arg_for_call(bare_name: &str, arguments: &Value, key: &str) -> Option<String> {
@@ -447,7 +446,6 @@ pub(crate) fn format_response_unbounded(
         "ast_replace" => format_ast_replace(data, ctx.ast_dry_run),
         "delete" => format_delete(data),
         "move" => format_move(data, ctx),
-        "import" => format_import(data, ctx),
         "safety" => format_safety(data, ctx),
         "bash_status" => format_bash_status(
             data,
@@ -471,7 +469,9 @@ pub(crate) fn format_response_unbounded(
             };
         }
     }
-    crate::response_finalize::append_watcher_query_notice(&mut text, response);
+    if bare_name != "inspect" || !has_current_inspect_header(&text) {
+        crate::response_finalize::append_watcher_query_notice(&mut text, response);
+    }
     if bare_name == "callgraph" {
         crate::response_finalize::append_callgraph_pending_notice(&mut text, response);
         text = prepend_callgraph_skipped_denied(text, data);
@@ -543,18 +543,18 @@ fn created_file_syntax_error_line(data: &Value) -> Option<String> {
     Some(crate::edit::created_file_syntax_error_notice(line))
 }
 
-fn import_string_field(response: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
+fn json_string_field(response: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
     response
         .get(key)
         .and_then(Value::as_str)
         .map(str::to_string)
 }
 
-fn import_number_field(response: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
-    response.get(key).and_then(import_number_value)
+fn json_number_field(response: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
+    response.get(key).and_then(json_number_value)
 }
 
-fn import_number_value(value: &Value) -> Option<String> {
+fn json_number_value(value: &Value) -> Option<String> {
     let number = value.as_number()?;
     if let Some(n) = number.as_i64() {
         Some(n.to_string())
@@ -563,18 +563,6 @@ fn import_number_value(value: &Value) -> Option<String> {
     } else {
         number.as_f64().map(|n| n.to_string())
     }
-}
-
-fn import_module_name(response: &serde_json::Map<String, Value>, ctx: &FormatContext) -> String {
-    import_string_field(response, "module")
-        .or_else(|| ctx.import_module_arg.clone())
-        .unwrap_or_else(|| "(module)".to_string())
-}
-
-fn import_file_name(response: &serde_json::Map<String, Value>, ctx: &FormatContext) -> String {
-    import_string_field(response, "file")
-        .or_else(|| ctx.import_file_arg.clone())
-        .unwrap_or_default()
 }
 
 fn format_apply_patch(data: &Value) -> String {
@@ -734,7 +722,7 @@ fn format_move(data: &Value, ctx: &FormatContext) -> String {
         .clone()
         .or_else(|| {
             response
-                .and_then(|record| import_string_field(record, "file"))
+                .and_then(|record| json_string_field(record, "file"))
                 .map(|path| shorten_path(&path))
         })
         .filter(|path| !path.is_empty())
@@ -746,7 +734,7 @@ fn format_move(data: &Value, ctx: &FormatContext) -> String {
         .clone()
         .or_else(|| {
             response
-                .and_then(|record| import_string_field(record, "destination"))
+                .and_then(|record| json_string_field(record, "destination"))
                 .map(|path| shorten_path(&path))
         })
         .filter(|path| !path.is_empty())
@@ -789,133 +777,6 @@ fn extract_move_source_delete_message(warning: &str) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-fn format_import(data: &Value, ctx: &FormatContext) -> String {
-    let Some(response) = data.as_object() else {
-        return "No import result.".to_string();
-    };
-
-    match ctx.import_op.as_deref() {
-        Some("organize") => {
-            let group_text = response
-                .get("groups")
-                .and_then(Value::as_array)
-                .filter(|groups| !groups.is_empty())
-                .map(|groups| {
-                    groups
-                        .iter()
-                        .map(|group| {
-                            let name = group
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or("unknown");
-                            let count = group
-                                .get("count")
-                                .and_then(import_number_value)
-                                .unwrap_or_else(|| "0".to_string());
-                            format!("{name}: {count}")
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" · ")
-                })
-                .unwrap_or_else(|| "No imports found".to_string());
-            let removed_duplicates = import_number_field(response, "removed_duplicates")
-                .unwrap_or_else(|| "0".to_string());
-            [
-                format!("organized {}", import_file_name(response, ctx)),
-                format!("groups {group_text}"),
-                format!("duplicates removed {removed_duplicates}"),
-            ]
-            .join("\n")
-        }
-        Some("add") => {
-            let binding_names = |key| {
-                response
-                    .get(key)
-                    .and_then(Value::as_array)
-                    .map(|names| {
-                        names
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    })
-                    .unwrap_or_default()
-            };
-            let status = if response.contains_key("added_names") {
-                let added = binding_names("added_names");
-                let present = binding_names("already_imported_names");
-                let mut parts = Vec::new();
-                if !added.is_empty() {
-                    parts.push(format!("added {added}"));
-                }
-                if !present.is_empty() {
-                    parts.push(format!("{present} already imported"));
-                }
-                parts.join("; ")
-            } else {
-                let action =
-                    if response.get("already_present").and_then(Value::as_bool) == Some(true) {
-                        "already present"
-                    } else {
-                        "added"
-                    };
-                format!("{action} {}", import_module_name(response, ctx))
-            };
-            [
-                status,
-                format!("file {}", import_file_name(response, ctx)),
-                format!(
-                    "group {}",
-                    import_string_field(response, "group").unwrap_or_else(|| "—".to_string())
-                ),
-            ]
-            .join("\n")
-        }
-        Some("remove") => {
-            let module = import_module_name(response, ctx);
-            let removed = response.get("removed").and_then(Value::as_bool) != Some(false);
-            // Older producers have no remaining-binding metadata. Preserve their
-            // scope summary instead of inventing a zero remaining-name count.
-            if !response.contains_key("remaining_names") && !response.contains_key("only_name") {
-                let status = if removed { "removed" } else { "not present" };
-                let scope = ctx
-                    .import_remove_name
-                    .as_deref()
-                    .filter(|name| !name.is_empty())
-                    .map(|name| format!("name {name}"))
-                    .unwrap_or_else(|| "scope entire import".to_string());
-                return [
-                    format!("{status} {module}"),
-                    format!("file {}", import_file_name(response, ctx)),
-                    scope,
-                ]
-                .join("\n");
-            }
-            let status = if !removed {
-                format!("not present {module}")
-            } else if let Some(name) = ctx
-                .import_remove_name
-                .as_deref()
-                .filter(|name| !name.is_empty())
-            {
-                if response.get("only_name").and_then(Value::as_bool) == Some(true) {
-                    format!("removed the {module} import (its only name)")
-                } else {
-                    let remaining = response
-                        .get("remaining_names")
-                        .and_then(import_number_value)
-                        .unwrap_or_else(|| "0".to_string());
-                    format!("removed {name} from the {module} import ({remaining} names remain)")
-                }
-            } else {
-                format!("removed the {module} import")
-            };
-            [status, format!("file {}", import_file_name(response, ctx))].join("\n")
-        }
-        _ => "No import result.".to_string(),
-    }
-}
-
 fn format_safety(data: &Value, ctx: &FormatContext) -> String {
     let Some(response) = data.as_object() else {
         return "No safety result.".to_string();
@@ -924,9 +785,9 @@ fn format_safety(data: &Value, ctx: &FormatContext) -> String {
     match ctx.safety_op.as_deref() {
         Some("undo") => {
             if response.get("operation").and_then(Value::as_bool) == Some(true) {
-                let op_id = import_string_field(response, "op_id")
+                let op_id = json_string_field(response, "op_id")
                     .unwrap_or_else(|| "(operation)".to_string());
-                let files = import_number_field(response, "restored_count").unwrap_or_else(|| {
+                let files = json_number_field(response, "restored_count").unwrap_or_else(|| {
                     response
                         .get("restored")
                         .and_then(Value::as_array)
@@ -956,22 +817,22 @@ fn format_safety(data: &Value, ctx: &FormatContext) -> String {
                 let file = ctx
                     .safety_file_arg
                     .clone()
-                    .or_else(|| import_string_field(response, "path"))
+                    .or_else(|| json_string_field(response, "path"))
                     .unwrap_or_else(|| "(file)".to_string());
                 let backup =
-                    import_string_field(response, "backup_id").unwrap_or_else(|| "—".to_string());
+                    json_string_field(response, "backup_id").unwrap_or_else(|| "—".to_string());
                 let mut lines = vec![
                     format!("restored {}", shorten_path(&file)),
                     format!("backup {backup}"),
                 ];
-                if let Some(warning) = import_string_field(response, "warning") {
+                if let Some(warning) = json_string_field(response, "warning") {
                     lines.push(format!("warning {warning}"));
                 }
                 lines.join("\n")
             }
         }
         Some("history") => {
-            let file = import_string_field(response, "file")
+            let file = json_string_field(response, "file")
                 .or_else(|| ctx.safety_file_arg.clone())
                 .unwrap_or_else(|| "(file)".to_string());
             let entries = records_field(response, "entries");
@@ -1043,11 +904,11 @@ fn format_safety(data: &Value, ctx: &FormatContext) -> String {
             lines.join("\n")
         }
         Some("checkpoint") => {
-            let name = import_string_field(response, "name")
+            let name = json_string_field(response, "name")
                 .or_else(|| ctx.safety_name_arg.clone())
                 .unwrap_or_else(|| "(checkpoint)".to_string());
             let files =
-                import_number_field(response, "file_count").unwrap_or_else(|| "0".to_string());
+                json_number_field(response, "file_count").unwrap_or_else(|| "0".to_string());
             let file_count = number_field(response, "file_count").unwrap_or(0);
             let requested = number_field(response, "requested_count");
             let paths = string_array(response.get("paths"));
@@ -1108,17 +969,17 @@ fn format_safety(data: &Value, ctx: &FormatContext) -> String {
             if let Some(evicted) = evicted {
                 lines.push(format!("evicted {evicted}"));
             }
-            if let Some(durability) = import_string_field(response, "durability") {
+            if let Some(durability) = json_string_field(response, "durability") {
                 lines.push(durability);
             }
             lines.join("\n")
         }
         Some("restore") => {
-            let name = import_string_field(response, "name")
+            let name = json_string_field(response, "name")
                 .or_else(|| ctx.safety_name_arg.clone())
                 .unwrap_or_else(|| "(checkpoint)".to_string());
             let files =
-                import_number_field(response, "file_count").unwrap_or_else(|| "0".to_string());
+                json_number_field(response, "file_count").unwrap_or_else(|| "0".to_string());
             let file_count = number_field(response, "file_count").unwrap_or(0);
             let paths = string_array(response.get("paths"));
             let unchanged = string_array(response.get("unchanged"));
@@ -1148,14 +1009,14 @@ fn format_safety(data: &Value, ctx: &FormatContext) -> String {
                 ]
             };
             lines.extend(checkpoint_path_lines(&name, &paths, &unchanged));
-            if let Some(durability) = import_string_field(response, "durability") {
+            if let Some(durability) = json_string_field(response, "durability") {
                 lines.push(durability);
             }
             lines.join("\n")
         }
         Some("list") => {
             if let Some(paths) = response.get("paths") {
-                let name = import_string_field(response, "name")
+                let name = json_string_field(response, "name")
                     .or_else(|| ctx.safety_name_arg.clone())
                     .unwrap_or_else(|| "(checkpoint)".to_string());
                 let paths = string_array(Some(paths));
@@ -1187,7 +1048,7 @@ fn format_safety(data: &Value, ctx: &FormatContext) -> String {
                                 .unwrap_or_else(|| format!("checkpoint-{}", index + 1));
                             let file_count = checkpoint
                                 .get("file_count")
-                                .and_then(import_number_value)
+                                .and_then(json_number_value)
                                 .unwrap_or_else(|| "0".to_string());
                             let created = checkpoint
                                 .get("created_at")
@@ -1199,7 +1060,7 @@ fn format_safety(data: &Value, ctx: &FormatContext) -> String {
                         .join("\n"),
                 );
             }
-            if let Some(durability) = import_string_field(response, "durability") {
+            if let Some(durability) = json_string_field(response, "durability") {
                 lines.push(durability);
             }
             lines.join("\n")
@@ -1212,7 +1073,7 @@ fn format_safety(data: &Value, ctx: &FormatContext) -> String {
 /// Reply text for `aft_safety` op `purge`: what was removed, what could not
 /// be, and that none of it can be recovered.
 fn format_safety_purge(response: &serde_json::Map<String, Value>) -> String {
-    let path = import_string_field(response, "path").unwrap_or_else(|| "(path)".to_string());
+    let path = json_string_field(response, "path").unwrap_or_else(|| "(path)".to_string());
     let stacks = number_field(response, "undo_stacks_removed").unwrap_or(0);
     let entries = number_field(response, "undo_entries_removed").unwrap_or(0);
     let complete = response.get("complete").and_then(Value::as_bool) != Some(false);
@@ -1381,7 +1242,9 @@ pub(crate) fn format_bash_task_status_header(
     }
     let mut text = format!("Task {task_id}: {status}");
     if status == "killed" {
-        if let Some(label) = crate::bash_background::registry::scope_end_label(status_reason) {
+        if let Some(label) = crate::bash_background::registry::scope_end_label(status_reason)
+            .or_else(|| crate::bash_background::registry::person_stop_label(status_reason))
+        {
             text.push_str(&format!(" ({label})"));
         }
     }
@@ -1402,12 +1265,15 @@ fn format_bash_status(
         .get("status")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    let status_reason = data.get("status_reason").and_then(Value::as_str);
+    let person = crate::bash_background::registry::person_stop_label(status_reason);
     let mut text = format_bash_task_status_header(
         task_id,
         status,
         data.get("exit_code").and_then(Value::as_i64),
-        data.get("status_reason").and_then(Value::as_str),
+        status_reason,
     );
+    let person_note = person.filter(|_| status == "fate_unknown");
     let mut paged = false;
     for (stream, cursor) in [("output", "outputOffset"), ("stderr", "stderrOffset")] {
         if let Some(page) = data
@@ -1423,6 +1289,9 @@ fn format_bash_status(
         }
     }
     if paged {
+        if let Some(label) = person_note {
+            text.push_str(&format!("\n[{label}]"));
+        }
         return text;
     }
     if let Some(duration_ms) = data.get("duration_ms").and_then(Value::as_u64).filter(|_| {
@@ -1446,10 +1315,10 @@ fn format_bash_status(
     if let Some(note) = data.get("remote_phase_note").and_then(Value::as_str) {
         text.push_str(&format!(" · {note}"));
     }
-    let status_reason = data
-        .get("status_reason")
-        .and_then(Value::as_str)
-        .filter(|reason| !reason.is_empty());
+    if let Some(label) = person_note {
+        text.push_str(&format!("\n[{label}]"));
+    }
+    let status_reason = status_reason.filter(|reason| !reason.is_empty() && person.is_none());
     if data.get("output_incomplete").and_then(Value::as_bool) == Some(true)
         || (status == "failed" && status_reason.is_some())
     {
@@ -3374,6 +3243,9 @@ fn format_inspect(response: &Response) -> String {
         return text;
     }
     let body = if let Some(text) = response.data.get("text").and_then(Value::as_str) {
+        if has_current_inspect_header(text) {
+            return text.to_string();
+        }
         if response.data["inspect_terminal"] == "partial" {
             text.to_string()
         } else {
@@ -3392,6 +3264,10 @@ fn format_inspect(response: &Response) -> String {
         Some(_) => body,
         None => body,
     }
+}
+
+fn has_current_inspect_header(text: &str) -> bool {
+    text == "FRESH" || text.starts_with("FRESH\n") || text.starts_with("PARTIAL: ")
 }
 
 #[cfg(test)]
@@ -3716,9 +3592,21 @@ pub fn format_callgraph(op: &str, response_data: &Value, include_unresolved: boo
             .and_then(Value::as_object)
             .and_then(|notice| string_field(notice, "message"))
     };
+    let coverage = record
+        .get("gaps")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .filter(|gap| {
+            string_field(gap, "code")
+                == Some(crate::commands::callgraph_store_adapter::coverage::CODE)
+        })
+        .filter_map(|gap| string_field(gap, "message"));
     let mut lines: Vec<&str> = ["borrowed_callgraph", "borrowed_coverage"]
         .into_iter()
         .filter_map(notice)
+        .chain(coverage)
         .collect();
     if lines.is_empty() {
         return body;
@@ -4984,10 +4872,30 @@ fn format_status(data: &Value) -> String {
     if let Some(features) = data.get("features").and_then(Value::as_object) {
         let flags = features
             .iter()
-            .map(|(name, value)| match value {
-                Value::Bool(true) => format!("{name} on"),
-                Value::Bool(false) => format!("{name} off"),
-                other => format!("{name} {}", value_as_display(other)),
+            .map(|(name, value)| match (name.as_str(), value) {
+                ("format_on_edit", Value::Bool(on)) => {
+                    format!("formatting after edits: {}", if *on { "on" } else { "off" })
+                }
+                ("validate_on_edit", Value::String(mode)) => format!(
+                    "validation after edits: {}",
+                    if mode == "syntax" {
+                        "syntax only"
+                    } else {
+                        mode
+                    }
+                ),
+                ("restrict_to_project_root", Value::Bool(on)) => {
+                    format!(
+                        "file access limited to the project: {}",
+                        if *on { "yes" } else { "no" }
+                    )
+                }
+                ("backup", Value::Bool(on)) => {
+                    format!("undo backups: {}", if *on { "on" } else { "off" })
+                }
+                (_, Value::Bool(true)) => format!("{name} on"),
+                (_, Value::Bool(false)) => format!("{name} off"),
+                (_, other) => format!("{name} {}", value_as_display(other)),
             })
             .collect::<Vec<_>>()
             .join(", ");
@@ -5936,6 +5844,21 @@ mod bash_companion_format_tests {
     }
 
     #[test]
+    fn running_bash_status_includes_the_remote_timing_split() {
+        let text = status_text(
+            json!({
+                "task_id": "bash-1",
+                "status": "running",
+                "mode": "pipes",
+                "remote_job_id": "0192a64a-1234-7000-8000-000000000001",
+                "remote_phase_note": "queued 58m 45s, then running 1m 17s; the runner stops it 4200 s after it started",
+            }),
+            None,
+        );
+        assert_eq!(text.lines().next(), Some("Task bash-1: running · remote job 0192a64a-1234-7000-8000-000000000001 · queued 58m 45s, then running 1m 17s; the runner stops it 4200 s after it started"));
+    }
+
+    #[test]
     fn running_bash_status_without_an_assigned_remote_job_keeps_its_header() {
         let text = status_text(
             json!({
@@ -6057,6 +5980,31 @@ mod bash_companion_format_tests {
                 Some("raw"),
             ),
             "Task bash-1: completed\nr"
+        );
+    }
+
+    #[test]
+    fn bash_status_names_a_person_stop_without_hiding_unknown_fate() {
+        let mut data = json!({
+            "task_id": "bash-3f2a9c1d0e4b7a65", "status": "killed",
+            "status_reason": "stopped_by_person", "exit_code": 137, "duration_ms": 12000
+        });
+        assert_eq!(
+            format_bash_status(&data, None, false, false),
+            "Task bash-3f2a9c1d0e4b7a65: killed (stopped by the person) (exit 137) 12s"
+        );
+        data["status"] = json!("fate_unknown");
+        data["exit_code"] = Value::Null;
+        assert_eq!(
+            format_bash_status(&data, None, false, false),
+            "Task bash-3f2a9c1d0e4b7a65: fate_unknown 12s\n[stopped by the person]"
+        );
+        assert_eq!(format_bash_kill(&data),
+            "Task bash-3f2a9c1d0e4b7a65: fate_unknown\nTermination not confirmed. Check bash_status before starting a replacement.");
+        data["output_preview"] = json!("AFT could not confirm the kill: the command's processes could no longer be identified, so no signal was sent.");
+        assert_eq!(
+            format_bash_status(&data, None, false, false),
+            "Task bash-3f2a9c1d0e4b7a65: fate_unknown 12s\n[stopped by the person]\nAFT could not confirm the kill: the command's processes could no longer be identified, so no signal was sent."
         );
     }
 
@@ -6196,47 +6144,6 @@ mod inspect_header_tests {
         assert_eq!(
             format_inspect(&response),
             "PARTIAL — dead code still building; retry aft_inspect.\nbody"
-        );
-    }
-}
-
-#[cfg(test)]
-mod import_format_tests {
-    use super::{format_import, FormatContext};
-    use serde_json::json;
-
-    #[test]
-    fn remove_reply_names_the_removed_specifier_and_import_scope() {
-        let context = FormatContext {
-            import_op: Some("remove".to_string()),
-            import_remove_name: Some("linkSync".to_string()),
-            ..FormatContext::default()
-        };
-        assert_eq!(
-            format_import(
-                &json!({
-                    "removed": true,
-                    "module": "node:fs",
-                    "file": "source.ts",
-                    "remaining_names": 8,
-                    "only_name": false
-                }),
-                &context
-            ),
-            "removed linkSync from the node:fs import (8 names remain)\nfile source.ts"
-        );
-        assert_eq!(
-            format_import(
-                &json!({
-                    "removed": true,
-                    "module": "node:fs",
-                    "file": "source.ts",
-                    "remaining_names": 0,
-                    "only_name": true
-                }),
-                &context
-            ),
-            "removed the node:fs import (its only name)\nfile source.ts"
         );
     }
 }

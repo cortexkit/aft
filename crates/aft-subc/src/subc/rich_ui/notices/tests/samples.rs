@@ -113,7 +113,7 @@ fn notice_records_match_occipital_phone_reader_sample_contract() {
             published["template_revision"]
         );
         let terminal_capable = matches!(name, "finished" | "watch");
-        assert_eq!(view.template_revision, if terminal_capable { 4 } else { 3 });
+        assert_eq!(view.template_revision, if terminal_capable { 5 } else { 4 });
         assert_eq!(view.notice.data_schema, published["data_schema"]);
         for (slot, document, old_digest, digest) in [
             (
@@ -143,7 +143,8 @@ fn notice_records_match_occipital_phone_reader_sample_contract() {
             };
             let mut prior = published["template"][slot].clone();
             assert_eq!(hash(&prior), old_digest);
-            prior["catalog"]["digest"] = document["catalog"]["digest"].clone();
+            prior["catalog"]["digest"] =
+                serde_json::json!(crate::subc::tool_views::current::FILE_CONTENT_CATALOG_DIGEST);
             if terminal_capable {
                 assert_eq!(hash(&prior), digest);
                 prior["source"] = document["source"].clone();
@@ -160,7 +161,8 @@ fn notice_records_match_occipital_phone_reader_sample_contract() {
                 }
                 _ => digest,
             };
-            assert_eq!(hash(document), digest);
+            assert_eq!(hash(&prior), digest);
+            prior["catalog"]["digest"] = document["catalog"]["digest"].clone();
             assert_eq!(&prior, document);
         }
     }

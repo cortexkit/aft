@@ -41,6 +41,7 @@ import { type ToolContext, tool } from "@opencode-ai/plugin";
 
 import { forwardPendingBashWaitDetach } from "../bash-wait-detach.js";
 import { ingestBgCompletions } from "../bg-notifications.js";
+import type { HostPermissionRule } from "../permissions/bash-policy.js";
 import { getSessionDirectory, getSessionDirectoryCached } from "../shared/session-directory.js";
 import { resolveIsSubagent } from "../shared/subagent-detect.js";
 import { markBridgeEnd, markBridgeStart } from "../tool-perf.js";
@@ -102,6 +103,8 @@ export {
 export interface ToolRuntime {
   /** Set by the OpenCode 2 adapter; shared OC1 definitions keep their existing policy. */
   hostVersion?: 2;
+  /** Read the configured OpenCode 2 rules without starting a permission prompt. */
+  hostPermissionRules?: () => Promise<HostPermissionRule[] | undefined>;
   /** Worktree root (preferred); falls back to `directory` when absent. */
   worktree?: string;
   /** Agent's working directory for this tool call. */

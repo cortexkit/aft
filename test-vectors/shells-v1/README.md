@@ -1,6 +1,6 @@
 # shells/v1 serializer samples
 
-Corpus point release: `shells-v1-samples-2`.
+Includes the `shells-v1-samples-2` corpus and the `shells.stop` samples.
 
 These sample sets use the Rust payload serializers in
 `crates/aft-subc/src/subc/shells/wire.rs`. `SHA256SUMS` hashes the exact JSON bytes,
@@ -11,7 +11,7 @@ fields are corpus notation, not an additional wire envelope.
   before acceptance, a masked command, a 2 KiB truncated command, and an
   unattributed session.
 - `watch.json`: split initial resync, new row, queued-to-running change, end,
-  removal after the 30-minute retention window, status change, and lagged
+  removal after the retention window, status change, and lagged
   resync. `part` starts at zero. Only the final resync part carries a cursor;
   the cursor is opaque to the client.
 - `output.json`: four subscriptions (ANSI kept, ANSI stripped, a pseudo-terminal
@@ -24,6 +24,10 @@ fields are corpus notation, not an additional wire envelope.
 - `errors.json`: the Error payload for an agent-scoped route, an empty list
   for an unknown agent, and the remaining defined Error payloads. An unknown
   agent is not an error.
+- `stop.json`: one-shot `shells.stop` replies for a confirmed stop, an already
+  finished task, a pending remote stop, an unconfirmed stop, and a missing
+  task. Only the trusted desktop can stop a task. On a person's stop, the
+  ended row includes `stopped_by: "person"` without replacing `end_reason`.
 - `running-watch.json`: a live foreground row in the initial resync, then an
   upsert for the same row with increased `output_bytes.stdout` and a later
   `last_output_at_ms`. Match the row to the opened call by `session` and `call_id`.
@@ -41,7 +45,7 @@ withheld tail of the first line and continues into the second line.
 
 The two running samples were recorded from the live handlers. The task ID,
 working directory, timestamps and opaque watch cursors use stable sample
-values. `list.json`, `watch.json`, `output.json` and `errors.json` are byte-for-byte
+values. `list.json`, `watch.json` and `output.json` are byte-for-byte
 unchanged from the first corpus release (Git tag `shells-v1-samples-1`).
 
 On the management route, one-shot replies use the same correlated Response

@@ -1,0 +1,106 @@
+//! File reads for a dead-code view, preferring refreshed data to the publication.
+
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use aft_store::content::{CallSymbols, ContentRecord};
+
+use super::{FileResolution, ParseBlob, PathKind, ViewGraphFiles};
+use crate::callgraph_store::join::BlobRef;
+use crate::data_layer::dead_code_graph::CallGraphFiles;
+
+impl ViewGraphFiles<'_> {
+    /// A refreshed file without its own parse uses the publication's.
+    fn refreshed_parse(&self, path: &str) -> Option<&Arc<ParseBlob>> {
+        self.refreshed?.replaced.get(path)?.parse.as_ref()
+    }
+}
+
+impl CallGraphFiles for ViewGraphFiles<'_> {
+    fn is_regular_file(&self, path: &str) -> bool {
+        self.state
+            .get(path.as_bytes())
+            .is_some_and(|record| record.kind != PathKind::Symlink)
+    }
+
+    fn has_file(&self, path: &str) -> bool {
+        match self.refreshed {
+            Some(refreshed) if refreshed.removed.contains(path) => false,
+            Some(refreshed) if refreshed.replaced.contains_key(path) => true,
+            _ => self.published.has_parsed_file(path),
+        }
+    }
+
+    fn paths(&self) -> Vec<String> {
+        let mut paths = self
+            .published
+            .parsed_files()
+            .map(|(path, _)| path.clone())
+            .collect::<BTreeSet<_>>();
+        if let Some(refreshed) = self.refreshed {
+            for path in &refreshed.removed {
+                paths.remove(path);
+            }
+            paths.extend(refreshed.replaced.keys().cloned());
+        }
+        paths.into_iter().collect()
+    }
+
+    fn parse(&self, path: &str) -> Result<Arc<ParseBlob>, String> {
+        if let Some(parse) = self.refreshed_parse(path) {
+            return Ok(Arc::clone(parse));
+        }
+        self.published
+            .parse_of(path)
+            .map(|(_, parse)| parse)
+            .ok_or_else(|| format!("no stored parse for {path}"))
+    }
+
+    fn call_symbols(&self, path: &str) -> Result<CallSymbols, String> {
+        if let Some(parse) = self.refreshed_parse(path) {
+            return Ok(CallSymbols {
+                language: parse.language.clone(),
+                symbols: parse
+                    .symbols
+                    .iter()
+                    .map(crate::data_layer::content::symbol)
+                    .collect(),
+                entry_point_symbols: parse.entry_point_symbols.clone(),
+            });
+        }
+        self.published.call_symbols_of(path)
+    }
+
+    fn call_references(&self, path: &str) -> Result<Cow<'_, [BlobRef]>, String> {
+        if let Some(parse) = self.refreshed_parse(path) {
+            return Ok(Cow::Borrowed(&parse.refs));
+        }
+        self.published.call_references_of(path).map(Cow::Owned)
+    }
+
+    fn resolution(&self, path: &str) -> Result<Arc<FileResolution>, String> {
+        if let Some(file) = self
+            .refreshed
+            .and_then(|refreshed| refreshed.replaced.get(path))
+        {
+            return Ok(Arc::new(file.resolution.decode(path)));
+        }
+        self.published
+            .resolution_of(path)
+            .map(Arc::new)
+            .ok_or_else(|| format!("no stored resolution for {path}"))
+    }
+
+    fn dead_code_facts(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        if let Some(encoded) = self
+            .refreshed
+            .and_then(|refreshed| refreshed.records.get(path))
+        {
+            return ContentRecord::dead_code_facts_of(&encoded.surface, &encoded.body)
+                .map(|facts| facts.map(<[u8]>::to_vec))
+                .map_err(|error| format!("{path}: changed content record: {error:?}"));
+        }
+        self.published.dead_code_facts_of(path)
+    }
+}

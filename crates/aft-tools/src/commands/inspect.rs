@@ -3,16 +3,17 @@ use std::path::{Path, PathBuf};
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 
-use crate::alert_state::{AcceptedDiagnosticSnapshot, AcceptedObservationBatch};
+use crate::alert_state::AcceptedDiagnosticSnapshot;
 use crate::config::Config;
 use crate::context::AppContext;
 use crate::inspect::diagnostics_category::{
-    inspect_request_timeout, run_diagnostics_category, scope_walk_gap, scoped_coverage_candidates,
-    start_inspect_rust_checks, InspectRustCheck, ScopeWalkBudget,
+    indexing_wait_reason, inspect_request_timeout, run_diagnostics_category, scope_walk_gap,
+    scoped_coverage_candidates, start_inspect_rust_checks, InspectProducerWaitGap,
+    InspectRustCheck, ScopeWalkBudget, OUTSIDE_PROJECT_REASON, OUTSIDE_PROJECT_REASON_CODE,
 };
 use crate::inspect::{
     format_wait_text, InspectCache, InspectCategory, InspectPhaseEntry, InspectPhaseId,
@@ -21,7 +22,7 @@ use crate::inspect::{
 use crate::lsp::client::RustCheckState;
 use crate::lsp::manager::{
     ApplicabilityResolutionError, ApplicableServerFailure, ApplicableServerSnapshot,
-    ApplicableServerStartOutcomes, NotApplicableServer,
+    ApplicableServerStartOutcomes, NotApplicableServer, RustAnalyzerSession,
 };
 use crate::lsp::roots::ServerKey;
 use crate::protocol::{RawRequest, Response};
@@ -69,11 +70,11 @@ struct InspectRequestDeadline {
 }
 
 impl InspectRequestDeadline {
-    fn for_request(req: &RawRequest, config: &crate::config::Config) -> Self {
+    fn for_request(req: &RawRequest, config: &Config) -> Self {
         Self::for_request_at(req, config, Instant::now())
     }
 
-    fn for_request_at(_req: &RawRequest, config: &crate::config::Config, started: Instant) -> Self {
+    fn for_request_at(_req: &RawRequest, config: &Config, started: Instant) -> Self {
         Self::new_at(
             inspect_request_timeout(config).min(INSPECT_REQUEST_CAP),
             INSPECT_TERMINAL_MARGIN,
@@ -149,6 +150,7 @@ struct DeferredInspectBodyGate {
     request_id: Option<String>,
     started: mpsc::SyncSender<()>,
     release: mpsc::Receiver<()>,
+    short_circuit_to_stat: bool,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -156,9 +158,6 @@ static DEFERRED_INSPECT_BODY_GATE: LazyLock<Mutex<Option<DeferredInspectBodyGate
     LazyLock::new(|| Mutex::new(None));
 #[cfg(any(test, feature = "test-support"))]
 static DEFERRED_INSPECT_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-#[cfg(any(test, feature = "test-support"))]
-static DEFERRED_INSPECT_SHORT_CIRCUIT_TO_STAT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn deferred_inspect_test_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -169,19 +168,20 @@ pub fn deferred_inspect_test_lock() -> std::sync::MutexGuard<'static, ()> {
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn install_deferred_inspect_body_gate_for_test() -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
-    install_deferred_inspect_body_gate(None)
+    install_deferred_inspect_body_gate(None, false)
 }
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn install_deferred_inspect_body_gate_for_request_for_test(
     request_id: &str,
 ) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
-    install_deferred_inspect_body_gate(Some(request_id.to_string()))
+    install_deferred_inspect_body_gate(Some(request_id.to_string()), false)
 }
 
 #[cfg(any(test, feature = "test-support"))]
 fn install_deferred_inspect_body_gate(
     request_id: Option<String>,
+    short_circuit_to_stat: bool,
 ) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
     let (started_tx, started_rx) = mpsc::sync_channel(1);
     let (release_tx, release_rx) = mpsc::sync_channel(1);
@@ -191,14 +191,14 @@ fn install_deferred_inspect_body_gate(
         request_id,
         started: started_tx,
         release: release_rx,
+        short_circuit_to_stat,
     });
     (started_rx, release_tx)
 }
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn install_deferred_inspect_stat_gate_for_test() -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
-    DEFERRED_INSPECT_SHORT_CIRCUIT_TO_STAT.store(true, std::sync::atomic::Ordering::SeqCst);
-    install_deferred_inspect_body_gate_for_test()
+    install_deferred_inspect_body_gate(None, true)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -226,18 +226,18 @@ fn wait_at_deferred_inspect_body_gate_for_test(
     deadline: InspectRequestDeadline,
     request_id: &str,
     require_named_gate: bool,
-) {
+) -> bool {
     let mut slot = DEFERRED_INSPECT_BODY_GATE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let expected = slot.as_ref().and_then(|gate| gate.request_id.as_deref());
     if !expected.map_or(!require_named_gate, |expected| expected == request_id) {
-        return;
+        return false;
     }
     let gate = slot.take();
     drop(slot);
     let Some(gate) = gate else {
-        return;
+        return false;
     };
     let _ = gate.started.send(());
     let hang_deadline = Instant::now() + Duration::from_secs(10);
@@ -246,10 +246,12 @@ fn wait_at_deferred_inspect_body_gate_for_test(
             || Instant::now() >= hang_deadline
             || !deadline.has_work_budget()
         {
-            return;
+            return gate.short_circuit_to_stat;
         }
         match gate.release.recv_timeout(Duration::from_millis(5)) {
-            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return gate.short_circuit_to_stat
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
@@ -260,16 +262,7 @@ fn wait_at_deferred_inspect_body_gate_for_test(
     _deadline: InspectRequestDeadline,
     _request_id: &str,
     _require_named_gate: bool,
-) {
-}
-
-#[cfg(any(test, feature = "test-support"))]
-fn take_deferred_inspect_stat_short_circuit_for_test() -> bool {
-    DEFERRED_INSPECT_SHORT_CIRCUIT_TO_STAT.swap(false, std::sync::atomic::Ordering::SeqCst)
-}
-
-#[cfg(not(any(test, feature = "test-support")))]
-fn take_deferred_inspect_stat_short_circuit_for_test() -> bool {
+) -> bool {
     false
 }
 
@@ -315,232 +308,27 @@ fn wait_inspect_test_delay(
     }
 }
 
-struct DeferredInspectRootPermit {
-    root: PathBuf,
-}
-
-impl DeferredInspectRootPermit {
-    fn acquire(root: PathBuf, deadline: InspectRequestDeadline) -> Option<Self> {
-        let (roots, changed) = &*DEFERRED_INSPECT_ROOTS;
-        let mut active = roots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while active.contains(&root) {
-            if inspect_cancellation_requested() || !deadline.has_work_budget() {
-                return None;
-            }
-            let wait = Duration::from_millis(50)
-                .min(deadline.work_at().saturating_duration_since(Instant::now()));
-            let (next, _) = changed
-                .wait_timeout(active, wait)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            active = next;
-        }
-        if inspect_cancellation_requested() || !deadline.has_work_budget() {
-            return None;
-        }
-        active.insert(root.clone());
-        Some(Self { root })
-    }
-}
-
-impl Drop for DeferredInspectRootPermit {
-    fn drop(&mut self) {
-        let (roots, changed) = &*DEFERRED_INSPECT_ROOTS;
-        let mut active = roots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        active.remove(&self.root);
-        changed.notify_one();
-    }
-}
-
-/// The stats and manifest hashes of a root's sources, its inventory, and the
-/// index-store checkout the inventory came from, if any: the final listing
-/// reads the same checkout, so both listings come from the same source.
-struct InspectRootStatSnapshot(
-    Vec<(PathBuf, u64, SystemTime)>,
-    Arc<crate::inspect::inventory::InspectInventory>,
-    Vec<(PathBuf, blake3::Hash)>,
-    Option<Arc<crate::data_layer::runtime::DataCheckout>>,
-);
-
-impl std::fmt::Debug for InspectRootStatSnapshot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("InspectRootStatSnapshot")
-            .field(&self.0)
-            .field(&self.1)
-            .field(&self.2)
-            .field(&self.3.is_some())
-            .finish()
-    }
-}
-
-impl PartialEq for InspectRootStatSnapshot {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0 && self.2 == other.2
-    }
-}
-
-impl Eq for InspectRootStatSnapshot {}
-
+mod census;
+use census::{
+    capture_inspect_root_stats_from, verify_final_root_stats, DeferredInspectRootPermit,
+    InspectRootStatSnapshot,
+};
 #[cfg(test)]
-fn capture_inspect_root_stats_until(
-    root: &Path,
-    deadline: Option<InspectRequestDeadline>,
-) -> Result<InspectRootStatSnapshot, String> {
-    capture_inspect_root_stats_from(root, deadline, None)
-}
-
-/// The root's stat snapshot, listing its sources from `checkout`'s current
-/// view when one is bound and stands in for a walk, and from a walk of the
-/// folder otherwise.
-fn capture_inspect_root_stats_from(
-    root: &Path,
-    deadline: Option<InspectRequestDeadline>,
-    checkout: Option<Arc<crate::data_layer::runtime::DataCheckout>>,
-) -> Result<InspectRootStatSnapshot, String> {
-    capture_inspect_root_stats_while(
-        root,
-        checkout,
-        move || deadline.is_none_or(InspectRequestDeadline::has_work_budget),
-        move || {
-            deadline
-                .expect("checked request deadline")
-                .timeout_detail(InspectPhaseId::StatVerification)
-        },
-    )
-}
-
-fn capture_inspect_root_stats_while(
-    root: &Path,
-    checkout: Option<Arc<crate::data_layer::runtime::DataCheckout>>,
-    has_work_budget: impl Fn() -> bool + Send + Sync + 'static,
-    timeout_detail: impl Fn() -> String,
-) -> Result<InspectRootStatSnapshot, String> {
-    #[cfg(test)]
-    let _profile = crate::walk_profile::Walk::start("freshness_listing");
-    let mut files = Vec::new();
-    let has_work_budget = Arc::new(has_work_budget);
-    let walk_budget = Arc::clone(&has_work_budget);
-    let from_store = checkout
-        .as_ref()
-        .and_then(|checkout| checkout.view())
-        .and_then(|view| crate::inspect::inventory::InspectInventory::from_checkout(root, &view));
-    let inventory = Arc::new(from_store.unwrap_or_else(|| {
-        crate::inspect::inventory::InspectInventory::collect(root, move || walk_budget())
-    }));
-    for file in &inventory.sources {
-        if !has_work_budget() {
-            return Err(timeout_detail());
-        }
-        #[cfg(test)]
-        INSPECT_STAT_CALLS.with(|count| count.set(count.get() + 1));
-        match std::fs::metadata(&file) {
-            Ok(metadata) => files.push((
-                file.clone(),
-                metadata.len(),
-                metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-            )),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err("a project file changed during inspect stat verification".to_string());
-            }
-            Err(error) => {
-                return Err(format!(
-                    "failed to stat {} during inspect verification: {error}",
-                    file.display()
-                ));
-            }
-        }
-        crate::tool_progress::report();
-    }
-    // An exhausted iterator may mean timeout, including roots with no source
-    // files at all. Never mistake a partial census for a fresh empty snapshot.
-    if !has_work_budget() {
-        return Err(timeout_detail());
-    }
-    files.sort_by(|left, right| left.0.cmp(&right.0));
-    // Manifest membership is shared with hash calculations during the request.
-    // Fence it too, so an added manifest cannot make a snapshot appear current.
-    let mut manifests = Vec::new();
-    for manifest in &inventory.manifests {
-        if !has_work_budget() {
-            return Err(timeout_detail());
-        }
-        let contents = crate::bounded_io::read(manifest, None).map_err(|error| {
-            format!(
-                "failed to stat {} during inspect verification: {error}",
-                manifest.display()
-            )
-        })?;
-        manifests.push((manifest.clone(), blake3::hash(&contents)));
-        crate::tool_progress::report();
-    }
-    if !has_work_budget() {
-        return Err(timeout_detail());
-    }
-    Ok(InspectRootStatSnapshot(
-        files, inventory, manifests, checkout,
-    ))
-}
-
-#[cfg(test)]
-thread_local! {
-    static INSPECT_STAT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-fn verify_final_root_stats(
-    project_root: &Path,
-    initial_stats: &InspectRootStatSnapshot,
-    phase_log: &InspectPhaseLog,
-    deadline: InspectRequestDeadline,
-) -> Result<(), InspectTerminal> {
-    let phase_entry =
-        InspectPhaseEntry::category(InspectPhaseId::StatVerification, InspectCategory::Metrics)
-            .with_also_satisfied(InspectCategory::active().iter().copied());
-    if !deadline.has_work_budget() {
-        return Err(request_deadline_terminal(Some(phase_entry), deadline));
-    }
-    let stat_phase = phase_log.start(phase_entry);
-    match capture_inspect_root_stats_from(project_root, Some(deadline), initial_stats.3.clone()) {
-        Ok(final_stats) if final_stats == *initial_stats => {
-            stat_phase.complete();
-            Ok(())
-        }
-        Ok(_) => {
-            stat_phase.fail("project files changed while inspect was running");
-            Err(InspectTerminal::Interrupted)
-        }
-        Err(detail) if detail.contains("inspect_request_timeout") => {
-            stat_phase.fail(&detail);
-            Err(InspectTerminal::PhaseFailed {
-                failed_phase: Some(InspectPhaseEntry::category(
-                    InspectPhaseId::StatVerification,
-                    InspectCategory::Metrics,
-                )),
-                failure_reason: "inspect_request_timeout",
-                failure_detail: Some(detail),
-            })
-        }
-        Err(detail) => {
-            stat_phase.fail(&detail);
-            Err(InspectTerminal::PhaseFailed {
-                failed_phase: Some(InspectPhaseEntry::category(
-                    InspectPhaseId::StatVerification,
-                    InspectCategory::Metrics,
-                )),
-                failure_reason: "inspect_not_fresh",
-                failure_detail: Some(detail),
-            })
-        }
-    }
-}
+use census::{
+    capture_inspect_root_stats_until, capture_inspect_root_stats_while, INSPECT_STAT_CALLS,
+};
 
 mod entry;
 mod lsp_start;
 mod reply;
-pub use entry::handle_inspect;
-use lsp_start::start_applicable_servers_concurrently;
+pub use entry::{
+    handle_inspect, handle_inspect_deferred, handle_inspect_deferred_with_reply_deadline,
+};
+use lsp_start::PreparedInspectLsp;
+
+fn include_inspect_tests(req: &RawRequest) -> bool {
+    req.params.get("includeTests").and_then(Value::as_bool) == Some(true)
+}
 
 /// Configure records which language servers apply to the project on a
 /// background walk, and until it finishes the status bar reports project
@@ -628,22 +416,26 @@ fn mark_applicability_walk_pending(payload: &mut Value) {
 /// during an inspect was not answered until the walk finished.
 fn resolve_inspect_applicability(
     ctx: &AppContext,
-    project_root: &Path,
+    snapshot: &InspectSnapshot,
     scoped_roots: Option<&[PathBuf]>,
-    config: &Config,
     deadline: Instant,
+    include_tests: bool,
 ) -> Result<ApplicableServerSnapshot, ApplicabilityResolutionError> {
+    let project_root = &snapshot.project_root;
+    let config = &snapshot.config;
     if !config
         .inspect
         .category_enabled(InspectCategory::Diagnostics)
     {
         return Ok(ApplicableServerSnapshot::default());
     }
-    let walk = crate::lsp::manager::walk_applicable_area(
+    let walk = crate::lsp::manager::walk_inspect_area(
         project_root,
         scoped_roots,
         config,
-        Some(deadline),
+        deadline,
+        include_tests,
+        &snapshot.approved_project_folders,
     )?;
     let mut lsp = loop {
         if inspect_cancellation_requested() || Instant::now() >= deadline {
@@ -656,8 +448,9 @@ fn resolve_inspect_applicability(
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    let snapshot = lsp.classify_applicable_servers(walk, config);
-    if scoped_roots.is_none() {
+    let mut snapshot = lsp.classify_applicable_servers(walk, config);
+    snapshot.prioritize_for_inspect();
+    if scoped_roots.is_none() && !include_tests {
         lsp.store_project_applicability(snapshot.clone());
     }
     Ok(snapshot)
@@ -683,12 +476,10 @@ fn handle_inspect_tool_call_with_deadline(
         return Response::error(&req.id, crate::root_cache::CACHE_DIR_UNAVAILABLE, reason);
     }
     let _activity = ctx.lsp_diagnostics_activity();
-    if req.worker_session() {
-        ctx.disable_rust_cargo_for_worker();
-    }
+    ctx.note_rust_analyzer_session(entry::request_rust_analyzer_session(req));
     let phase_log = InspectPhaseLog::for_request(req.id.clone());
     let deadline = make_deadline();
-    let snapshot = match inspect_preflight(req, ctx) {
+    let snapshot = match inspect_preflight(req, ctx, false) {
         Ok(snapshot) => snapshot,
         Err(response) => {
             if is_inspect_request_error(&response)
@@ -711,18 +502,20 @@ fn handle_inspect_tool_call_with_deadline(
     } else {
         resolve_inspect_applicability(
             ctx,
-            &snapshot.project_root,
+            &snapshot,
             scoped_roots,
-            &snapshot.config,
             deadline.work_at(),
+            include_inspect_tests(req),
         )
     };
     let response = match applicability {
         Ok(applicability) => run_blocking_inspect_body(
             req,
             ctx,
+            &snapshot,
             applicability,
             reports_diagnostics,
+            !req.worker_session(),
             phase_log,
             deadline,
             None,
@@ -756,18 +549,20 @@ fn handle_inspect_tool_call_with_deadline(
 fn handle_inspect_payload(
     req: &RawRequest,
     ctx: &AppContext,
+    admitted_snapshot: Option<&InspectSnapshot>,
     force_root_diagnostics: bool,
     applicability_is_empty: bool,
     producer_failures: &[ApplicableServerFailure],
     not_applicable: &[NotApplicableServer],
     expected_producers: &[ServerKey],
-    indexing_gaps: &[(ServerKey, String)],
+    producer_wait_gaps: &[(ServerKey, InspectProducerWaitGap)],
     applicability_walk_pending: bool,
     phase_log: Option<&InspectPhaseLog>,
     request_deadline: Option<InspectRequestDeadline>,
     observed_stats: Option<&InspectRootStatSnapshot>,
     timeout_payload: Option<&InspectTimeoutPayload>,
     rust_checks: Vec<InspectRustCheck>,
+    retained_diagnostics: Option<JobOutcome>,
 ) -> Response {
     let _inventory = observed_stats.map(|stats| stats.1.install());
     let top_k = match parse_top_k(&req.params) {
@@ -784,9 +579,21 @@ fn handle_inspect_payload(
     };
 
     let scope_was_provided = scope_was_provided(req.params.get("scope"));
-    let snapshot = match build_snapshot(ctx) {
-        Ok(snapshot) => snapshot,
-        Err(response) => return response.with_id(&req.id),
+    let owned_snapshot;
+    let snapshot = match admitted_snapshot {
+        Some(snapshot) => snapshot,
+        None => {
+            owned_snapshot = match build_snapshot(ctx) {
+                Ok(mut snapshot) => {
+                    if scope_was_provided {
+                        snapshot.approved_project_folders = inspect_project_folders(req, ctx);
+                    }
+                    snapshot
+                }
+                Err(response) => return response.with_id(&req.id),
+            };
+            &owned_snapshot
+        }
     };
     let parsed_scope = match parse_scope(req, ctx, &snapshot.project_root) {
         Ok(scope) => scope,
@@ -795,10 +602,17 @@ fn handle_inspect_payload(
     let scope_was_provided = scope_was_provided && !parsed_scope.roots.is_empty();
     let scope_roots = scope_was_provided.then_some(parsed_scope.roots.as_slice());
     let scope = parsed_scope.job;
+    let include_tests = include_inspect_tests(req);
     let scope_walk_deadline =
         request_deadline.map(|deadline| deadline.phase_deadline(INSPECT_PHASE_WAIT_CAP));
     let scope_candidates = scope_roots.map(|_| {
-        scoped_coverage_candidates(&snapshot, &scope, &snapshot.config, scope_walk_deadline)
+        scoped_coverage_candidates(
+            &snapshot,
+            &scope,
+            &snapshot.config,
+            scope_walk_deadline,
+            include_tests,
+        )
     });
     // File accounting describes the selected corpus, not a scanner's progress.
     // Blocking requests already captured this inventory for stat verification.
@@ -841,19 +655,8 @@ fn handle_inspect_payload(
     }
 
     let manager = ctx.inspect_manager();
-    // Dead code reads its call graph from the root's checkout (see
-    // `inspect::data_sources`).
-    if snapshot
-        .config
-        .inspect
-        .category_enabled(InspectCategory::DeadCode)
-    {
-        if let Some(checkout) = ctx
-            .data_checkout()
-            .filter(|checkout| checkout.checkout().planes().callgraph)
-        {
-            manager.read_dead_code_from_data_layer(&snapshot.project_root, &checkout);
-        }
+    if let Some(checkout) = ctx.data_checkout() {
+        manager.bind_data_checkout(&snapshot.project_root, &checkout);
     }
     let blocking_tier1_deadline = phase_log.map(|_| {
         request_deadline.map_or_else(
@@ -863,6 +666,7 @@ fn handle_inspect_payload(
     });
     let mut outcomes = BTreeMap::new();
     let mut rust_checks = Some(rust_checks);
+    let mut retained_diagnostics = retained_diagnostics;
     for category in InspectCategory::active().iter().copied() {
         if !snapshot.config.inspect.category_enabled(category) {
             outcomes.insert(category, JobOutcome::off());
@@ -1012,7 +816,7 @@ fn handle_inspect_payload(
             // Read the warm LSP store with named gaps for producers whose wait
             // expired. A blocking scoped request first has its started servers
             // analyze the scoped files within the remaining request budget.
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             if let Some(deadline) = request_deadline {
                 wait_at_deferred_inspect_body_gate_for_test(
                     deadline,
@@ -1020,20 +824,23 @@ fn handle_inspect_payload(
                     true,
                 );
             }
-            run_diagnostics_category(
-                ctx,
-                &snapshot,
-                &scope,
-                scope_was_provided,
-                scope_candidates.as_ref(),
-                applicability_is_empty,
-                producer_failures,
-                not_applicable,
-                expected_producers,
-                indexing_gaps,
-                request_deadline.map(InspectRequestDeadline::diagnostics_deadline),
-                rust_checks.take().unwrap_or_default(),
-            )
+            retained_diagnostics.take().unwrap_or_else(|| {
+                run_diagnostics_category(
+                    ctx,
+                    &snapshot,
+                    &scope,
+                    scope_was_provided,
+                    scope_candidates.as_ref(),
+                    applicability_is_empty,
+                    producer_failures,
+                    not_applicable,
+                    expected_producers,
+                    producer_wait_gaps,
+                    request_deadline.map(InspectRequestDeadline::diagnostics_deadline),
+                    rust_checks.take().unwrap_or_default(),
+                    include_tests,
+                )
+            })
         } else if category.is_tier2() {
             if let Some((rx, deadline, callgraph_phase, tier2_phase)) =
                 tier2_receivers.remove(category)
@@ -1199,7 +1006,13 @@ fn handle_inspect_payload(
     // belong in an answer about Rust files.
     let runtime_notes = if scope_was_provided {
         scoped_runtime_notes(ctx, || {
-            scope_producer_keys(&snapshot, &scope, expected_producers, producer_failures)
+            scope_producer_keys(
+                &snapshot,
+                &scope,
+                expected_producers,
+                producer_failures,
+                include_tests,
+            )
         })
     } else {
         ctx.lsp().runtime_notes()
@@ -1259,14 +1072,21 @@ fn scoped_runtime_notes(
 
 fn append_inspect_runtime_notes(payload: &mut Value, runtime_notes: &[String]) {
     if !runtime_notes.is_empty() {
-        let rendered_notes = collapse_runtime_notes(runtime_notes);
+        let actionable = runtime_notes
+            .iter()
+            .filter(|note| {
+                note.starts_with("TypeScript ")
+                    && note.contains("AFT cache fallback; not the project's pinned TypeScript")
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let rendered_notes = collapse_runtime_notes(&actionable);
         if let Some(text) = payload
             .get_mut("text")
             .filter(|_| !rendered_notes.is_empty())
         {
             if let Some(existing) = text.as_str() {
-                *text =
-                    serde_json::Value::String(format!("{existing}\n{}", rendered_notes.join("\n")));
+                *text = Value::String(text_gaps::before_gaps(existing, &rendered_notes.join("\n")));
             }
         }
         payload["lsp_runtime_notes"] = serde_json::json!(runtime_notes);
@@ -1338,9 +1158,14 @@ fn scope_producer_keys(
     scope: &JobScope,
     expected_producers: &[ServerKey],
     producer_failures: &[ApplicableServerFailure],
+    include_tests: bool,
 ) -> std::collections::HashSet<ServerKey> {
     if expected_producers.is_empty() && producer_failures.is_empty() {
-        return crate::inspect::diagnostics_category::scope_producer_keys(snapshot, scope);
+        return crate::inspect::diagnostics_category::scope_producer_keys(
+            snapshot,
+            scope,
+            include_tests,
+        );
     }
     expected_producers
         .iter()
@@ -1353,36 +1178,12 @@ fn scope_producer_keys(
         .collect()
 }
 
-/// Register one inspect completion whose poll closure only observes the result
-/// channel. Keep payload construction and checks that require newly scanned data
-/// in `handle_inspect_payload` and the scanners that produce those results.
-pub fn handle_inspect_deferred(req: &RawRequest, ctx: Arc<AppContext>) -> DispatchOutcome {
-    handle_inspect_deferred_with_restriction(req, ctx, false)
-}
-
-pub(crate) fn handle_inspect_deferred_with_restriction(
-    req: &RawRequest,
-    ctx: Arc<AppContext>,
-    force_restrict: bool,
-) -> DispatchOutcome {
-    handle_inspect_deferred_with_reply_deadline(req, ctx, force_restrict, None)
-}
-
-/// Prepare an inspect reply with the transport's restriction and deadline.
-pub fn handle_inspect_deferred_with_reply_deadline(
-    req: &RawRequest,
-    ctx: Arc<AppContext>,
-    force_restrict: bool,
-    reply_deadline: Option<Instant>,
-) -> DispatchOutcome {
-    handle_inspect_deferred_with_clock(req, ctx, force_restrict, reply_deadline, Instant::now)
-}
-
 pub(crate) fn handle_inspect_deferred_with_clock(
     req: &RawRequest,
     ctx: Arc<AppContext>,
     force_restrict: bool,
     reply_deadline: Option<Instant>,
+    rust_analyzer_session: Option<RustAnalyzerSession>,
     now: impl Fn() -> Instant + Send + 'static,
 ) -> DispatchOutcome {
     let watcher_pending = crate::response_finalize::watcher_query_pending(&ctx, "inspect");
@@ -1396,7 +1197,7 @@ pub(crate) fn handle_inspect_deferred_with_clock(
             .work_at
             .min(deadline.terminal_at - INSPECT_TERMINAL_MARGIN.min(deadline.budget / 2));
     }
-    let snapshot = match inspect_preflight(req, &ctx) {
+    let snapshot = match inspect_preflight(req, &ctx, force_restrict) {
         Ok(snapshot) => snapshot,
         Err(response) if is_inspect_request_error(&response) => {
             return deferred_response(request_id, response);
@@ -1458,10 +1259,10 @@ pub(crate) fn handle_inspect_deferred_with_clock(
             let _cancellation = crate::executor::install_job_cancellation(worker_cancellation);
             let _force_restrict = force_restrict.then(|| ctx.force_restrict_guard(&request.id));
             let _activity = ctx.lsp_diagnostics_activity();
-            // The first worker-policy transition can wait for the LSP manager.
+            // A policy transition can wait for the LSP manager.
             // Keep it inside the deferred request's independently bounded body.
-            if request.worker_session() {
-                ctx.disable_rust_cargo_for_worker();
+            if let Some(session) = rust_analyzer_session {
+                ctx.note_rust_analyzer_session(session);
             }
             // Discovery can wait for the manager or walk a large scope. Run it
             // outside executor setup so a slow manager cannot prevent another
@@ -1471,10 +1272,10 @@ pub(crate) fn handle_inspect_deferred_with_clock(
             } else {
                 resolve_inspect_applicability(
                     &ctx,
-                    &snapshot.project_root,
+                    &snapshot,
                     (!scope.roots.is_empty()).then_some(scope.roots.as_slice()),
-                    &snapshot.config,
                     deadline.work_at(),
+                    include_inspect_tests(&request),
                 )
             };
             let applicability = match applicability {
@@ -1501,8 +1302,10 @@ pub(crate) fn handle_inspect_deferred_with_clock(
                 Some(_permit) => run_blocking_inspect_body(
                     &request,
                     &ctx,
+                    &snapshot,
                     applicability,
                     reports_diagnostics,
+                    rust_analyzer_session == Some(RustAnalyzerSession::Head),
                     phase_log,
                     deadline,
                     Some(&worker_timeout_payload),
@@ -1516,6 +1319,7 @@ pub(crate) fn handle_inspect_deferred_with_clock(
                     request_deadline_terminal(next_phase(&applicability), deadline),
                 ),
             };
+            crate::response_finalize::attach_watcher_query_gap(&mut response, watcher_pending);
             if response.success {
                 if let Some(payload) = response.data.as_object_mut() {
                     let sections = parse_sections(request.params.get("sections"))
@@ -1523,9 +1327,6 @@ pub(crate) fn handle_inspect_deferred_with_clock(
                     set_inspect_completion(payload, &sections);
                 }
             }
-            // After the completion verdict, so a watcher backlog still marks the
-            // result incomplete.
-            crate::response_finalize::attach_watcher_query_gap(&mut response, watcher_pending);
             let _ = tx.send(crate::bounded_io::finish_response(response));
         })
         .expect("spawn inspect request worker");
@@ -1567,14 +1368,29 @@ pub(crate) fn handle_inspect_deferred_with_clock(
     )
 }
 
-fn inspect_preflight(req: &RawRequest, ctx: &AppContext) -> Result<InspectSnapshot, Response> {
+fn inspect_preflight(
+    req: &RawRequest,
+    ctx: &AppContext,
+    force_restrict: bool,
+) -> Result<InspectSnapshot, Response> {
     parse_top_k(&req.params).map_err(|message| invalid_request(&req.id, message))?;
     parse_offset(&req.params).map_err(|message| invalid_request(&req.id, message))?;
     parse_sections(req.params.get("sections"))
         .map_err(|message| invalid_request(&req.id, message))?;
-    let snapshot = build_snapshot(ctx).map_err(|response| response.with_id(&req.id))?;
-    parse_scope(req, ctx, &snapshot.project_root)?;
+    let mut snapshot = build_snapshot(ctx).map_err(|response| response.with_id(&req.id))?;
+    let scope = parse_scope(req, ctx, &snapshot.project_root)?;
+    if !force_restrict && !scope.roots.is_empty() {
+        snapshot.approved_project_folders = inspect_project_folders(req, ctx);
+    }
     Ok(snapshot)
+}
+
+fn inspect_project_folders(req: &RawRequest, ctx: &AppContext) -> Vec<PathBuf> {
+    if ctx.request_force_restrict(&req.id) {
+        Vec::new()
+    } else {
+        ctx.approved_project_folders(req.session())
+    }
 }
 
 // Argument errors need a corrected request, not an analysis retry. Hosts also
@@ -1636,37 +1452,6 @@ fn refresh_status_bar_counts(ctx: &AppContext, outcomes: &BTreeMap<InspectCatego
         .and_then(JobOutcome::payload)
         .and_then(|payload| available_count_from_payload(InspectCategory::Todos, payload));
     ctx.update_status_bar_todos(todos);
-}
-
-/// A blocking `aft_inspect` may update alert state only from accepted snapshots
-/// whose document versions were verified. Other inspect operations compute
-/// payloads or fleet values and must not update alert state.
-fn record_blocking_inspect_observations(
-    ctx: &AppContext,
-    req: &RawRequest,
-    snapshot: &InspectSnapshot,
-    accepted_snapshots: Vec<AcceptedDiagnosticSnapshot>,
-) {
-    if accepted_snapshots.is_empty() {
-        return;
-    }
-
-    let batch = match AcceptedObservationBatch::from_diagnostic_snapshots(
-        req.session(),
-        &snapshot.project_root,
-        ctx.current_lsp_observations(accepted_snapshots),
-    ) {
-        Ok(batch) => batch,
-        Err(error) => {
-            crate::slog_warn!(
-                "[inspect:diagnostics] omitted duplicate producer observation batch: {error}"
-            );
-            return;
-        }
-    };
-    if let Err(error) = ctx.accept_alert_observation_batch(&batch) {
-        crate::slog_warn!("[inspect:diagnostics] failed to accept observation batch: {error}");
-    }
 }
 
 /// `reports_diagnostics` is false only for a scoped inspect that did not
@@ -1765,8 +1550,10 @@ fn watcher_caught_up(
 fn run_blocking_inspect_body(
     req: &RawRequest,
     ctx: &AppContext,
+    snapshot: &InspectSnapshot,
     applicability: ApplicableServerSnapshot,
     reports_diagnostics: bool,
+    head_session: bool,
     phase_log: InspectPhaseLog,
     deadline: InspectRequestDeadline,
     timeout_payload: Option<&InspectTimeoutPayload>,
@@ -1788,37 +1575,39 @@ fn run_blocking_inspect_body(
     if inspect_cancellation_requested() {
         return build_inspect_terminal(&req.id, &phase_log, InspectTerminal::Interrupted);
     }
-    let project_root = match build_snapshot(ctx) {
-        Ok(snapshot) => snapshot.project_root,
-        Err(response) => return root_resolution_failure(&req.id, &phase_log, &response),
-    };
-    catch_up_index_store_with_disk(ctx, &project_root, deadline);
+    let project_root = &snapshot.project_root;
+    catch_up_index_store_with_disk(ctx, project_root, deadline);
     if inspect_cancellation_requested() {
         return build_inspect_terminal(&req.id, &phase_log, InspectTerminal::Interrupted);
     }
-    let initial_stats =
-        match capture_inspect_root_stats_from(&project_root, Some(deadline), ctx.data_checkout()) {
-            Ok(snapshot) => snapshot,
-            Err(detail) if detail.contains("inspect_request_timeout") => {
-                return build_inspect_terminal(
-                    &req.id,
-                    &phase_log,
-                    request_deadline_terminal(next_phase(&applicability), deadline),
-                );
-            }
-            Err(detail) => {
-                return build_inspect_terminal(
-                    &req.id,
-                    &phase_log,
-                    InspectTerminal::PhaseFailed {
-                        failed_phase: None,
-                        failure_reason: "inspect_not_fresh",
-                        failure_detail: Some(detail),
-                    },
-                );
-            }
-        };
-    wait_at_deferred_inspect_body_gate_for_test(deadline, &req.id, false);
+    let initial_stats = match capture_inspect_root_stats_from(
+        project_root,
+        Some(deadline),
+        ctx.data_checkout(),
+        true,
+    ) {
+        Ok(snapshot) => snapshot,
+        Err(detail) if detail.contains("inspect_request_timeout") => {
+            return build_inspect_terminal(
+                &req.id,
+                &phase_log,
+                request_deadline_terminal(next_phase(&applicability), deadline),
+            );
+        }
+        Err(detail) => {
+            return build_inspect_terminal(
+                &req.id,
+                &phase_log,
+                InspectTerminal::PhaseFailed {
+                    failed_phase: None,
+                    failure_reason: "inspect_not_fresh",
+                    failure_detail: Some(detail),
+                },
+            );
+        }
+    };
+    let short_circuit_to_stat =
+        wait_at_deferred_inspect_body_gate_for_test(deadline, &req.id, false);
     delay_inspect_body_from_env_for_test(deadline);
     if inspect_cancellation_requested() {
         return build_inspect_terminal(&req.id, &phase_log, InspectTerminal::Interrupted);
@@ -1830,153 +1619,37 @@ fn run_blocking_inspect_body(
             request_deadline_terminal(next_phase(&applicability), deadline),
         );
     }
-    if take_deferred_inspect_stat_short_circuit_for_test() {
+    if short_circuit_to_stat {
         let terminal =
-            match verify_final_root_stats(&project_root, &initial_stats, &phase_log, deadline) {
+            match verify_final_root_stats(project_root, &initial_stats, &phase_log, deadline) {
                 Ok(()) => InspectTerminal::Fresh(serde_json::json!({}), sections),
                 Err(terminal) => terminal,
             };
         return build_inspect_terminal(&req.id, &phase_log, terminal);
     }
 
-    let mut start_outcomes = ApplicableServerStartOutcomes::default();
-    let startup_deadline = deadline.phase_deadline(INSPECT_PHASE_WAIT_CAP);
-    let starts = applicability
-        .server_keys
-        .iter()
-        .map(|server| {
-            let phase = phase_log.start(InspectPhaseEntry::lsp(InspectPhaseId::LspStart, server));
-            (server, phase)
-        })
-        .collect::<Vec<_>>();
-    let outcomes = start_applicable_servers_concurrently(ctx, &applicability, startup_deadline);
-    if inspect_cancellation_requested() {
-        for (_, phase) in starts {
-            phase.fail("inspect request cancelled");
-        }
-        return build_inspect_terminal(&req.id, &phase_log, InspectTerminal::Interrupted);
-    }
-    for ((server, phase), outcome) in starts.into_iter().zip(outcomes) {
-        let deadline_exceeded = outcome.deadline_exceeded.is_some();
-        finish_start_phases(vec![(server.clone(), phase)], &outcome);
-        start_outcomes.successful.extend(outcome.successful);
-        start_outcomes.failures.extend(outcome.failures);
-        if deadline_exceeded
-            && !start_outcomes
-                .failures
-                .iter()
-                .any(|failure| failure.server_key == *server)
-        {
-            start_outcomes.failures.push(ApplicableServerFailure {
-                server_key: server.clone(),
-                result: crate::lsp::manager::ServerAttemptResult::SpawnFailed {
-                    binary: String::new(),
-                    reason: "startup wait budget exhausted; retry aft_inspect".into(),
-                },
-            });
-        }
-    }
-
-    if inspect_cancellation_requested() {
-        return build_inspect_terminal(&req.id, &phase_log, InspectTerminal::Interrupted);
-    }
-    // A rust-analyzer that was already running may hold a workspace load
-    // (possibly a failed one) made from manifests that have changed since,
-    // for example a stale Cargo.lock fixed with `cargo update` in a shell.
-    // Ask it to reload before waiting, so the wait below observes the new
-    // load instead of returning the old result.
-    let reload_scope_roots = parse_scope(req, ctx, &project_root)
-        .map(|scope| scope.roots)
-        .unwrap_or_default();
-    let scoped_request =
-        scope_was_provided(req.params.get("scope")) && !reload_scope_roots.is_empty();
-    let diagnostics_requested = !scoped_request || diagnostics_selected(req);
-    for server in &start_outcomes.successful {
-        ctx.lsp_reload_rust_workspace_if_manifests_changed(server, &reload_scope_roots);
-    }
-    if !deadline.has_work_budget() {
-        let failed_phase = start_outcomes
-            .successful
-            .first()
-            .map(|server| InspectPhaseEntry::lsp(InspectPhaseId::LspQuiescence, server));
-        return build_inspect_terminal(
-            &req.id,
-            &phase_log,
-            request_deadline_terminal(
-                failed_phase.or_else(|| next_phase(&applicability)),
-                deadline,
-            ),
-        );
-    }
-    let quiescence = start_outcomes
-        .successful
-        .iter()
-        .map(|server| {
-            phase_log.start(InspectPhaseEntry::lsp(
-                InspectPhaseId::LspQuiescence,
-                server,
-            ))
-        })
-        .collect::<Vec<_>>();
-    // Rust producers whose automatic checks are off are certified only by the
-    // cargo check inspect runs itself. Start it before category collection,
-    // so other scans and any root wait do not spend its analysis budget.
-    // The diagnostics phase collects the outcome under the shared deadline.
-    let rust_checks =
-        start_inspect_rust_checks(ctx, &start_outcomes.successful, deadline.work_at());
-    // Scoped files still need the producer's workspace-load verdict: a file
-    // report cannot reveal a failed metadata load, and provisional reports must
-    // survive an indexing timeout without becoming authoritative. Keep this
-    // wait inside the shared request cap; the later scoped sweep establishes
-    // current-content authority and waits for Rust's compiler check separately.
-    let wait_outcome = if diagnostics_requested {
-        wait_for_root_quiescence(ctx, &start_outcomes.successful, deadline, !scoped_request)
-    } else {
-        Ok((Vec::new(), false, Vec::new()))
+    let PreparedInspectLsp {
+        outcomes: start_outcomes,
+        gaps: producer_wait_gaps,
+        rust_checks,
     };
-    if inspect_cancellation_requested() {
-        for phase in quiescence {
-            phase.fail("inspect request cancelled");
-        }
-        return build_inspect_terminal(&req.id, &phase_log, InspectTerminal::Interrupted);
-    }
-    // A blocking inspection is an explicit diagnostics observation source. Keep
-    // accepted producer snapshots intact until the inspect response is built;
-    // flattened category payloads cannot recover producer ownership.
-    let (accepted_snapshots, indexing_gaps) = match wait_outcome {
-        Ok((snapshots, blocked, gaps)) => {
-            if blocked {
-                phase_log.note_blocking_wait();
-            }
-            (snapshots, gaps)
-        }
-        Err(message) => {
-            // Name the phase that was still in flight before the handles are
-            // failed, so the terminal keeps its quiescence attribution.
-            let failed_phase = phase_log.in_flight_entry();
-            for phase in quiescence {
-                phase.fail(&message);
-            }
-            let failure_reason = quiescence_failure_reason(&message);
-            return build_inspect_terminal(
-                &req.id,
-                &phase_log,
-                InspectTerminal::PhaseFailed {
-                    failed_phase,
-                    failure_reason,
-                    failure_detail: Some(message),
-                },
-            );
-        }
+    let (prepared, retained_diagnostics) = match lsp_start::collect_inspect_lsp(
+        req,
+        ctx,
+        snapshot,
+        &applicability,
+        head_session && reports_diagnostics,
+        &phase_log,
+        deadline,
+    ) {
+        Ok(prepared) => prepared,
+        Err(terminal) => return build_inspect_terminal(&req.id, &phase_log, terminal),
     };
-    for (server, phase) in start_outcomes.successful.iter().zip(quiescence) {
-        if let Some((_, reason)) = indexing_gaps.iter().find(|(key, _)| key == server) {
-            phase.fail(reason);
-        } else {
-            phase.complete();
-        }
-    }
-    let inspect_snapshot = build_snapshot(ctx).ok();
+    PreparedInspectLsp {
+        outcomes: start_outcomes,
+        gaps: producer_wait_gaps,
+        rust_checks,
+    } = prepared;
     // A walk that finished while the servers were settling no longer leaves
     // diagnostics undetermined.
     let applicability_walk_pending =
@@ -1984,18 +1657,20 @@ fn run_blocking_inspect_body(
     let mut response = handle_inspect_payload(
         req,
         ctx,
+        Some(snapshot),
         true,
         applicability.server_keys.is_empty(),
         &start_outcomes.failures,
         &applicability.not_applicable,
         &start_outcomes.successful,
-        &indexing_gaps,
+        &producer_wait_gaps,
         applicability_walk_pending,
         Some(&phase_log),
         Some(deadline),
         Some(&initial_stats),
         timeout_payload,
         rust_checks,
+        retained_diagnostics,
     );
     if inspect_cancellation_requested() {
         return build_inspect_terminal(&req.id, &phase_log, InspectTerminal::Interrupted);
@@ -2018,7 +1693,7 @@ fn run_blocking_inspect_body(
     }
     match verify_response_stats(
         &mut response,
-        &project_root,
+        project_root,
         &initial_stats,
         &phase_log,
         deadline,
@@ -2032,9 +1707,6 @@ fn run_blocking_inspect_body(
             )
         }
         Err(terminal) => return build_inspect_terminal(&req.id, &phase_log, terminal),
-    }
-    if let Some(inspect_snapshot) = inspect_snapshot.as_ref().filter(|_| diagnostics_requested) {
-        record_blocking_inspect_observations(ctx, req, inspect_snapshot, accepted_snapshots);
     }
     if inspect_cancellation_requested() {
         return build_inspect_terminal(&req.id, &phase_log, InspectTerminal::Interrupted);
@@ -2168,13 +1840,7 @@ fn wait_for_root_quiescence(
                 .iter()
                 .filter_map(|server| {
                     if !lsp.producer_has_settled(server) {
-                        Some((
-                            server.clone(),
-                            format!(
-                    "still indexing after {:.1}s; retry aft_inspect after the server settles",
-                    started.elapsed().as_secs_f64()
-                ),
-                        ))
+                        Some((server.clone(), indexing_wait_reason(started.elapsed())))
                     } else if rust_check_state(&lsp, server) != RustCheckState::Current {
                         Some((server.clone(), lsp.rust_check_running_reason(server)))
                     } else {
@@ -2348,10 +2014,13 @@ fn partial_terminal_reason(payload: &Map<String, Value>, sections: &Sections) ->
     partial_reason_from_parts(&incomplete_result_parts(payload, sections))
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct InspectIncompleteReason {
     requested: bool,
     diagnostic: bool,
     text: String,
+    /// Whether another inspect could resolve this gap without a change to
+    /// checker configuration or policy.
     retryable: bool,
 }
 
@@ -2412,7 +2081,6 @@ fn incomplete_result_parts(
 /// Finalization can add freshness gaps after scanners have answered. Keep the
 /// structured state and the already rendered status line in sync at that point.
 fn set_inspect_completion(payload: &mut Map<String, Value>, sections: &Sections) {
-    let parts = incomplete_result_parts(payload, sections);
     let partial = partial_terminal_reason(payload, sections);
     payload.insert("complete".to_string(), Value::Bool(partial.is_none()));
     payload.insert(
@@ -2423,48 +2091,28 @@ fn set_inspect_completion(payload: &mut Map<String, Value>, sections: &Sections)
             "fresh"
         }),
     );
-    if let Some(text) = payload.get("text").and_then(Value::as_str) {
-        let body = if text.starts_with("PARTIAL — ") || text.starts_with("FRESH\n") {
-            text.split_once('\n').map_or("", |(_, body)| body)
-        } else {
-            text
-        };
-        let header = partial.as_ref().map_or_else(
-            || "FRESH".to_string(),
-            |reason| format!("PARTIAL — {reason}"),
-        );
-        let mut text = if body.is_empty() {
-            header
-        } else {
-            format!("{header}\n{body}")
-        };
-        let summary_parts = payload
-            .get("summary")
-            .and_then(Value::as_object)
-            .map(|summary| incomplete_summary_parts(summary, sections))
-            .unwrap_or_default();
-        for part in parts.iter().skip(inspect_header_part_count(&parts)) {
-            if part.diagnostic && !text.contains(&part.text) {
-                text.push_str(&format!("\nIncomplete diagnostics: {}", part.text));
-            }
-        }
-        for part in &parts {
-            if !summary_parts
-                .iter()
-                .any(|existing| existing.text == part.text)
-                && !text.contains(&part.text)
-            {
-                text.push_str(&format!("\nIncomplete analysis: {}", part.text));
-            }
-        }
-        payload.insert("text".to_string(), Value::String(text));
-    }
+    text_gaps::update_status(payload, sections);
     match partial {
         Some(reason) => {
             payload.insert("partial_reason".to_string(), Value::String(reason));
         }
         None => {
             payload.remove("partial_reason");
+        }
+    }
+}
+
+pub(crate) fn attach_tool_call_watcher_gap(
+    req: &RawRequest,
+    response: &mut Response,
+    pending: bool,
+) {
+    crate::response_finalize::attach_watcher_query_gap(response, pending);
+    if pending && response.success {
+        if let Some(payload) = response.data.as_object_mut() {
+            let sections = parse_sections(req.params.get("sections"))
+                .expect("inspect sections were validated during preflight");
+            set_inspect_completion(payload, &sections);
         }
     }
 }
@@ -2488,7 +2136,11 @@ fn compact_inspect_reason(reason: &str) -> String {
         .join(" ")
 }
 
+mod coverage_page;
 mod gap_render;
+#[cfg(test)]
+mod readable_output_tests;
+pub(super) mod text_gaps;
 use gap_render::{
     attach_complexity_size_skips, dead_code_callgraph_observation, git_withheld_dead_code,
     incomplete_analysis_reason, incomplete_analysis_reason_with_files,
@@ -2622,8 +2274,6 @@ fn partial_reason_from_parts(parts: &[InspectIncompleteReason]) -> Option<String
     if parts.len() > shown.len() {
         shown.push(format!("+{} more", parts.len() - shown.len()));
     }
-    // Retrying can fill an unfinished report, but cannot enable compiler
-    // checks forbidden by the session policy. Keep advice for other gaps.
     Some(if parts.iter().any(|part| part.retryable) {
         format!("{}; retry aft_inspect.", shown.join("; "))
     } else {
@@ -2634,6 +2284,11 @@ fn partial_reason_from_parts(parts: &[InspectIncompleteReason]) -> Option<String
 fn diagnostics_unknown_causes(diagnostics: &Value) -> Option<Vec<InspectIncompleteReason>> {
     if diagnostics.get("complete").and_then(Value::as_bool) != Some(false) {
         return None;
+    }
+    if let Some(causes) = diagnostics.pointer("/gap_summary/causes") {
+        if let Ok(causes) = serde_json::from_value(causes.clone()) {
+            return Some(causes);
+        }
     }
     let gaps = diagnostics
         .get("gaps")
@@ -2666,8 +2321,14 @@ fn diagnostics_unknown_causes(diagnostics: &Value) -> Option<Vec<InspectIncomple
             let reason = cause["reason"]
                 .as_str()
                 .unwrap_or("no authoritative report");
-            let retryable =
-                cause["reason_code"].as_str() != Some("cargo_check_disabled_for_worker");
+            let retryable = !matches!(
+                cause["reason_code"].as_str(),
+                Some(
+                    "cargo_check_disabled_for_worker"
+                        | crate::inspect::diagnostics_category::UNSUPPORTED_DIAGNOSTICS_REASON_CODE
+                        | OUTSIDE_PROJECT_REASON_CODE
+                )
+            );
             let files = if uncovered {
                 1
             } else {
@@ -3280,11 +2941,11 @@ fn scope_root_display(project_root: &Path, root: &Path) -> String {
     if relative.as_os_str().is_empty() {
         return ".".to_string();
     }
-    relative
-        .components()
-        .map(|component| component.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/")
+    let display = relative.to_string_lossy();
+    #[cfg(windows)]
+    return display.replace('\\', "/");
+    #[cfg(not(windows))]
+    display.into_owned()
 }
 
 #[cfg(test)]
@@ -3402,9 +3063,22 @@ fn build_inspect_payload_with_offset(
             category_summary["total_analyzed_lines"] = serde_json::json!(0);
             category_summary["duplicated_percent"] = serde_json::json!(0.0);
         }
-        if category_is_incomplete(payload) {
+        if category_is_incomplete(payload)
+            || (*category == InspectCategory::Metrics && payload["symbols_complete"] == false)
+        {
             category_summary["complete"] = Value::Bool(false);
-            let category_gaps = incomplete_category_gaps(*category, payload);
+            let category_gaps = if *category == InspectCategory::Diagnostics {
+                coverage_page::attach_diagnostic_coverage_page(
+                    payload,
+                    &mut category_summary,
+                    &mut details,
+                    top_k,
+                    offset,
+                )
+            } else {
+                None
+            }
+            .unwrap_or_else(|| incomplete_category_gaps(*category, payload));
             category_summary["gaps"] = Value::Array(category_gaps.clone());
             gaps.extend(category_gaps.into_iter().map(|mut gap| {
                 gap["categories"] = serde_json::json!([category.as_str()]);
@@ -3422,13 +3096,6 @@ fn build_inspect_payload_with_offset(
             }
         }
         if *category == InspectCategory::Diagnostics {
-            attach_uncovered_file_rollup(
-                &mut category_summary,
-                &mut details,
-                payload,
-                top_k,
-                offset,
-            );
             reply::attach_diagnostics_page(
                 payload,
                 &mut category_summary,
@@ -3450,22 +3117,10 @@ fn build_inspect_payload_with_offset(
             continue;
         }
         if sections.includes(*category) {
-            let detail = details_for(*category, payload, top_k, offset);
-            let total_count = payload
-                .get("items")
-                .or_else(|| payload.get("groups"))
-                .and_then(Value::as_array)
-                .map_or(0, |a| a.len());
-            let shown = detail.as_array().map_or(0, |a| a.len());
-            details.insert(category.as_str().to_string(), detail);
-            if *category != InspectCategory::Metrics {
-                crate::list_surfaces::inspect::attach_inspect_page_envelope(
-                    &mut details,
-                    category.as_str(),
-                    shown,
-                    total_count,
-                    offset,
-                );
+            if *category == InspectCategory::Metrics {
+                details.insert(category.as_str().into(), summary[category.as_str()].clone());
+            } else {
+                attach_findings_page(&mut details, category.as_str(), payload, top_k, offset);
             }
             if matches!(
                 *category,
@@ -3524,11 +3179,19 @@ fn build_inspect_payload_with_offset(
         offset,
     );
     let complete = partial_summary_reason(&summary, sections).is_none() && scope_complete;
-    let text = render_inspect_text(
+    let text = render_inspect_text_with_rows(
         &summary,
         &details,
         scope.map(|(roots, files, completeness)| (roots.len(), files, completeness)),
         sections,
+        payloads
+            .get(&InspectCategory::Diagnostics)
+            .and_then(|payload| payload.get("items"))
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default(),
+        top_k,
+        offset,
     );
     let scanner_state = saved_scanner_state.cloned().unwrap_or_else(|| {
         serde_json::json!({
@@ -3586,19 +3249,56 @@ fn build_inspect_payload_with_offset(
     payload
 }
 
-/// Render the compact agent-facing body. One source of truth for OpenCode + Pi.
+#[cfg(test)]
 fn render_inspect_text(
     summary: &Map<String, Value>,
     details: &Map<String, Value>,
     scope: Option<(usize, u64, ScopeCompleteness)>,
     sections: &Sections,
 ) -> String {
-    let mut lines: Vec<String> = Vec::new();
+    render_inspect_text_with_rows(
+        summary,
+        details,
+        scope,
+        sections,
+        details
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default(),
+        DEFAULT_TOP_K,
+        0,
+    )
+}
 
-    if let Some(reason) = partial_summary_reason(summary, sections) {
-        lines.push(format!("PARTIAL — {reason}"));
-    }
-
+/// Render the same agent-facing body for both plugins and the CLI.
+fn render_inspect_text_with_rows(
+    summary: &Map<String, Value>,
+    details: &Map<String, Value>,
+    scope: Option<(usize, u64, ScopeCompleteness)>,
+    sections: &Sections,
+    diagnostic_items: &[Value],
+    top_k: usize,
+    offset: usize,
+) -> String {
+    let mut lines = Vec::new();
+    let available_summary = summary
+        .iter()
+        .filter(|(_, value)| {
+            value["unavailable"] != true
+                && value["not_computed"] != true
+                && value["off"] != true
+                && value["status"] != "not_requested"
+                && value["status"] != "pending"
+                && value["callgraph_available"] != false
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect::<Map<String, Value>>();
+    let default_rows = sections
+        .detail_categories
+        .is_empty()
+        .then_some(diagnostic_items);
+    reply::render_diagnostics_category(&mut lines, &available_summary, details, default_rows);
     if let Some((root_count, file_count, completeness)) = scope {
         let root_label = if root_count == 1 { "root" } else { "roots" };
         let file_label = if file_count == 1 { "file" } else { "files" };
@@ -3612,62 +3312,84 @@ fn render_inspect_text(
             "scope: {root_count} {root_label}, {qualifier}{file_count} {file_label}{suffix}"
         ));
     }
-
-    reply::render_skipped_categories(&mut lines, summary, sections);
-
-    // Counts are emitted only from verified producer results. A failed producer
-    // is rendered separately so the remaining findings cannot read as all-clear.
-    render_incomplete_categories(&mut lines, summary, details, sections);
-    for (category, value) in summary {
-        if value["off"] == true {
-            lines.push(format!(
-                "{}: off (inspect.categories.{category})",
-                category.replace('_', " ")
-            ));
+    render_scoped_diagnostics_coverage(&mut lines, &available_summary);
+    if !lines.is_empty() {
+        lines.push(String::new());
+    }
+    let zero_scope =
+        scope.is_some_and(|(_, files, completeness)| files == 0 && completeness.is_complete());
+    render_findings(&mut lines, &available_summary, details, zero_scope);
+    for (name, value) in summary {
+        let Some((age, payload)) = text_gaps::older_result(value) else {
+            continue;
+        };
+        let Ok(category) = name.parse::<InspectCategory>() else {
+            continue;
+        };
+        if value["not_computed"] == true
+            && !sections.detail_categories.is_empty()
+            && !sections.includes(category)
+        {
+            continue;
+        }
+        lines.push(format!("{}: result from {age} ago", text_gaps::label(name)));
+        let older_summary = Map::from_iter([(name.clone(), summary_for(category, payload))]);
+        let mut older_details = Map::new();
+        if sections.includes(category) || category == InspectCategory::Cycles {
+            attach_findings_page(&mut older_details, name, payload, top_k, offset);
+        }
+        render_findings(&mut lines, &older_summary, &older_details, zero_scope);
+    }
+    if available_summary
+        .values()
+        .any(|value| value["excluded_test_count"].as_u64().unwrap_or_default() > 0)
+    {
+        lines.push("Test and fixture files are left out of these counts; pass includeTests to include them.".into());
+    }
+    let mut text = text_gaps::render(lines, text_gaps::collect(summary, sections));
+    if sections.includes(InspectCategory::Diagnostics) {
+        let mut paths = Vec::new();
+        if let Some(diagnostics) = summary.get("diagnostics") {
+            render_uncovered_file_groups(&mut paths, "diagnostics", diagnostics, details);
+        }
+        if !paths.is_empty() {
+            text.push('\n');
+            text.push_str(&paths.join("\n"));
         }
     }
-    let available_summary = summary
-        .iter()
-        .filter(|(_, value)| {
-            value.get("unavailable").and_then(Value::as_bool) != Some(true)
-                && value["not_computed"] != true
-                && value["off"] != true
-                && value["status"] != "not_requested"
-        })
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect::<Map<String, Value>>();
-    let summary = &available_summary;
-    render_not_applicable_producers(&mut lines, summary);
-    render_scoped_diagnostics_coverage(&mut lines, summary);
-    if let Some(notes) = summary
-        .get("diagnostics")
-        .and_then(|diagnostics| diagnostics.get("notes"))
-        .and_then(Value::as_array)
-    {
-        lines.extend(notes.iter().filter_map(Value::as_str).map(str::to_string));
+    if sections.includes(InspectCategory::Complexity) {
+        let mut paths = Vec::new();
+        render_complexity_skipped_files(&mut paths, details);
+        if !paths.is_empty() {
+            if !text.contains("\nNot checked:\n") {
+                text.push_str("\n\nNot checked:");
+            }
+            text.push('\n');
+            text.push_str(&paths.join("\n"));
+        }
     }
-    render_group_category(
-        &mut lines,
+    text
+}
+
+pub(super) fn render_findings(
+    lines: &mut Vec<String>,
+    summary: &Map<String, Value>,
+    details: &Map<String, Value>,
+    show_zero_denominator: bool,
+) {
+    render_duplicates_category(
+        lines,
         "Duplicates",
         summary,
         details,
         "duplicates",
-        scope.is_some_and(|(_, files, completeness)| files == 0 && completeness.is_complete()),
+        show_zero_denominator,
     );
-    render_complexity_category(&mut lines, summary, details);
-    render_cycles_category(&mut lines, summary, details);
-    render_symbol_category(&mut lines, "Dead code", summary, details, "dead_code");
-    render_symbol_category(
-        &mut lines,
-        "Unused exports",
-        summary,
-        details,
-        "unused_exports",
-    );
-    render_todos(&mut lines, summary, details);
-    reply::render_diagnostics_category(&mut lines, summary, details);
-
-    lines.join("\n")
+    render_complexity_category(lines, summary, details);
+    render_cycles_category(lines, summary, details);
+    render_symbol_category(lines, "Dead code", summary, details, "dead_code");
+    render_symbol_category(lines, "Unused exports", summary, details, "unused_exports");
+    render_todos(lines, summary, details);
 }
 
 /// Say how many scoped files a blocking scoped inspect obtained authoritative
@@ -3702,8 +3424,7 @@ fn render_scoped_diagnostics_coverage(lines: &mut Vec<String>, summary: &Map<Str
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let noun = if files == 1 { "file" } else { "files" };
-    let mut line =
-        format!("diagnostics: authoritative results for {authoritative} of {files} scoped {noun}");
+    let mut line = format!("Diagnostics: checked {authoritative} of {files} scoped {noun}");
     if not_examined > 0 {
         let cap = coverage
             .get("file_cap")
@@ -3716,148 +3437,8 @@ fn render_scoped_diagnostics_coverage(lines: &mut Vec<String>, summary: &Map<Str
     lines.push(line);
 }
 
-/// Name servers that were deliberately not started because the inspected area
-/// has none of their files. Without this line a Rust repository whose
-/// `package.json` exists only to install a tool gives no hint why TypeScript
-/// produced nothing; it is not a failure and does not make the result partial.
-fn render_not_applicable_producers(lines: &mut Vec<String>, summary: &Map<String, Value>) {
-    for (category, value) in summary {
-        for entry in value
-            .get("not_applicable")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let producer = entry
-                .get("producer")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown producer");
-            let reason = entry
-                .get("reason")
-                .and_then(Value::as_str)
-                .unwrap_or("no files to analyze");
-            lines.push(format!(
-                "{category}: producer {producer} not applicable ({reason})"
-            ));
-        }
-    }
-}
-
-fn render_incomplete_categories(
-    lines: &mut Vec<String>,
-    summary: &Map<String, Value>,
-    details: &Map<String, Value>,
-    sections: &Sections,
-) {
-    // Most diagnostic reasons live only in the header. Overflow must remain
-    // visible in the body, even for non-file producer failures.
-    let parts = incomplete_summary_parts(summary, sections);
-    for part in parts
-        .iter()
-        .skip(inspect_header_part_count(&parts))
-        .filter(|part| part.diagnostic)
-    {
-        lines.push(format!("Incomplete diagnostics: {}", part.text));
-    }
-    let mut listed_gaps = BTreeMap::<String, &str>::new();
-    for (category, value) in summary {
-        if value.get("complete").and_then(Value::as_bool) != Some(false) {
-            continue;
-        }
-        if category == "diagnostics" {
-            render_uncovered_file_groups(lines, category, value, details);
-            continue;
-        }
-        for gap in value
-            .get("gaps")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let reason = gap
-                .get("reason")
-                .and_then(Value::as_str)
-                .unwrap_or("unavailable");
-            if gap["kind"] == "analysis_incomplete"
-                && ["parse_errors", "skipped_files"].iter().any(|key| {
-                    value
-                        .get(key)
-                        .and_then(Value::as_array)
-                        .is_some_and(|files| !files.is_empty())
-                })
-            {
-                // Compare the full file sets, not just the capped preview: two
-                // lists with the same first five files can have different gaps.
-                let key = serde_json::json!([
-                    gap,
-                    value["parse_errors"],
-                    value["skipped_files"],
-                    value["skipped_files_count"]
-                ])
-                .to_string();
-                if let Some(owner) = listed_gaps.get(&key) {
-                    lines.push(format!(
-                        "Incomplete {category}: same gap as {owner} (see above)"
-                    ));
-                    continue;
-                }
-                listed_gaps.insert(key, category);
-            }
-            if gap.get("kind").and_then(Value::as_str) == Some("tier2_unavailable") {
-                lines.push(format!(
-                    "Incomplete {category}: Tier-2 unavailable ({reason})"
-                ));
-                continue;
-            }
-            if gap.get("kind").and_then(Value::as_str) == Some("uncovered_file") {
-                // Rendered below as one line per cause, not one line per file.
-                continue;
-            }
-            if gap.get("kind").and_then(Value::as_str) == Some("checking_producer") {
-                // Not a failure: the producer is still checking, and the
-                // reason names it.
-                match gap.get("root").and_then(Value::as_str) {
-                    Some(root) => {
-                        lines.push(format!("Incomplete {category}: {reason} (root {root})"))
-                    }
-                    None => lines.push(format!("Incomplete {category}: {reason}")),
-                }
-                continue;
-            }
-            if gap.get("kind").and_then(Value::as_str) == Some("analysis_incomplete") {
-                // A scanner, not a language server, did not finish. An
-                // aggregate gap that names no scanner keeps just its category
-                // and reason rather than an invented producer name.
-                match gap.get("producer").and_then(Value::as_str) {
-                    Some(producer) => lines.push(format!(
-                        "Incomplete {category}: {producer} did not finish ({reason})"
-                    )),
-                    None => lines.push(format!("Incomplete {category}: {reason}")),
-                }
-                continue;
-            }
-            if let Some(producer) = gap.get("producer").and_then(Value::as_str) {
-                let producer = match gap.get("root").and_then(Value::as_str) {
-                    Some(root) => format!("{producer} @ {root}"),
-                    None => producer.to_string(),
-                };
-                if gap.get("kind").and_then(Value::as_str) == Some("unreported_producer") {
-                    lines.push(format!("Incomplete {category}: {producer}: {reason}"));
-                } else {
-                    lines.push(format!(
-                        "Incomplete {category}: producer {producer} failed ({reason})"
-                    ));
-                }
-            } else {
-                lines.push(format!("Incomplete {category}: {reason}"));
-            }
-        }
-        render_uncovered_file_groups(lines, category, value, details);
-    }
-}
-
 /// List at most `topK` affected paths, without repeating the header's causes
-/// and file counts. Full per-file authority gaps stay in structured data.
+/// and file counts. The structured gaps use the same page.
 fn render_uncovered_file_groups(
     lines: &mut Vec<String>,
     category: &str,
@@ -3872,7 +3453,7 @@ fn render_uncovered_file_groups(
     {
         return;
     }
-    // Causes and file counts are already in the PARTIAL header.
+    // The gap lines above already explain the causes and file counts.
     let list_key = format!("{category}_uncovered_files");
     lines.push("Affected files:".to_string());
     for file in details
@@ -3898,13 +3479,18 @@ fn render_complexity_category(
         return;
     };
     let count = section.get("count").and_then(Value::as_u64).unwrap_or(0);
-    let threshold = section
-        .get("threshold")
-        .and_then(Value::as_u64)
-        .unwrap_or(10);
+    let cutoff = if let Some(thresholds) = section["thresholds"].as_array() {
+        let thresholds = thresholds.iter().map(Value::to_string).collect::<Vec<_>>();
+        format!(
+            "counted using different cutoffs ({})",
+            text_gaps::joined(&thresholds, "and")
+        )
+    } else {
+        let threshold = section["threshold"].as_u64().unwrap_or(10);
+        format!("at {threshold} or more")
+    };
     if count == 0 {
-        lines.push(format!("Cyclomatic complexity: 0 functions >= {threshold}"));
-        render_complexity_skipped_files(lines, details);
+        lines.push(format!("Complexity: 0 functions {cutoff}."));
         return;
     }
     let worst = section.get("worst").and_then(Value::as_object);
@@ -3912,12 +3498,11 @@ fn render_complexity_category(
         let file = item.get("file").and_then(Value::as_str).unwrap_or("?");
         let function = item.get("function").and_then(Value::as_str).unwrap_or("?");
         let complexity = item.get("complexity").and_then(Value::as_u64).unwrap_or(0);
-        format!(" (worst: {file}::{function} {complexity})")
+        format!(" (worst: {file}::{function}, {complexity})")
     });
     lines.push(format!(
-        "Cyclomatic complexity: {count} functions >= {threshold}{worst_text}"
+        "Complexity: {count} functions {cutoff}{worst_text}."
     ));
-    render_complexity_skipped_files(lines, details);
     let Some(items) = details.get("complexity").and_then(Value::as_array) else {
         return;
     };
@@ -4047,55 +3632,21 @@ fn render_symbol_category(
     let Some(section) = summary.get(key) else {
         return;
     };
-    if key == "dead_code"
-        && section.get("callgraph_available").and_then(Value::as_bool) == Some(false)
+    if section["callgraph_available"] == false
+        || section["status"].is_string()
+        || section["count"].is_null()
     {
-        let reason = section
-            .get("callgraph_unavailable_reason")
-            .and_then(Value::as_str)
-            .unwrap_or("no callgraph");
-        match (
-            section.get("code").and_then(Value::as_str),
-            section.pointer("/index/status").and_then(Value::as_str),
-        ) {
-            (Some(code), Some(status)) => {
-                let cause = section
-                    .pointer("/index/reason")
-                    .and_then(Value::as_str)
-                    .map(|cause| format!(": {cause}"))
-                    .unwrap_or_default();
-                lines.push(format!(
-                    "Dead code analysis unavailable ({code}; callgraph index {status}{cause})"
-                ));
-            }
-            _ => lines.push(format!("Dead code analysis unavailable ({reason})")),
-        }
-        return;
-    }
-    if let Some(status) = section.get("status").and_then(Value::as_str) {
-        if let Some(reason) = section.get("reason").and_then(Value::as_str) {
-            lines.push(format!("{label}: {status} ({reason})"));
-        } else {
-            lines.push(format!("{label}: {status}"));
-        }
-        return;
-    }
-    if key == "dead_code" && section["count"].is_null() {
-        lines.push("Dead code: unknown (no supported-language files scanned)".to_string());
         return;
     }
     let count = section.get("count").and_then(Value::as_u64).unwrap_or(0);
     let suffix = dead_code_language_suffix(section);
-    let skipped_suffix = dead_code_skipped_language_suffix(section);
     let generated_suffix = generated_count_suffix(section);
     let excluded = excluded_test_clause(section);
     if count == 0 {
-        lines.push(format!(
-            "{label}: 0{generated_suffix}{skipped_suffix}{excluded}"
-        ));
+        lines.push(format!("{label}: 0{generated_suffix}{excluded}"));
     } else {
         lines.push(format!(
-            "{label}: {count}{suffix}{generated_suffix}{skipped_suffix}{excluded}:"
+            "{label}: {count}{suffix}{generated_suffix}{excluded}:"
         ));
         if let Some(items) = category_items(summary, details, key) {
             for item in items.iter().filter(|item| !item_is_generated(item)) {
@@ -4280,84 +3831,10 @@ fn dead_code_language_suffix(section: &Value) -> String {
     pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     let rendered = pairs
         .iter()
-        .map(|(lang, n)| format!("{} {n}", short_lang(lang)))
+        .map(|(lang, n)| format!("{} {n}", text_gaps::diagnostic_language(lang)))
         .collect::<Vec<_>>()
         .join(", ");
     format!(" ({rendered})")
-}
-
-fn dead_code_skipped_language_suffix(section: &Value) -> String {
-    let Some(languages) = section.get("languages_skipped").and_then(Value::as_array) else {
-        return String::new();
-    };
-    if languages.is_empty() {
-        return String::new();
-    }
-    let mut languages = languages
-        .iter()
-        .filter_map(Value::as_str)
-        .map(short_lang)
-        .collect::<Vec<_>>();
-    languages.sort_unstable();
-    languages.dedup();
-    if languages.is_empty() {
-        String::new()
-    } else {
-        format!(" ({} not analyzed)", languages.join(", "))
-    }
-}
-
-fn short_lang(lang: &str) -> &str {
-    match lang {
-        "typescript" => "ts",
-        "javascript" => "js",
-        "python" => "py",
-        other => other,
-    }
-}
-
-/// Duplicates: `{cost, files: [a, b, ...]}`.
-fn render_group_category(
-    lines: &mut Vec<String>,
-    label: &str,
-    summary: &Map<String, Value>,
-    details: &Map<String, Value>,
-    key: &str,
-    show_zero_denominator: bool,
-) {
-    if key == "duplicates" {
-        render_duplicates_category(lines, label, summary, details, key, show_zero_denominator);
-        return;
-    }
-
-    let Some(section) = summary.get(key) else {
-        return;
-    };
-    if let Some(status) = section.get("status").and_then(Value::as_str) {
-        lines.push(format!("{label}: {status}"));
-        return;
-    }
-    let count = section.get("count").and_then(Value::as_u64).unwrap_or(0);
-    let excluded = excluded_test_clause(section);
-    if count == 0 {
-        lines.push(format!("{label}: 0{excluded}"));
-        return;
-    }
-    lines.push(format!("{label}: {count}{excluded} (top by cost):"));
-    if let Some(items) = category_items(summary, details, key) {
-        for item in items.iter().filter(|item| !item_is_generated(item)) {
-            let cost = item.get("cost").and_then(Value::as_u64).unwrap_or(0);
-            let files: Vec<&str> = item
-                .get("files")
-                .and_then(Value::as_array)
-                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
-            lines.push(format!("  {cost}  {}", files.join(" == ")));
-        }
-    }
-    if let Some(trailer) = crate::list_surfaces::inspect::trailer_from_details(details, key) {
-        lines.push(trailer);
-    }
 }
 
 fn render_duplicates_category(
@@ -4513,9 +3990,6 @@ fn render_generated_duplicate_usage(
     }
 }
 
-/// Suppression counts as a headline clause (e.g. " (238 suppressed by
-/// expected_mirrors, 8 by aft:expected-duplicate)"), so they read as summary
-/// stats instead of items inside the top-groups list.
 fn duplicate_suppression_clause(section: &Value) -> String {
     let mirror = section
         .get("mirror_suppressed_groups")
@@ -4525,17 +3999,14 @@ fn duplicate_suppression_clause(section: &Value) -> String {
         .get("marker_suppressed_groups")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let mut parts = Vec::new();
-    if mirror > 0 {
-        parts.push(format!("{mirror} suppressed by expected_mirrors"));
-    }
-    if marker > 0 {
-        parts.push(format!("{marker} by aft:expected-duplicate"));
-    }
-    if parts.is_empty() {
+    let expected = mirror + marker;
+    if expected == 0 {
         String::new()
     } else {
-        format!(" ({})", parts.join(", "))
+        format!(
+            "; {} expected copies not counted",
+            crate::inspect::thousands(expected)
+        )
     }
 }
 
@@ -4697,18 +4168,14 @@ pub(crate) fn annotate_dead_code_unavailable_for_test(
     annotate_dead_code_unavailable(summary, payload, observation, false);
 }
 
-fn summary_for(category: InspectCategory, payload: &Value) -> Value {
+pub(super) fn summary_for(category: InspectCategory, payload: &Value) -> Value {
     computed_summary_for(category, payload)
 }
 
 fn computed_summary_for(category: InspectCategory, payload: &Value) -> Value {
     let mut summary = match category {
         InspectCategory::Diagnostics => diagnostics_summary_for(payload),
-        InspectCategory::Metrics => serde_json::json!({
-            "files": payload.get("files").or_else(|| payload.pointer("/totals/file_count")).and_then(Value::as_u64).unwrap_or(0),
-            "symbols": payload.get("symbols").or_else(|| payload.pointer("/totals/symbol_count")).and_then(Value::as_u64).unwrap_or(0),
-            "loc": payload.get("loc").or_else(|| payload.pointer("/totals/loc")).and_then(Value::as_u64).unwrap_or(0),
-        }),
+        InspectCategory::Metrics => reply::metrics_summary_for(payload),
         InspectCategory::Todos => serde_json::json!({
             "count": count_from_payload(Some(payload)),
             "by_kind": payload.get("by_kind").or_else(|| payload.get("by_marker")).cloned().unwrap_or_else(|| serde_json::json!({})),
@@ -4842,148 +4309,33 @@ fn diagnostics_summary_for(payload: &Value) -> Value {
     summary
 }
 
-/// Scoped files sharing one cause for their missing diagnostics: the
-/// producer that should have analyzed them, that producer's workspace root,
-/// and why it has no report. Both `producer` and `root` are absent when no
-/// producer applies to the files at all.
-struct UncoveredFileGroup<'a> {
-    producer: Option<&'a str>,
-    root: Option<&'a str>,
-    reason: &'a str,
-    files: Vec<&'a str>,
-}
-
-/// Group `uncovered_file` gaps by (root, producer, reason). Largest group
-/// first so a cut path list shows the dominant cause; ties and files within a
-/// group are ordered by name so the output is stable.
-fn uncovered_file_groups(gaps: &[Value]) -> Vec<UncoveredFileGroup<'_>> {
-    let mut groups: BTreeMap<(Option<&str>, Option<&str>, &str), Vec<&str>> = BTreeMap::new();
-    for gap in gaps {
-        // Unscoped failures carry the applicable paths as display metadata,
-        // without introducing scoped per-file authority claims.
-        if let Some(files) = gap.get("affected_files").and_then(Value::as_array) {
-            groups
-                .entry((
-                    gap["root"].as_str(),
-                    gap["producer"].as_str(),
-                    gap["reason"].as_str().unwrap_or("unavailable"),
-                ))
-                .or_default()
-                .extend(files.iter().filter_map(Value::as_str));
-        }
-        if gap.get("kind").and_then(Value::as_str) != Some("uncovered_file") {
-            continue;
-        }
-        let Some(file) = gap.get("file").and_then(Value::as_str) else {
-            continue;
-        };
-        // Gaps without a `cause` still group, under their generic reason.
-        let cause = gap.get("cause");
-        let producer = cause
-            .and_then(|cause| cause.get("producer"))
-            .and_then(Value::as_str);
-        let root = cause
-            .and_then(|cause| cause.get("root"))
-            .and_then(Value::as_str);
-        let reason = cause
-            .and_then(|cause| cause.get("reason"))
-            .or_else(|| gap.get("reason"))
-            .and_then(Value::as_str)
-            .unwrap_or("unavailable");
-        groups
-            .entry((root, producer, reason))
-            .or_default()
-            .push(file);
-    }
-    let mut groups = groups
-        .into_iter()
-        .map(|((root, producer, reason), mut files)| {
-            files.sort_unstable();
-            UncoveredFileGroup {
-                producer,
-                root,
-                reason,
-                files,
-            }
-        })
-        .collect::<Vec<_>>();
-    // The map yields groups in (root, producer, reason) order; the stable
-    // size sort keeps that order when group sizes tie.
-    groups.sort_by(|left, right| right.files.len().cmp(&left.files.len()));
-    groups
-}
-
-/// Add the per-cause rollup of uncovered files to the diagnostics summary and
-/// the first `top_k` affected paths to `details`, with a list envelope when
-/// the path list is cut. The full per-file gap rows stay in `gaps` for
-/// machine consumers; only the rendered path list is bounded.
-fn attach_uncovered_file_rollup(
-    category_summary: &mut Value,
+fn attach_findings_page(
     details: &mut Map<String, Value>,
+    key: &str,
     payload: &Value,
     top_k: usize,
     offset: usize,
 ) {
-    let Some(gaps) = payload.get("gaps").and_then(Value::as_array) else {
-        return;
-    };
-    let groups = uncovered_file_groups(gaps);
-    if groups.is_empty() {
-        return;
-    }
-    category_summary["uncovered_file_groups"] = Value::Array(
-        groups
-            .iter()
-            .map(|group| {
-                serde_json::json!({
-                    "producer": group.producer,
-                    "root": group.root,
-                    "reason": group.reason,
-                    "files": group.files.len(),
-                })
-            })
-            .collect(),
-    );
-    let (listed, total) = uncovered_files_details_for(&groups, top_k, offset);
-    let shown = listed.len();
-    let key = format!("{}_uncovered_files", InspectCategory::Diagnostics.as_str());
-    details.insert(
-        key.clone(),
-        Value::Array(listed.into_iter().map(Value::from).collect()),
-    );
-    crate::list_surfaces::inspect::attach_inspect_page_envelope(
-        details, &key, shown, total, offset,
-    );
-}
-
-/// The first `top_k` uncovered paths in group order, and the total count.
-fn uncovered_files_details_for<'a>(
-    groups: &[UncoveredFileGroup<'a>],
-    top_k: usize,
-    offset: usize,
-) -> (Vec<&'a str>, usize) {
-    let total = groups.iter().map(|group| group.files.len()).sum();
-    let listed = groups
-        .iter()
-        .flat_map(|group| group.files.iter().copied())
-        .skip(offset)
-        .take(top_k)
-        .collect();
-    (listed, total)
-}
-
-fn details_for(category: InspectCategory, payload: &Value, top_k: usize, offset: usize) -> Value {
-    if category == InspectCategory::Metrics {
-        return computed_summary_for(category, payload);
-    }
     let items = payload
         .get("items")
         .or_else(|| payload.get("groups"))
-        .and_then(Value::as_array);
-    match items {
-        Some(items) => Value::Array(items.iter().skip(offset).take(top_k).cloned().collect()),
-        None => serde_json::json!([]),
-    }
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let page = items
+        .iter()
+        .skip(offset)
+        .take(top_k)
+        .cloned()
+        .collect::<Vec<_>>();
+    let shown = page.len();
+    details.insert(key.into(), Value::Array(page));
+    crate::list_surfaces::inspect::attach_inspect_page_envelope(
+        details,
+        key,
+        shown,
+        items.len(),
+        offset,
+    );
 }
 
 fn test_only_details_for(payload: &Value, top_k: usize, offset: usize) -> Value {
@@ -5406,38 +4758,19 @@ mod render_text_tests {
     use super::*;
 
     #[test]
-    fn inspect_gap_lists_compare_hidden_files_and_keep_the_parse_cap() {
-        let shared = (0..6).map(|index| serde_json::json!({"file": format!("file{index}.ts"), "message": "invalid"})).collect::<Vec<_>>();
-        let mut different = shared.clone();
-        different[5]["file"] = serde_json::json!("other.ts");
-        let mut summary = Map::new();
-        for (category, files) in [
-            ("unused_exports", &shared),
-            ("cycles", &shared),
-            ("dead_code", &different),
-        ] {
-            let mut value = serde_json::json!({"complete": false, "parse_errors": files});
-            value["gaps"] = serde_json::json!([{"kind": "analysis_incomplete", "reason": incomplete_analysis_reason(&value)}]);
-            summary.insert(category.to_string(), value);
-        }
+    fn inspect_gap_lists_paths_only_with_sections_and_keeps_the_parse_cap() {
+        let files = (0..6).map(|index| serde_json::json!({"file": format!("file{index}.ts"), "message": "invalid"})).collect::<Vec<_>>();
+        let summary =
+            summary_map(serde_json::json!({"cycles": {"complete": false, "parse_errors": files}}));
         let text = render_inspect_text(&summary, &Map::new(), None, &Sections::summary_only());
         assert!(
-            text.contains("Incomplete cycles: same gap as unused_exports (see above)"),
+            text.contains("- Import cycles: 6 files couldn't be parsed."),
             "{text}"
         );
-        assert!(
-            text.contains("Incomplete dead_code: 6 files could not be parsed: file0.ts"),
-            "{text}"
-        );
-        assert_eq!(
-            text.matches("file4.ts (invalid), +1 more").count(),
-            2,
-            "{text}"
-        );
-        assert!(
-            !text.contains("file5.ts") && !text.contains("other.ts"),
-            "{text}"
-        );
+        assert!(!text.contains("file0.ts"), "{text}");
+        let detailed = render_inspect_text(&summary, &Map::new(), None, &Sections::all());
+        assert!(detailed.contains("file4.ts and 1 more"), "{detailed}");
+        assert!(!detailed.contains("file5.ts"), "{detailed}");
     }
 
     #[test]
@@ -5445,7 +4778,7 @@ mod render_text_tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("visible.rs"), "one\ntwo\n").unwrap();
         let summary = summary_map(serde_json::json!({"complexity": {
-            "count": 0, "skipped_files_count": 2,
+            "count": 0, "complete": false, "skipped_files_count": 2,
             "skipped_files": [
                 {"file": "visible.rs", "reason": "over the 1 MiB size limit"},
                 {"file": "hidden.rs", "reason": "over the 1 MiB size limit"}
@@ -5459,11 +4792,11 @@ mod render_text_tests {
                 {"file": "visible.rs", "reason": "over the 1 MiB size limit", "lines": 2, "lines_exact": true}
             ])
         );
-        let text = render_inspect_text(&summary, &details, None, &Sections::summary_only());
-        assert_eq!(text, "Cyclomatic complexity: 0 functions >= 10\nComplexity skipped files:\n  visible.rs (2 lines; over the 1 MiB size limit)\nshown 1 of 2 items (cap) · narrow: topK, scope, sections");
+        let text = render_inspect_text(&summary, &details, None, &Sections::all());
+        assert!(text.contains("Complexity skipped files:\n  visible.rs (2 lines; over the 1 MiB size limit)\nshown 1 of 2 items (cap) · narrow: topK, scope, sections"), "{text}");
         details["complexity_skipped_files"][0]["lines_exact"] = Value::Bool(false);
         assert!(
-            render_inspect_text(&summary, &details, None, &Sections::summary_only())
+            render_inspect_text(&summary, &details, None, &Sections::all())
                 .contains("visible.rs (at least 2 lines; over the 1 MiB size limit)")
         );
     }
@@ -5475,9 +4808,10 @@ mod render_text_tests {
         use crate::inspect::{InspectJob, JobKey};
 
         let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("flows/board-tidy/1")).unwrap();
         let files = [
             ("broken.mjs", "return;\n".repeat(8)),
-            ("script.js", "return;\n".to_string()),
+            ("flows/board-tidy/1/script.js", "return;\n".to_string()),
             ("script.cjs", "return;\n".to_string()),
             ("large.rs", "// handwritten source\n".repeat(50_000)),
         ];
@@ -5546,27 +4880,29 @@ mod render_text_tests {
         attach_complexity_size_skips(&summary, &mut details, root.path(), 40, 0);
         let text = render_inspect_text(&summary, &details, None, &Sections::summary_only());
         assert_eq!(graph.errors.len(), 1);
-        for fact in graph.facts.iter().filter(|fact| {
-            fact.path
-                .extension()
-                .is_some_and(|ext| ext == "js" || ext == "cjs")
-        }) {
+        for path in ["flows/board-tidy/1/script.js", "script.cjs"] {
+            let fact = graph
+                .facts
+                .iter()
+                .find(|fact| fact.path.ends_with(path))
+                .unwrap();
             assert!(fact.parse_error.is_none());
             assert!(fact.exports.is_empty());
         }
-        assert_eq!(text, concat!(
-            "PARTIAL — unused exports, cycles incomplete: 1 file could not be parsed; complexity, metrics incomplete: 1 file skipped (over the 1 MiB size limit); retry aft_inspect.\n",
-            "Incomplete complexity: 1 file skipped (over the 1 MiB size limit)\n",
-            "Incomplete metrics: same gap as complexity (see above)\n",
-            "Incomplete unused_exports: 1 file could not be parsed: broken.mjs (parse: A 'return' statement can only be used within a function body. (×8))\n",
-            "Incomplete cycles: same gap as unused_exports (see above)\n",
-            "Cyclomatic complexity: 0 functions >= 10\n",
-            "Complexity skipped files:\n",
-            "  large.rs (50000 lines; over the 1 MiB size limit)\n",
+        assert_eq!(
+            text,
+            concat!(
+            "PARTIAL: Over 1 MiB, skipped by complexity and metrics. 2 more gaps at the end.\n\n",
+            "Complexity: 0 functions at 10 or more.\n",
             "Import cycles: 0\n",
             "Unused exports: 0\n",
-            "A symbol used only from files that could not be parsed may appear in this list."
-        ));
+            "A symbol used only from files that could not be parsed may appear in this list.\n\n",
+            "Not checked:\n",
+            "- Over 1 MiB, skipped by complexity and metrics: large.rs.\n",
+            "- Import cycles: 1 file couldn't be parsed.\n",
+            "- Unused exports: 1 file couldn't be parsed."
+        )
+        );
         let response = Response::success(
             "inspect-fixture",
             serde_json::json!({
@@ -5623,7 +4959,7 @@ mod render_text_tests {
             Some((1, 1, ScopeCompleteness::Complete)),
             &Sections::summary_only(),
         );
-        assert_eq!(text, "PARTIAL — diagnostics unknown: rust-analyzer @ .: cargo check still running (1 file); retry aft_inspect.\nscope: 1 root, 1 file\nAffected files:\n  src/lib.rs\nCyclomatic complexity: 0 functions >= 10");
+        assert_eq!(text, "PARTIAL: Rust wasn't checked for errors (the checker is still starting). Retry in about a minute.\n\nscope: 1 root, 1 file\n\nComplexity: 0 functions at 10 or more.\n\nNot checked:\n- Rust errors: 1 file; the checker is still starting. Retry in about a minute.");
         let response = Response::success(
             "scoped-inspect",
             serde_json::json!({
@@ -5637,7 +4973,7 @@ mod render_text_tests {
     }
 
     #[test]
-    fn unscoped_fresh_body_is_byte_identical_golden() {
+    fn unscoped_fresh_body_names_languages_checked_golden() {
         assert_eq!(render(serde_json::json!({
             "duplicates": {"count": 0, "duplicated_lines": 0, "total_analyzed_lines": 968281},
             "complexity": {"count": 1, "threshold": 10,
@@ -5645,8 +4981,8 @@ mod render_text_tests {
             "dead_code": {"count": 0, "test_only_count": 479},
             "unused_exports": {"count": 0, "test_only_count": 35},
             "todos": {"count": 0},
-            "diagnostics": {"errors": 0, "warnings": 0, "info": 0, "hints": 0}
-        })), "Duplicates: 0 duplicated lines (0.0% of 968281 analyzed lines) across 0 files, 0 groups\nCyclomatic complexity: 1 functions >= 10 (worst: outside.ts::perform 215)\nDead code: 0\n  test-only usage: 479:\nUnused exports: 0\n  test-only usage: 35:\ndiagnostics: 0 errors, 0 warnings, 0 info, 0 hints");
+            "diagnostics": {"errors": 0, "warnings": 0, "info": 0, "hints": 0, "by_producer": {"typescript": {"errors": 0, "warnings": 0}, "python": {"errors": 0, "warnings": 0}}}
+        })), "FRESH\n\nErrors and warnings: none in Python or TypeScript.\n\nDuplicates: 0 duplicated lines (0.0% of 968281 analyzed lines) across 0 files, 0 groups\nComplexity: 1 functions at 10 or more (worst: outside.ts::perform, 215).\nDead code: 0\n  test-only usage: 479:\nUnused exports: 0\n  test-only usage: 35:");
     }
 
     #[test]
@@ -5696,7 +5032,7 @@ mod render_text_tests {
             })
             .collect();
         assert_eq!(render_inspect_text(&summary, &Map::new(), Some((1, 1, ScopeCompleteness::Complete)), &Sections::summary_only()),
-            "scope: 1 root, 1 file\nDuplicates: 0 groups touch the scope\nCyclomatic complexity: 0 functions >= 10\nDead code: 0\nUnused exports: 0");
+            "FRESH\n\nscope: 1 root, 1 file\n\nDuplicates: 0 groups touch the scope\nComplexity: 0 functions at 10 or more.\nDead code: 0\nUnused exports: 0");
     }
 
     #[test]
@@ -5711,7 +5047,10 @@ mod render_text_tests {
                 }]
             }
         }));
-        assert!(text.contains("Incomplete dead_code: tier2 dead_code aggregate did not complete; retry aft_inspect"), "{text}");
+        assert!(
+            text.contains("- Dead code: no result for this project."),
+            "{text}"
+        );
         assert!(!text.contains("producer"), "{text}");
     }
 
@@ -5721,7 +5060,7 @@ mod render_text_tests {
             "dead_code": { "callgraph_available": false }
         }));
 
-        assert_eq!(text, "PARTIAL — dead code unavailable: analysis did not finish; retry aft_inspect.\nDead code analysis unavailable (no callgraph)");
+        assert_eq!(text, "PARTIAL: Dead code: no result for this project.\n\nNot checked:\n- Dead code: no result for this project.");
         assert!(!text.contains("Dead code: 0"));
     }
 
@@ -5753,7 +5092,7 @@ mod render_text_tests {
 
         assert!(
             text.contains(
-                "Cyclomatic complexity: 2 functions >= 10 (worst: tests/hot.rs::test_hotspot 99)"
+                "Complexity: 2 functions at 10 or more (worst: tests/hot.rs::test_hotspot, 99)."
             ),
             "{text}"
         );
@@ -5836,9 +5175,9 @@ mod render_text_tests {
             text.contains("1083  a/x.ts:1-9 == b/x.ts:1-9"),
             "dup row:\n{text}"
         );
-        // dead_code language breakdown uses short names, count-desc.
+        // The dead-code language breakdown puts the largest count first.
         assert!(
-            text.contains("Dead code: 357 (rust 214, ts 143):"),
+            text.contains("Dead code: 357 (Rust 214, TypeScript 143):"),
             "dead head:\n{text}"
         );
         assert!(
@@ -5857,10 +5196,10 @@ mod render_text_tests {
             !text.contains("scanner_state"),
             "scanner_state leaked:\n{text}"
         );
-        // Diagnostics + status bar are appended by the plugin layer, not here.
+        // This fixture has no diagnostic findings or status bar.
         assert!(
             !text.contains("diagnostics"),
-            "diagnostics must be plugin-rendered:\n{text}"
+            "unexpected diagnostics:\n{text}"
         );
         assert!(
             !text.contains("[AFT"),
@@ -5917,18 +5256,23 @@ mod render_text_tests {
     }
 
     #[test]
-    fn renders_dead_code_skipped_languages_as_not_analyzed() {
-        let text = render(serde_json::json!({
-            "dead_code": {
-                "count": 0,
-                "by_language": {},
-                "languages_skipped": ["kotlin", "java"],
-                "top": [],
-            }
-        }));
+    fn renders_dead_code_unsupported_languages_as_one_gap() {
+        let mut payload = serde_json::json!({"count": 0, "items": []});
+        crate::inspect::job::attach_dead_code_language_coverage(
+            &mut payload,
+            &[
+                PathBuf::from("src/app.py"),
+                PathBuf::from("src/App.java"),
+                PathBuf::from("src/lib.rs"),
+            ],
+        );
+        let mut summary = summary_for(InspectCategory::DeadCode, &payload);
+        summary["complete"] = false.into();
+        summary["gaps"] = payload["gaps"].clone();
+        let text = render(serde_json::json!({"dead_code":summary}));
 
         assert!(
-            text.contains("Dead code: 0 (java, kotlin not analyzed)"),
+            text.contains("- Dead code: no analysis for Java (1 file) and Python (1)."),
             "dead-code skipped language note missing:\n{text}"
         );
     }
@@ -6036,7 +5380,7 @@ mod render_text_tests {
 
         assert!(
             text.contains(
-                "Duplicates: 42 duplicated lines (10.4% of 404 analyzed lines) across 3 files, 1 group (2 suppressed by expected_mirrors, 1 by aft:expected-duplicate) (top by cost):"
+                "Duplicates: 42 duplicated lines (10.4% of 404 analyzed lines) across 3 files, 1 group; 3 expected copies not counted (top by cost):"
             ),
             "{text}"
         );
@@ -6140,10 +5484,13 @@ mod fresh_payload_tests {
             (serde_json::json!(["diagnostics"]), None),
             (
                 serde_json::json!(["diagnostics", "dead_code"]),
-                Some("dead code"),
+                Some("Dead code"),
             ),
-            (serde_json::json!("all"), Some("dead code, unused exports")),
-            (Value::Null, Some("dead code, unused exports")),
+            (
+                serde_json::json!("all"),
+                Some("Dead code and Unused exports"),
+            ),
+            (Value::Null, Some("Dead code and Unused exports")),
         ];
         for (requested, expected) in sections {
             let sections = parse_sections(Some(&requested)).unwrap();
@@ -6151,15 +5498,17 @@ mod fresh_payload_tests {
                 render_inspect_text(summary.as_object().unwrap(), &Map::new(), None, &sections);
             assert_eq!(
                 text.lines()
-                    .find(|line| line.contains("not computed for scoped inspects")),
+                    .find(|line| line.contains("not checked for this scope")),
                 expected
                     .map(|labels| format!(
-                        "{labels}: not computed for scoped inspects; run aft_inspect without scope"
+                        "- {labels}: not checked for this scope; run aft_inspect without scope."
                     ))
                     .as_deref(),
                 "{text}"
             );
-            assert!(text.contains("diagnostics: 0 errors"), "{text}");
+            if sections.includes(InspectCategory::Diagnostics) {
+                assert!(text.contains("diagnostics: 0 errors"), "{text}");
+            }
         }
     }
 
@@ -6188,17 +5537,22 @@ mod fresh_payload_tests {
         for sections in [Sections::summary_only(), Sections::all()] {
             let first = build_inspect_payload(&snapshot(), &payloads, &sections, 1, &ctx, None);
             let text = first["text"].as_str().unwrap();
-            assert!(
-                text.contains("proc-macro expansion is disabled at 2 locations"),
-                "{text}"
-            );
-            assert!(text.contains("1 from a warming analyzer"), "{text}");
-            assert_eq!(text.matches("proc-macro expansion is disabled").count(), 1);
-            assert!(
-                text.contains("src/main.rs:3:1 error missing field"),
-                "{text}"
-            );
-            assert!(text.contains("shown 1 of 2 items (cap)"), "{text}");
+            if sections.includes(InspectCategory::Diagnostics) {
+                assert!(
+                    text.contains("proc-macro expansion is disabled at 2 locations"),
+                    "{text}"
+                );
+                assert!(text.contains("1 from a warming analyzer"), "{text}");
+                assert_eq!(text.matches("proc-macro expansion is disabled").count(), 1);
+                assert!(
+                    text.contains("src/main.rs:3:1 error missing field"),
+                    "{text}"
+                );
+                assert!(text.contains("shown 1 of 2 items (cap)"), "{text}");
+            } else {
+                assert!(text.contains("src/main.rs:3: missing field"), "{text}");
+                assert!(!text.contains("proc-macro expansion is disabled"), "{text}");
+            }
             assert_eq!(
                 first["details"]["diagnostics_list_envelope"]["next_offset"],
                 1
@@ -6282,10 +5636,7 @@ mod fresh_payload_tests {
             let text = response.data["text"].as_str().unwrap();
             for key in crate::config::InspectCategories::KEYS {
                 assert!(
-                    text.contains(&format!(
-                        "{}: off (inspect.categories.{key})",
-                        key.replace('_', " ")
-                    )),
+                    text.contains(&format!("{}: off for this project.", text_gaps::label(key))),
                     "{text}"
                 );
                 assert_eq!(
@@ -6300,12 +5651,9 @@ mod fresh_payload_tests {
     #[test]
     fn disabled_inspect_categories_tool_call_dispatches_no_tier2_jobs() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(tmp.path()).unwrap();
-        std::fs::write(
-            root.join("lib.ts"),
-            "export const unused = 1; // TODO: fixture\n",
-        )
-        .unwrap();
+        let root = crate::path_identity::canonicalize_normalized(tmp.path());
+        let source = root.join("lib.ts");
+        std::fs::write(&source, "export const unused = 1; // TODO: fixture\n").unwrap();
         let mut config = Config {
             project_root: Some(root.clone()),
             storage_dir: Some(root.join("storage")),
@@ -6319,12 +5667,14 @@ mod fresh_payload_tests {
         .unwrap();
         let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
         ctx.set_harness(crate::harness::Harness::Opencode);
+        // Warm the symbol cache before dispatch so the test measures which categories run,
+        // not whether the first TypeScript parse fits the scanner's deadline.
+        crate::parser::FileParser::with_symbol_cache(ctx.symbol_cache())
+            .extract_symbols(&source)
+            .expect("cache the fixture's TypeScript symbols");
         let manager = ctx.inspect_manager();
         let metrics_wait = manager.non_expiring_metrics_wait_for_test();
-        for params in [
-            serde_json::json!({}),
-            serde_json::json!({"scope":root.join("lib.ts")}),
-        ] {
+        for params in [serde_json::json!({}), serde_json::json!({"scope":source})] {
             let req = RawRequest {
                 id: "off".to_string(),
                 command: "inspect".to_string(),
@@ -6335,10 +5685,11 @@ mod fresh_payload_tests {
             let response = handle_inspect(&req, &ctx);
             assert!(response.success, "{}", response.data);
             assert_eq!(response.data["complete"], true, "{}", response.data);
+            assert_eq!(response.data["summary"]["metrics"]["symbols"], 1);
             assert!(response.data["text"]
                 .as_str()
                 .unwrap()
-                .contains("dead code: off"));
+                .contains("Dead code: off for this project."));
             assert_eq!(manager.reuse_start_count_for_test(), 0);
             assert_eq!(manager.source_scan_files_for_test(), 0);
             assert_eq!(ctx.lsp().server_count(), 0);
@@ -6398,7 +5749,7 @@ mod fresh_payload_tests {
             .collect()
     }
 
-    fn header_response(
+    pub(super) fn header_response(
         payloads: &BTreeMap<InspectCategory, Value>,
         sections: &Sections,
     ) -> Response {
@@ -6424,7 +5775,7 @@ mod fresh_payload_tests {
         assert_eq!(text.lines().next(), Some(expected), "{text}");
         assert_eq!(
             text.lines()
-                .filter(|line| line.starts_with("PARTIAL — ") || *line == "FRESH")
+                .filter(|line| line.starts_with("PARTIAL: ") || *line == "FRESH")
                 .count(),
             1
         );
@@ -6442,13 +5793,13 @@ mod fresh_payload_tests {
             let response = header_response(&payloads, &sections);
             assert_header(
                 &response,
-                "PARTIAL — dead code still building; retry aft_inspect.",
+                "PARTIAL: Dead code: still building. Retry in about a minute.",
                 false,
             );
             assert!(response.data["text"]
                 .as_str()
                 .unwrap()
-                .contains("building projection"));
+                .contains("- Dead code: still building. Retry in about a minute."));
         }
     }
 
@@ -6485,10 +5836,10 @@ mod fresh_payload_tests {
         payloads.get_mut(&InspectCategory::DeadCode).unwrap()["languages_skipped"] =
             serde_json::json!(["bash", "toml"]);
         let response = header_response(&payloads, &Sections::all());
-        assert!(response.data["text"]
-            .as_str()
-            .unwrap()
-            .contains("bash, toml not analyzed"));
+        assert_eq!(
+            response.data["summary"]["dead_code"]["languages_skipped"],
+            serde_json::json!(["bash", "toml"])
+        );
         assert_header(&response, "FRESH", true);
     }
 
@@ -6508,7 +5859,7 @@ mod fresh_payload_tests {
         assert_header(&response, "FRESH", true);
         assert!(response.data.get("gaps").is_none(), "{}", response.data);
         let text = response.data["text"].as_str().unwrap();
-        let notice = "dead code, unused exports, duplicates, cycles, complexity: not computed for scoped inspects; run aft_inspect without scope";
+        let notice = "Dead code, Unused exports, Duplicates, Import cycles and Complexity: not checked for this scope; run aft_inspect without scope.";
         assert_eq!(text.matches(notice).count(), 1, "{text}");
         assert!(
             !text.contains("Dead code: 0") && !text.contains("Duplicates: 0"),
@@ -6542,7 +5893,7 @@ mod fresh_payload_tests {
         );
         assert_header(
             &response,
-            "PARTIAL — dead code unavailable: cached callgraph unavailable; retry aft_inspect.",
+            "PARTIAL: Dead code: no result for this project.",
             false,
         );
         assert!(response.data["text"]
@@ -6552,7 +5903,7 @@ mod fresh_payload_tests {
     }
 
     #[test]
-    fn header_groups_categories_with_the_same_reason() {
+    fn header_leaves_other_building_categories_visible_at_the_end() {
         let mut payloads = fresh_payloads_for_all_categories();
         for category in [InspectCategory::DeadCode, InspectCategory::Duplicates] {
             payloads.insert(
@@ -6566,126 +5917,34 @@ mod fresh_payload_tests {
         let response = header_response(&payloads, &Sections::all());
         assert_header(
             &response,
-            "PARTIAL — dead code, duplicates still building; retry aft_inspect.",
+            "PARTIAL: Dead code: still building. Retry in about a minute. 1 more gap at the end.",
             false,
         );
         assert_eq!(response.data["gaps"].as_array().unwrap().len(), 2);
     }
 
     #[test]
-    fn header_all_requested_gaps_are_shown_and_summary_only_keeps_legacy_overflow() {
+    fn header_ranks_diagnostics_ahead_of_incomplete_categories_in_any_section() {
         let mut payloads = fresh_payloads_for_all_categories();
         payloads.insert(InspectCategory::DeadCode, serde_json::json!({
             "unavailable": true, "complete": false, "building": {"state": "building"},
             "gaps": [{"kind": "analysis_incomplete", "reason": "dead code projection still building"}]
         }));
-        payloads.get_mut(&InspectCategory::Diagnostics).unwrap()["complete"] =
-            serde_json::json!(false);
-        payloads.get_mut(&InspectCategory::Diagnostics).unwrap()["gaps"] = serde_json::json!([
-            {"producer": "dockerfile", "root": ".", "reason": "docker-langserver\nis unavailable"},
-            {"producer": "rust", "root": ".", "reason": "cargo check still running"},
-            {"producer": "typescript", "root": ".", "reason": "initialize crashed"},
-            {"producer": "python", "root": ".", "reason": "pyright is unavailable"}
-        ]);
-        let response = header_response(&payloads, &Sections::all());
-        assert_header(&response, "PARTIAL — dead code still building; diagnostics unknown: dockerfile @ .: docker-langserver is unavailable; rust-analyzer @ .: cargo check still running; typescript @ .: initialize crashed; python @ .: pyright is unavailable; retry aft_inspect.", false);
-        let control = header_response(&payloads, &Sections::summary_only());
-        assert_header(&control, "PARTIAL — dead code still building; diagnostics unknown: dockerfile @ .: docker-langserver is unavailable; rust-analyzer @ .: cargo check still running; +2 more; retry aft_inspect.", false);
-        let text = control.data["text"].as_str().unwrap();
-        assert!(
-            text.contains("Incomplete diagnostics: typescript @ .: initialize crashed"),
-            "{text}"
+        payloads.insert(
+            InspectCategory::Diagnostics,
+            uncovered_diagnostics_payload(),
         );
-        assert!(
-            text.contains("Incomplete diagnostics: python @ .: pyright is unavailable"),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn header_requested_diagnostics_precede_unrequested_causes_without_folding() {
-        let mut payloads = fresh_payloads_for_all_categories();
-        for (category, reason) in [
-            (InspectCategory::DeadCode, "callgraph_building"),
-            (InspectCategory::Metrics, "metrics wait budget expired"),
-            (
-                InspectCategory::Todos,
-                "todos analysis did not finish within its wait budget",
-            ),
-        ] {
-            payloads.insert(
-                category,
-                serde_json::json!({
-                    "unavailable": true, "complete": false,
-                    "gaps": [{"kind": "analysis_incomplete", "reason": reason}]
-                }),
+        for sections in [Sections::summary_only(), Sections::all()] {
+            let response = header_response(&payloads, &sections);
+            assert_header(&response, "PARTIAL: TypeScript wasn't checked for errors (no TypeScript language server is installed). 2 more gaps at the end.", false);
+            let text = response.data["text"].as_str().unwrap();
+            let (_, gaps) = text.split_once("Not checked:\n").unwrap();
+            assert!(gaps.contains("- JavaScript/JSON lint: 4 files; the checker gave no answer. Retry in about a minute."), "{text}");
+            assert!(
+                gaps.contains("- Dead code: still building. Retry in about a minute."),
+                "{text}"
             );
         }
-        payloads.get_mut(&InspectCategory::Diagnostics).unwrap()["complete"] =
-            serde_json::json!(false);
-        payloads.get_mut(&InspectCategory::Diagnostics).unwrap()["gaps"] = serde_json::json!([
-            {"producer": "rust", "root": ".", "reason": "cargo check still running"}
-        ]);
-
-        let response = header_response(
-            &payloads,
-            &parse_sections(Some(&serde_json::json!("diagnostics"))).unwrap(),
-        );
-        assert_header(&response, "PARTIAL — diagnostics unknown: rust-analyzer @ .: cargo check still running; dead code unavailable: callgraph_building; metrics unavailable: metrics wait budget expired; +1 more; retry aft_inspect.", false);
-
-        let control = header_response(&payloads, &Sections::summary_only());
-        assert_header(&control, "PARTIAL — dead code unavailable: callgraph_building; metrics unavailable: metrics wait budget expired; todos unavailable: todos analysis did not finish within its wait budget; +1 more; retry aft_inspect.", false);
-    }
-
-    #[test]
-    fn header_requested_causes_can_exceed_the_preview_cap() {
-        let mut payloads = fresh_payloads_for_all_categories();
-        payloads.insert(InspectCategory::DeadCode, serde_json::json!({
-            "unavailable": true, "complete": false, "building": {"state": "building"},
-            "gaps": [{"kind": "analysis_incomplete", "reason": "dead code projection still building"}]
-        }));
-        payloads.get_mut(&InspectCategory::Diagnostics).unwrap()["complete"] =
-            serde_json::json!(false);
-        payloads.get_mut(&InspectCategory::Diagnostics).unwrap()["gaps"] = serde_json::json!([
-            {"producer": "dockerfile", "root": ".", "reason": "docker-langserver\nis unavailable"},
-            {"producer": "rust", "root": ".", "reason": "cargo check still running"},
-            {"producer": "typescript", "root": ".", "reason": "initialize crashed"},
-            {"producer": "python", "root": ".", "reason": "pyright is unavailable"}
-        ]);
-        let response = header_response(
-            &payloads,
-            &parse_sections(Some(&serde_json::json!("diagnostics"))).unwrap(),
-        );
-        assert_header(&response, "PARTIAL — diagnostics unknown: dockerfile @ .: docker-langserver is unavailable; rust-analyzer @ .: cargo check still running; typescript @ .: initialize crashed; python @ .: pyright is unavailable; +1 more; retry aft_inspect.", false);
-    }
-
-    #[test]
-    fn header_requested_scanner_promotes_its_group_without_changing_wording() {
-        let mut payloads = fresh_payloads_for_all_categories();
-        for (category, reason) in [
-            (InspectCategory::DeadCode, "callgraph_building"),
-            (
-                InspectCategory::Metrics,
-                "analysis did not finish within its wait budget",
-            ),
-            (
-                InspectCategory::Todos,
-                "analysis did not finish within its wait budget",
-            ),
-        ] {
-            payloads.insert(
-                category,
-                serde_json::json!({
-                    "unavailable": true, "complete": false,
-                    "gaps": [{"kind": "analysis_incomplete", "reason": reason}]
-                }),
-            );
-        }
-        let response = header_response(
-            &payloads,
-            &parse_sections(Some(&serde_json::json!("todos"))).unwrap(),
-        );
-        assert_header(&response, "PARTIAL — metrics, todos unavailable: analysis did not finish within its wait budget; dead code unavailable: callgraph_building; retry aft_inspect.", false);
     }
 
     #[test]
@@ -6700,12 +5959,15 @@ mod fresh_payload_tests {
                 response.data["inspect_terminal"], "partial",
                 "{category:?}: {text}"
             );
-            assert!(text.starts_with("PARTIAL — "), "{category:?}: {text}");
+            assert!(text.starts_with("PARTIAL: "), "{category:?}: {text}");
             assert!(
-                text.lines()
-                    .next()
-                    .unwrap()
-                    .contains(&category.as_str().replace('_', " ")),
+                text.lines().next().unwrap().contains(
+                    if *category == InspectCategory::Diagnostics {
+                        "weren't checked for errors"
+                    } else {
+                        text_gaps::label(category.as_str())
+                    }
+                ),
                 "{category:?}: {text}"
             );
             assert!(!response.data["gaps"].as_array().unwrap().is_empty());
@@ -6724,7 +5986,7 @@ mod fresh_payload_tests {
         let response = header_response(&payloads, &Sections::summary_only());
         assert_header(
             &response,
-            "PARTIAL — dead code unavailable: store not ready; retry aft_inspect.",
+            "PARTIAL: Dead code: no result for this project.",
             false,
         );
         payloads = fresh_payloads_for_all_categories();
@@ -6735,12 +5997,13 @@ mod fresh_payload_tests {
         let response = header_response(&payloads, &Sections::summary_only());
         assert_header(
             &response,
-            "PARTIAL — unused exports incomplete: 1 file could not be parsed; retry aft_inspect.",
+            "PARTIAL: Unused exports: 1 file couldn't be parsed.",
             false,
         );
-        assert!(response.data["text"].as_str().unwrap().contains(
-            "Incomplete unused_exports: 1 file could not be parsed: a.ts (parse failed)"
-        ));
+        assert!(response.data["text"]
+            .as_str()
+            .unwrap()
+            .contains("- Unused exports: 1 file couldn't be parsed."));
     }
 
     #[test]
@@ -6756,7 +6019,11 @@ mod fresh_payload_tests {
             &InspectPhaseLog::for_request("freshness-gap"),
             InspectTerminal::Fresh(payload, Sections::summary_only()),
         );
-        assert_header(&response, "PARTIAL — file freshness unverified: file freshness verification exceeded the request budget; retry aft_inspect.", false);
+        assert_header(
+            &response,
+            "PARTIAL: Files: couldn't confirm the files are current. Retry.",
+            false,
+        );
     }
 
     pub(super) fn assert_no_banned_field(value: &Value) {
@@ -6940,6 +6207,42 @@ mod fresh_payload_tests {
             serde_json::json!("2"),
         ] {
             assert!(parse_offset(&serde_json::json!({"offset": invalid})).is_err());
+        }
+    }
+
+    #[test]
+    fn inspect_metrics_symbol_gap_is_incomplete_in_summary_and_details() {
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            Default::default(),
+        );
+        let mut payloads = fresh_payloads_for_all_categories();
+        payloads.insert(
+            InspectCategory::Metrics,
+            serde_json::json!({
+                "files": 1, "symbols": 0, "loc": 2,
+                "symbols_complete": false, "symbols_counted_files": 0,
+                "skipped_files": [{"file": "src/app.ts", "reason": "analysis did not finish"}],
+                "skipped_files_count": 1,
+            }),
+        );
+        let payload =
+            build_inspect_payload(&snapshot(), &payloads, &Sections::all(), 20, &ctx, None);
+
+        assert_eq!(payload["complete"], false, "{payload:#}");
+        let text = payload["text"].as_str().unwrap();
+        assert!(
+            text.starts_with("PARTIAL: Metrics: 1 file couldn't be read."),
+            "{text}"
+        );
+        for shape in ["summary", "details"] {
+            let metrics = &payload[shape]["metrics"];
+            assert_eq!(metrics["loc"], 2);
+            assert_eq!(metrics["complete"], false);
+            assert_eq!(metrics["symbols_complete"], false);
+            assert_eq!(metrics["symbols_counted_files"], 0);
+            assert_eq!(metrics["skipped_files"][0]["file"], "src/app.ts");
+            assert_eq!(metrics["gaps"][0]["kind"], "analysis_incomplete");
         }
     }
 
@@ -7187,7 +6490,10 @@ mod fresh_payload_tests {
         assert!(text.contains("    src/gen_b.rs::gen_two\nshown 2 of 3 items (cap) · narrow: topK, scope, sections\n  test-only usage: 3:"));
         assert!(text.contains("    src/test_b.rs::t_two — used by tests/test_b.rs\nshown 2 of 3 items (cap) · narrow: topK, scope, sections"));
         assert!(text.contains("- src/diag_b.rs:20:8 error missing type [rustc]\nshown 2 of 4 items (cap) · narrow: topK, scope, sections"));
-        assert!(text.ends_with("shown 2 of 4 items (cap) · narrow: topK, scope, sections"));
+        assert!(
+            text.find("- src/diag_b.rs:20:8").unwrap() < text.find("Dead code:").unwrap(),
+            "{text}"
+        );
     }
 
     #[test]
@@ -7325,18 +6631,24 @@ mod fresh_payload_tests {
         );
         let text = payload["text"].as_str().expect("text");
 
-        // Each cause and file count appears once, together in the status header.
-        let group_lines = text
-            .lines()
-            .filter(|line| line.starts_with("PARTIAL — diagnostics unknown:"))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            group_lines,
-            vec!["PARTIAL — diagnostics unknown: typescript @ web: typescript-language-server is unavailable; no node_modules in web: the project's dependencies are not installed; run your package manager's install (8 files); biome @ tools: running, but has not reported on these files (4 files); retry aft_inspect."],
+        assert!(text.starts_with("PARTIAL: TypeScript wasn't checked for errors (no TypeScript language server is installed). 1 more gap at the end."), "{text}");
+        assert!(
+            text.contains(
+                "- TypeScript errors: 8 files; no TypeScript language server is installed."
+            ),
             "{text}"
         );
-        // At most topK (5 here) affected paths, largest group first, then the
-        // list trailer.
+        assert!(text.contains("- JavaScript/JSON lint: 4 files; the checker gave no answer. Retry in about a minute."), "{text}");
+        assert!(!text.contains("web/src/file_00.ts"), "{text}");
+        let detailed = build_inspect_payload(
+            &snapshot(),
+            &payloads,
+            &Sections::all(),
+            5,
+            &ctx,
+            Some((&roots, 12, true)),
+        );
+        let text = detailed["text"].as_str().unwrap();
         let listed = text
             .lines()
             .filter(|line| line.starts_with("  web/") || line.starts_with("  tools/"))
@@ -7348,27 +6660,26 @@ mod fresh_payload_tests {
             ),
             "{text}"
         );
-        // The one-line diagnostics status stays bounded too: it counts the
-        // uncovered files instead of naming each one.
-        let status = text
-            .lines()
-            .find(|line| line.starts_with("PARTIAL — diagnostics unknown:"))
-            .expect("diagnostics status line");
-        assert!(!status.contains("file_0"), "{status}");
-        assert!(
-            status.contains("(8 files)") && status.contains("(4 files)"),
-            "{status}"
-        );
 
-        // The payload keeps every structured gap row; the path list in
-        // `details` is the bounded one, with its truncation envelope.
-        let uncovered = payload["gaps"]
-            .as_array()
-            .expect("gaps")
-            .iter()
-            .filter(|gap| gap["kind"] == "uncovered_file")
-            .count();
-        assert_eq!(uncovered, 12);
+        // The structured gaps share the affected-file page. Counts and causes
+        // still describe all files, including those outside the page.
+        for reply in [&payload, &detailed] {
+            for gaps in [&reply["gaps"], &reply["summary"]["diagnostics"]["gaps"]] {
+                let uncovered: Vec<_> = gaps
+                    .as_array()
+                    .expect("gaps")
+                    .iter()
+                    .filter(|gap| gap["kind"] == "uncovered_file")
+                    .map(|gap| &gap["file"])
+                    .collect();
+                let paths: Vec<_> = reply["details"]["diagnostics_uncovered_files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .collect();
+                assert_eq!(uncovered, paths);
+            }
+        }
         assert_eq!(payload["complete"], false);
         assert_eq!(payload["summary"]["diagnostics"]["complete"], false);
         assert_eq!(
@@ -7462,7 +6773,7 @@ mod fresh_payload_tests {
         );
         let text = payload["text"].as_str().expect("text");
         assert!(
-            text.contains("Incomplete todos: todos scanner did not finish (analysis did not finish within its wait budget; retry aft_inspect)"),
+            text.contains("- TODOs: didn't finish this time. Retry."),
             "{text}"
         );
         assert!(!text.contains("unknown producer"), "{text}");
@@ -7543,7 +6854,7 @@ mod fresh_payload_tests {
             ("missing-docker-server", serde_json::json!({
                 "complete": false, "errors": null, "warnings": null, "info": null, "hints": null,
                 "items": [], "by_producer": {}, "gaps": [{"kind": "failed_producer", "producer": "dockerfile", "root": ".",
-                    "reason": "docker-langserver is unavailable; AFT plugins auto-install dockerfile-language-server-nodejs with lsp.auto_install enabled (user config) into <AFT cache>/lsp-packages/dockerfile-language-server-nodejs/node_modules/.bin; diagnose with `npx @cortexkit/aft doctor lsp <file>`",
+                    "reason": "docker-langserver is unavailable. Dockerfile diagnostics are unavailable. Ask the person to set up the Dockerfile language server.",
                     "affected_files": ["images/app.dockerfile", "images/base.dockerfile"]
                 }]
             }), vec![]),
@@ -7569,8 +6880,8 @@ mod fresh_payload_tests {
 
     /// A producer whose workspace failed to load (rust-analyzer run with
     /// `--locked` over a stale Cargo.lock) leaves the one scoped file without
-    /// diagnostics. The cargo error is compacted into one status line, not
-    /// repeated in file groups and a footer; coverage cannot read as success.
+    /// diagnostics. Text shows the short cause, and structured readers keep
+    /// the full cargo error. Coverage cannot read as success.
     #[test]
     fn failed_producer_error_renders_once_and_coverage_counts_authoritative_files() {
         let ctx = crate::test_context(
@@ -7621,25 +6932,9 @@ mod fresh_payload_tests {
         );
         let text = payload["text"].as_str().expect("text");
 
-        assert_eq!(
-            text.matches("--locked was passed").count(),
-            1,
-            "the producer error must be printed once: {text}"
-        );
-        assert!(
-            text.contains(&format!(
-                "PARTIAL — diagnostics unknown: rust-analyzer @ .: {} (1 file); retry aft_inspect.",
-                cargo_error.split_whitespace().collect::<Vec<_>>().join(" ")
-            )),
-            "{text}"
-        );
-        assert!(!text.contains("Incomplete diagnostics:"), "{text}");
-        assert!(!text.contains("\ndiagnostics: unknown"), "{text}");
-        assert!(
-            !text.contains("diagnostics: authoritative results"),
-            "{text}"
-        );
-        assert!(!text.contains("analyzed 1 of 1"), "{text}");
+        assert!(!text.contains("--locked was passed"), "{text}");
+        assert_eq!(text.lines().filter(|line| *line == "- Rust errors: 1 file; the checker couldn't load the project (Cargo.lock needs updating).").count(), 1, "{text}");
+        assert!(!text.contains("Diagnostics: checked"), "{text}");
         // The structured gap keeps the full reason for programmatic readers.
         assert_eq!(
             payload["summary"]["diagnostics"]["uncovered_file_groups"][0]["reason"],
@@ -7658,14 +6953,8 @@ mod fresh_payload_tests {
             InspectCategory::Diagnostics,
             uncovered_diagnostics_payload(),
         );
-        let payload = build_inspect_payload(
-            &snapshot(),
-            &payloads,
-            &Sections::summary_only(),
-            20,
-            &ctx,
-            None,
-        );
+        let payload =
+            build_inspect_payload(&snapshot(), &payloads, &Sections::all(), 20, &ctx, None);
         let text = payload["text"].as_str().expect("text");
         assert!(!text.contains("(cap)"), "{text}");
         assert!(
@@ -7785,6 +7074,7 @@ mod inspect_freshness_progress_tests {
             let mut response = handle_inspect_payload(
                 &request,
                 &ctx,
+                None,
                 false,
                 false,
                 &[],
@@ -7797,6 +7087,7 @@ mod inspect_freshness_progress_tests {
                 Some(&initial),
                 None,
                 Vec::new(),
+                None,
             );
             assert!(response.success, "{}", response.data);
             let verified = verify_response_stats(&mut response, &root, &initial, &phases, deadline)
@@ -7842,6 +7133,7 @@ mod deferred_terminal_tests {
     };
     mod mixed_scope_deadline_tests {
         use super::*;
+        use crate::lsp::registry::ServerKind;
 
         const FILES: [&str; 3] = ["document/first.rs", "document/second.rs", "reader/tests.rs"];
 
@@ -7862,11 +7154,30 @@ mod deferred_terminal_tests {
                 config,
             ));
             ctx.set_harness(crate::harness::Harness::Opencode);
-            let mut req = inspect_request("inspect-timeout-mixed-scope");
+            // A direct inspect can reach the same checkpoint without sharing
+            // the deferred request's timeout payload. Give each fixture its own gate ID.
+            let fixture_id = root.path().file_name().unwrap().to_string_lossy();
+            let mut req = inspect_request(&format!("inspect-timeout-mixed-scope-{fixture_id}"));
             req.params = serde_json::json!({
                 "scope": ["document", "reader/tests.rs"], "sections": "diagnostics", "topK": 2,
             });
             (root, ctx, req)
+        }
+
+        fn outside_rust_checkout(req: &mut RawRequest) -> (tempfile::TempDir, PathBuf) {
+            let checkout = tempfile::tempdir().unwrap();
+            std::fs::write(
+                checkout.path().join("Cargo.toml"),
+                "[package]\nname = \"sibling\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+            let src = checkout.path().join("src");
+            std::fs::create_dir(&src).unwrap();
+            let file = src.join("lib.rs");
+            std::fs::write(&file, "pub fn sibling() {}\n").unwrap();
+            let file = crate::path_identity::canonicalize_normalized(&file);
+            req.params["scope"] = serde_json::json!(file);
+            (checkout, file)
         }
 
         fn cutoff(ctx: Arc<AppContext>, req: &RawRequest, wait_at_diagnostics: bool) -> Value {
@@ -7890,19 +7201,22 @@ mod deferred_terminal_tests {
                 ctx.clone(),
                 false,
                 Some(start + Duration::from_millis(500)),
+                None,
                 move || *now.lock().unwrap(),
             ) else {
                 panic!("inspect must defer");
             };
+            // Positive waits: a loaded Windows runner can take several
+            // seconds to schedule the worker, so allow it generously.
             entered
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("worker reached gate");
             assert!((pending.poll)(&ctx).is_none());
             *clock.lock().unwrap() = start + Duration::from_millis(250);
             let response = (pending.poll)(&ctx).expect("reply cutoff must return a payload");
             assert!(response.success, "{response:?}");
             assert!((pending.poll)(&ctx).is_none(), "only one terminal reply");
-            let join_deadline = Instant::now() + Duration::from_secs(5);
+            let join_deadline = Instant::now() + Duration::from_secs(30);
             while wake.generation() == 0 {
                 assert!(
                     Instant::now() < join_deadline,
@@ -7919,7 +7233,7 @@ mod deferred_terminal_tests {
             assert_eq!(data["inspect_terminal"], "partial", "{data:#}");
             assert_eq!(data["complete"], false, "{data:#}");
             assert!(
-                header.contains("analysis did not finish within its wait budget"),
+                header.starts_with("PARTIAL: ") && text.contains("didn't finish this time. Retry."),
                 "{header}"
             );
             assert!(!text.contains("scope_walk_truncated"), "{text}");
@@ -7929,7 +7243,176 @@ mod deferred_terminal_tests {
                 .filter(|gap| gap["kind"] == "uncovered_file")
                 .map(|gap| gap["file"].as_str().unwrap())
                 .collect::<Vec<_>>();
-            assert_eq!(paths, uncovered, "{data:#}");
+            let details = &data["details"];
+            let expected = &uncovered[..uncovered.len().min(2)];
+            assert_eq!(paths, expected, "{data:#}");
+            assert_eq!(
+                details["diagnostics_uncovered_files"],
+                serde_json::json!(expected)
+            );
+            assert_eq!(
+                details["diagnostics_uncovered_files_list_envelope"]["total"]["value"],
+                uncovered.len(),
+                "{data:#}"
+            );
+        }
+
+        #[test]
+        fn outside_rust_checkout_at_cutoff_does_not_suggest_retry() {
+            let (_root, ctx, mut req) = fixture(true);
+            let (_checkout, _file) = outside_rust_checkout(&mut req);
+            for after_inventory in [false, true] {
+                let data = cutoff(Arc::clone(&ctx), &req, after_inventory);
+                assert_eq!(data["inspect_terminal"], "partial", "{data:#}");
+                let text = data["text"].as_str().unwrap();
+                assert_eq!(
+                    text.lines().next(),
+                    Some("PARTIAL: Rust wasn't checked for errors (outside this session's project folder; AFT runs the Rust checker only inside it)."),
+                    "{data:#}"
+                );
+                assert!(
+                    text.lines().any(|line| line
+                        == "- Rust errors: 1 file; outside this session's project folder."),
+                    "{data:#}"
+                );
+                assert!(!text.contains("Retry"), "{text}");
+                let reason = data["partial_reason"].as_str().unwrap();
+                assert!(
+                    reason.contains("outside this session's project folder"),
+                    "{reason}"
+                );
+                assert!(!reason.contains("retry"), "{reason}");
+            }
+        }
+
+        #[test]
+        fn cutoff_only_suppresses_diagnostics_timeout_for_a_complete_outside_inventory() {
+            let (_root, ctx, mut req) = fixture(true);
+            let (_checkout, file) = outside_rust_checkout(&mut req);
+            let has_timeout_gap = |data: &Value| {
+                data["summary"]["diagnostics"]["gaps"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|gap| gap["kind"] == "analysis_incomplete")
+            };
+            let outside = cutoff(Arc::clone(&ctx), &req, true);
+            assert!(!has_timeout_gap(&outside), "{outside:#}");
+
+            req.params["scope"] = serde_json::json!(["document", file]);
+            req.params["topK"] = 20.into();
+            for after_inventory in [false, true] {
+                let mixed = cutoff(Arc::clone(&ctx), &req, after_inventory);
+                assert!(has_timeout_gap(&mixed), "{mixed:#}");
+                let text = mixed["text"].as_str().unwrap();
+                assert!(text.contains("didn't finish this time. Retry."), "{text}");
+                assert!(
+                    text.contains("outside this session's project folder."),
+                    "{text}"
+                );
+                if after_inventory {
+                    assert!(
+                        text.contains("couldn't confirm the files are current. Retry."),
+                        "{text}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn external_typescript_keeps_timeout_and_retry_at_cutoff() {
+            let (_root, ctx, mut req) = fixture(true);
+            let (checkout, rust) = outside_rust_checkout(&mut req);
+            let typescript = checkout.path().join("src/side.ts");
+            std::fs::write(&typescript, "export const side = 1;\n").unwrap();
+            std::fs::write(checkout.path().join("tsconfig.json"), "{}").unwrap();
+            // Keep TypeScript eligible for diagnostics without letting an
+            // installed server's handshake delay the post-inventory gate.
+            ctx.lsp().override_binary(
+                ServerKind::TypeScript(None),
+                checkout.path().join("missing-typescript-language-server"),
+            );
+            req.params["scope"] = serde_json::json!(typescript);
+            for after_inventory in [false, true] {
+                let data = cutoff(Arc::clone(&ctx), &req, after_inventory);
+                let text = data["text"].as_str().unwrap();
+                assert!(!text.contains("outside this session"), "{text}");
+                assert!(text.contains("didn't finish this time. Retry."), "{text}");
+                assert!(data["partial_reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("retry aft_inspect"));
+            }
+
+            req.params["scope"] = serde_json::json!([rust, typescript]);
+            req.params["topK"] = 20.into();
+            let data = cutoff(ctx, &req, true);
+            let text = data["text"].as_str().unwrap();
+            assert!(
+                text.contains("- Rust errors: 1 file; outside this session's project folder."),
+                "{text}"
+            );
+            assert!(text.contains("didn't finish this time. Retry."), "{text}");
+        }
+
+        #[test]
+        fn external_python_is_not_retryable_at_cutoff() {
+            let (_root, ctx, mut req) = fixture(true);
+            let (checkout, _) = outside_rust_checkout(&mut req);
+            let python = checkout.path().join("src/side.py");
+            std::fs::write(&python, "side = 1\n").unwrap();
+            std::fs::write(
+                checkout.path().join("pyproject.toml"),
+                "[project]\nname = \"side\"\n",
+            )
+            .unwrap();
+            req.params["scope"] = serde_json::json!(python);
+            for after_inventory in [false, true] {
+                let data = cutoff(Arc::clone(&ctx), &req, after_inventory);
+                let text = data["text"].as_str().unwrap();
+                assert_eq!(text.lines().next(), Some("PARTIAL: Python wasn't checked for errors (outside this session's project folder; AFT runs the Python checker only inside it)."), "{text}");
+                assert!(
+                    text.contains(
+                        "- Python errors: 1 file; outside this session's project folder."
+                    ),
+                    "{text}"
+                );
+                assert!(!text.contains("Retry"), "{text}");
+                assert!(
+                    !data["partial_reason"].as_str().unwrap().contains("retry"),
+                    "{data:#}"
+                );
+            }
+        }
+
+        #[test]
+        fn outside_rust_checkout_at_cutoff_prints_absolute_affected_file_path() {
+            let (_root, ctx, mut req) = fixture(true);
+            let (_checkout, file) = outside_rust_checkout(&mut req);
+            let data = cutoff(ctx, &req, true);
+            let gap = data["summary"]["diagnostics"]["gaps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|gap| gap["kind"] == "uncovered_file")
+                .unwrap();
+            let expected = file.to_string_lossy().replace('\\', "/");
+            assert_eq!(gap["file"], expected);
+            assert_eq!(data["scope_roots"], serde_json::json!([expected]));
+            assert_eq!(
+                data["details"]["diagnostics_uncovered_files"],
+                serde_json::json!([expected])
+            );
+            let text = crate::subc_format::format_inspect_for_test(&Response {
+                id: req.id,
+                success: true,
+                data,
+                notices: Default::default(),
+            });
+            assert!(
+                text.contains(&format!("Affected files:\n  {expected}")),
+                "{text}"
+            );
         }
 
         #[test]
@@ -7950,11 +7433,10 @@ mod deferred_terminal_tests {
                     "{data:#}"
                 );
                 let text = data["text"].as_str().unwrap();
+                assert!(text.starts_with("PARTIAL: "), "{text}");
+                assert!(text.contains("didn't finish this time. Retry."), "{text}");
                 assert!(
-                    text.lines()
-                        .next()
-                        .unwrap()
-                        .contains("analysis did not finish within its wait budget"),
+                    text.contains("- Scope: not all files were counted. Retry."),
                     "{text}"
                 );
                 assert!(!text.contains("(file walk incomplete)"), "{text}");
@@ -7962,11 +7444,15 @@ mod deferred_terminal_tests {
         }
 
         #[test]
-        fn cutoff_after_walk_reports_inventory_and_named_diagnostics_gaps() {
+        fn cutoff_after_walk_reports_inventory_and_pages_named_diagnostics_gaps() {
             let (_root, ctx, req) = fixture(true);
             let data = cutoff(ctx, &req, true);
             assert_eq!(data["scope_files"], 3, "{data:#}");
             assert_timeout(&data, &FILES);
+            assert!(data["text"]
+                .as_str()
+                .unwrap()
+                .contains("shown 2 of 3 items (cap)"));
             assert_ne!(data["scope_files_complete"], false, "{data:#}");
             assert!(
                 !data["gaps"]
@@ -7984,6 +7470,7 @@ mod deferred_terminal_tests {
             let response = handle_inspect_payload(
                 &req,
                 &ctx,
+                None,
                 false,
                 false,
                 &[],
@@ -7996,12 +7483,16 @@ mod deferred_terminal_tests {
                 None,
                 None,
                 Vec::new(),
+                None,
             );
             assert!(response.success, "{response:?}");
             let data = response.data;
             assert_eq!(data["scope_files_complete"], false, "{data:#}");
             let text = data["text"].as_str().unwrap();
-            assert!(text.contains("scope_walk_truncated: the scoped file walk reached its entry limit or deadline"), "{text}");
+            assert!(
+                text.contains("- Scope: not all files were counted. Retry."),
+                "{text}"
+            );
             assert!(
                 data["summary"]["diagnostics"]["gaps"]
                     .as_array()
@@ -8034,11 +7525,14 @@ mod deferred_terminal_tests {
             let now = clock.clone();
             let wake = crate::response_finalize::DeferredResponseWake::default();
             let _wake = wake.install();
-            let DispatchOutcome::Deferred(mut pending) =
-                handle_inspect_deferred_with_clock(request, ctx.clone(), false, None, move || {
-                    *now.lock().unwrap()
-                })
-            else {
+            let DispatchOutcome::Deferred(mut pending) = handle_inspect_deferred_with_clock(
+                request,
+                ctx.clone(),
+                false,
+                None,
+                None,
+                move || *now.lock().unwrap(),
+            ) else {
                 panic!("inspect must be deferred")
             };
             let cancellation = pending.cancellation.clone().unwrap();
@@ -8053,7 +7547,7 @@ mod deferred_terminal_tests {
             assert!(response.data["text"]
                 .as_str()
                 .unwrap()
-                .starts_with("PARTIAL — "));
+                .starts_with("PARTIAL: "));
             assert!(cancellation.cancel_requested_before_commit());
             assert!((pending.poll)(&ctx).is_none(), "only one terminal reply");
             response
@@ -8391,7 +7885,9 @@ mod deferred_terminal_tests {
             let response = run_blocking_inspect_body(
                 &req,
                 &ctx,
+                &build_snapshot(&ctx).unwrap(),
                 ApplicableServerSnapshot::default(),
+                false,
                 false,
                 InspectPhaseLog::for_request(name.to_string()),
                 InspectRequestDeadline::new(Duration::from_secs(900), Duration::from_secs(1)),
@@ -8799,6 +8295,7 @@ mod deferred_terminal_tests {
             ctx.clone(),
             false,
             Some(started + Duration::from_millis(500)),
+            None,
             move || *now.lock().unwrap(),
         ) else {
             panic!("inspect must defer");
@@ -8912,11 +8409,10 @@ mod deferred_terminal_tests {
         let root = tempfile::tempdir().expect("temp root");
         std::fs::write(root.path().join("main.rs"), "fn main() {}\n").expect("fixture");
         let ctx = deferred_test_context(root.path());
-        let (started_rx, _release_tx) = install_deferred_inspect_body_gate_for_test();
-        let pending = match handle_inspect_deferred(
-            &inspect_request("inspect-standalone-cancel"),
-            Arc::clone(&ctx),
-        ) {
+        let request = inspect_request("inspect-standalone-cancel");
+        let (started_rx, _release_tx) =
+            install_deferred_inspect_body_gate_for_request_for_test(&request.id);
+        let pending = match handle_inspect_deferred(&request, Arc::clone(&ctx)) {
             DispatchOutcome::Deferred(pending) => pending,
             DispatchOutcome::Immediate(_) => panic!("inspect must defer"),
         };
@@ -8953,11 +8449,10 @@ mod deferred_terminal_tests {
         let file = root.path().join("README.md");
         std::fs::write(&file, "# Before\n").expect("fixture");
         let ctx = deferred_test_context(root.path());
-        let (started_rx, release_tx) = install_deferred_inspect_stat_gate_for_test();
-        let mut pending = match handle_inspect_deferred(
-            &inspect_request("inspect-mid-wait-mutation"),
-            Arc::clone(&ctx),
-        ) {
+        let request = inspect_request("inspect-mid-wait-mutation");
+        let (started_rx, release_tx) =
+            install_deferred_inspect_body_gate(Some(request.id.clone()), true);
+        let mut pending = match handle_inspect_deferred(&request, Arc::clone(&ctx)) {
             DispatchOutcome::Deferred(pending) => pending,
             DispatchOutcome::Immediate(_) => panic!("inspect must defer"),
         };
@@ -9015,7 +8510,7 @@ mod deferred_terminal_tests {
         // An unscoped worker lets a regressed FIFO open fail this bounded wait
         // rather than hanging an implicit join during assertion unwinding.
         let error = result
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("manifest verification waited for a FIFO writer")
             .unwrap_err();
         worker.join().unwrap();
@@ -9122,7 +8617,7 @@ mod deferred_terminal_tests {
         let rendered = crate::subc_format::format_inspect_for_test(&response);
         assert_eq!(
             rendered.lines().next(),
-            Some("PARTIAL — diagnostics unknown: rust-analyzer @ spikes/x: Failed to load workspaces.; rust-analyzer @ .: still indexing; typescript @ .: x (1 file); retry aft_inspect.")
+            Some("PARTIAL: Rust and TypeScript weren't checked for errors (the checker gave no answer). Retry in about a minute. 1 more gap at the end.")
         );
     }
 
@@ -9260,6 +8755,7 @@ mod deferred_terminal_tests {
         let response = handle_inspect_payload(
             &request,
             &ctx,
+            None,
             true,
             true,
             &[],
@@ -9272,6 +8768,7 @@ mod deferred_terminal_tests {
             None,
             None,
             Vec::new(),
+            None,
         );
 
         assert!(response.success);

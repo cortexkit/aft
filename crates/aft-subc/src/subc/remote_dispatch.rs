@@ -40,7 +40,6 @@ fn edit_operation(wire_name: &str) -> Option<&'static str> {
         "apply_patch" => Some("patch"),
         "aft_delete" => Some("delete"),
         "aft_move" => Some("move"),
-        "aft_import" => Some("import"),
         "ast_grep_replace" => Some("ast_replace"),
         "bash" => Some("bash"),
         _ => None,
@@ -79,6 +78,7 @@ pub(super) struct FileTool {
     arguments: Value,
     write_paths: Vec<String>,
     context: ToolCallContext,
+    usage_owner: aft_base::spend_usage::Owner,
 }
 
 impl FileTool {
@@ -122,12 +122,14 @@ impl FileTool {
             arguments: call.arguments,
             write_paths: Vec::new(),
             context,
+            usage_owner: aft_base::spend_usage::Owner::from_stamp(Some(&scope)),
         };
         let _config = ctx.pin_config();
         let write_paths = confinement::with_remote_mutation(mode == Mode::ReadWrite, || {
             confinement::with_root(ctx, &tool.context.request_id, || {
                 tool.check(ctx)?;
                 let format = tool.format();
+                let revision_requested = tool.arguments.get("ref").is_some();
                 let prepared = prepare_tool_call(
                     tool.operation,
                     tool.arguments.clone(),
@@ -137,7 +139,7 @@ impl FileTool {
                     None,
                 )
                 .map_err(|failed| failed.response)?;
-                if tool.arguments.get("ref").is_some() {
+                if revision_requested || prepared.request().params.get("ref").is_some() {
                     // Git revision reads can open an ancestor or linked worktree's
                     // object store outside the registered folder.
                     return Err(crate::revision_read::unavailable_remotely(
@@ -227,6 +229,7 @@ impl FileTool {
         dispatch: DispatchFn,
     ) -> Result<ToolCallResult, ErrorBody> {
         let _config = ctx.pin_config();
+        let _usage_owner = aft_base::spend_usage::enter_owner(self.usage_owner.clone());
         let format = self.format();
         let id = self.context.request_id.clone();
         let mutation = self.mode == Mode::ReadWrite;

@@ -232,6 +232,7 @@ fn openai_context(project_root: &Path, base_url: String) -> AppContext {
                 model: "test-embedding".to_string(),
                 base_url: Some(base_url),
                 api_key_env: None,
+                api_key: None,
                 timeout_ms: 5_000,
                 query_timeout_ms: 3_000,
                 max_batch_size: 64,
@@ -543,12 +544,14 @@ fn external_absent_cache_degrades_to_lexical_fallback_scan() {
     let storage = tempfile::tempdir().expect("storage");
     let ctx = test_context_with_storage(session_project.path(), storage.path());
 
-    // This test covers the generic scan, so the query has two words. A query
-    // that is one identifier takes the exact identifier sweep instead, which
-    // reads every file and is not degraded (see
-    // external_identifier_without_index_returns_every_source_use_and_no_dump).
+    // A signature fragment exercises the generic scan, rather than the
+    // definition lookup that a bare `fn needle_symbol` would use.
     let response = response_value(handle_semantic_search(
-        &request_with_path("fn needle_symbol", Some("literal"), external_project.path()),
+        &request_with_path(
+            "needle_symbol() ->",
+            Some("literal"),
+            external_project.path(),
+        ),
         &ctx,
     ));
 
@@ -592,6 +595,78 @@ fn external_absent_cache_degrades_to_lexical_fallback_scan() {
         }),
         "expected the no-index disclosure warning: {response:?}"
     );
+}
+
+#[test]
+fn external_unindexed_git_subfolder_limits_every_search_route() {
+    let _git_env = crate::test_helpers::hermetic_git_env_guard();
+    let external = tempfile::tempdir().unwrap();
+    let root = external.path();
+    init_git(root);
+    let folder = root.join("tooling");
+    fs::create_dir_all(folder.join("nested")).unwrap();
+    fs::create_dir(root.join("tooling-other")).unwrap();
+    let inside = folder.join("nested/inside.rs");
+    for path in [
+        inside.clone(),
+        root.join("outside.rs"),
+        root.join("tooling-other/sibling.rs"),
+        folder.join("ignored.rs"),
+    ] {
+        fs::write(path, "pub fn needle_symbol() {}\n").unwrap();
+    }
+    fs::write(root.join(".aftignore"), "/tooling/ignored.rs\n").unwrap();
+    let session = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let ctx = test_context_with_storage(session.path(), storage.path());
+
+    for (query, pattern) in [
+        (None, Some("needle_symbol")),
+        (Some("needle_symbol"), None),
+        (Some("fn needle_symbol"), None),
+        (Some("find the needle definition"), Some("needle_symbol")),
+    ] {
+        let req = serde_json::from_value(serde_json::json!({
+            "id": "external-subfolder",
+            "command": "semantic_search",
+            "path": folder,
+            "query": query,
+            "pattern": pattern,
+            "top_k": 6,
+        }))
+        .unwrap();
+        let response = response_value(handle_semantic_search(&req, &ctx));
+        assert_eq!(response["success"], true, "{response}");
+        let results = response["results"].as_array().unwrap();
+        assert_eq!(
+            results.len(),
+            1,
+            "query={query:?}, pattern={pattern:?}: {response}"
+        );
+        let file = root.join(results[0]["file"].as_str().unwrap());
+        assert_eq!(
+            fs::canonicalize(file).unwrap(),
+            fs::canonicalize(&inside).unwrap()
+        );
+        let folder = aft::path_identity::canonicalize_normalized(&folder);
+        let text = response["text"].as_str().unwrap();
+        assert!(text.contains(&folder.display().to_string()), "{text}");
+        if pattern.is_some() {
+            assert_eq!(
+                response["unindexed_scan"]["files_examined"], 1,
+                "{response}"
+            );
+            assert!(
+                text.contains(&format!(
+                    "No AFT index is available for {}.",
+                    folder.display()
+                )),
+                "{text}"
+            );
+        } else if query == Some("needle_symbol") {
+            assert_eq!(response["exact_sweep"]["files_discovered"], 1, "{response}");
+        }
+    }
 }
 
 #[test]
@@ -678,7 +753,9 @@ fn restricted_paths_keep_same_root_local_and_refuse_external_root() {
         Box::new(TreeSitterProvider::new()),
         crate::context_storage::isolate(Config {
             project_root: Some(session_project.path().to_path_buf()),
-            restrict_to_project_root: true,
+            file_access: aft_base::config::FileAccessConfig {
+                outside_project: aft_base::config::OutsideProject::Refuse,
+            },
             ..Config::default()
         }),
     )
@@ -783,7 +860,13 @@ fn external_plain_folder_respects_configured_and_force_restriction() {
     let (external_project, _, _) = project_with_needle();
     let ctx = test_context(session_project.path());
     for configured in [true, false] {
-        ctx.update_config(|config| config.restrict_to_project_root = configured);
+        ctx.update_config(|config| {
+            config.file_access.outside_project = if configured {
+                aft_base::config::OutsideProject::Refuse
+            } else {
+                aft_base::config::OutsideProject::Ask
+            }
+        });
         let _guard = (!configured).then(|| ctx.force_restrict_guard("aft-search-contract"));
         let response = response_value(handle_semantic_search(
             &request_with_path("needle_symbol", Some("literal"), external_project.path()),

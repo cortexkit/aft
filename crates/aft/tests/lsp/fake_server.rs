@@ -182,6 +182,28 @@ fn write_publish_diagnostics_versioned(
 }
 
 fn opened_diagnostics() -> Value {
+    match std::env::var("AFT_FAKE_LSP_PYRIGHT_DIAGNOSTIC").as_deref() {
+        Ok("internal-error") => return json!([{
+            "range": {
+                "start": {"line": 0, "character": 0},
+                "end": {"line": 0, "character": 0}
+            },
+            "severity": 1,
+            "source": "Pyright",
+            "message": "An internal error occurred while type checking file \"broken.py\": TypeError: Cannot read properties of undefined (reading 'isStubFile')"
+        }]),
+        Ok("type-error") => return json!([{
+            "range": {
+                "start": {"line": 0, "character": 13},
+                "end": {"line": 0, "character": 20}
+            },
+            "severity": 1,
+            "code": "reportAssignmentType",
+            "source": "Pyright",
+            "message": "Type \"Literal['wrong']\" is not assignable to declared type \"int\""
+        }]),
+        _ => {}
+    }
     let server_status_mode = std::env::var("AFT_FAKE_LSP_SERVER_STATUS").ok();
     if server_status_mode.as_deref() == Some("empty_then_quiescent") {
         return json!([]);
@@ -219,6 +241,9 @@ fn opened_diagnostics() -> Value {
 }
 
 fn changed_diagnostics() -> Value {
+    if std::env::var_os("AFT_FAKE_LSP_CLEAN_AFTER_CHANGE").is_some() {
+        return json!([]);
+    }
     json!([
         {
             "range": {
@@ -1368,6 +1393,12 @@ pub(crate) fn main() -> io::Result<()> {
                             write_json_message(&mut writer, &json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"document diagnostics were not registered"}}))?;
                             continue;
                         }
+                        if std::env::var_os("AFT_FAKE_LSP_PYRIGHT_DIAGNOSTIC").is_some() {
+                            let locale = std::env::var("VSCODE_NLS_CONFIG").unwrap_or_default();
+                            record_pull_event(&format!("locale={locale}"))?;
+                            write_response(&mut writer, id, json!({"kind":"full","resultId":"pyright-result","items":opened_diagnostics()}))?;
+                            continue;
+                        }
                         if open_documents.get(&request_document_uri_string(&params)).is_some_and(|(items, _)| items.as_array().is_some_and(|items| items.is_empty())) {
                             write_response(&mut writer, id, json!({"kind":"full","resultId":"fake-clean-result","items":[]}))?;
                             continue;
@@ -1540,11 +1571,21 @@ pub(crate) fn main() -> io::Result<()> {
                                 })
                             })
                             .collect::<Vec<_>>();
-                        write_response(
-                            &mut writer,
-                            id,
-                            json!({ "kind": "full", "items": items }),
-                        )?;
+                        if std::env::var_os("AFT_FAKE_LSP_STALE_RESULT_ON_CHANGE").is_some() {
+                            // Model a server still treating a cached diagnostic result as current
+                            // when the client asks to reuse it after sending different text.
+                            let response = if params.as_ref().and_then(|p| p["previousResultId"].as_str())
+                                == Some("broken-content")
+                            {
+                                json!({"kind": "unchanged", "resultId": "broken-content"})
+                            } else {
+                                let result_id = if items.is_empty() { "clean-content" } else { "broken-content" };
+                                json!({"kind": "full", "resultId": result_id, "items": items})
+                            };
+                            write_response(&mut writer, id, response)?;
+                        } else {
+                            write_response(&mut writer, id, json!({ "kind": "full", "items": items }))?;
+                        }
                     } else {
                         write_response(
                             &mut writer,

@@ -18,7 +18,7 @@ SPEC = importlib.util.spec_from_file_location("workflow_gates", Path(__file__).w
 assert SPEC is not None and SPEC.loader is not None
 parser = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(parser)
-SPLIT_CRATES = ("aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-engine", "aft-tools", "aft-subc")
+SPLIT_CRATES = ("aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-lsp-install", "aft-engine", "aft-tools", "aft-subc")
 PACKAGES = ["aft-tokenizer", "aft-secret-rules", "aft-store", "aft-base", "aft-db", "aft-parse", *SPLIT_CRATES, "agent-file-tools"]
 
 
@@ -161,34 +161,41 @@ with pathlib.Path("events").open("a") as log:
     def test_engine_only_tag_retries_without_tools_or_daemon(self):
         result, events = self.run_publish(tag="v0.68.0", split_crates=("aft-engine",))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(events, self.publish_trace([name for name in PACKAGES if name not in ("aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-tools", "aft-subc")]))
+        self.assertEqual(events, self.publish_trace([name for name in PACKAGES if name not in SPLIT_CRATES or name == "aft-engine"]))
 
     def test_pre_edit_tag_retries_without_edit(self):
-        result, events = self.run_publish(split_crates=("aft-engine", "aft-tools", "aft-subc"))
+        legacy_crates = SPLIT_CRATES[SPLIT_CRATES.index("aft-engine"):]
+        result, events = self.run_publish(split_crates=legacy_crates)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(events, self.publish_trace([name for name in PACKAGES if name not in ("aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell")]))
+        self.assertEqual(events, self.publish_trace([name for name in PACKAGES if name not in SPLIT_CRATES or name in legacy_crates]))
 
     def test_pre_index_tag_retries_without_index(self):
         result, events = self.run_publish(split_crates=("aft-edit", "aft-engine", "aft-tools", "aft-subc"))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(events, self.publish_trace([name for name in PACKAGES if name not in ("aft-index", "aft-inspect", "aft-github", "aft-shell")]))
+        self.assertEqual(events, self.publish_trace([name for name in PACKAGES if name not in ("aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-lsp-install")]))
 
     def test_pre_inspect_tag_retries_without_inspect(self):
         result, events = self.run_publish(split_crates=("aft-edit", "aft-index", "aft-engine", "aft-tools", "aft-subc"))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(events, self.publish_trace([name for name in PACKAGES if name not in ("aft-inspect", "aft-github", "aft-shell")]))
+        self.assertEqual(events, self.publish_trace([name for name in PACKAGES if name not in ("aft-inspect", "aft-github", "aft-shell", "aft-lsp-install")]))
 
     def test_pre_github_tag_retries_without_github(self):
-        legacy_crates = tuple(name for name in SPLIT_CRATES if name not in ("aft-github", "aft-shell"))
+        legacy_crates = tuple(name for name in SPLIT_CRATES if name not in ("aft-github", "aft-shell", "aft-lsp-install"))
         result, events = self.run_publish(split_crates=legacy_crates)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(events, self.publish_trace([name for name in PACKAGES if name not in ("aft-github", "aft-shell")]))
+        self.assertEqual(events, self.publish_trace([name for name in PACKAGES if name not in SPLIT_CRATES or name in legacy_crates]))
 
     def test_pre_shell_tag_retries_without_shell(self):
-        legacy_crates = tuple(name for name in SPLIT_CRATES if name != "aft-shell")
+        legacy_crates = tuple(name for name in SPLIT_CRATES if name not in ("aft-shell", "aft-lsp-install"))
         result, events = self.run_publish(split_crates=legacy_crates)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(events, self.publish_trace([name for name in PACKAGES if name != "aft-shell"]))
+        self.assertEqual(events, self.publish_trace([name for name in PACKAGES if name not in SPLIT_CRATES or name in legacy_crates]))
+
+    def test_pre_lsp_installer_tag_retries_without_lsp_installer(self):
+        legacy_crates = tuple(name for name in SPLIT_CRATES if name != "aft-lsp-install")
+        result, events = self.run_publish(split_crates=legacy_crates)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(events, self.publish_trace([name for name in PACKAGES if name != "aft-lsp-install"]))
 
     def test_engine_tag_without_its_engine_manifest_cannot_publish(self):
         result, events = self.run_publish(tag="v0.68.0", split_crates=("aft-engine",), missing=("aft-engine",))
@@ -225,6 +232,10 @@ aft-github = { path = "../aft-github", version = "1.2.3" }
             ("aft-shell", "crates/aft-engine/Cargo.toml", '''
 [dependencies]
 aft-shell = { path = "../aft-shell", version = "1.2.3" }
+'''),
+            ("aft-lsp-install", "crates/aft-engine/Cargo.toml", '''
+[dependencies]
+aft-lsp-install = { path = "../aft-lsp-install", version = "1.2.3" }
 '''),
             ("aft-tools", "Cargo.toml", '[workspace]\nmembers = ["crates/aft-tools"]\n'),
             ("aft-subc", "crates/aft-engine/Cargo.toml", '''

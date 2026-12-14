@@ -1,0 +1,337 @@
+use super::*;
+
+fn write_rust_workspace(outside: &Path) -> PathBuf {
+    write_file(
+        outside,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/side\"]\nresolver = \"2\"\n",
+    );
+    write_file(
+        outside,
+        "crates/side/Cargo.toml",
+        "[package]\nname = \"side\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(outside, "crates/side/src/lib.rs", "pub fn side() {}\n")
+}
+
+#[test]
+fn scoped_rust_diagnostics_follow_live_session_approved_folders() {
+    use aft_engine::context::external_checkouts::ProjectFolderReaders;
+
+    let (_temp, root) = fixture_project();
+    let enclosing = root.with_file_name("enclosing-workspace");
+    let approved = enclosing.join("approved-folder");
+    write_file(
+        &enclosing,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"approved-folder\"]\nresolver = \"2\"\n",
+    );
+    write_file(
+        &approved,
+        "Cargo.toml",
+        "[package]\nname = \"side\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    let file = write_file(&approved, "src/lib.rs", "pub fn side() {}\n");
+    let approved = crate::helpers::canonicalize_like_product(&approved);
+    let ctx = configured_context(&root);
+    configure_fake_rust_lsp(&ctx);
+    ctx.lsp().set_extra_env("AFT_FAKE_LSP_PULL", "1");
+    ctx.lsp().set_extra_env("AFT_FAKE_LSP_DISABLE_PUSH", "1");
+
+    let request = |id, session| {
+        inspect_tool_call_outside(
+            &ctx,
+            json!({
+                "id": id, "session_id": session, "command": "inspect",
+                "sections": "diagnostics", "scope": file,
+            }),
+        )
+    };
+    let refused = |response: Value| {
+        assert_eq!(response["inspect_terminal"], "partial", "{response:#}");
+        assert_eq!(
+            response["text"].as_str().and_then(|text| text.lines().next()),
+            Some("PARTIAL: Rust wasn't checked for errors (outside this session's project folder; AFT runs the Rust checker only inside it)."),
+            "{response:#}"
+        );
+    };
+    let session = "chat-with-approved-folder";
+    refused(request("before-approval", session));
+
+    let mut folders = ProjectFolderReaders::default();
+    let origin = ctx.canonical_cache_root_opt().expect("configured root");
+    folders.record_approved(
+        &origin,
+        session,
+        &crate::helpers::canonicalize_like_product(&enclosing),
+    );
+    folders.record_approved(&origin, session, &approved);
+    ctx.app().publish_project_folder_readers(folders);
+    assert!(
+        ctx.approved_project_folders(session).contains(&approved),
+        "the configured cache root must address the same folder publication"
+    );
+    let diagnostics =
+        crate::helpers::inspect_retrying_cold_deadline(|| request("after-approval", session));
+    let file = diagnostic_path(&crate::helpers::canonicalize_like_product(&file));
+    assert_eq!(
+        diagnostic_messages_for(&diagnostics, &file),
+        vec!["test pull diagnostic".to_string()],
+        "{diagnostics:#}"
+    );
+    assert_eq!(
+        ctx.lsp().active_server_keys(),
+        vec![ServerKey {
+            kind: ServerKind::Rust,
+            root: approved
+        }],
+        "the enclosing Cargo workspace must not own the approved folder's analyzer"
+    );
+    refused(request(
+        "same-file-different-chat",
+        "chat-without-approved-folder",
+    ));
+
+    ctx.app().publish_project_folder_readers(Default::default());
+    refused(request("after-removal", session));
+}
+
+#[test]
+fn saved_external_rust_errors_stay_in_the_approved_scope() {
+    use aft_engine::context::external_checkouts::ProjectFolderReaders;
+
+    let (_temp, root) = fixture_project();
+    let approved = root.with_file_name("external-rust-workspace");
+    let file = write_rust_workspace(&approved);
+    std::fs::write(&file, "pub fn side() -> u32 { \"not a number\" }\n").unwrap();
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    assert!(std::process::Command::new(&cargo)
+        .current_dir(&approved)
+        .args(["generate-lockfile", "--offline"])
+        .status()
+        .unwrap()
+        .success());
+
+    let ctx = configured_context(&root);
+    ctx.lsp()
+        .override_binary(ServerKind::Rust, fake_server_path());
+    ctx.lsp().set_extra_env("AFT_FAKE_LSP_PULL", "1");
+    ctx.lsp().set_extra_env("AFT_FAKE_LSP_DISABLE_PUSH", "1");
+
+    let session = "chat-with-saved-external-rust-check";
+    let request = |id, scoped| {
+        crate::helpers::inspect_retrying_cold_deadline(|| {
+            let mut payload = json!({
+                "id": id, "session_id": session, "command": "inspect", "sections": "diagnostics",
+            });
+            if scoped {
+                payload["scope"] = json!(file);
+            }
+            inspect_tool_call_outside(&ctx, payload)
+        })
+    };
+    let baseline = request("before-scoped-check", false);
+
+    let mut folders = ProjectFolderReaders::default();
+    let origin = ctx.canonical_cache_root_opt().expect("configured root");
+    folders.record_approved(
+        &origin,
+        session,
+        &crate::helpers::canonicalize_like_product(&approved),
+    );
+    ctx.app().publish_project_folder_readers(folders);
+
+    let scoped = request("scoped-saved-error", true);
+    let file_display = diagnostic_path(&crate::helpers::canonicalize_like_product(&file));
+    assert!(
+        diagnostic_messages_for(&scoped, &file_display)
+            .iter()
+            .any(|message| message.contains("mismatched types")),
+        "approved scoped inspect must see the compiler diagnostic: {scoped:#}"
+    );
+    assert!(
+        rust_readiness::has_saved_compiler_check(&scoped["summary"]["diagnostics"]),
+        "{scoped:#}"
+    );
+
+    let unscoped_approved = request("unscoped-while-approved", false);
+    ctx.app().publish_project_folder_readers(Default::default());
+    let unscoped_revoked = request("unscoped-after-revocation", false);
+    let scoped_revoked = request("scoped-after-revocation", true);
+    let before = diagnostic_messages_for(&unscoped_approved, &file_display);
+    let after = diagnostic_messages_for(&unscoped_revoked, &file_display);
+    assert_eq!(
+        (before, after),
+        (Vec::<String>::new(), Vec::<String>::new()),
+        "unscoped inspect must never display external compiler errors"
+    );
+    for unscoped in [&unscoped_approved, &unscoped_revoked] {
+        assert_eq!(
+            unscoped["summary"]["diagnostics"]["errors"],
+            baseline["summary"]["diagnostics"]["errors"],
+            "unscoped inspect must not count external compiler errors: {unscoped:#}"
+        );
+        assert!(
+            !rust_readiness::has_saved_compiler_check(&unscoped["summary"]["diagnostics"]),
+            "the external saved check must not certify the local workspace: {unscoped:#}"
+        );
+    }
+    assert_eq!(
+        scoped_revoked["inspect_terminal"], "partial",
+        "{scoped_revoked:#}"
+    );
+    assert!(
+        diagnostic_messages_for(&scoped_revoked, &file_display).is_empty(),
+        "{scoped_revoked:#}"
+    );
+}
+
+#[test]
+fn scoped_diagnostics_distinguishes_external_rust_workspace_from_missing_manifest() {
+    let (_temp, root) = fixture_project();
+    let outside = root.with_file_name("sibling-checkout");
+    let file = write_rust_workspace(&outside);
+    write_file(&root, "src/lib.rs", "pub fn local() {}\n");
+    let ctx = configured_context(&root);
+
+    let outside = inspect_tool_call_outside(
+        &ctx,
+        json!({
+            "id": "inspect-outside-rust-workspace",
+            "command": "inspect",
+            "sections": "diagnostics",
+            "scope": file,
+        }),
+    );
+    assert_eq!(outside["inspect_terminal"], "partial", "{outside:#}");
+    assert_eq!(outside["complete"], false, "{outside:#}");
+    let text = outside["text"].as_str().expect("rendered diagnostics");
+    assert_eq!(
+        text.lines().next(),
+        Some("PARTIAL: Rust wasn't checked for errors (outside this session's project folder; AFT runs the Rust checker only inside it)."),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|line| line == "- Rust errors: 1 file; outside this session's project folder."),
+        "{text}"
+    );
+    assert!(!text.contains("no project file"), "{text}");
+
+    let inside =
+        scoped_diagnostics_inspect(&ctx, "inspect-inside-rust-missing-manifest", "src/lib.rs");
+    assert_eq!(inside["inspect_terminal"], "partial", "{inside:#}");
+    assert_eq!(inside["complete"], false, "{inside:#}");
+    let text = inside["text"].as_str().expect("rendered diagnostics");
+    assert_eq!(
+        text.lines().next(),
+        Some("PARTIAL: Rust wasn't checked for errors (no project file (such as Cargo.toml) was found for them)."),
+        "{text}"
+    );
+    assert!(
+        text.lines().any(|line| line
+            == "- Rust errors: 1 file; no project file (such as Cargo.toml) was found for them."),
+        "{text}"
+    );
+}
+
+#[test]
+fn scoped_diagnostics_starts_external_typescript_but_not_rust() {
+    let (_temp, root) = fixture_project();
+    let outside = root.with_file_name("sibling-checkout");
+    let rust = write_rust_workspace(&outside);
+    write_file(&outside, "tsconfig.json", "{\"include\":[\"*.ts\"]}\n");
+    let typescript = write_file(&outside, "side.ts", "export const side = 1;\n");
+    let ctx = configured_context(&root);
+    configure_fake_scope_lsp(&ctx);
+
+    let data = inspect_tool_call_outside(
+        &ctx,
+        json!({
+            "id": "inspect-external-ts-and-rust",
+            "command": "inspect",
+            "sections": "diagnostics",
+            "scope": [rust, typescript],
+        }),
+    );
+    assert_eq!(data["success"], true, "{data:#}");
+    assert_eq!(data["scope_files"], 2, "{data:#}");
+    assert_eq!(
+        ctx.lsp().active_server_keys(),
+        vec![ServerKey {
+            kind: ServerKind::TypeScript(None),
+            root: crate::helpers::canonicalize_like_product(&outside),
+        }],
+        "{data:#}"
+    );
+}
+
+#[test]
+fn scoped_diagnostics_explains_external_python_workspace() {
+    let (_temp, root) = fixture_project();
+    let outside = root.with_file_name("sibling-checkout");
+    write_file(&outside, "pyproject.toml", "[project]\nname = \"side\"\n");
+    let python = write_file(&outside, "side.py", "side = 1\n");
+    let ctx = configured_context(&root);
+    let data = inspect_tool_call_outside(
+        &ctx,
+        json!({
+            "id": "inspect-external-python",
+            "command": "inspect",
+            "sections": "diagnostics",
+            "scope": python,
+        }),
+    );
+    assert_eq!(data["inspect_terminal"], "partial", "{data:#}");
+    let text = data["text"].as_str().expect("rendered diagnostics");
+    assert_eq!(text.lines().next(), Some("PARTIAL: Python wasn't checked for errors (outside this session's project folder; AFT runs the Python checker only inside it)."), "{text}");
+    assert!(
+        text.contains("- Python errors: 1 file; outside this session's project folder."),
+        "{text}"
+    );
+    assert!(!text.contains("no project file"), "{text}");
+}
+
+#[test]
+fn scoped_diagnostics_external_directory_without_workspace_marker_counts_unchecked_files() {
+    let (_temp, root) = fixture_project();
+    let (_external, external_root) = fixture_project();
+    let files = [
+        write_file(&external_root, "first.ts", "export const first = 1;\n"),
+        write_file(&external_root, "second.ts", "export const second = 2;\n"),
+    ];
+    let ctx = configured_context(&root);
+    let response = inspect_outside(
+        &ctx,
+        json!({
+            "id": "inspect-outside-rootless-directory",
+            "command": "inspect",
+            "sections": ["diagnostics"],
+            "scope": external_root,
+            "topK": 20,
+        }),
+    );
+    assert_eq!(response["success"], true, "{response:#}");
+    assert_eq!(response["scope_files"], 2, "{response:#}");
+    assert_eq!(response["complete"], false, "{response:#}");
+    assert!(
+        response["summary"]["diagnostics"]["errors"].is_null(),
+        "{response:#}"
+    );
+    for file in files {
+        let file = crate::helpers::canonicalize_like_product(&file);
+        assert!(
+            response["gaps"].as_array().unwrap().iter().any(|gap| {
+                gap["kind"] == "uncovered_file"
+                    && gap["file"] == diagnostic_path(&file)
+                    && gap["reason"]
+                        .as_str()
+                        .is_some_and(|reason| reason.contains("outside_project_root_unverified"))
+                    && gap["cause"]["reason"]
+                        .as_str()
+                        .is_some_and(|reason| reason.contains("no workspace root marker found"))
+            }),
+            "{response:#}"
+        );
+    }
+}

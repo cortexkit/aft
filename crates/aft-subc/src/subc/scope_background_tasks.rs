@@ -159,12 +159,33 @@ impl Reply {
     }
 }
 
+#[derive(Clone, Copy)]
+enum WalkDeadline {
+    At(Instant),
+    #[cfg(test)]
+    Never,
+}
+
+impl WalkDeadline {
+    fn start() -> Self {
+        Self::At(Instant::now() + Duration::from_secs(1))
+    }
+
+    fn check(self) -> Result<(), String> {
+        match self {
+            Self::At(deadline) if Instant::now() >= deadline => Err("time_budget_exceeded".into()),
+            _ => Ok(()),
+        }
+    }
+}
+
 fn answer(
     params: Value,
     principal: Option<&Principal>,
     registries: &[crate::bash_background::BgTaskRegistry],
     storage: &Path,
     sessions: &[PathBuf],
+    start_walk_deadline: impl FnOnce() -> WalkDeadline,
 ) -> Response {
     const ID: &str = "management-scope-background-tasks";
     let params = match serde_json::from_value::<Params>(params) {
@@ -178,7 +199,7 @@ fn answer(
             "scope.background_tasks requires the scope's owner",
         );
     }
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = start_walk_deadline();
     let mut reply = Reply {
         running: Vec::new(),
         complete: true,
@@ -323,7 +344,7 @@ fn scan_saved(
     scope: &Selector,
     known: &HashSet<String>,
     remaining: &mut usize,
-    deadline: Instant,
+    deadline: WalkDeadline,
     sessions: &[PathBuf],
 ) -> Result<(), String> {
     if !crate::bash_background::store_writes::authoritative(storage, scope) {
@@ -359,9 +380,7 @@ fn scan_saved(
             if *remaining == 0 {
                 return Err("walk_limit_reached".into());
             }
-            if Instant::now() >= deadline {
-                return Err("time_budget_exceeded".into());
-            }
+            deadline.check()?;
             *remaining -= 1;
             let task_id: String = row.get(0).map_err(|error| error.to_string())?;
             if known.contains(&task_id) {
@@ -428,11 +447,9 @@ fn entries(path: &Path) -> Result<Option<std::fs::ReadDir>, String> {
 fn next_entry<T, E: std::fmt::Display>(
     entries: &mut impl Iterator<Item = Result<T, E>>,
     remaining: &mut usize,
-    deadline: Instant,
+    deadline: WalkDeadline,
 ) -> Result<Option<T>, String> {
-    if Instant::now() >= deadline {
-        return Err("time_budget_exceeded".into());
-    }
+    deadline.check()?;
     if *remaining == 0 {
         return Err("walk_limit_reached".into());
     }
@@ -448,13 +465,11 @@ fn scan_sessions(
     scope: &Selector,
     known: &HashSet<String>,
     remaining: &mut usize,
-    deadline: Instant,
+    deadline: WalkDeadline,
 ) -> Result<(), String> {
     use crate::bash_background::persistence::{read_task_at, resolve_task_layout};
     for session in sessions {
-        if Instant::now() >= deadline {
-            return Err("time_budget_exceeded".into());
-        }
+        deadline.check()?;
         let Some(mut tasks) = entries(session)? else {
             continue;
         };
@@ -518,6 +533,7 @@ pub(super) fn spawn(
                             &registries,
                             &storage,
                             &sessions,
+                            WalkDeadline::start,
                         )
                     }),
                 )
@@ -567,6 +583,19 @@ mod tests {
             scope_ref: "worker-7".into(),
             epoch: 3,
         }
+    }
+
+    fn answer_without_walk_deadline(
+        params: Value,
+        principal: Option<&Principal>,
+        registries: &[crate::bash_background::BgTaskRegistry],
+        storage: &Path,
+        sessions: &[PathBuf],
+    ) -> Response {
+        // Check the scan's result and entry limit independently of storage speed.
+        answer(params, principal, registries, storage, sessions, || {
+            WalkDeadline::Never
+        })
     }
 
     fn observe_for_test(
@@ -643,7 +672,8 @@ mod tests {
         let scope = selector();
         let params = json!({"scope": scope});
         let metrics = Metrics::default();
-        let response = answer(params.clone(), Some(&scope.owner), &[], dir.path(), &[]);
+        let response =
+            answer_without_walk_deadline(params.clone(), Some(&scope.owner), &[], dir.path(), &[]);
         let lines = observe_for_test(&metrics, &response, Some(&scope.owner), &params, true);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("running=0 complete=true outcome=answered"));
@@ -798,7 +828,7 @@ mod tests {
                 module_id: "broca".into(),
             }),
         ] {
-            let reply = answer(
+            let reply = answer_without_walk_deadline(
                 params.clone(),
                 principal.as_ref(),
                 &[],
@@ -840,7 +870,7 @@ mod tests {
         let storage = dir.path().join("not-a-directory");
         std::fs::write(&storage, "x").unwrap();
         let scope = selector();
-        let reply = answer(
+        let reply = answer_without_walk_deadline(
             json!({"scope":scope}),
             Some(&scope.owner),
             &[],
@@ -983,7 +1013,7 @@ mod tests {
             &selected,
             &HashSet::new(),
             &mut remaining,
-            Instant::now() + Duration::from_secs(1),
+            WalkDeadline::Never,
             &[],
         )
         .unwrap();
@@ -994,7 +1024,7 @@ mod tests {
         let mut replies = Vec::new();
         for call in 1..=5 {
             let started = Instant::now();
-            let reply = answer(
+            let reply = answer_without_walk_deadline(
                 params.clone(),
                 Some(&selected.owner),
                 &[],
@@ -1022,7 +1052,7 @@ mod tests {
             Some(Ok::<_, std::io::Error>(advanced))
         });
         let mut remaining = 3;
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = WalkDeadline::Never;
         for expected in 1..=3 {
             assert_eq!(
                 next_entry(&mut iter, &mut remaining, deadline).unwrap(),
@@ -1111,7 +1141,7 @@ mod tests {
         );
         insert(&registries[15], 3, selected_stamp, None, true);
 
-        let reply = answer(
+        let reply = answer_without_walk_deadline(
             json!({"scope":selected}),
             Some(&selected.owner),
             &registries,
@@ -1158,7 +1188,7 @@ mod tests {
             &metadata.to_bash_task_row("opencode", &paths).unwrap(),
         )
         .unwrap();
-        let reply = answer(
+        let reply = answer_without_walk_deadline(
             json!({"scope": selected}),
             Some(&selected.owner),
             &[],
@@ -1181,7 +1211,7 @@ mod tests {
                 ..selector()
             },
         ] {
-            let reply = answer(
+            let reply = answer_without_walk_deadline(
                 json!({"scope": other}),
                 Some(&other.owner),
                 &[],
@@ -1229,7 +1259,7 @@ mod tests {
         // Without a live registry or session directories, only a matching
         // unfinished database row can produce `registry_not_loaded`.
         let observe = || {
-            answer(
+            answer_without_walk_deadline(
                 json!({"scope": selected}),
                 Some(&selected.owner),
                 &[],
@@ -1322,7 +1352,7 @@ mod tests {
         registry.mirror_task_for_test(&paths, &metadata);
 
         let observe = |scope: &Selector| {
-            answer(
+            answer_without_walk_deadline(
                 json!({"scope": scope}),
                 Some(&scope.owner),
                 &[],
@@ -1367,7 +1397,7 @@ mod tests {
         let selected = selector();
         let ticket = aft_engine::test_bridge::bash_remote::store_write_ticket(dir.path());
         let observe = |scope: &Selector| {
-            answer(
+            answer_without_walk_deadline(
                 json!({"scope": scope}),
                 Some(&scope.owner),
                 &[],
@@ -1422,7 +1452,7 @@ mod tests {
         );
         metadata.scope = Some(stamp);
         crate::bash_background::persistence::write_task_at(&task, &metadata).unwrap();
-        let reply = answer(
+        let reply = answer_without_walk_deadline(
             json!({"scope": selected}),
             Some(&selected.owner),
             &[],
@@ -1434,7 +1464,7 @@ mod tests {
         // Once a DB exists, a matching live route still checks this exact
         // session for a disk-only record, without enumerating other sessions.
         crate::db::open(&dir.path().join("aft.db")).unwrap();
-        let routes = answer(
+        let routes = answer_without_walk_deadline(
             json!({"scope": selected}),
             Some(&selected.owner),
             &[],
@@ -1447,7 +1477,7 @@ mod tests {
             epoch: 4,
             ..selector()
         };
-        let reply = answer(
+        let reply = answer_without_walk_deadline(
             json!({"scope": wrong_epoch}),
             Some(&wrong_epoch.owner),
             &[],
@@ -1535,7 +1565,7 @@ mod tests {
             )
         })
         .unwrap();
-        let reply = answer(
+        let reply = answer_without_walk_deadline(
             json!({"scope":selected}),
             Some(&selected.owner),
             &[registry.clone()],
@@ -1556,7 +1586,7 @@ mod tests {
         let task = registry.test_task(&id).unwrap();
         let locked = task.test_state().lock().unwrap();
         let start = Instant::now();
-        let reply = answer(
+        let reply = answer_without_walk_deadline(
             json!({"scope":selected}),
             Some(&selected.owner),
             &[registry.clone()],
@@ -1618,7 +1648,7 @@ mod tests {
         })
         .unwrap();
         let observe = |selected: &Selector| {
-            answer(
+            answer_without_walk_deadline(
                 json!({"scope":selected}),
                 Some(&selected.owner),
                 &[registry.clone()],
@@ -1642,7 +1672,7 @@ mod tests {
                 selected,
                 &HashSet::new(),
                 &mut remaining,
-                Instant::now() + Duration::from_secs(1),
+                WalkDeadline::Never,
             );
             assert_eq!(
                 disk,
@@ -1666,7 +1696,7 @@ mod tests {
                 selected,
                 &HashSet::new(),
                 &mut remaining,
-                Instant::now() + Duration::from_secs(1),
+                WalkDeadline::Never,
                 &[],
             );
             assert_eq!(

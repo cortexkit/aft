@@ -92,7 +92,7 @@ fn check_lsp_initialization_options(
         .any(|name| name == id)
     {
         return Err(LspError::ServerNotReady(format!(
-            "lsp.servers.{id}.initialization_options must contain valid JSON text"
+            "The startup options for language server {id} are invalid. Ask the person to correct them, then retry."
         )));
     }
     Ok(())

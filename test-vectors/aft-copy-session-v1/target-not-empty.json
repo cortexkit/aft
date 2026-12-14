@@ -1,0 +1,21 @@
+{
+  "request": {
+    "op": "agent_data.copy_session",
+    "params": {
+      "request_key": "other-key",
+      "from": {
+        "harness": "pi",
+        "session": "old-chat"
+      },
+      "to": {
+        "harness": "broca",
+        "session": "new-chat"
+      },
+      "folder": "/projects/chat/subfolder"
+    }
+  },
+  "reply": {
+    "code": "target_not_empty",
+    "message": "The target session already has history."
+  }
+}

@@ -222,6 +222,13 @@ fn rebind_facts(cached: &FileFacts, file_id: FileId, path: &Path, content_hash: 
     facts
 }
 
+pub(super) fn path_parse_mode(path: &Path) -> (String, bool) {
+    (
+        source_type_cache_key(SourceType::from_path(path).unwrap_or_default()),
+        facts::permits_script_return(path),
+    )
+}
+
 fn source_type_cache_key(source_type: SourceType) -> String {
     let language = if source_type.is_typescript_definition() {
         "dts"

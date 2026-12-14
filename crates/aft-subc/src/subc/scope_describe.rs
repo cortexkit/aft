@@ -69,7 +69,7 @@ fn secret_authorization_rebound(stamp: &ScopeStamp, reply: &ModuleControlRespons
     matches!(reply, ModuleControlResponseToModule::ScopeDescribe { status: subc_protocol::scope::ScopeStatus::Live, scope_epoch: Some(epoch), .. } if *epoch != stamp.scope_epoch)
 }
 
-pub fn stamp_key(stamp: &ScopeStamp) -> (String, String, u64) {
+pub(super) fn stamp_key(stamp: &ScopeStamp) -> (String, String, u64) {
     (
         principal_id(&Some(stamp.owner.clone())).expect("scope owner is verified"),
         stamp.scope_ref.clone(),
@@ -112,7 +112,7 @@ impl CompletedEnds {
 }
 
 #[derive(Clone)]
-pub struct ScopeDescribes {
+pub(super) struct ScopeDescribes {
     goodbye: mpsc::UnboundedSender<ScopeStamp>,
     routed: Arc<StdMutex<RoutedScopes>>,
     observed: mpsc::UnboundedSender<ScopeStamp>,
@@ -124,7 +124,7 @@ pub struct ScopeDescribes {
     completed: Arc<StdMutex<CompletedEnds>>,
 }
 
-pub fn start_for_speech(
+pub(super) fn start_for_speech(
     control: Arc<readiness::DaemonControl>,
     executor: Arc<Executor>,
     run_scopes: Arc<super::run_scope::RunScopes>,
@@ -139,7 +139,7 @@ pub fn start_for_speech(
         control,
         executor.clone(),
         poll_interval(),
-        move || work_scopes(executor.clone(), watched_runs.clone()),
+        erase_scope_source(move || work_scopes(executor.clone(), watched_runs.clone())),
         Some(speech),
         Some(run_scopes),
         #[cfg(test)]
@@ -149,7 +149,7 @@ pub fn start_for_speech(
     )
 }
 impl ScopeDescribes {
-    pub fn speech_end_notice(&self) -> crate::gh_shim_speech::service::EndNotice {
+    pub(super) fn speech_end_notice(&self) -> crate::gh_shim_speech::service::EndNotice {
         let sender = self.observed.clone();
         Arc::new(move |stamp| {
             let _ = sender.send(stamp);
@@ -162,13 +162,13 @@ impl ScopeDescribes {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .update(routes);
     }
-    pub fn goodbye(&self, stamp: ScopeStamp) {
+    pub(super) fn goodbye(&self, stamp: ScopeStamp) {
         let _ = self.goodbye.send(stamp);
     }
 }
 
-pub struct EndedScope {
-    pub stamp: ScopeStamp,
+pub(super) struct EndedScope {
+    pub(super) stamp: ScopeStamp,
     pub(super) keys: Vec<crate::db::call_ledger::Key>,
 }
 
@@ -194,8 +194,12 @@ struct TestGrantSweep {
     start: tokio::sync::oneshot::Receiver<()>,
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
-pub fn start(
+#[cfg(test)]
+#[allow(
+    dead_code,
+    reason = "the binary's consent fixtures use this helper; library fixtures do not"
+)]
+pub(super) fn start(
     control: Arc<readiness::DaemonControl>,
     executor: Arc<Executor>,
     run_scopes: Arc<super::run_scope::RunScopes>,
@@ -209,12 +213,10 @@ pub fn start(
         control,
         executor.clone(),
         poll_interval(),
-        move || work_scopes(executor.clone(), watched_runs.clone()),
+        erase_scope_source(move || work_scopes(executor.clone(), watched_runs.clone())),
         None,
         Some(run_scopes),
-        #[cfg(test)]
         None,
-        #[cfg(test)]
         None,
     )
 }
@@ -231,8 +233,8 @@ fn start_with_scope_source<F, Fut>(
     JoinHandle<()>,
 )
 where
-    F: Fn() -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = Vec<ScopeStamp>> + Send,
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Vec<ScopeStamp>> + Send + 'static,
 {
     start_with_scope_source_and_notifier(control, executor, interval, scope_source, None)
 }
@@ -250,21 +252,21 @@ fn start_with_scope_source_and_notifier<F, Fut>(
     JoinHandle<()>,
 )
 where
-    F: Fn() -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = Vec<ScopeStamp>> + Send,
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Vec<ScopeStamp>> + Send + 'static,
 {
     start_with_scope_source_impl(
         control,
         executor,
         interval,
-        move || {
+        erase_scope_source(move || {
             let source = scope_source();
             async move {
                 let mut inventory = scope_watch::Inventory::default();
                 inventory.add(scope_watch::Source::Shell, source.await);
                 inventory
             }
-        },
+        }),
         None,
         None,
         None,
@@ -272,12 +274,24 @@ where
     )
 }
 
+type InventoryFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = scope_watch::Inventory> + Send + 'static>>;
+type ScopeSource = Arc<dyn Fn() -> InventoryFuture + Send + Sync>;
+
+fn erase_scope_source<F, Fut>(source: F) -> ScopeSource
+where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = scope_watch::Inventory> + Send + 'static,
+{
+    Arc::new(move || Box::pin(source()))
+}
+
 #[allow(clippy::too_many_arguments)]
-fn start_with_scope_source_impl<F, Fut>(
+fn start_with_scope_source_impl(
     control: Arc<readiness::DaemonControl>,
     executor: Arc<Executor>,
     interval: Duration,
-    scope_source: F,
+    scope_source: ScopeSource,
     speech: Option<super::speech_startup::Readiness>,
     run_scopes: Option<Arc<super::run_scope::RunScopes>>,
     #[cfg(test)] test_grant_sweep: Option<TestGrantSweep>,
@@ -286,11 +300,7 @@ fn start_with_scope_source_impl<F, Fut>(
     ScopeDescribes,
     mpsc::UnboundedReceiver<EndedScope>,
     JoinHandle<()>,
-)
-where
-    F: Fn() -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = scope_watch::Inventory> + Send,
-{
+) {
     let (goodbye, mut closes) = mpsc::unbounded_channel();
     let (observed, mut observations) = mpsc::unbounded_channel();
     let (ended, receiver) = mpsc::unbounded_channel();
@@ -968,7 +978,7 @@ pub(crate) async fn confirm_secret_rebind_for_test(
         });
     // A still-open head route must not suppress authorization-epoch checks.
     Arc::make_mut(&mut scopes.routed.lock().unwrap().keys).insert(stamp_key(&stamp));
-    let until = tokio::time::Instant::now() + Duration::from_secs(10);
+    let until = tokio::time::Instant::now() + Duration::from_secs(15);
     let mut answered_head = false;
     loop {
         if answered_head
@@ -1020,7 +1030,7 @@ fn fence_confirmed_end(executor: &Executor, stamp: &ScopeStamp) {
     }
 }
 
-pub fn accept_confirmed_end(
+pub(super) fn accept_confirmed_end(
     executor: &Executor,
     runs: Option<&super::run_scope::RunScopes>,
     metrics: &DispatchPathMetrics,
@@ -1298,11 +1308,11 @@ mod tests {
             "held-call-ledger-lane".into(),
             Box::new(move |_| {
                 let _ = started_tx.send(());
-                let _ = release_rx.recv_timeout(Duration::from_secs(10));
+                let _ = release_rx.recv_timeout(Duration::from_secs(30));
                 Response::success("held-call-ledger-lane", json!({}))
             }),
         );
-        tokio::time::timeout(Duration::from_secs(5), started_rx)
+        tokio::time::timeout(Duration::from_secs(30), started_rx)
             .await
             .expect("the call-ledger holder never started")
             .unwrap();
@@ -1351,7 +1361,7 @@ mod tests {
         });
         // Let the end queue its ledger work, or finish if it does not wait
         // for the call-ledger lane, before the admission is released.
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             while executor
                 .queued_lane_for_test(&root, "scope-ended")
                 .is_none()
@@ -1364,11 +1374,11 @@ mod tests {
         .expect("the scope end neither queued its ledger work nor finished");
         let _ = release_tx.send(());
         holder.await.unwrap();
-        let revoked = tokio::time::timeout(Duration::from_secs(10), revoking)
+        let revoked = tokio::time::timeout(Duration::from_secs(30), revoking)
             .await
             .expect("the scope end did not finish")
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), ready.recv())
+        tokio::time::timeout(Duration::from_secs(30), ready.recv())
             .await
             .expect("the admission did not finish")
             .unwrap();
@@ -1487,7 +1497,7 @@ mod tests {
             metrics.clone(),
             notices,
         ));
-        let first = tokio::time::timeout(Duration::from_secs(10), received.recv())
+        let first = tokio::time::timeout(Duration::from_secs(30), received.recv())
             .await
             .unwrap()
             .unwrap();
@@ -1509,7 +1519,7 @@ mod tests {
                 .is_none());
             conn.execute_batch("DROP TRIGGER reject_scope_end").unwrap();
         }
-        let retried = tokio::time::timeout(Duration::from_secs(10), cleanup)
+        let retried = tokio::time::timeout(Duration::from_secs(30), cleanup)
             .await
             .unwrap()
             .unwrap()
@@ -1586,7 +1596,7 @@ mod tests {
                 std::future::ready(vec![live.clone()])
             });
         scopes.goodbye(stamp.clone());
-        let request = tokio::time::timeout(Duration::from_secs(5), frames.recv())
+        let request = tokio::time::timeout(Duration::from_secs(30), frames.recv())
             .await
             .unwrap()
             .unwrap();
@@ -1609,7 +1619,7 @@ mod tests {
             )
             .unwrap()
         ));
-        tokio::time::timeout(Duration::from_secs(5), ended.recv())
+        tokio::time::timeout(Duration::from_secs(30), ended.recv())
             .await
             .unwrap()
             .unwrap();

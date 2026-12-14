@@ -129,6 +129,87 @@ fn until<T>(mut get: impl FnMut() -> Option<T>, why: &str) -> T {
 
 const SOURCE: &str = "local function source(input)\n return input + 1\nend\n";
 
+fn staged_with_slow_prepare(elapsed: Duration) -> Fixture {
+    let f = fixture(false);
+    crate::grammar::test_seams::publish_verified_artifact(
+        &crate::root_cache::cache_root(&f.ctx.config()),
+        crate::grammar::manifest("luau").unwrap(),
+        &f.wasm,
+    )
+    .unwrap();
+    *f.registry.load_hook.lock() = Some(Box::new(move || {
+        crate::bounded_io::advance_grammar_preparation_for_test(elapsed);
+    }));
+    f
+}
+
+isolated!(grammar_cold_outline_keeps_file_read_time, || {
+    let f = staged_with_slow_prepare(crate::bounded_io::IO_BUDGET + Duration::from_secs(1));
+    let path = write(&f.root, "source.luau", SOURCE);
+    let response = ask(&f.ctx, "outline", json!({"file":path}));
+    assert!(response.success, "{response:?}");
+    assert!(response.data["text"].as_str().unwrap().contains("source"));
+    assert!(f.registry.load_hook.lock().is_none());
+});
+
+isolated!(grammar_cold_zoom_keeps_file_read_time, || {
+    let budget = Duration::from_secs(25);
+    let f = staged_with_slow_prepare(budget + Duration::from_secs(1));
+    let path = write(&f.root, "source.luau", SOURCE);
+    let _scope = crate::bounded_io::enter_if_absent(budget);
+    let response = ask(&f.ctx, "zoom", json!({"file":path, "symbol":"source"}));
+    assert!(response.success, "{response:?}");
+    assert!(response.data["content"]
+        .as_str()
+        .unwrap()
+        .contains("return input + 1"));
+    assert!(f.registry.load_hook.lock().is_none());
+    assert_eq!(
+        crate::bounded_io::read(&path, None).unwrap(),
+        SOURCE.as_bytes()
+    );
+});
+
+isolated!(grammar_cold_outline_keeps_caller_io_deadline, || {
+    let budget = crate::bounded_io::IO_BUDGET;
+    let f = staged_with_slow_prepare(budget + Duration::from_secs(1));
+    let path = write(&f.root, "source.luau", SOURCE);
+    let _scope = crate::bounded_io::enter(Some(crate::bounded_io::Budget::after(budget)));
+    let response = ask(&f.ctx, "outline", json!({"file":path}));
+    assert!(!response.success, "{response:?}");
+    assert_eq!(response.data["code"], "read_deadline_exceeded");
+    assert!(f.registry.load_hook.lock().is_none());
+});
+
+isolated!(grammar_cold_outline_keeps_capped_io_deadline, || {
+    let budget = crate::bounded_io::IO_BUDGET;
+    let f = staged_with_slow_prepare(budget + Duration::from_secs(1));
+    let path = write(&f.root, "source.luau", SOURCE);
+    let _scope = crate::bounded_io::enter_if_absent(budget * 2);
+    let capped = crate::bounded_io::current()
+        .unwrap()
+        .capped(Instant::now() + budget);
+    let response = crate::bounded_io::with_budget(Some(capped), || {
+        ask(&f.ctx, "outline", json!({"file":path}))
+    });
+    assert!(!response.success, "{response:?}");
+    assert_eq!(response.data["code"], "read_deadline_exceeded");
+    assert!(f.registry.load_hook.lock().is_none());
+});
+
+isolated!(grammar_cold_outline_keeps_caller_work_deadline, || {
+    let budget = Duration::from_secs(10);
+    let f = staged_with_slow_prepare(budget + Duration::from_secs(1));
+    let path = write(&f.root, "source.luau", SOURCE);
+    let response = aft_base::work_deadline::run(Instant::now() + budget, || {
+        ask(&f.ctx, "outline", json!({"file":path}))
+    })
+    .unwrap();
+    assert!(!response.success, "{response:?}");
+    assert_eq!(response.data["code"], "read_deadline_exceeded");
+    assert!(f.registry.load_hook.lock().is_none());
+});
+
 isolated!(
     side_copies_retry_a_ready_grammar_without_an_edit,
     side_copy_grammar
@@ -924,6 +1005,13 @@ fn todo_gaps(terminal: bool) {
         f.registry
             .force_unavailable_for_test(GrammarState::AttemptsExhausted)
     });
+    // A query that waits for a record that will never exist would sit out the
+    // whole store wait. Make that wait far longer than any slow runner needs
+    // for a real answer, so the elapsed-time check below separates the two.
+    let store_wait = Duration::from_secs(600);
+    aft_engine::test_bridge::search_misc::inspect::data_sources::set_todo_store_wait_for_test(
+        &f.root, store_wait,
+    );
     configure_inspect(&f);
     let runtime = f.ctx.data_checkout().unwrap();
     runtime.wait_for_memory_profile_idle_for_test();
@@ -942,7 +1030,7 @@ fn todo_gaps(terminal: bool) {
         let started = Instant::now();
         let response = inspect_category(&f.ctx, &f.root, "todos");
         assert!(
-            started.elapsed() < Duration::from_secs(5),
+            started.elapsed() < store_wait / 5,
             "TODO query waited for a nonexistent record"
         );
         assert!(response.success, "{:?}", response.data);
@@ -1044,7 +1132,12 @@ fn dead_code_gaps() {
             .any(|gap| gap["kind"] == "language_unsupported"
                 && gap["language"] == "luau"
                 && gap["files"] == 1));
-        assert!(response.data["text"].as_str().unwrap().contains("luau"));
+        let text = response.data["text"].as_str().unwrap();
+        assert!(
+            text.lines()
+                .any(|line| line == "- Dead code: no analysis for Luau (1 file)."),
+            "{text}"
+        );
         assert!(!response.data["details"]["dead_code"]
             .as_array()
             .is_some_and(|items| items.iter().any(|item| item["file"] == "source.luau")));

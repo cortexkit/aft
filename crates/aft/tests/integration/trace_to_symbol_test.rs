@@ -1,6 +1,6 @@
 //! Integration tests for `trace_to_symbol`.
 
-use crate::helpers::AftProcess;
+use crate::helpers::{wait_for_published_call_graph, AftProcess};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
@@ -160,6 +160,7 @@ fn trace_to_symbol_max_depth_exhausted_reports_partial() {
     let mut aft = AftProcess::spawn();
     configure_project(&mut aft, root);
 
+    wait_for_published_call_graph(&mut aft, &file, "a");
     let resp = trace_to_symbol(&mut aft, &file, "a", "c", None, Some(1));
 
     assert_eq!(resp["success"], true, "trace should succeed: {resp:?}");
@@ -257,6 +258,7 @@ fn target_symbol_not_in_file_returns_candidates() {
     let mut aft = AftProcess::spawn();
     configure_project(&mut aft, root);
 
+    wait_for_published_call_graph(&mut aft, &start, "run");
     let resp = trace_to_symbol(&mut aft, &start, "run", "X", Some(&without_x), None);
 
     assert_eq!(
@@ -472,6 +474,7 @@ fn trace_to_symbol_later_edge_still_finds_shorter_bfs_path() {
     let mut aft = AftProcess::spawn();
     configure_project(&mut aft, root);
 
+    wait_for_published_call_graph(&mut aft, &file, "start");
     let resp = trace_to_symbol(&mut aft, &file, "start", "target", None, None);
     assert_eq!(resp["success"], true, "trace should succeed: {resp:?}");
     assert_eq!(resp["complete"], true);

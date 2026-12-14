@@ -293,10 +293,7 @@ function canonicalizeSchema(toolName: string, value: unknown): JsonValue {
   if (properties && typeof properties === "object" && !Array.isArray(properties)) {
     const bare = toolName.startsWith("aft_") ? toolName.slice(4) : toolName;
     const required = new Set(Array.isArray(result.required) ? (result.required as string[]) : []);
-    if (
-      ["read", "write", "edit", "callgraph", "move", "import"].includes(bare) &&
-      "path" in properties
-    ) {
+    if (["read", "write", "edit", "callgraph", "move"].includes(bare) && "path" in properties) {
       required.add("path");
     }
     if (required.size > 0) result.required = sorted(required);

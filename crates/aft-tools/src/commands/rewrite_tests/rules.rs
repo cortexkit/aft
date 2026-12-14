@@ -87,7 +87,9 @@ mod tests {
             Config {
                 project_root: Some(rewritten.path().to_path_buf()),
                 experimental_bash_rewrite: true,
-                restrict_to_project_root: true,
+                file_access: aft_base::config::FileAccessConfig {
+                    outside_project: aft_base::config::OutsideProject::Refuse,
+                },
                 ..Config::default()
             },
         );

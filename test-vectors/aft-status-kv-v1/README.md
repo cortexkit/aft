@@ -23,8 +23,7 @@ The bucket declaration comes from `cortexkit-bus-naming` 0.4.3 `MODULE_BUCKETS`
 (owner `aft`, name `status`), not a hard-coded bucket name. The bus owns its 10 s
 TTL and 2,048-byte value limit. AFT puts changes and refreshes live sessions
 every 5 s, stops when their last inbound route closes, and skips oversized JSON
-values without truncation. The existing status-holder route still carries AFT's
-segment when KV is unavailable.
+values without truncation.
 
 The unit test `late_result_bus::status::tests::status_kv_recorded_vectors_match_real_encoder`
 regenerates the keys, JSON and checksums in memory and byte-compares all files.

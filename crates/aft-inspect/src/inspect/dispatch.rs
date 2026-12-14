@@ -9,6 +9,8 @@ use crossbeam_channel::{unbounded, Receiver, Sender};
 use super::job::{InspectCategory, InspectJob, InspectResult};
 
 pub type InspectWorker = Arc<dyn Fn(InspectJob) -> InspectResult + Send + Sync + 'static>;
+pub(super) type DeadlineWorker =
+    Arc<dyn Fn(InspectJob, Option<Instant>) -> InspectResult + Send + Sync + 'static>;
 
 /// Submits one root's inspect jobs to the process-wide pool and collects their
 /// results on that root's channel.
@@ -18,7 +20,7 @@ pub type InspectWorker = Arc<dyn Fn(InspectJob) -> InspectResult + Send + Sync +
 /// registered after idle eviction, costs no thread for inspect.
 #[derive(Clone)]
 pub struct InspectDispatcher {
-    worker: InspectWorker,
+    worker: DeadlineWorker,
     result_tx: Sender<InspectResult>,
     pub result_rx: Receiver<InspectResult>,
     pub pool: Arc<rayon::ThreadPool>,
@@ -26,6 +28,10 @@ pub struct InspectDispatcher {
 
 impl InspectDispatcher {
     pub fn new(worker: InspectWorker) -> Self {
+        Self::with_deadline_worker(Arc::new(move |job, _| worker(job)))
+    }
+
+    pub(super) fn with_deadline_worker(worker: DeadlineWorker) -> Self {
         let (result_tx, result_rx) = unbounded::<InspectResult>();
         Self {
             worker,
@@ -37,9 +43,14 @@ impl InspectDispatcher {
 
     /// Queue `job` on the shared pool. Its result arrives on `result_rx`.
     pub fn submit(&self, job: InspectJob) {
+        self.submit_with_deadline(job, None);
+    }
+
+    pub(super) fn submit_with_deadline(&self, job: InspectJob, deadline: Option<Instant>) {
         run_on_pool(
             &self.pool,
             job,
+            deadline,
             self.result_tx.clone(),
             Arc::clone(&self.worker),
         );
@@ -97,30 +108,32 @@ pub fn inspect_pool_thread_count_for_test() -> usize {
     INSPECT_THREAD_COUNT.load(Ordering::SeqCst)
 }
 
-pub fn default_worker() -> InspectWorker {
+pub(super) fn default_worker() -> DeadlineWorker {
     Arc::new(dispatch_category)
 }
 
 fn run_on_pool(
     pool: &rayon::ThreadPool,
     job: InspectJob,
+    deadline: Option<Instant>,
     tx: Sender<InspectResult>,
-    worker: InspectWorker,
+    worker: DeadlineWorker,
 ) {
     pool.spawn_fifo(move || {
         let started = Instant::now();
         let panic_job = job.clone();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker(job)))
-            .unwrap_or_else(|panic| {
-                InspectResult::failed(
-                    &panic_job,
-                    format!(
-                        "inspect worker panicked before completion: {}",
-                        panic_message(panic.as_ref())
-                    ),
-                    started.elapsed(),
-                )
-            });
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker(job, deadline)))
+                .unwrap_or_else(|panic| {
+                    InspectResult::failed(
+                        &panic_job,
+                        format!(
+                            "inspect worker panicked before completion: {}",
+                            panic_message(panic.as_ref())
+                        ),
+                        started.elapsed(),
+                    )
+                });
         let scanner_ready = result.outcome.is_ok()
             && matches!(
                 result.category,
@@ -160,12 +173,12 @@ fn panic_message(panic: &(dyn Any + Send)) -> &str {
         .unwrap_or("unknown panic payload")
 }
 
-fn dispatch_category(job: InspectJob) -> InspectResult {
+fn dispatch_category(job: InspectJob, deadline: Option<Instant>) -> InspectResult {
     use crate::inspect::scanners;
 
     match job.category {
         InspectCategory::Todos => scanners::todos::run_todos_scan(&job),
-        InspectCategory::Metrics => scanners::metrics::run_metrics_scan(&job),
+        InspectCategory::Metrics => scanners::metrics::run_metrics_scan_until(&job, deadline),
         InspectCategory::DeadCode => scanners::dead_code::run_dead_code_scan(&job),
         InspectCategory::UnusedExports => scanners::unused_exports::run_unused_exports_scan(&job),
         InspectCategory::Duplicates => scanners::duplicates::run_duplicates_scan(&job),

@@ -80,19 +80,13 @@ fn run_background_command(command: &str) -> Value {
     frame
 }
 
-#[cfg(windows)]
-fn print_no_newline_command(text: &str) -> String {
-    format!("Write-Host -NoNewline {text:?}")
-}
-
-#[cfg(not(windows))]
 fn print_no_newline_command(text: &str) -> String {
     format!("printf '%s' {text:?}")
 }
 
 #[cfg(windows)]
 fn repeat_hello_world_command(count: usize) -> String {
-    format!("for ($i = 0; $i -lt {count}; $i++) {{ Write-Output 'hello world' }}")
+    format!("for ((i = 0; i < {count}; i++)); do printf 'hello world\\n'; done")
 }
 
 #[cfg(not(windows))]
@@ -112,7 +106,7 @@ fn bash_completed_frame_includes_token_counts() {
 
 #[test]
 fn bash_completed_frame_token_count_below_cap() {
-    let output = format!("hello world{}", if cfg!(windows) { "\r\n" } else { "\n" }).repeat(5_461);
+    let output = "hello world\n".repeat(5_461);
     let frame = run_background_command(&repeat_hello_world_command(5_461));
 
     assert_eq!(
@@ -203,7 +197,7 @@ fn bash_completed_frame_compressed_tokens_reflect_compression() {
 
 #[test]
 fn bash_completed_frame_empty_output_zero_tokens() {
-    let frame = run_background_command(if cfg!(windows) { "$null" } else { "true" });
+    let frame = run_background_command("true");
 
     assert_eq!(frame["original_tokens"], 0);
     assert_eq!(frame["compressed_tokens"], 0);

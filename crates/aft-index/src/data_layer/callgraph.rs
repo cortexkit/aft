@@ -802,6 +802,15 @@ impl Resolutions {
         slot.value.get_mut()?.as_mut().map(Arc::make_mut)
     }
 
+    /// Installs a method-call site result that has gone through the fragment
+    /// encoder. Later work can read it without retaining a decoded copy.
+    pub(super) fn set_encoded_sites(&mut self, path: &str, resolution: EncodedResolution) {
+        let slot = self.map.get_mut(path).expect("the encoder read this slot");
+        slot.source = ResolutionSource::Encoded(Arc::new(resolution));
+        slot.value.take();
+        self.changed.remove(path);
+    }
+
     /// Encodes every entry inserted or changed since the last call, reading
     /// each file's parse key from `record_key`, so that
     /// [`Self::release_decoded`] can let it go. Runs on the current rayon
@@ -1136,6 +1145,53 @@ impl<T> aft_store::heap::HeapBytes for MeasuredBindingIndex<T> {
             0
         }
     }
+}
+
+/// Heap bytes of exclusively owned fields, whose totals do not depend on
+/// which shared allocations a walk has already counted. Mutation clears the
+/// memo under exclusive access. Concurrent readers may both measure it, but
+/// neither has to wait for the other.
+#[derive(Debug, Default)]
+pub(super) struct OwnedHeapMemo(std::sync::atomic::AtomicUsize);
+
+impl OwnedHeapMemo {
+    pub(super) fn invalidate(&mut self) {
+        *self.0.get_mut() = 0;
+    }
+
+    pub(super) fn measure(&self, measure: impl FnOnce() -> usize) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        #[cfg(any(test, all(feature = "test-support", target_os = "linux")))]
+        if WALK_OWNED_HEAP.with(std::cell::Cell::get) {
+            return measure();
+        }
+        match self.0.load(Relaxed).checked_sub(1) {
+            Some(bytes) => bytes,
+            None => {
+                let bytes = measure();
+                // Zero denotes an unmeasured memo, not an empty allocation.
+                self.0.store(bytes + 1, Relaxed);
+                bytes
+            }
+        }
+    }
+}
+
+#[cfg(any(test, all(feature = "test-support", target_os = "linux")))]
+thread_local! {
+    static WALK_OWNED_HEAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(any(test, all(feature = "test-support", target_os = "linux")))]
+pub(super) fn with_uncached_owned_heap<T>(walk: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            WALK_OWNED_HEAP.with(|flag| flag.set(self.0));
+        }
+    }
+    let _reset = Reset(WALK_OWNED_HEAP.with(|flag| flag.replace(true)));
+    walk()
 }
 
 /// The bound files a [`BindCache`] holds, and what bounds them.
@@ -2230,6 +2286,11 @@ pub(crate) fn resolve_checkout_into(
                         Ok((path, file))
                     })
                     .collect::<Result<Vec<_>, ManifestJoinError>>()?;
+                #[cfg(all(test, target_os = "linux", feature = "test-hooks"))]
+                super::checkout::refresh_cost_measure::slice_measure::sink(|| {
+                    sink(&*inputs, files)
+                })?;
+                #[cfg(not(all(test, target_os = "linux", feature = "test-hooks")))]
                 sink(&*inputs, files)?;
             }
             inputs.parses.release_decoded();
@@ -2726,6 +2787,7 @@ pub(crate) struct MethodCallInputs {
     /// Method name to the Go files of `own` whose interfaces require it.
     go_required: HashMap<String, BTreeSet<String>>,
     static_types: HashMap<String, BTreeSet<String>>,
+    owned_heap: OwnedHeapMemo,
     /// Every file whose method-call inputs the resolver computed itself, on
     /// its own thread, the first time it read the file.
     computed_while_resolving: FirstReads,
@@ -2829,6 +2891,7 @@ impl MethodCallInputs {
 
     /// Files `path` in memory as declaring `file`'s methods.
     fn file(&mut self, path: &str, file: &SiteFile) {
+        self.owned_heap.invalidate();
         self.own.insert(path.to_string());
         if let Some(facts) = &file.parse.dispatch.static_facts {
             for key in facts.type_keys(&file.parse.language) {
@@ -2900,6 +2963,8 @@ impl MethodCallInputs {
         path: &str,
         resolution: Option<&FileResolution>,
     ) -> (BTreeSet<String>, bool) {
+        // A removal can change the name filings without calling `file`.
+        self.owned_heap.invalidate();
         let new = resolution
             .zip(inputs.parses.get(path))
             .map(|(file, (_, parse))| Arc::new(SiteFile::new(parse, file)));
@@ -2938,17 +3003,61 @@ impl MethodCallInputs {
         resolved: &(dyn ResolutionLookup + Sync),
         paths: &[&String],
     ) -> Result<Vec<(String, Vec<SiteResolution>, BTreeSet<String>)>, ManifestJoinError> {
-        self.resolve_sites_checked(inputs, resolved, paths, None)
-            .map_err(UpdateError::unguarded)
+        self.resolve_sites_into(inputs, resolved, paths, None, &|_, _, sites, keys| {
+            Ok((sites, keys))
+        })
+        .map(|files| {
+            files
+                .into_iter()
+                .map(|(path, (sites, keys))| (path, sites, keys))
+                .collect()
+        })
+        .map_err(UpdateError::unguarded)
     }
 
-    pub(super) fn resolve_sites_checked(
+    pub(super) fn resolve_sites_encoded(
+        &mut self,
+        inputs: &CheckoutInputs,
+        resolved: &Resolutions,
+        paths: &[&String],
+        guard: Option<&RefreshMemory>,
+    ) -> Result<Vec<(String, (EncodedResolution, BTreeSet<String>))>, UpdateError> {
+        self.resolve_sites_into(
+            inputs,
+            resolved,
+            paths,
+            guard,
+            &|path, key, sites, dependencies| {
+                let file = resolved.read(path).ok_or_else(|| {
+                    ManifestJoinError::Parse(format!(
+                        "stored resolution of {path} could not be read"
+                    ))
+                })?;
+                let bytes =
+                    super::fragment::encode_with_sites(&file, &sites, &dependencies, guard)?;
+                Ok((
+                    EncodedResolution {
+                        record_key: key.as_str().into(),
+                        bytes: bytes.into_boxed_slice(),
+                    },
+                    dependencies,
+                ))
+            },
+        )
+    }
+
+    /// Hands each resolved file to its consumer before resolving the next.
+    /// The refresh consumer keeps the fragment encoding, not the site's
+    /// decoded answers. A worker can then free an answer when its memo evicts it.
+    fn resolve_sites_into<T: Send>(
         &mut self,
         inputs: &CheckoutInputs,
         resolved: &(dyn ResolutionLookup + Sync),
         paths: &[&String],
         guard: Option<&RefreshMemory>,
-    ) -> Result<Vec<(String, Vec<SiteResolution>, BTreeSet<String>)>, UpdateError> {
+        finish: &(dyn Fn(&str, &BlobKey, Vec<SiteResolution>, BTreeSet<String>) -> Result<T, UpdateError>
+              + Sync),
+    ) -> Result<Vec<(String, T)>, UpdateError> {
         // Most updates reach no method-call site; the source below lists
         // every parsed file, so skip it then.
         if paths.is_empty() {
@@ -2959,12 +3068,18 @@ impl MethodCallInputs {
         let results = if paths.len() <= SMALL_SITE_RUN {
             source.load_declarers(paths, guard)?;
             let resolver = Resolver::over(&source).with_csharp_projects(&projects);
-            resolve_chunk(inputs, &source, &resolver, paths, guard)
+            resolve_chunk(
+                &source,
+                &resolver,
+                paths,
+                guard,
+                DISPATCH_MEMO_BYTES,
+                finish,
+            )
         } else {
-            let chunk = paths
-                .len()
-                .div_ceil(rayon::current_num_threads() * 4)
-                .max(1);
+            let threads = rayon::current_num_threads();
+            let memo_bytes = DISPATCH_MEMO_BYTES / threads;
+            let chunk = paths.len().div_ceil(threads * 4).max(1);
             let carry = crate::alloc_trace::carry();
             paths
                 .par_chunks(chunk)
@@ -2973,7 +3088,7 @@ impl MethodCallInputs {
                     // The resolver and its memo are single-threaded caches
                     // over the shared source: one per chunk of files.
                     let resolver = Resolver::over(&source).with_csharp_projects(&projects);
-                    resolve_chunk(inputs, &source, &resolver, chunk, guard)
+                    resolve_chunk(&source, &resolver, chunk, guard, memo_bytes, finish)
                 })
                 .collect::<Result<Vec<_>, _>>()
                 .map(|chunks| chunks.into_iter().flatten().collect())
@@ -3066,6 +3181,10 @@ impl<'s> SiteSource<'s> {
     /// keeping either decoded: the inputs keep only what pass 4 reads, and
     /// a site calling a common method name reads every file declaring it.
     fn compute(&self, path: &str) -> Option<Arc<SiteFile>> {
+        #[cfg(all(test, target_os = "linux"))]
+        let _owner = crate::alloc_trace::refresh_probe::owner(
+            crate::alloc_trace::refresh_probe::Owner::Declarers,
+        );
         let computed = || {
             let (_, parse) = self.inputs.parses.read(path)?;
             let resolution = self.resolved.read_once(path)?;
@@ -3217,14 +3336,30 @@ impl<'a, 's: 'a> DispatchFiles<'a> for SiteSource<'s> {
     }
 }
 
-fn resolve_chunk(
-    inputs: &CheckoutInputs,
+// The Spring 48-file refresh hit its 1 GiB guard with about 314 MiB of
+// dispatch answer allocations and 144 MiB of declarer inputs. Limit the
+// memo to 128 MiB across active workers, leaving the rest for declarers,
+// the current files' answers (which can outlive an eviction), and encoding.
+const DISPATCH_MEMO_BYTES: usize = 128 << 20;
+
+fn resolve_chunk<T>(
     source: &SiteSource<'_>,
     resolver: &Resolver<'_>,
     paths: &[&String],
     guard: Option<&RefreshMemory>,
-) -> Result<Vec<(String, Vec<SiteResolution>, BTreeSet<String>)>, UpdateError> {
-    let memoized = MemoizedResolver::new(resolver);
+    memo_bytes: usize,
+    finish: &dyn Fn(
+        &str,
+        &BlobKey,
+        Vec<SiteResolution>,
+        BTreeSet<String>,
+    ) -> Result<T, UpdateError>,
+) -> Result<Vec<(String, T)>, UpdateError> {
+    let memoized = MemoizedResolver::bounded(resolver, memo_bytes);
+    #[cfg(all(test, target_os = "linux"))]
+    let _owner = crate::alloc_trace::refresh_probe::owner(
+        crate::alloc_trace::refresh_probe::Owner::SiteResults,
+    );
     resolver.take_dependencies();
     #[cfg(feature = "callgraph-shape-census")]
     let mut census = super::shape_census::Census::default();
@@ -3232,9 +3367,10 @@ fn resolve_chunk(
         .iter()
         .map(|path| {
             guard.file()?;
-            let (_, parse) = inputs
+            let (key, parse) = source
+                .inputs
                 .parses
-                .get(path)
+                .read(path)
                 .ok_or_else(|| ManifestJoinError::Parse(format!("missing parse for {path}")))?;
             let calls = &source
                 .site(path)
@@ -3271,9 +3407,16 @@ fn resolve_chunk(
             // reads without recording.
             let mut dependencies = resolver.take_dependencies();
             dependencies.insert(dependency::file(path));
-            Ok(((*path).clone(), sites, dependencies))
+            Ok(((*path).clone(), finish(path, &key, sites, dependencies)?))
         })
         .collect();
+    #[cfg(all(test, target_os = "linux"))]
+    {
+        let _memo = crate::alloc_trace::refresh_probe::owner(
+            crate::alloc_trace::refresh_probe::Owner::Memo,
+        );
+        drop(memoized);
+    }
     #[cfg(feature = "callgraph-shape-census")]
     source
         .calls
@@ -3550,26 +3693,41 @@ aft_store::heap_bytes_of_fields!(SiteFile {
     parse,
     ordinary,
 });
+macro_rules! method_call_heap_bytes {
+    ($($census:ident)?) => {
+        impl aft_store::heap::HeapBytes for MethodCallInputs {
+            fn heap_bytes(&self, seen: &mut aft_store::heap::Seen) -> usize {
+                let Self {
+                    $($census,)?
+                    files,
+                    stored,
+                    own,
+                    methods,
+                    go_required,
+                    static_types,
+                    owned_heap,
+                    computed_while_resolving,
+                } = self;
+                // File inputs and stored slices can share allocations with
+                // the other resolver indexes. Cache only the name indexes,
+                // which own their strings and containers outright.
+                0 $(+ $census.heap_bytes(seen))?
+                    + files.heap_bytes(seen)
+                    + stored.heap_bytes(seen)
+                    + owned_heap.measure(|| {
+                        own.heap_bytes(seen)
+                            + methods.heap_bytes(seen)
+                            + go_required.heap_bytes(seen)
+                            + static_types.heap_bytes(seen)
+                    })
+                    + computed_while_resolving.heap_bytes(seen)
+            }
+        }
+    };
+}
 #[cfg(feature = "callgraph-shape-census")]
-aft_store::heap_bytes_of_fields!(MethodCallInputs {
-    census,
-    files,
-    stored,
-    own,
-    methods,
-    go_required,
-    static_types,
-    computed_while_resolving,
-});
+method_call_heap_bytes!(census);
 #[cfg(not(feature = "callgraph-shape-census"))]
-aft_store::heap_bytes_of_fields!(MethodCallInputs {
-    files,
-    stored,
-    own,
-    methods,
-    go_required,
-    static_types,
-    computed_while_resolving,
-});
+method_call_heap_bytes!();
 #[cfg(any(test, feature = "test-support"))]
 mod test_access;

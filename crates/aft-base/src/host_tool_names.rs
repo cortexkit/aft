@@ -207,6 +207,8 @@ pub fn supports_tool(bare_name: &str) -> bool {
 ///   session's registered bash outputs and sandbox scratch files/directories.
 ///   Plugins ask before raising an external-directory prompt for a read. It
 ///   reads no content and grants nothing; the answer is scoped to the session.
+/// - `outside_grant_covers`: query whether a saved grant covers the requested
+///   operation and scope without asking for permission or running a tool.
 /// - `bash_owned_tasks`: read-only active task ids from the bound session's
 ///   persisted owner records, used to clean up deliberately stopped workers.
 /// - `inspect_tier2_run`: the retired background Tier-2 trigger that older
@@ -232,6 +234,7 @@ pub fn is_subc_native_plumbing_tool(name: &str) -> bool {
             | "bash_wait_detach"
             | "bash_regex_match"
             | "bash_artifact_owned"
+            | "outside_grant_covers"
             | "bash_owned_tasks"
             | "inspect_tier2_run"
             | "hashline_preflight"
@@ -268,7 +271,7 @@ use subc_protocol::manifest::ExecutionMode;
 pub fn tool_execution_mode(name: &str) -> ExecutionMode {
     match crate::tool_gate::canonical_tool_name(name).unwrap_or(name) {
         "bash" | "powershell" | "write" | "edit" | "patch" | "apply_patch" | "ast_grep_replace"
-        | "aft_delete" | "aft_move" | "aft_import" | "aft_safety" | "bash_kill" | "bash_write" => {
+        | "aft_delete" | "aft_move" | "aft_safety" | "bash_kill" | "bash_write" => {
             ExecutionMode::Mutating
         }
         _ => ExecutionMode::Pure,

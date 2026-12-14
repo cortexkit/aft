@@ -18,7 +18,6 @@ import {
   WATCH_TIMEOUT_PARAM_DESCRIPTION,
   WATCH_UNAVAILABLE_GIVE_UP_MS,
   type WatchCallerRole,
-  WORKER_KEEP_WAITING,
   watchClock,
   watchPollDelayMs,
   watchTimeoutSteer,
@@ -101,13 +100,15 @@ function coerceConfiguredWatchTimeout(
   role: WatchCallerRole,
   cap: number,
 ): number | undefined {
+  const maximum = maxWatchTimeoutMs(role, cap);
   try {
-    return coerceOptionalInt(value, "timeoutMs", 1, maxWatchTimeoutMs(role, cap));
+    return coerceOptionalInt(value, "timeoutMs", 1, maximum);
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
     // Only a primary's timeout is bounded by the configured cap.
     if (role === "worker") throw error;
-    throw new Error(`${message} (bash.watch_sync_max_ms)`);
+    throw new Error(
+      `\`timeoutMs\` must be a whole number from 1 to ${maximum} milliseconds. Omit it if you do not need a specific duration.`,
+    );
   }
 }
 
@@ -121,13 +122,10 @@ const PRIMARY_ASYNC_WATCH_SENTENCES =
   " The user can interrupt anytime; the wait auto-converts to an async notification. Async (background:true, requires pattern) registers a non-blocking notification and returns immediately — use when you have parallel work or want to end your turn.";
 
 /**
- * The bash_watch tool description. Every plugin registration uses the
- * `primary` wording, which covers both roles. The subc module catalog's
- * `worker` preset uses the `worker` wording: a delegated worker is never woken
- * by a completion reminder or an async notification once its turn ends, so it
- * is told only how to wait. A runner head's catalog uses the `primary` wording
- * without its async-watch sentences (`asyncWatches` false). The polling warning
- * names bash_status only when the model can call it.
+ * Plugins share the same description across roles. Runner presets have
+ * separate wording because their watches wait synchronously even though a
+ * background command completion can still wake the caller. The polling
+ * warning names bash_status only when it is offered.
  */
 export function bashWatchDescription(
   role: WatchCallerRole,
@@ -136,10 +134,14 @@ export function bashWatchDescription(
 ): string {
   const noPolling = statusRegistered ? " Never loop bash_status to wait." : "";
   if (role === "worker") {
-    return `Watch a background bash task and wait until it exits or prints a pattern; a remote job ID works too. ${WATCH_SYNC_DEFAULTS_DESCRIPTION}. A background task never wakes you, so wait on it before you report a result. ${WORKER_KEEP_WAITING}${noPolling}`;
+    const workerPolling = statusRegistered ? ", and never loop bash_status to wait" : "";
+    return `Wait for a background bash task to exit or print a pattern; a remote job ID works too. Leave out timeoutMs: the watch waits as long as it can, then says the task is still running. When a background task ends, its result reaches you even if you have ended your turn, so you can also end your turn and let it wake you. Don't report a result before the task finishes${workerPolling}.`;
   }
+  const timing = asyncWatches
+    ? `Watch a background bash task; a remote job ID works too. ${WATCH_SYNC_DEFAULTS_DESCRIPTION}.`
+    : "Watch a background bash task; a remote job ID works too. Use a synchronous watch for a short remaining wait. If it returns while the task is still running, do other work or let the completion notice bring the result; don't poll status.";
   const asyncSentences = asyncWatches ? PRIMARY_ASYNC_WATCH_SENTENCES : "";
-  return `Watch a background bash task; a remote job ID works too. ${WATCH_SYNC_DEFAULTS_DESCRIPTION}. In a main session sync waits are for a short remaining wait on a task; for anything longer, first do the work that doesn't need the result, end the turn only when everything left needs it, and let the completion reminder wake you, or use \`bash({wait:true})\` when the result is needed before anything else.${asyncSentences}${noPolling}`;
+  return `${timing} In a main session sync waits are for a short remaining wait on a task; for anything longer, first do the work that doesn't need the result, end the turn only when everything left needs it, and let the completion reminder wake you, or use \`bash({wait:true})\` when the result is needed before anything else.${asyncSentences}${noPolling}`;
 }
 
 /** The `pattern` argument's sentence about the sync and async watch modes. */

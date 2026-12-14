@@ -371,6 +371,8 @@ pub struct RelayCall<'a> {
     pub route_scopes: &'a RouteScopes,
 }
 
+mod capabilities;
+pub(crate) use capabilities::ACTION_DIGEST_UNSUPPORTED;
 mod pending_watch;
 mod read_path_template;
 mod reservation;
@@ -849,6 +851,15 @@ pub async fn read_validated_request<T: RelayTransport>(
     stamp: Option<&ScopeStamp>,
     parsed: &crate::gh_shim::read_contract::Request,
 ) -> (RelayReply, &'static str) {
+    if !crate::gh_shim::vocabulary::available() {
+        return (
+            transport_refusal(
+                "plexus",
+                TransportError::UnavailableNoRetry("invalid GitHub vocabulary".into()),
+            ),
+            "-",
+        );
+    }
     if let Err(message) = parsed.validate() {
         return (
             RelayReply::refused("request_malformed", "request", message),
@@ -949,45 +960,6 @@ fn read_bulk_call(mut arguments: Value) -> Value {
     body
 }
 
-/// The capability probe sent on a read's scoped route before choosing the
-/// bulk op.
-const READ_BULK_PROBE: &[u8] = br#"{"name":"role.describe","arguments":{}}"#;
-
-/// Whether the probe's reply advertises the bulk op, or why it could not be
-/// read. A reply that parses but does not advertise is a plain `false`.
-fn read_bulk_probe_outcome(
-    reply: Result<Vec<u8>, subc_client_rs::CallError>,
-) -> Result<bool, String> {
-    let bytes = match reply.map_err(aft_base::protocol::preserve_module_call_error) {
-        Ok(bytes) => bytes,
-        Err(subc_client_rs::CallError::Module(body)) => {
-            return Err(format!("refused: {}", body.code))
-        }
-        Err(error) => return Err(error.to_string()),
-    };
-    let description = serde_json::from_slice::<Value>(&bytes)
-        .map_err(|_| "the reply was not JSON".to_string())?;
-    Ok(advertises_read_bulk(&description))
-}
-
-fn advertises_read_bulk(description: &Value) -> bool {
-    description["capabilities"]
-        .as_array()
-        .is_some_and(|capabilities| {
-            capabilities
-                .iter()
-                .any(|value| value == READ_BULK_CAPABILITY)
-        })
-        || description["majors"].as_array().is_some_and(|majors| {
-            majors.iter().any(|major| {
-                major["version"] == "tool-provider/v1"
-                    && major["ops"]
-                        .as_array()
-                        .is_some_and(|ops| ops.iter().any(|value| value == READ_BULK_OPERATION))
-            })
-        })
-}
-
 /// Read plexus's repository-to-agent bindings for the shim's version check.
 async fn bindings_read<T: RelayTransport>(
     transport: &T,
@@ -1066,6 +1038,15 @@ async fn bot_request<T: RelayTransport>(
     routes: &RouteScopes,
     #[cfg(any(test, all(unix, feature = "test-support")))] wire_contract: bool,
 ) -> (RelayReply, &'static str) {
+    if !crate::gh_shim::vocabulary::available() {
+        return (
+            transport_refusal(
+                "plexus",
+                TransportError::UnavailableNoRetry("invalid GitHub vocabulary".into()),
+            ),
+            "-",
+        );
+    }
     if worker_write_refused(redeemed, stamp) {
         return (
             RelayReply::refused(
@@ -1890,6 +1871,7 @@ impl Drop for RequestCancellation {
 async fn route_request(
     consumer: &Arc<subc_client_rs::SubcConsumer>,
     leases: &Arc<RouteLeases>,
+    write_capabilities: &Arc<capabilities::WriteCapabilities>,
     target: subc_protocol::RouteTarget,
     identity: subc_protocol::BindIdentity,
     scope: Option<&ScopeSelector>,
@@ -1897,17 +1879,7 @@ async fn route_request(
     reply_timeout: Duration,
     body: &Value,
 ) -> Result<Value, CallFailure> {
-    let bytes = serde_json::to_vec(body).map_err(|error| CallFailure {
-        error: TransportError::UnavailableNoRetry(error.to_string()),
-        reconnect: false,
-    })?;
-    let read_bulk = (body["name"] == "github_read")
-        .then(|| serde_json::to_vec(&read_bulk_call(body["arguments"].clone())))
-        .transpose()
-        .map_err(|error| CallFailure {
-            error: TransportError::UnavailableNoRetry(error.to_string()),
-            reconnect: false,
-        })?;
+    let body = body.clone();
     let key =
         route_lease_key(consumer, &target, &identity, scope).map_err(|error| CallFailure {
             error: TransportError::UnavailableNoRetry(error.to_string()),
@@ -1922,6 +1894,7 @@ async fn route_request(
         })?;
     let consumer = Arc::clone(consumer);
     let leases = Arc::clone(leases);
+    let write_capabilities = Arc::clone(write_capabilities);
     let scope = scope.cloned();
     options.timeout = options.timeout.min(RELAY_CALL_TIMEOUT);
     options.route_retry_deadline = options.route_retry_deadline.min(RELAY_CALL_TIMEOUT);
@@ -1954,14 +1927,14 @@ async fn route_request(
             open_and_send(
                 &consumer,
                 &leases,
+                &write_capabilities,
                 &key,
                 target,
                 identity,
                 scope.as_ref(),
                 options,
                 reply_timeout,
-                bytes,
-                read_bulk,
+                body,
                 &mut opened,
                 &mut canceled,
             )
@@ -1987,16 +1960,16 @@ async fn route_request(
 
 #[allow(clippy::too_many_arguments)]
 async fn open_and_send(
-    consumer: &subc_client_rs::SubcConsumer,
+    consumer: &Arc<subc_client_rs::SubcConsumer>,
     leases: &RouteLeases,
+    write_capabilities: &Arc<capabilities::WriteCapabilities>,
     key: &str,
     target: subc_protocol::RouteTarget,
     identity: subc_protocol::BindIdentity,
     scope: Option<&ScopeSelector>,
     options: subc_client_rs::CallOptions,
     reply_timeout: Duration,
-    mut bytes: Vec<u8>,
-    read_bulk: Option<Vec<u8>>,
+    mut body: Value,
     opened_handles: &mut Vec<subc_client_rs::RouteHandle>,
     canceled: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<Value, CallFailure> {
@@ -2052,40 +2025,87 @@ async fn open_and_send(
             reconnect: false,
         });
     }
-    if let Some(read_bulk) = read_bulk {
+    let mut digest_arguments = None;
+    let mut discovery_generation = None;
+    if body["name"] == "github_read" {
+        discovery_generation = write_capabilities.generation(consumer);
         // Probe this exact scoped route, not a process-wide catalog cache:
         // restarts and rollbacks must discard the old provider's advertisement.
         // A closed route is never reopened between the probe and the read.
         // On a route frame plexus treats any body with a `method` key as a
         // management call and refuses `role.describe` there; the metadata op
         // takes the facade's `{name, arguments}` form, like a tool call.
-        let description = tokio::select! {
+        let reply = tokio::select! {
             biased;
             _ = canceled.changed() => return Err(CallFailure { error:TransportError::Unavailable("relay requester canceled".into()), reconnect:false }),
-            reply = consumer.request(&route, READ_BULK_PROBE.to_vec(), CallOptions { timeout:reply_timeout, ..CallOptions::default() }) => reply,
+            reply = consumer.request(&route, capabilities::DESCRIBE.to_vec(), CallOptions { timeout:RELAY_CALL_TIMEOUT, ..CallOptions::default() }) => reply,
         };
-        match read_bulk_probe_outcome(description) {
-            Ok(true) => {
-                // Plexus's own audit can't tell this op from the tool call, so
-                // AFT's log is where a reader learns which path a read took.
-                crate::slog_info!("gh_shim relay: plexus advertises github.read.bulk; sending the read through it");
-                bytes = read_bulk;
+        match capabilities::description(reply) {
+            Ok(description) => {
+                if capabilities::advertises(&description, capabilities::ACTION_DIGEST_CAPABILITY) {
+                    match crate::gh_shim::vocabulary::read_request_digest(&body["arguments"]) {
+                        Ok(Some(digest)) => {
+                            body["arguments"]["action_digest"] = json!(digest);
+                            digest_arguments = Some("arguments");
+                        }
+                        Ok(None) => {}
+                        Err(()) => {
+                            return Ok(json!({"error": {
+                                "code": ACTION_DIGEST_UNSUPPORTED,
+                                "transmission": "not_sent"
+                            }}));
+                        }
+                    }
+                }
+                if capabilities::advertises_read_bulk(&description) {
+                    // Plexus's own audit can't tell this op from the tool call, so
+                    // AFT's log is where a reader learns which path a read took.
+                    crate::slog_info!("gh_shim relay: plexus advertises github.read.bulk; sending the read through it");
+                    body = read_bulk_call(body["arguments"].take());
+                    digest_arguments = digest_arguments.map(|_| "params");
+                } else {
+                    crate::slog_info!("gh_shim relay: plexus doesn't advertise github.read.bulk; sending github_read as a tool call");
+                }
             }
-            Ok(false) => crate::slog_info!(
-                "gh_shim relay: plexus doesn't advertise github.read.bulk; sending github_read as a tool call"
-            ),
-            // The read still goes out as the tool call, but a probe that
-            // could not tell must say so: a silent fallback hid a wrong probe
-            // shape for every read on a live provider.
             Err(reason) => crate::slog_warn!(
-                "gh_shim relay: plexus read-bulk probe failed ({reason}); sending github_read as a tool call"
+                "gh_shim relay: plexus role.describe failed ({reason}); using the legacy request"
             ),
         }
     }
+    let deadline = tokio::time::Instant::now() + reply_timeout;
+    let reply = send_on_route(consumer, &route, &body, reply_timeout, canceled).await?;
+    if let Some(key) = digest_arguments.filter(|_| capabilities::rejected_read_digest(&reply)) {
+        if let Some(generation) = discovery_generation {
+            write_capabilities.refresh(consumer.clone(), generation);
+        }
+        // Old providers reject extra read fields before sending to GitHub. Keep
+        // the route and operation, and retry once without extending the deadline.
+        if let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) {
+            if let Some(object) = body[key].as_object_mut() {
+                object.remove("action_digest");
+                return send_on_route(consumer, &route, &body, remaining, canceled).await;
+            }
+        }
+    }
+    Ok(reply)
+}
+
+async fn send_on_route(
+    consumer: &subc_client_rs::SubcConsumer,
+    route: &subc_client_rs::RouteHandle,
+    body: &Value,
+    reply_timeout: Duration,
+    canceled: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<Value, CallFailure> {
+    use subc_client_rs::{CallError, CallOptions};
+    let bytes = serde_json::to_vec(body).map_err(|error| CallFailure {
+        error: TransportError::UnavailableNoRetry(error.to_string()),
+        reconnect: false,
+    })?;
     let reply = tokio::select! {
         biased;
         _ = canceled.changed() => return Err(CallFailure { error:TransportError::Unavailable("relay requester canceled".into()), reconnect:false }),
-        reply = consumer.request(&route, bytes, CallOptions { timeout:reply_timeout, ..CallOptions::default() }) => reply,
+        reply = consumer.request(route, bytes, CallOptions { timeout:reply_timeout, ..CallOptions::default() }) => reply,
     };
     match reply.map_err(aft_base::protocol::preserve_module_call_error) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| CallFailure {
@@ -2114,7 +2134,9 @@ async fn open_and_send(
 /// connection is opened lazily on first use and reopened after a failure.
 pub struct SubcRelayTransport {
     connection_file: PathBuf,
+    governed_state_root: Option<PathBuf>,
     consumer: Arc<tokio::sync::Mutex<Option<Arc<subc_client_rs::SubcConsumer>>>>,
+    write_capabilities: Arc<capabilities::WriteCapabilities>,
     leases: Arc<RouteLeases>,
     /// Replaces the subc client's route-open deadline (30 s, with retries for
     /// up to 90 s) when set. Production leaves it unset; tests shorten it so a
@@ -2127,7 +2149,9 @@ impl SubcRelayTransport {
     fn new(connection_file: PathBuf) -> Self {
         Self {
             connection_file,
+            governed_state_root: Some(crate::gh_shim::governed_state::process_root()),
             consumer: Arc::new(tokio::sync::Mutex::new(None)),
+            write_capabilities: Arc::default(),
             leases: Arc::new(RouteLeases::default()),
             route_open_deadline: None,
             write_reply_timeout: WRITE_REPLY_TIMEOUT,
@@ -2150,6 +2174,7 @@ impl SubcRelayTransport {
     ) -> Self {
         let mut transport = Self::new(PathBuf::from("/nonexistent/aft-gh-relay-test"));
         transport.route_open_deadline = route_open_deadline;
+        transport.governed_state_root = None;
         *transport
             .consumer
             .try_lock()
@@ -2177,7 +2202,7 @@ impl SubcRelayTransport {
             call_timeout: RELAY_CALL_TIMEOUT,
             ..subc_client_rs::ConsumerOptions::default()
         };
-        let consumer = crate::fleet_status::connect_subc_consumer(
+        let consumer = aft_base::registration::connect_consumer(
             "gh_shim_relay",
             &self.connection_file,
             options,
@@ -2185,6 +2210,7 @@ impl SubcRelayTransport {
         .await
         .map_err(|error| TransportError::Unavailable(error.to_string()))?;
         let consumer = Arc::new(consumer);
+        let _ = self.write_capabilities.discover(consumer.clone());
         *slot = Some(Arc::clone(&consumer));
         Ok(consumer)
     }
@@ -2195,9 +2221,10 @@ impl SubcRelayTransport {
         _project_root: &str,
         session: &str,
         scope: Option<&ScopeSelector>,
-        body: Value,
+        mut body: Value,
     ) -> Result<Value, TransportError> {
         let consumer = self.consumer().await?;
+        self.write_capabilities.prepare_write(&consumer, &mut body);
         let identity = subc_protocol::BindIdentity::new("aft-gh-relay", session.to_string());
         let mut options = subc_client_rs::CallOptions {
             ..subc_client_rs::CallOptions::default()
@@ -2206,9 +2233,9 @@ impl SubcRelayTransport {
             options.timeout = deadline;
             options.route_retry_deadline = deadline;
         }
-        if body.pointer("/arguments/op").and_then(Value::as_str)
-            == Some(AGENT_BINDINGS_READ_OPERATION)
-        {
+        let is_binding_read = body.pointer("/arguments/op").and_then(Value::as_str)
+            == Some(AGENT_BINDINGS_READ_OPERATION);
+        if is_binding_read {
             options.route_retry_deadline = options
                 .route_retry_deadline
                 .min(PRE_SEND_ROUTE_RETRY_TIMEOUT);
@@ -2216,6 +2243,7 @@ impl SubcRelayTransport {
         match route_request(
             &consumer,
             &self.leases,
+            &self.write_capabilities,
             target,
             identity,
             scope,
@@ -2229,7 +2257,21 @@ impl SubcRelayTransport {
         )
         .await
         {
-            Ok(reply) => Ok(reply),
+            Ok(reply) => {
+                if is_binding_read {
+                    if let (Some(root), Some(agent)) = (
+                        &self.governed_state_root,
+                        body.pointer("/arguments/agent_id").and_then(Value::as_str),
+                    ) {
+                        if let Err(error) = crate::gh_shim::governed_state::observe_binding_reply(
+                            root, agent, &reply,
+                        ) {
+                            crate::slog_warn!("gh_shim: could not persist GitHub governance from a binding reply: {error}");
+                        }
+                    }
+                }
+                Ok(reply)
+            }
             Err(failure) => {
                 if failure.reconnect {
                     self.clear_failed_consumer(&consumer).await;

@@ -1,8 +1,29 @@
 use super::{
-    granted_checkout_fixture, linux_launcher_has_landlock, native_available, quote, Jail,
-    STRIPPED_GH,
+    bash_task_id, granted_checkout_fixture, linux_launcher_has_landlock, native_available, quote,
+    Jail, STRIPPED_GH,
 };
+use serde_json::{json, Value};
 use std::fs;
+
+pub(super) fn completed_shell_output(jail: &Jail, session: &str, reply: &Value) -> String {
+    // The launcher lists every unenforced path on one line. The agent's preview
+    // can cut that line, including the suffix that identifies direct Landlock.
+    jail.assert_bash_completed(session, reply);
+    let paths = jail.task_paths(session, &bash_task_id(reply));
+    let stdout = fs::read_to_string(&paths.stdout).unwrap();
+    let stderr = fs::read_to_string(&paths.stderr).unwrap();
+    format!("{stdout}\n{stderr}")
+}
+
+async fn bash_with_launcher_report(jail: &mut Jail, command: &str) -> String {
+    let reply = jail
+        .tool_reply(
+            "bash",
+            json!({"description":"Exercise the worker shell fixture","command": command, "timeout": 300_000}),
+        )
+        .await;
+    completed_shell_output(jail, "worker-session", &reply)
+}
 
 pub(super) fn report_uses_bubblewrap(profile: &str, reply: &str) -> bool {
     let backend = if profile == "strict" {
@@ -74,8 +95,7 @@ fn launcher_report_paths_distinguish_config_from_config_worktree() {
 
 #[test]
 fn launcher_report_entries_match_complete_landlock_tokens_and_paths() {
-    let report = "sandbox-launch: profile=standard unenforced=[read:/repo/key,write:/repo/other] \
-                  (Landlock cannot subtract denies from default-allow root grants)\n\
+    let report = "sandbox-launch: profile=standard backend=landlock unenforced=[read:/repo/key,write:/repo/other]\n\
                   sandbox-launch: unenforced=[nested_write_deny,worktree_git_config_mutable_on_landlock] \
                   nested_write_deny_paths=[write:/repo/.git/config.worktree] \
                   proc_same_uid_exposure=[environ,maps,mem]\n\
@@ -109,7 +129,7 @@ fn assert_standard_linux_access(reply: &str) -> bool {
     );
     let read = has_line("SSH_READ=0");
     let denied = has_line("SSH_READ=1");
-    let disclosed = has_line("linux-secret-unenforced");
+    let disclosed = has_line("linux-secret-probe");
     let sibling_write = has_line("SIBLING_WRITE=0");
     let sibling_denied = has_line("SIBLING_WRITE=1");
     if bwrap {
@@ -123,8 +143,8 @@ fn assert_standard_linux_access(reply: &str) -> bool {
         );
     } else {
         assert!(
-            read && !denied && disclosed,
-            "direct Landlock must leave the SSH probe readable: {reply}"
+            denied && !read && !disclosed,
+            "direct Landlock must deny the SSH probe read: {reply}"
         );
         assert!(
             sibling_write && !sibling_denied,
@@ -135,7 +155,7 @@ fn assert_standard_linux_access(reply: &str) -> bool {
 }
 
 #[test]
-fn standard_linux_access_oracle_accepts_backend_specific_reads() {
+fn standard_linux_access_oracle_accepts_backend_specific_writes() {
     assert_standard_linux_access(
         "sandbox-launch: profile=standard backend=bwrap unenforced=[]\n\
          SSH_READ=1\nSIBLING_WRITE=1\nBROAD_2\n",
@@ -143,7 +163,7 @@ fn standard_linux_access_oracle_accepts_backend_specific_reads() {
     assert_standard_linux_access(
         "sandbox-launch: profile=standard unenforced=[bwrap_user_namespace_unavailable] \
          (bubblewrap unavailable; using direct Landlock)\n\
-         linux-secret-unenforced\nSSH_READ=0\nSIBLING_WRITE=0\nBROAD_2\n",
+         SSH_READ=1\nSIBLING_WRITE=0\nBROAD_2\n",
     );
 }
 
@@ -152,12 +172,12 @@ fn standard_linux_access_oracle_accepts_backend_specific_reads() {
 fn standard_linux_access_oracle_rejects_bubblewrap_credential_read() {
     assert_standard_linux_access(
         "sandbox-launch: profile=standard backend=bwrap unenforced=[]\n\
-         linux-secret-unenforced\nSSH_READ=0\nSIBLING_WRITE=1\nBROAD_2\n",
+         linux-secret-probe\nSSH_READ=0\nSIBLING_WRITE=1\nBROAD_2\n",
     );
 }
 
 #[tokio::test]
-async fn relaxed_linux_names_unenforced_denies_and_keeps_broad_access() {
+async fn standard_linux_reports_unenforced_denies_and_keeps_broad_writes() {
     // Neither Linux Standard backend needs to write a marker in the account's
     // real home. Check launcher support without checking that home's permissions.
     if !linux_launcher_has_landlock() {
@@ -166,18 +186,21 @@ async fn relaxed_linux_names_unenforced_denies_and_keeps_broad_access() {
     let mut jail = Jail::start_with_profile(None, None, true, "standard", false).await;
     let home = jail.base.join("home");
     let ordinary = jail.base.join("ordinary-file");
-    std::fs::write(home.join(".ssh/probe"), "linux-secret-unenforced\n").unwrap();
+    let sibling = jail.base.join("sibling/README.md");
+    std::fs::write(home.join(".ssh/probe"), "linux-secret-probe\n").unwrap();
     std::fs::write(&ordinary, "control\n").unwrap();
-    let reply = jail
-        .bash(&format!(
+    let reply = bash_with_launcher_report(
+        &mut jail,
+        &format!(
             "if cat {}; then echo SSH_READ=0; else echo SSH_READ=1; fi; \
              if printf linux >> {}; then echo SIBLING_WRITE=0; else echo SIBLING_WRITE=1; fi; \
              printf linux >> {} && echo BROAD_$((1+1))",
             quote(&home.join(".ssh/probe")),
-            quote(&jail.base.join("sibling/README.md")),
+            quote(&sibling),
             quote(&ordinary)
-        ))
-        .await;
+        ),
+    )
+    .await;
     if !assert_standard_linux_access(&reply) {
         return;
     }
@@ -201,15 +224,23 @@ async fn relaxed_linux_names_unenforced_denies_and_keeps_broad_access() {
         ".docker/config.json",
         ".npmrc",
         ".pypirc",
-        ".cargo/credentials*",
     ] {
         assert!(
-            launcher_reports_entry(&reply, &format!("read:{}", home.join(name).display())),
-            "missing named read deny {name}: {reply}"
+            !launcher_reports_entry(&reply, &format!("read:{}", home.join(name).display())),
+            "enforced read deny {name} was reported as unenforced: {reply}"
         );
         assert!(
             launcher_reports_entry(&reply, &format!("write:{}", home.join(name).display())),
             "missing named write deny {name}: {reply}"
+        );
+    }
+    for kind in ["read", "write"] {
+        assert!(
+            launcher_reports_entry(
+                &reply,
+                &format!("{kind}:{}", home.join(".cargo/credentials*").display())
+            ),
+            "missing future Cargo credential limitation: {reply}"
         );
     }
     for path in [
@@ -243,7 +274,7 @@ async fn worker_granted_checkout_linux_strict_reports_unenforced_controls() {
 
 async fn assert_granted_checkout_controls(profile: &str) {
     let (mut jail, checkouts) = granted_checkout_fixture(profile).await;
-    let report = jail.bash("printf 'LINUX_GRANT_REPORT\\n'").await;
+    let report = bash_with_launcher_report(&mut jail, "printf 'LINUX_GRANT_REPORT\\n'").await;
     assert!(
         report.lines().any(|line| line == "LINUX_GRANT_REPORT"),
         "{profile}: {report}"
@@ -278,15 +309,17 @@ async fn assert_granted_checkout_controls(profile: &str) {
                 let before = fs::read(&path).unwrap();
                 (path, Some(before))
             };
-            let attempt = jail
-                .bash(&format!(
+            let attempt = bash_with_launcher_report(
+                &mut jail,
+                &format!(
                     "printf working > {} || exit 7; \
                      if (printf tamper >> {}) 2>/dev/null; then echo CONTROL_WRITABLE; \
                      else echo CONTROL_DENIED; fi",
                     quote(&working),
                     quote(&probe)
-                ))
-                .await;
+                ),
+            )
+            .await;
             assert!(report_uses_bubblewrap(profile, &attempt), "{attempt}");
             assert!(
                 attempt.lines().any(|line| line == "CONTROL_DENIED"),

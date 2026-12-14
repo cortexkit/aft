@@ -406,8 +406,7 @@ def submit(args: argparse.Namespace) -> str:
     save(path, state)
     pull = api(f"repos/{repo}/pulls/{state['pr']}")
     author = pull.get("user") if isinstance(pull, dict) else None
-    if not isinstance(author, dict) or (author.get("login"), author.get("type"), author.get("id")) != (
-            "aft-alfonso[bot]", "Bot", 318960130):
+    if not policy.is_delivery_bot(author):
         raise ValueError(f"PR #{state['pr']} author is not the aft-alfonso app")
     if not created:
         log(f"PR #{state['pr']} already exists; leaving its current title and body unchanged")
@@ -424,7 +423,7 @@ def submit(args: argparse.Namespace) -> str:
             time.sleep(poll)
         state.update(admitted_at=datetime.now(timezone.utc).isoformat(), groups=[], seen_queued=False, removed=False)
         save(path, state)
-        command = [str(ROOT / "scripts/merge-pr.sh"), str(state["pr"]), "--expected-head", head]
+        command = [str(ROOT / "scripts/merge-pr.sh"), "-R", repo, str(state["pr"]), "--expected-head", head]
         env = os.environ.copy()
         if args.legacy_merge:
             command.append("--legacy-merge")

@@ -3394,14 +3394,18 @@ impl<'a> Resolver<'a> {
 /// scope and whether the written call is a scoped path.
 pub struct MemoizedResolver<'r, 'a> {
     resolver: &'r Resolver<'a>,
-    resolved: std::cell::RefCell<BTreeMap<ResolutionKey, MemoizedResolution>>,
+    resolved: std::cell::RefCell<
+        aft_store::cache::ByteLru<std::sync::Arc<ResolutionKey>, MemoizedResolution>,
+    >,
+    #[cfg(all(feature = "test-support", target_os = "linux"))]
+    probe: std::cell::RefCell<Option<MemoProbe>>,
 }
 
 /// A memoized answer with the dependency keys computing it recorded, which a
 /// later hit records again.
 struct MemoizedResolution {
     resolved: std::sync::Arc<Resolution>,
-    dependencies: std::rc::Rc<BTreeSet<String>>,
+    dependencies: BTreeSet<String>,
     #[cfg(feature = "callgraph-shape-census")]
     census_exit: &'static str,
 }
@@ -3409,7 +3413,7 @@ struct MemoizedResolution {
 /// What a site's resolution depends on besides the checkout's facts: two
 /// sites with equal keys get the same answer and record the same
 /// dependency keys, wherever they are.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ResolutionKey {
     /// The caller's language when the site has no receiver; otherwise the
     /// calling file, whose imports and directory the receiver's lookup
@@ -3465,9 +3469,17 @@ impl Resolver<'_> {
 
 impl<'r, 'a> MemoizedResolver<'r, 'a> {
     pub fn new(resolver: &'r Resolver<'a>) -> Self {
+        Self::bounded(resolver, 128 << 20)
+    }
+
+    pub fn bounded(resolver: &'r Resolver<'a>, bytes: usize) -> Self {
         Self {
             resolver,
-            resolved: Default::default(),
+            resolved: aft_store::cache::ByteLru::new(bytes).into(),
+            #[cfg(all(feature = "test-support", target_os = "linux"))]
+            probe: aft_base::alloc_trace::refresh_probe::measuring()
+                .then(MemoProbe::default)
+                .into(),
         }
     }
 
@@ -3482,7 +3494,7 @@ impl<'r, 'a> MemoizedResolver<'r, 'a> {
         site: &SiteHint,
         key: ResolutionKey,
     ) -> std::sync::Arc<Resolution> {
-        if let Some(answer) = self.resolved.borrow().get(&key) {
+        if let Some(answer) = self.resolved.borrow_mut().get(&key) {
             self.resolver
                 .dependencies
                 .borrow_mut()
@@ -3492,23 +3504,33 @@ impl<'r, 'a> MemoizedResolver<'r, 'a> {
             self.resolver.census_exit.set(answer.census_exit);
             return answer.resolved.clone();
         }
+        #[cfg(all(feature = "test-support", target_os = "linux"))]
+        if let Some(probe) = self.probe.borrow_mut().as_mut() {
+            probe.recomputed += u64::from(probe.evicted.remove(&memo_fingerprint(&key)));
+        }
         let outer = self.resolver.take_dependencies();
-        let resolved = if key.static_receiver.is_some() {
-            if let Some(answer) = self.resolver.resolve_static(file, site) {
-                std::sync::Arc::new(answer)
+        let resolved = {
+            #[cfg(all(feature = "test-support", target_os = "linux"))]
+            let _owner = aft_base::alloc_trace::refresh_probe::owner(
+                aft_base::alloc_trace::refresh_probe::Owner::Answer,
+            );
+            if key.static_receiver.is_some() {
+                if let Some(answer) = self.resolver.resolve_static(file, site) {
+                    std::sync::Arc::new(answer)
+                } else {
+                    let mut fallback = key.clone();
+                    fallback.static_receiver = None;
+                    fallback.scope = self
+                        .resolver
+                        .lookup(file)
+                        .expect("resolved file has facts")
+                        .language
+                        .clone();
+                    self.resolve_key(file, site, fallback)
+                }
             } else {
-                let mut fallback = key.clone();
-                fallback.static_receiver = None;
-                fallback.scope = self
-                    .resolver
-                    .lookup(file)
-                    .expect("resolved file has facts")
-                    .language
-                    .clone();
-                self.resolve_key(file, site, fallback)
+                std::sync::Arc::new(self.resolver.resolve_nonstatic(file, site))
             }
-        } else {
-            std::sync::Arc::new(self.resolver.resolve_nonstatic(file, site))
         };
         let dependencies = self.resolver.take_dependencies();
         {
@@ -3516,22 +3538,78 @@ impl<'r, 'a> MemoizedResolver<'r, 'a> {
             *recorded = outer;
             recorded.extend(dependencies.iter().cloned());
         }
-        // Large projects can have almost one distinct receiver expression per
-        // site. Retain the hot set, not every answer for the whole manifest.
-        if self.resolved.borrow().len() < 4096 {
-            self.resolved.borrow_mut().insert(
-                key,
-                MemoizedResolution {
-                    resolved: resolved.clone(),
-                    dependencies: std::rc::Rc::new(dependencies),
-                    #[cfg(feature = "callgraph-shape-census")]
-                    census_exit: self.resolver.census_exit.get(),
-                },
+        {
+            #[cfg(all(feature = "test-support", target_os = "linux"))]
+            let _owner = aft_base::alloc_trace::refresh_probe::owner(
+                aft_base::alloc_trace::refresh_probe::Owner::Memo,
             );
+            let key = std::sync::Arc::new(key);
+            let answer = MemoizedResolution {
+                resolved: resolved.clone(),
+                dependencies,
+                #[cfg(feature = "callgraph-shape-census")]
+                census_exit: self.resolver.census_exit.get(),
+            };
+            let bytes = aft_store::heap::heap_bytes_of(&*key)
+                + aft_store::heap::heap_bytes_of(&*answer.resolved)
+                + aft_store::heap::heap_bytes_of(&answer.dependencies)
+                + std::mem::size_of::<ResolutionKey>()
+                + std::mem::size_of::<Resolution>()
+                + std::mem::size_of::<MemoizedResolution>()
+                // Two Arc headers, plus the key references and cache metadata.
+                + std::mem::size_of::<[usize; 10]>();
+            self.resolved
+                .borrow_mut()
+                .insert(key, answer, bytes, |evicted| {
+                    #[cfg(all(feature = "test-support", target_os = "linux"))]
+                    if let Some(probe) = self.probe.borrow_mut().as_mut() {
+                        probe.evicted.insert(memo_fingerprint(&evicted));
+                    }
+                    let _ = evicted;
+                });
         }
         resolved
     }
 }
+
+#[cfg(all(feature = "test-support", target_os = "linux"))]
+#[derive(Default)]
+struct MemoProbe {
+    evicted: std::collections::HashSet<u64>,
+    recomputed: u64,
+}
+
+#[cfg(all(feature = "test-support", target_os = "linux"))]
+fn memo_fingerprint(key: &ResolutionKey) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::hash::DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[cfg(all(feature = "test-support", target_os = "linux"))]
+impl Drop for MemoizedResolver<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(probe) = self.probe.get_mut() {
+            let (_, _, evictions) = self.resolved.get_mut().stats();
+            aft_base::alloc_trace::refresh_probe::note_memo(evictions, probe.recomputed);
+        }
+    }
+}
+
+aft_store::heap_bytes_of_fields!(ResolutionKey {
+    scope,
+    receiver,
+    static_receiver,
+    member,
+    dynamic,
+    associated,
+    caller_scope,
+});
+
+#[cfg(test)]
+#[path = "dispatch/memo_tests.rs"]
+mod memo_tests;
 
 aft_store::heap_bytes_of_fields!(DispatchFacts {
     static_facts,

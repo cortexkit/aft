@@ -229,9 +229,8 @@ RELEASE_COAUTHOR=$(python3 scripts/landing-policy.py --coauthor)
 echo "→ Running pre-release checks..."
 echo ""
 
-# Fast static checks FIRST — they take seconds and catch the cheap mistakes
-# (lint/format/types) that otherwise only surface AFTER the ~15min cargo test
-# + docker e2e have already run. Fail fast on the cheap stuff.
+# Fast static checks first: lint, format and types fail in seconds, before
+# any packaging work.
 echo "  bun lint..."
 bun run lint 2>&1 || { echo "Error: Lint failed"; exit 1; }
 
@@ -247,7 +246,7 @@ cargo fmt --check 2>&1 || { echo "Error: cargo fmt --check failed (run 'cargo fm
 echo "  crates.io package sizes..."
 crate_limit=$((10 * 1024 * 1024))
 crate_dir=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/package
-release_crates=(aft-tokenizer aft-secret-rules aft-store aft-base aft-db aft-parse aft-edit aft-index aft-inspect aft-github aft-shell aft-engine aft-tools aft-subc agent-file-tools)
+release_crates=(aft-tokenizer aft-secret-rules aft-store aft-base aft-db aft-parse aft-edit aft-index aft-inspect aft-github aft-shell aft-lsp-install aft-engine aft-tools aft-subc agent-file-tools)
 # Package the crates in one command: a crate whose path dependency is not on
 # crates.io yet (aft-store before its first release) only packages when cargo
 # resolves that dependency from the other packages in the same run, as the
@@ -268,7 +267,7 @@ for crate in "${release_crates[@]}"; do
   echo "    $crate: $crate_bytes bytes"
 done
 
-# Validate publication inputs before spending time on the release suites.
+# Validate publication inputs before checking CI and bumping versions.
 # Snapshots are disposable; only source and release policy belong in Git.
 # The final candidate snapshot is prepared after the version commit below.
 release_line="$(printf '%s' "$VERSION" | cut -d. -f1,2)"
@@ -285,86 +284,23 @@ if [[ -f "$gate_script" ]]; then
   }
 fi
 
-# Slow checks AFTER the fast ones pass.
-#
-# TRUST_CI=1: skip the local Rust/JS/docker test re-run when CI is already
-# green on EXACTLY this commit. The local suite duplicates CI's coverage and on
-# macOS randomly loses 30-90 minutes to first-exec cost on freshly built
-# binaries (see scripts/rust-test-gate.sh); CI on the same SHA is strictly more
-# coverage (3 OS × unit + e2e). Verified, never assumed: gh must report a
-# completed successful run for HEAD's SHA.
-if [ "${TRUST_CI:-}" = "1" ]; then
-  source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/operator-gh.sh" || exit 1
-  head_sha=$(git rev-parse HEAD)
-  ci_ok=$("$OPERATOR_GH" run list --commit "$head_sha" --workflow Tests --json status,conclusion \
-    --jq '[.[] | select(.status == "completed" and .conclusion == "success")] | length' 2>/dev/null || echo 0)
-  if [ "${ci_ok:-0}" -ge 1 ]; then
-    echo "  TRUST_CI: CI is green on $head_sha — skipping local Rust/JS/docker test re-run"
-    SKIP_RUST_TESTS=1
-    SKIP_JS_TESTS=1
-    SKIP_DOCKER_E2E=1
-  else
-    echo "Error: TRUST_CI=1 but no completed successful Tests run found for $head_sha"
-    echo "  ↳ push the commit, let CI finish green, then retry (or drop TRUST_CI)."
-    exit 1
-  fi
-fi
-
-if [ "${SKIP_RUST_TESTS:-}" = "1" ]; then
-  echo "  (skipping local cargo tests — SKIP_RUST_TESTS=1)"
-  echo "  ↳ Exact-SHA queue or main push CI still gates publication."
+# The test suites run in CI, not here. A release needs a completed, successful
+# Tests run (Linux, macOS and Windows, unit and end-to-end) on the main commit
+# it starts from. Re-running them on a developer machine added no coverage, and
+# on a busy Mac it failed on timing-sensitive tests that pass in CI. The check
+# reads the saved release base rather than HEAD: a resumed preparation can sit
+# on a version-bump commit that never reached GitHub, and the release PR's own
+# CI and the exact-SHA gate before tagging cover that commit.
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/operator-gh.sh" || exit 1
+base_sha=$(python3 "$RELEASE_QUEUE" base "$VERSION") || exit 1
+ci_ok=$("$OPERATOR_GH" run list --commit "$base_sha" --workflow Tests --json status,conclusion \
+  --jq '[.[] | select(.status == "completed" and .conclusion == "success")] | length' 2>/dev/null || echo 0)
+if [ "${ci_ok:-0}" -ge 1 ]; then
+  echo "  CI is green on the release base $base_sha"
 else
-  echo "  rust test gate (unit on libtest, integration on nextest, watcher isolated)..."
-  ./scripts/rust-test-gate.sh 2>&1 || { echo "Error: Rust tests failed"; exit 1; }
-fi
-
-if [ "${SKIP_JS_TESTS:-}" = "1" ]; then
-  echo "  (skipping plugin tests — SKIP_JS_TESTS=1)"
-else
-  echo "  bun test..."
-  bun run test 2>&1 || { echo "Error: Plugin tests failed"; exit 1; }
-fi
-
-if [ "${SKIP_DOCKER_E2E:-}" = "1" ]; then
-  echo "  (skipping docker e2e — SKIP_DOCKER_E2E=1)"
-elif command -v docker &>/dev/null && docker info &>/dev/null 2>&1; then
-  echo "  docker e2e (Linux x64)..."
-  # This trap is cleared below once the e2e run passes, so any exit while it is
-  # set is a failure. macOS /bin/bash 3.2 exits 0 when `set -eu` aborts on an
-  # unbound name under an EXIT trap, so a 0 seen here becomes exit 1.
-  cleanup_fixture() {
-    local status=$?
-    rm -f tests/docker/fixtures/aft-linux-x64
-    rm -rf tests/docker/fixtures/npm-packs
-    [ "$status" -ne 0 ] || status=1
-    exit "$status"
-  }
-  trap cleanup_fixture EXIT
-  # Build Linux x64 binary in Docker
-  docker build --platform linux/amd64 -t aft-build-linux -f tests/docker/Dockerfile.build-linux . --quiet 2>&1 || { echo "Error: Docker Linux build failed"; exit 1; }
-  # Extract binary to fixtures
-  CID=$(docker create --platform linux/amd64 aft-build-linux true)
-  docker cp "$CID:/build/target/release/aft" tests/docker/fixtures/aft-linux-x64
-  docker rm "$CID" > /dev/null
-  # Pack local plugin artifacts so the E2E image installs the code under test
-  # (real package.json + dist + deps) instead of the published @latest plugin.
-  # The Dockerfile COPYs tests/docker/fixtures/npm-packs/*.tgz; CI does the same
-  # in _e2e-suite.yml. Without this the E2E image build fails on a missing dir.
-  rm -rf tests/docker/fixtures/npm-packs
-  mkdir -p tests/docker/fixtures/npm-packs
-  npm pack ./packages/aft-bridge --pack-destination tests/docker/fixtures/npm-packs >/dev/null 2>&1 || { echo "Error: npm pack aft-bridge failed"; exit 1; }
-  npm pack ./packages/opencode-plugin --pack-destination tests/docker/fixtures/npm-packs >/dev/null 2>&1 || { echo "Error: npm pack opencode-plugin failed"; exit 1; }
-  # Build E2E test image
-  docker build --platform linux/amd64 -t aft-e2e-linux-x64 -f tests/docker/Dockerfile.linux-x64 . --quiet 2>&1 || { echo "Error: Docker E2E image build failed"; exit 1; }
-  # Run E2E test
-  docker run --rm --platform linux/amd64 aft-e2e-linux-x64 2>&1 || { echo "Error: Docker E2E tests failed"; exit 1; }
-  # Clean up extracted binary + packed tarballs (don't commit them)
-  rm -f tests/docker/fixtures/aft-linux-x64
-  rm -rf tests/docker/fixtures/npm-packs
-  trap - EXIT
-  echo "  ✓ Docker E2E passed"
-else
-  echo "  (skipping docker e2e — Docker not available)"
+  echo "Error: no completed successful Tests run found for the release base $base_sha"
+  echo "  ↳ let main's CI finish green on that commit, then retry."
+  exit 1
 fi
 
 echo "  ✓ All checks passed"

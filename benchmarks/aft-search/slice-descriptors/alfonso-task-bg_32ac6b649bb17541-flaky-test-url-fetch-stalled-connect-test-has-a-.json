@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Test-only changes to URL fetch connect-limit and retry-budget coverage; no ranking or routing changes."
+}

@@ -17,6 +17,10 @@ the streaming dead-code check. It lets the gate discard each caller's decoded
 symbols after comparison without replacing the archived resolver or dead-code
 rules. Each archive has a separate Cargo target directory.
 
+Archives with the `aft-index` data layer already wire the example to the
+test-hooks driver. For those revisions `build.py` updates only the test driver and
+preserves the archived resolver.
+
 The oldest supported reference is the crate-split base `post066-batch-23`
 (`06503f7fbf9e900fcc2dc9c78e26ff86d1d0d654`). The builder rejects pre-split
 archives and archives without `content::record_key`, which the probe uses
@@ -117,9 +121,45 @@ The island and native edits are restored in `finally`, including failure paths.
 Each refresh is a new executable invocation over the preceding **published
 store**. The probe refuses a missing publication rather than substituting a cold
 build. It records the edited paths, refreshes, checks read health and publishes.
+A refresh that falls back to cold, does no work, or does not publish a delta
+fails the gate.
 For each round and thread count, it compares against both a reference cold build
 and an independent candidate cold build of the same edited tree. The second
 round reopens the first refresh's publication, not the original store.
+
+`--graph-only` runs both scripted edit rounds, without native edits, query
+comparisons, or redundant candidate cold builds on the edited trees. Each
+round must resolve at least one file's method-call sites incrementally. The
+same byte comparer checks raw and folded cold graphs, then compares each
+folded refresh with the unchanged reference builder's cold graph of that
+round. This is a byte gate, not evidence about query behavior or native
+edit fan-out.
+
+## Switch-back replay
+
+`switchback.py` takes `--case NAME SOURCE A_REF B_REF` (repeat per corpus).
+It reopens the store in a new process after each Git switch. It checks an exact
+return to A, the reverse role swap back to B, and a return to A advanced by
+three commits to a witness file. Exact returns must resolve zero files; the
+near return must refresh from the kept state without a cold build. It compares
+the folded and decoded results with cold builds using the same comparator as
+`run.py`. Each cold reference is built from the same visit to the working tree
+as the restored graph, so stat-only text keys refer to the same files.
+Pass `--baseline PROBE --timing-case NAME` to time the same A → B → A
+sequence without retention in the same job. Both binaries must support the
+test-only `step-cold` and `step-refresh` modes; when building a pre-retention
+baseline, copy `crates/aft-index/src/data_layer/checkout/exactness.rs` into
+that source tree before compiling it.
+`step.json` times binding and publication, not Git checkout, export or folding.
+The result reports the Git edit time and the kept graph and manifest lengths
+separately.
+For disk-constrained runs, use `--discard-artifacts` to retain the JSON
+summaries but discard stores, exports and checkouts as soon as the comparison
+no longer needs them. Both sides still compare all folded sections.
+`--graph-bytes-only` skips running graph queries and computing dead-code
+findings. It still compares
+the path and record columns, every decoded resolution, and the bytes of every
+folded section, and rejects missing or damaged reads.
 
 ## Knobs and evidence
 

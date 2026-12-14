@@ -14,7 +14,11 @@ from zipfile import BadZipFile, ZipFile
 
 BINARIES = ("ck-aft",)
 TARGETS = ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "windows-arm64", "windows-x64")
-REQUIRES_CORE = "0.24.8"
+# The oldest public CortexKit core release whose daemon accepts this build.
+# AFT's settings declaration carries dependency marks (x-ck-requires,
+# x-ck-shown-when, x-ck-platforms) that only daemon 0.58 and later accept;
+# core 0.24.99 is the first public core release with that daemon.
+REQUIRES_CORE = "0.24.99"
 
 
 def check_archives(directory: Path) -> list[Path]:

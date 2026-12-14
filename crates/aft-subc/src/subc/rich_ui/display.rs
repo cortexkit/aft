@@ -39,6 +39,23 @@ const ADMISSION_WAIT: Duration = Duration::from_millis(50);
 static SENDER: OnceLock<Writer> = OnceLock::new();
 
 #[cfg(test)]
+thread_local! {
+    /// Replaces the admission wait on the current thread only. A test that
+    /// releases a contended lock "soon" uses a long wait, so it doesn't depend
+    /// on being scheduled within the 50 ms production window.
+    static ADMISSION_WAIT_FOR_TEST: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn admission_wait() -> Duration {
+    #[cfg(test)]
+    if let Some(wait) = ADMISSION_WAIT_FOR_TEST.with(std::cell::Cell::get) {
+        return wait;
+    }
+    ADMISSION_WAIT
+}
+
+#[cfg(test)]
 static EMPTY_OUTBOX_SCANNED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 #[cfg(test)]
@@ -108,7 +125,20 @@ struct Publication {
 }
 #[cfg(test)]
 thread_local! { static TEST_SINK: RefCell<Option<Vec<Publication>>> = const { RefCell::new(None) }; }
+#[cfg(all(test, unix))]
+mod routed_test_sink;
+#[cfg(all(test, unix))]
+pub(in crate::subc) use routed_test_sink::RoutedTestSink;
+
 pub(crate) fn enabled() -> bool {
+    #[cfg(all(test, unix))]
+    if routed_test_sink::active() {
+        return true;
+    }
+    writer_enabled()
+}
+
+fn writer_enabled() -> bool {
     #[cfg(test)]
     if TEST_SINK.with(|sink| sink.borrow().is_some()) {
         return true;
@@ -138,7 +168,7 @@ fn display_switch() -> Result<(), &'static str> {
     }
 }
 
-pub fn health() -> Value {
+pub(crate) fn health() -> Value {
     let enabled = SENDER.get().is_some();
     let reason = if enabled {
         None
@@ -176,7 +206,10 @@ fn register_in(
         count(RegisterNoCallKey);
         return;
     }
-    if !enabled() {
+    let enabled = writer_enabled();
+    #[cfg(all(test, unix))]
+    let enabled = enabled || routed_test_sink::contains(&key(ledger_key));
+    if !enabled {
         count(RegisterDisabled);
         if display_switch().is_err() {
             count(RegisterOptOut);
@@ -613,6 +646,13 @@ fn emit_batch(capture: &Capture, mut snapshots: Vec<(DisplayKind, Value)>) -> bo
     if snapshots.is_empty() {
         return false;
     }
+    #[cfg(all(test, unix))]
+    if routed_test_sink::publish(&capture.capture_key, &snapshots) {
+        for _ in &snapshots {
+            count(Emitted);
+        }
+        return true;
+    }
     #[cfg(test)]
     if TEST_SINK.with(|sink| {
         if let Some(sink) = sink.borrow_mut().as_mut() {
@@ -661,8 +701,9 @@ fn enqueue_batch(
     };
     // Both admission locks share one deadline. Snapshot the limits and drop
     // that guard before trying the outbox; no holder needs both locks at once.
-    let deadline = Instant::now() + ADMISSION_WAIT;
-    let limits = match writer.limits.try_lock_for(ADMISSION_WAIT) {
+    let wait = admission_wait();
+    let deadline = Instant::now() + wait;
+    let limits = match writer.limits.try_lock_for(wait) {
         Some(guard) => guard.clone(),
         None => return lock_failed(EnqueueLimitsLock, has_detail),
     };
@@ -944,6 +985,8 @@ async fn send_loop(connection_file: PathBuf, mut receiver: tokio::sync::mpsc::Re
     use subc_protocol::BindIdentity;
     let writer = SENDER.get().expect("display writer started");
     let mut consumer = None;
+    let mut presence = aft_base::protocol::catalog_presence::CatalogPresence::default();
+    let mut catalog_epoch = None;
     while let Some(entry) = next_display_entry(&writer.outbox, &mut receiver).await {
         if consumer.is_none() {
             let options = ConsumerOptions {
@@ -959,20 +1002,25 @@ async fn send_loop(connection_file: PathBuf, mut receiver: tokio::sync::mpsc::Re
         }
         let mut retry = true;
         if let Some(client) = consumer.as_ref() {
-            // Resolution includes warming modules and refuses ambiguity. Resolve
+            // Present display providers may still be warming. Resolve
             // again for every attempt, even when a prior route was usable.
+            let epoch_before_list = client.current_epoch();
             let module_id = match client.catalog_list().await {
-                Ok(catalog) => {
+                Ok(mut catalog) => {
+                    let epoch = Some(client.current_epoch());
+                    if catalog_epoch != epoch {
+                        presence = Default::default();
+                        catalog_epoch = epoch;
+                    }
+                    if epoch == Some(epoch_before_list) {
+                        presence.update(&mut catalog.modules);
+                    }
                     let display = declared_display(&catalog.modules);
                     if display.is_none() {
-                        let present = catalog.modules.iter().any(|module| {
-                            module.capabilities.as_ref().is_some_and(|caps| {
-                                caps.provides.iter().any(|capability| {
-                                    capability
-                                        == cortexkit_role_tool_display::TOOL_DISPLAY_CAPABILITY
-                                })
-                            })
-                        });
+                        let present =
+                            crate::late_result_bus::display::display_claimants(&catalog.modules)
+                                .next()
+                                .is_some();
                         count(if present {
                             WriterAmbiguousDisplay
                         } else {
@@ -982,6 +1030,7 @@ async fn send_loop(connection_file: PathBuf, mut receiver: tokio::sync::mpsc::Re
                     display
                 }
                 Err(_) => {
+                    presence = Default::default();
                     count(WriterCatalog);
                     None
                 }
@@ -1205,12 +1254,12 @@ fn bash_reply_in(registry: &Captures, display: &mut TaskDisplay, body: BashBodie
     };
     capture.began.get_or_insert_with(Instant::now);
     end_person_wait(&mut capture);
-    if capture.bash.is_none() {
+    if capture.bash.is_none() || (deferred && !capture.deferred) {
         capture.bash = Some(body);
     }
-    capture.deferred = deferred;
+    capture.deferred |= deferred;
     display.reply_produced = true;
-    display.deferred = deferred;
+    display.deferred = capture.deferred;
     display.held_ms = capture.held_ms;
     if let Some(began) = capture.began.take() {
         capture.processing_ms = capture
@@ -1407,15 +1456,18 @@ pub(crate) fn check_reader(
     principal: Option<&Principal>,
     discovered: Option<&str>,
 ) -> Result<(), subc_protocol::ErrorBody> {
-    if matches!((principal, discovered), (Some(Principal::Reserved { module_id }), Some(reader)) if module_id == reader)
-    {
-        Ok(())
-    } else {
-        Err(subc_protocol::ErrorBody::new(
-            cortexkit_role_tool_display::DISPLAY_READ_DENIED,
-            "display reads are restricted to the discovered display server",
-        ))
+    match (principal, discovered) {
+        (Some(Principal::Reserved { module_id }), Some(reader)) if module_id == reader => Ok(()),
+        (Some(Principal::Reserved { .. }), None) => Err(cortexkit_role_tool_display::not_ready()),
+        _ => Err(read_denied()),
     }
+}
+
+fn read_denied() -> subc_protocol::ErrorBody {
+    subc_protocol::ErrorBody::new(
+        cortexkit_role_tool_display::DISPLAY_READ_DENIED,
+        "display reads are restricted to the discovered display server",
+    )
 }
 
 pub(crate) async fn read(
@@ -1423,28 +1475,30 @@ pub(crate) async fn read(
     arguments: Value,
 ) -> Result<Vec<u8>, subc_protocol::ErrorBody> {
     if !matches!(principal, Some(Principal::Reserved { .. })) {
-        return check_reader(principal, None).map(|_| Vec::new());
+        return Err(read_denied());
     }
     let writer = SENDER
         .get()
         .ok_or_else(cortexkit_role_tool_display::not_ready)?;
-    let discovered = if arguments
+    let needs_notice = arguments
         .get("record_id")
         .and_then(Value::as_str)
-        .is_some_and(super::notices::is_notice_id)
+        .is_some_and(super::notices::is_notice_id);
+    if needs_notice && super::notices::WRITER_CAPABILITY.is_none() {
+        return Err(read_denied());
+    }
+    let discovered = crate::late_result_bus::display_reader_for_read()?;
+    if needs_notice
+        && discovered
+            .as_ref()
+            .is_some_and(|reader| !reader.notice_capable)
     {
-        if super::notices::WRITER_CAPABILITY.is_none() {
-            None
-        } else {
-            crate::late_result_bus::notice_display_reader()?
-        }
-    } else {
-        crate::late_result_bus::display_reader()?
-    };
+        return Err(read_denied());
+    }
     read_for_reader(
         writer,
         principal,
-        discovered.as_deref(),
+        discovered.as_ref().map(|reader| reader.module_id.as_str()),
         arguments,
         Instant::now(),
         crate::db::display_records::now_ms(),

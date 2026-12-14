@@ -12,7 +12,6 @@ import {
   type V2ToolConsumers,
 } from "./tools/definitions/v2.js";
 import { hoistedTools } from "./tools/hoisted.js";
-import { importTools } from "./tools/imports.js";
 import { inspectTools } from "./tools/inspect.js";
 import { navigationTools } from "./tools/navigation.js";
 import { readingTools } from "./tools/reading.js";
@@ -157,7 +156,6 @@ export function buildAftToolDefinitions(
       ...hoistedTools(ctx),
       ...readingTools(ctx),
       ...safetyTools(ctx),
-      ...importTools(ctx),
       ...navigationTools(ctx),
       ...astTools(ctx),
       ...semanticTools(ctx),

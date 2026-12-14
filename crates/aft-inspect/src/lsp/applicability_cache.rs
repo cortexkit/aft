@@ -16,7 +16,90 @@ use parking_lot::{Condvar, Mutex};
 use super::manager::{ApplicabilityResolutionError, ApplicabilityWalk};
 use crate::config::Config;
 
-type Key = (PathBuf, Vec<u8>);
+type Key = (PathBuf, Arc<DiscoveryKey>);
+
+/// The configuration used to select servers and their workspace roots. Key the
+/// grammar's effective storage root, not each field used to resolve it.
+#[derive(PartialEq, Eq, Hash)]
+struct DiscoveryKey {
+    project_root: Option<PathBuf>,
+    lsp_servers: Vec<u8>,
+    disabled_lsp: Vec<String>,
+    experimental_lsp_ty: bool,
+    #[cfg(feature = "wasm-grammars")]
+    grammar_storage_root: PathBuf,
+}
+
+impl DiscoveryKey {
+    fn new(config: &Config) -> Self {
+        let mut servers = serde_json::to_value(&config.lsp_servers).expect("servers serialize");
+        // Environment and option object order is immaterial. Server lists,
+        // argument lists and marker priority must retain their given order.
+        servers.sort_all_objects();
+        let mut disabled_lsp: Vec<_> = config.disabled_lsp.iter().cloned().collect();
+        disabled_lsp.sort_unstable();
+        Self {
+            project_root: config.project_root.clone(),
+            lsp_servers: serde_json::to_vec(&servers).expect("servers serialize"),
+            disabled_lsp,
+            experimental_lsp_ty: config.experimental_lsp_ty,
+            #[cfg(feature = "wasm-grammars")]
+            grammar_storage_root: aft_base::cache_location::cache_root(config),
+        }
+    }
+
+    fn fingerprint(&self) -> KeyFingerprint {
+        KeyFingerprint {
+            project_root: self
+                .project_root
+                .as_ref()
+                .map(|path| blake3::hash(path.as_os_str().as_encoded_bytes())),
+            lsp_servers: blake3::hash(&self.lsp_servers),
+            disabled_lsp: blake3::hash(
+                &serde_json::to_vec(&self.disabled_lsp).expect("server names serialize"),
+            ),
+            experimental_lsp_ty: self.experimental_lsp_ty,
+            #[cfg(feature = "wasm-grammars")]
+            grammar_storage_root: blake3::hash(
+                self.grammar_storage_root.as_os_str().as_encoded_bytes(),
+            ),
+        }
+    }
+}
+
+/// Only used for miss attribution, never to decide whether to reuse a walk.
+/// Keeps values such as server arguments and environment out of the logs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct KeyFingerprint {
+    project_root: Option<blake3::Hash>,
+    lsp_servers: blake3::Hash,
+    disabled_lsp: blake3::Hash,
+    experimental_lsp_ty: bool,
+    #[cfg(feature = "wasm-grammars")]
+    grammar_storage_root: blake3::Hash,
+}
+
+impl KeyFingerprint {
+    fn changed_fields(self, previous: Self) -> Vec<&'static str> {
+        [
+            ("project_root", self.project_root != previous.project_root),
+            ("lsp_servers", self.lsp_servers != previous.lsp_servers),
+            ("disabled_lsp", self.disabled_lsp != previous.disabled_lsp),
+            (
+                "experimental_lsp_ty",
+                self.experimental_lsp_ty != previous.experimental_lsp_ty,
+            ),
+            #[cfg(feature = "wasm-grammars")]
+            (
+                "grammar_storage_root",
+                self.grammar_storage_root != previous.grammar_storage_root,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(name, changed)| changed.then_some(name))
+        .collect()
+    }
+}
 
 const INITIAL_INCOMPLETE_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_INCOMPLETE_BACKOFF: Duration = Duration::from_secs(10 * 60);
@@ -157,6 +240,7 @@ struct Dependencies {
     paths: HashMap<PathBuf, PathState>,
     inputs: HashSet<PathBuf>,
     input_identities: HashSet<(u64, u64)>,
+    unloaded_systemverilog_grammar: bool,
 }
 
 thread_local! {
@@ -204,6 +288,27 @@ pub(super) fn observe_path(path: &Path) {
             }
         }
     });
+}
+
+/// A grammar may finish loading after its artifact has already been published.
+/// The artifact's filesystem metadata alone cannot detect that transition.
+#[cfg(feature = "wasm-grammars")]
+pub(super) fn observe_unloaded_systemverilog_grammar() {
+    DEPENDENCIES.with_borrow_mut(|capture| {
+        if let Some(capture) = capture {
+            capture.unloaded_systemverilog_grammar = true;
+        }
+    });
+}
+
+fn grammar_unchanged(unloaded_systemverilog_grammar: bool) -> bool {
+    #[cfg(feature = "wasm-grammars")]
+    if unloaded_systemverilog_grammar {
+        return aft_parse::grammar::registry("systemverilog")
+            .is_none_or(|registry| registry.status_snapshot().is_some());
+    }
+    let _ = unloaded_systemverilog_grammar;
+    true
 }
 
 pub(super) fn capture_id() -> Option<u64> {
@@ -257,6 +362,7 @@ impl Capture {
             paths: HashMap::new(),
             inputs: HashSet::new(),
             input_identities: HashSet::new(),
+            unloaded_systemverilog_grammar: false,
         })))
     }
 
@@ -266,6 +372,7 @@ impl Capture {
         HashMap<PathBuf, PathState>,
         HashSet<PathBuf>,
         HashSet<(u64, u64)>,
+        bool,
     ) {
         DEPENDENCIES.with_borrow_mut(|capture| {
             let capture = capture.as_mut().expect("active capture");
@@ -273,6 +380,7 @@ impl Capture {
                 std::mem::take(&mut capture.paths),
                 std::mem::take(&mut capture.inputs),
                 std::mem::take(&mut capture.input_identities),
+                capture.unloaded_systemverilog_grammar,
             )
         })
     }
@@ -309,6 +417,7 @@ struct State {
     dependencies: HashMap<PathBuf, PathState>,
     inputs: HashSet<PathBuf>,
     input_identities: HashSet<(u64, u64)>,
+    unloaded_systemverilog_grammar: bool,
     marker_names: HashSet<String>,
     cause: Option<InvalidationCause>,
     // Only a positively matched selection input is named. Topology batches
@@ -371,8 +480,6 @@ fn input_directories(root: &Path, inputs: &HashSet<PathBuf>) -> HashSet<PathBuf>
 #[derive(Default)]
 struct Flight {
     state: Mutex<State>,
-    /// A different key for this root was resident when this flight was created.
-    had_other_config: bool,
     /// Different configurations need different answers, but must not walk the
     /// same physical root concurrently.
     root_scan: Arc<Mutex<()>>,
@@ -418,10 +525,18 @@ impl Drop for ScanGuard<'_> {
 }
 
 #[derive(Default)]
+struct RootMetrics {
+    counters: ApplicabilityMetrics,
+    /// The most recent walk and whether its snapshot has since been evicted.
+    /// This outlives the cache entry so a repeated cold miss can be explained.
+    last_walk: Option<(KeyFingerprint, bool)>,
+}
+
+#[derive(Default)]
 pub(super) struct ApplicabilityCache {
     entries: Mutex<HashMap<Key, Arc<Flight>>>,
     uses: AtomicU64,
-    metrics: Mutex<HashMap<PathBuf, ApplicabilityMetrics>>,
+    metrics: Mutex<HashMap<PathBuf, RootMetrics>>,
     #[cfg(test)]
     waiter_joined: (Mutex<bool>, Condvar),
     #[cfg(test)]
@@ -431,7 +546,10 @@ pub(super) struct ApplicabilityCache {
 /// Make room for one new key. Only the least recently used idle snapshots go:
 /// dropping every idle one at the cap also discarded warm snapshots of roots in
 /// active use, so their next lookup paid a full walk.
-fn evict_least_recently_used(entries: &mut HashMap<Key, Arc<Flight>>) {
+fn evict_least_recently_used(
+    entries: &mut HashMap<Key, Arc<Flight>>,
+    mut evicted: impl FnMut(&Key),
+) {
     while entries.len() >= MAX_CACHED_SNAPSHOTS {
         // Never evict a flight with a caller: doing so would admit a second
         // concurrent scan of that root and configuration.
@@ -444,6 +562,7 @@ fn evict_least_recently_used(entries: &mut HashMap<Key, Arc<Flight>>) {
             return;
         };
         entries.remove(&oldest);
+        evicted(&oldest);
     }
 }
 
@@ -454,7 +573,11 @@ pub(super) fn shared() -> &'static ApplicabilityCache {
 
 impl ApplicabilityCache {
     pub(super) fn metrics(&self, root: &Path) -> ApplicabilityMetrics {
-        self.metrics.lock().get(root).cloned().unwrap_or_default()
+        self.metrics
+            .lock()
+            .get(root)
+            .map(|record| record.counters.clone())
+            .unwrap_or_default()
     }
 
     fn record_invalidation(&self, root: &Path, cause: InvalidationCause) {
@@ -462,6 +585,7 @@ impl ApplicabilityCache {
         *metrics
             .entry(root.into())
             .or_default()
+            .counters
             .invalidations
             .entry(cause.label())
             .or_default() += 1;
@@ -569,6 +693,7 @@ impl ApplicabilityCache {
                     .lock()
                     .entry(root)
                     .or_default()
+                    .counters
                     .retained_content_batches += 1;
             }
             return None;
@@ -581,7 +706,11 @@ impl ApplicabilityCache {
         {
             let mut metrics = self.metrics.lock();
             for root in roots {
-                metrics.entry(root).or_default().retained_topology_batches += 1;
+                metrics
+                    .entry(root)
+                    .or_default()
+                    .counters
+                    .retained_topology_batches += 1;
             }
             return None;
         }
@@ -680,10 +809,10 @@ impl ApplicabilityCache {
             {
                 return false;
             }
-            drop(check);
-            absorbed.push((added, capture.finish()));
+            absorbed.push((added, check.finish(), capture.finish()));
         }
-        for (basis, (added, (dependencies, inputs, input_identities))) in bases.iter().zip(absorbed)
+        for (basis, (added, walk, (dependencies, inputs, input_identities, unloaded_grammar))) in
+            bases.iter().zip(absorbed)
         {
             let new_dirs: Vec<_> = input_directories(&basis.root, &inputs)
                 .into_iter()
@@ -692,6 +821,7 @@ impl ApplicabilityCache {
             let mut state = basis.flight.state.lock();
             // A newer generation was invalidated or walked after these events.
             if state.generation == basis.generation {
+                state.result = Some(walk);
                 state.absorbed_entries += added;
                 // Keep a state recorded earlier: if it differs from the one
                 // read now, the next lookup's validation walks again.
@@ -703,6 +833,7 @@ impl ApplicabilityCache {
                 }
                 state.inputs.extend(inputs);
                 state.input_identities.extend(input_identities);
+                state.unloaded_systemverilog_grammar |= unloaded_grammar;
             }
         }
         true
@@ -776,34 +907,21 @@ impl ApplicabilityCache {
         retry_clock: impl Fn() -> Instant,
         mut scan: impl FnMut() -> Result<ApplicabilityWalk, ApplicabilityResolutionError>,
     ) -> Result<ApplicabilityWalk, ApplicabilityResolutionError> {
-        // Configuration controls custom markers, disabled servers and ignores.
-        // Key the full snapshot so no future selector can silently escape the key.
-        let mut config_key = serde_json::to_value(config).expect("config serializes");
-        // Only these fields are sets. Server arguments, marker priority and
-        // other ordered lists must retain their configured order.
-        for field in [
-            "disabled_lsp",
-            "lsp_auto_install_binaries",
-            "lsp_inflight_installs",
-        ] {
-            if let Some(serde_json::Value::Array(values)) = config_key.get_mut(field) {
-                values.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
-            }
-        }
-        config_key.sort_all_objects();
-        let key = (
-            root.to_path_buf(),
-            serde_json::to_vec(&config_key).expect("config serializes"),
-        );
+        let discovery = Arc::new(DiscoveryKey::new(config));
+        let key = (root.to_path_buf(), Arc::clone(&discovery));
         let flight = {
             let mut entries = self.entries.lock();
-            let had_other_config = if !entries.contains_key(&key) {
-                let found = entries.keys().any(|(cached_root, _)| cached_root == root);
-                evict_least_recently_used(&mut entries);
-                found
-            } else {
-                false
-            };
+            if !entries.contains_key(&key) {
+                evict_least_recently_used(&mut entries, |(root, key)| {
+                    let mut metrics = self.metrics.lock();
+                    if let Some((fingerprint, evicted)) = metrics
+                        .get_mut(root)
+                        .and_then(|record| record.last_walk.as_mut())
+                    {
+                        *evicted |= *fingerprint == key.fingerprint();
+                    }
+                });
+            }
             let root_scan = entries
                 .iter()
                 .find(|((cached_root, _), _)| cached_root == root)
@@ -811,7 +929,6 @@ impl ApplicabilityCache {
                 .unwrap_or_default();
             let flight = Arc::clone(entries.entry(key).or_insert_with(|| {
                 Arc::new(Flight {
-                    had_other_config,
                     root_scan,
                     ..Flight::default()
                 })
@@ -833,10 +950,11 @@ impl ApplicabilityCache {
             }
             if let Some(result) = &state.result {
                 let start = Instant::now();
-                let valid = unchanged(&state.dependencies);
+                let valid = unchanged(&state.dependencies)
+                    && grammar_unchanged(state.unloaded_systemverilog_grammar);
                 {
-                    let mut metrics = self.metrics.lock();
-                    let metrics = metrics.entry(root.into()).or_default();
+                    let mut by_root = self.metrics.lock();
+                    let metrics = &mut by_root.entry(root.into()).or_default().counters;
                     metrics.warm_validations += 1;
                     metrics.warm_validation_micros += start.elapsed().as_micros() as u64;
                     metrics.warm_validation_dependency_count = state.dependencies.len();
@@ -878,6 +996,7 @@ impl ApplicabilityCache {
                         .lock()
                         .entry(root.into())
                         .or_default()
+                        .counters
                         .coalesced_hits += 1;
                     return result.clone();
                 }
@@ -929,19 +1048,21 @@ impl ApplicabilityCache {
                 let start = Instant::now();
                 let capture = Capture::start(root);
                 observe_ancestor_ignores(root);
-                let root_walk_number = {
-                    let mut metrics = self.metrics.lock();
-                    let metrics = metrics.entry(root.into()).or_default();
-                    metrics.misses += 1;
-                    metrics.full_walks += 1;
-                    metrics.full_walks
+                let fingerprint = discovery.fingerprint();
+                let (root_walk_number, last_walk) = {
+                    let mut by_root = self.metrics.lock();
+                    let record = by_root.entry(root.into()).or_default();
+                    let last_walk = record.last_walk.replace((fingerprint, false));
+                    record.counters.misses += 1;
+                    record.counters.full_walks += 1;
+                    (record.counters.full_walks, last_walk)
                 };
                 let result = scan();
                 let elapsed = start.elapsed();
-                let (dependencies, inputs, input_identities) = capture.finish();
+                let (dependencies, inputs, input_identities, unloaded_grammar) = capture.finish();
                 {
-                    let mut metrics = self.metrics.lock();
-                    let metrics = metrics.entry(root.into()).or_default();
+                    let mut by_root = self.metrics.lock();
+                    let metrics = &mut by_root.entry(root.into()).or_default().counters;
                     metrics.full_walk_micros += elapsed.as_micros() as u64;
                     metrics.dependency_count = inputs.len();
                     metrics.absorbed_triggers += absorbed_triggers;
@@ -955,13 +1076,15 @@ impl ApplicabilityCache {
                     Some(reason) => format!("watcher_event watcher_reason={}", reason.label()),
                     None if retry_incomplete => "incomplete_retry".into(),
                     None if root_walk_number == 1 => "new_checkout".into(),
-                    None if first_flight_scan && flight.had_other_config => {
-                        let bytes = serde_json::to_vec(&config_key).expect("config serializes");
-                        let key = blake3::hash(&bytes).to_hex();
-                        format!("config_key_changed key={}", &key[..16])
-                    }
-                    None if first_flight_scan => "cache_entry_missing".into(),
-                    None => "unknown".into(),
+                    None if first_flight_scan => match last_walk {
+                        Some((previous, _)) if previous != fingerprint => format!(
+                            "config_key_changed fields={}",
+                            fingerprint.changed_fields(previous).join(",")
+                        ),
+                        Some((_, true)) => "evicted".into(),
+                        _ => "cache_entry_missing".into(),
+                    },
+                    None => "snapshot_not_reusable".into(),
                 };
                 crate::slog_debug!(
                     "LSP applicability walk miss root={root:?} cause={} entries={} elapsed_ms={:.3}",
@@ -1006,7 +1129,10 @@ impl ApplicabilityCache {
                 } else if let Ok(walk) = &result {
                     state.incomplete = None;
                     // Only unchanged complete scans become applicability snapshots.
-                    if state.generation == generation && unchanged(&dependencies) {
+                    if state.generation == generation
+                        && unchanged(&dependencies)
+                        && grammar_unchanged(unloaded_grammar)
+                    {
                         state.input_dirs = input_dirs;
                         state.config = Some(Arc::new(config.clone()));
                         state.absorbed_entries = 0;
@@ -1014,6 +1140,7 @@ impl ApplicabilityCache {
                         state.dependencies = dependencies;
                         state.inputs = inputs;
                         state.input_identities = input_identities;
+                        state.unloaded_systemverilog_grammar = unloaded_grammar;
                     }
                 }
                 if result.is_ok() && state.generation != generation {

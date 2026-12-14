@@ -45,6 +45,7 @@ mod cache_delete;
 mod captured_dispatch;
 mod enable_gate;
 mod environment_admin;
+pub(crate) mod governed_state;
 mod manifest_acceptance;
 use manifest_acceptance::{load_verified_manifest, manifest_acceptance_lock, resolve_manifest};
 mod manifest_guard;
@@ -52,7 +53,10 @@ mod manifest_guard;
 use manifest_guard::api_refusal_subject;
 use manifest_guard::unclassified_refusal_text;
 mod state_paths;
+#[cfg(test)]
+use state_paths::gh_shim_state_dir_from;
 use state_paths::StatePaths;
+mod local_text;
 pub mod manifest_sync;
 mod manifest_wire;
 mod native_guard;
@@ -69,10 +73,13 @@ pub mod trust_root;
 mod v22_rows;
 mod v23_queue;
 mod variable_rows;
+pub(crate) mod vocabulary;
 mod worker_reads;
 mod workflow_approval;
 
-use api_rules::{api_rule_matches_path, api_tuple, is_api_tuple};
+use api_rules::{
+    api_request_shape, api_rule_matches_path, api_tuple, is_api_tuple, ApiRequestShape,
+};
 use bypass_audit::{append_bypass_audit, append_bypass_audit_record, append_label_bypass_audit};
 use captured_dispatch::run_captured_protected;
 #[cfg(test)]
@@ -378,13 +385,12 @@ const READ_ONLY_ACTION_TUPLES: &[&str] = &[
     "cache list",
 ];
 /// Commands that may pass through to upstream `gh` even when the repository
-/// they name has no bot binding. The check for unbound targets is a safe list:
-/// anything not listed here or in `READ_ONLY_ACTION_TUPLES` (and not a `gh api`
-/// read) is refused on an unbound target, including verbs and subcommands this
-/// build does not know, so one added to a future `gh` cannot slip through under
-/// the operator's login. Every entry is exact: `verb subcommand`, or a bare
-/// `verb` for a command that takes no subcommand, matched as the shim reads
-/// the first two positional words (`command_head`).
+/// they name has no bot binding. The shim allows the tuples listed here,
+/// in `READ_ONLY_ACTION_TUPLES`, or in `local_text::UNBOUND_TUPLES`, plus
+/// `gh api` reads. New upstream verbs are not trusted automatically.
+/// Each entry is exact: `verb subcommand`, or a bare `verb` for a command
+/// that takes no subcommand. `command_head` reads the first two positional
+/// words to build the tuple.
 ///
 /// Not listed, on purpose: `extension exec` and any extension or alias invoked
 /// by name. Both run code the shim cannot inspect (an extension is a program,
@@ -423,11 +429,8 @@ const UNBOUND_SAFE_COMMANDS: &[&str] = &[
     "attestation verify",
     "extension list",
     "extension search",
-    // Local machine only. `auth status` without a token flag reports which
-    // account is logged in. `config` and `alias` edit the operator's local
-    // gh configuration; managing an alias does not run it. `completion`
-    // prints a shell script (the shell name reads as its subcommand), and
-    // `help` and `version` print text. None of them sends a write to GitHub.
+    // `auth status` reports the login; `config` and `alias` manage local gh
+    // settings. None of these commands writes to GitHub.
     "auth status",
     "config get",
     "config set",
@@ -437,47 +440,6 @@ const UNBOUND_SAFE_COMMANDS: &[&str] = &[
     "alias set",
     "alias delete",
     "alias import",
-    "completion",
-    "completion bash",
-    "completion zsh",
-    "completion fish",
-    "completion powershell",
-    "version",
-    // `help` alone, or `help <command or topic>`: the word names what to
-    // describe, and help never runs it.
-    "help",
-    "help alias",
-    "help api",
-    "help attestation",
-    "help auth",
-    "help browse",
-    "help cache",
-    "help codespace",
-    "help completion",
-    "help config",
-    "help environment",
-    "help exit-codes",
-    "help extension",
-    "help formatting",
-    "help gist",
-    "help gpg-key",
-    "help issue",
-    "help label",
-    "help mintty",
-    "help org",
-    "help pr",
-    "help project",
-    "help reference",
-    "help release",
-    "help repo",
-    "help ruleset",
-    "help run",
-    "help search",
-    "help secret",
-    "help ssh-key",
-    "help status",
-    "help variable",
-    "help workflow",
     // Local git work on a copy: cloning and checking out a pull request
     // fetch from GitHub and write only to the local disk.
     "repo clone",
@@ -801,7 +763,7 @@ fn run(args: &[OsString]) -> i32 {
     run_with_native(
         args,
         native_guard::delegate,
-        worker_reads::identity_for_command,
+        &mut worker_reads::identity_for_command,
     )
 }
 
@@ -809,32 +771,31 @@ fn run(args: &[OsString]) -> i32 {
 fn run_with(
     args: &[OsString],
     mut native_delegate: impl FnMut(&[OsString]) -> i32,
-    read_identity: impl FnMut(
+    mut read_identity: impl FnMut(
         &[OsString],
         &Manifest,
         &StatePaths,
-        &RelayContext,
+        &relay_client::CommandRelay,
     ) -> Result<Option<bool>, String>,
 ) -> i32 {
     run_with_native(
         args,
-        |guard, args| match guard {
+        |guard, args, _| match guard {
             Some(guard) => guard.delegate(args, &mut native_delegate),
             None => native_delegate(args),
         },
-        read_identity,
+        &mut read_identity,
     )
 }
 
 fn run_with_native(
     args: &[OsString],
-    mut native_dispatch: impl FnMut(Option<&manifest_guard::ManifestGuard<'_>>, &[OsString]) -> i32,
-    mut read_identity: impl FnMut(
+    mut native_dispatch: impl FnMut(
+        Option<&manifest_guard::ManifestGuard<'_>>,
         &[OsString],
-        &Manifest,
-        &StatePaths,
-        &RelayContext,
-    ) -> Result<Option<bool>, String>,
+        &relay_client::CommandRelay,
+    ) -> i32,
+    read_identity: &mut worker_reads::IdentityLookup<'_>,
 ) -> i32 {
     if aft_base::remote_shell_marker::active() {
         return refuse(
@@ -847,11 +808,15 @@ fn run_with_native(
         print_self_report(&paths, status_audit_requested(args));
         return 0;
     }
+    let relay = relay_client::CommandRelay::from_process();
     if enable_gate::operator_disabled() {
-        return native_dispatch(None, args);
+        return native_dispatch(None, args, &relay);
     }
     let manifest_guard = manifest_guard::ManifestGuard::new(&paths);
-    let mut delegate = |args: &[OsString]| native_dispatch(Some(&manifest_guard), args);
+    let mut delegate = |args: &[OsString]| native_dispatch(Some(&manifest_guard), args, &relay);
+    if local_text::for_captured_head(args) {
+        return delegate(args);
+    }
     if let Some(status) = cache_delete::dispatch(args, &paths, &manifest_guard, &mut delegate) {
         return status;
     }
@@ -912,13 +877,16 @@ fn run_with_native(
     // excluded here so they keep their existing operator-credentials refusal
     // below. Reads (`is_unbound_safe`) fall through to the governed-read path
     // unchanged.
-    if relay_client::RelayContext::from_process()
-        .worker_broker
-        .is_some()
+    if relay.relay.worker_broker.is_some()
         && operator_credential_use(args).is_none()
         && !is_unbound_safe(args)
     {
         return refuse(RefusalCode::WorkerWriteRefused, WORKER_WRITE_REFUSED_TEXT);
+    }
+    // The pull request PATCH cannot edit labels. Refuse it before Plexus can
+    // route a bot write or the unbound bypass can run the operator's gh.
+    if operator_bypass_requested() && api_rules::targets_pull_patch(args) {
+        return refuse(RefusalCode::UnsupportedFlag, OPERATOR_PR_LABEL_ROW_TEXT);
     }
     if workflow_approval::targets_approval(args) {
         return workflow_approval::dispatch(args, &paths, now, delegate);
@@ -945,12 +913,18 @@ fn run_with_native(
     let initial_manifest = manifest_guard.initial();
     let invalid_manifest_problem = initial_manifest.invalid_problem().cloned();
     if let ManifestResolution::Regressed { manifest, problem } = initial_manifest {
-        match read_identity(args, manifest, &paths, &RelayContext::from_process()) {
+        match read_identity(args, manifest, &paths, &relay) {
             Ok(Some(true)) => {
                 return refuse(
                     RefusalCode::ManifestRegressed,
                     "worker reads require a valid signed manifest; repair the installed manifest",
                 )
+            }
+            Err(_) if worker_reads::refuse_unavailable_identity(&paths, &relay.relay) => {
+                return refuse(
+                    RefusalCode::GovernanceUnavailable,
+                    GOVERNANCE_UNAVAILABLE_TEXT,
+                );
             }
             Err(_) | Ok(Some(false) | None) => {}
         }
@@ -977,8 +951,7 @@ fn run_with_native(
     // compare against; the fallback checks manifest history before allowing
     // upstream execution.
     if let ManifestResolution::Active(manifest) = initial_manifest {
-        if let Some(status) =
-            worker_reads::dispatch(args, manifest, &cwd, &paths, &mut read_identity)
+        if let Some(status) = worker_reads::dispatch(args, manifest, &paths, &relay, read_identity)
         {
             return status;
         }
@@ -1295,6 +1268,14 @@ where
                     paths,
                     now,
                     delegate_to_upstream,
+                );
+            }
+            if !vocabulary::available() {
+                return refuse_governance_unavailable(
+                    paths,
+                    agent_binding,
+                    now,
+                    GOVERNANCE_UNAVAILABLE_TEXT,
                 );
             }
             // An API row is addressed by endpoint rather than by subcommand and
@@ -1716,6 +1697,7 @@ fn is_unbound_safe(args: &[OsString]) -> bool {
     }
     READ_ONLY_ACTION_TUPLES.contains(&tuple.as_str())
         || UNBOUND_SAFE_COMMANDS.contains(&tuple.as_str())
+        || local_text::UNBOUND_TUPLES.contains(&tuple.as_str())
 }
 
 /// How a `gh auth` command touches the operator's credentials.
@@ -1961,7 +1943,7 @@ where
         }
         ManifestResolution::Regressed { manifest, problem } => {
             unavailable.push(format!(
-                "the installed routing manifest failed verification ({}), so governed writes are refused until a valid manifest is installed",
+                "Governed writes unavailable: the installed routing manifest failed verification ({}), so governed writes are refused until a valid manifest is installed",
                 problem.status_label()
             ));
             format!(
@@ -1972,7 +1954,7 @@ where
         }
         ManifestResolution::Invalid(problem) => {
             unavailable.push(format!(
-                "the installed routing manifest failed verification ({})",
+                "Governed writes unavailable: the installed routing manifest failed verification ({})",
                 problem.status_label()
             ));
             format!("failed verification: {}", problem.status_label())
@@ -1983,7 +1965,7 @@ where
     let identity_line = match (&manifest, repository.as_deref()) {
         (_, None) => {
             unavailable.push(
-                "no repository: this directory has no github.com origin remote and GH_REPO is unset, so no bot binding applies here (a write that names a bound repository with --repo uses that repository's bot)"
+                "Governed writes unavailable: no repository: this directory has no github.com origin remote and GH_REPO is unset, so no bot binding applies here (a write that names a bound repository with --repo uses that repository's bot)"
                     .to_string(),
             );
             "X Governed writes: none (no repository)".to_string()
@@ -1995,7 +1977,7 @@ where
                 ),
                 None => {
                     unavailable.push(format!(
-                        "{repository} is not bound to a bot in the signed routing manifest, so writes there are refused unless the operator approves them with GH_SHIM_BYPASS=operator"
+                        "Governed writes unavailable: {repository} is not bound to a bot in the signed routing manifest, so writes there are refused unless the operator approves them with GH_SHIM_BYPASS=operator"
                     ));
                     format!(
                         "X Governed writes: none ({repository} is unbound; writes are refused unless the operator bypass applies)"
@@ -2032,7 +2014,7 @@ where
         "  - Reads: run by the real gh under the operator's own gh login, not the bot identity\n",
     );
     for reason in &unavailable {
-        text.push_str(&format!("Governed writes unavailable: {reason}\n"));
+        text.push_str(&format!("{reason}\n"));
     }
     AuthStatusAnswer::Report {
         text,
@@ -2053,21 +2035,21 @@ fn auth_status_routing_problem(
     let Some(connection_file) = connection_file_from_config_doc(config_doc.unwrap_or("")) else {
         return Err((
             "no governance connection file is configured".to_string(),
-            "governed routing is not configured: the user aft.jsonc names no subc.connection_file"
+            "Governed GitHub writes are not set up. Ask the person to connect this session to the service that authorizes them."
                 .to_string(),
         ));
     };
     if !connection_file.is_file() {
         return Err((
             "the configured governance connection file is missing".to_string(),
-            "governed routing is unavailable: the configured governance connection file does not exist, so the governance daemon is not running"
+            "Governed writes unavailable: governed routing is unavailable: the configured governance connection file does not exist, so the governance daemon is not running"
                 .to_string(),
         ));
     }
     let Some(record) = load_rung_record(paths) else {
         return Err((
             "connection file present; no rung recorded yet".to_string(),
-            "governed routing has not been confirmed on this machine yet (no rung recorded); the next governed write probes the governance daemon"
+            "Governed writes unavailable: governed routing has not been confirmed on this machine yet (no rung recorded); the next governed write probes the governance daemon"
                 .to_string(),
         ));
     };
@@ -2098,7 +2080,7 @@ fn auth_status_routing_problem(
     Err((
         format!("last rung {rung}: {causes}, recorded {age}s ago; connection file present"),
         format!(
-            "governed routing is unavailable: the last rung recorded was {rung} ({causes}), not R3"
+            "Governed writes unavailable: governed routing is unavailable: the last rung recorded was {rung} ({causes}), not R3"
         ),
     ))
 }
@@ -2530,46 +2512,6 @@ fn write_last_probe_silently(paths: &StatePaths, probe: &LastProbeReport) {
 
 fn read_last_probe(paths: &StatePaths) -> Option<LastProbeReport> {
     serde_json::from_slice(&fs::read(&paths.last_probe).ok()?).ok()
-}
-
-/// Resolve the one process-state directory used by every gh-shim reader and
-/// writer. The dedicated absolute override is for embedding callers and tests;
-/// otherwise the ladder is XDG state-home, then `$HOME/.local/state`.
-///
-/// This is a deliberate divergence from the daemon's storage ladder, and it
-/// must stay one: the shim is not the supervised module. It runs inside the
-/// agent's child process with the operator's environment, and every placed
-/// artifact of the governance protocol - the signed routing manifest, the
-/// version high-water that refuses rollbacks, the rung cache, the bypass
-/// audit - lives at this path on every governed seat, written there by the
-/// activation ceremony. Moving the rung silently would start every seat with
-/// an empty state directory: no manifest reads as "unmanifested", which is
-/// transparent passthrough under the operator's own credentials, so bot
-/// speech would post as the operator fleet-wide with nothing refusing.
-fn gh_shim_state_dir_from(
-    dedicated_override: Option<&OsStr>,
-    xdg_state_home: Option<&OsStr>,
-    home: Option<&OsStr>,
-) -> PathBuf {
-    if let Some(path) = dedicated_override
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-    {
-        return path;
-    }
-    xdg_state_home
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| {
-            home.filter(|value| !value.is_empty())
-                .map(|home| PathBuf::from(home).join(".local/state"))
-        })
-        .unwrap_or_else(std::env::temp_dir)
-        .join("cortexkit")
-        .join("aft")
-        .join("gh-shim")
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -3292,17 +3234,15 @@ struct RouteHolder {
 
 fn route_holder(entries: &[subc_client_rs::CatalogEntry]) -> RouteHolder {
     select_route_holder(entries.iter().filter_map(|entry| {
-        entry
-            .roles
-            .iter()
-            .any(|role| {
+        (aft_base::protocol::catalog_presence::is_present(entry)
+            && entry.roles.iter().any(|role| {
                 matches!(
                     role,
                     ProviderRole::ManagementSurface { operations, .. }
                         if operations.iter().any(|operation| operation.name == ROUTING_OPERATION)
                 )
-            })
-            .then(|| entry.module_id.clone())
+            }))
+        .then(|| entry.module_id.clone())
     }))
 }
 
@@ -4769,100 +4709,6 @@ fn api_method_and_path(args: &[OsString]) -> Option<(String, String, bool)> {
         shape.path,
         shape.has_fields,
     ))
-}
-
-/// A `gh api` call as the shim reads it (arguments from `api` on).
-struct ApiRequestShape {
-    /// The method named by `--method`/`-X`, upper-cased; `None` when unnamed.
-    method: Option<String>,
-    /// The endpoint, with the leading slash upstream `gh` treats as implied.
-    path: String,
-    /// Whether any field or `--input` payload is given.
-    has_fields: bool,
-}
-
-impl ApiRequestShape {
-    /// The method upstream `gh` sends: the named one, else POST when a field
-    /// or `--input` payload is given, else GET.
-    fn effective_method(&self) -> String {
-        match &self.method {
-            Some(method) => method.clone(),
-            None if self.has_fields => "POST".to_string(),
-            None => "GET".to_string(),
-        }
-    }
-}
-
-fn api_request_shape(args: &[OsString]) -> Option<ApiRequestShape> {
-    let mut method = None;
-    let mut path = None;
-    let mut has_fields = false;
-    let mut index = 1;
-    while index < args.len() {
-        let value = args[index].to_str()?;
-        if matches!(value, "--method" | "-X") {
-            method = Some(args.get(index + 1)?.to_str()?.to_ascii_uppercase());
-            index += 2;
-            continue;
-        }
-        if let Some(method_value) = value
-            .strip_prefix("--method=")
-            .or_else(|| value.strip_prefix("-X="))
-            .or_else(|| value.strip_prefix("-X").filter(|rest| !rest.is_empty()))
-        {
-            method = Some(method_value.to_ascii_uppercase());
-            index += 1;
-            continue;
-        }
-        if is_api_field_argument(value) {
-            has_fields = true;
-            if matches!(value, "--input" | "--raw-field" | "--field" | "-F" | "-f") {
-                args.get(index + 1)?.to_str()?;
-                index += 2;
-            } else {
-                index += 1;
-            }
-            continue;
-        }
-        if value.starts_with('-') {
-            index += 1;
-            continue;
-        }
-        if path.is_none() {
-            path = Some(value.to_string());
-        }
-        index += 1;
-    }
-    let path = path?;
-    if path == "-" {
-        return None;
-    }
-    // `gh api` accepts the endpoint with or without a leading slash
-    // (`repos/o/r/...` and `/repos/o/r/...` are the same request), and the
-    // slash-less spelling is the common one. Manifest globs are written with
-    // the leading slash, so normalize here; otherwise the everyday form of a
-    // declared admin endpoint reads as undeclared and refuses with the wrong
-    // reason (v13 round trip, 2026-09-07).
-    let path = if path.starts_with('/') || path.starts_with("http") {
-        path
-    } else {
-        format!("/{path}")
-    };
-    Some(ApiRequestShape {
-        method,
-        path,
-        has_fields,
-    })
-}
-
-fn is_api_field_argument(value: &str) -> bool {
-    ["--input", "--raw-field", "--field"]
-        .iter()
-        .any(|flag| value == *flag || value.starts_with(&format!("{flag}=")))
-        || value == "-F"
-        || value.starts_with("-F")
-        || value == "-f"
-        || value.starts_with("-f")
 }
 
 /// Pre-routing refusal produced while turning argv into a governed request.
@@ -13740,7 +13586,7 @@ INHERITED FLAGS
             || Some("cortexkit/aft".to_string()),
         ));
         assert_eq!(exit_code, 1);
-        assert!(text.ends_with("Governed writes unavailable: governed routing is not configured: the user aft.jsonc names no subc.connection_file\n"), "{text}");
+        assert!(text.ends_with("Governed GitHub writes are not set up. Ask the person to connect this session to the service that authorizes them.\n"), "{text}");
     }
 
     #[test]

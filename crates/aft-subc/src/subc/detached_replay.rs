@@ -57,7 +57,7 @@ struct RetainedSessionIdentity {
 }
 
 #[derive(Default)]
-pub struct SessionIdentities {
+pub(super) struct SessionIdentities {
     sessions: HashMap<SessionKey, RetainedSessionIdentity>,
     detached: Deadlines<SessionKey>,
 }
@@ -145,7 +145,7 @@ impl SessionIdentities {
 }
 
 #[derive(Default)]
-pub struct PushBuffer {
+pub(super) struct PushBuffer {
     queues: HashMap<push::ReplayKey, VecDeque<PushFrame>>,
     deadlines: Deadlines<push::ReplayKey>,
 }

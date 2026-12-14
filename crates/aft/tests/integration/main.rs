@@ -13,6 +13,8 @@ mod test_helpers;
 #[cfg(all(feature = "test-hooks", feature = "wasm-grammars"))]
 mod grammar_loader_test;
 mod helpers;
+#[cfg(feature = "wasm-grammars")]
+mod systemverilog_outline_test;
 
 mod aft_search_contract_test;
 mod apply_patch_leaf_test;
@@ -32,11 +34,14 @@ mod bash_pty_test;
 mod bash_reply_timing_contract_test;
 mod bash_rewrite_differential_test;
 mod bash_rewrite_test;
+mod bash_structured_output_test;
 mod bash_tasks_dual_write_test;
 mod bash_tasks_retention_test;
 mod bash_test;
 mod bash_token_count_test;
 mod bash_watch_test;
+#[cfg(windows)]
+mod bash_windows_test;
 mod cache_root_doctor_test;
 mod callgraph_restart_reuse_test;
 mod callgraph_test;
@@ -63,6 +68,8 @@ mod remote_shell_test;
 // Stands in shell scripts for Apple's developer-tools launcher.
 #[cfg(unix)]
 mod developer_tools_git_test;
+#[cfg(debug_assertions)]
+mod doctor_conformance;
 // Syscall census of store durability; uses dyld interposition, so macOS only.
 #[cfg(target_os = "macos")]
 mod durability_census_test;
@@ -95,8 +102,6 @@ mod grep_glob_multi_path_test;
 mod grep_glob_test;
 mod harness_semantic_default_test;
 mod honest_failures_test;
-mod import_golden_test;
-mod import_test;
 mod inline_symbol_test;
 mod inspect_command_test;
 mod inspect_cycles_binary_test;
@@ -113,10 +118,12 @@ mod is_semantic_indexed_extension_test;
 // Edits that used to leave Python with an IndentationError while reporting success
 // (issue #824).
 mod issue_824_edit_indentation_test;
-mod issue_827_828_repro_test;
+mod issue_827_repro_test;
 #[cfg(target_os = "linux")]
 mod landlock_storage_test;
 mod lexical_score_test;
+#[cfg(target_os = "linux")]
+mod linux_allocator_mode_test;
 mod locks_test;
 mod log_ctx_test;
 mod lsp_commands_test;

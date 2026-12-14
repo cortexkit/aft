@@ -3,7 +3,7 @@
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ModuleLoopExit {
+pub(super) enum ModuleLoopExit {
     /// The daemon asked us to stop (channel-0 Goodbye). Exit 0 is correct:
     /// the supervisor treats a clean exit as "stopped on request".
     Graceful,

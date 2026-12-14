@@ -180,7 +180,6 @@ fn summary(source: &Value, string_limit: usize) -> Value {
             &[
                 "format_on_edit",
                 "validate_on_edit",
-                "restrict_to_project_root",
                 "search_index",
                 "experimental_search_index",
                 "semantic_search",
@@ -302,6 +301,14 @@ fn summary(source: &Value, string_limit: usize) -> Value {
                             .insert(format!("{container}.{key}"), serde_json::json!(omitted));
                     }
                     selected.insert((*key).into(), compacted);
+                }
+            }
+            if *container == "features" {
+                if let Some(outside) = value.pointer("/file_access/outside_project") {
+                    selected.insert(
+                        "file_access".into(),
+                        serde_json::json!({"outside_project": scalar(outside, string_limit)}),
+                    );
                 }
             }
             out.insert((*container).into(), Value::Object(selected));

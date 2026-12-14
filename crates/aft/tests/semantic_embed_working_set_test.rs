@@ -240,6 +240,7 @@ fn embed_build_retains_only_the_index_it_is_building() {
         model: "stub-embedding".to_string(),
         base_url: Some(server.base_url.clone()),
         api_key_env: None,
+        api_key: None,
         timeout_ms: 30_000,
         max_batch_size: BATCH_SIZE,
         max_files: 50_000,

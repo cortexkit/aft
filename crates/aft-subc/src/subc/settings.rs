@@ -4,6 +4,7 @@
 
 use super::{readiness, *};
 use crate::{
+    config::Config,
     config_resolve::{ConfigTier, RawAftConfig},
     subc_config::ApprovedUser,
 };
@@ -34,10 +35,9 @@ pub(super) fn select_for_bind<'a>(
         .map_err(|reason| ("config_divergence", reason))?;
     Ok((Some(session.user()), selected))
 }
-pub use startup::PROJECT_SETTINGS_CAPABILITY;
 pub(super) use startup::{
     initialize_storage, initialize_task_cleanup, legacy_catalog, negotiate, wait_for_first_view,
-    LegacySettings,
+    LegacySettings, PROJECT_SETTINGS_CAPABILITY,
 };
 
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(5);
@@ -155,24 +155,34 @@ fn validate_user(value: &Value) -> Result<ConfigTier, String> {
             return Err("/shell/env_provider".into());
         }
     }
-    if value.pointer("/semantic/backend").and_then(Value::as_str) == Some("synapse")
-        && value
-            .pointer("/semantic/model")
-            .and_then(Value::as_str)
-            .is_none_or(|model| model.trim().is_empty())
-    {
-        return Err("/semantic/model".into());
-    }
     Ok(tier)
+}
+
+fn resolve_daemon_user_tier(tier: &ConfigTier) -> crate::config_resolve::ResolveResult {
+    crate::config_resolve::resolve_config_for_mode(
+        std::slice::from_ref(tier),
+        None,
+        crate::config_resolve::ConfigMode::Subc(None),
+    )
 }
 
 fn resolve_user(view: &ConfigView) -> Result<(ConfigTier, crate::config::Config), &'static str> {
     let tier = validate_user(&view.effective).map_err(|_| "invalid_settings_view")?;
-    let resolved = crate::config_resolve::resolve_config(std::slice::from_ref(&tier));
+    let resolved = resolve_daemon_user_tier(&tier);
     if !resolved.errors.is_empty() || resolved.config.cache_config_unknown.is_some() {
         return Err("invalid_settings_view");
     }
     Ok((tier, resolved.config))
+}
+
+fn publish_process_roots(ctx: &AppContext, user: &Config) {
+    // Keep the process context's storage and cache leases. Publishing an
+    // AppContext config also publishes its process-wide durability and memory.
+    ctx.update_config(|current| {
+        current.index.roots.clone_from(&user.index.roots);
+        current.durability.macos_full_sync = user.durability.macos_full_sync;
+        current.memory = user.memory;
+    });
 }
 
 async fn report(
@@ -197,6 +207,7 @@ async fn report(
 
 pub(super) struct Session {
     schema: Arc<Schema>,
+    process_context: Arc<AppContext>,
     user: ApprovedUser,
     view: tokio::sync::Mutex<ConfigView>,
     hint: Notify,
@@ -209,9 +220,16 @@ pub(super) struct Session {
 }
 
 impl Session {
-    fn new(schema: Arc<Schema>, user: ConfigTier, view: ConfigView, project_views: bool) -> Self {
+    fn new(
+        schema: Arc<Schema>,
+        process_context: Arc<AppContext>,
+        user: ConfigTier,
+        view: ConfigView,
+        project_views: bool,
+    ) -> Self {
         Self {
             schema,
+            process_context,
             user: ApprovedUser::new(user),
             pending: AtomicBool::new(view.declaration_pending.is_some()),
             view: tokio::sync::Mutex::new(view),
@@ -275,10 +293,12 @@ impl Session {
             return Ok(());
         }
         let user = self.user.clone();
+        let process_context = self.process_context.clone();
         let candidate = next.clone();
+        let overrides = control.metrics.text_overrides.clone();
         let result = tokio::task::spawn_blocking(move || {
             let (tier, config) = resolve_user(&candidate)?;
-            let old = crate::config_resolve::resolve_config(&[user.snapshot()]).config;
+            let old = resolve_daemon_user_tier(&user.snapshot()).config;
             if crate::config_live::apply_live_config(&old, &config, &old)
                 .deferred
                 .into_iter()
@@ -286,8 +306,8 @@ impl Session {
             {
                 return Err("settings_require_restart");
             }
-            aft_store::sync::set_macos_full_sync(config.durability.macos_full_sync);
-            crate::memory::profile::publish(config.memory);
+            publish_process_roots(&process_context, &config);
+            overrides.configure(&config);
             user.replace(tier);
             Ok(())
         })

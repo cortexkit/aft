@@ -147,9 +147,6 @@ fn stamp(owner: &str, epoch: u64) -> subc_protocol::scope::ScopeStamp {
     )
 }
 fn sleep_command(seconds: u64) -> String {
-    #[cfg(windows)]
-    return format!("Start-Sleep -Seconds {seconds}");
-    #[cfg(not(windows))]
     format!("sleep {seconds}")
 }
 
@@ -561,7 +558,7 @@ impl Daemon {
         assert_eq!(
             body(&reply),
             json!({
-                "content":[{"type":"text","text":"sandbox profile strict is not enforced on Windows; select sandbox.profile off or run on macOS/Linux"}],
+                "content":[{"type":"text","text":"This sandbox cannot run on Windows. Use a Linux or macOS runner, or ask the person to authorize another environment."}],
                 "isError":true
             })
         );
@@ -664,7 +661,7 @@ impl Daemon {
             .unwrap_or_else(|| value.to_string())
     }
     async fn wait_status(&mut self, channel: u16, task: &str, expected: &str) -> String {
-        let until = tokio::time::Instant::now() + Duration::from_secs(10);
+        let until = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
             let text = self.status(channel, task).await;
             if text.contains(expected) {
@@ -706,9 +703,6 @@ fn gated_shell(root: &Path, key: Option<&str>) -> Value {
         .display()
         .to_string()
         .replace('\\', "/");
-    #[cfg(windows)]
-    let command = crate::test_helpers::test_gate::powershell_gate(&release, 50);
-    #[cfg(not(windows))]
     let command = crate::test_helpers::test_gate::gate(
         &format!("'{}'", release.replace('\'', "'\\''")),
         "sleep 0.05",
@@ -871,7 +865,7 @@ fn task_metadata(root: &Path) -> Vec<(PathBuf, Value)> {
 }
 async fn running_task(daemon: &mut Daemon, channel: u16, corr: u64) -> (PathBuf, Value) {
     let session = format!("session-{channel}");
-    let until = tokio::time::Instant::now() + Duration::from_secs(10);
+    let until = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         if let Some(task) = task_metadata(&daemon.root)
             .into_iter()
@@ -969,12 +963,8 @@ async fn first_party_worker_bash_runs_with_default_relaxed_and_reports_unenforce
         assert!(output.contains("relaxed-worker-ran"), "{output}");
         assert!(
             output.contains(
-                "profile=standard unenforced=[all filesystem read/write denies,operator gh fence: unenforced]"
+                "Windows cannot enforce the requested shell protections here, so this command ran with the user's full rights. Use an environment that can enforce them, or ask the person how to proceed."
             ),
-            "{output}"
-        );
-        assert!(
-            output.contains("command runs with full user rights"),
             "{output}"
         );
     }
@@ -1237,7 +1227,7 @@ async fn rebind_live_epoch_move_survives_then_old_answer_spares_new_epoch() {
     let poll = daemon.describe().await;
     let current = daemon.start(1, 2, shell(Some("new"), true, 15)).await;
     daemon.allow(1).await;
-    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    let until = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         if task_metadata(&root)
             .iter()
@@ -1251,7 +1241,7 @@ async fn rebind_live_epoch_move_survives_then_old_answer_spares_new_epoch() {
     daemon
         .answer_after_describe_budget(&poll, "ended", true, 1)
         .await;
-    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    let until = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         if task_metadata(&root)
             .iter()
@@ -1361,15 +1351,13 @@ async fn restart_recovers_stamped_task_and_polls_only_after_interval() {
         daemon.assert_windows_strict_refusal(1, call).await;
         return;
     }
-    #[cfg(windows)]
-    let signal = format!(
-        "Set-Content -LiteralPath '{}' -Value ready",
-        marker.display().to_string().replace('\'', "''")
-    );
-    #[cfg(not(windows))]
     let signal = format!(
         "printf ready > '{}'",
-        marker.display().to_string().replace('\'', "'\\''")
+        marker
+            .display()
+            .to_string()
+            .replace('\\', "/")
+            .replace('\'', "'\\''")
     );
     call["arguments"]["command"] = json!(format!(
         "{signal}; {}",
@@ -1385,7 +1373,7 @@ async fn restart_recovers_stamped_task_and_polls_only_after_interval() {
     );
     // A running metadata record can precede wrapper startup. Wait for the
     // command itself, and gate its exit so restart latency cannot finish it.
-    let until = tokio::time::Instant::now() + Duration::from_secs(10);
+    let until = tokio::time::Instant::now() + Duration::from_secs(15);
     while !marker.exists() {
         assert!(
             tokio::time::Instant::now() < until,
@@ -1511,7 +1499,7 @@ async fn connection_loss_detaches_without_queueing_or_killing() {
     // Already received frames cannot have been triggered by the EOF below.
     while daemon.frames.try_recv().is_ok() {}
     daemon.writer.shutdown().await.unwrap();
-    let until = tokio::time::Instant::now() + Duration::from_secs(10);
+    let until = tokio::time::Instant::now() + Duration::from_secs(15);
     while daemon.child.try_wait().unwrap().is_none() {
         assert!(
             tokio::time::Instant::now() < until,

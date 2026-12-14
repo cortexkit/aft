@@ -117,7 +117,7 @@ fn bash_admission_accepts_old_pin_with_description() {
 }
 
 #[test]
-fn previous_bash_major_one_pins_call_1_5_without_the_escape_argument() {
+fn previous_bash_major_one_pins_call_current_bash_without_the_escape_argument() {
     for digest in [BASH_V2_LOCAL, BASH_V2_REMOTE] {
         let pin = format!("tp2:bash:{digest}:1");
         let call = bash_call(Some(pin), json!({"command":"printf existing-session"}));
@@ -143,7 +143,7 @@ fn bash_admission_accepts_legacy_pins_without_description() {
 fn bash_admission_only_relaxes_the_advertised_description_requirement() {
     let served = head_tool("bash");
     for tool in [&served.catalog, served.with_runon.as_ref().unwrap()] {
-        assert_eq!(tool.version, Some(ToolVersion::new(1, 5, 0)));
+        assert_eq!(tool.version, Some(ToolVersion::new(1, 6, 0)));
         assert_eq!(
             tool.input_schema["required"],
             json!(["command", "description"])

@@ -38,6 +38,9 @@ pub(super) fn search_symbol_kind_label(kind: &SymbolKind) -> &'static str {
         SymbolKind::Function => "function",
         SymbolKind::Kernel => "kernel",
         SymbolKind::Macro => "macro",
+        SymbolKind::Module => "module",
+        SymbolKind::Package => "package",
+        SymbolKind::Task => "task",
         SymbolKind::Class => "class",
         SymbolKind::Method => "method",
         SymbolKind::Struct => "struct",
@@ -50,7 +53,15 @@ pub(super) fn search_symbol_kind_label(kind: &SymbolKind) -> &'static str {
     }
 }
 
-pub fn qualified_symbol_name(symbol: &Symbol) -> String {
+pub(super) fn qualifier(lang: Option<LangId>) -> &'static str {
+    if lang == Some(LangId::SystemVerilog) {
+        "::"
+    } else {
+        "."
+    }
+}
+
+pub(super) fn qualified_symbol_name_with_separator(symbol: &Symbol, separator: &str) -> String {
     let mut parts = symbol
         .scope_chain
         .iter()
@@ -58,7 +69,7 @@ pub fn qualified_symbol_name(symbol: &Symbol) -> String {
         .cloned()
         .collect::<Vec<_>>();
     parts.push(symbol.name.clone());
-    parts.join(".")
+    parts.join(separator)
 }
 
 pub fn might_have_container_members(symbol: &Symbol) -> bool {
@@ -167,22 +178,34 @@ pub fn render_container_member_menu(
     target: &Symbol,
     outline: &ContainerOutline,
     zoom_enabled: bool,
+    lang: Option<LangId>,
 ) -> String {
     let kind = symbol_kind_string(&target.kind);
-    let qualified_name = qualified_symbol_name(target);
+    let separator = qualifier(lang);
+    let qualified_name = qualified_symbol_name_with_separator(target, separator);
     let member_count = outline.entry.members.len();
     let action = if zoom_enabled { "zoom" } else { "read" };
     let mut lines = vec![format!(
         "{kind} {qualified_name} ({member_count} members) — member-signature menu; {action} a member for its body"
     )];
 
-    lines.push(format_qualified_entry(&outline.entry, Some(target)));
+    lines.push(format_qualified_entry(
+        &outline.entry,
+        Some(target),
+        separator,
+    ));
     if outline.entry.members.is_empty() {
         lines.push("  (no direct members found)".to_string());
     } else {
         for member in &outline.entry.members {
             let symbol = find_symbol_for_entry(&outline.symbols, member);
-            lines.push(format!("  .{}", format_qualified_entry(member, symbol)));
+            let entry = format_qualified_entry(member, symbol, separator);
+            let prefix = if lang == Some(LangId::SystemVerilog) {
+                ""
+            } else {
+                "."
+            };
+            lines.push(format!("  {prefix}{entry}"));
         }
     }
 
@@ -195,11 +218,15 @@ fn find_symbol_for_entry<'a>(symbols: &'a [Symbol], entry: &OutlineEntry) -> Opt
         .find(|symbol| symbol.name == entry.name && symbol.range == entry.range)
 }
 
-pub fn format_qualified_entry(entry: &OutlineEntry, symbol: Option<&Symbol>) -> String {
+fn format_qualified_entry(
+    entry: &OutlineEntry,
+    symbol: Option<&Symbol>,
+    separator: &str,
+) -> String {
     let Some(symbol) = symbol else {
         return format_entry_with_sig(entry);
     };
-    let qualified_name = qualified_symbol_name(symbol);
+    let qualified_name = qualified_symbol_name_with_separator(symbol, separator);
     if qualified_name == symbol.name {
         return format_entry_with_sig(entry);
     }
@@ -261,7 +288,7 @@ pub fn render_symbol_within_budget(
     if should_return_member_menu(target, lang, outline) {
         let outline = outline.expect("member menu requires an outline");
         return BudgetedSymbolRender {
-            content: render_container_member_menu(target, outline, zoom_enabled),
+            content: render_container_member_menu(target, outline, zoom_enabled, lang),
             status: BudgetedSymbolRenderStatus::Menu,
         };
     }

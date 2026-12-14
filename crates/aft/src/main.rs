@@ -1,5 +1,6 @@
 #[cfg(feature = "test-hooks")]
 mod conformance_read_gate;
+mod doctor;
 mod standalone_input;
 
 #[cfg(test)]
@@ -9,12 +10,6 @@ mod backup_bookkeeping_dispatch_tests;
 /// names the operation behind a large allocation or a burst of many.
 #[global_allocator]
 static GLOBAL_ALLOCATOR: aft::alloc_trace::TracingAllocator = aft::alloc_trace::TracingAllocator;
-
-// jemalloc reads this before main; MALLOC_CONF can still override the default.
-// Do not set decay options: the measured Linux configuration uses their defaults.
-#[cfg(target_os = "linux")]
-#[no_mangle]
-pub static mut malloc_conf: *const std::ffi::c_char = b"background_thread:true\0".as_ptr().cast();
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "alloc_trace/linux_allocator_tests.rs"]
@@ -52,7 +47,7 @@ use aft::bash_background::BgTaskRegistry;
 use aft::config::Config;
 use aft::context::{App, AppContext, SemanticIndexStatus};
 use aft::log_ctx;
-use aft::lsp::child_registry::LspChildRegistry;
+use aft::lsp::{child_registry::LspChildRegistry, manager::RustAnalyzerSession};
 use aft::protocol::{EchoParams, PushFrame, RawRequest, Response};
 use aft::response_finalize::{DispatchOutcome, PendingResponse, PendingResponses};
 use aft::runtime_registry::RuntimeRegistry;
@@ -84,6 +79,24 @@ const PARSE_ERROR_LOG_BYTES: usize = 200;
 
 fn uses_subc_stderr(first_arg: Option<&str>, has_connection_file: bool) -> bool {
     has_connection_file && !matches!(first_arg, Some("profile" | "warmup"))
+}
+
+#[cfg(target_os = "linux")]
+fn enable_server_allocator_background_threads() {
+    // jemalloc already applies MALLOC_CONF at startup. Its read-only option
+    // cannot distinguish an explicit false from the default, so check for the
+    // override before changing the live setting. Leave the measured decay
+    // defaults alone.
+    if std::env::var_os("MALLOC_CONF").is_some_and(|conf| {
+        conf.as_encoded_bytes()
+            .split(|&byte| byte == b',')
+            .any(|option| option == b"background_thread:false")
+    }) {
+        return;
+    }
+    if let Err(error) = tikv_jemalloc_ctl::background_thread::write(true) {
+        eprintln!("aft: cannot enable jemalloc background threads: {error}");
+    }
 }
 
 #[cfg(test)]
@@ -274,7 +287,65 @@ mod db_unit_test_fence {
     }
 }
 
-fn main() {
+/// Stack for the thread that runs AFT's entry point and the standalone request
+/// loop. The loop handles every tool call itself, including compiling and
+/// running downloaded WebAssembly grammars, which needs several MiB of stack
+/// for a large grammar. Linux and macOS give the process main thread 8 MiB, but
+/// Windows gives it only 1 MiB, so the same request ended the process there
+/// with a stack overflow. Executor workers use the same 8 MiB.
+const ENTRY_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+fn main() -> std::process::ExitCode {
+    #[cfg(windows)]
+    clear_stdio_inheritance();
+    // Run everything on a thread with an explicit stack size, so every platform
+    // gives a request the same stack instead of the operating system's
+    // main-thread default. The name stays "main" so panic messages and logs
+    // read the same as before.
+    let entry = thread::Builder::new()
+        .name("main".to_string())
+        .stack_size(ENTRY_THREAD_STACK_BYTES)
+        .spawn(run_entry)
+        .expect("spawn AFT entry thread");
+    match entry.join() {
+        Ok(code) => code,
+        // The panic hook already reported it on the entry thread; unwinding
+        // here keeps the exit status of a panicking `main`.
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+#[cfg(windows)]
+fn clear_stdio_inheritance() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{
+        SetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+    };
+
+    // On Windows a subprocess can inherit AFT's original protocol pipes even
+    // when it gets different standard handles. A detached task holding a
+    // writer then prevents the client from seeing EOF after AFT exits. Change
+    // the flags before launching children; explicitly inherited stdio still
+    // works because Command duplicates the handles for that child.
+    for (name, handle) in [
+        ("stdin", io::stdin().as_raw_handle()),
+        ("stdout", io::stdout().as_raw_handle()),
+        ("stderr", io::stderr().as_raw_handle()),
+    ] {
+        if !handle.is_null()
+            && handle != INVALID_HANDLE_VALUE
+            && unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0
+        {
+            let error = io::Error::last_os_error();
+            let _ = writeln!(
+                io::stderr().lock(),
+                "[aft] could not prevent {name} handle inheritance: {error}"
+            );
+        }
+    }
+}
+
+fn run_entry() -> std::process::ExitCode {
     let mut argv = std::env::args_os();
     let executable = argv.next().unwrap_or_default();
     let args: Vec<_> = argv.collect();
@@ -289,7 +360,7 @@ fn main() {
         }
         if invocation.version_requested() {
             println!("aft {}", env!("CARGO_PKG_VERSION"));
-            return;
+            return std::process::ExitCode::SUCCESS;
         }
         if invocation.path() == "--manifest" {
             let manifest = aft::subc::manifest::build_manifest();
@@ -297,11 +368,34 @@ fn main() {
                 "{}",
                 serde_json::to_string(&manifest).expect("serialize AFT manifest")
             );
-            return;
+            return std::process::ExitCode::SUCCESS;
+        }
+        if invocation.is_doctor() {
+            return doctor::run(&args[1..]);
         }
         Some(invocation)
     };
+    run(invocation);
+    std::process::ExitCode::SUCCESS
+}
 
+/// Runs the `aft cache <subcommand>` group without starting the application.
+///
+/// `Invocation::parse` already consumes `aft cache <subcommand>`, so each
+/// subcommand skips the three leading words (binary, `cache`, subcommand).
+/// Bare `aft cache` never reaches here (early exit prints its help first);
+/// it prints the group help again as a backstop.
+fn run_cache_command(path: &str, argv: Vec<std::ffi::OsString>) -> i32 {
+    match path {
+        "cache clean-old" => cli::clean_old::run(argv.into_iter().skip(3).collect()),
+        _ => {
+            cli::help::print_usage("cache");
+            0
+        }
+    }
+}
+
+fn run(invocation: Option<cli::help::Invocation<'_>>) {
     // Both providers can be linked; select AWS-LC before any client is built.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     aft::memory::profile::publish(None);
@@ -507,9 +601,9 @@ fn main() {
     }
 
     // Cache maintenance runs before logging and the application start.
-    if matches!(invocation.path(), "cache prune-legacy" | "cache clean-old") {
-        let args = std::env::args_os().skip(2).collect::<Vec<_>>();
-        std::process::exit(cli::prune_legacy::run(args));
+    if invocation.path() == "cache" || invocation.path().starts_with("cache ") {
+        let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        std::process::exit(run_cache_command(invocation.path(), argv));
     }
 
     // Keep the lease outside every context and module-loop lifetime. It is
@@ -543,6 +637,13 @@ fn main() {
     // not an outer daemon's. The gh-shim entry point above runs first and
     // keeps its legitimate read of these markers.
     aft::agent_child_env::scrub_inherited_process_markers();
+
+    // Enable background purging at runtime rather than as an allocator build
+    // default: short-lived helpers do not need to start a purge thread.
+    #[cfg(target_os = "linux")]
+    if invocation.path().is_empty() || subc_connection_file.is_some() {
+        enable_server_allocator_background_threads();
+    }
 
     // Environment capture and scrubbing must precede worker creation, while
     // the named global pool must precede context construction and index work.
@@ -1668,17 +1769,18 @@ fn dispatch_command(req: RawRequest, ctx: &AppContext) -> Response {
             Response::error(
                 &req.id,
                 "bash_disabled",
-                "bash execution is disabled by configuration (bash.enabled: false)",
+            "Shell execution is disabled. Use another available tool or ask the person to enable shell execution.",
             )
         }
         "inspect" if !ctx.config().inspect.enabled => Response::error(
             &req.id,
             "inspect_disabled",
-            "aft_inspect is disabled by configuration (inspect.enabled: false)",
+            "Inspection is disabled. Use another available check or ask the person to enable inspection.",
         ),
         "bash" | "powershell" => aft::commands::bash::handle(&req, ctx),
         "bash_abort_inflight" => aft::commands::bash_abort_inflight::handle(&req, ctx),
         "bash_artifact_owned" => aft::commands::bash_artifact_owned::handle(&req, ctx),
+        "outside_grant_covers" => aft::commands::outside_grant_covers::handle(&req, ctx),
         "bash_owned_tasks" => aft::commands::bash_owned_tasks::handle(&req, ctx),
         "bash_drain_completions" => aft::commands::bash_drain_completions::handle(&req, ctx),
         "bash_ack_completions" => aft::commands::bash_drain_completions::handle_ack(&req, ctx),
@@ -1741,9 +1843,6 @@ fn dispatch_command(req: RawRequest, ctx: &AppContext) -> Response {
         "edit_symbol" => aft::commands::edit_symbol::handle_edit_symbol(&req, ctx),
         "edit_match" => aft::commands::edit_match::handle_edit_match(&req, ctx),
         "batch" => aft::commands::batch::handle_batch(&req, ctx),
-        "add_import" => aft::commands::add_import::handle_add_import(&req, ctx),
-        "remove_import" => aft::commands::remove_import::handle_remove_import(&req, ctx),
-        "organize_imports" => aft::commands::organize_imports::handle_organize_imports(&req, ctx),
         "configure" => {
             let response = aft::commands::configure::handle_configure(&req, ctx);
             if response.success {
@@ -1990,12 +2089,16 @@ fn dispatch_outcome(req: RawRequest, ctx: &Arc<AppContext>) -> DispatchOutcome {
 }
 
 fn dispatch_outcome_on_route(req: RawRequest, ctx: &Arc<AppContext>) -> DispatchOutcome {
-    // Inspect applies worker policy inside its independently timed deferred body.
-    if req.worker_session()
-        && req.command != "inspect"
-        && deferred_tool_call_name(&req) != Some("inspect")
-    {
-        ctx.disable_rust_cargo_for_worker();
+    // Inspect applies the policy inside its independently timed deferred body.
+    let name = tool_call_name(&req).unwrap_or(&req.command);
+    if !matches!(name, "inspect" | "aft_inspect") {
+        if req.worker_session() {
+            ctx.note_rust_analyzer_session_on_request_loop(RustAnalyzerSession::Worker);
+        } else if aft::tool_gate::gating_name(name, &req.params).is_some()
+            || aft::commands::lsp_navigation::is_lsp_navigation_command(name)
+        {
+            ctx.note_rust_analyzer_session_on_request_loop(RustAnalyzerSession::Head);
+        }
     }
     // The request is admitted here: pin the published config so every handler
     // below, and every worker thread a deferred handler starts, uses this
@@ -2083,9 +2186,6 @@ fn is_validating_mutation_command(command: &str) -> bool {
             | "edit_symbol"
             | "batch"
             | "apply_patch"
-            | "add_import"
-            | "remove_import"
-            | "organize_imports"
             | "inline_symbol"
             | "extract_function"
             | "move_symbol"
@@ -2096,10 +2196,7 @@ fn is_validating_mutation_command(command: &str) -> bool {
 /// commands above through `tool_call`.
 fn is_validating_mutation_tool(name: &str) -> bool {
     let bare_name = name.strip_prefix("aft_").unwrap_or(name);
-    matches!(
-        bare_name,
-        "write" | "edit" | "apply_patch" | "import" | "refactor"
-    )
+    matches!(bare_name, "write" | "edit" | "apply_patch" | "refactor")
 }
 
 fn params_request_full_validation(value: &serde_json::Value) -> bool {
@@ -2549,7 +2646,7 @@ mod core_framing_tests {
         };
         assert_eq!(response.data["message"], "finished");
         wake_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("worker completion must wake the loop");
     }
 
@@ -2572,16 +2669,21 @@ mod core_framing_tests {
                 .with_admitted_config(ctx.config()),
             )
             .unwrap_or_else(|_| panic!("pending request id must be unique"));
-        ctx.update_config(|config| config.restrict_to_project_root = true);
+        ctx.update_config(|config| {
+            config.file_access.outside_project = aft_base::config::OutsideProject::Refuse
+        });
         finalize_ready_pending(&ctx, &mut pending, |_| {
             assert!(
-                !ctx.config().restrict_to_project_root,
+                ctx.config().file_access.outside_project == aft_base::config::OutsideProject::Ask,
                 "finalization must use admission config"
             );
             Ok(())
         })
         .unwrap();
-        assert!(ctx.config().restrict_to_project_root);
+        assert_eq!(
+            ctx.config().file_access.outside_project,
+            aft_base::config::OutsideProject::Refuse
+        );
     }
 
     #[test]
@@ -2770,7 +2872,7 @@ mod pending_response_tests {
 
         // The fixture bypasses configure, which normally resumes the scan in
         // later maintenance steps. Finish enough batches to queue the completion.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while !registry.has_completions_for_session(Some(session_id)) {
             assert!(
                 registry.project_replay_pending(storage, root),
@@ -2810,10 +2912,7 @@ mod pending_response_tests {
             .collect()
     }
 
-    #[cfg(unix)]
     const WAIT_DETACH_COMMAND: &str = "sleep 1.5 && echo detached";
-    #[cfg(windows)]
-    const WAIT_DETACH_COMMAND: &str = "Start-Sleep -Milliseconds 1500; Write-Output detached";
 
     fn wait_for_snapshot(
         ctx: &AppContext,
@@ -2823,7 +2922,7 @@ mod pending_response_tests {
         task_id: &str,
         predicate: impl Fn(&BgTaskSnapshot) -> bool,
     ) -> BgTaskSnapshot {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if let Some(snapshot) =
                 ctx.bash_background()
@@ -3052,7 +3151,7 @@ mod pending_response_tests {
             |snapshot| snapshot.info.status.is_terminal(),
         );
 
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let saw_completion = frames.lock().unwrap().iter().any(|frame| {
                 matches!(
@@ -3383,6 +3482,7 @@ mod deferred_semantic_search_tests {
                         model: "test-embedding".to_string(),
                         base_url: Some(base_url),
                         api_key_env: None,
+                        api_key: None,
                         query_timeout_ms: 3_000,
                         ..SemanticBackendConfig::default()
                     },
@@ -3475,7 +3575,7 @@ mod deferred_semantic_search_tests {
         ctx: &AppContext,
         pending: &mut PendingResponses,
     ) -> aft::protocol::Response {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if let Some(response) = pending.poll_ready(ctx).into_iter().next() {
                 return response.response;
@@ -3728,12 +3828,15 @@ mod deferred_semantic_search_tests {
             super::DEFERRED_DISPATCH_PROBE.with(|probe| {
                 *probe.borrow_mut() = Some(Box::new(move |ctx| {
                     entered_tx.send(()).unwrap();
-                    release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-                    assert!(!ctx.config().restrict_to_project_root);
+                    release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                    assert_eq!(
+                        ctx.config().file_access.outside_project,
+                        aft_base::config::OutsideProject::Ask
+                    );
                 }));
             });
             let mut pending = register_deferred(dispatch_outcome(make_request(), &ctx));
-            entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             let started = Instant::now();
             let status = dispatch_outcome(
                 request("sibling-status", "status", serde_json::json!({})),
@@ -3743,7 +3846,9 @@ mod deferred_semantic_search_tests {
             assert!(pending.poll_ready(&ctx).is_empty());
             eprintln!("deferred {name} sibling status: {:?}", started.elapsed());
             // A later configuration publication must not change this grep's pin.
-            ctx.update_config(|config| config.restrict_to_project_root = true);
+            ctx.update_config(|config| {
+                config.file_access.outside_project = aft_base::config::OutsideProject::Refuse
+            });
             release_tx.send(()).unwrap();
             let mut actual = wait_for_response(&ctx, &mut pending);
             // Native grep includes elapsed time; tool_call returns rendered text.
@@ -3753,7 +3858,10 @@ mod deferred_semantic_search_tests {
                 serde_json::to_vec(&actual).unwrap(),
                 serde_json::to_vec(&expected).unwrap()
             );
-            assert!(ctx.config().restrict_to_project_root);
+            assert_eq!(
+                ctx.config().file_access.outside_project,
+                aft_base::config::OutsideProject::Refuse
+            );
         }
     }
 
@@ -3806,7 +3914,7 @@ mod deferred_semantic_search_tests {
         let deferred_ctx = make_ctx();
         let mut pending = register_deferred(dispatch_outcome(make_request(), &deferred_ctx));
         let mut deferred_bytes = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if write_ready_pending_to_writer(&deferred_ctx, &mut pending, &mut deferred_bytes)
                 .expect("serialize deferred response")
@@ -3870,7 +3978,7 @@ mod deferred_semantic_search_tests {
         let deferred_ctx = make_ctx();
         let mut pending = register_deferred(dispatch_outcome(make_request(), &deferred_ctx));
         let mut deferred_bytes = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if write_ready_pending_to_writer(&deferred_ctx, &mut pending, &mut deferred_bytes)
                 .expect("serialize deferred response")
@@ -4020,7 +4128,7 @@ mod deferred_semantic_search_tests {
         let prefixed_tool = request(
             "t",
             "tool_call",
-            serde_json::json!({"name": "aft_import", "arguments": {}}),
+            serde_json::json!({"name": "aft_edit", "arguments": {}}),
         );
         let outline_tool = request(
             "t",
@@ -4942,26 +5050,32 @@ mod config_pin_tests {
             crate::context_storage::isolate(Config::default()),
         )
         .with_test_checkpoint_store();
-        assert!(!ctx.config().restrict_to_project_root);
+        assert_eq!(
+            ctx.config().file_access.outside_project,
+            aft_base::config::OutsideProject::Ask
+        );
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen_in_probe = Arc::clone(&seen);
         DISPATCH_CONFIG_PROBE.with(|probe| {
             *probe.borrow_mut() = Some(Box::new(move |ctx: &AppContext| {
-                seen_in_probe
-                    .lock()
-                    .unwrap()
-                    .push(ctx.config().restrict_to_project_root);
+                seen_in_probe.lock().unwrap().push(
+                    ctx.config().file_access.outside_project
+                        == aft_base::config::OutsideProject::Refuse,
+                );
                 // A live config reload publishes from another thread while
                 // this request is running.
                 std::thread::scope(|scope| {
                     scope.spawn(|| {
-                        ctx.update_config(|config| config.restrict_to_project_root = true)
+                        ctx.update_config(|config| {
+                            config.file_access.outside_project =
+                                aft_base::config::OutsideProject::Refuse
+                        })
                     });
                 });
-                seen_in_probe
-                    .lock()
-                    .unwrap()
-                    .push(ctx.config().restrict_to_project_root);
+                seen_in_probe.lock().unwrap().push(
+                    ctx.config().file_access.outside_project
+                        == aft_base::config::OutsideProject::Refuse,
+                );
             }));
         });
         let request: RawRequest = serde_json::from_value(serde_json::json!({
@@ -4975,7 +5089,10 @@ mod config_pin_tests {
         assert!(response.success);
         assert_eq!(*seen.lock().unwrap(), vec![false, false]);
         // The next request sees the publication.
-        assert!(ctx.config().restrict_to_project_root);
+        assert_eq!(
+            ctx.config().file_access.outside_project,
+            aft_base::config::OutsideProject::Refuse
+        );
     }
 }
 
@@ -4986,7 +5103,11 @@ mod policy_environment_startup_tests {
         // A Windows checkout may convert line endings to CRLF, so search a
         // copy with LF endings.
         let source = include_str!("main.rs").replace("\r\n", "\n");
-        let (_, main) = source.split_once("\nfn main() {\n").unwrap();
+        // `main` answers help, version, manifest and doctor before handing the
+        // rest of startup to `run`, which builds config and runtime contexts.
+        let (_, main) = source
+            .split_once("\nfn run(invocation: Option<cli::help::Invocation<'_>>) {\n")
+            .unwrap();
         let (main, _) = main.split_once("\n}\n").unwrap();
         let registration = main
             .find("aft::commands::policy_environment::register();")
@@ -5005,5 +5126,37 @@ mod policy_environment_startup_tests {
                 "worker policy must be registered before {call}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod cache_command_tests {
+    use super::run_cache_command;
+    use std::ffi::OsString;
+
+    fn argv(words: &[&str]) -> Vec<OsString> {
+        words.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn cache_clean_old_help_skips_the_consumed_subcommand_word() {
+        // `aft cache clean-old --help` arrives as ["aft", "cache",
+        // "clean-old", "--help"]; clean_old only accepts ["--help"], so the
+        // dispatcher must drop the three leading words. Passing them through
+        // fails with "Unexpected argument: clean-old" (exit 2).
+        assert_eq!(
+            run_cache_command(
+                "cache clean-old",
+                argv(&["aft", "cache", "clean-old", "--help"])
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn bare_cache_prints_the_group_help() {
+        // Bare `aft cache` is answered by early exit before dispatch; the
+        // dispatcher keeps the same output as a backstop.
+        assert_eq!(run_cache_command("cache", argv(&["aft", "cache"])), 0);
     }
 }

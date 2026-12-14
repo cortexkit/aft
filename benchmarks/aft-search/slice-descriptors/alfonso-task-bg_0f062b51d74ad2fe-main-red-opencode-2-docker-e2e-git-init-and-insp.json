@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "OpenCode 2 Docker E2E harness: fixture git init gets a 30 s bound and reports its exit status and stderr. No AFT code changes."
+}

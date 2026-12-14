@@ -22,7 +22,6 @@ function dependencies(
     resolveBinary: async () => "/never-spawned/aft",
     resolveStorageRoot: () => "/never-used/storage",
     buildConfigureParams: (_directory, state) => ({ ...state }),
-    startLspAutoInstall: () => null,
     isOrtAutoDownloadSupported: () => true,
     ...overrides,
   };
@@ -33,7 +32,6 @@ async function bootAndAttach(deps: BridgeBootstrapDependencies): Promise<string[
   const environment = await prepareBridgeEnvironment(
     {
       configRoot: "/project",
-      lspDirectory: "/project",
       config: { indexes: { semantic: true }, disabled_tools: [] } as unknown as AftConfig,
       pluginVersion: "0.0.0-test",
       notify: (message) => notices.push(message),

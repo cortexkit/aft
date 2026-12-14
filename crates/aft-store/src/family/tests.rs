@@ -38,6 +38,77 @@ fn open(dir: &Path) -> Family {
     Family::open(dir, family_id()).unwrap()
 }
 
+fn linked_graph_sample(family: &Family) -> u64 {
+    let usage = measure_disk_usage(
+        family.dir(),
+        family.id(),
+        None,
+        256,
+        std::time::Instant::now() + std::time::Duration::from_secs(30),
+    )
+    .unwrap();
+    assert_eq!(usage.stop, None);
+    usage.bytes
+}
+
+#[test]
+fn disk_usage_counts_a_current_segment_and_its_kept_graph_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let family = open(dir.path());
+    let mut writer = family.try_write().unwrap().unwrap();
+    let id = segment(&mut writer, b"projection on disk").unwrap();
+    let _ = writer
+        .publish(&Publication {
+            add_segments: vec![id],
+            ..Publication::default()
+        })
+        .unwrap();
+    let kept = family.dir().join("kept/checkout");
+    std::fs::create_dir_all(&kept).unwrap();
+    let before = linked_graph_sample(&family);
+
+    std::fs::hard_link(family.layout.segment(id), kept.join("graph.seg")).unwrap();
+    assert_eq!(linked_graph_sample(&family), before);
+}
+
+#[test]
+fn disk_usage_counts_the_kept_graph_when_its_segment_is_retired_and_reclaimed() {
+    let dir = tempfile::tempdir().unwrap();
+    let family = open(dir.path());
+    let mut writer = family.try_write().unwrap().unwrap();
+    let id = segment(&mut writer, b"projection on disk").unwrap();
+    let _ = writer
+        .publish(&Publication {
+            add_segments: vec![id],
+            ..Publication::default()
+        })
+        .unwrap();
+    let lease = family.snapshot().unwrap();
+    let kept = family.dir().join("kept/checkout");
+    std::fs::create_dir_all(&kept).unwrap();
+    let graph = kept.join("graph.seg");
+    let canonical = family.layout.segment(id);
+    let _ = writer
+        .publish(&Publication {
+            remove_segments: vec![id],
+            ..Publication::default()
+        })
+        .unwrap();
+    writer.reclaim().unwrap();
+    assert!(canonical.exists());
+
+    let before_link = linked_graph_sample(&family);
+    std::fs::hard_link(&canonical, &graph).unwrap();
+    assert_eq!(linked_graph_sample(&family), before_link);
+    drop(lease);
+    writer.reclaim().unwrap();
+    assert!(!canonical.exists());
+    let with_graph = linked_graph_sample(&family);
+    let graph_len = std::fs::metadata(&graph).unwrap().len();
+    std::fs::remove_file(graph).unwrap();
+    assert_eq!(with_graph, linked_graph_sample(&family) + graph_len);
+}
+
 /// Writes one segment holding `bytes` and returns its id, staged.
 fn segment(session: &mut WriteSession<'_>, bytes: &[u8]) -> Result<SegmentId, FamilyError> {
     let mut pending = session.create_segment()?;
@@ -56,6 +127,19 @@ fn segment(session: &mut WriteSession<'_>, bytes: &[u8]) -> Result<SegmentId, Fa
 
 /// Publishes one generation that replaces every segment with a new one
 /// holding `bytes`, and sets `checkout`'s state to `state`.
+/// Disk usage reuses a measurement while directory times are unchanged. Windows
+/// records file times at the system timer's resolution (about 16 ms), so a file
+/// written in the same tick as the measurement leaves the directory's time as it
+/// was. Let the clock move past the directory's time first, as it has by the
+/// time a real later change happens.
+fn wait_past_directory_time(dir: &Path) {
+    let stamp = std::fs::metadata(dir).unwrap().modified().unwrap();
+    let past = stamp + std::time::Duration::from_millis(20);
+    while std::time::SystemTime::now() <= past {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 fn publish(family: &Family, bytes: &[u8], state: &[u8]) -> Generation {
     let mut session = family.try_write().unwrap().unwrap();
     let id = segment(&mut session, bytes).unwrap();
@@ -76,6 +160,31 @@ fn publish(family: &Family, bytes: &[u8], state: &[u8]) -> Generation {
         .unwrap();
     assert_eq!(outcome.sync, PublishSync::Synced);
     outcome.generation
+}
+
+#[test]
+fn a_copied_segment_can_serve_after_its_source_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let family = open(dir.path());
+    publish(&family, b"copy me", b"state");
+    let mut session = family.try_write().unwrap().unwrap();
+    let original = session.base().segments()[0].id;
+    let source = dir.path().join("kept.seg");
+    std::fs::copy(family.layout.segment(original), &source).unwrap();
+    let copy = session.copy_segment(&source).unwrap();
+    assert_ne!(original, copy);
+    let outcome = session
+        .publish(&Publication {
+            add_segments: vec![copy],
+            remove_segments: vec![original],
+            ..Publication::default()
+        })
+        .unwrap();
+    assert_eq!(outcome.sync, PublishSync::Synced);
+    std::fs::remove_file(source).unwrap();
+    session.reclaim().unwrap();
+    assert!(!family.layout.segment(original).exists());
+    assert_eq!(read_section(&family.snapshot().unwrap()), b"copy me");
 }
 
 #[test]
@@ -148,6 +257,16 @@ fn disk_usage_counts_published_segments_at_their_actual_file_lengths() {
         "must not create a lease"
     );
     assert!(measure_disk_usage(dir.path(), family.id(), Some(usage), 256, deadline).is_none());
+    let kept = dir.path().join("kept");
+    std::fs::create_dir(&kept).unwrap();
+    let empty = measure_disk_usage(dir.path(), family.id(), Some(usage), 256, deadline).unwrap();
+    wait_past_directory_time(&kept);
+    let kept_graph = kept.join("graph.seg");
+    std::fs::write(&kept_graph, b"earlier graph bytes").unwrap();
+    let with_kept =
+        measure_disk_usage(dir.path(), family.id(), Some(empty), 256, deadline).unwrap();
+    assert_eq!(with_kept.bytes, expected + 19);
+    std::fs::remove_file(kept_graph).unwrap();
     publish(&family, b"another published segment", b"a state");
     let next = measure_disk_usage(dir.path(), family.id(), Some(usage), 256, deadline).unwrap();
     assert_eq!(next.stop, None);

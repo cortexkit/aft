@@ -2,6 +2,80 @@
 use super::*;
 use crate::subc_config::BindConfigCache;
 
+pub(super) struct ToolIdentity {
+    _secrets: secret_consent::SecretIdentityGuard,
+    _usage: aft_base::spend_usage::OwnerGuard,
+}
+
+impl ToolIdentity {
+    pub(super) fn enter(identity: &RouteIdentity) -> Self {
+        Self {
+            _secrets: secret_consent::SecretIdentityGuard::install(identity.clone()),
+            _usage: aft_base::spend_usage::enter_owner(aft_base::spend_usage::Owner::from_stamp(
+                identity.scope.as_ref(),
+            )),
+        }
+    }
+}
+
+/// A new actor starts from the storage root covered by the daemon's lease.
+/// An empty storage path could fall back to the default data home and split
+/// the module's data when it was started with an explicit storage path.
+pub(super) fn register_actor_for_bind(
+    shared_app: &Arc<App>,
+    executor: &Arc<Executor>,
+    push_senders: &PushSenders,
+    bind_root_id: &ProjectRootId,
+    route_channel: u16,
+    root_was_live: bool,
+    storage_dir: &Path,
+) -> bool {
+    if executor.actor_registered(bind_root_id) {
+        log::debug!(
+            "subc attach: reusing actor for route {} root {}",
+            route_channel,
+            bind_root_id.as_path().display()
+        );
+        return false;
+    }
+
+    if root_was_live {
+        log::warn!(
+            "subc attach: recreating missing actor for live root {} on route {}",
+            bind_root_id.as_path().display(),
+            route_channel
+        );
+    }
+
+    let actor_ctx = Arc::new(AppContext::from_app(
+        Arc::clone(shared_app),
+        Config {
+            storage_dir: Some(storage_dir.to_path_buf()),
+            ..Config::default()
+        },
+    ));
+    install_bash_compressor(&actor_ctx);
+    actor_ctx.set_progress_sender(Some(push::progress_sender_for_root(
+        push_senders.clone(),
+        bind_root_id.clone(),
+    )));
+    let inserted = executor.register_actor(bind_root_id.clone(), actor_ctx);
+    if inserted {
+        log::debug!(
+            "subc attach: registered actor for route {} root {}",
+            route_channel,
+            bind_root_id.as_path().display()
+        );
+    } else {
+        log::debug!(
+            "subc attach: actor appeared while binding route {} root {}; reusing it",
+            route_channel,
+            bind_root_id.as_path().display()
+        );
+    }
+    inserted
+}
+
 pub(super) struct RouteBindCompletion {
     pub(super) expected_snapshot_id: Option<u64>,
     pub(super) applied_snapshot_id: Option<u64>,
@@ -18,9 +92,10 @@ pub(super) struct RouteBindCompletion {
 }
 
 #[derive(Debug)]
-pub struct RouteIdentity(
-    pub Arc<RouteIdentityData>,
+pub(super) struct RouteIdentity(
+    pub(super) Arc<RouteIdentityData>,
     Option<aft_engine::context::MeaningOpenerGuard>,
+    Option<aft_base::spend_usage::ProjectStamp>,
 );
 
 impl RouteIdentityData {
@@ -49,7 +124,7 @@ impl RouteIdentityData {
 }
 
 impl RouteIdentity {
-    pub fn task_identity(&self) -> crate::bash_background::TaskIdentity {
+    pub(super) fn task_identity(&self) -> crate::bash_background::TaskIdentity {
         self.0.task_identity()
     }
 
@@ -57,12 +132,13 @@ impl RouteIdentity {
         self.into()
     }
 
-    pub fn new(data: Arc<RouteIdentityData>) -> Self {
-        Self(data, None)
+    pub(super) fn new(data: Arc<RouteIdentityData>) -> Self {
+        Self(data, None, None)
     }
 
     fn into_snapshot(self) -> Self {
         drop(self.1);
+        drop(self.2);
         Self::new(self.0)
     }
 }
@@ -91,6 +167,13 @@ impl std::ops::Deref for RootChannels {
 }
 
 impl RootChannels {
+    pub(super) fn approved_project_settings(
+        &self,
+        root: &ProjectRootId,
+    ) -> Option<&crate::subc_config::ApprovedUser> {
+        self.projects.get(root).map(|project| &project.settings)
+    }
+
     pub(super) fn select_project(
         &self,
         root: &ProjectRootId,
@@ -213,7 +296,7 @@ fn release_semantic_opener_if_unrouted(
     }
 }
 
-pub fn clear_installed_routes(routes: &mut HashMap<RouteChannel, RouteIdentity>) {
+pub(super) fn clear_installed_routes(routes: &mut HashMap<RouteChannel, RouteIdentity>) {
     for (_, route) in routes.drain() {
         status_unbound(&route);
         runner_notices::route_unbound(&route);
@@ -243,7 +326,17 @@ pub(super) fn configure_for_bind(
     )
 }
 
-pub fn remove_route_channel(
+/// Start independent work only after the bind reply is out. Configure follow-up
+/// work is admitted a few roots at a time, so waiting for it can delay these
+/// services for minutes after a restart.
+pub(super) fn start_post_ack_configure_services(executor: &Executor, root_id: &ProjectRootId) {
+    if let Some(ctx) = executor.actor_context(root_id) {
+        crate::config_live::start_post_ack_config_watches(&ctx);
+        crate::database_open::dispatch(&ctx);
+    }
+}
+
+pub(super) fn remove_route_channel(
     routes: &mut HashMap<RouteChannel, RouteIdentity>,
     root_channels: &mut HashMap<ProjectRootId, HashSet<RouteChannel>>,
     channel: RouteChannel,
@@ -265,6 +358,13 @@ pub(super) fn insert_route_channel_with_actor(
     mut identity: RouteIdentity,
     ctx: Option<&AppContext>,
 ) {
+    identity.2 = identity.scope.as_ref().and_then(|stamp| {
+        stamp
+            .project_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(|id| aft_base::spend_usage::track_project(identity.root.as_path(), id))
+    });
     if opens_meaning_root(&identity) {
         crate::semantic_admission::note_opened(&identity.session, identity.root.as_path());
         identity.1 = ctx.map(AppContext::track_meaning_opener);
@@ -286,8 +386,8 @@ pub(super) fn insert_route_channel_with_actor(
     root_channels.entry(root).or_default().insert(channel);
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
-pub fn insert_route_channel(
+#[cfg(test)]
+pub(super) fn insert_route_channel(
     routes: &mut HashMap<RouteChannel, RouteIdentity>,
     root_channels: &mut HashMap<ProjectRootId, HashSet<RouteChannel>>,
     channel: RouteChannel,
@@ -348,6 +448,46 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn spend_usage_owner_comes_from_the_stamp_and_is_scoped_to_the_tool() {
+        use aft_base::spend_usage::{self, Owner};
+
+        let (_dir, root) = test_root("spend-usage-owner");
+        let mut route = meaning_route(&root, "opencode", Some("head"));
+        let scope = Arc::get_mut(&mut route.0).unwrap().scope.as_mut().unwrap();
+        scope.project_id = Some("project-stamp".into());
+        scope.attributes.agent_id = Some("agent-stamp".into());
+        let mut routes = HashMap::new();
+        let mut roots = HashMap::new();
+        let key = route_key(61, 1);
+        insert_route_channel(&mut routes, &mut roots, key, route);
+        let snapshot = routes[&key].clone();
+        {
+            let _identity = ToolIdentity::enter(&snapshot);
+            assert_eq!(
+                spend_usage::current_owner(),
+                Owner {
+                    agent_id: Some("agent-stamp".into()),
+                    project_id: Some("project-stamp".into()),
+                }
+            );
+        }
+        assert_eq!(spend_usage::current_owner(), Owner::default());
+        assert_eq!(
+            spend_usage::background_owner(Some(root.as_path())),
+            Owner {
+                agent_id: None,
+                project_id: Some("project-stamp".into()),
+            }
+        );
+        clear_installed_routes(&mut routes);
+        assert_eq!(
+            spend_usage::background_owner(Some(root.as_path())),
+            Owner::default()
+        );
+        assert!(snapshot.scope.is_some());
     }
 
     #[test]
@@ -586,6 +726,72 @@ mod tests {
         assert!(roots.release_if_unbound(&root, &HashMap::new(), None));
         bind(&mut roots);
         assert_eq!(roots.config.file_parses(), 2);
+    }
+
+    #[test]
+    fn status_kv_tracks_installed_routes_and_channel_replacement() {
+        let (_dir, root) = test_root("status-kv-routes");
+        let session = "status-kv:installed/runner";
+        let other = "status-kv:replacement/runner";
+        let mut routes = HashMap::new();
+        let mut roots = HashMap::new();
+        let first = route_key(51, 1);
+        let second = route_key(52, 1);
+        insert_route_channel(
+            &mut routes,
+            &mut roots,
+            first,
+            route_identity(&root, session),
+        );
+        insert_route_channel(
+            &mut routes,
+            &mut roots,
+            second,
+            route_identity(&root, session),
+        );
+        use aft_base::runner_status_state::publish;
+        publish(session, "[AFT E0 W0 | T1]");
+        assert_eq!(
+            aft_engine::test_bridge::display_data::late_result_bus::status::test_value(session)
+                .unwrap()["segment"],
+            "[AFT E0 W0 | T1]"
+        );
+        remove_route_channel(&mut routes, &mut roots, first);
+        assert!(
+            aft_engine::test_bridge::display_data::late_result_bus::status::test_value(session)
+                .is_some()
+        );
+        insert_route_channel(
+            &mut routes,
+            &mut roots,
+            second,
+            route_identity(&root, other),
+        );
+        assert!(
+            aft_engine::test_bridge::display_data::late_result_bus::status::test_value(session)
+                .is_none(),
+            "replacement ends the last old-session route"
+        );
+        assert!(
+            aft_engine::test_bridge::display_data::late_result_bus::status::test_value(other)
+                .is_none(),
+            "a bound route alone does not publish a segment"
+        );
+        publish(session, "late completion");
+        assert!(
+            aft_engine::test_bridge::display_data::late_result_bus::status::test_value(session)
+                .is_none()
+        );
+        publish(other, "[AFT E1 W0 | T2]");
+        assert!(
+            aft_engine::test_bridge::display_data::late_result_bus::status::test_value(other)
+                .is_some()
+        );
+        remove_route_channel(&mut routes, &mut roots, second);
+        assert!(
+            aft_engine::test_bridge::display_data::late_result_bus::status::test_value(other)
+                .is_none()
+        );
     }
 }
 

@@ -1,1 +1,0 @@
-- `aft` and `npx @cortexkit/aft` now reject unknown options and subcommands before doing any work; scripts that pass stray options will fail.

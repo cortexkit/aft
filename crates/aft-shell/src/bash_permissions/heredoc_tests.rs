@@ -7,7 +7,7 @@ use std::path::Path;
 use crate::bash_permissions::scan::scan_with_project_root;
 #[cfg(unix)]
 use crate::bash_permissions::scan::top_level_directory_targets;
-use crate::bash_permissions::PermissionAsk;
+use crate::bash_permissions::{PermissionAsk, PermissionKind};
 
 fn asks(command: &str) -> Vec<PermissionAsk> {
     let project = tempfile::tempdir().unwrap();
@@ -29,6 +29,201 @@ fn fails_closed(command: &str) -> bool {
 /// `command` reaches the host as its own bash ask, so rules for it apply.
 fn reaches(command: &str, expected: &str) -> bool {
     patterns(command).iter().any(|pattern| pattern == expected)
+}
+
+#[test]
+fn ssh_quoted_argument_with_heredoc_keeps_its_remote_commands() {
+    for (opener, remote) in [
+        ("ssh h 'echo hi'", "echo hi"),
+        (
+            r#"ssh h 'sh -c '\''exec echo -p"$PW" hi'\'''"#,
+            r#"echo -p"$PW" hi"#,
+        ),
+        (
+            r"ssh h 'docker exec -i db sh -c '\''exec echo hi'\'''",
+            "echo hi",
+        ),
+    ] {
+        let with_body = format!("{opener} <<'SQL'\nSELECT 1;\nSELECT 2;\nSQL");
+        let delegated = |command: &str| {
+            let asks = asks(command);
+            assert!(
+                asks.iter()
+                    .all(|ask| !ask.unreadable && ask.kind == PermissionKind::Bash),
+                "{command:?}: {asks:?}"
+            );
+            assert!(asks.iter().any(|ask| ask
+                .patterns
+                .iter()
+                .any(|p| p == command.trim_end_matches('\n'))));
+            asks.into_iter()
+                .filter(|ask| ask.always != ["ssh *"])
+                .flat_map(|ask| ask.patterns)
+                .collect::<Vec<_>>()
+        };
+        let expected = delegated(opener);
+        assert!(
+            expected.iter().any(|p| p == remote),
+            "{opener:?}: {expected:?}"
+        );
+        assert_eq!(
+            delegated(&format!("{with_body}\n")),
+            expected,
+            "{with_body:?}"
+        );
+    }
+}
+
+#[test]
+fn a_quoted_join_before_a_heredoc_does_not_hide_local_commands() {
+    let deny = glob::Pattern::new("rm *").unwrap();
+    for command in [
+        "echo 'a'\\''b' ; rm -rf x <<EOF\nbody\nEOF\n",
+        "cat 'x'\\''y' <<EOF\nrm -rf body_data\nEOF\nrm -rf x\n",
+    ] {
+        let asks = asks(command);
+        assert!(asks.iter().all(|ask| !ask.unreadable), "{asks:?}");
+        let denied: Vec<_> = asks
+            .iter()
+            .filter(|ask| ask.kind == PermissionKind::Bash)
+            .flat_map(|ask| &ask.patterns)
+            .filter(|pattern| deny.matches(pattern))
+            .collect();
+        assert!(!denied.is_empty(), "{command:?}: {asks:?}");
+        assert!(
+            denied.iter().all(|pattern| pattern.as_str() == "rm -rf x" || pattern.starts_with("rm -rf x <<")),
+            "{command:?}: {asks:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+fn assert_external_target(asks: &[PermissionAsk], expected: &str) {
+    // Absolute targets are reported as written and `cd` targets resolved, so
+    // compare both sides resolved: on macOS `/etc` is a link to `/private/etc`.
+    let resolve = |path: &Path| crate::system_temp::resolve_with_existing_ancestors(path);
+    let expected = resolve(Path::new(expected));
+    assert!(
+        asks.iter()
+            .any(|ask| ask.kind == PermissionKind::ExternalDirectory
+                && ask
+                    .targets
+                    .iter()
+                    .any(|target| resolve(&target.path) == expected)),
+        "missing target {expected:?}: {asks:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn heredoc_output_redirect_on_the_opener_line_has_an_external_target() {
+    assert_external_target(&asks("cat <<EOF >/etc/zz4\nbody\nEOF\n"), "/etc/zz4");
+}
+
+#[cfg(unix)]
+#[test]
+fn heredoc_stderr_redirect_before_and_has_an_external_target() {
+    let asks = asks("cat <<EOF 2>/etc/zz5 && true\nbody\nEOF\n");
+    assert_external_target(&asks, "/etc/zz5");
+    assert!(asks
+        .iter()
+        .any(|ask| ask.kind == PermissionKind::Bash && ask.patterns == ["true"]));
+}
+
+#[test]
+fn a_pipeline_after_the_heredoc_opener_has_its_own_command() {
+    let asks = asks("cat <<EOF | grep body\nbody\nEOF\n");
+    let bash: Vec<_> = asks
+        .iter()
+        .filter(|ask| ask.kind == PermissionKind::Bash)
+        .collect();
+    assert_eq!(bash.len(), 2, "{asks:?}");
+    assert_eq!(bash[0].always, ["cat *"]);
+    assert_eq!(bash[1].patterns, ["grep body"]);
+    assert_eq!(bash[1].always, ["grep *"]);
+    assert!(!bash.iter().any(|ask| ask.unreadable));
+}
+
+#[cfg(unix)]
+#[test]
+fn heredoc_arguments_include_the_external_operand() {
+    let asks = asks("rm <<EOF -rf /etc\nbody\nEOF\n");
+    assert_external_target(&asks, "/etc");
+    let bash = asks
+        .iter()
+        .find(|ask| ask.kind == PermissionKind::Bash)
+        .unwrap();
+    assert_eq!(bash.patterns, ["rm -rf /etc"]);
+    assert_eq!(bash.always, ["rm *"]);
+}
+
+#[test]
+fn heredoc_arguments_match_the_deny_glob_for_an_in_project_operand() {
+    let asks = asks("rm <<EOF -rf src\nbody\nEOF\n");
+    let deny = glob::Pattern::new("rm -rf *").unwrap();
+    assert!(
+        asks.iter().any(|ask| ask.kind == PermissionKind::Bash
+            && !ask.unreadable
+            && ask.patterns.iter().any(|pattern| deny.matches(pattern))),
+        "{asks:?}"
+    );
+    assert!(!asks
+        .iter()
+        .any(|ask| ask.kind == PermissionKind::ExternalDirectory));
+}
+
+#[test]
+fn heredoc_arguments_preserve_order_in_bash_and_saved_allow_patterns() {
+    let asks = asks("git stash <<EOF show\nbody\nEOF\n");
+    let bash = asks
+        .iter()
+        .find(|ask| ask.kind == PermissionKind::Bash)
+        .unwrap();
+    assert_eq!(bash.patterns, ["git stash show"]);
+    assert_eq!(bash.always, ["git stash show *"]);
+}
+
+#[test]
+fn heredoc_arguments_with_a_leading_assignment_are_unreadable() {
+    // The assignment changes which program runs, so a rebuilt `cat input`
+    // pattern must not let a `cat *` allow rule approve it.
+    for command in [
+        "PATH=/tmp/bin cat <<EOF input\nbody\nEOF\n",
+        "LD_PRELOAD=x.so rm <<EOF -rf src\nbody\nEOF\n",
+    ] {
+        let asks = asks(command);
+        assert_eq!(asks.len(), 1, "{command:?}: {asks:?}");
+        assert_eq!(asks[0].kind, PermissionKind::Bash);
+        assert!(asks[0].unreadable, "{command:?}: {asks:?}");
+    }
+}
+
+#[test]
+fn ambiguous_arguments_on_the_heredoc_opener_line_are_unreadable() {
+    let asks = asks("printf <<EOF >out word\nbody\nEOF\n");
+    assert_eq!(asks.len(), 1, "{asks:?}");
+    assert_eq!(asks[0].kind, PermissionKind::Bash);
+    assert!(asks[0].unreadable, "{asks:?}");
+    assert!(asks[0].always.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn number_as_a_file_redirect_resolves_against_the_current_directory() {
+    assert_external_target(&asks("cd /etc && echo hi >2"), "/etc/2");
+}
+
+#[cfg(unix)]
+#[test]
+fn number_as_a_descriptor_is_not_a_file_redirect() {
+    for command in ["cd /etc && echo hi >&2", "cd /etc && cat <&2"] {
+        let asks = asks(command);
+        assert_eq!(asks.len(), 2, "{asks:?}");
+        assert_external_target(&asks, "/etc");
+        assert_eq!(asks[0].targets.len(), 1, "{asks:?}");
+        assert_eq!(asks[1].kind, PermissionKind::Bash);
+        assert!(!asks[1].unreadable, "{asks:?}");
+    }
 }
 
 #[test]
@@ -294,8 +489,6 @@ fn command_substitution_in_an_unquoted_body_reaches_its_rules() {
     for command in [
         "cat <<EOF\n$(git stash show)\nEOF\n",
         "cat <<EOF\nx: $(git stash show)\nEOF\n",
-        "cat <<EOF\n${x:-$(git stash show)}\nEOF\n",
-        "cat <<EOF\n$(( $(git stash show) ))\nEOF\n",
         "cat <<EOF\n$(\ngit stash show\n)\nEOF\n",
         "cat <<EOF\n\"$(git stash show)\"\nEOF\n",
     ] {
@@ -305,6 +498,13 @@ fn command_substitution_in_an_unquoted_body_reaches_its_rules() {
             patterns(command)
         );
     }
+}
+
+#[test]
+fn unknown_arithmetic_in_an_unquoted_body_asks() {
+    let command = "cat <<EOF\n$(( $(git stash show) ))\nEOF\n";
+    assert!(super::parse_checked(command).is_some());
+    assert!(asks(command).iter().any(|ask| ask.unreadable));
 }
 
 #[test]
@@ -543,11 +743,16 @@ fn unquoted_python_heredoc_with_plain_variable_can_be_masked() {
 }
 
 #[test]
-fn quoted_heredoc_then_fd_redirect_and_pipe_fails_closed() {
-    // The grammar can locate the body but cannot parse the combination of
-    // the following descriptor redirect and pipe on the opening line.
-    let unreadable = asks("cat <<'EOF' 2>&1 | grep text\nbody\nEOF\n");
-    assert!(matches!(unreadable.as_slice(), [ask] if ask.unreadable && ask.patterns == ["*"]));
+fn quoted_heredoc_then_fd_redirect_and_pipe_reads_both_commands() {
+    // The grammar cannot parse a pipe after the descriptor redirect on the
+    // opening line; the scanner reads it like `cat 2>&1 <<'EOF' | grep text`
+    // (see `heredoc_opener_tests`).
+    let combined = "cat <<'EOF' 2>&1 | grep text\nbody\nEOF\n";
+    assert!(!asks(combined).iter().any(|ask| ask.unreadable));
+    assert_eq!(
+        patterns(combined),
+        ["cat <<'EOF' 2>&1 | grep text\nbody\nEOF", "grep text"]
+    );
     for suffix in [" 2>&1", " | grep text"] {
         let control = asks(&format!("cat <<'EOF'{suffix}\nbody\nEOF\n"));
         assert!(
@@ -564,7 +769,7 @@ fn unquoted_body_with_plain_parameter_forms_can_be_masked() {
         "$a[0] ${a}[0]",
         "$0 $1 $2 $3 $4 $5 $6 $7 $8 $9 $10 ${0} ${12}",
         "$# $? $$ $! $@ $* $-",
-        "${#} ${?} ${$} ${!} ${@} ${*} ${-}",
+        "${#} ${?} ${!} ${@} ${*} ${-}",
     ] {
         let heredoc = format!("cat <<E\nEffect {body}\nE");
         let command = format!("{heredoc}\ngit stash show");
@@ -723,14 +928,11 @@ fn expansion_hiding_a_substitution_fails_closed() {
 }
 
 #[test]
-fn expansions_without_hidden_substitutions_are_unaffected() {
+fn simple_expansions_keep_their_programs_readable() {
     for command in [
         "echo ${x:-default}; git stash show",
         "echo \"${x}\"; git stash show",
         "cat <<E\n${HOME}\nE\ngit stash show",
-        "echo ${x:-$(git stash show)}",
-        "echo \"${x:-$(git stash show)}\"",
-        "cat <<EOF\n${x:-$(git stash show)}\nEOF\n",
     ] {
         assert!(
             reaches(command, "git stash show"),
@@ -738,6 +940,24 @@ fn expansions_without_hidden_substitutions_are_unaffected() {
             patterns(command)
         );
     }
+}
+
+#[test]
+fn nested_dollars_in_braced_expansions_are_unreadable() {
+    // The boundary check refuses an inner dollar sign even when the grammar
+    // parsed the substitution after it.
+    for command in [
+        "echo ${x:-$(printf fallback)}",
+        "echo \"${x:-$(printf fallback)}\"",
+        "cat <<EOF\n${x:-$(printf fallback)}\nEOF\n",
+    ] {
+        assert!(
+            fails_closed(command),
+            "{command:?}: {:?}",
+            patterns(command)
+        );
+    }
+    assert_unreadable_body("${$}");
 }
 
 /// `levels` nested subshells around `inner`. With a one-word command name in
@@ -840,8 +1060,6 @@ fn depth_far_past_cap_never_overflows_the_stack() {
     });
 }
 
-/// Ordinary arithmetic in subscripts, offsets and replacements: bash runs no
-/// command for a `$((` that closes as `))`, so no substitution node is needed.
 const ARITHMETIC_IN_EXPANSIONS: [&str; 6] = [
     "echo \"${arr[$((i+1))]}\"; git stash show",
     "echo \"${@:$((OPTIND))}\"; git stash show",
@@ -852,13 +1070,10 @@ const ARITHMETIC_IN_EXPANSIONS: [&str; 6] = [
 ];
 
 #[test]
-fn arithmetic_inside_an_expansion_needs_no_substitution_node() {
+fn arithmetic_inside_a_braced_expansion_cannot_pass_the_boundary_check() {
     for command in ARITHMETIC_IN_EXPANSIONS {
-        assert!(
-            reaches(command, "git stash show"),
-            "{command:?}: {:?}",
-            patterns(command)
-        );
+        assert!(super::parse_checked(command).is_none(), "{command:?}");
+        assert!(fails_closed(command), "{command:?}");
     }
 }
 
@@ -891,14 +1106,14 @@ fn substitution_nested_in_expansion_arithmetic_is_never_hidden() {
 }
 
 #[test]
-fn escaped_backtick_inside_an_expansion_is_a_literal_character() {
+fn escaped_backticks_inside_an_expansion_fail_the_plain_boundary_check() {
     for command in [
         "echo \"${x//\\`/}\"; git stash show",
         "echo ${x//\\`/}; git stash show",
         "echo \"${x//\\\\\\`/}\"; git stash show",
     ] {
         assert!(
-            reaches(command, "git stash show"),
+            fails_closed(command),
             "{command:?}: {:?}",
             patterns(command)
         );

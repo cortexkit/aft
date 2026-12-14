@@ -93,13 +93,13 @@ fn core_tool_membership_has_one_routing_source() {
 fn standing_selects_one_actor_before_cloning_its_configuration() {
     let source = include_str!("standing.rs");
     let body = source
-        .split("pub(super) fn observe_config_snapshot(&self)")
+        .split("fn observe_config_snapshot(&self)")
         .nth(1)
         .unwrap()
         .split("pub(super) fn begin_session_bind")
         .next()
         .unwrap();
-    assert!(body.find(".min_by(").unwrap() < body.find("ctx.config().as_ref().clone()").unwrap());
+    assert!(body.find(".min_by(").unwrap() < body.find(".as_ref().clone()").unwrap());
     assert!(!body.contains(".collect::<Vec<_>>()"));
 }
 

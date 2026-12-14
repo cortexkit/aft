@@ -1,10 +1,11 @@
 use std::path::{Path, PathBuf};
 
+use super::checkout_controls::shell_denies;
 use super::{
-    absolute_env_path, checkout_control_denies, git_worktree_paths, linked_git_file_grants,
-    linked_git_grants, profile_candidate_exists, profile_candidate_is_dir,
-    protect_worker_credential_services, resolve_git_policy, resolve_missing_repository_hooks,
-    worker_jail_active, GitPolicy, SandboxHost,
+    absolute_env_path, git_worktree_paths, linked_git_file_grants, linked_git_grants,
+    profile_candidate_exists, profile_candidate_is_dir, protect_worker_credential_services,
+    resolve_git_policy, resolve_missing_repository_hooks, worker_jail_active, GitPolicy,
+    SandboxHost,
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use super::{
@@ -14,6 +15,7 @@ use super::{
 #[cfg(target_os = "linux")]
 use crate::sandbox_profile::LinuxMountPolicy;
 use crate::{
+    bash_background::profile_steps::{enter_profile_step, ProfileStep},
     config::SandboxMode,
     sandbox_profile::{resolved_env_deny_paths, SandboxProfile},
 };
@@ -33,7 +35,18 @@ pub(super) fn configured_shell_read_denies(
     Ok(denies)
 }
 
-pub(super) fn standard_home_write_denies(home: &Path) -> [PathBuf; 7] {
+const HOME_SESSION_STARTUP_CONTROLS: [&str; 8] = [
+    ".zshenv",
+    ".zlogin",
+    ".bash_profile",
+    ".bash_login",
+    ".ssh/rc",
+    ".config/fish",
+    ".config/systemd/user",
+    ".config/autostart",
+];
+
+fn standard_home_write_denies(home: &Path) -> impl Iterator<Item = PathBuf> + '_ {
     [
         ".zshrc",
         ".zprofile",
@@ -43,7 +56,21 @@ pub(super) fn standard_home_write_denies(home: &Path) -> [PathBuf; 7] {
         ".config/git",
         "Library/LaunchAgents",
     ]
+    .into_iter()
+    .chain(HOME_SESSION_STARTUP_CONTROLS)
     .map(|path| home.join(path))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn deny_macos_strict_writes(
+    profile: &mut SandboxProfile,
+    home: &Path,
+    configured_read_denies: Vec<PathBuf>,
+) {
+    profile.write_deny.extend(configured_read_denies);
+    profile
+        .write_deny
+        .extend(HOME_SESSION_STARTUP_CONTROLS.map(|path| home.join(path)));
 }
 
 #[cfg(target_os = "linux")]
@@ -87,13 +114,17 @@ pub(super) fn strict(
     project_roots: &[PathBuf],
     control_roots: &[PathBuf],
 ) -> Result<(), String> {
-    let mut read_only = standard_home_write_denies(home).to_vec();
+    let mut read_only: Vec<_> = standard_home_write_denies(home).collect();
     let roots = project_roots
         .iter()
         .chain(control_roots)
         .collect::<std::collections::BTreeSet<_>>();
     for root in roots {
-        read_only.extend(checkout_control_denies(root, &resolve_git_policy(root)?)?);
+        read_only.extend(shell_denies(
+            root,
+            &resolve_git_policy(root)?,
+            worker_jail_active(),
+        )?);
     }
     profile.linux_mounts = Some(LinuxMountPolicy {
         read_masks: profile.read_deny.clone(),
@@ -115,6 +146,7 @@ pub(super) fn build_relaxed_profile(
     task_io: &Path,
     temp: &Path,
 ) -> Result<SandboxProfile, String> {
+    enter_profile_step(ProfileStep::AccessPolicy);
     let mut policy = ctx
         .access_policy("")
         .map_err(|error| error.data.to_string())?;
@@ -163,6 +195,7 @@ pub(super) fn build_relaxed_profile(
         .extend([temp.to_path_buf(), task_io.to_path_buf()]);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if worker_jail_active() {
+        enter_profile_step(ProfileStep::WorkerPool);
         grant_worker_pool_reads(home, roots, &mut stores, &mut write_deny);
     }
     // Select grants against the complete credential and store floors before
@@ -181,6 +214,7 @@ pub(super) fn build_relaxed_profile(
         slot_files.extend(slots.files);
         policy.private_stores = stores.clone();
     }
+    enter_profile_step(ProfileStep::CheckoutControls);
     let write_grants = policy.shell_grants(crate::access_policy::AccessOperation::Write);
     let mut control_roots = roots.to_vec();
     control_roots.extend(write_grants.iter().cloned());
@@ -194,6 +228,7 @@ pub(super) fn build_relaxed_profile(
     writable.extend(linked_git_grants(git_policies));
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if worker_jail_active() {
+        enter_profile_step(ProfileStep::WorkerPool);
         let targets = worker_target_roots(home, roots, &policy, &worker_cargo_configs(home, roots));
         stores.read_allow.extend(targets.iter().cloned());
         writable.extend(targets);
@@ -203,9 +238,10 @@ pub(super) fn build_relaxed_profile(
     let files = files.into_iter().chain(slot_files).collect::<Vec<_>>();
     stores.write_allow.extend(writable.iter().cloned());
     stores.write_allow.extend(files.iter().cloned());
+    enter_profile_step(ProfileStep::CheckoutControls);
     let mut checkout_denies = vec![home.join("Work")];
     for (root, git) in control_roots.iter().zip(&control_git_policies) {
-        write_deny.extend(checkout_control_denies(root, git)?);
+        write_deny.extend(shell_denies(root, git, worker_jail_active())?);
         stores.read_allow.extend(git.read_roots.iter().cloned());
         stores.read_allow.extend(git.hooks.iter().cloned());
         stores
@@ -227,6 +263,7 @@ pub(super) fn build_relaxed_profile(
             }
         }
     }
+    enter_profile_step(ProfileStep::Body);
     let storage = ctx.storage_dir();
     for path in [
         crate::pinned_executable::shims_dir(&storage),
@@ -257,6 +294,7 @@ pub(super) fn build_relaxed_profile(
     stores
         .read_allow
         .extend(policy.shell_grants(crate::access_policy::AccessOperation::Read));
+    enter_profile_step(ProfileStep::Credentials);
     let jailed = worker_jail_active();
     #[cfg(not(target_os = "linux"))]
     let mut read_deny = read_deny;
@@ -306,6 +344,9 @@ pub(super) fn build_relaxed_profile(
         linux_mounts: None,
         worker_gh_fence,
     };
+    if jailed {
+        super::checkout_controls::protect_project_link_targets(&mut profile, &control_roots)?;
+    }
     protect_worker_credential_services(&mut profile, home)?;
     Ok(profile)
 }

@@ -361,6 +361,7 @@ thread_local! {
     static LAST_METHOD: std::cell::Cell<Option<Method>> = const { std::cell::Cell::new(None) };
     static LAST_REASON: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     static FALLBACK_COUNTS: std::cell::RefCell<std::collections::BTreeMap<String, usize>> = const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    static BEFORE_MOVE_FILE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
 fn record(method: Method, reason: &str) {
@@ -617,6 +618,12 @@ fn move_file(destination: &Path, replacement: &Path, reason: &str) -> io::Result
     // not move the destination away first. Do not enable cross-volume copy/delete.
     // MoveFileExW can refuse even delete-sharing readers, so give short-lived
     // reader handles a bounded opportunity to close before writing in place.
+    // Let the test reader close its handle before the bounded retries begin;
+    // otherwise a held handle can legitimately exhaust every attempt.
+    #[cfg(test)]
+    if let Some(before) = BEFORE_MOVE_FILE.take() {
+        before();
+    }
     let mut retries = 0;
     let mut last_errno = None;
     let (result, outcome) = loop {

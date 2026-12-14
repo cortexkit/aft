@@ -16,7 +16,7 @@
  * present, so this test focuses on the version-check helper directly.
  */
 
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -54,6 +54,24 @@ import {
 import { writeAftFixture, writeAftVersionFixture } from "./test-utils/aft-executable-fixture.js";
 import { linkCachedExecutable } from "./test-utils/cached-executable.js";
 import { acquireEnv } from "./test-utils/env-guard.js";
+
+// Each distinct fixture behavior compiles a native binary the first time a
+// machine uses it, and a slow CI runner has taken longer than one test's 5 s
+// budget to do that. Compile every behavior this file uses here, under its own
+// budget, so the tests below only link to the cached binaries.
+beforeAll(() => {
+  const warm = mkdtempSync(join(tmpdir(), "aft-fixture-warm-"));
+  try {
+    for (const version of ["0.22.1", "0.19.5", "1.2.3", "9.9.9", "1.0.0"]) {
+      writeAftVersionFixture(join(warm, `aft-version-${version}`), version);
+    }
+    writeAftFixture(join(warm, "aft-exit-0"), { exitCode: 0 });
+    writeAftFixture(join(warm, "aft-stderr"), { stderr: "aft 0.74.0\n" });
+    writeAftFixture(join(warm, "aft-exit-1"), { exitCode: 1 });
+  } finally {
+    rmSync(warm, { recursive: true, force: true });
+  }
+}, 120_000);
 
 // PATH/cargo resolution below hard-codes POSIX path layout and `aft` (without
 // `.exe`) fixture names. The direct version/cache tests use native executable

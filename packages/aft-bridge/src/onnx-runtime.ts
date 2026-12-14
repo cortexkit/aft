@@ -914,10 +914,8 @@ function readOnnxInstalledMeta(installDir: string): OnnxInstalledMeta | null {
 /* ─────────────────────────── install lock ─────────────────────────── */
 
 /**
- * Acquire a process-exclusive lock. Atomic O_EXCL create with PID-aware
- * stale-lock recovery. Mirrors `acquireInstallLock` in lsp-cache.ts but
- * lives here because the ONNX install dir is keyed on `storageDir`,
- * not `lspPackageDir`.
+ * Acquire a process-exclusive lock using atomic exclusive file creation with
+ * PID-aware stale-lock recovery.
  */
 function acquireLock(lockPath: string): boolean {
   const tryClaim = (): boolean => {

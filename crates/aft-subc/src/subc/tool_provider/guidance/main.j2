@@ -1,6 +1,9 @@
 # Agent Foundational Toolkit
 
 {% if preset == 'reader' %}This session is read-only: it can read and search code, but it has no tool that runs commands or changes, moves or deletes files.
-{% endif %}{% include 'code' %}{% if preset != 'reader' %}**Status bar**: `[AFT E.. W.. | T..]` appears when a count changes. E above 0 usually means your last edit broke something; `?` means unknown, not zero.
-{% include 'commands' %}{% endif %}{% if preset == 'head' and hashline_tags %}**Hashline edit tags**: {{ hashline_tags }}
-{% endif %}{% if preset == 'worker' or (preset == 'head' and worker) %}{% include 'scope' %}{% endif %}
+{% endif %}{% if text_overrides.code is defined %}{{ text_overrides.code }}
+{% else %}{% include 'code' %}{% endif %}{% if preset != 'reader' %}**Status bar**: `[AFT E.. W.. | T..]` appears when a count changes. E above 0 usually means your last edit broke something; `?` means unknown, not zero.
+{% if tools.bash and text_overrides.commands is defined %}{{ text_overrides.commands }}
+{% else %}{% include 'commands' %}{% endif %}{% endif %}{% if preset == 'head' and hashline_tags %}**Hashline edit tags**: {{ hashline_tags }}
+{% endif %}{% if preset == 'worker' or (preset == 'head' and worker) %}{% if text_overrides.scope is defined %}{{ text_overrides.scope }}
+{% else %}{% include 'scope' %}{% endif %}{% endif %}

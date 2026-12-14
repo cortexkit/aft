@@ -689,9 +689,9 @@ function isGithubResourcePath(value: string): boolean {
  * config. Raised locally, without contacting AFT: the daemon could hold a
  * different config and would then publish without the permission ask.
  */
-function githubWriteDisabledError(tool: "write" | "edit", address: string): Error {
+function githubWriteDisabledError(): Error {
   return new Error(
-    `${tool}: '${address}' is a GitHub address and GitHub comment writes are off (github.write is not enabled), so nothing was posted and no local file was written. To enable them, set "github": { "write": true } in the user config (~/.config/cortexkit/aft.jsonc) and restart the host.`,
+    "GitHub comment writes are off. Nothing was posted or written locally. Ask the person to enable GitHub comment writes and reconnect the session.",
   );
 }
 
@@ -727,7 +727,7 @@ function createWriteTool(ctx: PluginContext, editToolName = "edit"): ToolDefinit
       if (isGithubResourcePath(file)) {
         const rawArgs: Record<string, unknown> = { filePath: file, content };
         if (!resolveGithubConfig(ctx.config).write) {
-          throw githubWriteDisabledError("write", file);
+          throw githubWriteDisabledError();
         }
         const denial = await askEditPermission(context, [file], {
           filepath: file,
@@ -910,6 +910,28 @@ function hashlineEditDescription(config: PluginContext["config"]): string {
   return `${HASHLINE_EDIT_GRAMMAR}\n- ${tagSources}`;
 }
 
+async function executeGithubCommentEdit(
+  ctx: PluginContext,
+  context: ToolContext,
+  file: string,
+  rawArgs: Record<string, unknown>,
+): Promise<ToolResult> {
+  if (!resolveGithubConfig(ctx.config).write) throw githubWriteDisabledError();
+  const preview = await callToolCall(ctx, context, "edit", rawArgs, { preview: true });
+  if (preview.success === false) throw toolErrorFromResponse("edit", preview);
+  const renderedBody =
+    typeof preview.preview_diff === "string" ? preview.preview_diff : preview.text;
+  const denial = await askEditPermission(context, [file], {
+    filepath: file,
+    diff: renderedBody,
+    content: renderedBody,
+  });
+  if (denial) return permissionDeniedResponse(denial, context);
+  const data = await callToolCall(ctx, context, "edit", rawArgs);
+  if (data.success === false) throw toolErrorFromResponse("edit", data);
+  return data.text;
+}
+
 function createHashlineEditTool(ctx: PluginContext): ToolDefinition {
   return {
     description: hashlineEditDescription(ctx.config),
@@ -923,20 +945,24 @@ function createHashlineEditTool(ctx: PluginContext): ToolDefinition {
     },
     execute: async (args, context): Promise<ToolResult> => {
       const patch = args.patch as string;
-      const projectRoot = await resolveProjectRoot(ctx, context);
       const rawArgs = { patch };
       const preflight = await callToolCall(ctx, context, "hashline_preflight", rawArgs);
       if (preflight.success === false) throw toolErrorFromResponse("edit", preflight);
 
+      const targets = [
+        ...coerceStringArray(preflight.affected_paths),
+        ...coerceStringArray(preflight.mv_destinations),
+      ];
+      const githubTarget = targets.find(isGithubResourcePath);
+      if (githubTarget) return executeGithubCommentEdit(ctx, context, githubTarget, rawArgs);
+
+      const projectRoot = await resolveProjectRoot(ctx, context);
       const permissionPatterns = [
         ...coerceStringArray(preflight.affected_paths),
         ...coerceStringArray(preflight.affected_rel_paths),
         ...coerceStringArray(preflight.mv_destinations),
       ].filter((value, index, all) => all.indexOf(value) === index);
-      for (const target of [
-        ...coerceStringArray(preflight.affected_paths),
-        ...coerceStringArray(preflight.mv_destinations),
-      ]) {
+      for (const target of targets) {
         const absolute = resolvePathFromProjectRoot(projectRoot, target);
         const denial = await assertExternalDirectoryPermission(ctx, context, absolute);
         if (denial) return permissionDeniedResponse(denial, context);
@@ -1045,23 +1071,7 @@ function createEditTool(ctx: PluginContext, writeToolName = "write"): ToolDefini
             "edit: GitHub resources support only edits[] find/replace entries with oldString and optional newString",
           );
         }
-        const rawArgs: Record<string, unknown> = { path: file, edits };
-        if (!resolveGithubConfig(ctx.config).write) {
-          throw githubWriteDisabledError("edit", file);
-        }
-        const preview = await callToolCall(ctx, context, "edit", rawArgs, { preview: true });
-        if (preview.success === false) throw toolErrorFromResponse("edit", preview);
-        const renderedBody =
-          typeof preview.preview_diff === "string" ? preview.preview_diff : preview.text;
-        const denial = await askEditPermission(context, [file], {
-          filepath: file,
-          diff: renderedBody,
-          content: renderedBody,
-        });
-        if (denial) return permissionDeniedResponse(denial, context);
-        const data = await callToolCall(ctx, context, "edit", rawArgs);
-        if (data.success === false) throw toolErrorFromResponse("edit", data);
-        return data.text;
+        return executeGithubCommentEdit(ctx, context, file, { path: file, edits });
       }
 
       const projectRoot = await resolveProjectRoot(ctx, context);
@@ -1208,7 +1218,7 @@ ${backupBehavior}
 - You must include a header with your intended action (Add/Delete/Update)
 - You must prefix new lines with \`+\` even when creating a new file
 
-Edits return as soon as the write completes unless \`lsp.diagnostics_on_edit\` requests legacy sync-wait behavior. Call \`aft_inspect\` afterward to check diagnostics across a batch of edits.`;
+Call \`aft_inspect\` after a batch of edits to check diagnostics; don't assume an edit result includes them.`;
 }
 
 function applyPatchErrorMessage(response: Record<string, unknown>, fallback: string): string {

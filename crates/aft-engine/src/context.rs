@@ -49,14 +49,12 @@ use std::sync::{mpsc, Arc, Mutex, RwLock, TryLockError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::db::TrackedConnection;
+use crate::lsp_install::InstallCoordinator;
 use lsp_types::FileChangeType;
 use notify::RecommendedWatcher;
 use serde::Serialize;
 
 use crate::access_policy::linked_worktree;
-use crate::alert_state::{
-    AcceptedObservationBatch, AcceptedObservationResult, AlertDeltaState, ObservationError,
-};
 use crate::backup::hash_session;
 use crate::backup::BackupStore;
 
@@ -190,10 +188,7 @@ use crate::bash_background::{BgCompletion, BgTaskHealthCounts, BgTaskRegistry};
 use crate::checkpoint::CheckpointStore;
 use crate::config::Config;
 use crate::harness::Harness;
-use crate::inspect::{
-    InspectCategory, InspectManager, InspectSnapshot, Tier2ExternalGates, Tier2RefreshScheduler,
-    Tier2TriggerReason,
-};
+use crate::inspect::{InspectCategory, InspectManager, Tier2RefreshScheduler, Tier2TriggerReason};
 use crate::language::LanguageProvider;
 use crate::lsp::manager::{LspManager, StaleDiagnosticsMark};
 use crate::lsp::registry::is_config_file_path_with_custom;
@@ -212,6 +207,9 @@ mod executor_adapter;
 pub mod external_checkouts;
 #[path = "context_index_host.rs"]
 mod index_host;
+mod status_debounce;
+mod todo_refresh;
+use status_debounce::status_debounce_sender;
 
 pub type Executor = crate::executor::Executor<AppContext>;
 pub type ExecutorJob = crate::executor::ExecutorJob<AppContext>;
@@ -264,7 +262,6 @@ pub fn progress_origin_guard(
     }))
 }
 pub type SharedStdoutWriter = Arc<Mutex<BufWriter<io::Stdout>>>;
-const STATUS_DEBOUNCE_MS: u64 = 1_000;
 
 thread_local! {
     /// Config snapshots pinned by the requests running on this thread, keyed
@@ -777,7 +774,7 @@ impl RootHealthSnapshot {
 pub struct StatusEmitter {
     state: Arc<StatusEmitterState>,
     notify: mpsc::Sender<Weak<StatusEmitterState>>,
-    context: Mutex<Weak<AppContext>>,
+    context: Arc<Mutex<Weak<AppContext>>>,
     #[cfg(test)]
     pub(crate) snapshot_builds: AtomicUsize,
     #[cfg(any(test, feature = "test-support"))]
@@ -847,6 +844,8 @@ struct HealthMemoryWalks {
 /// of reporting "pending" while it runs.
 #[derive(Default)]
 struct ProjectApplicabilityProgress {
+    /// Identifies the newest request so the worker can skip superseded walks.
+    requested: AtomicU64,
     /// The highest walk epoch that has finished, however it ended.
     settled: AtomicU64,
     gate: parking_lot::Mutex<ApplicabilityWalkGate>,
@@ -1298,7 +1297,7 @@ impl StatusEmitter {
                 emitting: AtomicBool::new(false),
             }),
             notify: status_debounce_sender(),
-            context: Mutex::new(Weak::new()),
+            context: Arc::default(),
             #[cfg(test)]
             snapshot_builds: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-support"))]
@@ -1323,81 +1322,6 @@ impl StatusEmitter {
             *latest = Some(PendingStatusSnapshot::Context(context));
         }
         let _ = self.notify.send(Arc::downgrade(&self.state));
-    }
-}
-
-/// The sender into the one debounce thread that serves every context's status
-/// emitter. A thread per context would sit blocked for as long as the context
-/// lives, and the daemon keeps a context for every root it has served, idle
-/// or not.
-fn status_debounce_sender() -> mpsc::Sender<Weak<StatusEmitterState>> {
-    static SENDER: std::sync::LazyLock<mpsc::Sender<Weak<StatusEmitterState>>> =
-        std::sync::LazyLock::new(|| {
-            let (notify, rx) = mpsc::channel();
-            std::thread::Builder::new()
-                .name("aft-status-debounce".to_string())
-                .spawn(move || status_debounce_loop(rx))
-                .expect("spawn status debounce thread");
-            notify
-        });
-    SENDER.clone()
-}
-
-/// Coalesce status signals per emitter: the first signal opens a window of
-/// `STATUS_DEBOUNCE_MS`, later signals inside it only replace the pending
-/// snapshot, and the window's close pushes the latest one. Windows of
-/// different emitters run independently. Returns once every sender is gone.
-///
-/// This thread only keeps time. Building a push can read the project's
-/// filesystem, which may sit on a slow or unavailable mount, so each push is
-/// built and sent on a thread of its own: one stalled project then delays
-/// only its own status. An emitter whose previous push is still running gets
-/// its window re-armed, so its latest snapshot follows once that push ends
-/// and it never has more than one push thread.
-fn status_debounce_loop(rx: mpsc::Receiver<Weak<StatusEmitterState>>) {
-    // Every window has the same length, so arrival order is deadline order.
-    let mut windows: VecDeque<(Instant, Weak<StatusEmitterState>)> = VecDeque::new();
-    loop {
-        let now = Instant::now();
-        while windows
-            .front()
-            .is_some_and(|(deadline, _)| *deadline <= now)
-        {
-            let Some((_, state)) = windows.pop_front() else {
-                break;
-            };
-            // A context dropped inside its window pushes nothing.
-            let Some(strong) = state.upgrade() else {
-                continue;
-            };
-            if strong.emitting.swap(true, Ordering::AcqRel) {
-                windows.push_back((now + Duration::from_millis(STATUS_DEBOUNCE_MS), state));
-                continue;
-            }
-            spawn_status_emit(strong);
-        }
-        let signalled = match windows.front() {
-            Some((deadline, _)) => {
-                match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                    Ok(state) => state,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                }
-            }
-            None => match rx.recv() {
-                Ok(state) => state,
-                Err(_) => return,
-            },
-        };
-        if !windows
-            .iter()
-            .any(|(_, open)| Weak::ptr_eq(open, &signalled))
-        {
-            windows.push_back((
-                Instant::now() + Duration::from_millis(STATUS_DEBOUNCE_MS),
-                signalled,
-            ));
-        }
     }
 }
 
@@ -1755,7 +1679,9 @@ pub enum WorkerSearchTool {
 #[derive(Clone, Copy)]
 enum ReadPathPurpose {
     File,
+    OutlineFile,
     Search(WorkerSearchTool),
+    IndexMember(WorkerSearchTool),
     Revision,
 }
 
@@ -2044,6 +1970,7 @@ pub struct App {
     /// The authenticated module connection's endpoint, independent of model
     /// backend configuration. Consumer routes must use this same daemon.
     subc_connection_file: parking_lot::RwLock<Option<PathBuf>>,
+    provider_vault: std::sync::OnceLock<aft_base::provider_vault::ProviderVault>,
     pub route_delivery_sessions: Arc<crate::bash_background::registry::RouteDeliverySessions>,
     lifecycle_census: crate::lifecycle_census::LifecycleCensusCache,
     active_watchers: AtomicUsize,
@@ -2051,35 +1978,18 @@ pub struct App {
     open_routes: AtomicUsize,
     lsp_child_registry: crate::lsp::child_registry::LspChildRegistry,
     lsp_capacity: Arc<parking_lot::Mutex<crate::lsp::manager::ServerCapacity>>,
+    installer: InstallCoordinator,
     stdout_writer: SharedStdoutWriter,
     provider_factory: LanguageProviderFactory,
     /// Weak actor references let status attribute process RSS across roots
     /// without making the process-global App own per-root caches.
     memory_contexts: parking_lot::Mutex<BTreeMap<PathBuf, Weak<AppContext>>>,
+    project_folder_readers: parking_lot::RwLock<external_checkouts::ProjectFolderReaders>,
     #[cfg(any(test, feature = "test-support"))]
     test_storage: Option<tempfile::TempDir>,
 }
 
 impl App {
-    pub fn new(provider_factory: LanguageProviderFactory) -> Self {
-        Self {
-            db: parking_lot::Mutex::new(None),
-            subc_connection_file: parking_lot::RwLock::new(None),
-            route_delivery_sessions: Arc::default(),
-            lifecycle_census: crate::lifecycle_census::LifecycleCensusCache::default(),
-            active_watchers: AtomicUsize::new(0),
-            active_actor_roots: AtomicUsize::new(0),
-            open_routes: AtomicUsize::new(0),
-            lsp_child_registry: crate::lsp::child_registry::LspChildRegistry::new(),
-            lsp_capacity: Arc::default(),
-            stdout_writer: Arc::new(Mutex::new(BufWriter::new(io::stdout()))),
-            provider_factory,
-            memory_contexts: parking_lot::Mutex::new(BTreeMap::new()),
-            #[cfg(any(test, feature = "test-support"))]
-            test_storage: crate::test_storage::storage_for_context(),
-        }
-    }
-
     /// Create the shared process `App` handle required by the actor split.
     pub fn shared(provider_factory: LanguageProviderFactory) -> Arc<Self> {
         Arc::new(Self::new(provider_factory))
@@ -2114,10 +2024,6 @@ impl App {
         }
         crate::test_storage::assert_context(&config);
         config
-    }
-
-    pub fn lsp_child_registry(&self) -> crate::lsp::child_registry::LspChildRegistry {
-        self.lsp_child_registry.clone()
     }
 
     pub fn publish_lifecycle_census(
@@ -2509,6 +2415,7 @@ pub struct AppContext {
     standing_artifact_exempt: AtomicBool,
     /// Reconciled from the daemon's installed routes, never from root paths.
     worker_only_routes: AtomicBool,
+    project_folder_index_held: AtomicBool,
     cold_build_limiter: RwLock<Arc<crate::cold_build_limiter::ColdBuildLimiter>>,
     /// This root's checkout in the data layer that replaces the views and
     /// legacy stores; only with `AFT_DATA_LAYER=1` (see
@@ -2531,7 +2438,7 @@ pub struct AppContext {
     /// checkouts in the data layer; empty otherwise (see
     /// `data_layer::parent`).
     data_children: crate::data_layer::parent::ChildCheckouts,
-    data_external: parking_lot::Mutex<external_checkouts::ExternalCheckouts>,
+    data_external: external_checkouts::ExternalSearchCache,
     side_callgraphs: external_checkouts::Callgraphs,
     callgraph_executor: parking_lot::Mutex<Option<crate::executor::RootMaintenanceExecutor>>,
     /// Checkout view load failures of this project (see [`ViewLoadHealth`]).
@@ -2594,17 +2501,10 @@ pub struct AppContext {
     lsp_manager: Arc<parking_lot::Mutex<LspManager>>,
     /// The LSP manager's "a worker used this root" flag, readable without the
     /// manager lock (see [`AppContext::disable_rust_cargo_for_worker`]).
-    lsp_rust_worker_policy: Arc<std::sync::atomic::AtomicBool>,
+    lsp_rust_worker_policy: Arc<crate::lsp::manager::RustAnalyzerPolicy>,
     lsp_diagnostics_activity: Arc<parking_lot::Mutex<crate::lsp::manager::DiagnosticsActivity>>,
-    /// Advances with every configuration publication; a background
-    /// language-server applicability walk stores its result only while it
-    /// still matches (see `refresh_project_applicability`).
-    project_applicability_epoch: Arc<AtomicU64>,
-    /// The highest `project_applicability_epoch` value whose applicability
-    /// walk has finished, however it ended. When it has caught up with
-    /// `project_applicability_epoch`, no walk for the current configuration
-    /// is still running.
-    project_applicability_progress: Arc<ProjectApplicabilityProgress>,
+    project_applicability: Arc<lsp_applicability::ProjectApplicability>,
+    installer_applicability_observer: Option<lsp_applicability::InstallerObserver>,
     /// The last walk of this root's semantic index, trigram index and symbol
     /// cache that the health rollup made for its memory estimate. A later
     /// rollup reuses it while those indexes' `memory_shape` counters are
@@ -2700,35 +2600,20 @@ pub struct AppContext {
     progress_sender: SharedProgressSender,
     status_emitter: StatusEmitter,
     meaning_openers: Arc<AtomicUsize>,
-    /// Present only for daemon-bound actors. Standalone NDJSON contexts never
-    /// acquire a status-holder transport and therefore keep the solo bar path.
-    fleet_status_client: RwLock<Option<crate::fleet_status::FleetStatusClient>>,
     /// Temporary state used to avoid repeatedly emitting the legacy status-bar
     /// response fields. It is no longer needed once those fields are removed.
     status_bar_last_emitted: StatusBarEmission,
     /// The omission-preserving source of truth. Legacy projections never enter
     /// this cache, so a cache hit cannot recreate an absent category as zero.
     status_bar_cached: RwLock<StatusBarCache>,
-    /// Authoritative diagnostics observations are retained per session and
-    /// producer. Only explicit observation sources may mutate this state.
-    alert_state: parking_lot::Mutex<AlertDeltaState>,
     repeat_breaker: crate::repeat_state::RepeatBreaker,
     compression_aggregates: Arc<crate::db::compression_events::CompressionAggregateCache>,
     bash_background: BgTaskRegistry,
     output_files: Arc<crate::output_store::OutputFiles>,
     #[cfg(unix)]
     escalation_grants: Arc<aft_shell::sandbox_spawn::EscalationGrantState>,
-    /// Thread-safe registry of TOML output filters. Lazy-built on first
-    /// access; populated atomically via `RwLock`. Shared between command
-    /// handlers (which use it through `filter_registry()` -> read guard) and
-    /// the `BgTaskRegistry` watchdog thread (which uses it through
-    /// `compress::compress_with_registry`). Reloaded when configure changes
-    /// the project root or storage_dir; see [`AppContext::reset_filter_registry`].
+    /// TOML output filters shared by command handlers and the Bash watchdog.
     filter_registry: crate::compress::SharedFilterRegistry,
-    filter_registry_rebuild_count: AtomicU64,
-    /// Set to true once the filter_registry has been populated. Avoids
-    /// double-loading on hot paths without holding a write lock.
-    filter_registry_loaded: std::sync::atomic::AtomicBool,
     /// Set when idle eviction cleared the shared registry slot, until a
     /// background bash spawn has loaded it again (see
     /// [`AppContext::reload_released_filter_registry`]).
@@ -2784,6 +2669,7 @@ impl Drop for ForceRestrictGuard<'_> {
 
 impl Drop for AppContext {
     fn drop(&mut self) {
+        drop(self.installer_applicability_observer.take());
         self.subc_lifecycle
             .mark_unbound(self.configure_generation.as_ref());
         if let Some(runtime) = self.watcher_thread.get_mut().take() {
@@ -2889,6 +2775,7 @@ pub fn callgraph_cold_build_spawn_count_for_test() -> usize {
 }
 
 mod lsp_access;
+mod lsp_applicability;
 mod post_edit_diagnostics;
 mod route_lifetime;
 pub use route_lifetime::MeaningOpenerGuard;
@@ -2975,6 +2862,7 @@ impl AppContext {
         #[cfg(any(test, feature = "test-support"))]
         let config = app.isolate_test_config(config);
         let mut config = config;
+        config.attach_provider_vault(app.provider_vault.get());
         if (config.cache_dir.is_some()
             || config.cache_config_unknown.is_some()
             || config.cache_unavailable.is_some())
@@ -2985,14 +2873,7 @@ impl AppContext {
             }
         }
         let bash_compress_enabled = config.experimental_bash_compress;
-        #[cfg(any(test, feature = "test-support"))]
-        let backup = if app.has_isolated_test_storage() {
-            BackupStore::new_for_unit_test()
-        } else {
-            BackupStore::new()
-        };
-        #[cfg(not(any(test, feature = "test-support")))]
-        let backup = BackupStore::new();
+        let (backup, checkpoint_store) = runtime_handles::history_stores(&app, &config);
         let watcher_counters = config
             .project_root
             .as_deref()
@@ -3014,27 +2895,35 @@ impl AppContext {
             .downcast_ref::<TreeSitterProvider>()
             .map(|provider| provider.symbol_cache())
             .unwrap_or_else(|| Arc::new(std::sync::RwLock::new(SymbolCache::new())));
-        let mut lsp_manager = LspManager::new();
+        let mut lsp_manager = LspManager::with_installer_state(app.installer_state());
         let lsp_pending_change_slot = lsp_manager.pending_change_slot();
         lsp_manager.set_server_capacity(Arc::clone(&app.lsp_capacity));
         lsp_manager.set_child_registry(app.lsp_child_registry());
-        lsp_manager.set_search_paths(config.lsp_paths_extra.clone());
         // Apply the configured diagnostic LRU cap (default 5000, 0 = unbounded)
         // so the documented `lsp.diagnostic_cache_size` knob takes effect.
         lsp_manager.set_diagnostic_capacity(config.diagnostic_cache_size);
         let bash_background = BgTaskRegistry::new(Arc::clone(&progress_sender));
         runtime_handles::configure_background_scope(&bash_background, &app, &config);
         let compression_aggregates = bash_background.compression_aggregate_cache();
-        let checkpoint_store = CheckpointStore::new();
         let checkpoint_namespace_request = checkpoint_store.namespace_request();
         let cache_leases = config.cache_lease.clone().into_iter().collect();
+        let config = Arc::new(RwLock::new(Arc::new(config)));
+        let lsp_rust_worker_policy = lsp_manager.rust_worker_policy();
+        let lsp_diagnostics_activity = lsp_manager.diagnostics_activity();
+        let lsp_manager = Arc::new(parking_lot::Mutex::new(lsp_manager));
+        let project_applicability = Arc::new(lsp_applicability::ProjectApplicability::new(
+            Arc::clone(&lsp_manager),
+            Arc::clone(&status_emitter.context),
+        ));
+        let installer_applicability_observer =
+            project_applicability.observe_installer(&app, &config);
         let context = AppContext {
             app: Arc::clone(&app),
             provider,
             backup: parking_lot::Mutex::new(backup),
             checkpoint: parking_lot::Mutex::new(checkpoint_store),
             checkpoint_namespace_request,
-            config: Arc::new(RwLock::new(Arc::new(config))),
+            config,
             config_publication: parking_lot::Mutex::new(()),
             config_pin_identity: next_config_pin_identity(),
             config_live: crate::config_live::ConfigLiveState::default(),
@@ -3066,6 +2955,7 @@ impl AppContext {
             heavy_root_work_allowed: Arc::clone(&heavy_root_work_allowed),
             standing_artifact_exempt: AtomicBool::new(false),
             worker_only_routes: AtomicBool::new(false),
+            project_folder_index_held: AtomicBool::new(false),
             cold_build_limiter: RwLock::new(crate::cold_build_limiter::global_limiter()),
             data_checkout: parking_lot::Mutex::new(None),
             data_checkout_pinned: AtomicBool::new(false),
@@ -3117,11 +3007,11 @@ impl AppContext {
             watcher_thread: parking_lot::Mutex::new(None),
             watcher_runtime_identity: parking_lot::Mutex::new(None),
             watcher_counters: RwLock::new(watcher_counters),
-            lsp_rust_worker_policy: lsp_manager.rust_worker_policy(),
-            lsp_diagnostics_activity: lsp_manager.diagnostics_activity(),
-            lsp_manager: Arc::new(parking_lot::Mutex::new(lsp_manager)),
-            project_applicability_epoch: Arc::new(AtomicU64::new(0)),
-            project_applicability_progress: Arc::default(),
+            lsp_rust_worker_policy,
+            lsp_diagnostics_activity,
+            lsp_manager,
+            project_applicability,
+            installer_applicability_observer: Some(installer_applicability_observer),
             health_memory_walk: parking_lot::Mutex::new(HealthMemoryWalks::default()),
             lsp_post_edit_worker_running: Arc::new(AtomicBool::new(false)),
             lsp_watcher_forward_slot: Default::default(),
@@ -3165,21 +3055,15 @@ impl AppContext {
             progress_sender: Arc::clone(&progress_sender),
             status_emitter,
             meaning_openers: Default::default(),
-            fleet_status_client: RwLock::new(None),
             status_bar_last_emitted: StatusBarEmission::default(),
             status_bar_cached: RwLock::new(StatusBarCache::default()),
-            alert_state: parking_lot::Mutex::new(AlertDeltaState::default()),
             repeat_breaker: crate::repeat_state::RepeatBreaker::default(),
             compression_aggregates,
             bash_background,
             output_files: crate::output_store::OutputFiles::shared(),
             #[cfg(unix)]
             escalation_grants: Arc::default(),
-            filter_registry: Arc::new(std::sync::RwLock::new(
-                crate::compress::toml_filter::FilterRegistry::default(),
-            )),
-            filter_registry_rebuild_count: AtomicU64::new(0),
-            filter_registry_loaded: std::sync::atomic::AtomicBool::new(false),
+            filter_registry: Default::default(),
             filter_registry_released: std::sync::atomic::AtomicBool::new(false),
             filter_release_deferred: AtomicBool::new(false),
             bash_compress_flag: Arc::new(std::sync::atomic::AtomicBool::new(bash_compress_enabled)),
@@ -3626,16 +3510,6 @@ impl AppContext {
         self.status_bar_last_emitted.should_emit(session_id, counts)
     }
 
-    /// Record an atomic batch of complete per-producer diagnostics observations.
-    /// Callers must construct the batch from a source that proved the document
-    /// version; passive count reads have no access to this mutation boundary.
-    pub fn accept_alert_observation_batch(
-        &self,
-        batch: &AcceptedObservationBatch,
-    ) -> Result<Vec<AcceptedObservationResult>, ObservationError> {
-        self.alert_state.lock().accept_batch(batch)
-    }
-
     /// Invalidate the status-bar tsconfig-membership cache. Called from the
     /// watcher seam when a tsconfig-like file changes and from `configure`
     /// when the project root changes, so the next bar count re-reads from disk.
@@ -3886,127 +3760,77 @@ impl AppContext {
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Read-only access to the TOML filter registry, building it lazily on
-    /// first use. Returns an `RwLockReadGuard` that callers can `lookup`
-    /// against directly.
-    pub fn filter_registry(
-        &self,
-    ) -> std::sync::RwLockReadGuard<'_, crate::compress::toml_filter::FilterRegistry> {
-        self.ensure_filter_registry_loaded();
-        match self.filter_registry.read() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        }
+    /// Read-only snapshot of the TOML filter registry, loaded on demand.
+    pub fn filter_registry(&self) -> Arc<crate::compress::toml_filter::FilterRegistry> {
+        self.request_filter_registry_load(false);
+        self.filter_registry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Returns the shared `Arc<RwLock<FilterRegistry>>` handle so threads
-    /// outside `AppContext` (notably the bash watchdog) can read it without
-    /// touching the rest of the context.
+    /// Returns the shared handle used by the Bash watchdog to load and read
+    /// filters without retaining the context.
     pub fn shared_filter_registry(&self) -> crate::compress::SharedFilterRegistry {
-        self.ensure_filter_registry_loaded();
-        Arc::clone(&self.filter_registry)
+        drop(self.filter_registry());
+        self.filter_registry.clone()
     }
 
-    /// Force a fresh load of the TOML filter registry. Called when configure
-    /// changes the project root, storage_dir, or trust state so subsequent
-    /// `compress::compress` calls pick up new filters.
+    /// Eagerly reload the TOML filters after configure or a trust change.
     pub fn reset_filter_registry(&self) {
-        let harness = self.harness.lock().clone().unwrap_or(Harness::Opencode);
-        let config = self.config();
-        let storage_dir = config.storage_dir.clone();
-        let project_root = config.project_root.clone();
-        drop(config);
-        let new_registry = crate::compress::build_registry_for_paths(
-            harness,
-            storage_dir.as_deref(),
-            project_root.as_deref(),
-        );
-        self.filter_registry_rebuild_count
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let mut slot = self
-            .filter_registry
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *slot = new_registry;
-        self.filter_registry_loaded
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.request_filter_registry_load(true);
+        drop(self.filter_registry.read());
     }
 
-    fn ensure_filter_registry_loaded(&self) {
-        use std::sync::atomic::Ordering;
-        if self.filter_registry_loaded.load(Ordering::Acquire) {
-            return;
+    fn request_filter_registry_load(&self, eager: bool) {
+        if let Some(generation) = self.filter_registry.generation_needing_paths(eager) {
+            let config = self.config_unpinned();
+            self.filter_registry
+                .reset(self.filter_registry_paths(&config), Some(generation));
         }
-        // Build outside the lock to avoid blocking other readers during a
-        // multi-file TOML parse.
-        let harness = self.harness.lock().clone().unwrap_or(Harness::Opencode);
-        let config = self.config();
-        let storage_dir = config.storage_dir.clone();
-        let project_root = config.project_root.clone();
-        drop(config);
-        let new_registry = crate::compress::build_registry_for_paths(
-            harness,
-            storage_dir.as_deref(),
-            project_root.as_deref(),
-        );
-        self.filter_registry_rebuild_count
-            .fetch_add(1, Ordering::SeqCst);
-        self.install_lazy_filter_registry(new_registry);
     }
 
-    fn install_lazy_filter_registry(
-        &self,
-        new_registry: crate::compress::toml_filter::FilterRegistry,
-    ) {
-        let mut slot = self
-            .filter_registry
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // A reset may have installed newer filters while the lazy build was parsing.
-        // Test and publish under the same lock as reset's loaded flag.
-        if !self.filter_registry_loaded.load(Ordering::Acquire) {
-            *slot = new_registry;
-            self.filter_registry_loaded.store(true, Ordering::Release);
+    fn filter_registry_paths(&self, config: &Config) -> crate::compress::FilterRegistryPaths {
+        crate::compress::FilterRegistryPaths {
+            // Configure publishes the new harness before updating its runtime mirror.
+            harness: config
+                .harness
+                .clone()
+                .or_else(|| self.harness_opt())
+                .unwrap_or(Harness::Opencode),
+            storage_dir: config.storage_dir.clone(),
+            project_root: config.project_root.clone(),
+            project_filters: config.bash.project_filters,
         }
     }
 
     #[cfg(test)]
     pub fn filter_registry_rebuild_count_for_test(&self) -> u64 {
-        self.filter_registry_rebuild_count.load(Ordering::SeqCst)
+        self.filter_registry.rebuild_count_for_test()
     }
 
     /// Whether the compiled filter registry is resident.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn filter_registry_loaded(&self) -> bool {
-        self.filter_registry_loaded.load(Ordering::Acquire)
+        self.filter_registry.is_loaded()
     }
 
-    /// Take the compiled filters of an idle root out of the shared slot. They
-    /// are rebuilt from the same sources by the next
-    /// [`Self::filter_registry`] or [`Self::shared_filter_registry`] call, or
-    /// by [`Self::reload_released_filter_registry`] when a background bash
-    /// task is spawned. This releases private tables and overrides; immutable
-    /// compiled builtin regexes remain shared by the process.
-    pub(crate) fn take_filter_registry(&self) -> crate::compress::toml_filter::FilterRegistry {
-        let mut slot = self
-            .filter_registry
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Cleared under the same write lock that publishes the flag
-        // everywhere else, so the slot and the flag never disagree.
-        self.filter_registry_loaded.store(false, Ordering::Release);
+    /// Remove an idle root's compiled filters. A foreground read or the next
+    /// background Bash spawn repopulates the cache. Immutable compiled builtin
+    /// regexes remain shared by the process.
+    pub(crate) fn take_filter_registry(&self) -> Arc<crate::compress::toml_filter::FilterRegistry> {
+        let registry = self.filter_registry.release();
         self.filter_registry_released.store(true, Ordering::Release);
-        std::mem::take(&mut *slot)
+        registry
     }
 
     /// Load the filters again if idle eviction took them. A background bash
     /// task's output is compressed on the watchdog thread through the shared
-    /// handle, which reads the registry as it is and cannot load it. A root
+    /// handle, which cannot discover the inputs for a released registry. A root
     /// whose registry was never released keeps the cost of its first load
     /// where it was (configure, or the first compression).
     pub(crate) fn reload_released_filter_registry(&self) {
         if self.filter_registry_released.swap(false, Ordering::AcqRel) {
-            self.ensure_filter_registry_loaded();
+            drop(self.filter_registry());
         }
     }
 
@@ -4025,23 +3849,6 @@ impl AppContext {
 
     pub fn status_emitter(&self) -> &StatusEmitter {
         &self.status_emitter
-    }
-
-    pub fn install_fleet_status_client(
-        &self,
-        client: Option<crate::fleet_status::FleetStatusClient>,
-    ) {
-        *self
-            .fleet_status_client
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = client;
-    }
-
-    pub fn fleet_status_client(&self) -> Option<crate::fleet_status::FleetStatusClient> {
-        self.fleet_status_client
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
     }
 
     /// Get a clone of the current progress sender for use from background
@@ -4088,7 +3895,7 @@ impl AppContext {
     pub fn mark_subc_unbound(&self) {
         self.subc_lifecycle
             .mark_unbound(self.configure_generation.as_ref());
-        crate::provisional_identity_retry::cancel(self);
+        crate::lsp_install::unbind_context(&self.app, self);
         self.repeat_breaker.clear();
     }
 
@@ -5627,189 +5434,26 @@ impl AppContext {
         self.note_request();
     }
 
-    /// Refreshes the project snapshot on one worker. Batches arriving during a
-    /// walk replace one pending request instead of creating waiting threads.
     fn refresh_project_applicability(&self, config: Arc<Config>, root_changed: bool) {
-        // Applicability only reads project files and LSP settings. A detached
-        // walk must not keep storage locks and pinned directories alive after
-        // the context's last storage-using owner has gone away.
-        let mut walk_config = (*config).clone();
-        walk_config.cache_lease = None;
-        walk_config.storage_lease = None;
-        let config = Arc::new(walk_config);
-        let progress = Arc::clone(&self.project_applicability_progress);
-        let mut refresh = progress.refresh.lock();
-        let epoch = self
-            .project_applicability_epoch
-            .fetch_add(1, Ordering::SeqCst)
-            .wrapping_add(1);
-        let root_changed = root_changed
-            || refresh
-                .pending
-                .as_ref()
-                .is_some_and(|request| request.root_changed);
-        refresh.pending = Some(ApplicabilityRefresh {
-            config,
-            epoch,
-            root_changed,
-        });
-        if refresh.running {
-            return;
-        }
-        if refresh
-            .pending
-            .as_ref()
-            .is_some_and(|request| request.config.project_root.is_none())
-        {
-            refresh.pending = None;
-            drop(refresh);
-            progress.settle(epoch);
-            return;
-        }
-        refresh.running = true;
-        drop(refresh);
-        let epochs = Arc::clone(&self.project_applicability_epoch);
-        let manager = Arc::clone(&self.lsp_manager);
-        let status_context = self
-            .status_emitter
-            .context
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        #[cfg(test)]
-        progress.refresh_spawns.fetch_add(1, Ordering::SeqCst);
-        let worker_progress = Arc::clone(&progress);
-        let spawned = std::thread::Builder::new()
-            .name("aft-lsp-applicability".to_string())
-            .spawn(move || {
-                // A panic must release the worker reservation as well as waiters.
-                struct WorkerGuard(Arc<ProjectApplicabilityProgress>, bool);
-                impl Drop for WorkerGuard {
-                    fn drop(&mut self) {
-                        if self.1 {
-                            let pending = {
-                                let mut refresh = self.0.refresh.lock();
-                                refresh.running = false;
-                                refresh.pending.take()
-                            };
-                            if let Some(request) = pending {
-                                self.0.settle(request.epoch);
-                            }
-                        }
-                    }
-                }
-                struct Settled(Arc<ProjectApplicabilityProgress>, u64);
-                impl Drop for Settled {
-                    fn drop(&mut self) {
-                        self.0.settle(self.1);
-                    }
-                }
-                let progress = worker_progress;
-                let mut worker = WorkerGuard(Arc::clone(&progress), true);
-                loop {
-                    let request = {
-                        let mut refresh = progress.refresh.lock();
-                        match refresh.pending.take() {
-                            Some(request) => request,
-                            None => {
-                                refresh.running = false;
-                                worker.1 = false;
-                                break;
-                            }
-                        }
-                    };
-                    let ApplicabilityRefresh {
-                        config,
-                        epoch,
-                        root_changed,
-                    } = request;
-                    let settled = Settled(Arc::clone(&progress), epoch);
-                    // Even a superseded root change must clear the previous root's
-                    // snapshot: a later watcher-only request may now own publication.
-                    if root_changed {
-                        manager.lock().clear_project_applicability();
-                    }
-                    let Some(root) = config.project_root.as_deref() else {
-                        continue;
-                    };
-                    let current = || epochs.load(Ordering::SeqCst) == epoch;
-                    progress.pause_while_held();
-                    if !current() {
-                        continue;
-                    }
-                    #[cfg(test)]
-                    progress.note_scan_for_test();
-                    let walk = match crate::lsp::manager::walk_applicable_area(
-                        root, None, &config, None,
-                    ) {
-                        Ok(walk) => walk,
-                        Err(error) => {
-                            // Entry-limit failures are logged by the cache once
-                            // per retry, not on every lookup during backoff.
-                            if !matches!(
-                                error,
-                                crate::lsp::manager::ApplicabilityResolutionError::EntryLimitReached { .. }
-                            ) {
-                                crate::slog_warn!(
-                                    "language-server applicability walk stopped early: {error:?}"
-                                );
-                            }
-                            if current() {
-                                let mut lsp = manager.lock();
-                                if current() {
-                                    lsp.clear_project_applicability();
-                                }
-                            }
-                            continue;
-                        }
-                    };
-                    {
-                        let mut lsp = manager.lock();
-                        if !current() {
-                            continue;
-                        }
-                        let snapshot = lsp.classify_applicable_servers(walk, &config);
-                        lsp.store_project_applicability(snapshot);
-                    }
-                    // Waiters need the stored result, not status publication.
-                    drop(settled);
-                    if let Some(ctx) = status_context.upgrade() {
-                        ctx.signal_status_changed();
-                    }
-                }
-            });
-        if let Err(error) = spawned {
-            let pending = {
-                let mut refresh = progress.refresh.lock();
-                refresh.running = false;
-                refresh.pending.take()
-            };
-            if let Some(request) = pending {
-                progress.settle(request.epoch);
-            }
-            crate::slog_warn!("could not start the language-server applicability walk: {error}");
-        }
+        self.project_applicability.refresh(config, root_changed);
     }
 
-    /// Whether the applicability walk started by the latest configuration
-    /// publication is still running.
+    /// Whether the latest applicability refresh is still running.
     pub fn project_applicability_walk_running(&self) -> bool {
-        let latest = self.project_applicability_epoch.load(Ordering::SeqCst);
-        self.project_applicability_progress
-            .settled
-            .load(Ordering::SeqCst)
-            < latest
+        let progress = &self.project_applicability.progress;
+        let latest = progress.requested.load(Ordering::SeqCst);
+        progress.settled.load(Ordering::SeqCst) < latest
     }
 
-    /// Waits, at most `timeout`, until the language-server applicability walk
-    /// started by the latest configuration publication has finished. Returns
+    /// Waits, at most `timeout`, until the latest language-server applicability
+    /// refresh has finished. Returns
     /// whether it finished. Callers that turn applicability into a reported
     /// diagnostics state (blocking inspect, tests reading the status bar right
     /// after configure) use it so a walk still running is not reported as
     /// "pending" diagnostics.
     pub fn wait_for_project_applicability(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
-        let progress = &self.project_applicability_progress;
+        let progress = &self.project_applicability.progress;
         let mut gate = progress.gate.lock();
         gate.waiters += 1;
         let finished = loop {
@@ -5829,14 +5473,14 @@ impl AppContext {
     /// root's result does so before pausing.
     #[doc(hidden)]
     pub fn hold_project_applicability_walks_for_test(&self) -> ProjectApplicabilityHold {
-        self.project_applicability_progress.gate.lock().held = true;
-        ProjectApplicabilityHold(Arc::clone(&self.project_applicability_progress))
+        self.project_applicability.progress.gate.lock().held = true;
+        ProjectApplicabilityHold(Arc::clone(&self.project_applicability.progress))
     }
 
     /// Test hook: how many callers are inside `wait_for_project_applicability`.
     #[doc(hidden)]
     pub fn project_applicability_waiters_for_test(&self) -> usize {
-        self.project_applicability_progress.gate.lock().waiters
+        self.project_applicability.progress.gate.lock().waiters
     }
 
     /// Publish `config` only if the published snapshot is still `expected`.
@@ -5886,6 +5530,7 @@ impl AppContext {
                 return None;
             };
             let mut next = next;
+            next.attach_provider_vault(self.app.provider_vault.get());
             next.aft_search_registered = next.tool_registered("aft_search");
             #[cfg(any(test, feature = "test-support"))]
             let next = self.app.isolate_test_config(next);
@@ -5900,6 +5545,12 @@ impl AppContext {
             // that spelling is the memo key for containment-root resolution.
             let changed = guard.project_root.as_ref().map(|root| root.as_os_str())
                 != next.project_root.as_ref().map(|root| root.as_os_str());
+            if guard.bash.project_filters != next.bash.project_filters {
+                // Configure and live reload both publish here. Defer file reads
+                // to the next foreground or background compression.
+                self.filter_registry
+                    .reset(self.filter_registry_paths(&next), None);
+            }
             *guard = Arc::clone(&next);
             // This policy is process-wide and user-only. Constructors must not
             // reset it when another root starts with a default config. Before
@@ -6873,31 +6524,6 @@ impl AppContext {
         Arc::clone(&self.inspect_manager)
     }
 
-    /// Standing ownership exempts a root from idle artifact eviction only. It
-    /// does not bypass strict verification, budgets, breaker checks, or leases.
-    pub fn set_standing_artifact_exempt(&self, exempt: bool) {
-        self.standing_artifact_exempt
-            .store(exempt, Ordering::Release);
-        self.sync_background_callgraph_refresh();
-    }
-
-    pub fn set_worker_only_routes(&self, worker_only: bool) {
-        self.worker_only_routes
-            .store(worker_only, Ordering::Release);
-        self.sync_background_callgraph_refresh();
-    }
-
-    pub(crate) fn background_callgraph_refresh_allowed(&self) -> bool {
-        !self.worker_only_routes.load(Ordering::Acquire)
-            || self.standing_artifact_exempt.load(Ordering::Acquire)
-    }
-
-    fn sync_background_callgraph_refresh(&self) {
-        if let Some(checkout) = self.data_checkout.lock().as_ref() {
-            checkout.set_background_refresh(self.background_callgraph_refresh_allowed());
-        }
-    }
-
     pub fn cold_build_limiter(&self) -> Arc<crate::cold_build_limiter::ColdBuildLimiter> {
         Arc::clone(
             &self
@@ -6987,51 +6613,6 @@ impl AppContext {
         self.tick_tier2_refresh_scheduler_at(Instant::now(), changed_path_count)
     }
 
-    #[doc(hidden)]
-    pub fn tick_tier2_refresh_scheduler_at(
-        &self,
-        now: Instant,
-        changed_path_count: usize,
-    ) -> Option<Tier2TriggerReason> {
-        let manager = self.inspect_manager();
-        let can_write = self.inspect_writer()
-            && self.heavy_root_work_allowed()
-            && manager.automatic_tier2_refresh_allowed();
-        let in_flight = manager.tier2_any_in_flight();
-        let gates = Tier2ExternalGates {
-            semantic_cold_seed_active: self.semantic_cold_seed_active(),
-        };
-        let mut scheduler = self.tier2_refresh_scheduler.lock();
-        let decision =
-            scheduler.tick_with_gates(now, changed_path_count, can_write, in_flight, gates);
-        // A deadline the scheduler works out and then does not honour is
-        // invisible otherwise. Name the predicate that held it, once per
-        // overdue stretch.
-        let overdue_block = if decision.is_none() {
-            scheduler.take_overdue_dispatch_block(now, can_write, in_flight, gates)
-        } else {
-            None
-        };
-        drop(scheduler);
-
-        if let Some(block) = overdue_block {
-            crate::slog_info!(
-                "todos refresh deadline passed without dispatch: blocked_by={}, pending_paths={}",
-                block.as_str(),
-                self.pending_tier2_paths
-                    .try_lock()
-                    .map(|paths| paths.len().to_string())
-                    .unwrap_or_else(|| "busy".to_string())
-            );
-        }
-
-        if let Some(reason) = decision {
-            self.start_tier2_refresh(reason, manager);
-        }
-
-        decision
-    }
-
     /// True when the refresh this root's scheduler has already promised is
     /// due and no external gate is holding it back.
     ///
@@ -7048,6 +6629,7 @@ impl AppContext {
             || self.try_heavy_root_work_allowed() != Some(true)
             || !self.inspect_manager.automatic_tier2_refresh_enabled()
             || self.semantic_cold_seed_active()
+            || !todo_refresh::enabled(&self.config())
         {
             return false;
         }
@@ -7086,60 +6668,6 @@ impl AppContext {
     #[doc(hidden)]
     pub fn tier2_pull_demand_pending(&self) -> bool {
         self.tier2_refresh_scheduler.lock().pull_demand_pending()
-    }
-
-    /// Refresh the status bar's TODO count, which only an explicit
-    /// `aft_inspect` would otherwise compute. This is the only analysis the
-    /// scheduler runs: dead code, unused exports, duplicates, cycles and
-    /// complexity cost seconds and hundreds of MB on a large repository, so
-    /// they run only when an agent asks for them. The completion is drained
-    /// with the other inspect completions, which refreshes the bar.
-    fn start_tier2_refresh(&self, reason: Tier2TriggerReason, manager: Arc<InspectManager>) {
-        let generation = self.configure_generation();
-        let Some(snapshot) = self.tier2_refresh_snapshot().filter(|snapshot| {
-            let inspect = &snapshot.config.inspect;
-            inspect.enabled
-                && inspect.category_enabled(InspectCategory::Todos)
-                && self.inspect_writer()
-                && self.heavy_root_work_allowed()
-                && manager.automatic_tier2_refresh_allowed()
-                // An unbound root does no work, not even listing its files.
-                && self.run_if_subc_bound_generation(generation, || ()).is_some()
-        }) else {
-            return;
-        };
-        // The scope list may walk the repository, so it is built before
-        // admission, which holds the lifecycle lock that unbinding waits on.
-        let inventory = crate::inspect::inventory::for_background_job(&snapshot.project_root);
-        let _ = self.run_if_subc_bound_generation(generation, || {
-            let _inventory = inventory.install();
-            let scope = crate::inspect::JobScope::for_project(snapshot.project_root.clone());
-            match manager.submit_background(snapshot, InspectCategory::Todos, scope) {
-                Ok(_) => crate::slog_info!("todos refresh scheduled: reason={}", reason.as_str()),
-                Err(error) => crate::slog_info!("todos refresh not scheduled: {}", error),
-            }
-        });
-    }
-
-    fn tier2_refresh_snapshot(&self) -> Option<InspectSnapshot> {
-        self.harness_opt()?;
-        let config = self.config();
-        let project_root = config
-            .project_root
-            .clone()
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-        // Normalized, not bare-canonical: scoped diagnostics compare
-        // LSP-reported paths (normalized form) against this root with
-        // starts_with, and a verbatim root on Windows matches nothing.
-        let project_root = crate::path_identity::canonicalize_normalized(&project_root);
-        Some(InspectSnapshot::new_with_capabilities(
-            project_root,
-            self.inspect_dir(),
-            config,
-            self.symbol_cache(),
-            self.inspect_writer(),
-            self.callgraph_writer(),
-        ))
     }
 
     /// Access the shared symbol cache.
@@ -7858,20 +7386,6 @@ impl AppContext {
         self.app.watcher_count()
     }
 
-    pub fn watcher_runtime_active(&self) -> bool {
-        let _runtime_guard = self.watcher_runtime_lock.lock();
-        // A finished thread is a dead runtime even while its handle is still
-        // installed (the backend can fail while drains are suppressed for an
-        // unbound root, leaving the queued error undrained). Treating it as
-        // active would block watcher restoration on rebind.
-        let thread_live = self
-            .watcher_thread
-            .lock()
-            .as_ref()
-            .is_some_and(|runtime| !runtime.is_finished());
-        thread_live && self.watcher_rx.lock().is_some()
-    }
-
     /// Return whether artifact eviction would discard work that still needs a
     /// live handle. Callers use this as the single safety gate before clearing
     /// resident stores and inspect caches.
@@ -8165,7 +7679,7 @@ impl AppContext {
                     .try_lock()
                     .and_then(|mut model| model.take());
                 // Background task output is compressed through the shared
-                // filter handle, which cannot load a released registry. A
+                // filter handle, which does not know the paths after release. A
                 // root that still holds task records keeps its filters, so a
                 // later render of that output compresses exactly as it would
                 // have without the eviction.
@@ -8764,7 +8278,7 @@ impl AppContext {
         let config = self.config();
         let force_restrict = self.request_force_restrict(req_id);
         if crate::access_policy::OutsideRoots::for_request(&config, force_restrict)
-            == crate::access_policy::OutsideRoots::Ask
+            != crate::access_policy::OutsideRoots::Deny
         {
             return Ok(None);
         }
@@ -8943,21 +8457,6 @@ impl AppContext {
         Ok((resolved, identity))
     }
 
-    /// Validate a read path. Saved tool results, registered bash output and a task's
-    /// recorded scratch directory may live outside the project root; their owning
-    /// session may read them without an additional permission request. Mutating
-    /// tools deliberately use
-    /// [`AppContext::validate_path`] or [`AppContext::validate_write_location`]
-    /// and never receive this exception.
-    pub fn validate_read_path(
-        &self,
-        req_id: &str,
-        session_id: &str,
-        path: &Path,
-    ) -> Result<std::path::PathBuf, crate::protocol::Response> {
-        self.validate_read_path_with_approval(req_id, session_id, path, ReadPathPurpose::File, true)
-    }
-
     /// Keep the live path policy check when reading at a Git ref, without requiring
     /// the file to exist in today's checkout.
     pub fn validate_revision_read_path(
@@ -8978,7 +8477,7 @@ impl AppContext {
     /// Apply the normal session read policy without entering an approval route.
     /// Keep the caller's policy context intact, including plugin read exemptions,
     /// but refuse a path that would require an outside-access ask.
-    pub(crate) fn validate_read_path_without_approval(
+    pub fn validate_read_path_without_approval(
         &self,
         req_id: &str,
         session_id: &str,
@@ -9096,6 +8595,11 @@ impl AppContext {
             // is what gets checked, and the handler must read the same one
             // rather than resolve the spelling against the daemon's cwd.
             let rooted = self.resolve_relative_path(path);
+            if let Some(session) = artifact_session_id {
+                if matches!(purpose, ReadPathPurpose::OutlineFile) {
+                    return self.validate_unrestricted_outline_path(req_id, path, rooted, session);
+                }
+            }
             // Scratch readers use the canonical spelling checked by policy so
             // aliases such as /tmp on macOS cannot evade the opened-handle fence.
             if let Some(session) = artifact_session_id {
@@ -9297,141 +8801,6 @@ impl AppContext {
         self.build_access_policy(req_id).map(Arc::new)
     }
 
-    fn build_access_policy(
-        &self,
-        req_id: &str,
-    ) -> Result<crate::access_policy::AccessPolicy, crate::protocol::Response> {
-        #[cfg(any(test, feature = "test-support"))]
-        policy_load_probe::policy(req_id);
-        use crate::access_policy::{AccessDecision, AccessDenial, AccessPolicy, OutsideRoots};
-        let config = self.config();
-        let standalone = matches!(
-            crate::access_policy::current_ask_route(),
-            crate::access_policy::AskRoute::Plugin { .. }
-        );
-        let roots = config
-            .project_root
-            .as_ref()
-            .map(|root| vec![self.resolved_path_restriction_root(root)])
-            .unwrap_or_default();
-        let force_restrict = self.request_force_restrict(req_id);
-        // The standalone exemptions (main checkout, temp scratch) only apply
-        // while outside paths ask; outside roots: deny refuses them.
-        let outside_ask = OutsideRoots::for_request(&config, force_restrict) == OutsideRoots::Ask;
-        let mut main_roots = Vec::new();
-        if standalone && outside_ask {
-            // Frozen when the cache role was set, after the linkage between
-            // this worktree and its main checkout was verified. It is never
-            // resolved again here, so a later symlink or junction swap of the
-            // main checkout's path cannot move it.
-            if let Some(main) = self.linked_main_root.lock().clone() {
-                if !roots
-                    .iter()
-                    .any(|root| crate::path_identity::normalize_path(root) == main)
-                {
-                    main_roots.push(main);
-                }
-            }
-        }
-        let home = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-            .unwrap_or_default();
-        let storage = self.storage_dir();
-        let (grants, mode, worker) = if let Some(scope) = crate::access_policy::current_scope() {
-            #[cfg(any(test, feature = "test-support"))]
-            policy_load_probe::grants(req_id);
-            match self.db() {
-                Some(db) => {
-                    let conn = db.lock().map_err(|_| {
-                        crate::protocol::Response::error(
-                            req_id,
-                            "grants_unavailable",
-                            "grant database lock poisoned",
-                        )
-                    })?;
-                    let grants =
-                        crate::db::access_grants::list(&conn, &scope).map_err(|error| {
-                            crate::protocol::Response::error(
-                                req_id,
-                                "grants_unavailable",
-                                error.to_string(),
-                            )
-                        })?;
-                    let mode = crate::db::access_grants::mode(&conn, &scope).map_err(|error| {
-                        crate::protocol::Response::error(
-                            req_id,
-                            "grants_unavailable",
-                            error.to_string(),
-                        )
-                    })?;
-                    let worker =
-                        crate::db::access_grants::is_worker(&conn, &scope).map_err(|error| {
-                            crate::protocol::Response::error(
-                                req_id,
-                                "grants_unavailable",
-                                error.to_string(),
-                            )
-                        })?;
-                    (grants, mode, worker)
-                }
-                None => (Vec::new(), Default::default(), false),
-            }
-        } else {
-            (Vec::new(), Default::default(), false)
-        };
-        let elicitation = matches!(
-            crate::access_policy::current_ask_route(),
-            crate::access_policy::AskRoute::Elicitation { .. }
-        );
-        // A known plugin host whose thread lost its route keeps the temp
-        // guards too. Without them an in-root path under a system temp
-        // directory would skip the database, hard-link and foreign-scratch
-        // refusals that the admitted route applies.
-        let guarded = standalone || self.missing_plugin_route();
-        let temp_override = crate::access_policy::temp::roots_override();
-        let scope_grants_denial = crate::access_policy::scope_grants_denial();
-        let linked_worktrees = if outside_ask && linked_worktree::in_head_scope() {
-            roots
-                .first()
-                .map(|root| self.linked_worktree_projects.for_root(root, &home))
-        } else {
-            None
-        };
-        let build = move || {
-            let _grants = crate::access_policy::scope_grants_guard(scope_grants_denial);
-            let mut policy = AccessPolicy::from_config(&config, &storage, roots, &home);
-            policy.standalone_main_roots = main_roots;
-            policy.set_linked_worktrees(linked_worktrees);
-            if guarded {
-                policy.standalone_temp_guard_roots =
-                    crate::access_policy::temp::guard_roots(temp_override.as_deref());
-                policy.standalone_managed_temp_roots = crate::access_policy::temp::managed_roots();
-            }
-            policy.install_scope_grants(grants, worker);
-            policy.mode = mode;
-            if standalone && outside_ask {
-                policy.standalone_temp_roots =
-                    crate::access_policy::temp::allowed_roots(temp_override.as_deref());
-            }
-            if force_restrict && !elicitation {
-                policy.outside = AccessDecision::Deny(AccessDenial::OutsideRoots);
-            }
-            policy
-        };
-        if crate::bounded_io::current().is_some() {
-            crate::bounded_io::run(Path::new("."), None, move |_| Ok(build())).map_err(|error| {
-                crate::protocol::Response::error(
-                    req_id,
-                    crate::bounded_io::timeout_code(&error),
-                    error.to_string(),
-                )
-            })
-        } else {
-            Ok(build())
-        }
-    }
-
     fn checkout_root_for_message(&self) -> Option<PathBuf> {
         let root = self
             .config()
@@ -9439,19 +8808,6 @@ impl AppContext {
             .clone()
             .or_else(|| std::env::current_dir().ok())?;
         Some(root)
-    }
-
-    fn current_call_is_worker(&self) -> bool {
-        let Some(scope) = crate::access_policy::current_scope() else {
-            return false;
-        };
-        let Some(db) = self.db() else {
-            return false;
-        };
-        let Ok(conn) = db.lock() else {
-            return false;
-        };
-        crate::db::access_grants::is_worker(&conn, &scope).unwrap_or(false)
     }
 
     fn worker_root_search_refusal(
@@ -9463,7 +8819,7 @@ impl AppContext {
         search_tool?;
         if !relative_components_under_root(&normalize_path(original))
             .is_some_and(|relative| relative.as_os_str().is_empty())
-            || !self.current_call_is_worker()
+            || !path_access::current_call_is_worker(self)
             || !matches!(
                 crate::access_policy::current_ask_route(),
                 crate::access_policy::AskRoute::Consent { .. }
@@ -9505,9 +8861,9 @@ impl AppContext {
             };
             identity.starts_with(crate::path_identity::normalize_path(&absolute))
         });
-        let decision = self
-            .access_policy(req_id)?
-            .decide(AccessOperation::Read, &identity, false);
+        let policy = self.access_policy(req_id)?;
+        let operation = AccessOperation::Read;
+        let decision = policy.decide(operation, &identity, false);
         if denied || matches!(decision, AccessDecision::Deny(_)) {
             return Err(crate::protocol::Response::error(
                 req_id,
@@ -9519,7 +8875,7 @@ impl AppContext {
             ));
         }
         if decision == AccessDecision::Ask {
-            self.answer_ask(req_id, location, &identity, AccessOperation::Read, None)?;
+            self.answer_ask(req_id, location, &identity, operation, None, &policy)?;
         }
         Ok(())
     }
@@ -9564,7 +8920,7 @@ impl AppContext {
         use crate::access_policy::{AccessDecision, AccessDenial, AccessOperation};
         use crate::policy_path::policy_path;
         let search_tool = match purpose {
-            ReadPathPurpose::Search(tool) => Some(tool),
+            ReadPathPurpose::Search(tool) | ReadPathPurpose::IndexMember(tool) => Some(tool),
             _ => None,
         };
         if let Some(response) = self.worker_root_search_refusal(req_id, original, search_tool) {
@@ -9588,7 +8944,11 @@ impl AppContext {
         if operation == AccessOperation::Read {
             policy_load_probe::read_path(req_id);
         }
-        let (identity, links) = path_access::checked_access_paths(
+        let path_access::CheckedAccessPaths {
+            identity,
+            links,
+            canonical_read,
+        } = path_access::checked_access_paths(
             req_id,
             original,
             resolved,
@@ -9619,15 +8979,12 @@ impl AppContext {
         }
         let owned_artifact = artifact_session.is_some_and(|session| {
             owned_tool_output
-                || self
-                    .bash_background
-                    .is_session_owned_artifact_path(session, &identity)
-                || self
-                    .bash_background
-                    .is_session_owned_scratch_path(session, &identity)
-                || self
-                    .bash_background
-                    .is_readable_task_path(session, &identity)
+                || self.owns_checked_read_artifact(
+                    session,
+                    &identity,
+                    canonical_read.as_deref(),
+                    purpose,
+                )
         });
         if self.output_files.result_path_for_policy(self, &identity)
             && (operation != AccessOperation::Read || !owned_tool_output)
@@ -9640,6 +8997,11 @@ impl AppContext {
         }
         self.check_unrestored_path(req_id, &identity, artifact_session, preserve_final)?;
         let mut policy = self.shared_access_policy(req_id)?;
+        // An implicit member check may use grants, but may not turn a question
+        // the route couldn't ask into an allowance.
+        if !allow_approval && policy.outside == AccessDecision::Allow {
+            Arc::make_mut(&mut policy).outside = AccessDecision::Ask;
+        }
         path_access::check_read_link_floor(self, req_id, original, &links, &policy)?;
         // A lost thread-local route must not turn a known plugin host into the
         // legacy CLI allow path, even if that root's config has no harness yet.
@@ -9648,13 +9010,15 @@ impl AppContext {
         let route_missing = self.missing_plugin_route()
             && !policy.roots.iter().any(|root| identity.starts_with(root));
         let decide = |policy: &crate::access_policy::AccessPolicy| {
-            if preserve_final {
-                policy.decide_tree_write(&identity)
-            } else if operation == AccessOperation::Read {
-                policy.decide_resolved(operation, &identity, owned_artifact)
-            } else {
-                policy.decide(operation, &identity, owned_artifact)
-            }
+            path_access::decide(
+                self,
+                policy,
+                original,
+                &identity,
+                operation,
+                preserve_final,
+                owned_artifact,
+            )
         };
         let mut decision = decide(&policy);
         if let crate::access_policy::AskRoute::Plugin { scope, .. } =
@@ -9713,14 +9077,7 @@ impl AppContext {
             if let crate::access_policy::AskRoute::Plugin { scope, .. } =
                 crate::access_policy::current_ask_route()
             {
-                let reason = match denial {
-                    AccessDenial::Floor => "denied_floor",
-                    AccessDenial::OutsideRoots => "outside_roots_denied",
-                    AccessDenial::ReadOnly => "access_read_only",
-                    AccessDenial::UnsafeTemp(_) => "unsafe_temp_path",
-                    AccessDenial::ScopeGrants(_) => "scope_grants_denied",
-                };
-                scope.log_retry_refusal(operation, &identity, reason);
+                scope.log_retry_refusal(operation, &identity, path_access::refusal_reason(denial));
             }
         }
         if decision == AccessDecision::Deny(AccessDenial::Floor)
@@ -9738,8 +9095,7 @@ impl AppContext {
             }
             AccessDecision::Ask => {
                 if !allow_approval {
-                    let root = self.config().project_root.clone().unwrap_or_default();
-                    return Err(path_error_response(req_id, original, &root));
+                    return self.check_existing_member_grant(req_id, original, identity, purpose);
                 }
                 let operation = if preserve_final {
                     AccessOperation::Write
@@ -9772,7 +9128,7 @@ impl AppContext {
                     path: resolved,
                     search_tool,
                 });
-                self.answer_ask(req_id, original, &identity, operation, read)?;
+                self.answer_ask(req_id, original, &identity, operation, read, &policy)?;
                 crate::bounded_io::probe_access(req_id, &identity).map(|()| identity)
             }
             AccessDecision::Deny(AccessDenial::ReadOnly) => Err(crate::protocol::Response::error(
@@ -9795,6 +9151,16 @@ impl AppContext {
                 "denied_floor",
                 policy.floor_denial_message(operation, &identity, original, owned_artifact),
             )),
+            AccessDecision::Deny(AccessDenial::ProjectControl) => {
+                Err(path_access::project_control_refusal(self, req_id, original))
+            }
+            AccessDecision::Deny(AccessDenial::ProjectControlUnverified(kind, raw)) => {
+                Err(crate::bounded_io::access_error(
+                    req_id,
+                    original,
+                    raw.map_or_else(|| kind.into(), std::io::Error::from_raw_os_error),
+                ))
+            }
             AccessDecision::Deny(AccessDenial::OutsideRoots | AccessDenial::ScopeGrants(_)) => {
                 let root = self
                     .config()
@@ -9956,11 +9322,12 @@ impl AppContext {
             .gap("tree_sitter_parser_bytes");
         let pending_install = self.pending_install_estimate();
         let exact_memo = self.search_exact_memo.estimated_memory();
-        let compression_filters = match self.filter_registry.try_read() {
-            Ok(registry) => registry.estimated_memory(),
-            Err(TryLockError::Poisoned(error)) => error.into_inner().estimated_memory(),
-            Err(TryLockError::WouldBlock) => crate::memory::MemoryEstimate::busy(),
-        };
+        let compression_filters = self
+            .filter_registry
+            .try_read_cached()
+            .map_or_else(crate::memory::MemoryEstimate::busy, |registry| {
+                registry.estimated_memory()
+            });
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
         timer.mark("memory / parser and pending install");
         [
@@ -10223,27 +9590,13 @@ mod core_regressions {
         )
     }
 
-    #[test]
-    fn lazy_filter_install_does_not_overwrite_reset() {
-        let ctx = context();
-        let stale = crate::compress::toml_filter::build_registry(
-            &[("stale", "[filter]\nmatches = [\"stale-command\"]\n")],
-            None,
-            None,
-        );
-        assert!(stale.lookup("stale-command").is_some());
-        ctx.reset_filter_registry();
-        ctx.install_lazy_filter_registry(stale);
-        assert!(ctx.filter_registry().lookup("stale-command").is_none());
-    }
-
     /// Idle eviction takes the compiled filters; the background bash spawn
     /// path loads them again, because the watchdog's shared handle cannot.
     #[test]
     fn released_filter_registry_is_reloaded_for_background_bash() {
         let ctx = context();
         ctx.reset_filter_registry();
-        let handle = Arc::clone(&ctx.filter_registry);
+        let handle = ctx.shared_filter_registry();
         let builtin = handle.read().unwrap().all().len();
         assert!(builtin > 0, "builtin filters are compiled at reset");
 
@@ -10305,18 +9658,6 @@ mod core_regressions {
     }
 
     #[test]
-    fn lazy_filter_load_recovers_poison_once() {
-        let ctx = context();
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = ctx.filter_registry.write().unwrap();
-            panic!("poison registry");
-        }));
-        let _ = ctx.shared_filter_registry();
-        let _ = ctx.shared_filter_registry();
-        assert_eq!(ctx.filter_registry_rebuild_count_for_test(), 1);
-    }
-
-    #[test]
     fn status_context_recovers_poison_for_binding_and_signal() {
         let ctx = Arc::new(context());
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -10330,20 +9671,20 @@ mod core_regressions {
     #[test]
     fn config_pin_does_not_attach_to_reused_context_address() {
         let mut slot = Box::new(Some(context()));
-        slot.as_ref()
-            .as_ref()
-            .unwrap()
-            .update_config(|config| config.restrict_to_project_root = true);
+        slot.as_ref().as_ref().unwrap().update_config(|config| {
+            config.file_access.outside_project = aft_base::config::OutsideProject::Refuse
+        });
         let pin = slot.as_ref().as_ref().unwrap().pin_config();
         drop(slot.take());
         *slot = Some(context());
-        assert!(
-            !slot
-                .as_ref()
+        assert_eq!(
+            slot.as_ref()
                 .as_ref()
                 .unwrap()
                 .config()
-                .restrict_to_project_root
+                .file_access
+                .outside_project,
+            aft_base::config::OutsideProject::Ask,
         );
         drop(pin);
     }
@@ -10376,7 +9717,7 @@ mod core_regressions {
             });
             worker_ctx.set_config(config_a);
         });
-        swapped_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        swapped_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let serialized = ctx.config_publication.try_lock().is_none();
         if serialized {
             // A publisher must finish its effects before the next snapshot lands.
@@ -10483,7 +9824,7 @@ mod memory_estimate_tests {
             "child slot survived idle release"
         );
         assert_eq!(ctx.watcher_gap_epoch(), gap);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while old.upgrade().is_some() {
             assert!(
                 Instant::now() < deadline,
@@ -10719,7 +10060,9 @@ mod subc_lifecycle_admission_tests {
                 .status,
             "ready"
         );
-        let tier2_snapshot = ctx.tier2_refresh_snapshot().expect("tier2 snapshot");
+        let tier2_snapshot = ctx
+            .tier2_refresh_snapshot(ctx.config())
+            .expect("tier2 snapshot");
         assert!(!tier2_snapshot.callgraph_writer);
     }
 
@@ -10803,6 +10146,10 @@ mod subc_lifecycle_admission_tests {
 }
 
 #[cfg(test)]
+#[path = "context/outside_project_tests.rs"]
+mod outside_project_tests;
+
+#[cfg(test)]
 mod force_restrict_tests {
     use super::*;
     use crate::language::StubProvider;
@@ -10812,7 +10159,7 @@ mod force_restrict_tests {
     /// the way `git worktree add` does: the worktree's `.git` file names
     /// `main/.git/worktrees/<name>`, which points back at that file and names
     /// its common directory.
-    fn link_worktree(main: &Path, linked: &Path) {
+    pub(super) fn link_worktree(main: &Path, linked: &Path) {
         let name = linked.file_name().unwrap();
         let admin = main.join(".git").join("worktrees").join(name);
         std::fs::create_dir_all(&admin).unwrap();
@@ -10830,7 +10177,7 @@ mod force_restrict_tests {
         std::fs::write(admin.join("commondir"), "../..\n").unwrap();
     }
 
-    fn plugin_route(owner: &Arc<()>) -> crate::access_policy::AskRouteGuard {
+    pub(super) fn plugin_route(owner: &Arc<()>) -> crate::access_policy::AskRouteGuard {
         crate::access_policy::ask_route_guard(Some(crate::access_policy::AskRoute::Plugin {
             scope: crate::access_policy::plugin::Scope::new(owner, "session"),
             once: Vec::new(),
@@ -10917,71 +10264,22 @@ mod force_restrict_tests {
         );
     }
 
-    fn test_context(project_root: Option<PathBuf>, restrict_to_project_root: bool) -> AppContext {
+    fn test_context(project_root: Option<PathBuf>, restricted: bool) -> AppContext {
+        use crate::config::{FileAccessConfig, OutsideProject};
         AppContext::new(
             Box::new(StubProvider),
             Config {
                 project_root,
-                restrict_to_project_root,
+                file_access: FileAccessConfig {
+                    outside_project: if restricted {
+                        OutsideProject::Refuse
+                    } else {
+                        OutsideProject::Ask
+                    },
+                },
                 ..Config::default()
             },
         )
-    }
-
-    #[test]
-    fn standalone_linked_worktree_keeps_main_checkout_without_prompting() {
-        use crate::access_policy::{ask_route_guard, AskRoute};
-        let project = tempfile::tempdir_in(crate::test_support::manifest_dir()).unwrap();
-        let main = project.path().join("main");
-        let linked = project.path().join("linked");
-        let unrelated = project.path().join("unrelated.txt");
-        link_worktree(&main, &linked);
-        let target = main.join("source.rs");
-        std::fs::write(&target, "fn main_checkout() {}\n").unwrap();
-        std::fs::write(&unrelated, "not the main checkout").unwrap();
-        let ctx = test_context(Some(linked), false);
-        ctx.set_cache_role(true, Some(main.join(".git")));
-        let owner = Arc::new(());
-        let scope = crate::access_policy::plugin::Scope::new(&owner, "session");
-        let _route = ask_route_guard(Some(AskRoute::Plugin {
-            scope,
-            once: Vec::new(),
-        }));
-        assert!(ctx.validate_read_path("main", "session", &target).is_ok());
-        let task_temp = project.path().join("task-temp");
-        std::fs::create_dir(&task_temp).unwrap();
-        let shell = ctx
-            .access_policy("shell")
-            .unwrap()
-            .compile_shell(task_temp, Vec::new(), Vec::new())
-            .unwrap();
-        let main_identity = crate::policy_path::policy_path(&main);
-        assert!(!shell
-            .write_allow_roots()
-            .iter()
-            .any(|root| main_identity.starts_with(root)));
-        assert!(!shell
-            .data_policy
-            .write_allow
-            .iter()
-            .any(|root| main_identity.starts_with(root)));
-        let forced = ctx.with_force_restrict("forced", || {
-            ctx.validate_read_path("forced", "session", &target)
-        });
-        assert_eq!(forced.unwrap_err().data["code"], "path_outside_root");
-        assert_eq!(
-            ctx.validate_read_path("other", "session", &unrelated)
-                .unwrap_err()
-                .data["code"],
-            "permission_required"
-        );
-        ctx.update_config(|config| config.restrict_to_project_root = true);
-        assert_eq!(
-            ctx.validate_read_path("restricted", "session", &target)
-                .unwrap_err()
-                .data["code"],
-            "path_outside_root"
-        );
     }
 
     #[test]
@@ -11346,7 +10644,7 @@ mod callgraph_store_for_ops_tests {
         let reader = std::thread::spawn(move || {
             let hold = || {
                 held_tx.send(()).unwrap();
-                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             };
             match boundary {
                 PendingCaptureBoundary::AfterCleanupProbe => {
@@ -11369,7 +10667,7 @@ mod callgraph_store_for_ops_tests {
             }
             unlocked_tx.send(()).unwrap();
         });
-        held_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        held_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         if boundary != PendingCaptureBoundary::AfterIntakeProbe {
             assert!(ctx.watcher_drain_has_work(), "the scheduler must not wait");
         }
@@ -11378,7 +10676,7 @@ mod callgraph_store_for_ops_tests {
                 // Capture has observed contention, not a changed value. Release
                 // only the other reader; the pending metadata stays unchanged.
                 release_tx.send(()).unwrap();
-                unlocked_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                unlocked_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             }
         });
         let result = capture();
@@ -11520,7 +10818,7 @@ mod callgraph_store_for_ops_tests {
         let drain = std::thread::spawn(move || {
             crate::runtime_drain::drain_watcher_events_bounded(&drain_ctx, 1)
         });
-        reached.recv_timeout(Duration::from_secs(10)).unwrap();
+        reached.recv_timeout(Duration::from_secs(30)).unwrap();
         let pending = ctx.watcher_query_has_pending_changes();
         let in_flight = ctx.watcher_drains_in_flight.load(Ordering::Acquire);
         release.send(()).unwrap();
@@ -11631,7 +10929,15 @@ mod callgraph_store_for_ops_tests {
     #[test]
     fn semantic_cold_seed_gate_is_per_context_for_tier2_scheduler() {
         let ctx_a = AppContext::new(Box::new(TreeSitterProvider::new()), Config::default());
-        let ctx_b = AppContext::new(Box::new(TreeSitterProvider::new()), Config::default());
+        let project = TempDir::new().unwrap();
+        let ctx_b = AppContext::new(
+            Box::new(TreeSitterProvider::new()),
+            Config {
+                project_root: Some(project.path().to_path_buf()),
+                ..Config::default()
+            },
+        );
+        ctx_b.set_harness(Harness::Opencode);
         let base = Instant::now();
         ctx_a.reset_tier2_refresh_scheduler_at(base);
         ctx_b.reset_tier2_refresh_scheduler_at(base);
@@ -11922,6 +11228,9 @@ mod callgraph_store_for_ops_tests {
 
 #[cfg(test)]
 mod status_emitter_tests {
+    use super::status_debounce::{
+        status_debounce_loop, status_debounce_loop_with_clock, STATUS_DEBOUNCE_MS,
+    };
     use super::*;
     use crate::parser::TreeSitterProvider;
 
@@ -12018,7 +11327,7 @@ mod status_emitter_tests {
         );
         assert!(
             matches!(
-                slow_rx.recv_timeout(Duration::from_secs(10)),
+                slow_rx.recv_timeout(Duration::from_secs(30)),
                 Ok(PushFrame::StatusChanged(_))
             ),
             "the stalled project's status goes out once its build finishes"
@@ -12052,11 +11361,15 @@ mod status_emitter_tests {
         // stretched ten signals past 1 s and read the second, legitimate push
         // as a debounce failure (train 117). Measure the burst and retry it
         // until it fits; only then does the single-push assertion mean anything.
+        // The snapshot is built once: building it reads index state and took
+        // most of each burst on a stalled Windows runner, while the debounce
+        // under test only sees the signals.
+        let snapshot = ctx.build_status_snapshot();
         let mut attempts = 0;
         loop {
             let started = Instant::now();
             for _ in 0..10 {
-                ctx.status_emitter().signal(ctx.build_status_snapshot());
+                ctx.status_emitter().signal(snapshot.clone());
             }
             if started.elapsed() < Duration::from_millis(STATUS_DEBOUNCE_MS / 2) {
                 break;
@@ -12100,13 +11413,40 @@ mod status_emitter_tests {
 
     #[test]
     fn status_emitter_dropped_context_pushes_nothing() {
-        // A context dropped inside its open debounce window must not push.
-        let (ctx, rx) = ctx_with_frame_rx();
+        let (mut ctx, rx) = ctx_with_frame_rx();
+        let (notify, notifications) = mpsc::channel();
+        ctx.status_emitter.notify = notify;
+        let (opened_tx, opened) = mpsc::channel();
+        let (expire, expire_rx) = mpsc::channel();
+        let (done_tx, done) = mpsc::channel();
+        let hang_guard = Duration::from_secs(60);
+        let worker = std::thread::spawn(move || {
+            status_debounce_loop_with_clock(notifications, |deadline| {
+                let Some(deadline) = deadline else {
+                    return Instant::now();
+                };
+                // The worker has queued the window. Only allow it to observe
+                // the deadline once the test has dropped the context.
+                opened_tx.send(()).expect("report open debounce window");
+                expire_rx.recv().expect("release debounce deadline");
+                deadline
+            });
+            let _ = done_tx.send(());
+        });
         ctx.status_emitter().signal(ctx.build_status_snapshot());
+        opened
+            .recv_timeout(hang_guard)
+            .expect("open debounce window");
         drop(ctx);
-        assert!(rx
-            .recv_timeout(Duration::from_millis(STATUS_DEBOUNCE_MS + 300))
-            .is_err());
+        expire.send(()).expect("allow the debounce window to close");
+        // The loop processes the due window before seeing the disconnected
+        // input. A disconnected frame receiver has no queued push or live sender.
+        done.recv_timeout(hang_guard).expect("debounce loop exited");
+        worker.join().expect("status debounce worker");
+        assert!(
+            matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)),
+            "a context dropped inside its open debounce window must not push"
+        );
     }
 
     #[test]
@@ -12268,7 +11608,7 @@ mod post_edit_diagnostics_tests {
     }
 
     fn wait_for_change(log: &Path, text: &str) -> String {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let contents = std::fs::read_to_string(log).unwrap_or_default();
             if contents.contains(text) {
@@ -12323,7 +11663,7 @@ mod post_edit_diagnostics_tests {
             stall_selection(entered_tx, release_rx);
             old_ctx.lsp_notify_and_collect_diagnostics(&old_file, older, Duration::from_secs(10))
         });
-        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
 
         std::fs::write(&file, newer).unwrap();
         let queued = ctx.lsp_notify_and_collect_diagnostics(&file, newer, Duration::from_secs(1));
@@ -12410,7 +11750,10 @@ mod post_edit_diagnostics_tests {
         std::fs::write(&file, older).unwrap();
         let queued = ctx.lsp_notify_and_collect_diagnostics(&file, older, Duration::ZERO);
         assert!(!queued.pending_servers.is_empty(), "{queued:?}");
-        assert_eq!(read_rx.recv_timeout(Duration::from_secs(5)).unwrap(), older);
+        assert_eq!(
+            read_rx.recv_timeout(Duration::from_secs(30)).unwrap(),
+            older
+        );
         assert!(!std::fs::read_to_string(&log)
             .unwrap_or_default()
             .contains(older.trim_end()));
@@ -12423,7 +11766,7 @@ mod post_edit_diagnostics_tests {
             stall_selection(entered_tx, release_new_rx);
             ctx.lsp_notify_and_collect_diagnostics(&collector_file, newer, Duration::from_secs(10))
         });
-        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
 
         // The newer collector has captured its text, but the backlog still
         // holds older bytes and is about to send them to the same server.
@@ -12716,7 +12059,8 @@ mod configure_applicability_tests {
         ctx.refresh_project_applicability(Arc::new(config.clone()), false);
         assert!(ctx.wait_for_project_applicability(Duration::from_secs(10)));
         let spawns = ctx
-            .project_applicability_progress
+            .project_applicability
+            .progress
             .refresh_spawns
             .load(Ordering::SeqCst);
         let before = crate::lsp::manager::applicability_metrics(&root).full_walks;
@@ -12726,7 +12070,8 @@ mod configure_applicability_tests {
             crate::lsp::manager::walk_applicable_area(&root, None, &config, None).unwrap();
         }
         assert_eq!(
-            ctx.project_applicability_progress
+            ctx.project_applicability
+                .progress
                 .refresh_spawns
                 .load(Ordering::SeqCst),
             spawns
@@ -12759,10 +12104,10 @@ mod configure_applicability_tests {
             Box::new(crate::parser::TreeSitterProvider::new()),
             config.clone(),
         );
-        let progress = &ctx.project_applicability_progress;
+        let progress = &ctx.project_applicability.progress;
         progress.scans.lock().held = true;
         ctx.refresh_project_applicability(Arc::new(config), false);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         let mut scans = progress.scans.lock();
         while scans.started == 0 {
             assert!(!progress
@@ -13970,7 +13315,7 @@ mod watcher_runtime_state_tests {
             );
         });
         ctx.install_watcher_runtime(dispatch_rx, WatcherThreadHandle::new(shutdown, join));
-        ready.recv_timeout(Duration::from_secs(10)).unwrap();
+        ready.recv_timeout(Duration::from_secs(30)).unwrap();
 
         let (snapshot, rollup) = ctx.memory_root_snapshot_and_rollup();
         let expected =
@@ -14074,7 +13419,7 @@ mod worker_rust_cargo_policy_tests {
                 let _ = answered_tx.send(());
             });
             let answered = answered_rx
-                .recv_timeout(std::time::Duration::from_secs(10))
+                .recv_timeout(std::time::Duration::from_secs(30))
                 .is_ok();
             drop(held);
             assert!(

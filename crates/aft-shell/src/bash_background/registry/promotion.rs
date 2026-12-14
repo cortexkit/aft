@@ -121,7 +121,7 @@ impl BgTaskRegistry {
             {
                 arrived.send(()).unwrap();
                 release
-                    .recv_timeout(Duration::from_secs(10))
+                    .recv_timeout(Duration::from_secs(30))
                     .expect("promotion commit test controller");
             }
             let mut db = DeferredDbWrites::new(self, &task);

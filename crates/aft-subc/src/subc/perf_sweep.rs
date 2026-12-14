@@ -13,11 +13,11 @@ use subc_protocol::ErrorBody;
 
 pub(super) const OPERATION: &str = "perf.sweep";
 pub(super) const DISPATCH_BUDGET: Duration = Duration::from_secs(55);
-pub const LOG_BYTES: u64 = 8 * 1024 * 1024;
-pub const LOG_LINES: usize = 100_000;
-pub const PROFILE_BYTES: usize = 4 * 1024 * 1024;
+const LOG_BYTES: u64 = 8 * 1024 * 1024;
+const LOG_LINES: usize = 100_000;
+const PROFILE_BYTES: usize = 4 * 1024 * 1024;
 #[cfg(unix)]
-pub const STDERR_BYTES: usize = 16 * 1024;
+const STDERR_BYTES: usize = 16 * 1024;
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static IMAGE: OnceLock<Result<RunningImage, String>> = OnceLock::new();
 struct RunningImage {
@@ -41,16 +41,16 @@ fn running_image() -> Result<&'static RunningImage, String> {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Args {
+struct Args {
     #[serde(default)]
-    pub since_ms: u64,
+    since_ms: u64,
     #[serde(default = "default_seconds")]
-    pub profile_seconds: u32,
+    profile_seconds: u32,
 }
 fn default_seconds() -> u32 {
     15
 }
-pub fn arguments(envelope: &Value) -> Result<Args, ErrorBody> {
+fn arguments(envelope: &Value) -> Result<Args, ErrorBody> {
     let mut value = envelope.clone();
     if let Some(object) = value.as_object_mut() {
         object.remove("op");
@@ -71,13 +71,13 @@ pub fn arguments(envelope: &Value) -> Result<Args, ErrorBody> {
 }
 
 /// Held from admission through queued and running work, including discarded replies.
-pub struct SweepGuard<'a>(&'a AtomicBool);
+pub(super) struct SweepGuard<'a>(&'a AtomicBool);
 impl Drop for SweepGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
 }
-pub fn acquire(running: &AtomicBool) -> Result<SweepGuard<'_>, ErrorBody> {
+fn acquire(running: &AtomicBool) -> Result<SweepGuard<'_>, ErrorBody> {
     running
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .map_err(|_| ErrorBody::new("busy", "A performance sweep is already running."))?;
@@ -96,7 +96,7 @@ pub(super) fn run(envelope: &Value, limit: Instant) -> Result<Value, ErrorBody> 
     }))
 }
 
-pub fn collect(
+fn collect(
     args: &Args,
     log: &Path,
     byte_cap: u64,
@@ -186,7 +186,7 @@ fn sha256(file: &File) -> io::Result<String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
-pub fn iso_seconds(ms: u64) -> String {
+pub(super) fn iso_seconds(ms: u64) -> String {
     let seconds = ms / 1000;
     let (year, month, day) = crate::subc_format::civil_from_days((seconds / 86400) as i64);
     format!(
@@ -264,7 +264,7 @@ fn log_timestamp(line: &str) -> Option<&str> {
     Some(timestamp)
 }
 
-pub fn parse_log(
+fn parse_log(
     input: impl Read,
     since_ms: u64,
     until_ms: u64,
@@ -434,7 +434,7 @@ pub fn parse_log(
     )
 }
 
-pub fn summarize_profile(profile: Value) -> Result<(Vec<Value>, usize), String> {
+fn summarize_profile(profile: Value) -> Result<(Vec<Value>, usize), String> {
     let mut threads = profile
         .get("threads")
         .and_then(Value::as_array)
@@ -509,7 +509,7 @@ fn profile(seconds: u32, limit: Instant) -> Result<Value, String> {
     ))
 }
 
-pub fn profile_result(result: Result<Vec<u8>, String>) -> Result<Value, String> {
+fn profile_result(result: Result<Vec<u8>, String>) -> Result<Value, String> {
     let bytes = result.map_err(|error| {
         // The CLI preserves an unsymbolicated sample only after debug-artifact
         // lookup or symbolication fails. Sampling failures keep their own cause.
@@ -656,7 +656,7 @@ impl ChildCapture {
 }
 
 #[cfg(unix)]
-pub fn child_output(
+fn child_output(
     exe: &Path,
     args: &[&str],
     deadline: Instant,
@@ -749,3 +749,7 @@ pub fn child_output(
         .map(|()| stdout.bytes)
         .map_err(|reason| stderr.failure(reason))
 }
+
+#[cfg(test)]
+#[path = "perf_sweep_tests.rs"]
+mod tests;

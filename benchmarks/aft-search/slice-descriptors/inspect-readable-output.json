@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["crates/aft/tests/integration/inspect_command_test.rs"],
+  "note": "Changes inspect text and its tests only; no search ranking or routing changes."
+}

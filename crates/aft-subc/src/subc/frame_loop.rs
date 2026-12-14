@@ -13,9 +13,9 @@ pub(super) const RELIABLE_PUSH_DRAIN_BUDGET: usize = 32;
 
 /// Runs the `ModuleHello` → `HelloAck` sequence and the control/route loop.
 /// Stops on connection EOF, channel-0 Goodbye, or an executor response that requests whole-connection teardown.
-pub(super) async fn run_module_loop_with_task_scopes<R, W>(
-    mut read: R,
-    mut write: W,
+pub(super) async fn run_module_loop_with_task_scopes(
+    mut read: Box<dyn AsyncRead + Unpin + Send>,
+    mut write: Box<dyn AsyncWrite + Unpin + Send>,
     connection_file_path: &Path,
     shared_app: Arc<App>,
     executor: Arc<Executor>,
@@ -31,11 +31,7 @@ pub(super) async fn run_module_loop_with_task_scopes<R, W>(
     using_registration: bool,
     #[cfg(test)] standing_actor_override: Option<Arc<standing::StandingActor>>,
     #[cfg(test)] mut watchdog_test: Option<stall_watchdog::FrameLoopTestHooks>,
-) -> Result<ModuleLoopExit, SubcError>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
+) -> Result<ModuleLoopExit, SubcError> {
     let spawn_role = readiness::SpawnRole::from_process_env();
     let manage_settings = startup_ctx.is_some();
     let hello = settings::negotiate(
@@ -145,8 +141,9 @@ where
     } else {
         None
     };
-    let _legacy_settings = (!gated && startup_ctx.is_some())
-        .then(|| settings::LegacySettings::watch(user_config_path.as_deref(), &executor));
+    let _legacy_settings = startup_ctx.as_ref().filter(|_| !gated).map(|ctx| {
+        settings::LegacySettings::watch(user_config_path.as_deref(), ctx, &executor, &control)
+    });
     let _approved_config = startup_ctx
         .as_ref()
         .filter(|_| gated)
@@ -200,21 +197,18 @@ where
     let readiness_task = readiness::spawn(control.clone(), spawn_role, hello_at, session.clone());
 
     let shutdown = Arc::new(Notify::new());
-    // Drain-tick deadline is tracked manually and checked at the TOP of every
-    // loop turn rather than as an Interval select arm: the select below is
-    // `biased` (bind completions first), and biased polling means a saturated
-    // higher arm (sustained lossy push traffic keeps lossy_rx always-ready)
-    // would starve every arm below it, including a timer arm — leaving
-    // backpressured reliable frames parked in the retry buffer past their
-    // delivery deadline. The pre-turn check cannot be starved by arm order;
-    // the sleep_until arm below only exists to wake an otherwise-idle loop.
+    // Check the drain deadline before each turn: a saturated arm in the biased
+    // select could starve a timer and leave backpressured reliable frames in
+    // the retry buffer past their delivery deadline.
+    // The sleep_until arm only wakes an otherwise-idle loop.
     let mut next_drain_at = tokio::time::Instant::now() + DRAIN_TICK_PERIOD;
     let mut next_maintenance_at = next_drain_at;
     let mut root_presence = RootPresenceProbe::new();
     let mut orphaned_children = maintenance_probes::OrphanedChildrenProbe::new();
     let standing_actor = Arc::new(
         standing::StandingActor::new(Arc::clone(&shared_app), Arc::clone(&executor))
-            .with_startup_storage_dir(storage_dir),
+            .with_startup_storage_dir(storage_dir)
+            .with_process_context(startup_ctx.clone()),
     );
     #[cfg(test)]
     let standing_actor = standing_actor_override.unwrap_or(standing_actor);
@@ -260,16 +254,20 @@ where
     let lossy_seq = Arc::new(AtomicU64::new(0));
     let (reliable_tx, mut reliable_rx) =
         push::ReliableIngress::channel(dispatch_path_metrics.completion_delivery.ingress.clone());
-    let (fleet_status_client, fleet_status_task) =
-        spawn_fleet_status_dial(connection_file_path, 64);
     // Serves the gh shim's bot-write relay on management routes; it dials
-    // prefrontal and plexus over its own connection, off the frame loop.
+    // Plexus over its own connection, off the frame loop.
     let (_worker_read_service, mut worker_read_scopes) =
         crate::gh_shim_worker_broker::install(Arc::clone(&gh_relay));
-    consent::install_subc_transport(connection_file_path);
+    consent::install_subc_transport(connection_file_path, &shared_app);
     let _expiry = consent::expiry::start(shared_app.clone(), storage_dir.join("aft.db"));
-    let a0 = gh_shim_session::with_refresh_worker(a0, connection_file_path, control.clone());
-    let (bus_worker, bus_health) = task_scope_runtime::start_publication_services(
+    let a0 = gh_shim_session::with_refresh_worker(
+        a0,
+        connection_file_path,
+        control.clone(),
+        &shared_app,
+        storage_dir,
+    );
+    let (bus_worker, bus_health, _spend_reporter) = task_scope_runtime::start_publication_services(
         connection_file_path,
         &shared_app,
         storage_dir,
@@ -281,7 +279,6 @@ where
         reliable_tx,
         lossy_overflow: Arc::clone(&lossy_overflow),
         lossy_seq,
-        fleet_status_client: fleet_status_client.clone(),
     };
     let connection_cancel = PersistentCancelSignal::new();
     let mut installed_route_epochs: HashMap<u16, u32> = HashMap::new();
@@ -311,6 +308,7 @@ where
         HashMap::new();
     let mut bg_unacked_keys_by_root: HashMap<ProjectRootId, HashSet<String>> = HashMap::new();
     let mut root_channels = RootChannels::default();
+    let mut project_folders = project_folders::Projects::default();
     let mut settings_waits = settings::BindWaits::default();
     let mut session_identity = SessionIdentities::default();
     let mut push_buffer = PushBuffer::default();
@@ -325,7 +323,7 @@ where
     let mut next_bash_ask_corr: u64 = 1;
     let mut route_bash_cancels: HashMap<RouteChannel, bash::RouteBashCancel> = HashMap::new();
     let active_tool_calls: ActiveToolCalls = Arc::new(StdMutex::new(HashMap::new()));
-    let gh_relay_requests = gh_relay_wait::Requests::default();
+    let management_waits = management_wait::Requests::default();
     let pending_deferred_setups = Arc::new(PendingDeferredSetups::default());
     let (deferred_replies, deferred_reply_task) =
         deferred_reply::Delivery::spawn(&writer_tx, &dispatch_path_metrics, &shutdown);
@@ -1112,6 +1110,7 @@ where
                                 permissions::spawn_request(
                                     &writer_tx, &dispatch_path_metrics, &decoded.frame,
                                     identity, body, &shared_app, &executor, &remote_calls.bash,
+                                    &control, &management_waits, drain_progress.is_some(),
                                 );
                                 continue;
                             }
@@ -1233,7 +1232,7 @@ where
                                 &dispatch_path_metrics,
                                 true,
                                 gh_shim_session::route_scopes(&routes, &speech, storage_dir),
-                                &gh_relay_requests,
+                                &management_waits,
                                 module_drain.is_active(),
                             );
                             Ok(())
@@ -1329,7 +1328,7 @@ where
                         let channel = route_key(frame.header.channel, frame.header.epoch);
                         let corr = frame.header.corr;
                         if remote_calls.cancel(channel, corr) || shells_service.cancel(channel, corr).await { continue; }
-                        if gh_relay_requests.cancel(channel, corr) {
+                        if management_waits.cancel(channel, corr) {
                             continue;
                         }
                         if ledger_edge.cancel(channel, corr) {
@@ -1446,7 +1445,7 @@ where
                                  speech_runtime.handoff_startup();
                                   module_drain.begin(until);
                                   root_quiesce::settle_goodbye_quiesces(tokio::time::Instant::now(), true, &mut live_roots, &pending_binds, &mut root_channels, &executor);
-                                 gh_relay_requests.drain();
+                                 management_waits.drain();
                                 drain_progress = Some(drain::DrainProgress {
                                     until,
                                     quiesced_reported: false,
@@ -1820,6 +1819,7 @@ where
                 reap_idle_lsp_servers(now, &live_roots, &executor);
                 dispatch_path_metrics.mark_frame_loop_step("reap_idle_roots_with_presence", "", 0);
                 let presence = root_presence.latest();
+                let mut holds = project_folders.observe(&routes, &live_roots, connection_file_path);
                 let reap = reap_idle_roots_with_presence(
                     now,
                     &mut live_roots,
@@ -1831,6 +1831,8 @@ where
                 );
                 root_presence.request(&live_roots);
                 for root_id in &reap.forgotten_deleted_roots {
+                    project_folders.forget(root_id);
+                    holds.remove(root_id);
                     dispatch_path_metrics.mark_frame_loop_step("purge_deleted_root_residents", "", 0);
                     bg_unacked_keys_by_root.remove(root_id);
                     let reclaim_frames = purge_deleted_root_residents(
@@ -1875,6 +1877,11 @@ where
                 if reap.evicted > 0 {
                     log::debug!("subc attach: reaped {} idle root(s)", reap.evicted);
                 }
+                project_folders.reconcile(project_folders::Runtime {
+                    app: &shared_app, executor: &executor, dispatch, push: &push_senders,
+                    standing: &standing_actor, storage: storage_dir,
+                    user_config: user_config_path.as_deref(), settings: session.as_deref(),
+                }, holds, &routes, &mut live_roots, &mut root_channels, &pending_binds);
                 dispatch_path_metrics.mark_frame_loop_step("record_bg_runtime_from_snapshots", "", 0);
                 record_bg_runtime_from_snapshots(
                     &dispatch_path_metrics,
@@ -1923,6 +1930,8 @@ where
         }
     };
 
+    management_waits.drain();
+    shared_app.publish_project_folder_readers(Default::default());
     drop(claim_lifetime);
     crate::secret::consent::shutdown().await;
     shells_service.drain().await;
@@ -2033,10 +2042,6 @@ where
         &shared_app.route_delivery_sessions,
         connection_end_lsp,
     );
-
-    fleet_status_client.set_route_live(false);
-    fleet_status_task.abort();
-    let _ = fleet_status_task.await;
 
     let mut loop_result = loop_result;
     if !pending_bash_asks.is_empty() {

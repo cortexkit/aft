@@ -1,11 +1,71 @@
+use super::super::persistence::timing;
 use super::super::step_order::LedgerCall;
+use super::super::{
+    await_executor_response, DecodedFrame, DispatchPathMetrics, Executor, Lane, RouteIdentity,
+};
 use super::admission_close::Undispatched;
+use super::LedgerEdge;
 use crate::context::AppContext;
 use crate::db::call_ledger::{self as ledger, Admission, State};
 use crate::protocol::Response;
 use serde_json::json;
+use std::sync::Arc;
+use std::time::Instant;
 
 pub(super) type Admitted = (Admission, Option<Undispatched>);
+
+impl LedgerEdge {
+    pub(super) fn check_step_key(
+        &self,
+        decoded: DecodedFrame,
+        identity: &RouteIdentity,
+        candidate: LedgerCall,
+        executor: &Executor,
+        metrics: &Arc<DispatchPathMetrics>,
+        include_tool_result_body: bool,
+    ) -> Result<(), DecodedFrame> {
+        let id = format!(
+            "step-key-{}-{}",
+            decoded.frame.header.channel, decoded.frame.header.corr
+        );
+        let check = metrics
+            .step_order
+            .begin_key_check(decoded, identity, candidate.clone())?;
+        let sweep_due = self.sweep_due(&identity.root, Instant::now());
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        let rx = executor.submit_async(
+            identity.root.clone(),
+            Lane::CallLedger,
+            id.clone(),
+            Box::new(move |ctx| {
+                let result = timing::measure(|| {
+                    run(
+                        ctx,
+                        &id,
+                        candidate,
+                        None,
+                        include_tool_result_body,
+                        sweep_due,
+                    )
+                    .map(|result| result.map(|(admission, _)| admission))
+                });
+                let _ = result_tx.send(result);
+                Response::success(id, json!({}))
+            }),
+        );
+        let metrics = metrics.clone();
+        tokio::spawn(async move {
+            let response = await_executor_response(rx, "ledger-admission".into()).await;
+            metrics.step_order.key_checked_with_timing(
+                &check,
+                result_rx
+                    .await
+                    .unwrap_or((Err(response), Default::default())),
+            );
+        });
+        Ok(())
+    }
+}
 
 pub(super) fn run(
     ctx: &AppContext,
@@ -27,10 +87,10 @@ pub(super) fn run(
             json!({"retryable":false}),
         )
     };
-    let db = ctx.db().ok_or_else(|| {
+    let db = timing::slot(|| ctx.db()).ok_or_else(|| {
         unavailable("Call ledger is unavailable; no tool operation was performed.".to_owned())
     })?;
-    let conn = db.lock().map_err(|_| {
+    let conn = timing::connection(|| db.lock()).map_err(|_| {
         Response::error(
             request_id,
             "database_unavailable",

@@ -195,9 +195,24 @@
         "type": "string"
       }
     },
-    "restrict_to_project_root": {
-      "description": "Refuse file changes outside the project folder; off by default.",
-      "type": "boolean"
+    "file_access": {
+      "description": "Settings for how AFT tools access files and folders.",
+      "type": "object",
+      "properties": {
+        "outside_project": {
+          "description": "Choose whether AFT allows access outside the project, asks you, or refuses access. This applies to reads and writes. An existing grant can still permit access, and other safety checks still apply. Default: `ask`.",
+          "type": "string",
+          "enum": [
+            "allow",
+            "ask",
+            "refuse"
+          ],
+          "default": "ask",
+          "title": "Access outside the project"
+        }
+      },
+      "additionalProperties": false,
+      "title": "File access"
     },
     "indexes": {
       "description": "Choose which search indexes AFT builds in the background.",
@@ -233,7 +248,12 @@
               "indexes": {
                 "type": "array",
                 "items": {
-                  "type": "string"
+                  "type": "string",
+                  "enum": [
+                    "search",
+                    "semantic",
+                    "callgraph"
+                  ]
                 }
               }
             },
@@ -471,8 +491,37 @@
           "items": {
             "type": "string"
           }
+        },
+        "escape": {
+          "description": "Choose whether a sandboxed main agent needs your approval to run a command outside its sandbox. This setting does not apply to workers. Default: `ask`.",
+          "type": "string",
+          "enum": [
+            "allow",
+            "ask"
+          ],
+          "default": "ask",
+          "title": "Sandbox escape"
         }
-      }
+      },
+      "title": "Command sandbox"
+    },
+    "approvals": {
+      "description": "Settings for AFT approval cards.",
+      "type": "object",
+      "properties": {
+        "card_check": {
+          "description": "Choose whether to require an identity check when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets. Default: `tap`.",
+          "type": "string",
+          "enum": [
+            "tap",
+            "tap_and_check"
+          ],
+          "default": "tap",
+          "title": "Approval card check"
+        }
+      },
+      "additionalProperties": false,
+      "title": "Approvals"
     },
     "bash": {
       "description": "Control how agents run shell commands and how AFT handles their output.",
@@ -498,6 +547,16 @@
         "compress": {
           "description": "Shorten the output of common build, test and Git commands so agents read less noise.",
           "type": "boolean"
+        },
+        "project_filters": {
+          "description": "Choose whether Bash uses output filters from projects you have not trusted. This setting has no effect when Bash output compression is off. Default: `trusted_only`.",
+          "type": "string",
+          "enum": [
+            "always",
+            "trusted_only"
+          ],
+          "default": "trusted_only",
+          "title": "Project output filters"
         },
         "background": {
           "description": "Let agents run long shell commands in the background.",
@@ -590,7 +649,8 @@
             "type": "string"
           }
         }
-      }
+      },
+      "title": "Shell commands"
     },
     "shell": {
       "description": "Set up the environment that shell commands start with.",
@@ -771,7 +831,7 @@
       "type": "object",
       "properties": {
         "backend": {
-          "description": "Choose the provider that turns code into embeddings for meaning search.",
+          "description": "Choose the embedding provider for meaning search; the default is Local AI Engine.",
           "type": "string",
           "enum": [
             "fastembed",
@@ -781,12 +841,17 @@
           ]
         },
         "model": {
-          "description": "Choose the embedding model; the Synapse provider needs one.",
+          "description": "Choose the embedding model; Local AI Engine uses its default model when none is set.",
           "type": "string"
         },
         "base_url": {
           "description": "Set the base address of the embedding provider's server; OpenAI-compatible providers need one.",
           "type": "string"
+        },
+        "api_key": {
+          "description": "Name the CortexKit vault credential for the embedding provider using a {vault:<credential id>} reference.",
+          "type": "string",
+          "pattern": "^\\{vault:[\\x21-\\x7A\\x7C\\x7E]+\\}$"
         },
         "api_key_env": {
           "description": "Name the environment variable that holds the API key for the embedding provider.",
@@ -833,11 +898,11 @@
       "type": "object",
       "properties": {
         "rerank": {
-          "description": "Reorder the top search results with a ranking model; off by default.",
+          "description": "Reorder the top search results with a ranking model; on with Local AI Engine by default.",
           "type": "object",
           "properties": {
             "backend": {
-              "description": "Choose the provider that reorders search results: off, a local model, a remote server or Synapse.",
+              "description": "Choose the reranking provider; the default is Local AI Engine.",
               "type": "string",
               "enum": [
                 "off",
@@ -847,12 +912,17 @@
               ]
             },
             "model": {
-              "description": "Choose the reranking model; the remote and Synapse providers need one.",
+              "description": "Choose the reranking model; a remote server needs one, and Local AI Engine uses its default when none is set.",
               "type": "string"
             },
             "endpoint": {
               "description": "Set the base address of the remote reranking server.",
               "type": "string"
+            },
+            "api_key": {
+              "description": "Name the CortexKit vault credential for the remote reranking server using a {vault:<credential id>} reference.",
+              "type": "string",
+              "pattern": "^\\{vault:[\\x21-\\x7A\\x7C\\x7E]+\\}$"
             },
             "api_key_env": {
               "description": "Name the environment variable that holds the API key for the remote reranking server.",
@@ -1114,9 +1184,24 @@
               "type": "string"
             }
           },
-          "restrict_to_project_root": {
-            "description": "Refuse file changes outside the project folder; off by default.",
-            "type": "boolean"
+          "file_access": {
+            "description": "Settings for how AFT tools access files and folders.",
+            "type": "object",
+            "properties": {
+              "outside_project": {
+                "description": "Choose whether AFT allows access outside the project, asks you, or refuses access. This applies to reads and writes. An existing grant can still permit access, and other safety checks still apply. Default: `ask`.",
+                "type": "string",
+                "enum": [
+                  "allow",
+                  "ask",
+                  "refuse"
+                ],
+                "default": "ask",
+                "title": "Access outside the project"
+              }
+            },
+            "additionalProperties": false,
+            "title": "File access"
           },
           "indexes": {
             "description": "Choose which search indexes AFT builds in the background.",
@@ -1152,7 +1237,12 @@
                     "indexes": {
                       "type": "array",
                       "items": {
-                        "type": "string"
+                        "type": "string",
+                        "enum": [
+                          "search",
+                          "semantic",
+                          "callgraph"
+                        ]
                       }
                     }
                   },
@@ -1391,7 +1481,8 @@
                   "type": "string"
                 }
               }
-            }
+            },
+            "title": "Command sandbox"
           },
           "bash": {
             "description": "Control how agents run shell commands and how AFT handles their output.",
@@ -1417,6 +1508,13 @@
               "compress": {
                 "description": "Shorten the output of common build, test and Git commands so agents read less noise.",
                 "type": "boolean"
+              },
+              "runon_env": {
+                "description": "Choose which variables set in bash.env also go to commands on the remote build server.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               },
               "background": {
                 "description": "Let agents run long shell commands in the background.",
@@ -1501,15 +1599,9 @@
                 "additionalProperties": {
                   "type": "string"
                 }
-              },
-              "runon_env": {
-                "description": "Choose which variables set in bash.env also go to commands on the remote build server.",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
               }
-            }
+            },
+            "title": "Shell commands"
           },
           "shell": {
             "description": "Set up the environment that shell commands start with.",
@@ -1690,7 +1782,7 @@
             "type": "object",
             "properties": {
               "backend": {
-                "description": "Choose the provider that turns code into embeddings for meaning search.",
+                "description": "Choose the embedding provider for meaning search; the default is Local AI Engine.",
                 "type": "string",
                 "enum": [
                   "fastembed",
@@ -1700,12 +1792,17 @@
                 ]
               },
               "model": {
-                "description": "Choose the embedding model; the Synapse provider needs one.",
+                "description": "Choose the embedding model; Local AI Engine uses its default model when none is set.",
                 "type": "string"
               },
               "base_url": {
                 "description": "Set the base address of the embedding provider's server; OpenAI-compatible providers need one.",
                 "type": "string"
+              },
+              "api_key": {
+                "description": "Name the CortexKit vault credential for the embedding provider using a {vault:<credential id>} reference.",
+                "type": "string",
+                "pattern": "^\\{vault:[\\x21-\\x7A\\x7C\\x7E]+\\}$"
               },
               "api_key_env": {
                 "description": "Name the environment variable that holds the API key for the embedding provider.",
@@ -1752,11 +1849,11 @@
             "type": "object",
             "properties": {
               "rerank": {
-                "description": "Reorder the top search results with a ranking model; off by default.",
+                "description": "Reorder the top search results with a ranking model; on with Local AI Engine by default.",
                 "type": "object",
                 "properties": {
                   "backend": {
-                    "description": "Choose the provider that reorders search results: off, a local model, a remote server or Synapse.",
+                    "description": "Choose the reranking provider; the default is Local AI Engine.",
                     "type": "string",
                     "enum": [
                       "off",
@@ -1766,12 +1863,17 @@
                     ]
                   },
                   "model": {
-                    "description": "Choose the reranking model; the remote and Synapse providers need one.",
+                    "description": "Choose the reranking model; a remote server needs one, and Local AI Engine uses its default when none is set.",
                     "type": "string"
                   },
                   "endpoint": {
                     "description": "Set the base address of the remote reranking server.",
                     "type": "string"
+                  },
+                  "api_key": {
+                    "description": "Name the CortexKit vault credential for the remote reranking server using a {vault:<credential id>} reference.",
+                    "type": "string",
+                    "pattern": "^\\{vault:[\\x21-\\x7A\\x7C\\x7E]+\\}$"
                   },
                   "api_key_env": {
                     "description": "Name the environment variable that holds the API key for the remote reranking server.",

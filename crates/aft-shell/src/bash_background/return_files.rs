@@ -862,18 +862,26 @@ mod receiver {
                 )
             });
             let directory_stat = fstat(directory.as_raw_fd()).map_err(local)?;
-            let placed = if directory_stat.st_dev == staged_stat.st_dev && !copy_for_test() {
+            let renamed = if directory_stat.st_dev == staged_stat.st_dev {
                 staged
                     .file
                     .set_permissions(fs::Permissions::from_mode(mode))
                     .map_err(local)?;
-                rename_at(
+                match rename_at(
                     self.private.as_raw_fd(),
                     &staged.name,
                     directory.as_raw_fd(),
                     &name,
-                )
-                .map_err(local)?;
+                ) {
+                    Ok(()) => true,
+                    // Separate mounts can share a device number but still reject a rename.
+                    Err(error) if error.raw_os_error() == Some(libc::EXDEV) => false,
+                    Err(error) => return Err(local(error)),
+                }
+            } else {
+                false
+            };
+            let placed = if renamed {
                 staged_stat
             } else {
                 self.copy_and_publish(
@@ -1148,7 +1156,7 @@ mod receiver {
         pub(crate) static COPY_READS_FOR_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
-    /// Take the other-filesystem path even on one filesystem, for tests.
+    /// Make the rename from private staging fail as if it crossed a mount.
     #[cfg(test)]
     pub(crate) fn with_copy_for_test<T>(run: impl FnOnce() -> T) -> T {
         COPY_FOR_TEST.with(|copy| copy.set(true));
@@ -1225,13 +1233,6 @@ mod receiver {
     fn stopped_for_test(_error: &io::Error) -> bool {
         #[cfg(test)]
         return _error.to_string() == STOPPED_FOR_TEST;
-        #[cfg(not(test))]
-        false
-    }
-
-    fn copy_for_test() -> bool {
-        #[cfg(test)]
-        return COPY_FOR_TEST.with(std::cell::Cell::get);
         #[cfg(not(test))]
         false
     }
@@ -1341,6 +1342,10 @@ mod receiver {
     }
 
     fn rename_at(from_dir: RawFd, from: &OsStr, to_dir: RawFd, to: &OsStr) -> io::Result<()> {
+        #[cfg(test)]
+        if from_dir != to_dir && COPY_FOR_TEST.with(std::cell::Cell::get) {
+            return Err(io::Error::from_raw_os_error(libc::EXDEV));
+        }
         let from = c_name(from)?;
         let to = c_name(to)?;
         // SAFETY: both directories are open and both names outlive the call.

@@ -230,28 +230,4 @@ mod tests {
             }
         }
     }
-
-    #[test]
-    fn normalize_include_module_strips_delimiters_and_infers_kind() {
-        // Angle/system delimiter.
-        assert_eq!(
-            normalize_include_module("<vector>"),
-            ("vector".to_string(), Some(C_INCLUDE_SYSTEM_KIND))
-        );
-        // Quote/local delimiter.
-        assert_eq!(
-            normalize_include_module("\"foo/bar.h\""),
-            ("foo/bar.h".to_string(), Some(C_INCLUDE_LOCAL_KIND))
-        );
-        // Surrounding whitespace tolerated.
-        assert_eq!(
-            normalize_include_module("  <stdio.h>  "),
-            ("stdio.h".to_string(), Some(C_INCLUDE_SYSTEM_KIND))
-        );
-        // Bare header: unchanged, no inferred kind (caller defaults to system).
-        assert_eq!(
-            normalize_include_module("string"),
-            ("string".to_string(), None)
-        );
-    }
 }

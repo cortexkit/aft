@@ -73,19 +73,18 @@ pub fn get_standing_root(
     conn: &Connection,
     literal_path: &str,
 ) -> Result<Option<StandingRootRecord>, StandingRootError> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT literal_path, resolved_target, resolved_git_toplevel, scoped_relative_path
          FROM standing_roots WHERE literal_path = ?1",
-        [literal_path],
-        |row| {
-            Ok(StandingRootRecord {
-                literal_path: row.get(0)?,
-                resolved_target: row.get(1)?,
-                resolved_git_toplevel: row.get(2)?,
-                scoped_relative_path: row.get(3)?,
-            })
-        },
-    )
+    )?
+    .query_row([literal_path], |row| {
+        Ok(StandingRootRecord {
+            literal_path: row.get(0)?,
+            resolved_target: row.get(1)?,
+            resolved_git_toplevel: row.get(2)?,
+            scoped_relative_path: row.get(3)?,
+        })
+    })
     .optional()
     .map_err(Into::into)
 }

@@ -4,6 +4,10 @@ use super::Shipped;
 
 /// The tool catalog the apps draw templates against. Every served view names it.
 pub(in crate::subc) const CATALOG_DIGEST: &str =
+    "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb";
+
+/// The catalog that added `FileContent` and named diffs.
+pub(in crate::subc) const FILE_CONTENT_CATALOG_DIGEST: &str =
     "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654";
 
 /// The catalog the earlier revisions named. The apps no longer draw it, but the
@@ -63,15 +67,15 @@ pub(super) fn append_bash_neutral_stop(entry: &mut Shipped) {
     entry.history.push(manifest);
 }
 
-/// Adds the revision that moves a view onto the current catalog. Write and
+/// Adds the revision that moved a view onto the file content catalog. Write and
 /// patch pages changed in the same revision, since they use
 /// parts only this catalog has: a write page shows the written file with
 /// `FileContent`, and a page about two or more files names each file in its
 /// `Diff`.
-pub(super) fn move_to_current_catalog(entry: &mut Shipped) {
+pub(super) fn append_file_content_catalog(entry: &mut Shipped) {
     let mut manifest = entry.history.last().expect("served view").clone();
     for slot in ["row", "page"] {
-        redeclare(&mut manifest.template[slot], CATALOG_DIGEST);
+        redeclare(&mut manifest.template[slot], FILE_CONTENT_CATALOG_DIGEST);
     }
     let page = match entry.tool.name.as_str() {
         "write" => Some(include_str!("write-rev8.page.ui")),
@@ -93,6 +97,28 @@ pub(super) fn append_current_file_page(entry: &mut Shipped) {
     };
     let mut manifest = entry.history.last().expect("shipped file view").clone();
     manifest.template["page"]["source"] = json!(page);
+    manifest.template_revision += 1;
+    entry.history.push(manifest);
+}
+
+pub(super) fn move_to_current_catalog(entry: &mut Shipped) {
+    let mut manifest = entry.history.last().expect("served view").clone();
+    for slot in ["row", "page"] {
+        redeclare(&mut manifest.template[slot], CATALOG_DIGEST);
+    }
+    if entry.tool.name == "bash" {
+        let tail = if manifest
+            .record_schema
+            .completion_fields
+            .contains_key("tail")
+        {
+            "{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" maxLines={1} tone={line.tone ?? \"neutral\"} text={line.text} />)}"
+        } else {
+            ""
+        };
+        manifest.template["page"]["source"] =
+            json!(include_str!("bash-shell-output.page.ui").replace("$BASH_COMPLETION_TAIL", tail));
+    }
     manifest.template_revision += 1;
     entry.history.push(manifest);
 }

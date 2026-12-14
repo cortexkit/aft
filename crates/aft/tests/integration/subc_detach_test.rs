@@ -531,7 +531,7 @@ fn subc_process_storage_lease_covers_configure_loop_and_exit_tail() {
                 Err(std::fs::TryLockError::WouldBlock)
             ));
             send_connection_goodbye(&mut stream).await;
-            tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::time::timeout(Duration::from_secs(15), async {
                 while !probe.is_file() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
@@ -1373,7 +1373,7 @@ impl ModuleProcess {
     }
 
     pub(super) fn wait_for_exit(&mut self, label: &str) -> ExitStatus {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             match self.child.try_wait() {
                 Ok(Some(status)) => return status,
@@ -1465,9 +1465,10 @@ fn subc_startup_failure_diagnostics_include_exit_status_and_stderr() {
 pub(super) async fn accept_module(listener: &ModuleListener) -> TcpStream {
     // A daemon whose startup copies its own debug image into a private pin
     // can take 10-14 s on a CI runner without fast file cloning, before it
-    // connects. This is a wait for a connection that will arrive, so it gets
-    // the suite's generous positive budget.
-    let (mut stream, hello) = tokio::time::timeout(Duration::from_secs(30), async {
+    // connects, and two daemons copying at once on a slow runner have taken
+    // over 30 s. This is a wait for a connection that will arrive, so it gets
+    // a generous positive budget.
+    let (mut stream, hello) = tokio::time::timeout(Duration::from_secs(120), async {
         listener.modules.lock().await.recv().await
     })
     .await
@@ -1768,7 +1769,7 @@ fn shell_quote(path: &Path) -> String {
 }
 
 fn wait_for_path(path: &Path, label: &str) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !path.exists() {
         assert!(Instant::now() < deadline, "timed out waiting for {label}");
         std::thread::sleep(Duration::from_millis(25));

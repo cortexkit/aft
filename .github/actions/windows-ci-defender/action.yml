@@ -28,3 +28,17 @@ runs:
         } catch {
           Write-Host "::warning::Defender tuning skipped: $($_.Exception.Message)"
         }
+    # Windows PowerShell 5.1's first start on a fresh hosted image can take a
+    # minute (58 s seen on windows-11-arm), which runs out the 30-60 s waits of
+    # tests that launch powershell.exe. Start it once here so the tests time
+    # their own command, not the image's first-start cost. Both timings are
+    # printed so a slow image shows up in the log.
+    - name: Warm Windows PowerShell
+      if: runner.environment == 'github-hosted'
+      shell: bash
+      run: |
+        for attempt in 1 2; do
+          start=$(date +%s%N)
+          powershell.exe -NoProfile -NonInteractive -Command "exit 0" || echo "::warning::powershell.exe warm-up exited $?"
+          echo "Windows PowerShell start $attempt: $(( ($(date +%s%N) - start) / 1000000 )) ms"
+        done

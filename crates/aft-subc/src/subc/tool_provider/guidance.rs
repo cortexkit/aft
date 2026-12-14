@@ -1,12 +1,14 @@
 //! Embedded runner guidance, checked against declared facts before rendering.
 
-use std::sync::LazyLock;
+use std::{collections::BTreeMap, sync::LazyLock};
 
 use cortexkit_persona::{FactsShape, GuidanceSet, PersonaError, RenderLimits};
 use cortexkit_role_tool_provider::{SystemTextFacts, SYSTEM_TEXT_FACTS_SCHEMA};
 use serde_json::{json, Value};
 
 use super::CatalogPreset;
+
+pub(super) const SECTIONS: &[&str] = &["code", "commands", "scope"];
 
 const TOOL_KEYS: &[&str] = &[
     "search",
@@ -43,6 +45,10 @@ fn checked_set(
         .iter()
         .map(|name| ((*name).into(), json!({"type": "string"})))
         .collect();
+    let sections: serde_json::Map<String, Value> = SECTIONS
+        .iter()
+        .map(|name| ((*name).into(), json!({"type": "string"})))
+        .collect();
     let shape = FactsShape::from_json_schema(&json!({
         "type": "object",
         "properties": {
@@ -52,7 +58,8 @@ fn checked_set(
                 .expect("published SystemTextFacts schema must be JSON"),
             "tools": {"type": "object", "properties": tools},
             "worker": {"type": "boolean"},
-            "hashline_tags": {"type": "string"}
+            "hashline_tags": {"type": "string"},
+            "text_overrides": {"type": "object", "properties": sections}
         }
     }))?;
     let set = GuidanceSet::new(templates)?;
@@ -89,6 +96,7 @@ fn render_facts(
     rendered
 }
 
+#[cfg(test)]
 pub(super) fn render(
     preset: CatalogPreset,
     facts: Option<&SystemTextFacts>,
@@ -96,12 +104,21 @@ pub(super) fn render(
     worker: bool,
     hashline_tags: Option<&str>,
 ) -> String {
+    render_with_overrides(preset, facts, spell, worker, hashline_tags, None)
+}
+
+pub(super) fn render_with_overrides(
+    preset: CatalogPreset,
+    facts: Option<&SystemTextFacts>,
+    spell: &dyn Fn(&str) -> Option<String>,
+    worker: bool,
+    hashline_tags: Option<&str>,
+    overrides: Option<&BTreeMap<String, String>>,
+) -> String {
+    let mut rendered = render_facts(preset, facts, spell, worker, hashline_tags);
+    rendered["text_overrides"] = overrides.map_or_else(|| json!({}), |overrides| json!(overrides));
     GUIDANCE
-        .render(
-            "main",
-            &render_facts(preset, facts, spell, worker, hashline_tags),
-            RenderLimits::default(),
-        )
+        .render("main", &rendered, RenderLimits::default())
         .expect("checked AFT runner guidance must render from catalog facts")
         .text
 }

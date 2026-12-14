@@ -139,7 +139,12 @@ mod tests {
             std::path::Path::new(crate::test_support::manifest_dir()).join("../aft/src/main.rs"),
         )
         .expect("read facade main source");
-        let main = source.split_once("fn main() {").unwrap().1;
+        // `main` and `run_entry` answer help, version, manifest and doctor,
+        // none of which opens storage; `run` is where startup begins.
+        let main = source
+            .split_once("\nfn run(invocation: Option<cli::help::Invocation<'_>>) {")
+            .unwrap()
+            .1;
         let registration = main
             .find("aft::reader_floor::register_cache_hooks();")
             .unwrap();

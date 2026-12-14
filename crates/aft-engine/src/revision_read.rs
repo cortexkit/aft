@@ -70,10 +70,7 @@ pub fn disabled(req: &RawRequest) -> Response {
     Response::error(
         &req.id,
         DISABLED_CODE,
-        format!(
-            "{}: 'ref' was refused because reading at a git revision is turned off. Set \"revision_reads\": true in the AFT config to enable it, or call without 'ref' to read the working tree.",
-            req.command
-        ),
+        "Reading at a Git revision is off. Omit `ref` to read the working tree, or ask the person to enable revision reads.",
     )
 }
 

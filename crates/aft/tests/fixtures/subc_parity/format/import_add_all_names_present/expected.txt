@@ -1,3 +1,0 @@
-Value, X as LocalX already imported
-file <PROJECT_ROOT>/src/main.ts
-group —

@@ -10,12 +10,13 @@
 //! segments/<id>.seg                   published segments
 //! tmp/<id>.seg                        segments the current writer is still building
 //! checkouts/<checkout>/STATE-<n>      checkout states
+//! inspect-facts/<bucket>/<key>       optional, replaceable per-content inspect facts
 //! leases/<owner>.owner                one per process reading the family, locked while it lives
 //! leases/<owner>.<n>.lease            one per snapshot in use: the generation it reads
 //! incoming/<owner>.owner              an owner file before it is locked into place
 //! ```
 //!
-//! Every file is written once under a new name and never changed, renamed
+//! Except for optional inspect facts, every file is written once under a new name and never changed, renamed
 //! over or reused. The rules:
 //!
 //! - **Writing.** One process at a time holds `writer.lock` and does all
@@ -48,6 +49,7 @@ mod snapshot;
 pub mod workspace;
 mod writer;
 
+mod inspect_facts;
 #[cfg(test)]
 mod model;
 #[cfg(test)]
@@ -58,7 +60,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-pub use disk::{DiskUsage, DiskUsageStop, measure_disk_usage};
+pub use disk::{
+    DiskUsage, DiskUsageContinuation, DiskUsageStop, measure_disk_usage, measure_disk_usage_slice,
+};
+pub use inspect_facts::InspectFacts;
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use lease::with_lease_error_for_test;

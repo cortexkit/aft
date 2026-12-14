@@ -445,6 +445,10 @@ fn v22_graphql_admits_only_the_two_review_thread_mutations() {
             vec![],
         ),
         (
+            r#"mutation { addComment(input: {subjectId: "X", body: "y"}) { clientMutationId } }"#,
+            vec!["--jq", ".data"],
+        ),
+        (
             r#"mutation { resolveReviewThread(input: {threadId: "PRRT_a"}) { thread { id } } addComment(input: {subjectId: "X", body: "y"}) { clientMutationId } }"#,
             vec![],
         ),
@@ -468,7 +472,6 @@ fn v22_graphql_admits_only_the_two_review_thread_mutations() {
             r#"mutation { resolveReviewThread(input: {threadId: "not a node id"}) { thread { id } } }"#,
             vec![],
         ),
-        (RESOLVE_LITERAL, vec!["--jq", ".data"]),
         (RESOLVE_LITERAL, vec!["-H", "X: y"]),
     ] {
         let mut raw = vec![
@@ -1366,6 +1369,153 @@ fn v22_pull_patch_is_routed_as_the_same_own_pr_edit() {
 }
 
 #[test]
+fn pull_patch_operator_bypass_refuses_before_discovery_or_delegation() {
+    let _guard = crate::test_env::gh_shim_state_guard();
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().to_str().unwrap();
+    let mut env = vec![EnvGuard::set("GH_SHIM_BYPASS", Some("operator"))];
+    for key in [
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "XDG_CONFIG_HOME",
+        "AFT_GH_SHIM_STATE_DIR",
+    ] {
+        env.push(EnvGuard::set(key, Some(dir)));
+    }
+    for key in [
+        "GH_REPO",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GH_CONFIG_DIR",
+        "AFT_GH_SHIM_WORKER",
+        "AFT_GH_READ_SOCKET",
+        "AFT_GH_READ_CAPABILITY_FILE",
+        "AFT_GH_SHIM_TICKET",
+        "AFT_GH_WORKER_WRITE_POLICY",
+        "AFT_GH_SPEECH_PROVISIONED",
+        "AFT_GH_SPEECH_START_VIEW",
+    ] {
+        env.push(EnvGuard::set(key, None));
+    }
+
+    let connection_file = home.path().join("connection.json");
+    fs::write(&connection_file, b"{}").unwrap();
+    let config_file = crate::subc_config::cortexkit_user_config_path().unwrap();
+    assert!(
+        config_file.starts_with(home.path()),
+        "configuration escaped the test home"
+    );
+    fs::create_dir_all(config_file.parent().unwrap()).unwrap();
+    fs::write(
+        config_file,
+        json!({"github": {"shim": true}, "subc": {"connection_file": connection_file}}).to_string(),
+    )
+    .unwrap();
+    let paths = StatePaths::from_process();
+    tests::write_signed_manifest(&paths, manifest(), unix_seconds());
+
+    for raw in [
+        &[
+            "api",
+            "-X",
+            "PATCH",
+            "repos/cortexkit/aft/pulls/7",
+            "-F",
+            "body=@missing-file",
+        ][..],
+        &[
+            "api",
+            "--method=patch",
+            "/repos/cortexkit/aft/pulls/7",
+            "-f",
+            "title=new",
+        ],
+        &[
+            "api",
+            "-XPATCH",
+            "repos/test-org/unbound/pulls/7",
+            "--input",
+            "-",
+        ],
+        &[
+            "api",
+            "--hostname",
+            "github.com",
+            "-XPATCH",
+            "repos/test-org/unbound/pulls/7",
+            "-F",
+            "labels[]=trivial",
+        ],
+    ] {
+        let (_guard, lines) = capture_refusals_for_test();
+        let status = run_with(
+            &args(raw),
+            |_| panic!("a pull request PATCH reached native gh: {raw:?}"),
+            |_, _, _, _| panic!("a pull request PATCH went through worker read dispatch: {raw:?}"),
+        );
+        assert_eq!(status, REFUSAL_EXIT_STATUS, "{raw:?}");
+        assert_eq!(
+            *lines.lock().unwrap(),
+            ["gh-shim: gh_shim_unsupported_flag: under GH_SHIM_BYPASS=operator `gh pr edit` admits only label changes: --add-label, --remove-label, one pull request number or URL, and --repo/-R"],
+            "{raw:?}"
+        );
+        assert!(!paths.rung.exists(), "governance discovery ran: {raw:?}");
+        assert!(!paths.last_probe.exists());
+        assert!(!paths.seam_state.exists(), "the bot route ran: {raw:?}");
+        assert!(!paths.bypass_audit.exists());
+    }
+}
+
+#[test]
+fn pull_patch_without_operator_bypass_still_reaches_the_bot_route() {
+    let _lock = crate::test_env::process_env_lock();
+    let _bypass = EnvGuard::set("GH_SHIM_BYPASS", None);
+    let directory = tempfile::tempdir().unwrap();
+    let paths = StatePaths::from_root(directory.path().to_path_buf());
+    let manifest = manifest();
+    let argv = args(&[
+        "api",
+        "-XPATCH",
+        "repos/cortexkit/aft/pulls/7",
+        "-f",
+        "body=new",
+    ]);
+    let relay = RelayContext {
+        worker_broker: None,
+        connection_file: None,
+        ticket: None,
+        transient_delays: [Duration::ZERO; 2],
+        relay_budget: Duration::ZERO,
+    };
+    let (_guard, lines) = capture_refusals_for_test();
+    let status = dispatch_r3_with_relay_at(
+        &argv,
+        classify(&argv, &manifest, "linux"),
+        &manifest,
+        &paths,
+        &rung(),
+        &binding(),
+        unix_seconds(),
+        |_| panic!("bot speech must not use operator credentials"),
+        &relay,
+        directory.path(),
+    );
+    assert_eq!(status, REFUSAL_EXIT_STATUS);
+    assert_eq!(
+        *lines.lock().unwrap(),
+        [refusal_line(
+            RefusalCode::UnboundIdentity,
+            NO_AGENT_SESSION_TEXT
+        )]
+    );
+    assert!(paths.seam_state.exists());
+    assert!(!paths.bypass_audit.exists());
+}
+
+#[test]
 fn v22_review_reply_carries_the_thread_from_the_path_and_one_body() {
     let request = api_request(
         &[
@@ -1405,33 +1555,80 @@ fn v22_review_reply_carries_the_thread_from_the_path_and_one_body() {
     }
 }
 
+const API_OUTPUT_FILTERS: &[(&[&str], &str)] = &[
+    (&["--jq", ".data"], "--jq"),
+    (&["--jq=.data"], "--jq"),
+    (&["-q", ".data"], "-q"),
+    (&["-q=.data"], "-q"),
+    (&["-q.data"], "-q.data"),
+    (&["-q.data==null"], "-q.data==null"),
+    (&["--template", "{{.data}}"], "--template"),
+    (&["--template={{.data}}"], "--template"),
+    (&["-t", "{{.data}}"], "-t"),
+    (&["-t={{.data}}"], "-t"),
+    (&["-t{{.data}}"], "-t{{.data}}"),
+];
+
+fn assert_api_output_filter_refusal(error: CanonicalizeError, flag: &str, raw: &[&str]) {
+    assert_eq!(error.code, RefusalCode::UnsupportedFlag, "{raw:?}");
+    assert_eq!(
+        refusal_line(error.code, &error.text),
+        format!(
+            "gh-shim: gh_shim_unsupported_flag: {flag}: a post as the bot prints only the link to what it posted, so there is nothing for --jq/-q or --template/-t to filter; read the item back with a gh api GET, which accepts them"
+        ),
+        "{raw:?}"
+    );
+}
+
 #[test]
 fn v22_api_writes_explain_why_output_filters_are_unsupported() {
     for (method, endpoint) in [
         ("POST", "repos/cortexkit/aft/pulls/7/comments/99/replies"),
         ("PATCH", "repos/cortexkit/aft/pulls/7"),
     ] {
-        for (suffix, flag) in [
-            (vec!["--jq", ".user.login"], "--jq"),
-            (vec!["--jq=.user.login"], "--jq"),
-            (vec!["-q", ".user.login"], "-q"),
-            (vec!["-q=.user.login"], "-q"),
-            (vec!["-q.user.login"], "-q.user.login"),
-            (vec!["-q.user.login==\"bot\""], "-q.user.login==\"bot\""),
-            (vec!["--template", "{{.user.login}}"], "--template"),
-            (vec!["--template={{.user.login}}"], "--template"),
-            (vec!["-t", "{{.user.login}}"], "-t"),
-            (vec!["-t={{.user.login}}"], "-t"),
-            (vec!["-t{{.user.login}}"], "-t{{.user.login}}"),
-        ] {
+        for &(suffix, flag) in API_OUTPUT_FILTERS {
             let mut raw = vec!["api", "-X", method, endpoint, "-f", "body=Fixed"];
-            raw.extend(suffix);
+            raw.extend_from_slice(suffix);
             let error = api_request(&raw, "").unwrap_err();
-            assert_eq!(error.code, RefusalCode::UnsupportedFlag, "{raw:?}");
-            assert_eq!(
-                refusal_line(error.code, &error.text),
-                format!(
-                    "gh-shim: gh_shim_unsupported_flag: {flag}: a post as the bot prints only the link to what it posted, so there is nothing for --jq/-q or --template/-t to filter; read the item back with a gh api GET, which accepts them"
+            assert_api_output_filter_refusal(error, flag, &raw);
+        }
+    }
+}
+
+#[test]
+fn v22_graphql_refuses_output_filters_only_on_bot_mutations() {
+    fn filtered_args<'a>(document: &'a str, filter: &[&'a str], leading: bool) -> Vec<&'a str> {
+        let graphql = ["graphql", "-f", document];
+        if leading {
+            [&["api"], filter, &graphql].concat()
+        } else {
+            [&["api"], &graphql[..], filter].concat()
+        }
+    }
+
+    let manifest = manifest();
+    let mutation = format!("query={RESOLVE_LITERAL}");
+    let query = "query=query { viewer { login } }";
+    for &(filter, flag) in API_OUTPUT_FILTERS {
+        for leading in [false, true] {
+            let raw = filtered_args(&mutation, filter, leading);
+            let argv = args(&raw);
+            let Classification::Governed { tuple, canonical } = classify(&argv, &manifest, "linux")
+            else {
+                panic!("{raw:?} must classify as a declared bot mutation");
+            };
+            assert_eq!(tuple, REVIEW_THREAD_RESOLVE_TUPLE);
+            let error = canonicalize_governed(&argv, &tuple, &canonical, manifest.manifest_version)
+                .unwrap_err();
+            assert_api_output_filter_refusal(error, flag, &raw);
+
+            let raw = filtered_args(query, filter, leading);
+            let argv = args(&raw);
+            assert!(is_unbound_safe(&argv), "{raw:?}");
+            assert!(
+                matches!(
+                    classify(&argv, &manifest, "linux"),
+                    Classification::Mechanical
                 ),
                 "{raw:?}"
             );

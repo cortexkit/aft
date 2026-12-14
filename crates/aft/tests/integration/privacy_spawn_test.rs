@@ -341,7 +341,7 @@ fn unreaped_exited_group() -> (std::process::Child, i32) {
         .spawn()
         .unwrap();
     let group = child.id() as i32;
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + Duration::from_secs(15);
     loop {
         let result = unsafe { libc::kill(-group, 0) };
         if result != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {

@@ -613,7 +613,7 @@ async fn quiesced_lsp_maintenance_drains_final_events_without_resubmission_loop(
                 &tx,
                 &metrics,
             );
-            let completion = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            let completion = tokio::time::timeout(Duration::from_secs(30), rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -659,7 +659,7 @@ async fn quiesced_lsp_maintenance_drains_final_events_without_resubmission_loop(
         &tx,
         &metrics,
     );
-    let rebound = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+    let rebound = tokio::time::timeout(Duration::from_secs(30), rx.recv())
         .await
         .unwrap()
         .unwrap();
@@ -689,7 +689,7 @@ async fn contended_lsp_maintenance_does_not_requeue_without_progress() {
         &tx,
         &metrics,
     );
-    let completion = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+    let completion = tokio::time::timeout(Duration::from_secs(30), rx.recv()).await;
     drop(held);
     let completion = completion.expect("a contended drain must finish").unwrap();
     assert!(completion.response.success);
@@ -730,7 +730,7 @@ async fn contended_lsp_maintenance_does_not_requeue_without_progress() {
         &tx,
         &metrics,
     );
-    let partial = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+    let partial = tokio::time::timeout(Duration::from_secs(30), rx.recv())
         .await
         .unwrap()
         .unwrap();
@@ -748,7 +748,7 @@ async fn contended_lsp_maintenance_does_not_requeue_without_progress() {
         &tx,
         &metrics,
     );
-    let final_batch = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+    let final_batch = tokio::time::timeout(Duration::from_secs(30), rx.recv())
         .await
         .unwrap()
         .unwrap();

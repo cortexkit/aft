@@ -11,22 +11,16 @@
 # If you need full variable inspection in lldb for a tricky issue, run with
 # RUSTFLAGS="-C debuginfo=2" cargo test ... for that session.
 
-# Incremental compilation OFF (repo-wide).
-#
-# Why: a long-lived dev session accumulated 84G of stale `target/debug/
-# incremental` fingerprints, and each parallel git-worktree worker cloned the
-# whole `target/` (~255G each). Turning incremental off eliminates that dir
-# everywhere — main checkout, every worktree, contributors, and CI — with no
-# tooling requirement. It also pairs with sccache (below): the two are mutually
-# exclusive, and incremental-off is what lets sccache cache effectively.
+# Cargo's dev and test profiles enable incremental compilation by default.
+# It cuts warm rebuild times roughly threefold. GitHub CI sets
+# CARGO_INCREMENTAL=0 because its builds are one-shot and use sccache, which
+# skips incremental crates. The release profile leaves incremental off by default.
 #
 # sccache (shared compiled-artifact cache across the main checkout AND every
 # worktree) is opt-in via the `RUSTC_WRAPPER=sccache` env var rather than a
 # committed `[build] rustc-wrapper`, because a committed wrapper propagates into
 # the Docker-based `cross` release builds (where sccache isn't installed) and
-# would break CI. Install + enable it for local dev — see README (Development).
-[build]
-incremental = false
+# would break CI. See README (Development) for local sccache setup.
 
 [profile.dev]
 debug = "line-tables-only"

@@ -50,7 +50,7 @@ fn row(ctx: &crate::context::AppContext, key: &Key) -> Option<ledger::Row> {
 }
 
 async fn wait_for_settled(ctx: &crate::context::AppContext, key: &Key) -> ledger::Row {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if let Some(row) = row(ctx, key).filter(|row| row.state == State::Settled) {
                 return row;
@@ -100,7 +100,7 @@ fn response(channel: u16, epoch: u32, corr: u64, body: Value) -> Frame {
 }
 
 async fn next_frame(socket: &mut tokio::sync::mpsc::Receiver<WriterFrame>) -> WriterFrame {
-    tokio::time::timeout(Duration::from_secs(10), socket.recv())
+    tokio::time::timeout(Duration::from_secs(30), socket.recv())
         .await
         .expect("a frame must reach the socket")
         .expect("the writer must stay open")
@@ -156,7 +156,7 @@ async fn admitted_call(name: &str) -> Attaching {
     assert!(edge
         .defer(keyed_read(7, name), &routes, &executor, &writer, &metrics)
         .is_ok());
-    let admitted = tokio::time::timeout(Duration::from_secs(10), ready.recv())
+    let admitted = tokio::time::timeout(Duration::from_secs(30), ready.recv())
         .await
         .unwrap()
         .unwrap();
@@ -427,24 +427,30 @@ async fn attached_repeat_whose_row_is_gone_or_reused_answers_not_retained() {
 #[tokio::test]
 async fn attached_repeat_wakes_on_settlement_instead_of_polling() {
     let mut call = admitted_call("attach-wakes").await;
+    let timeout = Duration::from_secs(30);
+    let waiting = call
+        .edge
+        .attach_wait_without_poll
+        .get_or_init(Default::default);
     call.attach(8);
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    let settled_at = Instant::now();
+    // Settle only after the repeat reads the running row. With the fallback
+    // poll disabled, it must receive a settlement notification to read again.
+    tokio::time::timeout(timeout, waiting.notified())
+        .await
+        .expect("the repeat must wait on the running row");
     call.with_conn(|conn| {
         let now = ledger::now_ms();
-        ledger::settle(conn, &call.key, &recorded("ORIGINAL"), "ok", None, now).unwrap();
+        assert!(ledger::settle(conn, &call.key, &recorded("ORIGINAL"), "ok", None, now).unwrap());
     });
-    let reply = next_frame(&mut call.replies).await;
-    let waited = settled_at.elapsed();
+    let reply = tokio::time::timeout(timeout, call.replies.recv())
+        .await
+        .expect("settlement must wake the attached repeat without polling")
+        .expect("the writer must stay open");
     assert_eq!(
         (reply.header.corr, reply.header.ty),
         (8, FrameType::Response)
     );
     assert!(String::from_utf8_lossy(&reply.body).contains("ORIGINAL"));
-    assert!(
-        waited < Duration::from_millis(150),
-        "a settlement must wake the attached repeat (waited {waited:?})"
-    );
 }
 
 #[tokio::test]

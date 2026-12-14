@@ -238,7 +238,7 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
             ReasonEntry {
                 reason: Reason::Walk,
                 kind: ReasonKind::Bounding,
-                predicate_name: "bounded_walk_search_envelope, fallback_search_envelope, walk_hit_limit, execute_fallback_mode, ExternalFallbackBody, external_fallback_response, external_exact::sweep, walk_truncated",
+                predicate_name: "bounded_walk_search_envelope, fallback_search_envelope, walk_hit_limit, execute_fallback_scoped, handle_external_unindexed_fallback, ExternalFallbackBody, external_fallback_response, external_exact::sweep, walk_truncated",
             },
             ReasonEntry {
                 reason: Reason::Depth,
@@ -432,7 +432,7 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
         reasons: &[ReasonEntry {
             reason: Reason::Cap,
             kind: ReasonKind::Selecting,
-            predicate_name: "details_for, attach_diagnostics_page, generated_details_for, test_only_details_for, uncovered_files_details_for, topk_limiting, write_skipped_files, filter_payload_for_scope, SKIPPED_FILES_LIMIT, attach_complexity_size_skips",
+            predicate_name: "attach_findings_page, attach_diagnostics_page, generated_details_for, test_only_details_for, attach_diagnostic_coverage_page, topk_limiting, write_skipped_files, filter_payload_for_scope, SKIPPED_FILES_LIMIT, attach_complexity_size_skips",
         }],
     },
     SurfaceEntry {
@@ -463,6 +463,12 @@ pub struct ExclusionEntry {
 
 /// Exclusions from the registry-free discovery scan with non-empty written reasons.
 pub static EXCLUSIONS: &[ExclusionEntry] = &[
+    ExclusionEntry {
+        file: "inspect/scoped_diagnostics_sweep.rs",
+        enclosing_item: "sweep_scoped_files_in_pass",
+        location_or_primitive: ".take(SCOPED_SWEEP_FILE_CAP)",
+        reason: "The sweep limits which files it opens, not which results it returns. Unexamined files remain named coverage gaps.",
+    },
     ExclusionEntry {
         file: "commands/inspect.rs",
         enclosing_item: "assert_timeout, walk_with_expired_phase_deadline_reports_real_truncation",
@@ -1586,6 +1592,12 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "retains only the text prefix needed to render the output window; the read response discloses content truncation and reports the exact line count",
     },
     ExclusionEntry {
+        file: "commands/read/raw_text.rs",
+        enclosing_item: "take_line",
+        location_or_primitive: "single-line byte budget cut",
+        reason: "cuts the bytes of one selected line that alone exceeds the raw text budget and appends the read's existing size note; no files or result records are removed from a list",
+    },
+    ExclusionEntry {
         file: "commands/lsp_diagnostics.rs",
         enclosing_item: "build_response, compute_unchecked_files, handle_directory_mode",
         location_or_primitive: "commands::lsp_diagnostics::DIRECTORY_FILE_CAP",
@@ -1608,6 +1620,18 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         enclosing_item: "suggest_close_symbols",
         location_or_primitive: "commands::zoom::resolve_zoom_symbol candidate suggestion",
         reason: "did-you-mean candidate suggestion trimming for invalid symbol error messages",
+    },
+    ExclusionEntry {
+        file: "commands/zoom/definition_hint.rs",
+        enclosing_item: "hint_before",
+        location_or_primitive: "MAX_ZOOM_SYMBOL_SUGGESTIONS definition preview",
+        reason: "previews possible targets in a symbol-not-found error, which already gives the count of all readable definitions",
+    },
+    ExclusionEntry {
+        file: "commands/zoom/definition_hint.rs",
+        enclosing_item: "hint_before",
+        location_or_primitive: "MAX_DEFINITION_FILES",
+        reason: "admission limit on a speculative name lookup; a broad lookup produces no suggestion, not a truncated result list",
     },
     ExclusionEntry {
         file: "commands/grep.rs",
@@ -1750,13 +1774,37 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         file: "commands/inspect.rs",
         enclosing_item: "partial_reason_from_parts",
         location_or_primitive: "commands::inspect::MAX_INSPECT_HEADER_PARTS",
-        reason: "the PARTIAL status line shows every explicitly requested cause first, then previews unrequested causes up to MAX_INSPECT_HEADER_PARTS total parts and says `+N more`; every scanner reason stays in the body and the structured gaps, diagnostic overflow reasons are rendered in the body, and the cap never changes `complete`",
+        reason: "the structured partial_reason field previews causes; all detailed causes remain in structured gaps and the cap never changes completeness",
     },
     ExclusionEntry {
         file: "commands/inspect/gap_render.rs",
         enclosing_item: "incomplete_analysis_reason_with_files",
         location_or_primitive: "commands::inspect::MAX_PARSE_FAILURE_FILES",
         reason: "an incomplete-analysis explanation previews five parse-failure paths with their parse reasons and says `+N more`; this is a coverage gap, not a findings page. The full failure count and structured parse_errors stay visible and scope can narrow the affected files; the preview never changes completeness",
+    },
+    ExclusionEntry {
+        file: "commands/inspect/reply.rs",
+        enclosing_item: "render_default_diagnostics",
+        location_or_primitive: "default preview of ten errors and five warnings",
+        reason: "summary prose previews errors and warnings and counts the remaining rows; the diagnostics section uses the existing pageable detail surface",
+    },
+    ExclusionEntry {
+        file: "commands/inspect/text_gaps.rs",
+        enclosing_item: "gap, unsupported_languages, push_file_gap",
+        location_or_primitive: "two oversized paths, three unsupported languages, MAX_PARSE_FAILURE_FILES",
+        reason: "coverage prose previews the paths or languages and reports the number omitted; the structured gaps are not cut by these previews",
+    },
+    ExclusionEntry {
+        file: "commands/inspect/text_gaps.rs",
+        enclosing_item: "root_gap",
+        location_or_primitive: "walk_truncated",
+        reason: "identifies a structured scope-coverage reason for display after the walk; no files or results are cut here",
+    },
+    ExclusionEntry {
+        file: "commands/inspect/text_gaps/diagnostics.rs",
+        enclosing_item: "classify",
+        location_or_primitive: "walk_truncated",
+        reason: "identifies a structured diagnostics-coverage reason for display after the walk; no files or results are cut here",
     },
     ExclusionEntry {
         file: "bounded_io.rs",

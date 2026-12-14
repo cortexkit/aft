@@ -12,9 +12,12 @@ pub(super) fn bind_config_without_indexes(root: &std::path::Path) -> std::path::
     path
 }
 use super::*;
+use crate::protocol::BgTaskStatus;
 use crate::protocol::{
-    BashLongRunningFrame, BashPatternMatchFrame, ConfigureWarningsFrame, ProgressFrame,
+    BashCompletedFrame, BashLongRunningFrame, BashPatternMatchFrame, ConfigureWarningsFrame,
+    ProgressFrame, StatusChangedFrame,
 };
+use serde_json::json;
 
 #[cfg(unix)]
 pub(crate) async fn assert_deferred_wait_entrypoint(command: &str, release: &std::path::Path) {
@@ -30,7 +33,14 @@ pub(super) fn test_request_meta() -> RequestFrameMeta {
     }
 }
 
-pub(super) use super::consent_fixtures::test_root;
+pub(super) fn test_root(name: &str) -> (tempfile::TempDir, ProjectRootId) {
+    let dir = tempfile::Builder::new()
+        .prefix(name)
+        .tempdir()
+        .expect("temp root");
+    let root = ProjectRootId::from_path(dir.path()).expect("project root id");
+    (dir, root)
+}
 
 pub(super) fn test_git_family(
     name: &str,
@@ -43,7 +53,7 @@ pub(super) fn test_git_family(
     let (main_dir, main) = test_root(&format!("{name}-main"));
     let (linked_dir, linked) = test_root(&format!("{name}-linked"));
     let git = |args: &[&str]| {
-        let result = std::process::Command::new("git")
+        let result = crate::git_test_support::git_command()
             .current_dir(main.as_path())
             .args(args)
             .output()
@@ -213,13 +223,48 @@ pub(super) fn wait_for_actor_root_count(app: &App, expected: usize) {
     }
 }
 
-pub(super) use super::route_test_fixtures::{status_frame, status_frame_with_session};
+pub(super) fn status_frame(seq: u64) -> PushFrame {
+    status_frame_with_session(seq, None)
+}
+
+pub(super) fn status_frame_with_session(seq: u64, session_id: Option<&str>) -> PushFrame {
+    PushFrame::StatusChanged(StatusChangedFrame {
+        frame_type: "status_changed",
+        session_id: session_id.map(str::to_string),
+        snapshot: json!({ "seq": seq }),
+    })
+}
 
 pub(super) fn completion_frame(task_id: &str) -> PushFrame {
     completion_frame_with_session(task_id, "session-1")
 }
 
-pub(super) use super::route_test_fixtures::completion_frame_with_session;
+pub(super) fn completion_frame_with_session(task_id: &str, session_id: &str) -> PushFrame {
+    PushFrame::BashCompleted(BashCompletedFrame {
+        ingress_missed: None,
+        launching_identity: None,
+        changed_files: None,
+        frame_type: "bash_completed",
+        task_id: task_id.to_string(),
+        session_id: session_id.to_string(),
+        status: BgTaskStatus::Completed,
+        exit_code: Some(0),
+        command: format!("echo {task_id}"),
+        output_preview: String::new(),
+        bash_output_list_envelope: None,
+        output_truncated: false,
+        original_tokens: None,
+        compressed_tokens: None,
+        tokens_skipped: false,
+        status_reason: None,
+        remote_oom_kill: None,
+        output_incomplete: false,
+        live_descendants: Some(Vec::new()),
+        live_descendants_omitted: 0,
+        live_descendants_unavailable: None,
+        live_descendants_summary: None,
+    })
+}
 
 pub(super) fn long_running_frame(task_id: &str, elapsed_ms: u64) -> PushFrame {
     long_running_frame_with_session(task_id, "session-1", elapsed_ms)
@@ -230,14 +275,12 @@ pub(super) fn long_running_frame_with_session(
     session_id: &str,
     elapsed_ms: u64,
 ) -> PushFrame {
-    PushFrame::BashLongRunning(BashLongRunningFrame {
-        launching_identity: None,
-        frame_type: "bash_long_running",
-        task_id: task_id.to_string(),
-        session_id: session_id.to_string(),
-        command: format!("sleep {elapsed_ms}"),
+    PushFrame::BashLongRunning(BashLongRunningFrame::new(
+        task_id,
+        session_id,
+        format!("sleep {elapsed_ms}"),
         elapsed_ms,
-    })
+    ))
 }
 
 pub(super) fn pattern_match_frame(session_id: &str) -> PushFrame {
@@ -266,9 +309,59 @@ pub(super) fn configure_warnings_frame(session_id: Option<&str>) -> PushFrame {
     })
 }
 
-pub(super) use super::route_test_fixtures::{
-    route_identity, route_identity_with_harness, route_identity_with_trust,
-};
+pub(super) fn route_identity(root: &ProjectRootId, session_id: &str) -> RouteIdentity {
+    route_identity_with_trust(root, session_id, BindTrust::FirstParty)
+}
+
+pub(super) fn route_identity_with_trust(
+    root: &ProjectRootId,
+    session_id: &str,
+    trust: BindTrust,
+) -> RouteIdentity {
+    route_identity_with_harness(root, session_id, trust, "opencode")
+}
+
+pub(super) fn route_identity_with_harness(
+    root: &ProjectRootId,
+    session_id: &str,
+    trust: BindTrust,
+    harness: &str,
+) -> RouteIdentity {
+    RouteIdentity::new(Arc::new(RouteIdentityData {
+        output_scope: Default::default(),
+        root: root.clone(),
+        project_root: root.as_path().to_path_buf(),
+        harness: harness.to_string(),
+        session: session_id.to_string(),
+        role: tool_provider::RouteRole::Legacy,
+        trust,
+        spawn_principal: AuthenticatedPrincipal::RouteBind {
+            trust: trust.sandbox_trust(),
+            route_channel: 0,
+            route_epoch: 0,
+            project_root: root.as_path().to_path_buf(),
+            harness: "opencode".to_string(),
+            session_id: session_id.to_string(),
+            principal_id: Some(match trust {
+                BindTrust::FirstParty => "direct".to_string(),
+                BindTrust::Untrusted => "unverified".to_string(),
+            }),
+        },
+        consumer_elicitation_capable: false,
+        held_reply: false,
+        held_update: false,
+        call_keepalive: false,
+        call_yield: false,
+        held_release: false,
+        tool_result_body: false,
+        disabled_tools: Arc::default(),
+        run_scope: OnceLock::new(),
+        call_mode: subc_protocol::call_mode::CallMode::Classic,
+        scope: None,
+        made_tool_call: AtomicBool::new(false),
+        run_owner: None,
+    }))
+}
 
 pub(super) fn progress_frame(request_id: &str, kind: ProgressKind, chunk: &str) -> PushFrame {
     PushFrame::Progress(ProgressFrame::new(request_id, kind, chunk))

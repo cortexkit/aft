@@ -420,6 +420,28 @@ mod tests {
     }
 
     #[test]
+    fn class_owns_non_callable_field_initializers() {
+        let source = "class View { static value = initialize(); count = 0; }";
+        for (path, lang) in [
+            ("view.ts", LangId::TypeScript),
+            ("view.tsx", LangId::Tsx),
+            ("view.js", LangId::JavaScript),
+        ] {
+            let data =
+                build_file_data_from_source_with_lang(Path::new(path), source, lang).unwrap();
+            assert_eq!(
+                data.calls_by_symbol.len(),
+                1,
+                "{path}: {:?}",
+                data.calls_by_symbol
+            );
+            let sites = &data.calls_by_symbol["View"];
+            assert_eq!(sites.len(), 1, "{path}: {sites:?}");
+            assert_eq!(sites[0].callee_name, "initialize", "{path}");
+        }
+    }
+
+    #[test]
     fn single_pass_call_attribution_matches_per_symbol_reference() {
         let corpora = [
             (

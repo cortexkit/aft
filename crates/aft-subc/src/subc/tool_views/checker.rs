@@ -69,6 +69,16 @@ fn export_occipital_check_inputs_to(dir: &std::path::Path) {
         let filename = format!("{}.json", pin.replace(':', "_"));
         assert!(!samples.is_empty(), "{pin}");
         let schema = serde_json::from_value(view["record_schema"].clone()).unwrap();
+        let reports = registry::check_view(&view["template"], &schema, &input_schema).unwrap();
+        assert_eq!(reports.len(), 2, "{pin}");
+        for report in reports {
+            assert!(report.passed(), "{pin}: {report:?}");
+            println!(
+                "{pin}: {}: passed ({})",
+                report.slot,
+                report.digest.unwrap()
+            );
+        }
         for (i, sample) in samples.iter().enumerate() {
             measure_page(
                 &filename,
@@ -371,7 +381,8 @@ pub(in crate::subc) fn evaluate(
         },
         view: HostProjection {
             value: json!({
-                "call":{"phase":"answered","startedAtMs":null,"finishedAtMs":null,
+                "call":{"phase":sample["callPhase"].as_str().unwrap_or("answered"),
+                        "startedAtMs":null,"finishedAtMs":null,
                         "isError":sample["isError"],"outputBytes":null,"unanswered":null},
                 "record":sample["record"],"completion":sample["completion"],
                 "detail":sample["detail"],"output":sample["output"]

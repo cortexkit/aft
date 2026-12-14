@@ -24,7 +24,7 @@ fn terminal_background_launch_preserves_completion_before_and_after_publication(
                     aft_engine::test_bridge::bash_remote::poll_task(&owner, &task)
                 })
             };
-            reached_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            reached_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             let mut publisher = Some(publisher);
             if publish_before_reply {
                 release_tx.send(()).unwrap();

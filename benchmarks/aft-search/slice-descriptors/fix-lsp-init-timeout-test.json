@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Test-only: the LSP initialize-timeout test gives the fake server time to start. Search ranking and routing are unchanged."
+}

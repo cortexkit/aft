@@ -55,8 +55,8 @@ pub(super) fn channel(
                 .try_keepalive(route, corr, key, send)
         }
     };
-    #[cfg(any(test, feature = "test-hooks"))]
-    if let Some(clock) = CLOCKS.lock().unwrap().get(&corr).cloned() {
+    #[cfg(test)]
+    if let Some(clock) = tests::clock(corr) {
         let origin = Instant::now();
         return Some(Progress::with_clock(
             move || origin + Duration::from_millis(clock.load(Ordering::SeqCst)),
@@ -70,31 +70,26 @@ pub(super) fn channel(
 #[path = "keepalive_tests.rs"]
 mod tests;
 
-#[cfg(any(test, feature = "test-hooks"))]
-static CLOCKS: LazyLock<StdMutex<HashMap<u64, Arc<AtomicU64>>>> = LazyLock::new(Default::default);
-#[cfg(any(test, all(feature = "test-hooks", unix)))]
-static NEXT: AtomicU64 = AtomicU64::new(800_000);
-
-#[cfg(all(any(test, feature = "test-hooks"), unix))]
-pub struct TestClock {
-    pub corr: u64,
-    pub now: Arc<AtomicU64>,
+#[cfg(all(test, unix))]
+pub(super) struct TestClock {
+    pub(super) corr: u64,
+    pub(super) now: Arc<AtomicU64>,
 }
 
-#[cfg(all(any(test, feature = "test-hooks"), unix))]
+#[cfg(all(test, unix))]
 impl TestClock {
-    pub fn new() -> Self {
-        let corr = NEXT.fetch_add(1, Ordering::SeqCst);
+    pub(super) fn new() -> Self {
+        let corr = tests::NEXT.fetch_add(1, Ordering::SeqCst);
         let now = Arc::new(AtomicU64::new(0));
-        CLOCKS.lock().unwrap().insert(corr, now.clone());
+        tests::CLOCKS.lock().unwrap().insert(corr, now.clone());
         Self { corr, now }
     }
 }
 
-#[cfg(all(any(test, feature = "test-hooks"), unix))]
+#[cfg(all(test, unix))]
 impl Drop for TestClock {
     fn drop(&mut self) {
-        CLOCKS.lock().unwrap().remove(&self.corr);
+        tests::CLOCKS.lock().unwrap().remove(&self.corr);
     }
 }
 

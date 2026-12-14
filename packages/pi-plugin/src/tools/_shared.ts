@@ -347,8 +347,8 @@ export function canPromptForOutsideAccess(
  * engine's ask itself. Approving itself is the behaviour from before AFT
  * asked at all: outside access is allowed, and the engine's floors
  * (credentials, AFT's data folder, `sandbox.read_deny`) and a configured
- * `restrict_to_project_root` still refuse, because those are denials, never
- * asks. AFT asks only on plain Pi, with `pi.external_access_ask` on, in Pi's
+ * `file_access.outside_project: refuse` still deny access instead of asking.
+ * AFT asks only on plain Pi, with `pi.external_access_ask` on, in Pi's
  * own terminal UI; print, JSON and RPC sessions are never asked, so nothing
  * waits on an answer.
  */

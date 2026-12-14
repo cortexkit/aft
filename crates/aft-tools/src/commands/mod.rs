@@ -1,4 +1,3 @@
-pub mod add_import;
 pub mod apply_patch;
 pub mod ast_replace;
 pub mod ast_scope;
@@ -83,7 +82,6 @@ mod grep_text_scope_tests;
 pub mod hashline;
 pub mod health_digest;
 pub mod impact;
-mod import_specifier_edit;
 pub mod inline_symbol;
 pub mod inspect;
 #[cfg(test)]
@@ -105,7 +103,6 @@ pub mod move_file;
 pub mod move_symbol;
 pub mod policy_environment;
 pub use crate::grep_executor::multi_path;
-pub mod organize_imports;
 #[cfg(test)]
 mod os_metadata_tests;
 pub mod outline;
@@ -115,9 +112,9 @@ mod outline_fetch_tests;
 mod outline_parser_tests;
 #[cfg(test)]
 mod outline_storage_tests;
+pub mod outside_grant_covers;
 pub mod read;
 pub(crate) mod read_manifest;
-pub mod remove_import;
 pub mod restore_checkpoint;
 #[cfg(test)]
 pub(crate) mod rewrite_tests;
@@ -171,6 +168,8 @@ pub mod zoom;
 
 #[cfg(test)]
 mod opened_floor_read_tests;
+#[cfg(test)]
+mod project_control_tests;
 #[cfg(test)]
 mod search_permission_tests;
 #[cfg(test)]

@@ -486,7 +486,6 @@ function aftBenchConfig(): Record<string, unknown> {
       "grep",
       "glob",
       "aft_safety",
-      "aft_import",
       "ast_grep_search",
       "ast_grep_replace",
       "aft_conflicts",

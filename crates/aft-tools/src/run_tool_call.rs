@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 
 use crate::bash_rewrite::notices::{self, Notice, Target};
 use crate::context::AppContext;
+use crate::logging::ToolCallCaller;
 use crate::protocol::{RawRequest, Response};
 
 #[cfg(test)]
@@ -43,6 +44,8 @@ pub fn is_read_only_request(request: &RawRequest) -> bool {
 /// Finalizes a formatted tool result. It receives the agent-visible text so the finalizer can
 /// append trailing lines (the AFT status bar) that every transport then delivers unchanged.
 pub type FinalizeFn<'a> = dyn Fn(&mut Response, &mut String) + 'a;
+/// Also receives whether the normalized call is an agent-visible (non-preview) call.
+pub type AgentFinalizeFn<'a> = dyn Fn(&mut Response, &mut String, bool) + 'a;
 
 #[cfg(test)]
 thread_local! {
@@ -72,9 +75,14 @@ pub(crate) fn take_edit_target_probes_for_test() -> Vec<String> {
 #[derive(Debug)]
 pub struct PhaseTrace {
     frame_decoded: Instant,
+    caller: Option<ToolCallCaller>,
     arrival_order: u64,
     stop_owner: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
     launch_restore_wait: std::time::Duration,
+    dispatch_polled: bool,
+    pre_dispatch_wait: Option<(&'static str, Instant)>,
+    pre_dispatch_attributed: Duration,
+    pre_dispatch_stages: Vec<(&'static str, Duration)>,
     executor_submitted: Option<Instant>,
     job_admitted: Option<Instant>,
     queue_observation: Option<crate::executor::QueueObservation>,
@@ -123,6 +131,10 @@ pub(crate) use aft_engine::read_trace;
 pub use crate::tool_progress::{ToolCallPhaseCpu, ToolCallPhaseDurations, WaitingOn};
 
 impl PhaseTrace {
+    pub fn caller_or(&self, fallback: ToolCallCaller) -> ToolCallCaller {
+        self.caller.unwrap_or(fallback)
+    }
+
     pub fn with_arrival_order(mut self, order: u64) -> Self {
         self.arrival_order = order;
         self
@@ -161,9 +173,14 @@ impl PhaseTrace {
     pub fn new(frame_decoded: Instant) -> Self {
         Self {
             frame_decoded,
+            caller: None,
             arrival_order: 0,
             stop_owner: None,
             launch_restore_wait: std::time::Duration::ZERO,
+            dispatch_polled: false,
+            pre_dispatch_wait: None,
+            pre_dispatch_attributed: Duration::ZERO,
+            pre_dispatch_stages: Vec::new(),
             executor_submitted: None,
             job_admitted: None,
             queue_observation: None,
@@ -183,7 +200,50 @@ impl PhaseTrace {
         }
     }
 
+    /// Mark when the shared ingress loop first handles the frame or resumes it
+    /// after a deferred admission stage.
+    pub fn mark_dispatch_poll(&mut self) {
+        if !self.dispatch_polled {
+            self.dispatch_polled = true;
+            self.note_pre_dispatch_wait("ingress", self.frame_decoded.elapsed());
+        }
+        self.finish_pre_dispatch_wait();
+    }
+
+    pub fn begin_pre_dispatch_wait(&mut self, stage: &'static str) {
+        self.finish_pre_dispatch_wait();
+        self.pre_dispatch_wait = Some((stage, Instant::now()));
+    }
+
+    fn finish_pre_dispatch_wait(&mut self) {
+        if let Some((stage, started)) = self.pre_dispatch_wait.take() {
+            self.note_pre_dispatch_wait(stage, started.elapsed());
+        }
+    }
+
+    fn note_pre_dispatch_wait(&mut self, stage: &'static str, elapsed: Duration) {
+        self.pre_dispatch_attributed += elapsed;
+        self.note_pre_dispatch_stage(stage, elapsed);
+    }
+
+    pub fn note_pre_dispatch_stage(&mut self, stage: &'static str, elapsed: Duration) {
+        // Avoid allocating on the common path for a sub-millisecond stage.
+        if elapsed < Duration::from_millis(1) {
+            return;
+        }
+        if let Some((_, total)) = self
+            .pre_dispatch_stages
+            .iter_mut()
+            .find(|(name, _)| *name == stage)
+        {
+            *total += elapsed;
+        } else {
+            self.pre_dispatch_stages.push((stage, elapsed));
+        }
+    }
+
     pub fn mark_executor_submitted(&mut self) {
+        self.finish_pre_dispatch_wait();
         self.executor_submitted = Some(Instant::now());
     }
 
@@ -294,6 +354,7 @@ impl PhaseTrace {
         let execute_done = self.execute_done?;
         let format_done = self.format_done?;
         let finalize_done = self.finalize_done?;
+        let pre_dispatch = executor_submitted.duration_since(self.frame_decoded);
         // A call refused before argument translation started has no setup
         // mark; all of its pre-dispatch time then counts as translate.
         let (setup_done, cpu_setup_done) = match self.setup_done {
@@ -313,6 +374,9 @@ impl PhaseTrace {
                 finalize: ThreadCpuSample::elapsed(self.cpu.format_done, self.cpu.finalize_done),
                 egress_prepare: egress.prepare_cpu,
             },
+            pre_dispatch,
+            pre_dispatch_other: pre_dispatch.saturating_sub(self.pre_dispatch_attributed),
+            pre_dispatch_stages: self.pre_dispatch_stages,
             queue: job_admitted.duration_since(executor_submitted),
             queue_observation: self.queue_observation,
             setup: setup_done.duration_since(job_admitted),
@@ -519,6 +583,13 @@ fn append_hashline_downgrade_text(text: &mut String) {
 pub struct PreparedToolCall {
     request: RawRequest,
     surface_downgraded: bool,
+    reply: PreparedReply,
+}
+
+pub struct PreparedReply {
+    pub format_context: crate::subc_format::FormatContext,
+    agent_visible: bool,
+    repeat: Option<RepeatObservation>,
 }
 
 impl PreparedToolCall {
@@ -528,8 +599,8 @@ impl PreparedToolCall {
     }
 
     /// Consume the prepared call for dispatch, keeping its downgrade flag for formatting.
-    pub fn into_parts(self) -> (RawRequest, bool) {
-        (self.request, self.surface_downgraded)
+    pub fn into_parts(self) -> (RawRequest, bool, PreparedReply) {
+        (self.request, self.surface_downgraded, self.reply)
     }
 }
 
@@ -540,7 +611,27 @@ pub fn prepare_tool_call(
     format_context: &crate::subc_format::FormatContext,
     ctx: &ToolCallContext,
     app_ctx: &AppContext,
+    phase_trace: Option<&mut PhaseTrace>,
+) -> Result<PreparedToolCall, ToolCallResult> {
+    prepare_tool_call_inner(
+        bare_name,
+        args,
+        format_context,
+        ctx,
+        app_ctx,
+        phase_trace,
+        None,
+    )
+}
+
+fn prepare_tool_call_inner(
+    bare_name: &str,
+    args: Value,
+    format_context: &crate::subc_format::FormatContext,
+    ctx: &ToolCallContext,
+    app_ctx: &AppContext,
     mut phase_trace: Option<&mut PhaseTrace>,
+    mut repeat: Option<&mut Option<RepeatObservation>>,
 ) -> Result<PreparedToolCall, ToolCallResult> {
     app_ctx.note_request();
     if let Some(trace) = phase_trace.as_mut() {
@@ -569,18 +660,39 @@ pub fn prepare_tool_call(
         }
         _ => bare_name,
     };
-    // A tool the user disabled is refused before anything else happens: no
-    // hashline registration, translation, permission preflight or backup.
-    let refusal = match ctx.disabled_tools.as_deref() {
-        Some(disabled) => crate::tool_gate::refusal(&ctx.request_id, public_name, &args, disabled),
+    let capture_repeat = |slot: &mut Option<&mut Option<RepeatObservation>>, arguments: &Value| {
+        if let Some(slot) = slot.as_deref_mut() {
+            *slot = RepeatObservation::for_agent_call(
+                ctx.session_id
+                    .as_deref()
+                    .unwrap_or(crate::protocol::DEFAULT_SESSION_ID),
+                bare_name,
+                arguments,
+                ctx.preview,
+                ctx.worker_session,
+                format_context
+                    .bash_watch_available
+                    .unwrap_or(ctx.worker_session),
+            );
+        }
+    };
+    // Refuse disabled calls before hashline registration or translation. The
+    // only ambiguous case is a native-looking task call with a padded taskId;
+    // recheck that classification after normalizing the keys below.
+    let refuse_disabled = |arguments: &Value| match ctx.disabled_tools.as_deref() {
+        Some(disabled) => {
+            crate::tool_gate::refusal(&ctx.request_id, public_name, arguments, disabled)
+        }
         None => crate::tool_gate::refusal(
             &ctx.request_id,
             public_name,
-            &args,
+            arguments,
             &app_ctx.config().disabled_tools,
         ),
     };
+    let refusal = refuse_disabled(&args);
     if let Some(response) = refusal {
+        capture_repeat(&mut repeat, &args);
         return Err(refusal_result(
             bare_name,
             format_context,
@@ -590,6 +702,7 @@ pub fn prepare_tool_call(
         ));
     }
     if let Some(response) = app_ctx.database_runtime_refusal(&ctx.request_id, bare_name) {
+        capture_repeat(&mut repeat, &args);
         return Err(refusal_result(
             bare_name,
             format_context,
@@ -599,6 +712,7 @@ pub fn prepare_tool_call(
         ));
     }
     if !args.is_object() {
+        capture_repeat(&mut repeat, &args);
         return Err(refusal_result(
             bare_name,
             format_context,
@@ -615,7 +729,7 @@ pub fn prepare_tool_call(
     if ctx.worker_session && bare_name != "inspect" {
         app_ctx.disable_rust_cargo_for_worker();
     }
-    let sanitized_args = strip_agent_preview_arg_owned(args);
+    let mut sanitized_args = strip_agent_preview_arg_owned(args);
     let binding_root = hashline_binding_root(app_ctx, &ctx.project_root);
     let session = ctx
         .session_id
@@ -650,7 +764,53 @@ pub fn prepare_tool_call(
         "aft_inspect" => "inspect",
         _ => public_name,
     };
-    let (command, translated_args) = if crate::subc_translate::supports_tool(translated_bare_name) {
+    let translated_tool = crate::subc_translate::supports_tool(translated_bare_name);
+    let was_plumbing = crate::host_tool_names::is_native_plumbing_call(bare_name, &sanitized_args);
+    if translated_tool {
+        let normalized = crate::subc_translate::normalize_tool_arguments(
+            translated_bare_name,
+            &mut sanitized_args,
+            translate_context.effective_hashline,
+        );
+        capture_repeat(&mut repeat, &sanitized_args);
+        if let Err(error) = normalized {
+            return Err(refusal_result(
+                bare_name,
+                format_context,
+                Response::error(&ctx.request_id, error.code, error.message),
+                surface_downgraded,
+                phase_trace,
+            ));
+        }
+    } else {
+        capture_repeat(&mut repeat, &sanitized_args);
+    }
+    let plumbing = crate::host_tool_names::is_native_plumbing_call(bare_name, &sanitized_args);
+    // A padded catalog taskId is an agent call, not exempt native polling.
+    if was_plumbing && !plumbing {
+        if let Some(response) = refuse_disabled(&sanitized_args) {
+            return Err(refusal_result(
+                bare_name,
+                format_context,
+                response,
+                surface_downgraded,
+                phase_trace,
+            ));
+        }
+    }
+    let normalized_format = format_context.with_normalized_arguments(
+        translated_bare_name,
+        &sanitized_args,
+        &ctx.project_root,
+    );
+    if let Some(trace) = phase_trace.as_mut() {
+        trace.caller = Some(if plumbing {
+            ToolCallCaller::Plumbing
+        } else {
+            ToolCallCaller::Agent
+        });
+    }
+    let (command, translated_args) = if translated_tool {
         // An edit target spelled with glob characters may still be an
         // existing file (`app/[id]/page.tsx`). Classify it with the same
         // validation and request id the dispatched command will use; a target
@@ -663,7 +823,7 @@ pub fn prepare_tool_call(
             crate::commands::edit_match::classify_edit_target(resolved, app_ctx, request_id)
                 != crate::commands::edit_match::EditTargetKind::Literal
         };
-        match crate::subc_translate::subc_translate_owned_with_edit_target_probe(
+        match crate::subc_translate::translate_normalized_arguments(
             translated_bare_name,
             sanitized_args,
             ctx.project_root.as_path(),
@@ -675,7 +835,7 @@ pub fn prepare_tool_call(
                 let response = Response::error(ctx.request_id.clone(), err.code, err.message);
                 return Err(refusal_result(
                     bare_name,
-                    format_context,
+                    &normalized_format,
                     response,
                     surface_downgraded,
                     phase_trace,
@@ -700,7 +860,7 @@ pub fn prepare_tool_call(
             );
             return Err(refusal_result(
                 bare_name,
-                format_context,
+                &normalized_format,
                 response,
                 surface_downgraded,
                 phase_trace,
@@ -715,6 +875,11 @@ pub fn prepare_tool_call(
     Ok(PreparedToolCall {
         request,
         surface_downgraded,
+        reply: PreparedReply {
+            format_context: normalized_format,
+            agent_visible: !ctx.preview && !plumbing,
+            repeat: repeat.and_then(Option::take),
+        },
     })
 }
 
@@ -784,10 +949,9 @@ impl RepeatObservation {
     /// `edit`, `apply_patch`). Only the apply can change the workspace and reset
     /// read observations; previewing or declining permission must not reset them.
     ///
-    /// The key is taken from the arguments the model sent. A bash command that
-    /// AFT answers by rewriting it into another tool (for example `grep` into
-    /// the grep tool) still keys as `bash` with its `command` and `workdir`,
-    /// because that is the call the model repeats.
+    /// The key is taken from the agent arguments before translation to a native
+    /// command. A bash command rewritten into another tool still keys as `bash`
+    /// with its `command` and `workdir`, because that is what the model repeats.
     ///
     /// `worker_session` is the caller's role (see `RawRequest::worker_session`).
     pub fn for_agent_call(
@@ -850,14 +1014,20 @@ impl RepeatObservation {
                 self.bash_watch_available,
                 crate::response_finalize::repeat_breaker::escalation_starts_at(intervention.count),
             );
-            let template = if intervention.outputs_identical {
-                crate::response_finalize::IDENTICAL
+            let (template, slots) = if intervention.outputs_identical {
+                (
+                    crate::response_finalize::IDENTICAL,
+                    serde_json::json!({"instruction": instruction}),
+                )
             } else {
-                crate::response_finalize::DRIFTING
+                (
+                    crate::response_finalize::DRIFTING,
+                    serde_json::json!({"count": intervention.count, "span": intervention.span.as_secs(), "instruction": instruction}),
+                )
             };
             response.notices.items.push(Notice::template(
                 template,
-                serde_json::json!({"count": intervention.count, "span": intervention.span.as_secs(), "instruction": instruction}),
+                slots,
                 standalone,
                 Target::Text,
             ));
@@ -874,6 +1044,33 @@ pub fn run_tool_call(
     app_ctx: &AppContext,
     dispatch: &DispatchFn<'_>,
     finalizer: Option<&FinalizeFn<'_>>,
+    phase_trace: Option<&mut PhaseTrace>,
+) -> ToolCallOutcome {
+    let finalize = |response: &mut Response, text: &mut String, _| {
+        if let Some(finalizer) = finalizer {
+            finalizer(response, text);
+        }
+    };
+    run_tool_call_with_reply_visibility(
+        bare_name,
+        args,
+        format_context,
+        ctx,
+        app_ctx,
+        dispatch,
+        finalizer.map(|_| &finalize as &AgentFinalizeFn<'_>),
+        phase_trace,
+    )
+}
+
+pub fn run_tool_call_with_reply_visibility(
+    bare_name: &str,
+    args: Value,
+    format_context: &crate::subc_format::FormatContext,
+    ctx: &ToolCallContext,
+    app_ctx: &AppContext,
+    dispatch: &DispatchFn<'_>,
+    finalizer: Option<&AgentFinalizeFn<'_>>,
     phase_trace: Option<&mut PhaseTrace>,
 ) -> ToolCallOutcome {
     run_tool_call_with_origin(
@@ -923,7 +1120,7 @@ fn run_tool_call_with_origin(
     ctx: &ToolCallContext,
     app_ctx: &AppContext,
     dispatch: &DispatchFn<'_>,
-    finalizer: Option<&FinalizeFn<'_>>,
+    finalizer: Option<&AgentFinalizeFn<'_>>,
     mut phase_trace: Option<&mut PhaseTrace>,
     origin: CallOrigin,
 ) -> ToolCallOutcome {
@@ -938,32 +1135,17 @@ fn run_tool_call_with_origin(
     // snapshot, even if a live config reload publishes in between.
     let _config_pin = app_ctx.pin_config();
     let mut write_scope = None;
-    let session_id = ctx
-        .session_id
-        .as_deref()
-        .unwrap_or(crate::protocol::DEFAULT_SESSION_ID);
-    let repeat = match origin {
-        CallOrigin::Agent => RepeatObservation::for_agent_call(
-            session_id,
-            bare_name,
-            &args,
-            ctx.preview,
-            ctx.worker_session,
-            format_context
-                .bash_watch_available
-                .unwrap_or(ctx.worker_session),
-        ),
-        CallOrigin::Carrier => None,
-    };
+    let mut repeat = None;
     // Only a dispatched call is finalized; a translation or request-shape refusal never was.
-    let mut finalize_after_breaker = false;
-    let mut result = match prepare_tool_call(
+    let mut finalize_after_breaker = None;
+    let mut result = match prepare_tool_call_inner(
         bare_name,
         args,
         format_context,
         ctx,
         app_ctx,
         phase_trace.as_deref_mut(),
+        matches!(origin, CallOrigin::Agent).then_some(&mut repeat),
     ) {
         Err(result) => result,
         Ok(prepared) => {
@@ -1005,8 +1187,16 @@ fn run_tool_call_with_origin(
                 && fetches_urls(&prepared.request.command))
             .then(crate::url_fetch::timing::begin);
             let outline_handler_started = outline_started.map(|_| Instant::now());
-            let mut response = if prepared.request.command == "inspect" {
-                crate::commands::inspect::handle_inspect_tool_call(&prepared.request, app_ctx)
+            let is_inspect = prepared.request.command == "inspect";
+            let mut response = if is_inspect {
+                let mut response =
+                    crate::commands::inspect::handle_inspect_tool_call(&prepared.request, app_ctx);
+                crate::commands::inspect::attach_tool_call_watcher_gap(
+                    &prepared.request,
+                    &mut response,
+                    watcher_pending,
+                );
+                response
             } else {
                 dispatch(prepared.request, app_ctx)
             };
@@ -1020,7 +1210,9 @@ fn run_tool_call_with_origin(
             let outline_after_started = outline_started.map(|_| Instant::now());
             let search_waits = search_waits.and_then(|scope| scope.finish());
             response = crate::bounded_io::finish_response(response);
-            crate::response_finalize::attach_watcher_query_gap(&mut response, watcher_pending);
+            if !is_inspect {
+                crate::response_finalize::attach_watcher_query_gap(&mut response, watcher_pending);
+            }
             if let Some((req_id, session)) = &requester {
                 crate::response_finalize::attach_request_callgraph_pending_gaps(
                     &mut response,
@@ -1067,10 +1259,11 @@ fn run_tool_call_with_origin(
                     trace.note_arg_shape(shape);
                 }
             }
-            finalize_after_breaker = true;
+            finalize_after_breaker = Some(prepared.reply.agent_visible);
+            repeat = prepared.reply.repeat;
             finish_tool_call_response(
                 bare_name,
-                format_context,
+                &prepared.reply.format_context,
                 response,
                 prepared.surface_downgraded,
                 None,
@@ -1083,9 +1276,9 @@ fn run_tool_call_with_origin(
         repeat.observe(app_ctx, &mut result.response, &mut result.text);
     }
     // Finalize after hashing: the status bar the finalizer may append carries moving counts.
-    if finalize_after_breaker {
+    if let Some(agent_visible) = finalize_after_breaker {
         if let Some(finalizer) = finalizer {
-            finalizer(&mut result.response, &mut result.text);
+            finalizer(&mut result.response, &mut result.text, agent_visible);
             if let Some(trace) = phase_trace.as_mut() {
                 trace.mark_finalize_done();
             }
@@ -1320,6 +1513,65 @@ fn refusal_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synchronous_inspect_updates_status_for_pending_file_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let file = root.join("note.rs");
+        std::fs::write(&file, "// TODO: edit the note\n").unwrap();
+        let mut config = crate::config::Config {
+            project_root: Some(root.clone()),
+            storage_dir: Some(root.join("storage")),
+            ..Default::default()
+        };
+        // Isolate watcher freshness from whether the TODO scanner has warmed up.
+        config.inspect.categories.todos = false;
+        let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
+        ctx.set_harness(crate::harness::Harness::Opencode);
+        let inspect = |request_id: &str| {
+            let args = json!({"scope":"note.rs", "sections":["todos"]});
+            let tool_ctx = ToolCallContext {
+                project_root: root.clone(),
+                request_id: request_id.into(),
+                ..Default::default()
+            };
+            let ToolCallOutcome::Unary(result) = run_tool_call(
+                "inspect",
+                args.clone(),
+                &crate::subc_format::FormatContext::from_tool_call("inspect", &args, &root),
+                &tool_ctx,
+                &ctx,
+                &|_, _| panic!("expected the synchronous inspect handler"),
+                None,
+                None,
+            );
+            assert!(result.response.success, "{:?}", result.response);
+            result
+        };
+        let fresh = inspect("watcher-current");
+        assert_eq!(fresh.text.lines().next(), Some("FRESH"), "{}", fresh.text);
+
+        let counters = ctx.watcher_counters();
+        let _arrival = counters.directory_arrival_guard();
+        assert!(ctx.watcher_query_has_pending_changes());
+        let pending = inspect("watcher-pending");
+        let gap = "Files: recent file changes aren't applied yet, so results may miss them. Retry.";
+        assert_eq!(pending.response.data["complete"], false);
+        assert_eq!(pending.response.data["inspect_terminal"], "partial");
+        assert_eq!(
+            pending.text.lines().next(),
+            Some(format!("PARTIAL: {gap}").as_str()),
+            "{}",
+            pending.text
+        );
+        let (_, gaps) = pending.text.split_once("\nNot checked:\n").unwrap();
+        assert!(
+            gaps.lines().any(|line| line == format!("- {gap}")),
+            "{}",
+            pending.text
+        );
+    }
 
     #[test]
     fn refusal_delivers_pending_notice_without_rewording() {
@@ -1962,13 +2214,13 @@ mod tests {
             serde_json::json!({"path": file, "oldString": missing, "newString": replacement}),
         );
         let expected = format!(
-            " wait_ms=0 cmd=batch target=file edits=1 match_bytes={} replacement_bytes={} outcome=batch_edit_failed root=/repo",
+            " wait_ms=0 cmd=batch target=file edits=1 match_bytes={} replacement_bytes={} outcome=batch_edit_failed pre_dispatch_ms=",
             missing.len(),
             replacement.len()
         );
         assert!(
-            failed.contains(&expected),
-            "expected {expected:?}\nin full slow-call line {failed:?}"
+            failed.contains(&expected) && failed.ends_with(" root=/repo"),
+            "expected {expected:?} and a trailing root=/repo\nin full slow-call line {failed:?}"
         );
 
         let applied = slow_edit_line(
@@ -2113,26 +2365,13 @@ mod tests {
     fn phase_trace_reports_execution_and_writer_egress_subphases() {
         let t0 = Instant::now();
         let trace = PhaseTrace {
-            frame_decoded: t0,
-            arrival_order: 0,
-            stop_owner: None,
-            launch_restore_wait: Duration::ZERO,
             executor_submitted: Some(t0 + Duration::from_millis(1)),
             job_admitted: Some(t0 + Duration::from_millis(3)),
-            queue_observation: None,
-            setup_done: None,
             translate_done: Some(t0 + Duration::from_millis(6)),
             execute_done: Some(t0 + Duration::from_millis(10)),
             format_done: Some(t0 + Duration::from_millis(15)),
             finalize_done: Some(t0 + Duration::from_millis(21)),
-            cpu: PhaseCpuTrace::default(),
-            waiting_on: WaitingOn::None,
-            waiting_on_build_id: None,
-            wait_ms: 0,
-            intentional_wait: false,
-            arg_shape: None,
-            edit_phases: None,
-            deferred_search_waits: None,
+            ..PhaseTrace::new(t0)
         };
 
         let phases = trace
@@ -2150,6 +2389,8 @@ mod tests {
             })
             .unwrap();
 
+        assert_eq!(phases.pre_dispatch, Duration::from_millis(1));
+        assert_eq!(phases.pre_dispatch_other, Duration::from_millis(1));
         assert_eq!(phases.queue, Duration::from_millis(2));
         assert_eq!(phases.setup, Duration::ZERO);
         assert_eq!(phases.translate, Duration::from_millis(3));

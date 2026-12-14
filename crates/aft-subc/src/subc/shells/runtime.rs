@@ -4,7 +4,9 @@ use super::super::{
 };
 use super::{admission, state, wire::*};
 use crate::bash_background::persistence::BgMode;
-use crate::bash_background::registry::{ShellReader, ShellSnapshotCache};
+use crate::bash_background::registry::{
+    ShellReader, ShellSnapshotCache, ShellStop, STOPPED_BY_PERSON_REASON,
+};
 use crate::bash_background::BgTaskStatus;
 use crate::db::access_grant_rows::GrantHolder;
 use crate::db::access_grants::ScopeKey;
@@ -19,49 +21,134 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{watch, Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
+const LIVE_OUTPUT_PROBE_INTERVAL: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy)]
+enum SampleRows {
+    OnFactsChange,
+    ProbeLiveOutput,
+    Requested,
+}
+
+impl SampleRows {
+    fn requested(include_rows: bool) -> Self {
+        if include_rows {
+            Self::Requested
+        } else {
+            Self::OnFactsChange
+        }
+    }
+}
+
 struct Subscription {
     cancel: CancellationToken,
     done: watch::Receiver<bool>,
 }
 
-#[derive(Clone, Copy)]
 struct OperationLog {
     op: &'static str,
     caller: &'static str,
     channel: u16,
     started: Instant,
+    startup: StartupTiming,
+    first_frame_sent: bool,
+}
+
+#[derive(Default)]
+struct StartupTiming {
+    active: Option<(&'static str, Instant)>,
+    stages: Vec<(&'static str, Duration)>,
+}
+
+impl StartupTiming {
+    fn mark(&mut self, stage: &'static str) {
+        self.finish();
+        self.active = Some((stage, Instant::now()));
+    }
+
+    fn finish(&mut self) {
+        if let Some((stage, started)) = self.active.take() {
+            self.record(stage, started.elapsed());
+        }
+    }
+
+    fn record(&mut self, stage: &'static str, elapsed: Duration) {
+        if let Some((_, total)) = self.stages.iter_mut().find(|(name, _)| *name == stage) {
+            *total += elapsed;
+        } else {
+            self.stages.push((stage, elapsed));
+        }
+    }
+
+    fn detail(&self, elapsed: Duration) -> String {
+        use std::fmt::Write as _;
+        let mut detail = String::new();
+        if elapsed > Duration::from_millis(250) && !self.stages.is_empty() {
+            detail.push_str(" startup_ms=");
+            for (index, (stage, elapsed)) in self.stages.iter().enumerate() {
+                if index != 0 {
+                    detail.push(',');
+                }
+                let _ = write!(detail, "{stage}:{:.3}", elapsed.as_secs_f64() * 1_000.0);
+            }
+        }
+        detail
+    }
 }
 
 impl OperationLog {
-    fn open(&self, task_id: Option<&str>) {
+    fn mark_startup(&mut self, stage: &'static str) {
+        if !self.first_frame_sent {
+            self.startup.mark(stage);
+        }
+    }
+
+    fn open(&mut self, task_id: Option<&str>) {
+        if self.first_frame_sent {
+            return;
+        }
+        self.first_frame_sent = true;
+        self.startup.finish();
+        let elapsed = self.started.elapsed();
+        let detail = self.startup.detail(elapsed);
         if let Some(task_id) = task_id {
             crate::slog_info!(
-                "shells/v1 open: op={} caller={} channel={} elapsed_ms={} task_id={:?}",
+                "shells/v1 open: op={} caller={} channel={} elapsed_ms={} task_id={:?}{}",
                 self.op,
                 self.caller,
                 self.channel,
-                self.started.elapsed().as_millis(),
-                task_id
+                elapsed.as_millis(),
+                task_id,
+                detail
             );
         } else {
             crate::slog_info!(
-                "shells/v1 open: op={} caller={} channel={} elapsed_ms={}",
+                "shells/v1 open: op={} caller={} channel={} elapsed_ms={}{}",
                 self.op,
                 self.caller,
                 self.channel,
-                self.started.elapsed().as_millis()
+                elapsed.as_millis(),
+                detail
             );
         }
     }
 
     fn end(&self, reason: EndReason) {
+        let elapsed = self.started.elapsed();
+        let detail = if self.first_frame_sent {
+            String::new()
+        } else {
+            self.startup.detail(elapsed)
+        };
         crate::slog_info!(
-            "shells/v1 end: op={} caller={} channel={} reason={} elapsed_ms={}",
+            "shells/v1 end: op={} caller={} channel={} reason={} elapsed_ms={} first_frame_sent={}{}",
             self.op,
             self.caller,
             self.channel,
             reason.as_str(),
-            self.started.elapsed().as_millis()
+            elapsed.as_millis(),
+            self.first_frame_sent,
+            detail
         );
     }
 }
@@ -100,6 +187,8 @@ pub(in crate::subc) struct Service {
     collect_calls: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     driver_done: CancellationToken,
+    #[cfg(test)]
+    fixed_revisions: Option<(u64, u64)>,
 }
 
 fn now() -> u64 {
@@ -111,6 +200,21 @@ fn now() -> u64 {
 
 impl Service {
     pub(in crate::subc) fn new(app: Arc<App>, executor: Arc<Executor>) -> Arc<Self> {
+        Self::with_changes(
+            app,
+            executor,
+            crate::bash_background::shell_metadata::subscribe(),
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn with_changes(
+        app: Arc<App>,
+        executor: Arc<Executor>,
+        mut changes: watch::Receiver<u64>,
+        #[cfg(test)] fixed_revisions: Option<(u64, u64)>,
+    ) -> Arc<Self> {
         let mut epoch = [0u8; 16];
         getrandom::fill(&mut epoch).expect("OS entropy is required for shell watch cursor epochs");
         let service = Arc::new(Self {
@@ -128,16 +232,18 @@ impl Service {
             collect_calls: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             driver_done: CancellationToken::new(),
+            #[cfg(test)]
+            fixed_revisions,
         });
         let weak = Arc::downgrade(&service);
         let stop = service.stop.clone();
-        let mut changes = crate::bash_background::shell_metadata::subscribe();
         #[cfg(test)]
         let driver_done = service.driver_done.clone();
         tokio::spawn(async move {
             #[cfg(test)]
             let _driver_done = driver_done.drop_guard();
             let mut tick = tokio::time::interval(Duration::from_secs(1));
+            let mut next_live_probe = tokio::time::Instant::now();
             loop {
                 let rows = tokio::select! {
                     _ = stop.cancelled() => break,
@@ -157,7 +263,20 @@ impl Service {
                         .await
                         .values()
                         .any(ShellReader::is_persisted);
-                service.refresh_if_subscribed(rows).await;
+                let at = tokio::time::Instant::now();
+                let sampling = if rows {
+                    next_live_probe = at + LIVE_OUTPUT_PROBE_INTERVAL;
+                    SampleRows::Requested
+                } else if at >= next_live_probe {
+                    // A descendant can keep writing after its task leaves the
+                    // watchdog. Check for late output without rebuilding rows
+                    // on every timer tick.
+                    next_live_probe = at + LIVE_OUTPUT_PROBE_INTERVAL;
+                    SampleRows::ProbeLiveOutput
+                } else {
+                    SampleRows::OnFactsChange
+                };
+                service.refresh_if_subscribed(sampling).await;
                 if rows {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
@@ -166,15 +285,27 @@ impl Service {
         service
     }
 
-    async fn refresh(&self, rows: bool) {
-        self.refresh_inner(rows, false).await;
+    async fn refresh(&self, include_rows: bool) {
+        self.refresh_inner(SampleRows::requested(include_rows), false, None)
+            .await;
     }
 
-    async fn refresh_if_subscribed(&self, rows: bool) {
-        self.refresh_inner(rows, true).await;
+    async fn refresh_if_subscribed(&self, sampling: SampleRows) {
+        self.refresh_inner(sampling, true, None).await;
     }
 
-    async fn refresh_inner(&self, rows: bool, require_subscription: bool) {
+    async fn refresh_inner(
+        &self,
+        sampling: SampleRows,
+        require_subscription: bool,
+        mut startup: Option<&mut StartupTiming>,
+    ) {
+        let mut mark = |stage| {
+            if let Some(timing) = &mut startup {
+                timing.mark(stage);
+            }
+        };
+        mark("refresh_gate");
         let _refresh = self.refresh_gate.lock().await;
         // A viewer may leave while a background refresh waits for a direct
         // request's refresh. Recheck after acquiring the collection gate so
@@ -183,18 +314,38 @@ impl Service {
             return;
         }
         let executor = self.executor.clone();
+        mark("refresh_db_slot");
         let db = self.app.db();
+        mark("refresh_facts_read");
         let previous = self.db_facts.read().await.clone();
         #[cfg(test)]
         self.collect_calls.fetch_add(1, Ordering::Relaxed);
-        let collected =
-            tokio::task::spawn_blocking(move || collect(&executor, db.as_deref(), rows, previous))
-                .await;
+        #[cfg(test)]
+        let fixed_revisions = self.fixed_revisions;
+        mark("refresh_collect");
+        let collected = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some((revision, generation)) = fixed_revisions {
+                return collect_with_revisions(
+                    &executor,
+                    db.as_deref(),
+                    sampling,
+                    previous,
+                    revision,
+                    generation,
+                );
+            }
+            collect(&executor, db.as_deref(), sampling, previous)
+        })
+        .await;
         let Ok(mut collected) = collected else {
             return;
         };
+        mark("refresh_facts_write");
         *self.db_facts.write().await = collected.db;
+        mark("refresh_state_write");
         let mut state = self.state.write().await;
+        mark("refresh_publish");
         for root in &mut collected.status.roots {
             if root.lsp.is_none() {
                 root.lsp = state
@@ -208,7 +359,9 @@ impl Service {
         let before = state.sequence;
         if collected.rows_refreshed && collected.db_available {
             state.replace(collected.rows, collected.status);
+            mark("refresh_sources_write");
             *self.sources.write().await = collected.sources;
+            mark("refresh_publish");
         } else {
             state.update_status(collected.status);
         }
@@ -235,11 +388,13 @@ impl Service {
                 return send_provider_error(tx, metrics, frame, error).await;
             }
         };
-        let operation = OperationLog {
+        let mut operation = OperationLog {
             op,
             caller: admission::caller_kind(identity),
             channel: frame.header.channel,
             started,
+            startup: StartupTiming::default(),
+            first_frame_sent: false,
         };
         match request {
             admission::Request::List(params) => {
@@ -285,6 +440,29 @@ impl Service {
                 });
                 Ok(())
             }
+            admission::Request::Stop(params) => {
+                let service = self.clone();
+                let tx = tx.clone();
+                let metrics = metrics.clone();
+                let frame = frame.clone();
+                let response_guard = super::super::ResponseTaskGuard::new(&metrics);
+                tokio::spawn(async move {
+                    let _response = response_guard;
+                    let reply = service.stop_task(params.task_id).await;
+                    if let Err(error) = send(
+                        &tx,
+                        &metrics,
+                        &frame,
+                        FrameType::Response,
+                        &json!({"result":reply}),
+                    )
+                    .await
+                    {
+                        log::warn!("shells/v1 stop: {error}");
+                    }
+                });
+                Ok(())
+            }
             admission::Request::Status { agent_ids } => {
                 let service = self.clone();
                 let tx = tx.clone();
@@ -298,6 +476,10 @@ impl Service {
                         &service.state.read().await.status,
                         agent_ids.as_deref(),
                     );
+                    let mut status = json!(status);
+                    if let Some(overrides) = metrics.text_overrides.status() {
+                        status["text_overrides"] = overrides;
+                    }
                     if let Err(error) = send(
                         &tx,
                         &metrics,
@@ -328,6 +510,7 @@ impl Service {
                 );
                 let cancel = CancellationToken::new();
                 let (done, completion) = watch::channel(false);
+                operation.mark_startup("subscription_lock");
                 let mut subscriptions = self.subscriptions.lock().await;
                 if subscriptions.contains_key(&key) {
                     drop(subscriptions);
@@ -343,11 +526,12 @@ impl Service {
                     },
                 );
                 drop(subscriptions);
+                operation.mark_startup("task_start");
                 let service = self.clone();
                 let tx = tx.clone();
                 let metrics = metrics.clone();
                 let frame = frame.clone();
-                let route_cancel = identity.shells_cancel.0.clone();
+                let route_cancel = identity.lifetime.0.clone();
                 let response_guard = super::super::ResponseTaskGuard::new(&metrics);
                 tokio::spawn(async move {
                     let _response = response_guard;
@@ -355,7 +539,7 @@ impl Service {
                         tokio::select! {
                             _ = cancel.cancelled() => return Ok(Some(EndReason::ClientCancel)),
                             _ = route_cancel.cancelled() => return Ok(Some(EndReason::RouteClosed)),
-                            _ = service.refresh(true) => {},
+                            _ = service.refresh_inner(SampleRows::Requested, false, Some(&mut operation.startup)) => {},
                         }
                         match request {
                             admission::Request::Watch(params) => service
@@ -366,7 +550,7 @@ impl Service {
                                     params,
                                     &cancel,
                                     &route_cancel,
-                                    &operation,
+                                    &mut operation,
                                 )
                                 .await
                                 .map(Some),
@@ -379,7 +563,7 @@ impl Service {
                                         params,
                                         &cancel,
                                         &route_cancel,
-                                        &operation,
+                                        &mut operation,
                                     )
                                     .await
                             }
@@ -389,6 +573,7 @@ impl Service {
                     .catch_unwind()
                     .await
                     .unwrap_or_else(|_| Ok(Some(EndReason::Error)));
+                    operation.startup.finish();
                     let reason = match result {
                         Ok(Some(EndReason::ClientCancel))
                             if service.draining.load(Ordering::Acquire) =>
@@ -472,7 +657,7 @@ impl Service {
         params: WatchParams,
         cancel: &CancellationToken,
         route: &CancellationToken,
-        operation: &OperationLog,
+        operation: &mut OperationLog,
     ) -> Result<EndReason, SubcError> {
         let mut changed = self.changed.subscribe();
         let filter = Filter {
@@ -483,7 +668,9 @@ impl Service {
         let status = params.status.unwrap_or(false);
         let mut position;
         let initial = {
+            operation.mark_startup("watch_state_read");
             let state = self.state.read().await;
+            operation.mark_startup("watch_snapshot");
             position = params
                 .cursor
                 .as_deref()
@@ -503,22 +690,22 @@ impl Service {
             position = Some(state.sequence);
             frames
         };
-        let mut opened = false;
         for data in initial {
+            operation.mark_startup("first_send");
             send(tx, metrics, frame, FrameType::StreamData, &data).await?;
-            if !opened {
-                operation.open(None);
-                opened = true;
-            }
+            operation.open(None);
         }
         loop {
+            operation.mark_startup("watch_update");
             tokio::select! {
                 _ = cancel.cancelled() => return Ok(EndReason::ClientCancel),
                 _ = route.cancelled() => return Ok(EndReason::RouteClosed),
                 result = changed.changed() => if result.is_err() { return Ok(EndReason::Error); },
             }
             let frames = {
+                operation.mark_startup("watch_state_read");
                 let state = self.state.read().await;
+                operation.mark_startup("watch_snapshot");
                 let frames = state
                     .replay(&filter, status, position.unwrap())
                     .unwrap_or_else(|| {
@@ -532,11 +719,9 @@ impl Service {
                 frames
             };
             for data in frames {
+                operation.mark_startup("first_send");
                 send(tx, metrics, frame, FrameType::StreamData, &data).await?;
-                if !opened {
-                    operation.open(None);
-                    opened = true;
-                }
+                operation.open(None);
             }
         }
     }
@@ -576,6 +761,71 @@ impl Service {
 }
 
 impl Service {
+    async fn stop_task(&self, task_id: String) -> StopReply {
+        self.refresh(true).await;
+        let (initial, reader) = {
+            let state = self.state.read().await;
+            let row = state.rows.get(&task_id).cloned();
+            let reader = self.sources.read().await.get(&task_id).cloned();
+            (row, reader)
+        };
+        let Some(initial) = initial else {
+            return StopReply::NotFound { task_id };
+        };
+        if initial.state == "ended" {
+            return StopReply::AlreadyFinished { row: initial };
+        }
+        let Some(reader) = reader.filter(|reader| !reader.is_persisted()) else {
+            return StopReply::NotFound { task_id };
+        };
+        let kill_reader = reader.clone();
+        let Ok(Some(outcome)) =
+            tokio::task::spawn_blocking(move || kill_reader.stop_by_person()).await
+        else {
+            return StopReply::NotFound { task_id };
+        };
+
+        // Publish the reply row through the same journal as watch. Sampling
+        // just this task also works while an unrelated DB reader is busy.
+        let _refresh = self.refresh_gate.lock().await;
+        let holder = self
+            .state
+            .read()
+            .await
+            .rows
+            .get(&task_id)
+            .map(|row| row.holder.clone())
+            .unwrap_or(initial.holder);
+        let Ok(Some(row)) = tokio::task::spawn_blocking(move || {
+            let snapshot = reader.live_snapshot()?;
+            let mut row = project_row(&snapshot, None);
+            row.holder = holder;
+            set_row_revision(&mut row, &reader, snapshot.metadata.shell_revision);
+            Some(row)
+        })
+        .await
+        else {
+            return StopReply::NotFound { task_id };
+        };
+        let mut state = self.state.write().await;
+        let before = state.sequence;
+        state.upsert(row.clone());
+        if state.sequence != before {
+            self.changed.send_replace(state.sequence);
+        }
+        match outcome {
+            ShellStop::AlreadyFinished => StopReply::AlreadyFinished { row },
+            _ => match row.end_reason.as_deref() {
+                Some("killed" | "cancelled" | "folder_access_revoked") => {
+                    StopReply::Stopped { row }
+                }
+                Some("lost") => StopReply::StopUnconfirmed { row },
+                Some(_) => StopReply::AlreadyFinished { row },
+                None => StopReply::StopPending { row },
+            },
+        }
+    }
+
     async fn output(
         &self,
         tx: &WriterSender,
@@ -584,9 +834,11 @@ impl Service {
         params: OutputParams,
         cancel: &CancellationToken,
         route: &CancellationToken,
-        operation: &OperationLog,
+        operation: &mut OperationLog,
     ) -> Result<Option<EndReason>, SubcError> {
+        operation.mark_startup("output_state_read");
         let initial = self.state.read().await.rows.get(&params.task_id).cloned();
+        operation.mark_startup("output_sources_read");
         let reader = self.sources.read().await.get(&params.task_id).cloned();
         let (Some(row), Some(reader)) = (initial, reader) else {
             let error = subc_protocol::ErrorBody::new("shell_not_found", "shell is not listed");
@@ -597,6 +849,7 @@ impl Service {
         let stop = CancellationToken::new();
         let _stop = stop.clone().drop_guard();
         let task_id = params.task_id.clone();
+        operation.mark_startup("output_capture");
         let open = tokio::task::spawn_blocking(move || {
             super::capture::Capture::open(reader.with_stop(stop), &row, params)
         });
@@ -613,6 +866,7 @@ impl Service {
                 return Ok(None);
             }
         };
+        operation.mark_startup("first_send");
         send(tx, metrics, frame, FrameType::StreamData, &start).await?;
         operation.open(Some(&task_id));
         loop {
@@ -812,7 +1066,20 @@ fn project_row(
             signal: None,
         }),
         end_reason,
+        stopped_by: (terminal
+            && metadata.status_reason.as_deref() == Some(STOPPED_BY_PERSON_REASON))
+        .then(|| "person".into()),
     }
+}
+
+fn set_row_revision(row: &mut Row, reader: &ShellReader, previous: u64) {
+    row.revision = 0;
+    let fingerprint = blake3::hash(&serde_json::to_vec(row).unwrap())
+        .to_hex()
+        .to_string();
+    row.revision = reader
+        .shell_revision_if_changed(&row.task_id, &fingerprint)
+        .unwrap_or(previous);
 }
 
 fn readiness(value: &Value) -> Readiness {
@@ -987,18 +1254,20 @@ fn read_db_facts(
 fn collect(
     executor: &Executor,
     db: Option<&std::sync::Mutex<crate::db::TrackedConnection>>,
-    include_rows: bool,
+    sampling: SampleRows,
     previous: DbFacts,
 ) -> Collected {
-    collect_at_revision(
+    collect_with_revisions(
         executor,
         db,
-        include_rows,
+        sampling,
         previous,
         crate::bash_background::shell_metadata::facts_revision(),
+        crate::db::bash_tasks::store_revision(),
     )
 }
 
+#[cfg(test)]
 fn collect_at_revision(
     executor: &Executor,
     db: Option<&std::sync::Mutex<crate::db::TrackedConnection>>,
@@ -1016,10 +1285,29 @@ fn collect_at_revision(
     )
 }
 
+#[cfg(test)]
 fn collect_at_store_revision(
     executor: &Executor,
     db: Option<&std::sync::Mutex<crate::db::TrackedConnection>>,
     include_rows: bool,
+    previous: DbFacts,
+    revision: u64,
+    generation: u64,
+) -> Collected {
+    collect_with_revisions(
+        executor,
+        db,
+        SampleRows::requested(include_rows),
+        previous,
+        revision,
+        generation,
+    )
+}
+
+fn collect_with_revisions(
+    executor: &Executor,
+    db: Option<&std::sync::Mutex<crate::db::TrackedConnection>>,
+    sampling: SampleRows,
     previous: DbFacts,
     revision: u64,
     generation: u64,
@@ -1070,13 +1358,28 @@ fn collect_at_store_revision(
             db_available = false;
         }
     }
-    let observe = db_available && (include_rows || dirty);
+    let observed_at = now();
+    // Registries keep finished tasks much longer than the feed shows
+    // them; skip expired ones before they are redacted or sampled.
+    let in_window = |metadata: &crate::bash_background::persistence::PersistedTask| {
+        state::ended_retained(metadata.finished_at, observed_at)
+    };
+    let observe = db_available
+        && (dirty
+            || match sampling {
+                SampleRows::OnFactsChange => false,
+                SampleRows::ProbeLiveOutput => contexts.iter().any(|ctx| {
+                    ctx.bash_background()
+                        .shell_outputs_changed(&facts.samples, in_window)
+                }),
+                SampleRows::Requested => true,
+            });
     let mut observations = Vec::new();
     let mut sources = HashMap::new();
     for ctx in &contexts {
         if observe {
             let registry = ctx.bash_background();
-            for snapshot in registry.shell_snapshots_cached(&mut facts.samples) {
+            for snapshot in registry.shell_snapshots_cached(&mut facts.samples, in_window) {
                 if !state::retained(&project_row(&snapshot, None), now()) {
                     continue;
                 }
@@ -1088,8 +1391,17 @@ fn collect_at_store_revision(
         }
     }
     if observe {
+        let observed_at = now();
         for saved in facts.saved.iter().cloned() {
             if sources.contains_key(&saved.task_id) {
+                continue;
+            }
+            // `facts.saved` is reloaded only when the store changes, so a row
+            // loaded while in the window can expire later. Skip it before
+            // sampling, or each collection would reopen its files and then
+            // drop the sample again.
+            let completed_at = saved.completed_at.map(|ms| u64::try_from(ms).unwrap_or(0));
+            if !state::ended_retained(completed_at, observed_at) {
                 continue;
             }
             if let Some((snapshot, reader)) =
@@ -1142,15 +1454,9 @@ fn collect_at_store_revision(
     let mut root_agents = facts.root_agents.clone();
     root_agents.retain(|root, _| bound_roots.contains(root));
     for row in &mut rows {
-        let mut fingerprint_row = row.clone();
-        fingerprint_row.revision = 0;
-        let fingerprint = blake3::hash(&serde_json::to_vec(&fingerprint_row).unwrap())
-            .to_hex()
-            .to_string();
-        if let Some(registry) = sources.get(&row.task_id) {
-            row.revision = registry
-                .shell_revision_if_changed(&row.task_id, &fingerprint)
-                .unwrap_or(row.revision);
+        if let Some(reader) = sources.get(&row.task_id) {
+            let previous = row.revision;
+            set_row_revision(row, reader, previous);
         }
     }
     let mut roots = Vec::new();
@@ -1162,6 +1468,7 @@ fn collect_at_store_revision(
             continue;
         };
         let mut agents = root_agents.remove(root).unwrap_or_default();
+        agents.extend(ctx.project_folder_agent_ids());
         agents.sort();
         agents.dedup();
         let text_index = readiness(&snapshot["search_index"]);

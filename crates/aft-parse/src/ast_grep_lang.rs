@@ -1163,24 +1163,40 @@ mod tests {
 
     #[test]
     fn nix_many_commented_identifier_elements_compile_in_linear_time() {
-        // Greptile P1: repeated `/* c */x''` elements re-entered the
-        // apostrophe guard for every earlier element, so compile time
-        // doubled per element (measured: k=24 took ~1.6 s, k=32 tens of
-        // seconds). The guard now reads a single forward lex-state table;
-        // this budget has ~4 orders of margin over the fixed behavior and
-        // fails the recursive design by minutes at k=32.
-        let mut pattern = String::from("f = [");
-        for n in 0..32 {
-            pattern.push_str(&format!(" /* c */x{n}''"));
+        use std::time::{Duration, Instant};
+
+        let lang = AstGrepLang::Nix;
+        lang.compile_pattern("f = [ ];")
+            .expect("warm-up binding must compile");
+
+        // The recursive apostrophe guard roughly doubled its work for each
+        // added commented identifier. Eight more elements expose that growth
+        // without needing the much slower 32-element case on failure.
+        let (small_count, large_count) = (16, 24);
+        let patterns = [small_count, large_count].map(|count| {
+            let mut pattern = String::from("f = [");
+            for n in 0..count {
+                pattern.push_str(&format!(" /* c */x{n}''"));
+            }
+            pattern.push_str(" ]; # tail");
+            pattern
+        });
+
+        // Interleave samples and use the shortest time at each size so an
+        // occasional scheduling pause does not dominate the ratio.
+        let mut best_times = [Duration::MAX; 2];
+        for _ in 0..5 {
+            for (pattern, best) in patterns.iter().zip(&mut best_times) {
+                let start = Instant::now();
+                let compiled = lang.compile_pattern(pattern);
+                *best = (*best).min(start.elapsed());
+                compiled.expect("commented identifiers must compile");
+            }
         }
-        pattern.push_str(" ]; # tail");
-        let start = std::time::Instant::now();
-        let compiled = AstGrepLang::Nix.compile_pattern(&pattern);
-        let elapsed = start.elapsed();
-        assert!(compiled.is_ok(), "must compile: {compiled:?}");
+        let [small, large] = best_times;
         assert!(
-            elapsed < std::time::Duration::from_millis(500),
-            "compile took {elapsed:?}"
+            large <= small * 6,
+            "{large_count} elements took {large:?}; expected at most 6 times the {small_count}-element time ({small:?})"
         );
     }
 

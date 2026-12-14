@@ -7,6 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 
 mod prefrontal_owner;
+mod scope_snapshot;
 pub(super) use prefrontal_owner::prefrontal_owner_keys;
 pub(crate) use prefrontal_owner::{migrate_prefrontal_owner, LEGACY_PARENT_INDEX};
 
@@ -190,9 +191,11 @@ impl ScopeKey {
 }
 
 fn decode<T: serde::de::DeserializeOwned>(json: &str) -> rusqlite::Result<T> {
-    serde_json::from_str(json).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
-    })
+    serde_json::from_str(json).map_err(json_conversion_error)
+}
+
+fn json_conversion_error(error: serde_json::Error) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
 }
 
 /// Only a daemon-attested bind may register the ancestry used by grant operations.
@@ -203,19 +206,21 @@ pub fn register_scope(
     parent: Option<&ScopeKey>,
     config: &Config,
 ) -> rusqlite::Result<()> {
+    let snapshot = scope_snapshot::encode(config).map_err(json_conversion_error)?;
     conn.execute("INSERT INTO access_scopes(owner,scope_ref,epoch,parent_owner,parent,parent_epoch,config)
         SELECT ?1,?2,?3,?4,?5,?6,?7 WHERE NOT EXISTS (
             SELECT 1 FROM access_scope_pruned_through AS p WHERE p.owner=?1 AND p.scope_ref=?2
             AND (length(?3),?3) <= (length(p.epoch),p.epoch))
         ON CONFLICT(owner,scope_ref,epoch) DO UPDATE SET parent_owner=excluded.parent_owner, parent=excluded.parent, parent_epoch=excluded.parent_epoch, config=excluded.config WHERE ended=0",
-        params![key.owner,key.scope_ref,key.epoch.to_string(),parent.map(|p|&p.owner),parent.map(|p|&p.scope_ref),parent.map(|p|p.epoch.to_string()),serde_json::to_string(config).expect("config serializes")])?;
+        params![key.owner,key.scope_ref,key.epoch.to_string(),parent.map(|p|&p.owner),parent.map(|p|&p.scope_ref),parent.map(|p|p.epoch.to_string()),snapshot])?;
     Ok(())
 }
 
 pub fn scope_config(conn: &Connection, key: &ScopeKey) -> rusqlite::Result<Option<Config>> {
     let json: Option<String> = conn.query_row("SELECT config FROM access_scopes WHERE owner=?1 AND scope_ref=?2 AND epoch=?3 AND ended=0",
         params![key.owner,key.scope_ref,key.epoch.to_string()], |r| r.get(0)).optional()?;
-    json.map(|json| decode(&json)).transpose()
+    json.map(|json| scope_snapshot::decode(&json).map_err(json_conversion_error))
+        .transpose()
 }
 
 /// Confirmed ends remain authoritative even when cleanup of another table fails.

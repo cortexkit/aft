@@ -2,18 +2,18 @@
 
 use super::*;
 
-pub struct DecodedFrame {
-    pub frame: Frame,
-    pub phase_trace: PhaseTrace,
-    pub parsed_body: OnceLock<Result<Value, serde_json::Error>>,
+pub(super) struct DecodedFrame {
+    pub(super) frame: Frame,
+    pub(super) phase_trace: PhaseTrace,
+    pub(super) parsed_body: OnceLock<Result<Value, serde_json::Error>>,
     /// The route's confinement answer from memory or an off-loop database read
     /// by `persistence::DatabaseWaits::read_confinement`. `None` until checked.
-    pub confinement: Option<remote_policy::CarriedConfinement>,
+    pub(super) confinement: Option<remote_policy::CarriedConfinement>,
     /// Saved owner candidates and policies read off-loop for code-mode admission.
-    pub codemode_policies: Option<codemode_owners::CallRead>,
+    pub(super) codemode_policies: Option<codemode_owners::CallRead>,
     /// Result of restoring launch grants for this frame; retain it so later
     /// admission waits do not repeat restoration.
-    pub launch_restore: Option<Result<(), subc_protocol::ErrorBody>>,
+    pub(super) launch_restore: Option<Result<(), subc_protocol::ErrorBody>>,
 }
 
 impl DecodedFrame {
@@ -26,7 +26,7 @@ impl DecodedFrame {
 
 // Keep the management fallback only when typed legacy decoding fails. Ordinary
 // tool calls move their already-parsed arguments into the request without a clone.
-pub fn decode_legacy_route_request(envelope: Value) -> Result<RouteRequest, SubcError> {
+pub(super) fn decode_legacy_route_request(envelope: Value) -> Result<RouteRequest, SubcError> {
     let management = envelope.get("op").and_then(Value::as_str).map(|op| {
         (
             op.to_owned(),
@@ -58,13 +58,13 @@ pub fn decode_legacy_route_request(envelope: Value) -> Result<RouteRequest, Subc
 
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
-pub enum RouteRequest {
+pub(super) enum RouteRequest {
     BgEvents(BgEventsRequest),
     ToolCall(ToolCallRequest),
 }
 
 #[derive(Debug, Deserialize)]
-pub struct BgEventsRequest {
+pub(super) struct BgEventsRequest {
     pub(super) op: BgEventsOp,
 }
 
@@ -82,28 +82,28 @@ pub(super) enum BgEventsOp {
 /// both. The members the two share (`name`, `arguments`, `call_key`,
 /// `schema_pin`) keep the shared type's wire names.
 #[derive(Debug, Deserialize)]
-pub struct ToolCallRequest {
+pub(super) struct ToolCallRequest {
     /// The transport has a receiver for request-scoped progress pushes.
     #[serde(default)]
     pub(super) handles_progress: bool,
-    pub name: String,
+    pub(super) name: String,
     #[serde(default)]
-    pub arguments: Value,
+    pub(super) arguments: Value,
     /// Host-computed registration fact; kept outside agent-controlled arguments.
     #[serde(default)]
-    pub edit_slot_survives: Option<bool>,
+    pub(super) edit_slot_survives: Option<bool>,
     /// Server-owned preview control (B1c-0): the plugin's mutation flow is
     /// preview -> permission ask -> apply. Dropping this field made "preview"
     /// calls mutate disk before the permission prompt and the subsequent
     /// apply fail with not-found.
     #[serde(default)]
-    pub preview: bool,
+    pub(super) preview: bool,
     /// The caller is a delegated worker session. The AFT plugins set it next
     /// to the call, like `preview`, and never inside the agent's `arguments`;
     /// see `RawRequest::worker_session`. Read it through
     /// [`ToolCallRequest::caller_role`].
     #[serde(default)]
-    pub worker_session: bool,
+    pub(super) worker_session: bool,
     /// The caller's names for AFT's command and patch tools (see
     /// `RawRequest::host_tool_names`). The OpenCode 2 plugin sets it next to
     /// the call on every request, like `worker_session`; a route serving
@@ -127,12 +127,12 @@ pub struct ToolCallRequest {
     /// `None` means this consumer sends no key (the OpenCode and Pi plugins),
     /// in which case the task id AFT mints stands in for it.
     #[serde(default)]
-    pub call_key: Option<String>,
+    pub(super) call_key: Option<String>,
     /// The catalog version the consumer built this call against. Checked with
     /// the same shape validator as `call_key` and otherwise not acted on yet:
     /// refusing a call whose pin no longer matches the catalog comes later.
     #[serde(default)]
-    pub schema_pin: Option<String>,
+    pub(super) schema_pin: Option<String>,
 }
 
 impl ToolCallRequest {

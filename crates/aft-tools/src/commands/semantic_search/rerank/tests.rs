@@ -1577,7 +1577,7 @@ fn invalid_backend_configuration_fails_build_with_a_reason() {
         ),
         (
             RerankBackendKind::Synapse,
-            "synapse rerank model is required",
+            "Synapse reranking is daemon-only; run AFT under subc with Synapse registered",
         ),
     ] {
         let built = bridge::build_backend(&inputs(RerankConfig {
@@ -2438,6 +2438,35 @@ fn synapse_slot_factory_installs_pinned_ready_and_reports_failed_discovery() {
     let mut off = invalid;
     bridge::search_mut(&mut off).rerank = None;
     slot.reconcile(off);
+}
+
+#[test]
+fn unregistered_synapse_rerank_keeps_fused_order_promptly() {
+    let (_project, ctx) = probe_project(30);
+    let fused = stream(&ctx, 100, 30);
+    let (_directory, path, server) = synapse::fake_daemon(Vec::new(), false);
+    ctx.update_config(|config| {
+        config.semantic.subc_connection_file = Some(path);
+        config.search.rerank = Some(RerankConfig {
+            backend: Some(RerankBackendKind::Synapse),
+            timeout_ms: Some(5_000),
+            ..Default::default()
+        });
+    });
+    wait_for(
+        || matches!(installed_backend(&ctx), slot::Installed::NotReady(reason) if reason.contains("not registered")),
+    );
+    let started = Instant::now();
+    let (first, text) = page(&ctx, 10, 0);
+    let elapsed = started.elapsed();
+    assert_eq!(first, fused[..10]);
+    assert!(text.contains("rerank skipped:"), "{text}");
+    assert!(text.contains("not registered"), "{text}");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "search waited for Synapse: {elapsed:?}"
+    );
+    assert!(server.join().unwrap().is_empty());
 }
 
 #[test]

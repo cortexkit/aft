@@ -25,7 +25,28 @@ impl LspManager {
         clients: Vec<(ServerKey, LspClient)>,
         registry: LspChildRegistry,
     ) -> LspShutdownAllOutcome {
-        Self::shutdown_all_clients(clients, registry, LSP_SHUTDOWN_ALL_BUDGET, true)
+        Self::shutdown_at_process_exit_with_wait(clients, registry, Instant::now(), |rx, until| {
+            rx.recv_deadline(until)
+        })
+    }
+
+    pub(super) fn shutdown_at_process_exit_with_wait(
+        clients: Vec<(ServerKey, LspClient)>,
+        registry: LspChildRegistry,
+        started: Instant,
+        receive: impl FnMut(
+            &Receiver<ShutdownResult>,
+            Instant,
+        ) -> Result<ShutdownResult, RecvTimeoutError>,
+    ) -> LspShutdownAllOutcome {
+        Self::shutdown_all_clients_with_wait(
+            clients,
+            registry,
+            LSP_SHUTDOWN_ALL_BUDGET,
+            true,
+            started,
+            receive,
+        )
     }
 
     pub(super) fn shutdown_all_clients(

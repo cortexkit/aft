@@ -288,6 +288,30 @@ impl BgTaskRegistry {
         AwaitedSpawn(CANDIDATE.replace(true))
     }
 
+    pub fn prepare_awaited_promotion(
+        &self,
+        key: &str,
+        session: &str,
+        service: Arc<dyn Sink>,
+        should_prepare: impl FnOnce() -> bool,
+    ) -> bool {
+        let Some(task) = self.task(key).filter(|task| task.session_id == session) else {
+            return false;
+        };
+        self.attach_awaited_work(service);
+        // Use the same opening state as a background launch so a concurrent
+        // exit waits for the Open decision before publishing its completion.
+        match self.save_cleanup_state(&task, |state| {
+            (state.is_none() && should_prepare()).then_some(State::Opening)
+        }) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                log::warn!("could not prepare awaited-work promotion for {key}: {error}");
+                false
+            }
+        }
+    }
+
     fn attach_awaited_work(&self, service: Arc<dyn Sink>) {
         *self.inner.awaited_work.lock() = Some(Arc::downgrade(&service));
     }
@@ -432,7 +456,7 @@ impl BgTaskRegistry {
 
     pub fn resume_awaited_work(&self, key: &str, service: Arc<dyn Sink>) {
         self.attach_awaited_work(service);
-        self.transition_awaited_open(key, OpenOutcome::Opened, true);
+        self.transition_awaited_open(key, || OpenOutcome::Opened, true);
     }
 
     pub fn record_awaited_open_attempt(&self, key: &str, open: OpenReplay) -> std::io::Result<()> {
@@ -471,10 +495,14 @@ impl BgTaskRegistry {
         let Some(next) = update(state.metadata.awaited_work.as_ref()) else {
             return Ok(false);
         };
+        let opening = matches!(next, State::Opening);
         let previous = state.metadata.awaited_work.replace(next);
         if let Err(error) = self.persist_task_locked(task, &state.metadata, &mut db) {
             state.metadata.awaited_work = previous;
             return Err(error);
+        }
+        if opening {
+            state.awaited_runtime.opening = true;
         }
         drop(state);
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -487,15 +515,27 @@ impl BgTaskRegistry {
     }
 
     pub fn settle_awaited_open(&self, key: &str, outcome: OpenOutcome) -> bool {
+        self.settle_awaited_open_with(key, || outcome)
+    }
+
+    pub fn settle_awaited_open_with(
+        &self,
+        key: &str,
+        outcome: impl FnOnce() -> OpenOutcome,
+    ) -> bool {
         self.transition_awaited_open(key, outcome, false)
     }
 
-    fn transition_awaited_open(&self, key: &str, outcome: OpenOutcome, recovering: bool) -> bool {
+    fn transition_awaited_open(
+        &self,
+        key: &str,
+        outcome: impl FnOnce() -> OpenOutcome,
+        recovering: bool,
+    ) -> bool {
         let Some(task) = self.task(key) else {
             return false;
         };
-        let opened = matches!(outcome, OpenOutcome::Opened);
-        let (metadata, persisted) = {
+        let (metadata, persisted, opened) = {
             let mut db = DeferredDbWrites::new(self, &task);
             let Ok(mut state) = task.lock_state() else {
                 return false;
@@ -503,6 +543,9 @@ impl BgTaskRegistry {
             if recovering && state.awaited_runtime.opening {
                 return false;
             }
+            // A promotion reply can time out while we wait for the task lock.
+            let outcome = outcome();
+            let opened = matches!(outcome, OpenOutcome::Opened);
             state.awaited_runtime.opening = false;
             match &state.metadata.awaited_work {
                 Some(mark) if mark.opening() => {
@@ -538,7 +581,7 @@ impl BgTaskRegistry {
             if let Err(error) = &saved {
                 log::warn!("could not persist awaited-work registration for {key}: {error}");
             }
-            (state.metadata.clone(), saved.is_ok())
+            (state.metadata.clone(), saved.is_ok(), opened)
         };
         if opened && recovering && metadata.suppresses_legacy_completion() {
             let _ = self.remove_pending_completion(key);

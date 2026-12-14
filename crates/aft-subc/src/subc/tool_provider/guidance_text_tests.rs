@@ -52,7 +52,7 @@ fn approved_text_for_every_preset_with_full_and_reduced_tool_sets() {
 **Parallel calls**: send independent read-only calls in one response.
 **After edits**: run inspect for diagnostics; the project's typecheck and tests are the final check.
 **Status bar**: `[AFT E.. W.. | T..]` appears when a count changes. E above 0 usually means your last edit broke something; `?` means unknown, not zero.
-**Commands**: don't pipe test or build output into tail, grep or head; AFT already shortens it. Pass wait: true to wait for a long command; after the worker wait limit (bash.worker_wait_max_ms, 30 minutes by default) it reports the command is still running. A background command never wakes you: wait on it with bash_watch before you report, and never loop bash_status.
+**Commands**: don't pipe test or build output into tail, grep or head; AFT already shortens it. Pass wait: true when you need a long command's result before going on. A command that runs past that wait continues in the background, and its result reaches you when it ends, even after you end your turn. Never loop bash_status to wait.
 As a worker, keep changes within your assigned scope, verify them, and report the result to your parent.
 "#,
             r"# Agent Foundational Toolkit
@@ -61,7 +61,7 @@ As a worker, keep changes within your assigned scope, verify them, and report th
 **Parallel calls**: send independent read-only calls in one response.
 **After edits**: run inspect for diagnostics; the project's typecheck and tests are the final check.
 **Status bar**: `[AFT E.. W.. | T..]` appears when a count changes. E above 0 usually means your last edit broke something; `?` means unknown, not zero.
-**Commands**: don't pipe test or build output into tail, grep or head; AFT already shortens it. Pass wait: true to wait for a long command; after the worker wait limit (bash.worker_wait_max_ms, 30 minutes by default) it reports the command is still running.
+**Commands**: don't pipe test or build output into tail, grep or head; AFT already shortens it. Pass wait: true when you need a long command's result before going on. A command that runs past that wait continues in the background, and its result reaches you when it ends, even after you end your turn.
 As a worker, keep changes within your assigned scope, verify them, and report the result to your parent.
 ",
         ),
@@ -152,14 +152,21 @@ fn sentences_require_every_named_tool() {
                     name == bare || super::same_tool(name, bare)
                 })
             };
+            let polling = match preset {
+                CatalogPreset::Worker => (
+                    "Never loop bash_status to wait.",
+                    &["bash", "bash_status"][..],
+                ),
+                _ => (
+                    "never loop bash_status",
+                    &["bash", "bash_watch", "bash_status"][..],
+                ),
+            };
             for (phrase, required) in [
                 ("**Relationships**:", &["callgraph"][..]),
                 ("**Web pages**:", &["outline", "zoom"][..]),
                 ("for diagnostics", &["inspect"][..]),
-                (
-                    "never loop bash_status",
-                    &["bash", "bash_watch", "bash_status"][..],
-                ),
+                polling,
             ] {
                 assert_eq!(
                     text.contains(phrase),

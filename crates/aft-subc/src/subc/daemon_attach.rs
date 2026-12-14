@@ -11,7 +11,7 @@ const ATTACH_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(5);
 const ATTACH_RETRY_JITTER_PERCENT: u64 = 20;
 
 /// Correlation id for the initial ModuleHello (channel 0).
-pub const HELLO_CORR: u64 = 1;
+pub(super) const HELLO_CORR: u64 = 1;
 
 /// Sync command dispatch, passed in from `main` (the binary owns the command
 /// table). Invoked only inside executor jobs in subc mode.
@@ -88,8 +88,8 @@ pub(super) fn run_subc_mode_on_runtime_thread(
         let (read_half, write_half) = tokio::io::split(stream);
         heap_module_future(|| {
             run_module_loop_with_task_scopes(
-                read_half,
-                write_half,
+                Box::new(read_half),
+                Box::new(write_half),
                 connection_file_path,
                 shared_app,
                 executor_for_loop,

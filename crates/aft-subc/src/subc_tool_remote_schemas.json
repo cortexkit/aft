@@ -27,7 +27,7 @@
           "type": "string"
         },
         "wait": {
-          "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
+          "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
           "type": "boolean"
         },
         "sandbox": {
@@ -125,7 +125,7 @@
           "type": "string"
         },
         "wait": {
-          "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
+          "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
           "type": "boolean"
         },
         "sandbox": {

@@ -13,6 +13,23 @@ use crate::gh_shim_speech::ScopeRole;
 use super::*;
 
 #[test]
+fn speech_sqlite_sync_pragmas() {
+    let (_dir, store, _) = fixture();
+    let conn = store.connect().unwrap();
+    let macos = i64::from(cfg!(target_os = "macos"));
+    for (pragma, expected) in [
+        ("checkpoint_fullfsync", macos),
+        ("fullfsync", macos),
+        ("synchronous", 2), // FULL
+    ] {
+        let actual: i64 = conn
+            .pragma_query_value(None, pragma, |row| row.get(0))
+            .unwrap();
+        assert_eq!(actual, expected, "{pragma}");
+    }
+}
+
+#[test]
 fn speech_authority_row_matches_legacy_write_bytes() {
     let (_old_dir, old, record) = fixture();
     let (_new_dir, new, _) = fixture();

@@ -156,7 +156,7 @@ fn head_capped_wait_promotion_preserves_default_hard_kill() {
         None,
         1_800_000,
         "cap-handoff",
-        false,
+        crate::commands::bash_orchestrate::WaitLimitCaller::Primary,
         false,
         true,
     );
@@ -175,7 +175,7 @@ fn head_capped_wait_promotion_preserves_default_hard_kill() {
         "main-session cap handoff must not say the task won't wake it: {output}"
     );
     assert!(
-        output.contains("A completion reminder will be delivered automatically when it finishes; don't poll bash_status."),
+        output.contains("A completion notice will bring the result."),
         "main-session cap handoff must promise the reminder: {output}"
     );
 }
@@ -190,7 +190,7 @@ fn worker_capped_wait_promotion_renews_default_hard_kill() {
         None,
         1_800_000,
         "cap-handoff",
-        true,
+        crate::commands::bash_orchestrate::WaitLimitCaller::RunnerWorker,
         true,
         true,
     );
@@ -206,11 +206,11 @@ fn worker_capped_wait_promotion_renews_default_hard_kill() {
         .as_str()
         .expect("cap handoff has output");
     assert!(
-        output.contains("It won't wake you when it finishes"),
-        "worker cap handoff keeps the no-wake wording: {output}"
+        output.contains("Its result reaches you when it ends, even after you end your turn."),
+        "worker cap handoff explains completion delivery: {output}"
     );
     assert!(
         !output.contains("completion reminder"),
-        "worker cap handoff must not promise a reminder: {output}"
+        "worker cap handoff must not use the primary reminder wording: {output}"
     );
 }

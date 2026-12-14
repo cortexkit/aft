@@ -971,4 +971,11 @@ mod tests {
         ParticipantFailed,
         Abort
     );
+    import_refusal_test!(import_busy, "busy", Unavailable, Retry);
+    import_refusal_test!(
+        import_restore_recovery_pending,
+        "restore_recovery_pending",
+        InvalidRequest,
+        Abort
+    );
 }

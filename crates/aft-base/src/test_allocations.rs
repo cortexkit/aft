@@ -25,6 +25,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
         if !ptr.is_null() {
             LIVE_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
             record_live(layout.size());
+            crate::alloc_trace::refresh_probe::account_test_allocation(layout.size() as isize);
         }
         ptr
     }
@@ -32,6 +33,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         LIVE_ALLOCATIONS.fetch_sub(1, Ordering::Relaxed);
         LIVE_BYTES.fetch_sub(layout.size(), Ordering::Relaxed);
+        crate::alloc_trace::refresh_probe::account_test_allocation(-(layout.size() as isize));
         unsafe { System.dealloc(ptr, layout) }
     }
 
@@ -41,6 +43,9 @@ unsafe impl GlobalAlloc for CountingAllocator {
         if !next.is_null() {
             LIVE_BYTES.fetch_sub(layout.size(), Ordering::Relaxed);
             record_live(new_size);
+            crate::alloc_trace::refresh_probe::account_test_allocation(
+                new_size as isize - layout.size() as isize,
+            );
         }
         next
     }

@@ -2119,6 +2119,31 @@ thread_local! {
     static MOVE_EXHAUSTIVE_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Merge named import specifiers, sorting additions only when the existing list
+/// is already sorted. An unsorted source list is user-authored order and keeps
+/// new names appended rather than silently moving its existing entries.
+fn merge_named_import_specifiers(existing: &[String], additions: &[String]) -> Vec<String> {
+    let mut merged = existing.to_vec();
+    for addition in additions {
+        let imported = imports::specifier_imported_name(addition);
+        let local = imports::specifier_local_name(addition);
+        if !merged.iter().any(|name| {
+            imports::specifier_imported_name(name) == imported
+                && imports::specifier_local_name(name) == local
+        }) {
+            merged.push(addition.clone());
+        }
+    }
+    if existing.windows(2).all(|pair| {
+        imports::specifier_local_name(&pair[0]) <= imports::specifier_local_name(&pair[1])
+    }) {
+        merged.sort_by(|left, right| {
+            imports::specifier_local_name(left).cmp(imports::specifier_local_name(right))
+        });
+    }
+    merged
+}
+
 fn build_add_moved_import_edit(
     content: &str,
     tree: &tree_sitter::Tree,
@@ -2142,9 +2167,8 @@ fn build_add_moved_import_edit(
         return None;
     }
 
-    // Match add_import's same-module merge behavior so namespace rewrites do
-    // not create a second named-import statement when the destination is already
-    // imported. Preserve the existing module spelling (for example `./dest.js`).
+    // Merge into the existing destination import instead of creating a second
+    // statement. Preserve its module spelling (for example `./dest.js`).
     if !moved_symbol_is_default {
         if let Some(existing) = block.imports.iter().find(|import| {
             let es_import = matches!(lang, LangId::TypeScript | LangId::Tsx | LangId::JavaScript);
@@ -2164,8 +2188,7 @@ fn build_add_moved_import_edit(
                 return None;
             }
 
-            let merged_names =
-                super::add_import::merge_named_import_specifiers(&existing.names, &names);
+            let merged_names = merge_named_import_specifiers(&existing.names, &names);
             let merged_line =
                 imports::generate_import_line_with_namespace_and_attribute_clause_and_style(
                     lang,

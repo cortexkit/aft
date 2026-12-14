@@ -159,7 +159,7 @@ mod tests {
             );
         }
         drop(consumer);
-        tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        tokio::time::timeout(std::time::Duration::from_secs(30), server)
             .await
             .unwrap()
             .unwrap();

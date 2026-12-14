@@ -129,7 +129,7 @@ describe("permission matrix (real Pi RPC)", () => {
       // No prompt under the new contract — blocked up front.
       expect(uiRequestSeen).toBe(false);
       expect(toolEnd.isError).toBe(true);
-      expect(JSON.stringify(toolEnd.result).toLowerCase()).toMatch(/restrict_to_project_root/);
+      expect(JSON.stringify(toolEnd.result).toLowerCase()).toMatch(/outside the allowed project/);
       // The file content stays unchanged.
       expect(await readFile(target, "utf8")).toBe("original content\n");
     } finally {
@@ -188,7 +188,7 @@ describe("permission matrix (real Pi RPC)", () => {
       );
       expect(uiRequestSeen).toBe(false);
       expect(toolEnd.isError).toBe(true);
-      expect(JSON.stringify(toolEnd.result).toLowerCase()).toMatch(/restrict_to_project_root/);
+      expect(JSON.stringify(toolEnd.result).toLowerCase()).toMatch(/outside the allowed project/);
       expect(existsSync(target)).toBe(false);
     } finally {
       await rm(outsideDir, { recursive: true, force: true });
@@ -214,7 +214,7 @@ describe("permission matrix (real Pi RPC)", () => {
       );
       expect(uiRequestSeen).toBe(false);
       expect(toolEnd.isError).toBe(true);
-      expect(JSON.stringify(toolEnd.result).toLowerCase()).toMatch(/restrict_to_project_root/);
+      expect(JSON.stringify(toolEnd.result).toLowerCase()).toMatch(/outside the allowed project/);
     } finally {
       await rm(outsideDir, { recursive: true, force: true });
     }

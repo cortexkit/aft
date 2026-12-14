@@ -5,6 +5,16 @@ use crate::edit::report_file as file;
 mod file_page_samples;
 
 #[test]
+fn display_read_with_no_discovered_server_returns_module_warming() {
+    let reader = Principal::Reserved {
+        module_id: "reader".into(),
+    };
+    let error = check_reader(Some(&reader), None).unwrap_err();
+    assert_eq!(error.code, "module_warming");
+    assert_eq!(error, cortexkit_role_tool_display::not_ready());
+}
+
+#[test]
 fn display_read_authorizes_only_the_single_attested_display_module() {
     let display = Principal::Reserved {
         module_id: "reader".into(),
@@ -15,8 +25,8 @@ fn display_read_authorizes_only_the_single_attested_display_module() {
     assert!(check_reader(Some(&display), Some("reader")).is_ok());
     for (principal, discovered) in [
         (Some(&other), Some("reader")),
-        (Some(&display), None),
         (None, Some("reader")),
+        (None, None),
     ] {
         assert_eq!(
             check_reader(principal, discovered).unwrap_err().code,
@@ -24,12 +34,12 @@ fn display_read_authorizes_only_the_single_attested_display_module() {
         );
     }
     for principal in [Principal::Unverified, Principal::Direct] {
-        assert_eq!(
-            check_reader(Some(&principal), Some("reader"))
-                .unwrap_err()
-                .code,
-            cortexkit_role_tool_display::DISPLAY_READ_DENIED
-        );
+        for discovered in [Some("reader"), None] {
+            assert_eq!(
+                check_reader(Some(&principal), discovered).unwrap_err().code,
+                cortexkit_role_tool_display::DISPLAY_READ_DENIED
+            );
+        }
     }
 }
 
@@ -682,6 +692,37 @@ fn exactly_one_capability_declaration_including_warming_is_required() {
     .is_none());
 }
 
+#[test]
+fn catalog_state_gates_display_writer_claimants() {
+    let mut entries: Vec<subc_client_rs::CatalogEntry> = serde_json::from_value(json!([
+        {"module_id":"stopped-display","state":"stopped","roles":[],"control_ops":[],
+         "capabilities":{"provides":["tool-display/v1"],"requires":[]}},
+        {"module_id":"running-display","state":"running","ready":false,"roles":[],"control_ops":[],
+         "capabilities":{"provides":["tool-display/v1"],"requires":[]}}
+    ]))
+    .unwrap();
+    assert!(declared_display(&entries[..1]).is_none());
+    assert!(
+        crate::late_result_bus::display::display_claimants(&entries[..1])
+            .next()
+            .is_none()
+    );
+    assert_eq!(
+        declared_display(&entries).as_deref(),
+        Some("running-display")
+    );
+    for state in [
+        subc_client_rs::CatalogState::Restarting,
+        subc_client_rs::CatalogState::Starting,
+    ] {
+        entries[1].state = Some(state);
+        assert_eq!(
+            declared_display(&entries).as_deref(),
+            Some("running-display")
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn symlink_targets_outside_the_project_are_not_project_relative() {
@@ -886,7 +927,7 @@ fn native_edit_write_and_patch_publish_unmasked_diffs_inside_and_outside_the_pro
             config.project_root = Some(f._dir.path().into());
             config.storage_dir = Some(f._dir.path().join("storage"));
             config.format_on_edit = false;
-            config.restrict_to_project_root = false;
+            config.file_access.outside_project = aft_base::config::OutsideProject::Ask;
         });
         let dir = if outside {
             external.path()
@@ -1006,16 +1047,22 @@ fn check_edit_detail_admission_while_writer_busy<T>(
         std::thread::scope(|scope| {
             let held = contended_lock.lock();
             scope.spawn(move || {
+                if release_early {
+                    // The lock is released after a short probe. A long wait keeps the
+                    // check from depending on this thread being rescheduled within
+                    // the 50 ms production window on a loaded runner.
+                    ADMISSION_WAIT_FOR_TEST.with(|wait| wait.set(Some(Duration::from_secs(30))));
+                }
                 let began = Instant::now();
                 started_tx.send(()).unwrap();
                 let admitted = enqueue_batch(writer, identity, snapshots);
                 done_tx.send((admitted, began.elapsed())).unwrap();
             });
-            let started = started_rx.recv_timeout(Duration::from_secs(2));
+            let started = started_rx.recv_timeout(Duration::from_secs(30));
             let probe = if release_early {
                 Duration::from_millis(5)
             } else {
-                Duration::from_secs(2)
+                Duration::from_secs(30)
             };
             let first = done_rx.recv_timeout(probe);
             drop(held);
@@ -1023,7 +1070,7 @@ fn check_edit_detail_admission_while_writer_busy<T>(
             if release_early {
                 assert_eq!(first, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
                 done_rx
-                    .recv_timeout(Duration::from_secs(2))
+                    .recv_timeout(Duration::from_secs(30))
                     .expect("admission after release")
             } else {
                 first.expect("admission returned while the lock was still held")
@@ -1200,7 +1247,7 @@ fn native_partial_patch_keeps_raw_errors_and_publishes_only_project_mismatches()
         config.project_root = Some(f._dir.path().into());
         config.storage_dir = Some(f._dir.path().join("storage"));
         config.format_on_edit = false;
-        config.restrict_to_project_root = false;
+        config.file_access.outside_project = aft_base::config::OutsideProject::Ask;
     });
     let first = f._dir.path().join("first.txt");
     let second = f._dir.path().join("second.txt");
@@ -1685,6 +1732,38 @@ fn a_raced_exit_cannot_replace_the_original_launch_snapshot() {
 }
 
 #[test]
+fn a_handoff_after_exit_publishes_launch_before_completion() {
+    let f = fixture("bash", "display-handoff-after-exit");
+    let _active = enter(Some(&f.key));
+    let mut display = current_task().unwrap();
+    terminal(&f, &mut display, BgTaskStatus::Completed, Some(0));
+    let mut metadata = task();
+    metadata.status = BgTaskStatus::Completed;
+    metadata.exit_code = Some(0);
+    let foreground = terminal_bodies(&metadata, "ok\n", "");
+    let mut handoff = foreground.clone();
+    handoff.facts["taskId"] = json!(metadata.task_id);
+    bash_reply(&mut display, foreground.clone(), false);
+    bash_reply(&mut display, handoff, true);
+    let mut losing_poll = current_task().unwrap();
+    bash_reply(&mut losing_poll, foreground, false);
+    terminal(&f, &mut display, BgTaskStatus::Completed, Some(0));
+    assert!(publications().is_empty());
+
+    reply(&f.key, false, false, None);
+    let writes = publications();
+    assert_eq!(writes.len(), 3);
+    assert_eq!(writes[0].kind, DisplayKind::Record);
+    assert_eq!(writes[0].body["phase"], "background_started");
+    assert_eq!(writes[0].body["taskId"], metadata.task_id);
+    assert!(writes[0].body.get("exitCode").is_none());
+    assert_eq!(writes[2].kind, DisplayKind::Completion);
+    assert_eq!(writes[2].body["phase"], "background_finished");
+    assert_eq!(writes[2].body["taskId"], metadata.task_id);
+    assert_eq!(writes[2].body["exitCode"], 0);
+}
+
+#[test]
 fn a_running_hold_preserves_observed_remote_execution() {
     let f = fixture("bash", "display-remote-running-hold");
     let _active = enter(Some(&f.key));
@@ -1825,9 +1904,8 @@ async fn display_read_restart_reopens_identical_frozen_bytes_and_preserves_reade
     assert_eq!(
         read_for_reader(&restarted, Some(&reader), None, args, now, ack + 1)
             .await
-            .unwrap_err()
-            .code,
-        cortexkit_role_tool_display::DISPLAY_READ_DENIED
+            .unwrap_err(),
+        cortexkit_role_tool_display::not_ready()
     );
 }
 

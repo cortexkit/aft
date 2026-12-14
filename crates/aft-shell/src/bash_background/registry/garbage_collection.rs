@@ -602,24 +602,26 @@ impl BgTaskRegistry {
                     if !examined.insert((session_dir.clone(), task_id.clone())) {
                         continue;
                     }
-                    image_cleanup.record(self.cleanup_saved_task_image(
-                        &session_dir,
-                        task_id,
-                        || undisturbed(self) && !live_in_db(self, task_id),
-                    ));
                     // Deadline selection uses the pass clock, but a task may
                     // have been acknowledged after that clock was sampled.
                     let examined_at = clock();
                     let write_generation = memo.write_generation(&session_dir);
-                    // A task judged not deletable on an earlier lap, whose
-                    // folders and metadata are unchanged since, is skipped
-                    // without opening anything (see `gc_memo`).
+                    // Reuse a keep verdict only while its filesystem evidence holds.
                     if memo.still_waiting(
                         &session_dir,
                         session_stamp.as_ref(),
                         task_id,
                         PERSISTED_GC_GRACE,
                         examined_at,
+                        || {
+                            let result =
+                                self.cleanup_saved_task_image(&session_dir, task_id, || {
+                                    undisturbed(self) && !live_in_db(self, task_id)
+                                });
+                            let absent = result.remaining == 0;
+                            image_cleanup.record(result);
+                            absent
+                        },
                     ) {
                         pass.unchanged += 1;
                         continue;
@@ -900,9 +902,7 @@ impl BgTaskRegistry {
                 if discovery {
                     memo.session_read(&session_dir);
                 }
-                let related_task_sessions = [session_dir.clone()];
-                if let Err(error) = self
-                    .remove_empty_session_directory_if_unused(&session_dir, &related_task_sessions)
+                if let Err(error) = self.prune_gc_session_if_empty(&session_dir, batch.names.last())
                 {
                     crate::slog_warn!(
                         "failed to remove empty persisted-task session directory {}: {error}",
@@ -957,61 +957,6 @@ impl BgTaskRegistry {
     /// remove a task from memory only after its disk deletion succeeds.
     pub fn cleanup_finished(&self, older_than: Duration) {
         self.cleanup_finished_at(older_than, Instant::now());
-    }
-
-    fn with_session_directory_use_fence<T>(
-        &self,
-        session_dir: &Path,
-        related_task_sessions: &[PathBuf],
-        operation: impl FnOnce() -> std::io::Result<T>,
-    ) -> std::io::Result<Option<T>> {
-        let storage_locks = super::super::persistence::lock_session_directories(&[session_dir])?;
-        let recovery_key = session_dir.file_name().and_then(|name| name.to_str());
-        let recoveries = self
-            .inner
-            .session_recovery
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if recovery_key
-            .and_then(|key| recoveries.get(key))
-            .is_some_and(|state| state.in_flight > 0)
-        {
-            return Ok(None);
-        }
-        let tasks = self
-            .inner
-            .tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if tasks.values().any(|task| {
-            !task.is_terminal() && related_task_sessions.contains(&task.paths.session_dir)
-        }) {
-            return Ok(None);
-        }
-        drop(tasks);
-        let result = operation()?;
-        drop(recoveries);
-        drop(storage_locks);
-        Ok(Some(result))
-    }
-
-    fn remove_empty_session_directory_if_unused(
-        &self,
-        session_dir: &Path,
-        related_task_sessions: &[PathBuf],
-    ) -> std::io::Result<()> {
-        if self
-            .with_session_directory_use_fence(session_dir, related_task_sessions, || {
-                super::super::persistence::remove_empty_session_directory_locked(session_dir)
-            })?
-            .is_none()
-        {
-            log::debug!(
-                "kept empty background task session directory {} while a replay or live task owns it",
-                session_dir.display()
-            );
-        }
-        Ok(())
     }
 
     pub(super) fn cleanup_finished_at(&self, older_than: Duration, now: Instant) {
@@ -1069,10 +1014,14 @@ impl BgTaskRegistry {
             };
             // Pruning the record ends the scratch's retention too: without the
             // record nothing could find and delete the directory later.
-            let ready = delivered_terminal && expired && self.reap_terminal_child(&task) && {
-                self.release_task_scratch(&task, false);
-                self.cleanup_terminal_task_temp(&task).unwrap_or(false)
-            };
+            let ready = delivered_terminal
+                && expired
+                && !task.has_live_windows_job()
+                && self.reap_terminal_child(&task)
+                && {
+                    self.release_task_scratch(&task, false);
+                    self.cleanup_terminal_task_temp(&task).unwrap_or(false)
+                };
             if !ready {
                 self.inner
                     .cleanup_queue

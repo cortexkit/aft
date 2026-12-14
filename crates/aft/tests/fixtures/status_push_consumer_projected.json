@@ -21,7 +21,7 @@
     "features": {
       "format_on_edit": true,
       "validate_on_edit": "syntax",
-      "restrict_to_project_root": true,
+      "file_access": { "outside_project": "refuse" },
       "search_index": true,
       "experimental_search_index": true,
       "semantic_search": true,

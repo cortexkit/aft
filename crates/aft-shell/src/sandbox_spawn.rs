@@ -31,9 +31,6 @@ use std::collections::{BTreeMap, HashMap};
 #[cfg(unix)]
 use std::collections::{HashSet, VecDeque};
 
-#[cfg(target_os = "linux")]
-use std::ffi::{CStr, CString};
-
 use std::ffi::{OsStr, OsString};
 
 use std::fs::File;
@@ -43,12 +40,6 @@ use std::io::{Read, Seek, SeekFrom};
 
 #[cfg(unix)]
 use std::os::fd::RawFd;
-
-#[cfg(target_os = "linux")]
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-
-#[cfg(target_os = "linux")]
-use std::os::unix::ffi::OsStrExt;
 
 #[cfg(not(unix))]
 type RawFd = i32;
@@ -72,6 +63,16 @@ use portable_pty::CommandBuilder;
 
 use crate::config::SandboxMode;
 
+#[cfg(test)]
+use aft_db::sandbox_profile::read_split::ListedReadChild;
+#[cfg(target_os = "linux")]
+use aft_db::sandbox_profile::read_split::SecureReadDirectoryLister;
+#[cfg(any(test, target_os = "linux"))]
+use aft_db::sandbox_profile::read_split::{
+    paths_overlap, split_read_grants_with_inventory, validate_final_read_rules, IntendedReadGrant,
+    ReadDirectoryLister,
+};
+
 #[cfg(all(test, unix))]
 mod checkout_controls_test;
 
@@ -92,10 +93,14 @@ pub use host::*;
 
 #[cfg(unix)]
 mod build_slots;
+#[cfg(unix)]
+mod native_launch;
+#[cfg(unix)]
+use crate::bash_background::profile_steps::{enter_profile_step, ProfileStep};
 
 pub mod checkout_controls;
 
-#[cfg(unix)]
+#[cfg(all(unix, any(test, target_os = "linux")))]
 use checkout_controls::checkout_control_denies;
 
 pub use checkout_controls::remote_control_denies;
@@ -409,7 +414,7 @@ struct PreparedTaskInner {
 #[cfg(unix)]
 #[derive(Clone)]
 #[doc(hidden)]
-pub struct PreparedTask(Arc<PreparedTaskInner>);
+pub struct PreparedTask(Arc<PreparedTaskInner>, LauncherWireMode);
 
 #[cfg(unix)]
 impl std::fmt::Debug for PreparedTask {
@@ -428,6 +433,7 @@ impl PartialEq for PreparedTask {
         self.0.paths.task_id == other.0.paths.task_id
             && self.0.paths.session_dir == other.0.paths.session_dir
             && self.0.digest == other.0.digest
+            && self.1 == other.1
     }
 }
 
@@ -537,6 +543,12 @@ pub enum SpawnPlan {
 }
 
 #[cfg(unix)]
+#[path = "sandbox_spawn/launcher_argv.rs"]
+mod launcher_argv;
+#[cfg(unix)]
+use launcher_argv::{launcher_argv, LauncherWireMode};
+
+#[cfg(unix)]
 #[path = "sandbox_spawn/local_launch.rs"]
 pub(crate) mod local_launch;
 
@@ -544,7 +556,7 @@ pub(crate) mod local_launch;
 pub(crate) use local_launch::{restore_local_launch, save_local_launch};
 
 impl SpawnPlan {
-    fn policy(&self) -> &Self {
+    pub(crate) fn policy(&self) -> &Self {
         #[cfg(unix)]
         if let Self::Prepared { plan, .. } = self {
             return plan.policy();
@@ -555,21 +567,9 @@ impl SpawnPlan {
     pub(crate) fn unenforced_warning(&self) -> Option<String> {
         match self {
             Self::Unenforced {
-                mode,
-                worker_gh_fence,
-            } => {
-                let blocks = match mode {
-                    SandboxMode::Credentials => "credential floor,sandbox.read_deny",
-                    SandboxMode::Standard => "all filesystem read/write denies",
-                    SandboxMode::Off | SandboxMode::Strict => return None,
-                };
-                let gh = if *worker_gh_fence {
-                    ",operator gh fence: unenforced"
-                } else {
-                    ""
-                };
-                Some(format!("sandbox: profile={mode} unenforced=[{blocks}{gh}] (Windows has no native sandbox backend; command runs with full user rights)\n"))
-            }
+                mode: SandboxMode::Credentials | SandboxMode::Standard,
+                ..
+            } => Some("Windows cannot enforce the requested shell protections here, so this command ran with the user's full rights. Use an environment that can enforce them, or ask the person how to proceed.\n".into()),
             Self::Unsandboxed if worker_jail_active() => Some(
                 "sandbox: profile=off unenforced=[operator gh fence: unenforced (no OS sandbox)]\n"
                     .into(),
@@ -1315,19 +1315,22 @@ fn verify_payload(
     environment_file
         .seek(SeekFrom::Start(0))
         .map_err(|error| format!("failed to rewind environment payload: {error}"))?;
-    Ok(PreparedTask(Arc::new(PreparedTaskInner {
-        secret_runtime: Mutex::new(None),
-        provider_preflight: Mutex::new(None),
-        paths: task.paths,
-        dirs: task.dirs,
-        digest,
-        environment,
-        command_bytes: Arc::new(command_bytes),
-        wrapper_bytes: Arc::new(wrapper_bytes),
-        _command_file: Arc::new(command),
-        _wrapper_file: Arc::new(wrapper),
-        _environment_file: Arc::new(environment_file),
-    })))
+    Ok(PreparedTask(
+        Arc::new(PreparedTaskInner {
+            secret_runtime: Mutex::new(None),
+            provider_preflight: Mutex::new(None),
+            paths: task.paths,
+            dirs: task.dirs,
+            digest,
+            environment,
+            command_bytes: Arc::new(command_bytes),
+            wrapper_bytes: Arc::new(wrapper_bytes),
+            _command_file: Arc::new(command),
+            _wrapper_file: Arc::new(wrapper),
+            _environment_file: Arc::new(environment_file),
+        }),
+        LauncherWireMode::Current,
+    ))
 }
 
 #[cfg(unix)]
@@ -1591,7 +1594,7 @@ fn platform_sandbox_plan(
     }
     Some(SpawnPlan::Refused {
         code: "sandbox_unavailable",
-        message: format!("sandbox profile {mode} is not enforced on Windows; select sandbox.profile off or run on macOS/Linux"),
+        message: "This sandbox cannot run on Windows. Use a Linux or macOS runner, or ask the person to authorize another environment.".into(),
         mismatch_class: None,
     })
 }
@@ -1731,47 +1734,14 @@ fn resolve_sandbox_spawn_with_mode(
                 },
             )
         };
-        let resolved = crate::pinned_executable::with_task_image(task_bundle_dir, || {
-            let profile = match build_native_profile(ctx, principal, task_bundle_dir, mode) {
-                Ok(profile) => profile,
-                Err(error) => {
-                    return setup_refusal(error);
-                }
-            };
-            let launcher_path = match native_launcher_path(ctx) {
-                Ok(path) => path,
-                Err(error) => {
-                    let _ = cleanup_task_temp_dir(&profile.temp_dir);
-                    return setup_refusal(format!("failed to locate the aft executable: {error}"));
-                }
-            };
-            crate::slog_info!(
-            "sandbox profile apply: tier=native task_kind={task_kind:?} writable_roots={} read_deny={}",
-            profile.writable_roots.len(),
-            profile.read_deny.len()
-        );
-            crate::slog_debug!(
-            "sandbox profile paths: tier=native writable_roots={:?} write_deny_nested={:?} read_deny={:?} socket_deny={:?} cache_roots={:?} temp_dir={:?}",
-            profile.writable_roots,
-            profile.write_deny_nested,
-            profile.read_deny,
-            profile.socket_deny,
-            profile.cache_roots,
-            profile.temp_dir
-        );
-            SpawnPlan::Launcher {
-                profile,
-                launcher_path,
-                task_launcher: cfg!(target_os = "linux")
-                    .then(|| crate::pinned_executable::task_executable(task_bundle_dir)),
-            }
-        });
-        match resolved {
-            Ok(plan) => plan,
-            Err(error) => setup_refusal(format!(
-                "failed to retain the startup executable for the task: {error}"
-            )),
-        }
+        native_launch::resolve_native_launch(
+            ctx,
+            principal,
+            task_bundle_dir,
+            task_kind,
+            mode,
+            setup_refusal,
+        )
     }
 
     #[cfg(all(not(unix), not(windows)))]
@@ -1798,14 +1768,12 @@ fn sandbox_setup_refusal(
             crate::log_ctx::current_session().unwrap_or_else(|| "<unknown>".to_string())
         }
     };
-    let message = format!(
-        "sandbox setup for {} failed: {cause}; select sandbox.profile off to disable native sandboxing",
-        root.display()
-    );
-    crate::slog_warn!("{message}; root={} session={session}", root.display());
+    // The health sentinel's `sandbox.refusal` rule matches this log shape.
+    let root = root.display();
+    crate::slog_warn!("sandbox setup for {root} failed: {cause}; root={root} session={session}");
     SpawnPlan::Refused {
         code: "sandbox_unavailable",
-        message,
+        message: "Sandbox setup failed before the command ran. Ask the person to repair sandboxing or authorize a safe alternative.".into(),
         mismatch_class: None,
     }
 }
@@ -1827,6 +1795,7 @@ fn build_native_profile(
     task_bundle_dir: &Path,
     mode: SandboxMode,
 ) -> Result<SandboxProfile, String> {
+    enter_profile_step(ProfileStep::Paths);
     let env_home = std::env::var_os("HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -1892,6 +1861,7 @@ fn build_native_profile(
 
     if mode == SandboxMode::Off {
         let temp = create_task_temp_dir(&task_io_dir)?;
+        enter_profile_step(ProfileStep::Body);
         let result = SandboxProfile::build(
             project_roots,
             Vec::new(),
@@ -1922,10 +1892,15 @@ fn build_native_profile(
     let result = (|| {
         let finalize = |mut profile: SandboxProfile| -> Result<SandboxProfile, String> {
             #[cfg(target_os = "linux")]
-            linux_mount_policy::permissive(&mut profile, ctx, &home)?;
+            {
+                enter_profile_step(ProfileStep::Backend);
+                linux_mount_policy::permissive(&mut profile, ctx, &home)?;
+            }
+            enter_profile_step(ProfileStep::Credentials);
             add_credential_floor(&mut profile, &env_home, &project_roots)?;
             #[cfg(target_os = "macos")]
             deny_macos_operator_ssh_agent(&mut profile);
+            enter_profile_step(ProfileStep::Canonicalize);
             let profile = profile
                 .canonicalize_for_launch()
                 .map_err(|error| error.to_string())?;
@@ -1933,8 +1908,10 @@ fn build_native_profile(
             Ok(profile)
         };
         if mode == SandboxMode::Credentials {
+            enter_profile_step(ProfileStep::Credentials);
             return finalize(build_credentials_profile(ctx, &env_home, &temp_dir)?);
         }
+        enter_profile_step(ProfileStep::CheckoutControls);
         let git_policies = project_roots
             .iter()
             .map(|root| resolve_git_policy(root))
@@ -1950,6 +1927,7 @@ fn build_native_profile(
                 &temp_dir,
             )?);
         }
+        enter_profile_step(ProfileStep::AccessPolicy);
         let mut policy = ctx.access_policy("").map_err(|response| {
             response.data["message"]
                 .as_str()
@@ -1972,6 +1950,7 @@ fn build_native_profile(
         let jailed = worker_jail_active();
         #[cfg(target_os = "macos")]
         if jailed {
+            enter_profile_step(ProfileStep::WorkerPool);
             grant_worker_pool_reads(
                 &home,
                 &project_roots,
@@ -1981,23 +1960,22 @@ fn build_native_profile(
         }
         // Ordinary sessions retain writable project Git configuration; jailed
         // workers and delegated write roots must not change execution controls.
-        let mut control_roots = if jailed {
-            project_roots.clone()
-        } else {
-            Vec::new()
-        };
-        control_roots.extend(policy.shell_grants(crate::access_policy::AccessOperation::Write));
-        control_roots.sort_unstable();
-        control_roots.dedup();
+        enter_profile_step(ProfileStep::CheckoutControls);
+        let control_roots = checkout_controls::strict_control_roots(
+            &project_roots,
+            policy.shell_grants(crate::access_policy::AccessOperation::Write),
+            jailed,
+        );
         for root in &control_roots {
             let git = resolve_git_policy(root)?;
-            write_deny_nested.extend(checkout_control_denies(root, &git)?);
+            write_deny_nested.extend(checkout_controls::shell_denies(root, &git, jailed)?);
         }
         // Only a worker jail denies the gh-shim canary; that deny is how the
         // shim tells AFT's worker jail from any other sandbox. A canary that
         // cannot be created refuses the worker launch. Head shells get an
         // explicit read grant so a canary left by an earlier worker, inside
         // otherwise private storage, never makes a head look jailed.
+        enter_profile_step(ProfileStep::Credentials);
         let canary_dirs = crate::worker_jail_canary::prepare_homes(&home, jailed)?;
         if !jailed {
             policy
@@ -2009,6 +1987,7 @@ fn build_native_profile(
         if jailed {
             install_worker_mktemp(&temp_dir)?;
         }
+        enter_profile_step(ProfileStep::Body);
         for (root, git_policy) in project_roots.iter().zip(&git_policies) {
             #[cfg(target_os = "linux")]
             write_deny_nested.push(root.join(".git"));
@@ -2056,8 +2035,8 @@ fn build_native_profile(
                         }
                     }
                 }
-            } else {
-                // Non-worker native shells still cannot read repository hooks.
+            } else if !cfg!(target_os = "linux") || !git_policy.read_roots.is_empty() {
+                // On Linux a missing .git must not split the checkout read grant.
                 shell_read_deny.extend(git_policy.hooks.iter().cloned());
             }
         }
@@ -2134,14 +2113,18 @@ fn build_native_profile(
         profile.write_deny_nested = write_deny_nested;
         profile.read_deny.extend(shell_read_deny);
         #[cfg(target_os = "linux")]
-        linux_mount_policy::strict(
-            &mut profile,
-            ctx,
-            &home,
-            &env_home,
-            &project_roots,
-            &control_roots,
-        )?;
+        {
+            enter_profile_step(ProfileStep::Backend);
+            linux_mount_policy::strict(
+                &mut profile,
+                ctx,
+                &home,
+                &env_home,
+                &project_roots,
+                &control_roots,
+            )?;
+        }
+        enter_profile_step(ProfileStep::Credentials);
         add_credential_floor(&mut profile, &env_home, &project_roots)?;
         #[cfg(target_os = "macos")]
         {
@@ -2150,7 +2133,7 @@ fn build_native_profile(
             // a writable subtree. Landlock cannot subtract paths that way.
             let denies = configured_shell_read_denies(ctx, &env_home)?;
             profile.read_deny.extend(denies.iter().cloned());
-            profile.write_deny.extend(denies);
+            linux_mount_policy::deny_macos_strict_writes(&mut profile, &home, denies);
         }
         if jailed {
             profile.read_deny.extend(canary_dirs.iter().cloned());
@@ -2194,14 +2177,21 @@ fn build_native_profile(
             profile.writable_roots.dedup();
             profile.writable_files = jail.files;
         }
+        if jailed {
+            checkout_controls::protect_project_link_targets(&mut profile, &control_roots)?;
+        }
         protect_worker_credential_services(&mut profile, &home)?;
+        enter_profile_step(ProfileStep::Canonicalize);
         profile = profile
             .canonicalize_for_launch()
             .map_err(|error| error.to_string())?;
         refuse_store_overlap(&profile, &session_store, &task_io_dir)?;
 
         #[cfg(target_os = "linux")]
-        let profile = launcher_image::finish_profile(profile, &home, &git_policies, &task_io_dir)?;
+        let profile = {
+            enter_profile_step(ProfileStep::Backend);
+            launcher_image::finish_profile(profile, &home, &git_policies, &task_io_dir)?
+        };
         verify_worker_gh_fence(&profile)?;
 
         Ok(profile)
@@ -3736,58 +3726,9 @@ thread_local! {
 static GIT_POLICY_SPAWNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(unix)]
-fn git_policy_output(project_root: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
-    #[cfg(any(test, feature = "test-support"))]
-    {
-        GIT_POLICY_SPAWNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let delay = with_git_policy_test_state(project_root, |state| {
-            state.calls += 1;
-            state.delay_ms
-        })
-        .unwrap_or(0);
-        if delay > 0 {
-            std::thread::sleep(Duration::from_millis(delay));
-        }
-    }
-    let command = crate::effective_path::new_command("git");
-    #[cfg(any(test, feature = "test-support"))]
-    let mut command = command;
-    #[cfg(test)]
-    if GIT_POLICY_BENCH_OLD.with(|value| value.get()) {
-        command.env("PATH", crate::effective_path::effective_path());
-    }
-    #[cfg(any(test, feature = "test-support"))]
-    {
-        if let Some(environment) =
-            with_git_policy_test_state(project_root, |state| state.environment.clone())
-        {
-            for (key, _) in
-                std::env::vars_os().filter(|(key, _)| key.to_string_lossy().starts_with("GIT_"))
-            {
-                command.env_remove(key);
-            }
-            command.envs(environment.iter().cloned());
-        }
-    }
-    #[cfg(test)]
-    let mut command = if GIT_POLICY_BENCH_OLD.with(|value| value.get()) {
-        command.build_unresolved()
-    } else {
-        command.build()
-    };
-    #[cfg(not(test))]
-    let mut command = command.build();
-    let child = command
-        .arg("-C")
-        .arg(project_root)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-    GIT_POLICY_COUNTERS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    child.wait_with_output()
-}
+pub(crate) mod git_policy_process;
+#[cfg(unix)]
+use git_policy_process::git_policy_output;
 
 #[cfg(unix)]
 fn resolve_git_policy(project_root: &Path) -> Result<GitPolicy, String> {
@@ -4558,26 +4499,6 @@ fn canonicalize_policy_path(path: PathBuf, field: &str) -> Result<PathBuf, Strin
     }
 }
 
-#[cfg(any(test, target_os = "linux"))]
-#[derive(Debug, Clone)]
-struct IntendedReadGrant {
-    path: PathBuf,
-    force_children: bool,
-    mandatory: bool,
-}
-
-#[cfg(any(test, target_os = "linux"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ListedReadChild {
-    path: PathBuf,
-    is_dir: bool,
-}
-
-#[cfg(any(test, target_os = "linux"))]
-trait ReadDirectoryLister {
-    fn children(&mut self, parent: &Path) -> std::io::Result<Vec<ListedReadChild>>;
-}
-
 #[cfg(all(test, target_os = "linux"))]
 mod fixed_read_inventory {
     use super::*;
@@ -5075,93 +4996,6 @@ fn split_read_grants(
 }
 
 #[cfg(any(test, target_os = "linux"))]
-fn split_read_grants_with_inventory(
-    intended: &[IntendedReadGrant],
-    denies: &[PathBuf],
-    lister: &mut impl ReadDirectoryLister,
-) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
-    let mut emitted = BTreeMap::new();
-    for grant in intended {
-        split_read_grant(grant, denies, lister, false, &mut emitted)?;
-    }
-    let paths = emitted.keys().cloned().collect::<Vec<_>>();
-    let listed = emitted
-        .into_iter()
-        .filter_map(|(path, listed)| listed.then_some(path))
-        .collect();
-    validate_final_read_rules(&paths, denies)?;
-    Ok((paths, listed))
-}
-
-#[cfg(any(test, target_os = "linux"))]
-fn split_read_grant(
-    grant: &IntendedReadGrant,
-    denies: &[PathBuf],
-    lister: &mut impl ReadDirectoryLister,
-    from_listing: bool,
-    emitted: &mut BTreeMap<PathBuf, bool>,
-) -> Result<(), String> {
-    if let Some(deny) = denies
-        .iter()
-        .find(|deny| grant.path == **deny || grant.path.starts_with(deny))
-    {
-        if grant.mandatory {
-            return Err(format!(
-                "sandbox_unavailable: mandatory read root {} is denied by {}",
-                grant.path.display(),
-                deny.display()
-            ));
-        }
-        return Ok(());
-    }
-
-    let contains_deny = denies.iter().any(|deny| deny.starts_with(&grant.path));
-    if !grant.force_children && !contains_deny {
-        emitted
-            .entry(grant.path.clone())
-            .and_modify(|listed| *listed &= from_listing)
-            .or_insert(from_listing);
-        return Ok(());
-    }
-
-    let children = match lister.children(&grant.path) {
-        Ok(children) => children,
-        Err(error) if from_listing && error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => {
-            return Err(format!(
-                "sandbox_unavailable: cannot split read root {}: {error}",
-                grant.path.display()
-            ))
-        }
-    };
-    for child in children {
-        // An exact denied file is simply omitted by the recursive call. Only a
-        // strict descendant deny would require traversing this child as a directory.
-        let child_contains_deny = denies
-            .iter()
-            .any(|deny| deny != &child.path && deny.starts_with(&child.path));
-        if child_contains_deny && !child.is_dir {
-            return Err(format!(
-                "sandbox_unavailable: deny chain crosses non-directory path {}",
-                child.path.display()
-            ));
-        }
-        split_read_grant(
-            &IntendedReadGrant {
-                path: child.path,
-                force_children: false,
-                mandatory: false,
-            },
-            denies,
-            lister,
-            true,
-            emitted,
-        )?;
-    }
-    Ok(())
-}
-
-#[cfg(any(test, target_os = "linux"))]
 fn validate_mandatory_floor_overlap<'a>(
     writable_roots: impl IntoIterator<Item = &'a Path>,
     mandatory_floor: &[PathBuf],
@@ -5178,365 +5012,6 @@ fn validate_mandatory_floor_overlap<'a>(
         }
     }
     Ok(())
-}
-
-#[cfg(any(test, target_os = "linux"))]
-fn validate_final_read_rules(read_allow: &[PathBuf], denies: &[PathBuf]) -> Result<(), String> {
-    for grant in read_allow {
-        for deny in denies {
-            if paths_overlap(grant, deny) {
-                return Err(format!(
-                    "sandbox_unavailable: final read grant {} overlaps denied path {}",
-                    grant.display(),
-                    deny.display()
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-#[cfg(any(test, target_os = "linux"))]
-fn paths_overlap(left: &Path, right: &Path) -> bool {
-    left == right || left.starts_with(right) || right.starts_with(left)
-}
-
-#[cfg(target_os = "linux")]
-struct SecureReadDirectoryLister;
-
-#[cfg(target_os = "linux")]
-impl ReadDirectoryLister for SecureReadDirectoryLister {
-    fn children(&mut self, parent: &Path) -> std::io::Result<Vec<ListedReadChild>> {
-        let parent_fd = open_absolute_no_symlinks(parent, true)?;
-        let readable_fd =
-            open_directory_for_enumeration(parent_fd.as_raw_fd()).map_err(|error| {
-                std::io::Error::new(
-                    error.kind(),
-                    format!(
-                        "failed to open directory for enumeration {}: {error}",
-                        parent.display()
-                    ),
-                )
-            })?;
-        let duplicate = unsafe { libc::dup(readable_fd.as_raw_fd()) };
-        if duplicate < 0 {
-            let error = std::io::Error::last_os_error();
-            return Err(std::io::Error::new(
-                error.kind(),
-                format!(
-                    "failed to duplicate directory fd for {}: {}",
-                    parent.display(),
-                    error
-                ),
-            ));
-        }
-        let directory = unsafe { libc::fdopendir(duplicate) };
-        if directory.is_null() {
-            let error = std::io::Error::last_os_error();
-            unsafe { libc::close(duplicate) };
-            return Err(std::io::Error::new(
-                error.kind(),
-                format!(
-                    "failed to enumerate directory {}: {error}",
-                    parent.display()
-                ),
-            ));
-        }
-
-        let result = (|| {
-            let mut children = Vec::new();
-            loop {
-                unsafe { *libc::__errno_location() = 0 };
-                let entry = unsafe { libc::readdir(directory) };
-                if entry.is_null() {
-                    let error = std::io::Error::last_os_error();
-                    if error.raw_os_error() == Some(0) {
-                        break;
-                    }
-                    return Err(std::io::Error::new(
-                        error.kind(),
-                        format!("failed while enumerating {}: {error}", parent.display()),
-                    ));
-                }
-                let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
-                if name == b"." || name == b".." {
-                    continue;
-                }
-                let name = OsStr::from_bytes(name);
-                let diagnostic_path = parent.join(name);
-                let diagnostic = match std::fs::symlink_metadata(&diagnostic_path) {
-                    Ok(metadata) => metadata,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(error) => {
-                        return Err(std::io::Error::new(
-                            error.kind(),
-                            format!(
-                                "directory entry changed while inspecting {}: {error}",
-                                diagnostic_path.display()
-                            ),
-                        ))
-                    }
-                };
-                if diagnostic.file_type().is_symlink() {
-                    continue;
-                }
-
-                let child_fd = match open_child_no_symlinks(parent_fd.as_raw_fd(), name) {
-                    Ok(fd) => fd,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(error) => {
-                        return Err(std::io::Error::new(
-                            error.kind(),
-                            format!(
-                                "directory entry changed while opening {}: {error}",
-                                diagnostic_path.display()
-                            ),
-                        ))
-                    }
-                };
-                let metadata = fstat_fd(&child_fd).map_err(|error| {
-                    std::io::Error::new(
-                        error.kind(),
-                        format!(
-                            "failed to inspect opened directory entry {}: {error}",
-                            diagnostic_path.display()
-                        ),
-                    )
-                })?;
-                if metadata.st_mode & libc::S_IFMT == libc::S_IFLNK {
-                    continue;
-                }
-                children.push(ListedReadChild {
-                    path: diagnostic_path,
-                    is_dir: metadata.st_mode & libc::S_IFMT == libc::S_IFDIR,
-                });
-            }
-            children.sort_unstable_by(|left, right| left.path.cmp(&right.path));
-            Ok(children)
-        })();
-        unsafe { libc::closedir(directory) };
-        result
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[repr(C)]
-struct OpenHow {
-    flags: u64,
-    mode: u64,
-    resolve: u64,
-}
-
-#[cfg(target_os = "linux")]
-const RESOLVE_NO_SYMLINKS: u64 = 0x04;
-
-#[cfg(target_os = "linux")]
-const RESOLVE_BENEATH: u64 = 0x08;
-
-#[cfg(target_os = "linux")]
-fn open_absolute_no_symlinks(path: &Path, directory: bool) -> std::io::Result<OwnedFd> {
-    if !path.is_absolute() {
-        return Err(std::io::Error::other(format!(
-            "path is not absolute: {}",
-            path.display()
-        )));
-    }
-    let root = unsafe {
-        libc::open(
-            c"/".as_ptr(),
-            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if root < 0 {
-        let error = std::io::Error::last_os_error();
-        return Err(std::io::Error::new(
-            error.kind(),
-            format!("failed to open filesystem root: {}", error),
-        ));
-    }
-    let root = unsafe { OwnedFd::from_raw_fd(root) };
-    let components = normalized_relative_components(path).map_err(std::io::Error::other)?;
-    if components.is_empty() {
-        return Ok(root);
-    }
-
-    let relative = components
-        .iter()
-        .fold(PathBuf::new(), |path, component| path.join(component));
-    let relative = CString::new(relative.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::other(format!("path contains NUL: {}", path.display())))?;
-    let flags = libc::O_PATH | libc::O_CLOEXEC | if directory { libc::O_DIRECTORY } else { 0 };
-    let how = OpenHow {
-        flags: flags as u64,
-        mode: 0,
-        resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
-    };
-    let opened = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            root.as_raw_fd(),
-            relative.as_ptr(),
-            &how,
-            std::mem::size_of::<OpenHow>(),
-        ) as libc::c_int
-    };
-    if opened >= 0 {
-        return Ok(unsafe { OwnedFd::from_raw_fd(opened) });
-    }
-    let error = std::io::Error::last_os_error();
-    if error.raw_os_error() != Some(libc::ENOSYS) {
-        return Err(std::io::Error::new(
-            error.kind(),
-            format!("secure open failed for {}: {error}", path.display()),
-        ));
-    }
-
-    let mut current = root;
-    for (index, component) in components.iter().enumerate() {
-        let component = CString::new(component.as_bytes())
-            .map_err(|_| std::io::Error::other(format!("path contains NUL: {}", path.display())))?;
-        let last = index + 1 == components.len();
-        let mut flags = libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW;
-        if !last || directory {
-            flags |= libc::O_DIRECTORY;
-        }
-        let opened = unsafe { libc::openat(current.as_raw_fd(), component.as_ptr(), flags) };
-        if opened < 0 {
-            let error = std::io::Error::last_os_error();
-            return Err(std::io::Error::new(
-                error.kind(),
-                format!(
-                    "component-wise secure open failed for {}: {}",
-                    path.display(),
-                    error
-                ),
-            ));
-        }
-        let opened = unsafe { OwnedFd::from_raw_fd(opened) };
-        let metadata = fstat_fd(&opened).map_err(|error| {
-            std::io::Error::new(
-                error.kind(),
-                format!("failed to inspect {}: {error}", path.display()),
-            )
-        })?;
-        if metadata.st_mode & libc::S_IFMT == libc::S_IFLNK {
-            return Err(std::io::Error::other(format!(
-                "secure open encountered a symlink: {}",
-                path.display()
-            )));
-        }
-        current = opened;
-    }
-    Ok(current)
-}
-
-#[cfg(target_os = "linux")]
-fn open_directory_for_enumeration(parent_fd: i32) -> Result<OwnedFd, std::io::Error> {
-    let how = OpenHow {
-        flags: (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
-        mode: 0,
-        resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
-    };
-    let opened = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            parent_fd,
-            c".".as_ptr(),
-            &how,
-            std::mem::size_of::<OpenHow>(),
-        ) as libc::c_int
-    };
-    if opened >= 0 {
-        return Ok(unsafe { OwnedFd::from_raw_fd(opened) });
-    }
-    let error = std::io::Error::last_os_error();
-    if error.raw_os_error() != Some(libc::ENOSYS) {
-        return Err(error);
-    }
-
-    let opened = unsafe {
-        libc::openat(
-            parent_fd,
-            c".".as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-        )
-    };
-    if opened < 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(unsafe { OwnedFd::from_raw_fd(opened) })
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn open_child_no_symlinks(parent_fd: i32, name: &OsStr) -> Result<OwnedFd, std::io::Error> {
-    let name = CString::new(name.as_bytes())
-        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
-    let how = OpenHow {
-        flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
-        mode: 0,
-        resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
-    };
-    let opened = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            parent_fd,
-            name.as_ptr(),
-            &how,
-            std::mem::size_of::<OpenHow>(),
-        ) as libc::c_int
-    };
-    if opened >= 0 {
-        return Ok(unsafe { OwnedFd::from_raw_fd(opened) });
-    }
-    let error = std::io::Error::last_os_error();
-    if error.raw_os_error() != Some(libc::ENOSYS) {
-        return Err(error);
-    }
-
-    let opened = unsafe {
-        libc::openat(
-            parent_fd,
-            name.as_ptr(),
-            libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-        )
-    };
-    if opened < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let opened = unsafe { OwnedFd::from_raw_fd(opened) };
-    let metadata = fstat_fd(&opened)?;
-    if metadata.st_mode & libc::S_IFMT == libc::S_IFLNK {
-        return Err(std::io::Error::from_raw_os_error(libc::ELOOP));
-    }
-    Ok(opened)
-}
-
-#[cfg(target_os = "linux")]
-fn fstat_fd(fd: &OwnedFd) -> Result<libc::stat, std::io::Error> {
-    let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
-    if unsafe { libc::fstat(fd.as_raw_fd(), metadata.as_mut_ptr()) } < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(unsafe { metadata.assume_init() })
-}
-
-#[cfg(target_os = "linux")]
-fn normalized_relative_components(path: &Path) -> Result<Vec<&OsStr>, String> {
-    let mut components = Vec::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::RootDir => {}
-            std::path::Component::Normal(component) => components.push(component),
-            _ => {
-                return Err(format!(
-                    "path is not normalized for secure open: {}",
-                    path.display()
-                ));
-            }
-        }
-    }
-    Ok(components)
 }
 
 #[cfg(unix)]
@@ -6504,74 +5979,6 @@ pub(crate) fn probe_command_for_plan(
     Ok(command)
 }
 
-#[cfg(unix)]
-#[allow(clippy::too_many_arguments)]
-fn launcher_argv(
-    profile: &SandboxProfile,
-    launcher_path: &Path,
-    program: &OsStr,
-    args: &[OsString],
-    _task_marker: &Path,
-    marker_fds: Option<(RawFd, RawFd)>,
-    _prepared: Option<&PreparedTask>,
-) -> Result<(OsString, Vec<OsString>, Option<File>), String> {
-    let profile_json = serde_json::to_string(profile)
-        .map_err(|error| format!("failed to serialize sandbox profile: {error}"))?;
-    // With marker descriptors, a `/bin/sh` supervisor records an exit status
-    // when the launcher fails before the target runs. Exit status 78 alone
-    // cannot say who failed, because the target may legitimately exit 78
-    // after the launcher has exec'd it. The launcher therefore writes the
-    // `sandbox_unavailable` failure marker itself, through `--failure-fd`,
-    // only when confinement could not be applied; the supervisor reads that
-    // marker instead of guessing from the status.
-    let Some((exit_fd, failure_fd)) = marker_fds else {
-        let mut wrapped = vec![
-            OsString::from("sandbox-launch"),
-            OsString::from("--profile-json"),
-            OsString::from(profile_json),
-            OsString::from("--"),
-            program.to_os_string(),
-        ];
-        #[cfg(feature = "test-timing-hooks")]
-        if let Some(gate) = std::env::var_os("AFT_TEST_SANDBOX_START_GATE") {
-            wrapped.splice(1..1, [OsString::from("--test-start-gate"), gate]);
-        }
-        wrapped.extend_from_slice(args);
-        return Ok((launcher_path.as_os_str().to_os_string(), wrapped, None));
-    };
-
-    let mut wrapped = vec![
-        OsString::from("-c"),
-        OsString::from(
-            r#"launcher=$1
-profile_json=$2
-exit_fd=$3
-failure_fd=$4
-shift 4
-"$launcher" sandbox-launch --profile-json "$profile_json" --failure-fd "$failure_fd" "$@"
-code=$?
-if [ "$code" -eq 78 ] && [ -s "/dev/fd/$failure_fd" ]; then
-  if [ ! -s "/dev/fd/$exit_fd" ]; then
-    printf "%s" "$code" >&"$exit_fd"
-  fi
-fi
-exit "$code""#,
-        ),
-        OsString::from("aft-sandbox-supervisor"),
-        launcher_path.as_os_str().to_os_string(),
-        OsString::from(profile_json),
-        OsString::from(exit_fd.to_string()),
-        OsString::from(failure_fd.to_string()),
-    ];
-    #[cfg(feature = "test-timing-hooks")]
-    if let Some(gate) = std::env::var_os("AFT_TEST_SANDBOX_START_GATE") {
-        wrapped.extend([OsString::from("--test-start-gate"), gate]);
-    }
-    wrapped.extend([OsString::from("--"), program.to_os_string()]);
-    wrapped.extend_from_slice(args);
-    Ok((OsString::from("/bin/sh"), wrapped, None))
-}
-
 #[cfg(not(unix))]
 #[allow(clippy::too_many_arguments)]
 fn launcher_argv(
@@ -6742,6 +6149,26 @@ pub(crate) mod environment_tests {
     // Plant daemon variables in a subprocess, not the parallel test runner's
     // process-wide environment. Both adapters then see genuine inherited data.
     pub(crate) fn with_daemon_environment(test: &str, check: impl FnOnce()) {
+        #[cfg(windows)]
+        let configure = |command: &mut Command| {
+            // A process-only directory makes registry-based PATH inheritance
+            // observably different without changing the test runner's environment.
+            let process_bin = tempfile::tempdir().unwrap();
+            let mut paths = vec![process_bin.path().to_path_buf()];
+            paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+            command.env("PATH", std::env::join_paths(paths).unwrap());
+            process_bin
+        };
+        #[cfg(not(windows))]
+        let configure = |_: &mut Command| ();
+        with_configured_daemon_environment(test, configure, check);
+    }
+
+    pub(crate) fn with_configured_daemon_environment<T>(
+        test: &str,
+        configure: impl FnOnce(&mut Command) -> T,
+        check: impl FnOnce(),
+    ) {
         if std::env::var(REENTRY).as_deref() == Ok(test) {
             assert_eq!(
                 std::env::var("AWS_SECRET_ACCESS_KEY").unwrap(),
@@ -6757,16 +6184,7 @@ pub(crate) mod environment_tests {
             .env("AWS_SECRET_ACCESS_KEY", "daemon-secret")
             .env("SUBC_TEST_CREDENTIAL", "daemon-subc-secret")
             .env("TERM", "aft-inherited-term");
-        #[cfg(windows)]
-        let process_bin = tempfile::tempdir().unwrap();
-        #[cfg(windows)]
-        {
-            // A process-only directory makes registry-based PATH inheritance
-            // observably different without changing the test runner's environment.
-            let mut paths = vec![process_bin.path().to_path_buf()];
-            paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-            command.env("PATH", std::env::join_paths(paths).unwrap());
-        }
+        let _fixture = configure(&mut command);
         let output = command.output().unwrap();
         assert!(
             output.status.success(),
@@ -6789,6 +6207,24 @@ pub(crate) mod environment_tests {
         environment: HashMap<String, String>,
         through_shell: bool,
     ) {
+        assert_stripped_environment_with_path_check(
+            environment,
+            through_shell,
+            |path, expected| {
+                // PowerShell can prepend its installation directory to PATH.
+                assert!(
+                    path == expected || (through_shell && path.ends_with(&format!(";{expected}"))),
+                    "child lost AFT's effective PATH: expected {expected:?}, got {path:?}"
+                );
+            },
+        );
+    }
+
+    pub(crate) fn assert_stripped_environment_with_path_check(
+        environment: HashMap<String, String>,
+        through_shell: bool,
+        check_path: impl FnOnce(&str, &str),
+    ) {
         assert!(
             !environment.contains_key("AWS_SECRET_ACCESS_KEY"),
             "daemon secret leaked into relaxed-unenforced child"
@@ -6797,15 +6233,11 @@ pub(crate) mod environment_tests {
             !environment.contains_key("SUBC_TEST_CREDENTIAL"),
             "daemon subc credential leaked into child"
         );
-        let path = environment.get("PATH").expect("child PATH");
         let expected_path = crate::effective_path::effective_path().to_str().unwrap();
-        // PowerShell prepends its installation directory to PATH and may append
-        // extensions to PATHEXT. Direct adapter checks still require exact values.
-        assert!(
-            path == expected_path
-                || (through_shell && path.ends_with(&format!(";{expected_path}"))),
-            "child lost AFT's effective PATH"
-        );
+        let path = environment
+            .get("PATH")
+            .unwrap_or_else(|| panic!("child had no PATH; expected {expected_path:?}"));
+        check_path(path, expected_path);
         assert_eq!(
             environment.get("TERM").map(String::as_str),
             Some("aft-inherited-term")
@@ -7923,7 +7355,7 @@ mod policy_tests {
             platform_sandbox_plan(SandboxMode::Strict, RequestedSandboxTier::Native, false)
                 .unwrap();
         assert_eq!(strict.refusal_code(), Some("sandbox_unavailable"));
-        assert_eq!(strict.refusal_message(), Some("sandbox profile strict is not enforced on Windows; select sandbox.profile off or run on macOS/Linux"));
+        assert_eq!(strict.refusal_message(), Some("This sandbox cannot run on Windows. Use a Linux or macOS runner, or ask the person to authorize another environment."));
         for tier in [RequestedSandboxTier::Disabled, RequestedSandboxTier::Host] {
             assert!(platform_sandbox_plan(SandboxMode::Standard, tier, false)
                 .unwrap()
@@ -8812,11 +8244,7 @@ mod policy_tests {
             )
         });
         let message = plan.refusal_message().expect("sandbox refusal message");
-        assert!(message.starts_with(&format!(
-            "sandbox setup for {} failed: failed to query core.hooksPath: Bad file descriptor (os error 9)",
-            project.path().display()
-        )));
-        assert!(message.ends_with("select sandbox.profile off to disable native sandboxing"));
+        assert_eq!(message, "Sandbox setup failed before the command ran. Ask the person to repair sandboxing or authorize a safe alternative.");
     }
 
     #[test]
@@ -9519,7 +8947,7 @@ mod policy_tests {
         assert_eq!(
             plan.refusal_message(),
             Some(
-                "sandbox profile strict is not enforced on Windows; select sandbox.profile off or run on macOS/Linux"
+                "This sandbox cannot run on Windows. Use a Linux or macOS runner, or ask the person to authorize another environment."
             )
         );
     }
@@ -9541,7 +8969,7 @@ mod policy_tests {
         assert_eq!(
             plan.refusal_message(),
             Some(
-                "sandbox profile strict is not enforced on Windows; select sandbox.profile off or run on macOS/Linux"
+                "This sandbox cannot run on Windows. Use a Linux or macOS runner, or ask the person to authorize another environment."
             )
         );
     }

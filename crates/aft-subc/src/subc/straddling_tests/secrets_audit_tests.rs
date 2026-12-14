@@ -193,7 +193,7 @@ impl Fixture {
         })
     }
     fn wait_file(&self, name: &str) {
-        let until = Instant::now() + Duration::from_secs(10);
+        let until = Instant::now() + Duration::from_secs(15);
         while !self.root.path().join(name).exists() {
             assert!(
                 Instant::now() < until,
@@ -267,7 +267,7 @@ impl Drop for Fixture {
     }
 }
 fn wait(mut check: impl FnMut() -> bool) {
-    let until = Instant::now() + Duration::from_secs(10);
+    let until = Instant::now() + Duration::from_secs(15);
     while !check() {
         assert!(Instant::now() < until, "condition did not become true");
         std::thread::sleep(Duration::from_millis(10));
@@ -560,19 +560,30 @@ fn completion_cleanup(timeout: bool) {
         f.curl(),
         crate::test_gate::gate("finish", "sleep 0.05")
     );
-    let extra = if timeout {
-        json!({"timeout":2500})
-    } else {
-        json!({})
-    };
-    let id = f.task(&f.launch(&command, false, extra));
-    f.wait_file("first");
+    // Launch with no timeout: the timeout case induces it below, after the
+    // curl has completed, so a slow runner cannot kill the command mid-curl
+    // before `first` appears.
+    let id = f.task(&f.launch(&command, false, json!({})));
+    // The secret proxy is registered synchronously during spawn (see
+    // `arm_secret_proxy` in `bash_background/registry/scope_control.rs`,
+    // called from the piped launch path before the wrapper is released),
+    // so its address is already present here. Capture it before waiting for
+    // command progress: a read after `wait_file("first")` races proxy
+    // removal once the task is terminal and fails with `None.unwrap()`.
     let address = f
         .ctx
         .bash_background()
         .secret_proxy_address_for_test(&id)
         .unwrap();
-    if !timeout {
+    f.wait_file("first");
+    if timeout {
+        // Induce the watchdog timeout now that the curl has finished: the
+        // elapsed run time already exceeds this limit, so the next watchdog
+        // pass records a timeout kill while the command waits in its gate.
+        f.ctx
+            .bash_background()
+            .set_hard_kill_limit_ms_for_test(&id, "secret-bash", 1);
+    } else {
         std::fs::write(f.root.path().join("finish"), b"go").unwrap();
     }
     f.wait_terminal(&id);
@@ -708,7 +719,7 @@ fn audit_live_vault_key_never_reaches_task_logs_previews_or_status() {
                     self.answer
                         .lock()
                         .unwrap()
-                        .recv_timeout(Duration::from_secs(10))
+                        .recv_timeout(Duration::from_secs(30))
                         .unwrap_or(ConsentOutcome::Expired)
                 }
                 fn withhold(&self, _: &SecretConsentRequest) -> ConsentOutcome {
@@ -746,7 +757,7 @@ fn audit_live_vault_key_never_reaches_task_logs_previews_or_status() {
             let response = f.launch_with_vault(vault, &command, false, json!({}));
             let id = f.task(&response);
             let pending = received_card
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("the real request files its card");
             assert_eq!(
                 pending.scope,

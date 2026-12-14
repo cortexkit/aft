@@ -207,7 +207,19 @@ impl Tier2RefreshScheduler {
         if changed_path_count > 0 {
             self.record_changes(now, changed_path_count);
         }
+        let reason = self.refresh_reason(now, can_write, in_flight, gates)?;
+        Some(self.record_scan_start(now, reason))
+    }
 
+    /// Check readiness without consuming demand. The caller records the scan
+    /// start only once the refresh has been accepted.
+    pub fn refresh_reason(
+        &self,
+        now: Instant,
+        can_write: bool,
+        in_flight: bool,
+        gates: Tier2ExternalGates,
+    ) -> Option<Tier2TriggerReason> {
         if !can_write || in_flight {
             return None;
         }
@@ -221,19 +233,19 @@ impl Tier2RefreshScheduler {
         }
 
         if self.pull_demand_pending {
-            return Some(self.record_scan_start(now, Tier2TriggerReason::Pull));
+            return Some(Tier2TriggerReason::Pull);
         }
 
         let cold_delay_elapsed = self.cold_delay_elapsed(now);
         if cold_delay_elapsed {
             if self.ceiling_elapsed(now) {
-                return Some(self.record_scan_start(now, Tier2TriggerReason::Ceiling));
+                return Some(Tier2TriggerReason::Ceiling);
             }
             if self.debounce_elapsed(now) {
-                return Some(self.record_scan_start(now, Tier2TriggerReason::Debounce));
+                return Some(Tier2TriggerReason::Debounce);
             }
             if self.configure_warm_pending && self.last_change_at.is_none() {
-                return Some(self.record_scan_start(now, Tier2TriggerReason::ConfigureWarm));
+                return Some(Tier2TriggerReason::ConfigureWarm);
             }
         }
 
@@ -340,7 +352,7 @@ impl Tier2RefreshScheduler {
         Some(block)
     }
 
-    fn record_changes(&mut self, now: Instant, changed_path_count: usize) {
+    pub fn record_changes(&mut self, now: Instant, changed_path_count: usize) {
         if self.activity_started_at.is_none() {
             self.activity_started_at = Some(now);
             self.debounce_delay = TIER2_REFRESH_DEBOUNCE;
@@ -374,7 +386,7 @@ impl Tier2RefreshScheduler {
             .unwrap_or(false)
     }
 
-    fn record_scan_start(
+    pub fn record_scan_start(
         &mut self,
         now: Instant,
         reason: Tier2TriggerReason,

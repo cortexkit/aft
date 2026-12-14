@@ -71,7 +71,6 @@ Registered unless listed in `disabled_tools`.
 |------|-------------|------------|
 | `aft_outline` | Structural outline of a file, directory, files, or URL; or indexed file tree | `target` (string or array), `files` |
 | `aft_zoom` | Inspect symbols (same-file or cross-file); opt-in call-graph annotations | `path`, `symbols` (string or array), `targets`, `url`, `callgraph` |
-| `aft_import` | Language-aware import add/remove/organize | `op`, `path`, `module`, `names[]` |
 | `aft_conflicts` | Show all git merge conflicts with line-numbered regions | `path` (optional) |
 | `aft_search` | Hybrid semantic + lexical code search by meaning | `query`, `topK`, `path` |
 | `aft_inspect` | Codebase-health snapshot (TODOs, metrics, dead code, unused exports, duplicates) | `sections`, `scope`, `topK` |
@@ -1081,20 +1080,20 @@ How it behaves:
   of home are refused for an unindexed plain-folder scan. Use a narrower path or grep with
   path instead.
 
-Under `restrict_to_project_root: true` (and always for untrusted MCP callers), cross-project
-search outside the session's root is denied.
+Under `file_access.outside_project: refuse`, cross-project search outside the session's root
+needs a covering grant. Untrusted MCP callers cannot search outside the session's root.
 
 #### Embedding backends
 
-`aft_search` supports three embedding backends. Set them under the `semantic` block in your
+Set the embedding backend under the `semantic` block in your
 **user-level** AFT config (`~/.config/cortexkit/aft.jsonc`).
 
-> **Trust boundary:** `backend`, `base_url`, and `api_key_env` are user-only. Project-level
+> **Trust boundary:** `backend`, `base_url`, `api_key`, and `api_key_env` are user-only. Project-level
 > `aft.jsonc` files cannot inject these — a hostile repository cannot point your embeddings
 > at an attacker-controlled endpoint or steal your API keys. Project config can still tune
 > `model`, `timeout_ms`, and `max_batch_size`.
 
-**1. `fastembed` (default)** — local ONNX Runtime, no network, no API key. Uses
+**1. `fastembed` (standalone default)** — local ONNX Runtime, no network, no API key. Uses
 `all-MiniLM-L6-v2` (384 dims, ~22MB downloaded on first use). Works fully offline.
 
 ```jsonc
@@ -1114,15 +1113,17 @@ OpenAI, Together, Voyage, Anyscale, Fireworks, vLLM, LM Studio, etc.
     "backend": "openai_compatible",
     "model": "text-embedding-3-small",
     "base_url": "https://api.openai.com/v1",
-    "api_key_env": "OPENAI_API_KEY",   // env var name, not the key itself
+    "api_key": "{vault:apikey:openai}", // vault reference, not the key itself
     "timeout_ms": 25000,                // optional, default 25000
     "max_batch_size": 64                // optional, default 64
   }
 }
 ```
 
-The plugin reads the API key from the environment variable named in `api_key_env` at request
-time. The key itself is never stored in config or logs.
+On the CortexKit stack, store the key in the vault and grant AFT read access to that credential.
+AFT reads ahead and refreshes the key every five minutes; if it has no usable key, search falls
+back to word matches. Use `"api_key_env": "OPENAI_API_KEY"` instead in standalone OpenCode or Pi,
+where the vault is not available. Do not paste a literal key into `api_key`.
 
 **3. `ollama`** — self-hosted Ollama at its `/api/embeddings` endpoint. No API key required.
 
@@ -1137,13 +1138,16 @@ time. The key itself is never stored in config or logs.
 }
 ```
 
+**4. `synapse` (CortexKit default)** — Local AI Engine over the CortexKit daemon, no API key.
+
 **Choosing a backend:**
 
 | backend | when |
 |---|---|
-| `fastembed` | Default. Offline, free, zero setup beyond ONNX Runtime. Lower recall than larger models but good enough for most code search. |
+| `fastembed` | Standalone default. Offline, free, zero setup beyond ONNX Runtime. Lower recall than larger models but good enough for most code search. |
 | `openai_compatible` | You want higher recall (1536/3072-dim models), already pay for an embeddings API, or your repo is large enough that local CPU embedding is too slow. |
 | `ollama` | You want a local self-hosted model larger than `all-MiniLM-L6-v2` without paying per-token. |
+| `synapse` | CortexKit default. Use Local AI Engine's served embedding model. |
 
 **Switching backends rebuilds the index.** AFT stores a fingerprint
 (`backend`, `model`, `base_url`, `dimension`, plus an internal `chunking_version` for the
@@ -1156,8 +1160,7 @@ mean hundreds of API calls and a few minutes of wall-clock time. `aft_search` re
 the OpenCode TUI sidebar. **First launch on AFT v0.23+** triggers a one-time rebuild
 because `chunking_version` bumped to add file-summary chunks.
 
-Switching API keys (rotating `OPENAI_API_KEY` without changing `api_key_env`) does **not**
-trigger a rebuild — the key isn't part of the fingerprint.
+Rotating an API key does **not** trigger a rebuild — the key isn't part of the fingerprint.
 
 **Constraints:**
 - `base_url` must be `http://` or `https://`.
@@ -1376,41 +1379,6 @@ Call graph and data-flow analysis across the workspace.
   "depth": 3
 }
 ```
-
----
-
-### aft_import
-
-Language-aware import management for TS, JS, TSX, Python, Rust, Go, Solidity, Java, C#, PHP,
-Kotlin, Scala, Swift, Ruby, Lua, C, C++, Perl, and Vue.
-
-```json
-// Add named imports with auto-grouping and deduplication
-{
-  "op": "add",
-  "path": "src/api.ts",
-  "module": "react",
-  "names": ["useState", "useEffect"]
-}
-
-// Remove a single named import
-{ "op": "remove", "path": "src/api.ts", "module": "react", "removeName": "useEffect" }
-
-// Re-sort and deduplicate all imports by language convention
-{ "op": "organize", "path": "src/api.ts" }
-```
-
-Beyond `module`/`names`, `add` accepts language-appropriate fields: `defaultImport` and
-`namespace` (ES `import X, * as NS`), `alias` (whole-module alias, e.g. Solidity `import "./X.sol" as X`),
-`typeOnly` (TS), `modifiers` (statement modifiers such as Java/C# `static`, Swift `@testable`),
-and `importKind` (kind-specific imports such as PHP `function`/`const`, Swift `struct`/`func`).
-
-`op: "remove"` reports `removed: false` with a `reason` of `module_not_found` (the module
-was never imported) or `name_not_found` (the module is imported but the named symbol isn't
-in it) instead of pretending the removal succeeded. For languages whose grammar can't be
-safely regenerated (wildcard/group/rename forms), `organize` sorts verbatim and refuses
-rather than corrupting syntax; a generated line that fails to parse rolls back and reports
-`generated_invalid_syntax` instead of a false success.
 
 ---
 

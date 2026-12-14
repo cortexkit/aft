@@ -233,6 +233,28 @@ pub fn open_permission(
     Ok(())
 }
 
+/// Replace the capability of the open ask sent under `call_key` and leave the
+/// card itself unchanged: its call key, elicitation id, request and age stay.
+/// Returns false when no open ask under `call_key` remains.
+pub fn refresh_pending(
+    conn: &Connection,
+    key: &AskKey,
+    call_key: &str,
+    pending: &Permission,
+) -> rusqlite::Result<bool> {
+    Ok(conn.execute(
+        "UPDATE access_asks SET pending=?6 WHERE owner=?1 AND scope_ref=?2 AND epoch=?3 AND args_hash=?4 AND call_key=?5",
+        params![
+            key.scope.owner,
+            key.scope.scope_ref,
+            key.scope.epoch.to_string(),
+            key.args_hash,
+            call_key,
+            encode(pending)
+        ],
+    )? == 1)
+}
+
 /// Remember the id Cingulate gave the open ask sent under `call_key`.
 pub fn set_elicitation(
     conn: &Connection,

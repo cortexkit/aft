@@ -86,7 +86,7 @@ describe("external-directory isolation under restrict_to_project_root (real Pi R
       // No prompt — blocked up front, not a cancellable ask.
       expect(uiRequestSeen).toBe(false);
       expect(toolEnd.isError).toBe(true);
-      expect(JSON.stringify(toolEnd.result).toLowerCase()).toMatch(/restrict_to_project_root/);
+      expect(JSON.stringify(toolEnd.result).toLowerCase()).toMatch(/outside the allowed project/);
 
       const after = await readFile(outOfProjectFile, "utf8");
       expect(after).toBe("original content\n");

@@ -7,7 +7,7 @@ use super::*;
 pub(super) const PENDING_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
-pub struct PendingDeferredSetups {
+pub(super) struct PendingDeferredSetups {
     pub(super) count: AtomicUsize,
     pub(super) changed: Notify,
 }
@@ -37,11 +37,12 @@ pub(super) enum DeferredSetupOutcome {
         pending: PendingResponse,
         io_budget: crate::bounded_io::Budget,
         surface_downgraded: bool,
+        format_context: crate::subc_format::FormatContext,
         phase_trace: PhaseTrace,
     },
 }
 
-pub struct PendingSubcResponse {
+pub(super) struct PendingSubcResponse {
     pub(super) io_budget: Option<crate::bounded_io::Budget>,
     pub(super) route: RouteChannel,
     pub(super) corr: u64,
@@ -76,9 +77,9 @@ pub(super) struct PendingSubcResponses {
 }
 
 #[derive(Clone)]
-pub struct DeferredResponseSender {
-    pub entries: mpsc::UnboundedSender<PendingSubcResponse>,
-    pub wake: crate::pending_response::DeferredResponseWake,
+pub(super) struct DeferredResponseSender {
+    pub(super) entries: mpsc::UnboundedSender<PendingSubcResponse>,
+    pub(super) wake: crate::pending_response::DeferredResponseWake,
 }
 
 impl DeferredResponseSender {

@@ -28,14 +28,6 @@ pub fn classify_group_scala(module_path: &str) -> ImportGroup {
     }
 }
 
-pub fn scala_block_uses_scala2_dialect(block: &ImportBlock) -> bool {
-    block.imports.iter().any(|imp| {
-        imp.raw_text.contains("=>")
-            || imp.raw_text.contains("._")
-            || imp.names.iter().any(|name| name.trim() == "_")
-    })
-}
-
 pub fn parse_scala_imports(source: &str, tree: &Tree) -> ImportBlock {
     let root = tree.root_node();
     let mut imports = Vec::new();

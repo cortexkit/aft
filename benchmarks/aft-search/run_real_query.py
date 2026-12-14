@@ -480,6 +480,8 @@ def _request(arguments: Mapping[str, int], row: Mapping[str, Any], split: bool =
         "topK": arguments["topK"],
         "includeTests": row["include_tests"],
     }
+    if "path" in row:
+        request["path"] = row["path"]
     if "pattern" in row:
         if split:
             request["pattern"] = row["pattern"]
@@ -497,6 +499,7 @@ def make_readiness_request(manifest: Mapping[str, Any]) -> JsonObject:
     # requested by some scored rows. A recorded query lets the fixture server
     # return its saved model embedding, without introducing unknown query text.
     request["includeTests"] = True
+    request.pop("path", None)
     return request
 
 

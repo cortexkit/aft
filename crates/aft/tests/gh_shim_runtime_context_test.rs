@@ -424,6 +424,33 @@ fn assert_status_provenance(report: &Value) {
 
 const TEST_GH_SHIM_TICKET: &str = "00112233445566778899aabbccddeeff";
 
+fn write_speech_start_view(root: &Path, state_home: &Path, version: u64) -> PathBuf {
+    use sha2::Digest;
+
+    let envelope =
+        fs::read(state_home.join("cortexkit/aft/gh-shim/gh-routing-manifest.json")).unwrap();
+    let ticket: Vec<u8> = (0..TEST_GH_SHIM_TICKET.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&TEST_GH_SHIM_TICKET[index..index + 2], 16).unwrap())
+        .collect();
+    let view = root.join("speech-start.json");
+    fs::write(
+        &view,
+        serde_json::to_vec(&json!({
+            "ticket_digest": blake3::derive_key("aft-gh-speech-ticket-v1", &ticket).to_vec(),
+            "policy": {
+                "artifact_id": "gh-routing-manifest",
+                "version": version,
+                "digest": sha2::Sha256::digest(&envelope).to_vec(),
+                "signed_envelope": envelope,
+            },
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    view
+}
+
 fn shim_command(
     args: &[&str],
     project: &Path,
@@ -482,6 +509,76 @@ mod environment_secret_stdin;
 
 #[path = "gh_shim/variable_stdin.rs"]
 mod variable_stdin;
+
+#[test]
+fn gh_shim_governed_latch_refuses_bot_commands_across_restarts() {
+    let temp = tempfile::tempdir().expect("create test root");
+    let config = temp.path().join("config");
+    let home = temp.path().join("home");
+    let state = temp.path().join("state");
+    let root = state.join("cortexkit/aft/gh-shim");
+    let project = write_project_repo(temp.path());
+    let upstream = temp.path().join("upstream-bin");
+    let recorder = temp.path().join("upstream-invocations.txt");
+    write_upstream_gh(&upstream);
+    write_user_config(&config, &write_dead_connection_file(temp.path()), None);
+
+    let run = |args: &[&str], ticket: bool| {
+        let mut command =
+            shim_command(args, &project, &config, &state, &home, &upstream, &recorder);
+        if !ticket {
+            command.env_remove("AFT_GH_SHIM_TICKET");
+        }
+        command.output().expect("spawn a new gh shim process")
+    };
+    let write = ["issue", "comment", "42", "--body", "test"];
+    let read = ["issue", "view", "42"];
+    assert_eq!(run(&write, true).status.code(), Some(73));
+    assert_eq!(run(&read, true).status.code(), Some(73));
+
+    write_fresh_manifest_from_fixture(
+        &state,
+        unix_seconds(),
+        include_str!("fixtures/gh_shim/v20-manifest.json"),
+        20,
+    );
+    assert_eq!(run(&["--version"], false).status.code(), Some(73));
+    let marker = root.join("ever-governed");
+    assert!(
+        marker.is_file(),
+        "accepting a signed manifest must latch governance"
+    );
+    let read_with_manifest = run(&read, true);
+    assert_eq!(read_with_manifest.status.code(), Some(73));
+    for entry in fs::read_dir(&root).unwrap().map(Result::unwrap) {
+        if entry.path() != marker {
+            if entry.file_type().unwrap().is_dir() {
+                fs::remove_dir_all(entry.path()).unwrap();
+            } else {
+                fs::remove_file(entry.path()).unwrap();
+            }
+        }
+    }
+    fs::remove_file(&recorder).unwrap();
+
+    let refused = run(&write, true);
+    assert_eq!(refused.status.code(), Some(86));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("gh_shim_manifest_unavailable: GitHub writes are refused because this machine's signed routing manifest is missing or invalid"));
+    let worker_read = shim_command(
+        &read, &project, &config, &state, &home, &upstream, &recorder,
+    )
+    .env_remove("AFT_GH_SHIM_TICKET")
+    .env("AFT_GH_SHIM_WORKER", "1")
+    .output()
+    .expect("spawn a worker read after restart");
+    assert_eq!(worker_read.status.code(), Some(86));
+    assert!(
+        !recorder.exists(),
+        "bot commands went through the operator's gh"
+    );
+    assert_eq!(run(&read, true).status.code(), Some(73));
+    assert_eq!(run(&read, false).status.code(), Some(73));
+}
 
 #[test]
 fn gh_shim_child_override_leaves_operator_state_canary_untouched() {
@@ -1309,9 +1406,75 @@ fn gh_shim_v10_comment_edit_last_is_governed_but_raw_comment_patch_is_unclassifi
 }
 
 #[test]
-fn gh_shim_provisioned_head_operator_admin_bypass_is_audited() {
-    use sha2::Digest;
+fn gh_shim_provisioned_head_runs_local_text_but_worker_version_stays_refused() {
+    let temp = tempfile::tempdir().expect("create test root");
+    let config_home = temp.path().join("config");
+    let state_home = temp.path().join("state");
+    let home = temp.path().join("home");
+    let project = write_project_repo(temp.path());
+    let connection_file = write_dead_connection_file(temp.path());
+    let upstream_bin = temp.path().join("upstream-bin");
+    let recorder = temp.path().join("upstream-invocations.txt");
+    write_upstream_gh(&upstream_bin);
+    write_fresh_v10_manifest(&state_home, unix_seconds(), 10);
+    write_user_config(&config_home, &connection_file, None);
+    let view = write_speech_start_view(temp.path(), &state_home, 10);
+    let shim = |args: &[&str], cwd: &Path| {
+        shim_command(
+            args,
+            cwd,
+            &config_home,
+            &state_home,
+            &home,
+            &upstream_bin,
+            &recorder,
+        )
+    };
 
+    // Outside the project checkout, the shim reaches its last check before running native gh.
+    let worker = shim(&["version"], temp.path())
+        .env_remove("AFT_GH_SPEECH_PROVISIONED")
+        .env_remove("AFT_GH_SPEECH_START_VIEW")
+        .env_remove("AFT_GH_SHIM_TICKET")
+        .env("AFT_GH_SHIM_WORKER", "1")
+        .env("AFT_GH_WORKER_WRITE_POLICY", "1")
+        .output()
+        .expect("spawn worker gh shim");
+    assert_eq!(worker.status.code(), Some(86));
+    assert!(worker.stdout.is_empty());
+    assert_eq!(String::from_utf8_lossy(&worker.stderr), "gh-shim: gh_shim_worker_native_gh: operator gh is not available to worker-marked shells; use governed reads or bot speech\n");
+    assert!(!recorder.exists());
+
+    for args in [
+        &["version"][..],
+        &["--version"][..],
+        &["help", "issue"][..],
+        &["completion", "zsh"][..],
+    ] {
+        let output = shim(args, &project)
+            .env("AFT_GH_SPEECH_PROVISIONED", "1")
+            .env("AFT_GH_SPEECH_START_VIEW", &view)
+            .env_remove("AFT_GH_SHIM_WORKER")
+            .env_remove("AFT_GH_WORKER_WRITE_POLICY")
+            .output()
+            .expect("spawn provisioned head gh shim");
+        assert_eq!(
+            output.status.code(),
+            Some(73),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"r2-passthrough\n");
+        assert!(output.stderr.is_empty(), "{args:?}");
+    }
+    assert_eq!(
+        fs::read_to_string(&recorder).unwrap(),
+        "version\n--version\nhelp issue\ncompletion zsh\n"
+    );
+}
+
+#[test]
+fn gh_shim_provisioned_head_operator_admin_bypass_is_audited() {
     let temp = tempfile::tempdir().expect("create test root");
     let config_home = temp.path().join("config");
     let state_home = temp.path().join("state");
@@ -1326,27 +1489,7 @@ fn gh_shim_provisioned_head_operator_admin_bypass_is_audited() {
     write_user_config(&config_home, &connection_file, None);
 
     let shim_state = state_home.join("cortexkit/aft/gh-shim");
-    let envelope = fs::read(shim_state.join("gh-routing-manifest.json")).unwrap();
-    let ticket: Vec<u8> = (0..TEST_GH_SHIM_TICKET.len())
-        .step_by(2)
-        .map(|index| u8::from_str_radix(&TEST_GH_SHIM_TICKET[index..index + 2], 16).unwrap())
-        .collect();
-    let view = temp.path().join("speech-start.json");
-    fs::write(
-        &view,
-        serde_json::to_vec(&json!({
-            "ticket_digest": blake3::derive_key("aft-gh-speech-ticket-v1", &ticket).to_vec(),
-            "policy": {
-                "artifact_id": "gh-routing-manifest",
-                "version": 10,
-                "digest": sha2::Sha256::digest(&envelope).to_vec(),
-                "signed_envelope": envelope,
-            },
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-
+    let view = write_speech_start_view(temp.path(), &state_home, 10);
     let audit_path = shim_state.join("operator-bypass.jsonl");
     fs::create_dir_all(&upstream_bin).unwrap();
     test_helpers::executable_cache::write_executable(
@@ -2765,39 +2908,31 @@ fn gh_shim_cached_unbound_repository_does_not_poison_bound_governed_write() {
     let rung_path = state_home.join("cortexkit/aft/gh-shim/rung-cache.json");
 
     for explicit_target in [false, true] {
-        // A mechanical read reaches determination on an unbound repository;
-        // an unbound write would refuse before it could seed the shared cache.
-        let read = shim_command(
-            &["issue", "list"],
-            &unbound,
-            &config_home,
-            &state_home,
-            &home,
-            &upstream_bin,
-            &recorder,
-        )
-        .output()
-        .expect("spawn unbound read");
-        assert_eq!(
-            read.status.code(),
-            Some(73),
-            "mechanical read passes through"
-        );
-        assert!(
-            recorder.exists(),
-            "mechanical read delegates to upstream gh"
-        );
-        fs::remove_file(&recorder).expect("clear read invocation");
-        let cached: Value = serde_json::from_slice(&fs::read(&rung_path).unwrap()).unwrap();
-        assert_eq!(cached["rung"], "R2");
-        assert_eq!(cached["inputs"]["agent_binding_unavailable"], "failed");
-        assert_eq!(cached["recorded_by_repo_key"], "cortexkit/motor");
-        assert!(unix_seconds().saturating_sub(cached["as_of_unix_secs"].as_u64().unwrap()) < 15);
-
         let mut args = vec!["issue", "comment", "1", "--body", "bound bot comment"];
         if explicit_target {
             args.extend(["--repo", "cortexkit/aft"]);
         }
+        // An unbound read can pass through without recording its governance
+        // state if the 2 s discovery deadline expires on a loaded runner. The
+        // cached_unbound_repository_does_not_poison_bound_governed_write unit
+        // test in aft-github covers persisting R2 for a missing binding. Seed
+        // that record here so each bound write starts with a fresh cache entry
+        // from the other repository.
+        fs::write(
+            &rung_path,
+            serde_json::to_vec(&json!({
+                "rung": "R2",
+                "as_of_unix_secs": unix_seconds(),
+                "inputs": {
+                    "connection_file": "ready",
+                    "agent_binding_unavailable": "failed"
+                },
+                "manifest_version": 1,
+                "recorded_by_repo_key": "cortexkit/motor"
+            }))
+            .expect("serialize unbound R2 rung cache"),
+        )
+        .expect("seed unbound R2 rung cache");
         let output = shim_command(
             &args,
             if explicit_target { &unbound } else { &bound },

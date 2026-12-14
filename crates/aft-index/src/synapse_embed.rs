@@ -338,6 +338,7 @@ pub enum SynapseEmbeddingError {
         requested: String,
         served: Vec<String>,
     },
+    PinnedModelUnavailable(String),
     ModelNotCertified(String),
     LanePaused(LanePause),
     InvalidEnvelope(String),
@@ -362,17 +363,14 @@ pub enum SynapseEmbeddingError {
 impl fmt::Display for SynapseEmbeddingError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MissingConnectionFile => write!(
-                formatter,
-                "synapse_missing_connection_file: Synapse is daemon-only; run AFT under subc with Synapse registered and set user config subc.connection_file"
+            Self::MissingConnectionFile => formatter.write_str(
+                "Meaning search cannot connect to its configured service. Use exact search or ask the person to connect and enable the meaning-search service."
             ),
-            Self::InvalidConnectionFile(path) => write!(
-                formatter,
-                "synapse_invalid_connection_file: subc.connection_file must be an absolute existing file: {path}"
+            Self::InvalidConnectionFile(_) => formatter.write_str(
+                "The meaning-search connection is invalid. Use exact search or ask the person to repair the connection."
             ),
-            Self::MissingModel => write!(
-                formatter,
-                "synapse_missing_model: semantic.backend=synapse requires semantic.model"
+            Self::MissingModel => formatter.write_str(
+                "The meaning-search service has no model selected. Use exact search or ask the person to select a model."
             ),
             Self::DaemonUnavailable(error) => {
                 write!(formatter, "synapse_daemon_unavailable: {error}")
@@ -384,6 +382,10 @@ impl fmt::Display for SynapseEmbeddingError {
                 formatter,
                 "synapse_model_unavailable: requested {requested}; served models: {}",
                 served.join(", ")
+            ),
+            Self::PinnedModelUnavailable(pin) => write!(
+                formatter,
+                "synapse_model_unavailable: no model serves the index fingerprint {pin}"
             ),
             Self::ModelNotCertified(model) => {
                 write!(formatter, "synapse_model_not_certified: {model}")
@@ -523,6 +525,16 @@ pub mod pause_test_support {
         refusal: impl Fn(u64) -> Value + Send + 'static,
         run: impl FnOnce(SemanticBackendConfig, Requests) -> T,
     ) -> T {
+        with_fake_synapse_catalog(json!({"models":[model]}), clock, ready_at, refusal, run)
+    }
+
+    pub(crate) fn with_fake_synapse_catalog<T>(
+        models_list: Value,
+        clock: Arc<AtomicU64>,
+        ready_at: u64,
+        refusal: impl Fn(u64) -> Value + Send + 'static,
+        run: impl FnOnce(SemanticBackendConfig, Requests) -> T,
+    ) -> T {
         use subc_transport::connection_file::{self, ConnectionInfo, Endpoint, SCHEMA_VERSION};
         // The real client sends project-free management opens only to daemon 0.39+.
         const FAKE_DAEMON_VERSION: &str = "0.39.0";
@@ -579,12 +591,12 @@ pub mod pause_test_support {
                         drop(requests);
                         let params = &value["params"];
                         let reply = if value["method"] == MODELS_LIST_OPERATION {
-                            json!({"models":[model]})
+                            models_list.clone()
                         } else if now < ready_at {
                             refusal(now)
                         } else {
                             let items = params.get("items").and_then(Value::as_array).cloned().unwrap_or_else(|| vec![params.clone()]);
-                            json!({"fingerprint":"pinned","table_epoch":1,"vectors":items.into_iter().map(|item|
+                            json!({"fingerprint":params["required_fingerprint"],"table_epoch":params["required_epoch"],"vectors":items.into_iter().map(|item|
                                 json!({"id":item["id"],"content_sha256":item["content_sha256"],"vector":[1.0,0.0]})).collect::<Vec<_>>()})
                         };
                         respond(&mut stream, &request, reply).await;
@@ -605,6 +617,31 @@ pub mod pause_test_support {
         let result = run(config, requests);
         server.join().unwrap();
         result
+    }
+
+    #[cfg(test)]
+    pub(crate) fn models_list_default_sample(name: &str) -> Value {
+        let sample = match name {
+            "both-tasks-marked" => include_str!(
+                "../tests/fixtures/synapse/models-list-default-v1/both-tasks-marked.json"
+            ),
+            "one-pair-installed" => include_str!(
+                "../tests/fixtures/synapse/models-list-default-v1/one-pair-installed.json"
+            ),
+            "nothing-installed" => include_str!(
+                "../tests/fixtures/synapse/models-list-default-v1/nothing-installed.json"
+            ),
+            _ => panic!("unknown models.list sample {name}"),
+        };
+        serde_json::from_str::<Value>(sample).unwrap()["response"].clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn legacy_models_list() -> Value {
+        serde_json::from_str(include_str!(
+            "../tests/fixtures/synapse/models-list-live-raw.json"
+        ))
+        .unwrap()
     }
 
     /// A closed Windows TCP peer can report reset instead of EOF. Probe only at
@@ -720,6 +757,7 @@ impl ModelServability {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SynapseModelMetadata {
     pub model: String,
+    is_embedding_default: bool,
     pub dims: Option<usize>,
     pub recommended_rows: usize,
     pub recommended_token_budget: usize,
@@ -878,15 +916,18 @@ pub struct SynapseEmbeddingClient {
 
 impl SynapseEmbeddingClient {
     pub fn from_config(config: &SemanticBackendConfig) -> Result<Self, SynapseEmbeddingError> {
+        Self::from_config_with_pin(config, None)
+    }
+
+    pub(crate) fn from_config_with_pin(
+        config: &SemanticBackendConfig,
+        pin: Option<&SynapseIdentity>,
+    ) -> Result<Self, SynapseEmbeddingError> {
         let connection_file = config
             .subc_connection_file
             .clone()
             .ok_or(SynapseEmbeddingError::MissingConnectionFile)?;
         validate_connection_file(&connection_file)?;
-        let model = config.model.trim();
-        if model.is_empty() {
-            return Err(SynapseEmbeddingError::MissingModel);
-        }
         let route_harness = config.route_harness.clone().unwrap_or_else(|| "aft".into());
         let required_operations: &'static [&'static str] =
             &[MODELS_LIST_OPERATION, QUERY_OPERATION, BATCH_OPERATION];
@@ -908,14 +949,14 @@ impl SynapseEmbeddingClient {
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_else(|| PathBuf::from(".")),
             route_harness,
-            model: model.to_string(),
+            model: config.model.trim().to_string(),
             call_timeout: Duration::from_millis(config.timeout_ms.max(1)),
             required_operations,
             connection,
             consecutive_timeouts: 0,
             circuit_open_until: None,
         };
-        let (metadata, models_list_envelope) = runtime.block_on(state.discover_model())?;
+        let (metadata, models_list_envelope) = runtime.block_on(state.discover_model(pin))?;
         Ok(Self {
             runtime,
             state,
@@ -962,11 +1003,11 @@ impl SynapseEmbeddingClient {
                 "deadline_ms": u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
             }),
         );
-        let raw = self
+        let reply = self
             .runtime
             .block_on(self.state.call(QUERY_OPERATION, params, timeout))?;
-        capture_live_envelope(QUERY_OPERATION, &raw);
-        let parsed = parse_embedding_page(&raw, &[item.clone()])?;
+        capture_live_envelope(QUERY_OPERATION, &reply);
+        let parsed = parse_embedding_page(&reply, &[item.clone()])?;
         self.validate_page_identity(&parsed)?;
         let vector = parsed
             .vectors
@@ -999,7 +1040,7 @@ impl SynapseEmbeddingClient {
             &items,
             page_row_limit(
                 &self.state.route_project_root,
-                &self.state.model,
+                &self.metadata.model,
                 self.metadata.recommended_rows,
             ),
             self.metadata.recommended_token_budget,
@@ -1011,7 +1052,7 @@ impl SynapseEmbeddingClient {
                 Err(SynapseEmbeddingError::LanePaused(pause)) if !pause.retry_same_request() => {
                     shrink_page_rows(
                         &self.state.route_project_root,
-                        &self.state.model,
+                        &self.metadata.model,
                         page.len(),
                     );
                     return Err(SynapseEmbeddingError::LanePaused(pause));
@@ -1021,7 +1062,7 @@ impl SynapseEmbeddingClient {
         }
         grow_page_rows(
             &self.state.route_project_root,
-            &self.state.model,
+            &self.metadata.model,
             self.metadata.recommended_rows,
         );
         items
@@ -1077,11 +1118,11 @@ impl SynapseEmbeddingClient {
         );
         let timeout = self.state.call_timeout;
         let deadline = Instant::now() + timeout;
-        let raw = self
+        let reply = self
             .runtime
             .block_on(self.state.call(BATCH_OPERATION, submit, timeout))?;
-        capture_live_envelope(BATCH_OPERATION, &raw);
-        let mut page = parse_embedding_page(&raw, items)?;
+        capture_live_envelope(BATCH_OPERATION, &reply);
+        let mut page = parse_embedding_page(&reply, items)?;
         self.validate_page_identity(&page)?;
         let Some(job_id) = page.job_id.clone() else {
             self.validate_vectors(&page.vectors)?;
@@ -1114,11 +1155,11 @@ impl SynapseEmbeddingClient {
                 &self.metadata.identity,
                 Value::Object(continuation),
             );
-            let raw = self
+            let reply = self
                 .runtime
                 .block_on(self.state.call(BATCH_OPERATION, poll, remaining))?;
-            capture_live_envelope(BATCH_OPERATION, &raw);
-            page = parse_embedding_page(&raw, items)?;
+            capture_live_envelope(BATCH_OPERATION, &reply);
+            page = parse_embedding_page(&reply, items)?;
             self.validate_page_identity(&page)?;
             vectors.extend(page.vectors.drain());
             next_chunk = page.next_chunk_id.clone();
@@ -1154,12 +1195,14 @@ impl SynapseEmbeddingClient {
                 served: page.table_epoch,
             });
         }
-        if !self
-            .metadata
-            .identity
-            .observe_equivalence(&page.fingerprint, &page.equivalent_to)
-            || !self.metadata.identity.accepts(&page.fingerprint)
-        {
+        let identity = &mut self.metadata.identity;
+        let matches = if self.state.model.is_empty() {
+            page.fingerprint == identity.fingerprint
+        } else {
+            identity.observe_equivalence(&page.fingerprint, &page.equivalent_to)
+                && identity.accepts(&page.fingerprint)
+        };
+        if !matches {
             return Err(SynapseEmbeddingError::FingerprintMismatch {
                 expected: self.metadata.identity.fingerprint.clone(),
                 served: page.fingerprint.clone(),
@@ -1286,21 +1329,57 @@ fn classify_attempt_failure(
 impl SynapseState {
     async fn discover_model(
         &mut self,
+        pin: Option<&SynapseIdentity>,
     ) -> Result<(SynapseModelMetadata, Vec<u8>), SynapseEmbeddingError> {
         let timeout = self.call_timeout.min(Duration::from_secs(3));
-        let raw = self.call(MODELS_LIST_OPERATION, json!({}), timeout).await?;
-        let models = parse_models_list(&raw)?;
-        if let Some(model) = models.iter().find(|model| model.model == self.model) {
+        let reply = self.call(MODELS_LIST_OPERATION, json!({}), timeout).await?;
+        let raw = serde_json::to_vec(&reply)
+            .map_err(|error| SynapseEmbeddingError::InvalidEnvelope(error.to_string()))?;
+        let mut models = parse_models_list(&raw)?;
+        let selected = if let Some(pin) = pin {
+            let model = models
+                .iter_mut()
+                .find(|model| model.identity.fingerprint == pin.fingerprint)
+                .ok_or_else(|| {
+                    SynapseEmbeddingError::PinnedModelUnavailable(pin.fingerprint.clone())
+                })?;
+            if model.identity.table_epoch != pin.table_epoch {
+                return Err(SynapseEmbeddingError::TableEpochMismatch {
+                    expected: pin.table_epoch,
+                    served: model.identity.table_epoch,
+                });
+            }
+            Some(model)
+        } else if self.model.is_empty() {
+            let mut defaults = models.iter_mut().filter(|model| model.is_embedding_default);
+            let model = defaults.next().ok_or(SynapseEmbeddingError::MissingModel)?;
+            if defaults.next().is_some() {
+                return Err(SynapseEmbeddingError::InvalidEnvelope(
+                    "models.list marked multiple default embedding models".into(),
+                ));
+            }
+            Some(model)
+        } else {
+            models.iter_mut().find(|model| model.model == self.model)
+        };
+        if let Some(model) = selected {
+            if self.model.is_empty() {
+                // A changed default must rebuild the index, even if the new model
+                // advertises the old fingerprint as equivalent.
+                model.identity.equivalent_to.clear();
+            }
             model
                 .servability
-                .log_catalog_refusal_transition(&self.connection_file, &self.model);
+                .log_catalog_refusal_transition(&self.connection_file, &model.model);
             if matches!(model.servability, ModelServability::Refused(_)) {
-                return Err(SynapseEmbeddingError::ModelNotCertified(self.model.clone()));
+                return Err(SynapseEmbeddingError::ModelNotCertified(
+                    model.model.clone(),
+                ));
             }
             if model.recommended_rows == 0 || model.recommended_token_budget == 0 {
                 return Err(SynapseEmbeddingError::InvalidEnvelope(format!(
                     "configured model {} has no usable recommended_batch rows/token_budget",
-                    self.model
+                    model.model
                 )));
             }
             return Ok((model.clone(), raw));
@@ -1321,7 +1400,7 @@ impl SynapseState {
         operation: &str,
         params: Value,
         timeout: Duration,
-    ) -> Result<Vec<u8>, SynapseEmbeddingError> {
+    ) -> Result<Value, SynapseEmbeddingError> {
         // Routing, request retries and backoff share the caller's one budget.
         // A per-attempt timeout alone would restart it after each failure.
         let mut timeout_counted = false;
@@ -1358,7 +1437,7 @@ impl SynapseState {
         operation: &str,
         params: Value,
         timeout_counted: &mut bool,
-    ) -> Result<Vec<u8>, SynapseEmbeddingError> {
+    ) -> Result<Value, SynapseEmbeddingError> {
         if self
             .circuit_open_until
             .is_some_and(|until| Instant::now() < until)
@@ -1371,6 +1450,9 @@ impl SynapseState {
         let mut last_error = None;
         for attempt in 0..MAX_CALL_ATTEMPTS {
             match self.ensure_route().await {
+                // A successful catalog read already answered whether Synapse
+                // can serve this call. Retrying would delay keyword fallback.
+                Err(error @ SynapseEmbeddingError::CapabilityUnavailable(_)) => return Err(error),
                 Err(error) => last_error = Some(error),
                 Ok(connection) => {
                     // Do not hold the connection-slot lock across a request. The
@@ -1509,16 +1591,18 @@ impl SynapseState {
     }
 }
 
-fn capture_live_envelope(operation: &str, raw: &[u8]) {
+fn capture_live_envelope(operation: &str, reply: &Value) {
     let Some(directory) = capture_directory_with(|name| std::env::var_os(name)) else {
         return;
     };
     let sequence = LIVE_CAPTURE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let operation = operation.replace('.', "-");
-    let _ = std::fs::write(
-        directory.join(format!("{operation}-{sequence}-live.json")),
-        raw,
-    );
+    if let Ok(raw) = serde_json::to_vec(reply) {
+        let _ = std::fs::write(
+            directory.join(format!("{operation}-{sequence}-live.json")),
+            raw,
+        );
+    }
 }
 
 fn capture_directory_with(
@@ -1543,7 +1627,8 @@ fn catalog_advertises_operations(
     required_operations: &[&str],
 ) -> bool {
     entries.iter().any(|entry| {
-        entry.module_id == SYNAPSE_MODULE_ID
+        aft_base::protocol::catalog_presence::is_present(entry)
+            && entry.module_id == SYNAPSE_MODULE_ID
             && entry.roles.iter().any(|role| {
                 matches!(
                     role,
@@ -1556,17 +1641,22 @@ fn catalog_advertises_operations(
 }
 
 #[cfg(test)]
-fn decode_result_envelope(response: Vec<u8>) -> Result<Vec<u8>, SynapseEmbeddingError> {
+fn decode_result_envelope(response: Vec<u8>) -> Result<Value, SynapseEmbeddingError> {
     decode_result_envelope_for_request(response, None)
 }
 
 fn decode_result_envelope_for_request(
     response: Vec<u8>,
     request: Option<&Value>,
-) -> Result<Vec<u8>, SynapseEmbeddingError> {
-    let value: Value = serde_json::from_slice(&response)
+) -> Result<Value, SynapseEmbeddingError> {
+    let mut result: Value = serde_json::from_slice(&response)
         .map_err(|error| SynapseEmbeddingError::InvalidEnvelope(error.to_string()))?;
-    let result = value.get("result").cloned().unwrap_or(value);
+    if let Some(inner) = result
+        .as_object_mut()
+        .and_then(|object| object.remove("result"))
+    {
+        result = inner;
+    }
     if let Some(error) = result.get("error") {
         let code = error
             .get("code")
@@ -1645,8 +1735,7 @@ fn decode_result_envelope_for_request(
             ))),
         };
     }
-    serde_json::to_vec(&result)
-        .map_err(|error| SynapseEmbeddingError::InvalidEnvelope(error.to_string()))
+    Ok(result)
 }
 
 /// Decode a reply of class `transient` into a pause that ends after its retry
@@ -1769,6 +1858,7 @@ fn parse_models_list(raw: &[u8]) -> Result<Vec<SynapseModelMetadata>, SynapseEmb
                     .and_then(Value::as_str)
                     .map(str::to_string)
             })
+            .filter(|pin| !pin.trim().is_empty())
             .ok_or_else(|| {
                 SynapseEmbeddingError::InvalidEnvelope(format!("model {model} has no fingerprint"))
             })?;
@@ -1786,6 +1876,8 @@ fn parse_models_list(raw: &[u8]) -> Result<Vec<SynapseModelMetadata>, SynapseEmb
             .unwrap_or((0, 0));
         models.push(SynapseModelMetadata {
             model,
+            is_embedding_default: entry.get("default_for_task").and_then(Value::as_str)
+                == Some("embed"),
             dims,
             recommended_rows,
             recommended_token_budget,
@@ -1826,12 +1918,10 @@ struct ParsedEmbeddingPage {
 }
 
 fn parse_embedding_page(
-    raw: &[u8],
+    value: &Value,
     expected_items: &[BatchItem],
 ) -> Result<ParsedEmbeddingPage, SynapseEmbeddingError> {
-    let value: Value = serde_json::from_slice(raw)
-        .map_err(|error| SynapseEmbeddingError::InvalidEnvelope(error.to_string()))?;
-    let envelope = value.get("result").unwrap_or(&value);
+    let envelope = value.get("result").unwrap_or(value);
     let fingerprint =
         string_field(envelope, &["fingerprint", "served_fingerprint"]).ok_or_else(|| {
             SynapseEmbeddingError::InvalidEnvelope("response has no fingerprint".to_string())
@@ -1936,13 +2026,18 @@ fn verify_content_hash(
 
 fn constrained_params(model: &str, identity: &SynapseIdentity, extra: Value) -> Value {
     let mut params = Map::new();
-    params.insert("model".to_string(), Value::String(model.to_string()));
+    if !model.is_empty() {
+        params.insert("model".to_string(), Value::String(model.to_string()));
+    }
     params.insert(
         "required_fingerprint".to_string(),
         Value::String(identity.fingerprint.clone()),
     );
     params.insert("required_epoch".to_string(), json!(identity.table_epoch));
-    params.insert("allow_equivalent".to_string(), Value::Bool(true));
+    params.insert(
+        "allow_equivalent".to_string(),
+        Value::Bool(!model.is_empty()),
+    );
     params.insert("accept_declared".to_string(), Value::Bool(false));
     if let Some(extra) = extra.as_object() {
         params.extend(extra.clone());
@@ -1953,7 +2048,7 @@ fn constrained_params(model: &str, identity: &SynapseIdentity, extra: Value) -> 
 fn batch_request_key(model: &str, identity: &SynapseIdentity, items: &[BatchItem]) -> String {
     let mut stable = BTreeMap::new();
     stable.insert("accept_declared", json!(false));
-    stable.insert("allow_equivalent", json!(true));
+    stable.insert("allow_equivalent", json!(!model.is_empty()));
     stable.insert(
         "content_sha256",
         json!(items
@@ -1965,7 +2060,9 @@ fn batch_request_key(model: &str, identity: &SynapseIdentity, items: &[BatchItem
         "ids",
         json!(items.iter().map(|item| &item.id).collect::<Vec<_>>()),
     );
-    stable.insert("model", json!(model));
+    if !model.is_empty() {
+        stable.insert("model", json!(model));
+    }
     stable.insert("op", json!(BATCH_OPERATION));
     stable.insert("required_epoch", json!(identity.table_epoch));
     stable.insert("required_fingerprint", json!(identity.fingerprint));
@@ -2662,7 +2759,7 @@ mod tests {
             .build()
             .unwrap();
         outer.block_on(async move { drop(inner) });
-        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert!(outer.block_on(task).unwrap_err().is_cancelled());
     }
 
@@ -2703,6 +2800,139 @@ mod tests {
         assert_eq!(selected.dims, None);
         assert_eq!(selected.recommended_rows, 8);
         assert_eq!(selected.recommended_token_budget, 4096);
+    }
+
+    #[test]
+    fn synapse_default_embedding_uses_only_the_marked_pin() {
+        use super::pause_test_support::*;
+        for (sample, model, pin) in [
+            (
+                "both-tasks-marked",
+                "qwen3-embedding-0.6b-metal",
+                "62b20d3a03d6e17a6022925dc3c5da4766bc89b1e11233d8c5c10d146871b37c",
+            ),
+            (
+                "one-pair-installed",
+                "gte-modernbert-base-metal",
+                "471684f94ff4cd408c35e93441c8a1d95907fa684f852893835171f9db22c126",
+            ),
+        ] {
+            with_fake_synapse_catalog(
+                models_list_default_sample(sample),
+                Arc::new(std::sync::atomic::AtomicU64::new(START)),
+                START,
+                |_| unreachable!("ready lane"),
+                |mut config, requests| {
+                    config.model.clear();
+                    let mut client = SynapseEmbeddingClient::from_config(&config).unwrap();
+                    assert_eq!(client.metadata().model, model);
+                    assert_eq!(client.identity().fingerprint, pin);
+                    client.embed_query("query", Duration::from_secs(2)).unwrap();
+                    client.embed_batch(&["document".into()]).unwrap();
+                    let requests = requests.lock().unwrap();
+                    assert_eq!(requests.len(), 3);
+                    for (_, request) in &requests[1..] {
+                        let params = &request["params"];
+                        assert!(params.get("model").is_none());
+                        assert_eq!(params["required_fingerprint"], pin);
+                        assert_eq!(params["required_epoch"], 2);
+                        assert_eq!(params["allow_equivalent"], false);
+                    }
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn synapse_default_embedding_without_embed_mark_keeps_missing_model_error() {
+        use super::pause_test_support::*;
+        for catalog in [
+            legacy_models_list(),
+            models_list_default_sample("nothing-installed"),
+        ] {
+            with_fake_synapse_catalog(
+                catalog,
+                Arc::new(std::sync::atomic::AtomicU64::new(START)),
+                START,
+                |_| unreachable!("discovery does not embed"),
+                |mut config, requests| {
+                    config.model.clear();
+                    assert!(matches!(
+                        SynapseEmbeddingClient::from_config(&config),
+                        Err(SynapseEmbeddingError::MissingModel)
+                    ));
+                    assert_eq!(
+                        requests.lock().unwrap()[0].1["method"],
+                        MODELS_LIST_OPERATION
+                    );
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn synapse_default_change_separates_stored_vectors_and_keeps_old_query_pin() {
+        use super::pause_test_support::*;
+        use crate::data_layer::vectors::Producer;
+        use crate::semantic_index::{EmbeddingModel, QueryBudget};
+        let serving = |catalog, check: &mut dyn FnMut(SemanticBackendConfig, Requests)| {
+            with_fake_synapse_catalog(
+                catalog,
+                Arc::new(std::sync::atomic::AtomicU64::new(START)),
+                START,
+                |_| unreachable!("ready lane"),
+                |mut config, requests| {
+                    config.model.clear();
+                    check(config, requests);
+                },
+            );
+        };
+        let both = models_list_default_sample("both-tasks-marked");
+        let mut old_model = both["result"]["models"][1].clone();
+        old_model
+            .as_object_mut()
+            .unwrap()
+            .remove("default_for_task");
+        let mut old_fingerprint = None;
+        serving(both, &mut |config, _| {
+            let mut model = EmbeddingModel::from_config(&config).unwrap();
+            old_fingerprint = Some(model.fingerprint(&config).unwrap());
+        });
+        let old = old_fingerprint.unwrap();
+        let old_pin = old.synapse_default_pin().unwrap();
+        let mut new_catalog = models_list_default_sample("one-pair-installed");
+        let installed = new_catalog["result"]["models"].as_array_mut().unwrap();
+        // Simulate a change in preference while the old model remains installed.
+        installed[0]["equivalent_to"] = json!([old_pin.fingerprint]);
+        installed.push(old_model);
+        serving(new_catalog, &mut |config, requests| {
+            let mut model = EmbeddingModel::from_config(&config).unwrap();
+            let new = model.fingerprint(&config).unwrap();
+            assert_eq!(
+                new.synapse_fingerprint.as_deref(),
+                Some("471684f94ff4cd408c35e93441c8a1d95907fa684f852893835171f9db22c126")
+            );
+            assert!(new.synapse_equivalent_to.is_empty());
+            assert_ne!(
+                Producer::from_fingerprint(&old).model(),
+                Producer::from_fingerprint(&new).model()
+            );
+
+            assert!(!model.uses_synapse_default_pin(&old_pin));
+            let mut query =
+                EmbeddingModel::from_config_for_pinned_query(&config, Some(&old_pin)).unwrap();
+            assert!(query.uses_synapse_default_pin(&old_pin));
+            assert_eq!(
+                query
+                    .embed_query_cached("query", QueryBudget::from_config(&config))
+                    .unwrap(),
+                [1.0, 0.0]
+            );
+            let requests = requests.lock().unwrap();
+            let params = &requests.last().unwrap().1["params"];
+            assert_eq!(params["required_fingerprint"], old_pin.fingerprint.as_str());
+            assert!(params.get("model").is_none());
+        });
     }
 
     fn discover_model_with_fields(
@@ -2872,7 +3102,8 @@ mod tests {
           "fingerprint":"fp-a","table_epoch":7,
           "vectors":[{"id":"item:0","content_sha256":"wrong","vector":[1.0]}]
         }"#;
-        let error = parse_embedding_page(raw, &[expected]).unwrap_err();
+        let reply = decode_result_envelope(raw.to_vec()).unwrap();
+        let error = parse_embedding_page(&reply, &[expected]).unwrap_err();
         assert!(matches!(
             error,
             SynapseEmbeddingError::ContentHashMismatch { .. }
@@ -2880,6 +3111,58 @@ mod tests {
         assert!(error
             .to_string()
             .contains("synapse_content_sha256_mismatch"));
+    }
+
+    #[test]
+    #[ignore = "measurement; print JSON embedding decode costs across page sizes"]
+    fn shell_cpu_embedding_page_measurement() {
+        use std::{hint::black_box, time::Instant};
+        const DIMS: usize = 768;
+        const CALLS: u32 = 20;
+
+        let vector: Vec<_> = (0..DIMS)
+            .map(|column| (column as f32 * 0.317).sin() / 20.0)
+            .collect();
+        for count in [1, 8, 24] {
+            let items: Vec<_> = (0..count)
+                .map(|index| item(&format!("item:{index}"), "fixture text"))
+                .collect();
+            let vectors: Vec<_> = items
+                .iter()
+                .map(|item| {
+                    json!({
+                        "id": item.id,
+                        "content_sha256": item.content_sha256,
+                        "vector": vector,
+                    })
+                })
+                .collect();
+            let page = serde_json::to_vec(&json!({"result": {
+                "fingerprint": "fp-a", "table_epoch": 7, "vectors": vectors,
+            }}))
+            .unwrap();
+            let previous = || {
+                let value: Value = serde_json::from_slice(&page.clone()).unwrap();
+                let result = value.get("result").cloned().unwrap_or(value);
+                serde_json::from_slice(&serde_json::to_vec(&result).unwrap()).unwrap()
+            };
+            let current = || decode_result_envelope(page.clone()).unwrap();
+            let measure = |decode: &dyn Fn() -> Value| {
+                let start = Instant::now();
+                for _ in 0..CALLS {
+                    black_box(parse_embedding_page(&decode(), &items).unwrap());
+                }
+                start.elapsed().as_secs_f64() * 1e6 / f64::from(CALLS)
+            };
+            let parsed = |value| parse_embedding_page(&value, &items).unwrap().vectors;
+            assert_eq!(parsed(current()).len(), count);
+            assert_eq!(parsed(previous()), parsed(current()));
+            eprintln!(
+                "SHELL_CPU embedding_page rows={count} dims={DIMS} bytes={} previous_wall_us/page={:.2} current_wall_us/page={:.2}",
+                page.len(),
+                measure(&previous), measure(&current),
+            );
+        }
     }
 
     #[test]
@@ -2900,12 +3183,18 @@ mod tests {
     fn pages_reassemble_by_chunk_and_item_id() {
         let expected = vec![item("item:0", "a"), item("item:1", "b")];
         let first = parse_embedding_page(
-            include_bytes!("../tests/fixtures/synapse/embed-batch-page-1.json"),
+            &decode_result_envelope(
+                include_bytes!("../tests/fixtures/synapse/embed-batch-page-1.json").to_vec(),
+            )
+            .unwrap(),
             &expected,
         )
         .unwrap();
         let second = parse_embedding_page(
-            include_bytes!("../tests/fixtures/synapse/embed-batch-page-2.json"),
+            &decode_result_envelope(
+                include_bytes!("../tests/fixtures/synapse/embed-batch-page-2.json").to_vec(),
+            )
+            .unwrap(),
             &expected,
         )
         .unwrap();

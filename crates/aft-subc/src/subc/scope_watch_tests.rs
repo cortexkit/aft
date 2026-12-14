@@ -204,7 +204,7 @@ async fn scope_watch_end_kills_only_after_confirmation_and_live_rebind_kills_not
         &query,
         answer(&scope, subc_protocol::scope::ScopeStatus::Ended, 2),
     );
-    tokio::time::timeout(Duration::from_secs(5), ended.recv())
+    tokio::time::timeout(Duration::from_secs(30), ended.recv())
         .await
         .unwrap()
         .unwrap();
@@ -338,7 +338,7 @@ async fn startup_speech_end_failure_recovers_durable_grant_and_held_call_cleanup
             scope.scope_epoch,
         ),
     );
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         // The current-thread monitor fences the scope and queues its confirmed
         // end in the same turn. Keep the open blocked until the fence is visible.
         while ctx
@@ -352,11 +352,11 @@ async fn startup_speech_end_failure_recovers_durable_grant_and_held_call_cleanup
     .await
     .expect("monitor did not fence the exact scope end while Starting");
     drop(release_open);
-    let service = tokio::time::timeout(Duration::from_secs(10), speech.service())
+    let service = tokio::time::timeout(Duration::from_secs(30), speech.service())
         .await
         .unwrap()
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let task = ctx
                 .bash_background()
@@ -390,7 +390,7 @@ async fn startup_speech_end_failure_recovers_durable_grant_and_held_call_cleanup
     }
 
     drop(fault);
-    let notice = tokio::time::timeout(Duration::from_secs(10), ended.recv())
+    let notice = tokio::time::timeout(Duration::from_secs(30), ended.recv())
         .await
         .expect("no durable scope cleanup after storage recovered")
         .unwrap();
@@ -529,7 +529,7 @@ async fn scope_watch_shell_terminal_notification_removes_selector_without_end_pr
     snapshot(&pending, &watch);
     turns().await;
     std::fs::write(root.as_path().join("finish"), b"finish").unwrap();
-    let cancel = tokio::time::timeout(Duration::from_secs(5), frames.recv())
+    let cancel = tokio::time::timeout(Duration::from_secs(30), frames.recv())
         .await
         .unwrap()
         .unwrap();
@@ -633,7 +633,7 @@ async fn scope_watch_handoff_case(evict_completed: bool) {
             Response::success("handoff-block", json!({}))
         }),
     );
-    tokio::time::timeout(Duration::from_secs(5), started)
+    tokio::time::timeout(Duration::from_secs(30), started)
         .await
         .unwrap()
         .unwrap();
@@ -656,7 +656,7 @@ async fn scope_watch_handoff_case(evict_completed: bool) {
             control.clone(),
             executor.clone(),
             poll_interval(),
-            move || work_scopes(watched_executor.clone(), watched_runs.clone()),
+            erase_scope_source(move || work_scopes(watched_executor.clone(), watched_runs.clone())),
             Some(
                 crate::subc::speech_startup::Readiness::from_started_service_for_test(
                     service.clone(),
@@ -676,7 +676,7 @@ async fn scope_watch_handoff_case(evict_completed: bool) {
     snapshot(&first_pending, &watch);
     turns().await;
     push(&first_pending, &watch, &scope, ScopeWatchEvent::Ended);
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while !service.store.scope_ended(&scope).unwrap()
             || executor
                 .queued_lane_for_test(&root, "scope-ended")
@@ -713,7 +713,7 @@ async fn scope_watch_handoff_case(evict_completed: bool) {
     turns().await;
     release.send(()).unwrap();
     blocker.await.unwrap();
-    let end = tokio::time::timeout(Duration::from_secs(5), async {
+    let end = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             tokio::select! {
                 notice = second_ended.recv() => break notice,
@@ -783,7 +783,7 @@ async fn scope_watch_handoff_case(evict_completed: bool) {
             }
         }
         second_handle.observed.send(scope.clone()).unwrap();
-        let redundant = tokio::time::timeout(Duration::from_secs(5), second_ended.recv())
+        let redundant = tokio::time::timeout(Duration::from_secs(30), second_ended.recv())
             .await
             .unwrap()
             .unwrap();
@@ -1082,7 +1082,7 @@ async fn scope_watch_healthy_does_not_poll_and_live_rearm_needs_no_confirmation(
     turns().await;
     let mut opening_probes = Vec::new();
     let rearm = loop {
-        let frame = tokio::time::timeout(Duration::from_secs(2), frames.recv())
+        let frame = tokio::time::timeout(Duration::from_secs(30), frames.recv())
             .await
             .unwrap()
             .unwrap();

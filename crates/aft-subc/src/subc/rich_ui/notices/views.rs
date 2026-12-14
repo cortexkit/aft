@@ -34,10 +34,11 @@ static VIEWS: LazyLock<BTreeMap<String, NoticeView>> = LazyLock::new(|| {
                 update_terminal_templates(&mut template, matches!(kind, Kind::Finished));
                 revision += 1;
             }
-            // Move every kind onto the current catalog as its next revision.
+            // Each catalog migration gets its own revision, including the
+            // earlier move to the catalog that added FileContent.
             redeclare(&mut template.row, CATALOG_DIGEST);
             redeclare(&mut template.page, CATALOG_DIGEST);
-            revision += 1;
+            revision += 2;
             let view = NoticeView::new(
                 NoticeViewDefinition::new(
                     kind.name(),

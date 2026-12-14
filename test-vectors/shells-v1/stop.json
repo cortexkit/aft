@@ -1,0 +1,162 @@
+[
+  {
+    "tag": "shells-v1",
+    "method": "shells.stop",
+    "request": {
+      "task_id": "bash-3f2a9c1d0e4b7a65"
+    },
+    "reply": {
+      "result": "stopped",
+      "row": {
+        "task_id": "bash-3f2a9c1d0e4b7a65",
+        "revision": 2,
+        "holder": {
+          "kind": "worker",
+          "agent_id": "agent-alf",
+          "scope_ref": "scope:worker-cedar",
+          "execution_id": "bg_worker_cedar"
+        },
+        "session": "bg_worker_cedar",
+        "call_id": "call-bash-3f2a9c1d0e4b7a65",
+        "title": "Run focused tests",
+        "command": "TOKEN=<REDACTED_SECRET> cargo test",
+        "cwd": "/work/project",
+        "kind": "background",
+        "state": "ended",
+        "started_at_ms": 1800000000000,
+        "last_output_at_ms": 1800000000250,
+        "ended_at_ms": 1800000001000,
+        "output_bytes": {
+          "stdout": 65552,
+          "stderr": 0
+        },
+        "exit": {
+          "code": 137
+        },
+        "end_reason": "killed",
+        "stopped_by": "person"
+      }
+    }
+  },
+  {
+    "tag": "shells-v1",
+    "method": "shells.stop",
+    "request": {
+      "task_id": "bash-3f2a9c1d0e4b7a65"
+    },
+    "reply": {
+      "result": "already_finished",
+      "row": {
+        "task_id": "bash-3f2a9c1d0e4b7a65",
+        "revision": 2,
+        "holder": {
+          "kind": "worker",
+          "agent_id": "agent-alf",
+          "scope_ref": "scope:worker-cedar",
+          "execution_id": "bg_worker_cedar"
+        },
+        "session": "bg_worker_cedar",
+        "call_id": "call-bash-3f2a9c1d0e4b7a65",
+        "title": "Run focused tests",
+        "command": "TOKEN=<REDACTED_SECRET> cargo test",
+        "cwd": "/work/project",
+        "kind": "background",
+        "state": "ended",
+        "started_at_ms": 1800000000000,
+        "last_output_at_ms": 1800000000250,
+        "ended_at_ms": 1800000001000,
+        "output_bytes": {
+          "stdout": 65552,
+          "stderr": 0
+        },
+        "exit": {
+          "code": 0
+        },
+        "end_reason": "exited"
+      }
+    }
+  },
+  {
+    "tag": "shells-v1",
+    "method": "shells.stop",
+    "request": {
+      "task_id": "bash-6123456789abcdef"
+    },
+    "reply": {
+      "result": "stop_pending",
+      "row": {
+        "task_id": "bash-6123456789abcdef",
+        "revision": 1,
+        "holder": {
+          "kind": "agent",
+          "agent_id": "agent-alf"
+        },
+        "session": "session-alf",
+        "call_id": "call-bash-6123456789abcdef",
+        "title": "Run focused tests",
+        "command": "TOKEN=<REDACTED_SECRET> cargo test",
+        "cwd": "/work/project",
+        "kind": "remote",
+        "remote": {
+          "job_id": "019a667b-1733-7b62-8291-e39d84af4567",
+          "host": "first_party/ovh-1",
+          "phase": "running"
+        },
+        "state": "running",
+        "started_at_ms": 1800000000000,
+        "last_output_at_ms": 1800000000250,
+        "output_bytes": {
+          "stdout": 65552,
+          "stderr": 0
+        }
+      }
+    }
+  },
+  {
+    "tag": "shells-v1",
+    "method": "shells.stop",
+    "request": {
+      "task_id": "bash-3f2a9c1d0e4b7a65"
+    },
+    "reply": {
+      "result": "stop_unconfirmed",
+      "row": {
+        "task_id": "bash-3f2a9c1d0e4b7a65",
+        "revision": 2,
+        "holder": {
+          "kind": "worker",
+          "agent_id": "agent-alf",
+          "scope_ref": "scope:worker-cedar",
+          "execution_id": "bg_worker_cedar"
+        },
+        "session": "bg_worker_cedar",
+        "call_id": "call-bash-3f2a9c1d0e4b7a65",
+        "title": "Run focused tests",
+        "command": "TOKEN=<REDACTED_SECRET> cargo test",
+        "cwd": "/work/project",
+        "kind": "background",
+        "state": "ended",
+        "started_at_ms": 1800000000000,
+        "last_output_at_ms": 1800000000250,
+        "ended_at_ms": 1800000001000,
+        "output_bytes": {
+          "stdout": 65552,
+          "stderr": 0
+        },
+        "end_reason": "lost",
+        "stopped_by": "person"
+      }
+    }
+  },
+  {
+    "tag": "shells-v1",
+    "method": "shells.stop",
+    "request": {
+      "task_id": "bash-3f2a9c1d0e4b7a65"
+    },
+    "reply": {
+      "result": "not_found",
+      "task_id": "bash-3f2a9c1d0e4b7a65"
+    }
+  }
+]

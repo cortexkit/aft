@@ -35,8 +35,9 @@ const RECENT_POSITIONS: usize = 1024;
 
 fn changes_files(name: &str, args: &Value) -> Option<bool> {
     Some(match crate::tool_gate::canonical_tool_name(name)? {
-        "edit" | "write" | "apply_patch" | "aft_delete" | "aft_move" | "aft_import" | "bash"
-        | "powershell" => true,
+        "edit" | "write" | "apply_patch" | "aft_delete" | "aft_move" | "bash" | "powershell" => {
+            true
+        }
         "ast_grep_replace" => args.get("dryRun").and_then(Value::as_bool) != Some(true),
         "aft_safety" => matches!(
             args.get("op").and_then(Value::as_str),
@@ -137,7 +138,12 @@ struct KeyCheck {
 }
 
 #[derive(Default)]
-pub(super) struct KeyCheckResult(Mutex<Option<Result<Option<LedgerAdmission>, Response>>>);
+pub(super) struct KeyCheckResult(Mutex<Option<CheckedKey>>);
+
+type CheckedKey = (
+    Result<Option<LedgerAdmission>, Response>,
+    super::persistence::timing::DbTiming,
+);
 
 pub(super) enum Resume {
     Allowed,
@@ -470,7 +476,7 @@ impl StepOrder {
 
     fn register(
         registry: &mut Registry,
-        frame: DecodedFrame,
+        mut frame: DecodedFrame,
         owner: &RouteIdentity,
         step: CallStep,
         writes: bool,
@@ -540,6 +546,7 @@ impl StepOrder {
         let admission = if ready {
             Admission::Ready(frame)
         } else {
+            frame.phase_trace.begin_pre_dispatch_wait("step_order");
             registry.waiters.insert(
                 request,
                 Waiter {
@@ -588,7 +595,7 @@ impl StepOrder {
 
     pub(super) fn begin_key_check(
         &self,
-        frame: DecodedFrame,
+        mut frame: DecodedFrame,
         owner: &RouteIdentity,
         ledger: LedgerCall,
     ) -> Result<Arc<KeyCheckResult>, DecodedFrame> {
@@ -598,6 +605,7 @@ impl StepOrder {
             return Err(frame);
         }
         let outcome = Arc::new(KeyCheckResult::default());
+        frame.phase_trace.begin_pre_dispatch_wait("step_key_check");
         registry.checks.insert(
             request(&frame.frame),
             KeyCheck {
@@ -612,11 +620,16 @@ impl StepOrder {
         Ok(outcome)
     }
 
+    #[cfg(test)]
     pub(super) fn key_checked(
         &self,
         outcome: &KeyCheckResult,
         result: Result<Option<LedgerAdmission>, Response>,
     ) {
+        self.key_checked_with_timing(outcome, (result, Default::default()));
+    }
+
+    pub(super) fn key_checked_with_timing(&self, outcome: &KeyCheckResult, result: CheckedKey) {
         *outcome.0.lock().unwrap() = Some(result);
         self.changed.notify_one();
     }
@@ -647,11 +660,20 @@ impl StepOrder {
                 if let Some((&request, _)) = registry.checks.iter().find(|(_, check)| {
                     now >= check.until || check.outcome.0.lock().unwrap().is_some()
                 }) {
-                    let check = registry
+                    let mut check = registry
                         .checks
                         .remove(&request)
                         .expect("checked step request");
                     let result = check.outcome.0.lock().unwrap().take();
+                    let result = result.map(|(result, timing)| {
+                        timing.record(
+                            &mut check.frame.phase_trace,
+                            "step_key_worker",
+                            "step_key_db_slot",
+                            "step_key_db_lock",
+                        );
+                        result
+                    });
                     match result {
                         None | Some(Ok(None)) => {}
                         Some(result) => {

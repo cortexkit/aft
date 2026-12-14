@@ -23,6 +23,9 @@ concurrency:
   group: beta-pin-gate-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_INCREMENTAL: "0"
+
 jobs:
   matrix:
     name: Load and acceptance matrix

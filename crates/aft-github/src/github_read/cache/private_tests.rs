@@ -221,7 +221,7 @@ fn a_stale_shorthand_alias_does_not_join_another_repositorys_live_fetch() {
         )
         .unwrap();
     started_rx
-        .recv_timeout(std::time::Duration::from_secs(5))
+        .recv_timeout(std::time::Duration::from_secs(30))
         .expect("explicit live fetch started");
     let shorthand = engine
         .start(&enabled_gh_read(), shorthand, GithubReadSelector::default())

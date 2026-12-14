@@ -11,8 +11,111 @@ pub mod synthetic_load;
 #[cfg(unix)]
 pub(crate) mod writes;
 
+#[cfg(test)]
+mod arithmetic_review_tests;
+mod bracket_command;
+#[cfg(test)]
+mod bracket_command_tests;
+mod comparison_word;
+#[cfg(test)]
+mod comparison_word_tests;
+mod copied_links;
+mod copy_options;
+mod created_links;
+mod descriptor_aliases;
+mod executable_case;
+mod folder_options;
+mod function_scope;
+mod git_repository;
+mod glob_matches;
 mod heredoc;
+mod heredoc_args;
+#[cfg(test)]
+mod heredoc_opener_tests;
 mod host;
+mod indirect;
+#[cfg(test)]
+mod indirect_tests;
+mod indirect_word;
+mod inline_code;
+#[cfg(test)]
+mod line_join_fuzz_tests;
+mod line_order;
+mod link_regions;
+pub(crate) mod locale;
+mod msys_path;
+mod option_paths;
+#[cfg(all(test, unix))]
+mod outside_access_tests;
+mod parse_coverage;
+mod path_lookup;
+mod path_resolution;
+#[cfg(any(windows, test, feature = "test-support"))]
+mod powershell;
+mod readability;
+#[cfg(test)]
+mod readability_tests;
+mod redirect_args;
+#[cfg(test)]
+mod redirect_args_tests;
+#[cfg(test)]
+mod review_eight_tests;
+#[cfg(test)]
+mod review_eleven_tests;
+#[cfg(test)]
+mod review_fifteen_tests;
+#[cfg(test)]
+mod review_five_tests;
+#[cfg(test)]
+mod review_nine_tests;
+#[cfg(test)]
+mod review_seven_tests;
+#[cfg(test)]
+mod review_seventeen_tests;
+#[cfg(all(test, unix))]
+mod review_six_tests;
+#[cfg(test)]
+mod review_sixteen_tests;
+#[cfg(test)]
+mod review_ten_tests;
+#[cfg(test)]
+mod review_thirty_tests;
+#[cfg(test)]
+mod review_twenty_eight_tests;
+#[cfg(test)]
+mod review_twenty_five_tests;
+#[cfg(test)]
+mod review_twenty_four_precision_tests;
+#[cfg(test)]
+mod review_twenty_four_tests;
+#[cfg(test)]
+mod review_twenty_nine_tests;
+#[cfg(test)]
+mod review_twenty_one_tests;
+#[cfg(test)]
+mod review_twenty_seven_tests;
+#[cfg(test)]
+mod review_twenty_six_tests;
+#[cfg(test)]
+mod review_twenty_tests;
+#[cfg(test)]
+mod review_twenty_three_tests;
+#[cfg(test)]
+mod review_twenty_two_tests;
+#[cfg(all(test, unix))]
+mod scanner_review_four_tests;
+#[cfg(all(test, unix))]
+mod scanner_review_one_tests;
+#[cfg(all(test, unix))]
+mod scanner_review_three_tests;
+#[cfg(all(test, unix))]
+mod scanner_review_two_tests;
+#[cfg(test)]
+mod token_boundaries_tests;
+#[cfg(test)]
+mod tool_review_tests;
+mod tracked_cwd;
+mod working_directory;
 pub use host::PermissionScanHost;
 use serde::{Deserialize, Serialize};
 
@@ -23,12 +126,14 @@ pub struct PermissionAsk {
     pub always: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// Set only on the scanner's fail-closed ask for a command it could not
-    /// parse. The ask's single `*` pattern then stands for commands nobody
-    /// has read, so a host must not let an allow rule settle it; the OpenCode
-    /// 2 plugin uses this to keep asking. Omitted from JSON when false.
+    /// Marks a line the scanner cannot fully model. Its `*` stands for
+    /// unknown commands, not a match against each shell permission rule.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unreadable: bool,
+    /// The only reason for this unreadable ask is the copy-tree scan budget.
+    /// Local shells allowed to leave the project can omit budget-only asks.
+    #[serde(skip)]
+    pub copy_budget_only: bool,
     /// Actual command targets, before an optional parent-folder scope is
     /// offered. Retry coverage must not depend on whether that probe succeeded.
     #[serde(skip)]

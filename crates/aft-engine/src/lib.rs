@@ -90,8 +90,6 @@ pub use aft_index::calls;
 pub use aft_parse::callgraph_extractor;
 #[cfg(test)]
 mod compress_boundary_tests;
-#[cfg(test)]
-mod fleet_status_boundary_tests;
 pub use aft_base::config;
 pub use aft_base::config_fix;
 pub mod config_live;
@@ -125,7 +123,6 @@ pub(crate) use aft_base::file_identity;
 pub use aft_edit::extract;
 pub use aft_index::feature_status;
 pub mod file_kind;
-pub use aft_base::fleet_status;
 pub use aft_base::gh_shim_paths;
 pub use aft_db::fs_lock;
 #[doc(hidden)]
@@ -193,6 +190,9 @@ pub use aft_base::log_ctx;
 pub use aft_base::log_redact;
 pub use aft_index::local_embed;
 pub mod logging;
+mod lsp_install;
+#[cfg(any(test, feature = "test-support"))]
+pub use lsp_install::{LspInstallerInputs, NpmCandidate};
 pub mod lsp {
     pub use aft_inspect::lsp::*;
 }

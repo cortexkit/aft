@@ -134,7 +134,6 @@ mod tests {
 
     #[test]
     fn owned_tasks_selects_only_bound_session_records() {
-        let _env = crate::test_env::without_storage_override();
         let fixture = Fixture::new();
         fixture.task("owner", "bash-1111111111111111", 10, true);
         fixture.task("parent", "bash-2222222222222222", 10, true);
@@ -146,7 +145,6 @@ mod tests {
 
     #[test]
     fn owned_tasks_cannot_target_or_kill_another_session() {
-        let _env = crate::test_env::without_storage_override();
         let fixture = Fixture::new();
         fixture.task("parent", "bash-2222222222222222", 10, true);
         let response = fixture.request(
@@ -173,7 +171,6 @@ mod tests {
 
     #[test]
     fn owned_tasks_skips_and_counts_missing_persisted_owner() {
-        let _env = crate::test_env::without_storage_override();
         let fixture = Fixture::new();
         fixture.task("owner", "bash-3333333333333333", 10, false);
         let response = fixture.request(Some("owner"), json!({}));
@@ -183,7 +180,6 @@ mod tests {
 
     #[test]
     fn owned_tasks_stop_cutoff_excludes_resumed_execution_tasks() {
-        let _env = crate::test_env::without_storage_override();
         let fixture = Fixture::new();
         fixture.task("owner", "bash-1111111111111111", 10, true);
         fixture.task("owner", "bash-4444444444444444", 30, true);
@@ -193,7 +189,6 @@ mod tests {
 
     #[test]
     fn owned_tasks_atomic_owner_overrides_stale_db_mirror() {
-        let _env = crate::test_env::without_storage_override();
         let fixture = Fixture::new();
         fixture.task("owner", "bash-1111111111111111", 10, true);
         let paths = task_paths(fixture.storage.path(), "owner", "bash-1111111111111111").unwrap();

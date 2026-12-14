@@ -99,24 +99,35 @@ RUN echo '{ \
 COPY tests/docker/seed-opencode-config-deps.mjs /tmp/seed-opencode-config-deps.mjs
 RUN node /tmp/seed-opencode-config-deps.mjs && rm /tmp/seed-opencode-config-deps.mjs
 
-# Pre-install the locally packed AFT plugin + bridge so package metadata and
-# dependency resolution come from the code under test. The config above points
-# directly at this dist entry; a bare package spec makes OpenCode run npm add
-# and can overwrite this tarball with the registry release. The Linux platform
-# package still comes from npm for its wrapper; the executable payload is
-# supplied by the locally built fixture below.
+# Pre-install the locally packed AFT plugin + bridge + platform package so
+# package metadata and dependency resolution come from the code under test.
+# The config above points directly at this dist entry; a bare package spec
+# makes OpenCode run npm add and can overwrite this tarball with the registry
+# release. The platform package is packed here from this checkout with the
+# locally built fixture binary, so no @cortexkit/aft-* package comes from the
+# registry and the versions always match the commit under test. (Fetching
+# @cortexkit/aft-linux-x64@latest broke main when a release flipped the
+# `latest` tag before all of its tarballs were visible.)
+#
+# Build the fixture binary first: docker build -t aft-build-linux -f tests/docker/Dockerfile.build-linux .
+# Then extract: docker cp $(docker create aft-build-linux true):/build/target/release/aft tests/docker/fixtures/aft-linux-x64
+COPY packages/npm/linux-x64/package.json /tmp/aft-platform-stage/package.json
+COPY tests/docker/fixtures/aft-linux-x64 /tmp/aft-local-binary
+RUN chmod +x /tmp/aft-local-binary && \
+    mkdir -p /tmp/aft-platform-stage/bin && \
+    cp /tmp/aft-local-binary /tmp/aft-platform-stage/bin/aft && \
+    mkdir -p /tmp/aft-local-packs && \
+    npm pack /tmp/aft-platform-stage --pack-destination /tmp/aft-local-packs >/dev/null && \
+    rm -rf /tmp/aft-platform-stage
 COPY tests/docker/fixtures/npm-packs/*.tgz /tmp/aft-local-packs/
 RUN mkdir -p /root/.cache/opencode/packages && \
     cd /root/.cache/opencode/packages && \
     npm install /tmp/aft-local-packs/cortexkit-aft-bridge-*.tgz \
         /tmp/aft-local-packs/cortexkit-aft-opencode-*.tgz \
-        @cortexkit/aft-linux-x64@latest && \
+        /tmp/aft-local-packs/cortexkit-aft-linux-x64-*.tgz && \
     rm -rf /tmp/aft-local-packs
 
 # Inject locally-built AFT binary (overrides npm binary for testing local changes)
-# Build this binary first: docker build -t aft-build-linux -f tests/docker/Dockerfile.build-linux .
-# Then extract: docker cp $(docker create aft-build-linux true):/build/target/release/aft /tmp/aft-linux-x64
-COPY tests/docker/fixtures/aft-linux-x64 /tmp/aft-local-binary
 RUN AFT_VER=$(node -p "require('/root/.cache/opencode/packages/node_modules/@cortexkit/aft-opencode/package.json').version") && \
     mkdir -p /root/.cache/aft/bin/v${AFT_VER} && \
     cp /tmp/aft-local-binary /root/.cache/aft/bin/v${AFT_VER}/aft && \

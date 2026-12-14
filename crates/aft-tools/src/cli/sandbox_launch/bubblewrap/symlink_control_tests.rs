@@ -74,6 +74,23 @@ fn bwrap_symlinked_checkout_control_file_refuses_standard_and_strict() {
 }
 
 #[test]
+fn bwrap_core_worker_control_link_in_writable_cache_refuses_launch() {
+    let linked = Linked::new();
+    let cache = linked.base.join("cache");
+    fs::create_dir(&cache).unwrap();
+    let link = cache.join("selected.json");
+    let target = linked.checkout.join("settings.json");
+    seed(&target);
+    symlink(target, &link).unwrap();
+
+    let mut profile = linked.profile(SandboxMode::Strict, vec![link.clone()]);
+    profile.cache_roots.push(cache);
+    assert!(reports_replaceable_link(&take(&profile).unwrap()));
+    profile.worker_jail = true;
+    assert_eq!(take(&profile).unwrap_err(), refusal(&link));
+}
+
+#[test]
 fn bwrap_symlinked_control_directory_refuses_the_launch() {
     let linked = Linked::new();
     let hooks = linked.checkout.join(".git/hooks");
@@ -140,29 +157,143 @@ fn bwrap_linked_worktree_git_pointer_file_stays_protected_and_launchable() {
 }
 
 #[test]
-fn bwrap_symlinked_home_dotfile_launches_and_reports_the_replaceable_link() {
+fn bwrap_core_symlinked_home_controls_launch_and_report_replaceable_links() {
     let linked = Linked::new();
     let home = linked.base.join("home");
-    fs::create_dir(&home).unwrap();
-    let gitconfig = home.join(".gitconfig");
-    symlink(linked.outside.join("config"), &gitconfig).unwrap();
-    let snapshot = take(&linked.profile(SandboxMode::Standard, vec![gitconfig.clone()])).unwrap();
-    assert_eq!(
-        snapshot.mounts[&linked.outside.join("config")],
-        Mount::ReadOnly
-    );
-    assert!(
-        snapshot.unenforced.contains(&format!(
-            "control_symlink_replaceable_on_bwrap:{}",
-            gitconfig.display()
-        )),
-        "{:?}",
-        snapshot.unenforced
-    );
+    fs::create_dir_all(home.join(".config")).unwrap();
+    let pairs = [
+        (home.join(".gitconfig"), linked.outside.join("config")),
+        (home.join(".zlogin"), linked.outside.join("config")),
+        (home.join(".config/fish"), linked.outside.join("hooks")),
+    ];
+    for (link, target) in &pairs {
+        symlink(target, link).unwrap();
+    }
+    let controls = pairs
+        .iter()
+        .map(|(link, _)| link.clone())
+        .collect::<Vec<_>>();
+    for mode in [SandboxMode::Standard, SandboxMode::Strict] {
+        let snapshot = take(&linked.profile(mode, controls.clone())).unwrap();
+        for (link, target) in &pairs {
+            assert_eq!(snapshot.mounts[target], Mount::ReadOnly, "{mode}: {link:?}");
+            let report = format!("control_symlink_replaceable_on_bwrap:{}", link.display());
+            assert!(snapshot.unenforced.contains(&report), "{mode}: {report}");
+        }
+    }
 }
 
 #[test]
-fn bwrap_active_symlinked_git_config_refuses_before_the_command_runs() {
+fn bwrap_symlinked_deferred_read_only_refuses_in_checkout_and_reports_outside() {
+    for mode in [SandboxMode::Standard, SandboxMode::Strict] {
+        let linked = Linked::new();
+        let target = linked.outside.join("hooks");
+        let carveout = target.join("allowed-checkout");
+        fs::create_dir(&carveout).unwrap();
+        for (dir, inside_checkout) in [(&linked.checkout, true), (&linked.base, false)] {
+            let link = dir.join("protected-tree");
+            symlink(&target, &link).unwrap();
+            let mut profile = linked.profile(mode, vec![]);
+            profile.data_policy.write_allow.push(carveout.clone());
+            profile.linux_mounts.as_mut().unwrap().deferred_read_only = vec![link.clone()];
+
+            if inside_checkout {
+                assert_eq!(take(&profile).unwrap_err(), refusal(&link), "{mode}");
+            } else {
+                let snapshot = take(&profile).unwrap();
+                assert_eq!(snapshot.mounts[&target], Mount::DeferredReadOnly, "{mode}");
+                assert_eq!(snapshot.mounts[&carveout], Mount::WriteException, "{mode}");
+                assert!(snapshot.unenforced.contains(&format!(
+                    "deferred_read_only_symlink_replaceable_on_bwrap:{}",
+                    link.display()
+                )));
+            }
+        }
+    }
+}
+
+#[test]
+fn bwrap_symlinked_credentials_refuse_in_checkout_and_report_outside() {
+    for mode in [SandboxMode::Standard, SandboxMode::Strict] {
+        let linked = Linked::new();
+        let target = linked.outside.join("config");
+        for (dir, inside_checkout) in [(&linked.checkout, true), (&linked.base, false)] {
+            for scanned in [false, true] {
+                let cargo_home = dir.join(if scanned { "cargo" } else { "configured" });
+                fs::create_dir(&cargo_home).unwrap();
+                let link = cargo_home.join("credentials.toml");
+                symlink(&target, &link).unwrap();
+                let mut profile = linked.profile(mode, vec![]);
+                let policy = profile.linux_mounts.as_mut().unwrap();
+                if scanned {
+                    policy.cargo_homes.push(cargo_home);
+                } else {
+                    policy.credential_masks.push(link.clone());
+                }
+                policy.read_masks.push(link.clone());
+
+                if inside_checkout {
+                    assert_eq!(take(&profile).unwrap_err(), refusal(&link), "{mode}");
+                } else {
+                    let snapshot = take(&profile).unwrap();
+                    assert_eq!(snapshot.mounts[&target], Mount::EmptyFile, "{mode}");
+                    assert!(snapshot.unenforced.contains(&format!(
+                        "credential_symlink_replaceable_on_bwrap:{}",
+                        link.display()
+                    )));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn bwrap_credentials_mode_keeps_masking_symlink_targets_without_refusing() {
+    let linked = Linked::new();
+    let target = linked.outside.join("config");
+    let link = linked.checkout.join("credential");
+    symlink(&target, &link).unwrap();
+    let mut profile = linked.profile(SandboxMode::Credentials, vec![]);
+    profile.linux_mounts.as_mut().unwrap().credential_masks = vec![link];
+
+    let snapshot = take(&profile).unwrap();
+    assert_eq!(snapshot.mounts[&target], Mount::EmptyFile);
+    assert!(snapshot.unenforced.is_empty(), "{snapshot:?}");
+}
+
+#[test]
+fn bwrap_symlinked_pure_read_mask_protects_the_resolved_path() {
+    for mode in [SandboxMode::Standard, SandboxMode::Strict] {
+        let linked = Linked::new();
+        let target = linked.outside.join("config");
+        let link = linked.checkout.join("read-mask");
+        symlink(&target, &link).unwrap();
+        let mut profile = linked.profile(mode, vec![]);
+        profile.linux_mounts.as_mut().unwrap().read_masks = vec![link.clone()];
+
+        let snapshot = take(&profile).unwrap();
+        assert_eq!(snapshot.mounts[&target], Mount::EmptyFile, "{mode}");
+        assert_eq!(snapshot.mounts[&linked.outside], Mount::Guard, "{mode}");
+        assert_eq!(
+            snapshot.mounts[&link.canonicalize().unwrap()],
+            Mount::EmptyFile,
+            "{mode}"
+        );
+        assert!(snapshot.unenforced.is_empty(), "{mode}: {snapshot:?}");
+
+        // Changing the symlink's destination after planning does not move
+        // the mask from the original pathname.
+        let other = linked.outside.join("hooks/pre-commit");
+        fs::remove_file(&link).unwrap();
+        symlink(&other, &link).unwrap();
+        assert_eq!(link.canonicalize().unwrap(), other);
+        assert!(!snapshot.mounts.contains_key(&other));
+        assert_eq!(snapshot.mounts[&target], Mount::EmptyFile, "{mode}");
+    }
+}
+
+#[test]
+fn bwrap_core_active_symlinked_git_config_refuses_before_the_command_runs() {
     let Some(launcher) = enforcing_launcher() else {
         return;
     };

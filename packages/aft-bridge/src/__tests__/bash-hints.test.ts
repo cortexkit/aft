@@ -103,9 +103,9 @@ describe("formatWatchWaited", () => {
     expect(formatWatchWaited(2003.6, 2_000, 120_000)).toBe("Waited 2004ms (limit 2000ms)");
   });
 
-  test("names the config knob when the limit is the cap", () => {
+  test("prints the elapsed time and session wait limit when the wait reaches the cap", () => {
     expect(formatWatchWaited(118_000, 120_000, 120_000)).toBe(
-      "Waited 118000ms (limit 120000ms, the bash.watch_sync_max_ms cap)",
+      "Waited 118000ms (session wait limit: 120000 ms)",
     );
   });
 
@@ -157,9 +157,9 @@ describe("taskKillDeadlineText", () => {
       "AFT kills this task at 2023-11-14 22:43:20Z, when it has run 30 minutes (its default background limit) unless you pass a longer `timeout`; about 12 minutes remain.",
     );
     const worker = taskKillDeadlineText(running(def), "worker", defaultNowMs);
-    expect(worker).toContain("when it has run 30 minutes (its default background limit)");
-    expect(worker).toContain("each wait you make on it moves that kill");
-    expect(worker).toContain("about 12 minutes remain.");
+    expect(worker).toBe(
+      "AFT kills this task at 2023-11-14 22:43:20Z, when it has run 30 minutes (its current deadline). Keep watching to extend it, or set a longer `timeout` when launching a future command. About 12 minutes remain.",
+    );
   });
 
   test("names an explicit timeout as the caller's, and a missing deadline as none", () => {
@@ -324,10 +324,12 @@ describe("worker still-running texts", () => {
     expect(formatWaitDuration(1_500)).toBe("1.5s");
   });
 
-  test("the background note names the limit, not a promise to wait until the end", () => {
+  test("the background note tells the worker how to continue a bounded watch", () => {
     const note = workerBackgroundTaskNote("bash-3");
-    expect(note).toContain("waits up to the worker wait limit (`bash.worker_wait_max_ms`");
-    expect(note).toContain("watch again to keep waiting");
+    expect(note).toContain('bash_watch({ taskId: "bash-3" })');
+    expect(note).toContain(
+      "Omit the wait duration. If the task is still running when the watch returns, watch again or stop it with bash_kill.",
+    );
     expect(note).not.toContain("waits until the command finishes");
   });
 });

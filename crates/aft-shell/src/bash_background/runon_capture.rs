@@ -150,12 +150,16 @@ impl Submission {
 
     pub(crate) async fn before_send(&self) -> Result<Copy, crate::exec_remote::Error> {
         let started = Instant::now();
-        let cap = WAIT_CAP;
         #[cfg(any(test, feature = "test-support"))]
-        let test = TEST_CAPS.lock().unwrap().get(&self.checkout).cloned();
-        #[cfg(any(test, feature = "test-support"))]
-        let cap = test.as_ref().map_or(cap, |test| test.cap);
-        let deadline = tokio::time::Instant::now() + cap;
+        let test = TEST_WAITS.lock().unwrap().get(&self.checkout).cloned();
+        let deadline = tokio::time::Instant::now() + WAIT_CAP;
+        let cap_reached = || {
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(test) = &test {
+                return *test.expired.borrow();
+            }
+            tokio::time::Instant::now() >= deadline
+        };
         let mut window = CopyWindow {
             harness: self.task.db_harness.clone(),
             session: self.task.session_id.clone(),
@@ -187,7 +191,7 @@ impl Submission {
                     running = true;
                     waited_for.insert(id.clone());
                 }
-                let cap_hit = running && tokio::time::Instant::now() >= deadline;
+                let cap_hit = running && cap_reached();
                 if !running || cap_hit {
                     // Start observing under the same lock as the last foreground check,
                     // so no command can start between checking and arming the window.
@@ -210,7 +214,15 @@ impl Submission {
                 biased;
                 _ = cancelled => {},
                 _ = finished => {},
-                _ = tokio::time::sleep_until(deadline) => {},
+                _ = async {
+                    #[cfg(any(test, feature = "test-support"))]
+                    if let Some(test) = &test {
+                        let mut expired = test.expired.subscribe();
+                        expired.wait_for(|&expired| expired).await.unwrap();
+                        return;
+                    }
+                    tokio::time::sleep_until(deadline).await;
+                } => {},
             }
         };
         if !waited_for.is_empty() {
@@ -257,45 +269,51 @@ impl Drop for Copy {
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Clone)]
 struct TestWait {
-    cap: Duration,
     started: Arc<Notify>,
+    expired: tokio::sync::watch::Sender<bool>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
-static TEST_CAPS: LazyLock<Mutex<HashMap<PathBuf, TestWait>>> = LazyLock::new(Mutex::default);
+static TEST_WAITS: LazyLock<Mutex<HashMap<PathBuf, TestWait>>> = LazyLock::new(Mutex::default);
 
 #[cfg(any(test, feature = "test-support"))]
-pub struct TestWaitCap {
+pub struct CaptureWaitGate {
     checkout: PathBuf,
-    started: Arc<Notify>,
+    wait: TestWait,
 }
 
 #[cfg(any(test, feature = "test-support"))]
-impl TestWaitCap {
+impl CaptureWaitGate {
     pub async fn wait_started(&self) {
-        tokio::time::timeout(Duration::from_secs(10), self.started.notified())
+        tokio::time::timeout(Duration::from_secs(30), self.wait.started.notified())
             .await
             .expect("runon must wait for the foreground editor");
     }
-}
 
-#[cfg(any(test, feature = "test-support"))]
-impl Drop for TestWaitCap {
-    fn drop(&mut self) {
-        TEST_CAPS.lock().unwrap().remove(&self.checkout);
+    pub fn expire(&self) {
+        self.wait.expired.send_replace(true);
     }
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub fn set_test_cap(checkout: &Path, cap: Duration) -> TestWaitCap {
+impl Drop for CaptureWaitGate {
+    fn drop(&mut self) {
+        TEST_WAITS.lock().unwrap().remove(&self.checkout);
+        self.expire();
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+/// Keep the capture deadline under test control, independent of the worker thread's clock.
+pub fn control_test_capture_wait(checkout: &Path) -> CaptureWaitGate {
     let checkout = super::canonicalized_path(checkout);
-    let started = Arc::new(Notify::new());
-    TEST_CAPS.lock().unwrap().insert(
-        checkout.clone(),
-        TestWait {
-            cap,
-            started: Arc::clone(&started),
-        },
-    );
-    TestWaitCap { checkout, started }
+    let wait = TestWait {
+        started: Arc::new(Notify::new()),
+        expired: tokio::sync::watch::Sender::new(false),
+    };
+    TEST_WAITS
+        .lock()
+        .unwrap()
+        .insert(checkout.clone(), wait.clone());
+    CaptureWaitGate { checkout, wait }
 }

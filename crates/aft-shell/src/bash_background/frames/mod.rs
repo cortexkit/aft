@@ -65,9 +65,11 @@ pub(crate) fn bash_bodies(
     if !terminal {
         record["taskId"] = json!(metadata.task_id);
     }
+    let person_stopped =
+        super::registry::person_stop_label(metadata.status_reason.as_deref()).is_some();
     if metadata.status == BgTaskStatus::FateUnknown
         || (metadata.status == BgTaskStatus::Killed
-            && (!metadata.group_kill_sent
+            && ((!metadata.group_kill_sent && !person_stopped)
                 || metadata
                     .live_descendants
                     .as_ref()

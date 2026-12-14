@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Saved scope snapshots keep the sandbox level spelling and fields the previous release reads, with the exact levels in a sibling member, so rolling back a card can't break worker launches. No search ranking changes."
+}

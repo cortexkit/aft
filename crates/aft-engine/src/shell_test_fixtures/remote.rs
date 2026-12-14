@@ -27,6 +27,7 @@ pub fn restarted_context_with_runon(dir: &Path, enabled: bool) -> crate::context
         Box::new(crate::parser::TreeSitterProvider::new()),
         crate::config::Config {
             project_root: Some(dir.into()),
+            storage_dir: Some(fixture_task_storage(dir)),
             remote_exec: crate::config::RemoteExecConfig {
                 enabled,
                 ..Default::default()
@@ -37,6 +38,41 @@ pub fn restarted_context_with_runon(dir: &Path, enabled: bool) -> crate::context
             ..Default::default()
         },
     )
+}
+
+/// Storage for a fixture project's background tasks, outside the machine's
+/// default storage root. Each project gets its own folder, and a later context
+/// for the same project (a simulated restart) finds the same folder.
+///
+/// Tests run in parallel in one process. With the default root they all shared
+/// one task folder per session, so a test that restarted and replayed its
+/// session also recovered another test's running task and later saved that
+/// stale copy over the other task's finished record.
+fn fixture_task_storage(project: &Path) -> PathBuf {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex, PoisonError};
+    // Never dropped: the folder must outlive every context in the process.
+    static PARENT: LazyLock<PathBuf> = LazyLock::new(|| {
+        let parent = tempfile::Builder::new()
+            .prefix("aft-fixture-storage-")
+            .tempdir()
+            .unwrap();
+        parent.keep().canonicalize().unwrap()
+    });
+    static PROJECTS: LazyLock<Mutex<HashMap<PathBuf, PathBuf>>> = LazyLock::new(Mutex::default);
+    let project = project
+        .canonicalize()
+        .unwrap_or_else(|_| project.to_path_buf());
+    let mut projects = PROJECTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let next = projects.len();
+    projects
+        .entry(project)
+        .or_insert_with(|| {
+            let storage = PARENT.join(format!("project-{next}"));
+            fs::create_dir_all(&storage).unwrap();
+            storage
+        })
+        .clone()
 }
 
 #[cfg(unix)]

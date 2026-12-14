@@ -40,7 +40,6 @@ async function main(): Promise<number> {
         path === "backups" ? [] : ["purge", ...args],
       );
     case "cache":
-    case "cache prune-legacy":
     case "cache clean-old":
       return (await import("./commands/cache.js")).runCache(
         path === "cache" ? [] : [path.slice("cache ".length), ...args],

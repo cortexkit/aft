@@ -180,7 +180,9 @@ fn restricted_move_file_moves_symlink_instead_of_its_target() {
         Box::new(TreeSitterProvider::new()),
         crate::context_storage::isolate(Config {
             project_root: Some(root.to_path_buf()),
-            restrict_to_project_root: true,
+            file_access: aft_base::config::FileAccessConfig {
+                outside_project: aft_base::config::OutsideProject::Refuse,
+            },
             ..Config::default()
         }),
     )

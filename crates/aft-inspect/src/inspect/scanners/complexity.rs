@@ -342,7 +342,9 @@ fn language_spec(language: LangId) -> Option<LanguageSpec> {
         | LangId::Yaml
         | LangId::Toml
         | LangId::Pascal
-        | LangId::Nix => return None,
+        | LangId::Hlsl
+        | LangId::Nix
+        | LangId::SystemVerilog => return None,
     };
     Some(spec)
 }
@@ -456,15 +458,13 @@ fn scan_file(project_root: &Path, path: &Path) -> Result<Option<FileComplexitySc
     // file (JSON, YAML, Markdown, ...) can never contribute, so its bytes,
     // whatever their encoding, are never opened, and its stat is enough to
     // notice a change.
-    let analyzable =
-        detect_language(path).is_some_and(|language| language_spec(language).is_some());
     if metadata.len() > super::source_text::MAX_SOURCE_BYTES {
         return scan(
             metadata_freshness,
             unreadable_contribution(project_root, path, TOO_LARGE),
         );
     }
-    if !analyzable {
+    if !analyzable(path) {
         // `scan_source` reports the language as skipped before it looks at
         // the source text, so no text is needed here.
         return scan(metadata_freshness, scan_source(project_root, path, ""));
@@ -497,6 +497,10 @@ fn scan_file(project_root: &Path, path: &Path) -> Result<Option<FileComplexitySc
         Err(_) => unreadable_contribution(project_root, path, NOT_VALID_UTF8),
     };
     scan(freshness, contribution)
+}
+
+pub(crate) fn analyzable(path: &Path) -> bool {
+    detect_language(path).is_some_and(|language| language_spec(language).is_some())
 }
 
 /// A file whose read failed. Its freshness carries no real mtime and no

@@ -3,7 +3,7 @@ use super::*;
 #[derive(Default)]
 pub(super) struct BudgetWaits(Arc<StdMutex<HashMap<(RouteChannel, u64), Arc<AdmissionWait>>>>);
 
-pub struct Ready {
+pub(in crate::subc) struct Ready {
     decoded: DecodedFrame,
     admission: Arc<AdmissionWait>,
 }

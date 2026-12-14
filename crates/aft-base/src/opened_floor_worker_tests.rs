@@ -250,6 +250,45 @@ fn single_link_open_never_waits_for_a_walk() {
 }
 
 #[test]
+fn single_link_open_of_an_indexed_protected_file_is_refused_without_waiting() {
+    // A macOS virtio-fs shared folder can report one link for a name that
+    // gained a second one; `check_links` stands in for that stale count.
+    let temp = tempfile::tempdir().unwrap();
+    let protected = temp.path().join("protected");
+    std::fs::create_dir(&protected).unwrap();
+    let secret = protected.join("credential");
+    std::fs::write(&secret, "secret").unwrap();
+    let alias = temp.path().join("alias.txt");
+    std::fs::hard_link(&secret, &alias).unwrap();
+    let metadata = File::open(&alias).unwrap().metadata().unwrap();
+    with_worker(|h| {
+        h.worker.register([protected.clone()], []);
+        h.started();
+        h.finish(WALK_ENTRY_LIMIT);
+        // An already exhausted deadline would make any wait fail.
+        let error = h
+            .worker
+            .check_links(&alias, &metadata, 1, Some(Instant::now()))
+            .unwrap_err();
+        assert_eq!(
+            protected_alias(&error).unwrap().protected(),
+            Some(secret.as_path())
+        );
+        // The protected file opened by its own name was judged by that name.
+        h.worker
+            .check_links(&secret, &metadata, 1, Some(Instant::now()))
+            .unwrap();
+        // Once the protected name holds a different file, the old identity
+        // no longer names a protected file (its inode number may be reused).
+        std::fs::remove_file(&secret).unwrap();
+        std::fs::write(&secret, "replacement").unwrap();
+        h.worker
+            .check_links(&alias, &metadata, 1, Some(Instant::now()))
+            .unwrap();
+    });
+}
+
+#[test]
 fn multi_link_open_respects_the_bounded_io_deadline() {
     let temp = tempfile::tempdir().unwrap();
     let (path, metadata) = multi_link(temp.path());

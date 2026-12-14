@@ -103,11 +103,22 @@ impl RefreshMemory {
         {
             self.peak_growth.fetch_max(growth, Relaxed);
             if growth > self.ceiling {
-                let limit = self.hit.get_or_init(|| MemoryLimit {
-                    growth,
-                    ceiling: self.ceiling,
-                    files: self.files.load(Relaxed),
-                    sites: self.sites.load(Relaxed),
+                let limit = self.hit.get_or_init(|| {
+                    let files = self.files.load(Relaxed);
+                    let sites = self.sites.load(Relaxed);
+                    #[cfg(all(test, target_os = "linux"))]
+                    crate::alloc_trace::refresh_probe::log_memory_limit(
+                        growth,
+                        self.ceiling,
+                        files,
+                        sites,
+                    );
+                    MemoryLimit {
+                        growth,
+                        ceiling: self.ceiling,
+                        files,
+                        sites,
+                    }
                 });
                 return Err(RefreshStop::Memory(*limit));
             }

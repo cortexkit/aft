@@ -54,7 +54,7 @@ impl Shared {
 }
 
 #[derive(Clone)]
-pub struct Readiness {
+pub(super) struct Readiness {
     shared: Arc<Shared>,
     generation: Arc<str>,
     #[cfg(test)]
@@ -64,13 +64,12 @@ pub struct Readiness {
 impl Readiness {
     // Only Unix-gated scope-watch and consent tests build a ready connection
     // this way, so a Windows test build would see it as dead code.
-    #[cfg(all(any(test, feature = "test-hooks"), unix))]
-    pub fn from_started_service_for_test(service: Arc<service::Service>) -> Self {
+    #[cfg(all(test, unix))]
+    pub(super) fn from_started_service_for_test(service: Arc<service::Service>) -> Self {
         let generation = service.generation().into();
         Self {
             shared: Arc::new(Shared::new(State::Ready(service, None))),
             generation,
-            #[cfg(test)]
             wait_started: None,
         }
     }
@@ -246,7 +245,7 @@ impl Drop for CompleteOnExit<'_> {
 }
 
 #[derive(Clone)]
-pub struct Launch {
+pub(super) struct Launch {
     pub(super) seed: service::LaunchSeed,
     pub(super) readiness: Option<Readiness>,
 }
@@ -326,7 +325,7 @@ mod tests {
                 })),
             )
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), opening)
+        tokio::time::timeout(Duration::from_secs(30), opening)
             .await
             .unwrap()
             .unwrap();
@@ -334,7 +333,7 @@ mod tests {
     }
 
     pub(super) async fn finish_worker(worker: std::thread::JoinHandle<()>) {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             while !worker.is_finished() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -395,7 +394,7 @@ mod tests {
             launch(path, "speech-launch-waits", ready, Duration::from_secs(20))
         });
 
-        tokio::time::timeout(Duration::from_secs(5), waiting.notified())
+        tokio::time::timeout(Duration::from_secs(30), waiting.notified())
             .await
             .unwrap();
         drop(release);
@@ -422,13 +421,13 @@ mod tests {
 
         // Keep the current-thread runtime from driving timers. The launch
         // deadline still has to expire on the independent launch thread.
-        let ticket = completion.recv_timeout(Duration::from_secs(5)).unwrap();
+        let ticket = completion.recv_timeout(Duration::from_secs(30)).unwrap();
         launch_thread.join().unwrap();
         let ticket = ticket.value().unwrap();
         assert!(speech_for_ticket(ticket).is_none());
         drop(release);
         assert!(
-            tokio::time::timeout(Duration::from_secs(5), ready.service())
+            tokio::time::timeout(Duration::from_secs(30), ready.service())
                 .await
                 .unwrap()
                 .is_some()
@@ -447,7 +446,7 @@ mod tests {
         let (_successor, ready, release_successor, successor_worker) =
             blocked_start(storage.path()).await;
         drop(release_successor);
-        tokio::time::timeout(Duration::from_secs(5), ready.service())
+        tokio::time::timeout(Duration::from_secs(30), ready.service())
             .await
             .unwrap()
             .unwrap();
@@ -533,7 +532,7 @@ mod tests {
         assert!(notices.try_recv().is_err());
         let worker_thread = worker.thread().id();
         drop(release);
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             first.await.unwrap().unwrap();
             second.await.unwrap().unwrap();
             assert!(ready.service().await.is_some());

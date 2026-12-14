@@ -11,7 +11,7 @@
 //! cache that keeps the recently used files of all checkouts costs little
 //! time and caps the memory.
 
-use std::collections::{BTreeMap, HashMap};
+use aft_store::cache::ByteLru;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -55,22 +55,10 @@ pub(crate) struct SliceCache {
     state: Mutex<State>,
 }
 
-#[derive(Default)]
 struct State {
-    entries: HashMap<(SourceToken, String), Entry>,
-    /// Entries by last use; the first is the next to evict.
-    by_use: BTreeMap<u64, (SourceToken, String)>,
-    clock: u64,
-    resident: usize,
+    entries: ByteLru<(SourceToken, String), Arc<FileSlice>>,
     hits: u64,
     misses: u64,
-    evictions: u64,
-}
-
-struct Entry {
-    slice: Arc<FileSlice>,
-    bytes: usize,
-    used_at: u64,
 }
 
 /// The process's cache.
@@ -83,24 +71,22 @@ impl SliceCache {
     pub(crate) fn new(budget_bytes: usize) -> Self {
         Self {
             budget: budget_bytes,
-            state: Mutex::default(),
+            state: Mutex::new(State {
+                entries: ByteLru::new(budget_bytes),
+                hits: 0,
+                misses: 0,
+            }),
         }
     }
 
     /// The cached slice of `path` in `source`, counted as a hit or a miss.
     pub(crate) fn get(&self, source: SourceToken, path: &str) -> Option<Arc<FileSlice>> {
         let mut state = self.lock();
-        state.clock += 1;
-        let now = state.clock;
         let key = (source, path.to_string());
-        let Some(entry) = state.entries.get_mut(&key) else {
+        let Some(slice) = state.entries.get(&key).cloned() else {
             state.misses += 1;
             return None;
         };
-        let previous = std::mem::replace(&mut entry.used_at, now);
-        let slice = Arc::clone(&entry.slice);
-        state.by_use.remove(&previous);
-        state.by_use.insert(now, key);
         state.hits += 1;
         Some(slice)
     }
@@ -123,33 +109,10 @@ impl SliceCache {
         };
         let mut state = self.lock();
         let key = (source, path.to_string());
-        if let Some(entry) = state.entries.get(&key) {
-            return Arc::clone(&entry.slice);
+        if let Some(cached) = state.entries.peek(&key) {
+            return Arc::clone(cached);
         }
-        if bytes > self.budget {
-            return slice;
-        }
-        state.clock += 1;
-        let now = state.clock;
-        state.resident += bytes;
-        state.by_use.insert(now, key.clone());
-        state.entries.insert(
-            key,
-            Entry {
-                slice: Arc::clone(&slice),
-                bytes,
-                used_at: now,
-            },
-        );
-        while state.resident > self.budget {
-            let Some((_, oldest)) = state.by_use.pop_first() else {
-                break;
-            };
-            if let Some(entry) = state.entries.remove(&oldest) {
-                state.resident -= entry.bytes;
-                state.evictions += 1;
-            }
-        }
+        state.entries.insert(key, Arc::clone(&slice), bytes, |_| {});
         slice
     }
 
@@ -164,10 +127,7 @@ impl SliceCache {
             .cloned()
             .collect();
         for key in doomed {
-            if let Some(entry) = state.entries.remove(&key) {
-                state.by_use.remove(&entry.used_at);
-                state.resident -= entry.bytes;
-            }
+            state.entries.remove(&key);
         }
     }
 
@@ -178,13 +138,14 @@ impl SliceCache {
             Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return None,
         };
+        let (resident_bytes, slices, evictions) = state.entries.stats();
         Some(SliceCacheStats {
             budget_bytes: self.budget,
-            resident_bytes: state.resident,
-            slices: state.entries.len(),
+            resident_bytes,
+            slices,
             hits: state.hits,
             misses: state.misses,
-            evictions: state.evictions,
+            evictions,
         })
     }
 

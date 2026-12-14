@@ -19,6 +19,30 @@ pub(super) fn request_deadline(deadline: Option<Instant>, timeout: Duration) -> 
     deadline.map_or(limit, |deadline| deadline.min(limit))
 }
 
+impl DocumentPull {
+    /// Wait for the server's reply without holding the manager lock.
+    /// [`LspManager::finish_document_pull`] then stores the result.
+    pub(crate) fn wait(mut self) -> Self {
+        let state = std::mem::replace(
+            &mut self.state,
+            DocumentPullState::Done(PullFileOutcome::PullNotSupported),
+        );
+        self.state = match state {
+            DocumentPullState::InFlight {
+                request,
+                wait_until,
+            } => DocumentPullState::Replied(
+                request.wait(wait_until.saturating_duration_since(Instant::now())),
+            ),
+            DocumentPullState::Registered(pulls) => {
+                DocumentPullState::Registered(pulls.wait(&self))
+            }
+            settled => settled,
+        };
+        self
+    }
+}
+
 impl RegisteredPulls {
     pub(super) fn new(
         instance: ServerInstanceId,
@@ -44,7 +68,7 @@ impl RegisteredPulls {
         }
     }
 
-    pub(super) fn wait(mut self) -> Self {
+    fn wait(mut self, document: &DocumentPull) -> Self {
         self.pulls = self
             .pulls
             .into_iter()
@@ -52,9 +76,33 @@ impl RegisteredPulls {
                 (
                     id,
                     match pull {
-                        ProviderPull::InFlight(request) => ProviderPull::Replied(
-                            request.wait(self.wait_until.saturating_duration_since(Instant::now())),
-                        ),
+                        ProviderPull::InFlight(request) => {
+                            let reply = request
+                                .wait(self.wait_until.saturating_duration_since(Instant::now()));
+                            match &reply {
+                                Ok(value) => slog_info!(
+                                    "lsp_protocol server={} root={} instance={:?} method=textDocument/diagnostic event=received file={} document_version={:?} provider_generation={} report_kind={} diagnostics={:?}",
+                                    document.key.kind.id_str(),
+                                    document.key.root.display(),
+                                    self.instance,
+                                    document.canonical_path.display(),
+                                    document.document_version,
+                                    id,
+                                    value["kind"].as_str().unwrap_or("unknown"),
+                                    value["items"].as_array().map(Vec::len),
+                                ),
+                                Err(error) => slog_info!(
+                                    "lsp_protocol server={} root={} instance={:?} method=textDocument/diagnostic event=failed file={} document_version={:?} provider_generation={} error={error}",
+                                    document.key.kind.id_str(),
+                                    document.key.root.display(),
+                                    self.instance,
+                                    document.canonical_path.display(),
+                                    document.document_version,
+                                    id,
+                                ),
+                            }
+                            ProviderPull::Replied(reply)
+                        }
                         settled => settled,
                     },
                 )
@@ -152,17 +200,14 @@ impl LspManager {
         let canonical_path = canonical_path.to_path_buf();
         self.background_pull_pending
             .remove(&(key.clone(), canonical_path.clone()));
-        let document_version = self
+        let document_snapshot = self
             .documents
             .get(&key)
-            .and_then(|store| store.version(&canonical_path));
+            .and_then(|store| store.entry(&canonical_path))
+            .map(|entry| entry.synchronized_text());
         let mut pull = DocumentPull {
-            document_version,
-            document_snapshot: self
-                .documents
-                .get(&key)
-                .and_then(|store| store.entry(&canonical_path))
-                .map(|entry| entry.synchronized_text()),
+            document_version: document_snapshot.map(|snapshot| snapshot.version),
+            document_snapshot,
             watched_epoch: self.watched_epoch(&key),
             previous_report: self
                 .diagnostics
@@ -172,6 +217,12 @@ impl LspManager {
                     **stored == key
                         && entry.from_document_pull
                         && (entry.result_id.is_some() || entry.provider_results.is_some())
+                        // An unchanged result can reuse the old rows only for
+                        // the bytes they covered. Ask for a full report after
+                        // a text change rather than trusting a cached result ID.
+                        && entry.content_hash.is_some()
+                        && entry.content_hash
+                            == document_snapshot.and_then(|snapshot| snapshot.content_hash)
                 })
                 .map(|(_, entry)| entry.clone()),
             key,
@@ -194,6 +245,18 @@ impl LspManager {
                     .and_then(|entry| entry.provider_results.as_ref()),
             );
             if !requests.is_empty() {
+                for (id, request) in &requests {
+                    slog_info!(
+                        "lsp_protocol server={} root={} instance={:?} method=textDocument/diagnostic event={} file={} document_version={:?} provider_generation={}",
+                        pull.key.kind.id_str(),
+                        pull.key.root.display(),
+                        client.instance,
+                        if request.is_ok() { "sent" } else { "send-failed" },
+                        pull.canonical_path.display(),
+                        pull.document_version,
+                        id,
+                    );
+                }
                 let wait_until = request_deadline(deadline, Self::PULL_FILE_TIMEOUT);
                 pull.state = DocumentPullState::Registered(RegisteredPulls::new(
                     client.instance,
@@ -340,6 +403,10 @@ impl LspManager {
                 ))) => {
                     unchanged = false;
                     let full = report.full_document_diagnostic_report;
+                    if has_pyright_checker_failure(&key.kind, &full.items) {
+                        self.diagnostics.record_failed_check(key, file);
+                        return failed(NO_CURRENT_DIAGNOSTIC_REPORT);
+                    }
                     items.extend(from_lsp_diagnostics(
                         file.to_path_buf(),
                         full.items,

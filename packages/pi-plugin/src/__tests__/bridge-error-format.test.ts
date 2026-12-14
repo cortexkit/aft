@@ -19,11 +19,11 @@ describe("formatBridgeErrorMessage", () => {
   });
 
   test("real structured extras still surface", () => {
-    const message = formatBridgeErrorMessage("aft_import", {
+    const message = formatBridgeErrorMessage("edit", {
       id: "7",
       success: false,
-      code: "unsupported_grouped_import",
-      message: "grouped import",
+      code: "hash_mismatch",
+      message: "line hash mismatch",
       conflicting_line: 12,
       status_bar: { errors: 1 },
     });

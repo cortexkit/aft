@@ -57,8 +57,6 @@ import {
 } from "./configure-warnings.js";
 import { createAutoUpdateCheckerHook } from "./hooks/auto-update-checker/index.js";
 import { bridgeLogger, error, log, warn } from "./logger.js";
-import { abortInFlightAutoInstalls } from "./lsp-auto-install.js";
-import { abortInFlightGithubInstalls } from "./lsp-github-install.js";
 import { prepareOpenCodeArguments } from "./normalize-schemas.js";
 import {
   cleanupWarnings,
@@ -106,13 +104,7 @@ type BashPatternMatchPayload = {
   once: boolean;
 };
 
-type BashLongRunningPayload = {
-  session_id: string;
-  task_id: string;
-  command: string;
-  elapsed_ms: number;
-  mode?: "pipes" | "pty" | string;
-};
+type BashLongRunningPayload = import("./bg-notifications.js").BgLongRunningReminder;
 
 type BridgePendingState = {
   hasPendingRequests(): boolean;
@@ -196,11 +188,11 @@ const PLUGIN_VERSION: string = resolvePluginVersion(import.meta.url);
  * dismisses an announcement, patch releases that don't bump ANNOUNCEMENT_VERSION
  * will not re-show it.
  */
-const ANNOUNCEMENT_VERSION = "0.69.0";
+const ANNOUNCEMENT_VERSION = "0.73.3";
 const ANNOUNCEMENT_FEATURES: string[] = [
-  "Nix files get outline, search and inspect support, and can be formatted with nixfmt on edit.",
-  "GitHub command checking for agent shells is now off by default; set github.shim to true to keep it.",
-  "Indexes no longer keep a free-disk reserve: if the disk fills, index writes pause and AFT retries on its own.",
+  "aft_inspect no longer reports stale Pyright errors after an edit.",
+  "Hashline patches can edit existing GitHub comments.",
+  "SystemVerilog edits get syntax checks, and slang-server is supported.",
 ];
 
 /**
@@ -226,7 +218,6 @@ const ANNOUNCEMENT_FOOTER = "Join us on Discord: https://discord.gg/DSa65w8wuf";
  * - File ops: aft_delete, aft_move
  * - Reading: aft_outline
  * - Safety: aft_safety
- * - Imports: aft_import
  * - Navigation: aft_callgraph
  */
 // OpenCode currently calls this function more than once per process when a
@@ -296,12 +287,10 @@ async function initializePluginForDirectory(input: Parameters<Plugin>[0]) {
     client: input.client,
     directory: input.directory,
   };
-  // Binary resolution, the flat configure overrides, ONNX
-  // Runtime, and LSP auto-install all come from the bootstrap shared with the
-  // OpenCode 2 entry, so both hosts configure bridges identically.
+  // Both OpenCode entries share binary resolution, the flat configure
+  // overrides, and ONNX Runtime setup so they configure bridges identically.
   const bridgeEnvironment = await prepareBridgeEnvironment({
     configRoot: registrationRoot,
-    lspDirectory: input.directory,
     config: aftConfig,
     pluginVersion: PLUGIN_VERSION,
     notify: (message) => {
@@ -570,7 +559,6 @@ async function initializePluginForDirectory(input: Parameters<Plugin>[0]) {
       }
     }
     statusUnsubscribes.clear();
-    await Promise.allSettled([abortInFlightAutoInstalls(), abortInFlightGithubInstalls()]);
     try {
       rpcServer.stop();
     } catch {

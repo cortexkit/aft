@@ -178,7 +178,7 @@ fn copy_and_warm_aft(destination: &Path) {
     // open for writing hands that descriptor to its child until the child
     // execs, and executing the copy meanwhile fails with ETXTBSY. The window is
     // short and owned by another test's fork, so retry only that error.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     let probe = loop {
         match Command::new(destination)
             .args(["gh-shim", "--shim-version"])

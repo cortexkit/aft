@@ -174,6 +174,10 @@ pub trait BgTaskRegistryTestExt: Sized {
     fn shell_revision(&self, task_id: &str, fingerprint: &str) -> Result<u64, String>;
 
     fn scan_task_watch_output(&self, task: &Arc<BgTask>) -> bool;
+
+    fn note_shell_output(&self, task: &BgTask);
+
+    fn watchdog_started_for_test(&self) -> bool;
 }
 
 impl BgTaskRegistryTestExt for BgTaskRegistry {
@@ -452,6 +456,14 @@ impl BgTaskRegistryTestExt for BgTaskRegistry {
     fn scan_task_watch_output(&self, task: &Arc<BgTask>) -> bool {
         BgTaskRegistry::scan_task_watch_output(self, task)
     }
+
+    fn note_shell_output(&self, task: &BgTask) {
+        BgTaskRegistry::note_shell_output(self, task)
+    }
+
+    fn watchdog_started_for_test(&self) -> bool {
+        BgTaskRegistry::watchdog_started_for_test(self)
+    }
 }
 
 pub trait SpawnReceiptTestExt: Sized {
@@ -469,6 +481,8 @@ pub trait ReplyBudgetTestExt: Sized {
 
     fn with_runtime_clock(self) -> Self;
 
+    fn with_manual_clock(self, elapsed_ms: &'static std::sync::atomic::AtomicU64) -> Self;
+
     fn from_clocks(received_at: Instant, body: &Value, now: Instant, wall_ms: u64) -> Self;
 }
 
@@ -479,6 +493,10 @@ impl ReplyBudgetTestExt for ReplyBudget {
 
     fn with_runtime_clock(self) -> Self {
         ReplyBudget::with_runtime_clock(self)
+    }
+
+    fn with_manual_clock(self, elapsed_ms: &'static std::sync::atomic::AtomicU64) -> Self {
+        ReplyBudget::with_manual_clock(self, elapsed_ms)
     }
 
     fn from_clocks(received_at: Instant, body: &Value, now: Instant, wall_ms: u64) -> Self {
@@ -712,6 +730,7 @@ pub trait BgTaskTestExt {
     fn state(&self) -> &std::sync::Mutex<super::BgTaskState>;
     fn paths(&self) -> &TaskPaths;
     fn last_reminder_at(&self) -> &std::sync::Mutex<Option<Instant>>;
+    fn shell_output_revision(&self) -> Option<u64>;
 }
 
 impl BgTaskTestExt for BgTask {
@@ -739,6 +758,9 @@ impl BgTaskTestExt for BgTask {
     }
     fn last_reminder_at(&self) -> &std::sync::Mutex<Option<Instant>> {
         &self.last_reminder_at
+    }
+    fn shell_output_revision(&self) -> Option<u64> {
+        BgTask::shell_output_revision(self)
     }
 }
 

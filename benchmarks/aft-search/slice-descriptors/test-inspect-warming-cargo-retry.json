@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "The warming-analyzer inspect test retries only whole-request deadline replies (including those with uncovered files after inventory) or Cargo-pending replies. Completed Rust check fixtures use a longer test-only fingerprint deadline. The TypeScript 4+5 shared-root test re-asks while either SDK is still cold. No search ranking changes."
+}

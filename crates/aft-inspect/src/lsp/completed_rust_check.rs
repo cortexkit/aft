@@ -23,6 +23,9 @@ pub(crate) mod trace;
 
 #[doc(hidden)]
 pub const BUDGET: Duration = Duration::from_secs(2);
+// Test fixtures need a fingerprint even when a loaded runner pauses the test.
+#[cfg(test)]
+const FIXTURE_CAPTURE_BUDGET: Duration = Duration::from_secs(60);
 // The first completed check has no trusted hash ledger yet. Later requests
 // reuse content hashes and parsed facts, then resolve cross-file macro inputs.
 #[cfg(any(test, not(unix)))]
@@ -1118,8 +1121,14 @@ impl SavedCheck {
             schema: RECORD_SCHEMA,
             root: root.to_path_buf(),
             checkout: root.to_path_buf(),
-            fingerprint: fingerprint(root, "test".into(), None, Instant::now() + BUDGET, None)
-                .expect("fingerprint test workspace"),
+            fingerprint: fingerprint(
+                root,
+                "test".into(),
+                None,
+                Instant::now() + FIXTURE_CAPTURE_BUDGET,
+                None,
+            )
+            .expect("fingerprint test workspace"),
             diagnostics: BTreeMap::new(),
             completed_seconds: 0,
             duration_seconds: 0,
@@ -1373,6 +1382,27 @@ pub(crate) struct CompletedRustCheck {
 }
 
 impl CompletedRustCheck {
+    pub(crate) fn saved_generation(&self) -> Option<u64> {
+        self.saved.as_ref().map(|_| self.generation)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn restored_fixture(root: &Path, storage: &Path, runtime: Runtime) -> Self {
+        let cache = Self::new(root, root, storage, runtime.clone()).unwrap();
+        let mut record = SavedCheck::fixture(&cache.root);
+        record.fingerprint = cache
+            .runtime
+            .capture(
+                &cache.root,
+                None,
+                Instant::now() + FIXTURE_CAPTURE_BUDGET,
+                None,
+            )
+            .expect("capture fixture Rust inputs");
+        write_record(&cache.path, &record).expect("persist fixture Rust check");
+        Self::new(root, root, storage, runtime).unwrap()
+    }
+
     #[cfg(all(test, unix))]
     pub(crate) fn set_certify_hook_for_test(&mut self, hook: test_hook::CertifyHook) {
         self.certify_hook = Some(Arc::new(hook));
@@ -1813,7 +1843,7 @@ impl CompletedRustCheck {
 
     #[cfg(all(test, unix))]
     pub(crate) fn complete(&mut self) -> Option<SavedCheck> {
-        self.complete_until(Instant::now() + BUDGET, false)
+        self.complete_until(Instant::now() + FIXTURE_CAPTURE_BUDGET, false)
     }
 
     fn complete_until(
@@ -2209,11 +2239,6 @@ mod tests {
     use super::super::diagnostics::DiagnosticSeverity;
     use super::*;
 
-    // Shared fixtures seed a completed check; scheduler delays should not decide
-    // whether tests reach the behavior they are meant to exercise.
-    #[cfg(unix)]
-    const LIVE_FIXTURE_CAPTURE_BUDGET: Duration = Duration::from_secs(60);
-
     fn write(root: &Path, path: &str, content: &str) {
         let path = root.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -2249,7 +2274,7 @@ mod tests {
             &cache.root,
             "v1".into(),
             None,
-            Instant::now() + BUDGET,
+            Instant::now() + FIXTURE_CAPTURE_BUDGET,
             None,
         )
         .unwrap();
@@ -2282,7 +2307,7 @@ mod tests {
     }
 
     fn valid(cache: &CompletedRustCheck) -> Option<SavedCheck> {
-        cache.validated_with_runtime("v1".into(), Instant::now() + BUDGET)
+        cache.validated_with_runtime("v1".into(), Instant::now() + FIXTURE_CAPTURE_BUDGET)
     }
 
     #[test]
@@ -2306,9 +2331,11 @@ mod tests {
                     write(&cache.root, "member/input.txt", "build input");
                     let inputs = &cache.saved.as_ref().unwrap().fingerprint;
                     let collect = || {
-                        cache
-                            .runtime
-                            .build_inputs(&cache.root, inputs, Instant::now() + BUDGET)
+                        cache.runtime.build_inputs(
+                            &cache.root,
+                            inputs,
+                            Instant::now() + FIXTURE_CAPTURE_BUDGET,
+                        )
                     };
                     assert!(
                         collect().is_none(),
@@ -2515,7 +2542,7 @@ mod tests {
             &root,
             "size-fixture".into(),
             None,
-            Instant::now() + BUDGET,
+            Instant::now() + FIXTURE_CAPTURE_BUDGET,
             None,
         )
         .unwrap();
@@ -2596,7 +2623,7 @@ mod tests {
             &cache.root,
             "v1".into(),
             Some(&seed),
-            Instant::now() + BUDGET,
+            Instant::now() + FIXTURE_CAPTURE_BUDGET,
             None,
         )
         .unwrap();
@@ -2634,11 +2661,15 @@ mod tests {
                 .unwrap()
         };
         reset();
-        assert!(cache.validated(Instant::now() + BUDGET).is_some());
+        assert!(cache
+            .validated(Instant::now() + FIXTURE_CAPTURE_BUDGET)
+            .is_some());
         assert!(fs::metadata(&cache.path).unwrap().modified().unwrap() > before);
         reset();
         write(&cache.root, "member/src/lib.rs", "pub fn changed() {}\n");
-        assert!(cache.validated(Instant::now() + BUDGET).is_none());
+        assert!(cache
+            .validated(Instant::now() + FIXTURE_CAPTURE_BUDGET)
+            .is_none());
         assert_eq!(
             fs::metadata(&cache.path).unwrap().modified().unwrap(),
             before
@@ -2725,23 +2756,23 @@ mod tests {
         cache.runtime.launch_env = Some(cache.runtime.effective_env().unwrap());
         let runtime = cache
             .runtime
-            .hash(&cache.root, Instant::now() + LIVE_FIXTURE_CAPTURE_BUDGET)
+            .hash(&cache.root, Instant::now() + FIXTURE_CAPTURE_BUDGET)
             .unwrap();
         cache.saved_mut().fingerprint = fingerprint(
             &cache.root,
             runtime,
             None,
-            Instant::now() + LIVE_FIXTURE_CAPTURE_BUDGET,
+            Instant::now() + FIXTURE_CAPTURE_BUDGET,
             None,
         )
         .unwrap();
         assert!(cache
-            .validated(Instant::now() + LIVE_FIXTURE_CAPTURE_BUDGET)
+            .validated(Instant::now() + FIXTURE_CAPTURE_BUDGET)
             .is_some());
         crate::executable_cache::write_executable(&binary, b"#!/bin/sh\nprintf 'compiler 2\\n'\n")
             .unwrap();
         assert!(cache
-            .validated(Instant::now() + LIVE_FIXTURE_CAPTURE_BUDGET)
+            .validated(Instant::now() + FIXTURE_CAPTURE_BUDGET)
             .is_none());
     }
     #[test]
@@ -2967,7 +2998,7 @@ mod tests {
             &cache.root,
             "v1".into(),
             None,
-            Instant::now() + BUDGET,
+            Instant::now() + FIXTURE_CAPTURE_BUDGET,
             None,
         )
         .unwrap();
@@ -2981,7 +3012,7 @@ mod tests {
             &cache.root,
             "v1".into(),
             None,
-            Instant::now() + BUDGET,
+            Instant::now() + FIXTURE_CAPTURE_BUDGET,
             None,
         )
     }
@@ -3025,7 +3056,7 @@ mod tests {
             &cache.root,
             "v1".into(),
             Some(restored),
-            Instant::now() + BUDGET,
+            Instant::now() + FIXTURE_CAPTURE_BUDGET,
             None,
         )
         .unwrap();
@@ -3044,7 +3075,7 @@ mod tests {
             &cache.root,
             "v1".into(),
             Some(&warm),
-            Instant::now() + BUDGET,
+            Instant::now() + FIXTURE_CAPTURE_BUDGET,
             None,
         )
         .unwrap();
@@ -3088,7 +3119,7 @@ mod tests {
             &cache.root,
             "v1".into(),
             Some(&before),
-            Instant::now() + BUDGET,
+            Instant::now() + FIXTURE_CAPTURE_BUDGET,
             None,
         )
         .unwrap();
@@ -3125,7 +3156,7 @@ mod tests {
             &cache.root,
             "v1".into(),
             Some(&before),
-            Instant::now() + BUDGET,
+            Instant::now() + FIXTURE_CAPTURE_BUDGET,
             None,
         )
         .unwrap();
@@ -3141,7 +3172,7 @@ mod tests {
             &cache.root,
             "v1".into(),
             None,
-            Instant::now() + BUDGET,
+            Instant::now() + FIXTURE_CAPTURE_BUDGET,
             None,
             &mut unresolved,
         )
@@ -3663,7 +3694,7 @@ mod tests {
             &cache.root,
             "v1".into(),
             Some(&seed),
-            Instant::now() + BUDGET,
+            Instant::now() + FIXTURE_CAPTURE_BUDGET,
             None,
         )
         .unwrap();
@@ -3802,14 +3833,14 @@ mod tests {
         let (temp, mut cache) = configured_live_fixture();
         cache.begin_until(
             begin_after_fixture_inputs(),
-            Instant::now() + LIVE_FIXTURE_CAPTURE_BUDGET,
+            Instant::now() + FIXTURE_CAPTURE_BUDGET,
         );
         assert!(
             cache.pending.is_some(),
             "control: the check has known inputs"
         );
         cache.finished = true;
-        let _ = cache.complete_until(Instant::now() + LIVE_FIXTURE_CAPTURE_BUDGET, false);
+        let _ = cache.complete_until(Instant::now() + FIXTURE_CAPTURE_BUDGET, false);
         assert!(
             cache.path.is_file(),
             "control: a completed unchanged check is actually saved"
@@ -3839,7 +3870,7 @@ mod tests {
         cache.pending = cache.runtime.capture(
             &cache.root,
             None,
-            Instant::now() + LIVE_FIXTURE_CAPTURE_BUDGET,
+            Instant::now() + FIXTURE_CAPTURE_BUDGET,
             None,
         );
         assert!(
@@ -3860,7 +3891,7 @@ mod tests {
     fn pre_spawn_completion_runs_one_pair_of_end_version_probes() {
         let (_temp, mut cache, probes) = pre_spawn_proof_fixture();
         let record = cache
-            .complete_with_proof(Instant::now() + LIVE_FIXTURE_CAPTURE_BUDGET, false, true)
+            .complete_with_proof(Instant::now() + FIXTURE_CAPTURE_BUDGET, false, true)
             .expect("unchanged inputs must certify a check");
         assert!(record
             .fingerprint
@@ -3882,7 +3913,7 @@ mod tests {
             }
             assert!(
                 cache
-                    .complete_with_proof(Instant::now() + LIVE_FIXTURE_CAPTURE_BUDGET, false, true)
+                    .complete_with_proof(Instant::now() + FIXTURE_CAPTURE_BUDGET, false, true)
                     .is_none(),
                 "an altered {change} must not certify a check"
             );
@@ -3895,9 +3926,13 @@ mod tests {
     #[test]
     fn analyzer_settings_change_invalidates_completed_check() {
         let (_temp, mut cache) = live_fixture();
-        assert!(cache.validated(Instant::now() + BUDGET).is_some());
+        assert!(cache
+            .validated(Instant::now() + FIXTURE_CAPTURE_BUDGET)
+            .is_some());
         cache.runtime.options = Some(serde_json::json!({"check":{"features":["changed-feature"]}}));
-        assert!(cache.validated(Instant::now() + BUDGET).is_none());
+        assert!(cache
+            .validated(Instant::now() + FIXTURE_CAPTURE_BUDGET)
+            .is_none());
     }
 
     #[cfg(unix)]
@@ -3948,13 +3983,17 @@ mod tests {
         cache.begin(begin_after_fixture_inputs());
         cache.finished = true;
         let _ = cache.complete();
-        assert!(cache.validated(Instant::now() + BUDGET).is_some());
+        assert!(cache
+            .validated(Instant::now() + FIXTURE_CAPTURE_BUDGET)
+            .is_some());
         crate::executable_cache::write_executable(
             &analyzer,
             b"#!/bin/sh\nprintf 'analyzer 2\\n'\n",
         )
         .unwrap();
-        assert!(cache.validated(Instant::now() + BUDGET).is_none());
+        assert!(cache
+            .validated(Instant::now() + FIXTURE_CAPTURE_BUDGET)
+            .is_none());
     }
 
     #[test]
@@ -3969,7 +4008,7 @@ mod tests {
             &cache.root,
             "v1".into(),
             None,
-            Instant::now() + BUDGET,
+            Instant::now() + FIXTURE_CAPTURE_BUDGET,
             None,
         )
         .unwrap();
@@ -4209,7 +4248,7 @@ mod tests {
             &cache.root,
             "v1".into(),
             None,
-            Instant::now() + BUDGET,
+            Instant::now() + FIXTURE_CAPTURE_BUDGET,
             None,
         )
         .unwrap();

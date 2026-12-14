@@ -942,7 +942,7 @@ pub fn callgraph_unavailable_aggregate(scanned_files: usize) -> serde_json::Valu
 pub(crate) fn callgraph_unavailable_aggregate_for_job(job: &InspectJob) -> serde_json::Value {
     let mut aggregate = callgraph_unavailable_aggregate(job.scope_files.len());
     let disabled = if !job.config.indexes.callgraph {
-        Some("call graph is disabled (indexes.callgraph=false)")
+        Some("The call-graph index is off, so dead-code results are unavailable.")
     } else {
         None
     };

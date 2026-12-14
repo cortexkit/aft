@@ -38,6 +38,7 @@ import { trackBgTask } from "../bg-notifications.js";
 import { remoteRunsOffered, resolveBashConfig, toolEnabled } from "../config.js";
 import { flushLog, sessionLog } from "../logger.js";
 import { normalizeToolArgSchemas } from "../normalize-schemas.js";
+import { v1BashRestrictions } from "../permissions/bash-policy.js";
 import { tagUnreadableCommand } from "../permissions/unreadable.js";
 import { resolveIsSubagent, resolveSubagentStatus } from "../shared/subagent-detect.js";
 import type { PluginContext } from "../types.js";
@@ -51,7 +52,7 @@ import {
 } from "./_shared.js";
 import { metadataUpdater } from "./metadata.js";
 import { withHostPermissionGrants } from "./outside-permissions.js";
-import { runAsk } from "./permissions.js";
+import { permissionRuleDenial, runAsk } from "./permissions.js";
 
 const z = tool.schema;
 const METADATA_PREVIEW_LIMIT = 30 * 1024;
@@ -245,6 +246,15 @@ async function withPermissionLoop(
         const permission = ask.kind === "external_directory" ? "external_directory" : "bash";
         const escalation = ask.kind === "escalation";
         const unreadable = ask.kind === "bash" && ask.unreadable;
+        const runon = params.runon !== undefined;
+        if (
+          unreadable &&
+          !runon &&
+          runtime.hostVersion !== 2 &&
+          (await v1BashRestrictions(ctx.client, runtime))
+        ) {
+          throw new Error(permissionRuleDenial(permission));
+        }
         // OpenCode 2.4.4 treats metadata.reason as a sign its shell scanner
         // could not analyze the command. AFT's shell scanner still checks
         // deny rules when the working directory is unknown.
@@ -268,7 +278,7 @@ async function withPermissionLoop(
                   : {}),
               },
         };
-        await runAsk(runtime.ask(unreadable ? tagUnreadableCommand(request) : request));
+        await runAsk(runtime.ask(unreadable ? tagUnreadableCommand(request, runon) : request));
       }
     },
   });
@@ -369,7 +379,7 @@ export function createBashTool(
           .boolean()
           .optional()
           .describe(
-            `When true, spawn the command in a real PTY for interactive programs (python/node/bash REPLs, vim). Implies background: true automatically.${initialBashCfg.subagent_background ? "" : " Unavailable in subagent sessions because bash.subagent_background is false."}${ptyDriveParamSentence(statusRegistered, writeRegistered)}`,
+            `When true, spawn the command in a real PTY for interactive programs (python/node/bash REPLs, vim). Implies background: true automatically.${initialBashCfg.subagent_background ? "" : " Unavailable to delegated sessions here; run the command without a PTY."}${ptyDriveParamSentence(statusRegistered, writeRegistered)}`,
           ),
         ptyRows: optionalInt(1, 60).describe(
           "PTY terminal height in rows — ignored when pty is false. Defaults to 24 when pty: true. Minimum 1, maximum 60.",
@@ -514,7 +524,7 @@ export function createBashTool(
         // subagent can drive a PTY through bash_status and bash_write like a
         // primary session. Same rule and wording as the Pi plugin.
         throw new Error(
-          "pty:true is unavailable in this subagent session because bash.subagent_background is false; run the command without pty.",
+          "Interactive terminals are unavailable to this delegated session. Run the command without `pty`.",
         );
       }
       const blockToCompletion = subagentForcedForeground || backgroundDisabled || requestedWait;
@@ -542,7 +552,7 @@ export function createBashTool(
       const returnPaths = args.return_paths;
       if (runon !== undefined && !remoteRunsOffered(ctx.config)) {
         throw new Error(
-          "runon refused: remote_exec.enabled is off or remote execution is unavailable in this session",
+          "Remote execution is unavailable for this session. Run locally if appropriate, or ask the person to provide remote build access.",
         );
       }
       const foregroundWaitMs = resolveForegroundWaitMs(bashCfg.foreground_wait_window_ms);
@@ -864,10 +874,13 @@ async function formatBashStatusText(
   role: WatchCallerRole,
 ): Promise<string> {
   const status = data.status as string;
+  const personStopped = data.status_reason === "stopped_by_person";
+  const stopped = status === "killed" && personStopped ? " (stopped by the person)" : "";
   const exit = typeof data.exit_code === "number" ? ` (exit ${data.exit_code})` : "";
   const dur =
     typeof data.duration_ms === "number" ? ` ${Math.round(data.duration_ms / 1000)}s` : "";
-  let text = formatUnknownPtyExit(taskId, data) ?? `Task ${taskId}: ${status}${exit}${dur}`;
+  let text =
+    formatUnknownPtyExit(taskId, data) ?? `Task ${taskId}: ${status}${stopped}${exit}${dur}`;
   if (typeof data.live_descendants_summary === "string") {
     text += ` · ${data.live_descendants_summary}`;
   }
@@ -880,9 +893,10 @@ async function formatBashStatusText(
   if (typeof data.remote_phase_note === "string") {
     text += ` · ${data.remote_phase_note}`;
   }
+  if (status === "fate_unknown" && personStopped) text += "\n[stopped by the person]";
   if (data.output_incomplete === true || (status === "failed" && data.status_reason)) {
     const reason =
-      typeof data.status_reason === "string" && data.status_reason
+      !personStopped && typeof data.status_reason === "string" && data.status_reason
         ? data.status_reason
         : "PTY output may be incomplete";
     text += `\n[${reason}]`;

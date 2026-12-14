@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "The desktop can stop a task from Shells and the task records who stopped it. Search retrieval, scoring, and result ordering are untouched."
+}

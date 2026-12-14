@@ -26,9 +26,9 @@ pub struct RefreshCounts {
 
 #[derive(Default)]
 pub(super) struct RefreshWork<'a> {
-    guard: Option<&'a RefreshMemory>,
-    stats: UpdateStats,
-    stored: StoredRecords,
+    pub(super) guard: Option<&'a RefreshMemory>,
+    pub(super) stats: UpdateStats,
+    pub(super) stored: StoredRecords,
 }
 
 impl fmt::Display for RefreshWork<'_> {
@@ -96,7 +96,7 @@ impl Checkout {
 
     fn refresh_inner(
         &self,
-        building: Option<&mut DiskWrite<'_>>,
+        mut building: Option<&mut DiskWrite<'_>>,
         guard: &RefreshMemory,
         open_records: impl FnOnce() -> StoredRecords,
     ) -> Result<Option<UpdateStats>, DataError> {
@@ -146,6 +146,19 @@ impl Checkout {
         // makes one covers every change recorded before its scan.
         if changes.is_empty() || !published.graph_built || !self.planes.callgraph {
             return Ok(None);
+        }
+        match self.try_kept_graph(&published, guard, building.as_deref_mut())? {
+            kept_graph::Restore::Skipped => {}
+            kept_graph::Restore::Applied(stats) => {
+                self.refresh_counts.refreshes.fetch_add(1, Relaxed);
+                return Ok(Some(stats));
+            }
+            kept_graph::Restore::Fallback(fallback, work, reservation) => {
+                drop(changes);
+                drop(state);
+                drop(published);
+                return self.cold_after_refresh(fallback, &work, reservation, building);
+            }
         }
         // Opening the family's reader needs I/O. Do it before locking the
         // engine; if the store cannot be opened, the source bytes still work.
@@ -219,43 +232,7 @@ impl Checkout {
                 if !by_build && reservation.is_none() {
                     return Ok(None);
                 }
-                match fallback {
-                    EngineUpdate::Cold(limit) => {
-                        self.refresh_counts.precheck_fallbacks.fetch_add(1, Relaxed);
-                        crate::slog_info!(
-                            "data layer cold refresh: root={} guard_fallback=false {work}; {limit}",
-                            self.root.display()
-                        );
-                    }
-                    EngineUpdate::Memory(limit) => {
-                        self.refresh_counts.guard_fallbacks.fetch_add(1, Relaxed);
-                        crate::slog_info!(
-                            "call-graph refresh exceeded its memory ceiling: growth={} ceiling={} sites={} files={}; rebuilding cold; root={} guard_fallback=true {work}",
-                            limit.growth, limit.ceiling, limit.sites, limit.files, self.root.display()
-                        );
-                    }
-                    EngineUpdate::Applied(..) => {
-                        unreachable!("only cold fallbacks reach this branch")
-                    }
-                }
-                let started = Instant::now();
-                let rebuilt = if let Some(reservation) = reservation {
-                    self.build_reserved_as(false, reservation, BuildCause::RefreshFallback)?
-                } else {
-                    // The outer build is reusing another checkout's publication
-                    // and already holds the reservation.
-                    self.build_inner(
-                        false,
-                        BuildCause::RefreshFallback,
-                        building.expect("the refresh is inside its own build"),
-                    )?
-                };
-                return Ok(Some(UpdateStats {
-                    cold_build: true,
-                    cold_reused_records: rebuilt.stored_records,
-                    total_ms: elapsed_ms(started),
-                    ..UpdateStats::default()
-                }));
+                return self.cold_after_refresh(fallback, &work, reservation, building);
             }
             Ok(Err(error)) => {
                 self.clear_engine_slot(&mut slot);
@@ -356,6 +333,50 @@ impl Checkout {
             );
         }
         Ok(stats)
+    }
+
+    fn cold_after_refresh(
+        &self,
+        fallback: EngineUpdate,
+        work: &RefreshWork<'_>,
+        reservation: Option<BuildReservation>,
+        building: Option<&mut DiskWrite<'_>>,
+    ) -> Result<Option<UpdateStats>, DataError> {
+        match fallback {
+            EngineUpdate::Cold(limit) => {
+                self.refresh_counts.precheck_fallbacks.fetch_add(1, Relaxed);
+                crate::slog_info!(
+                    "data layer cold refresh: root={} guard_fallback=false {work}; {limit}",
+                    self.root.display()
+                );
+            }
+            EngineUpdate::Memory(limit) => {
+                self.refresh_counts.guard_fallbacks.fetch_add(1, Relaxed);
+                crate::slog_info!(
+                    "call-graph refresh exceeded its memory ceiling: growth={} ceiling={} sites={} files={}; rebuilding cold; root={} guard_fallback=true {work}",
+                    limit.growth, limit.ceiling, limit.sites, limit.files, self.root.display()
+                );
+            }
+            EngineUpdate::Applied(..) => unreachable!("only cold fallbacks reach this branch"),
+        }
+        let started = Instant::now();
+        let rebuilt = if let Some(reservation) = reservation {
+            self.build_reserved_as(false, reservation, BuildCause::RefreshFallback)?
+        } else {
+            // The outer build is reusing another checkout's publication
+            // and already holds the reservation.
+            self.build_inner(
+                false,
+                BuildCause::RefreshFallback,
+                building.expect("the refresh is inside its own build"),
+            )?
+        };
+        Ok(Some(UpdateStats {
+            cold_build: true,
+            cold_reused_records: rebuilt.stored_records,
+            total_ms: elapsed_ms(started),
+            ..UpdateStats::default()
+        }))
     }
 
     /// Applies `changes` to the engine in `slot` (started from `published`
@@ -488,21 +509,22 @@ impl Checkout {
                         guard.file()?;
                         let _label = carry.enter();
                         let (Some(resolution), Some((key, parse))) =
-                            (resolved.get(file), parses.get(file))
+                            (resolved.read(file), parses.read(file))
                         else {
                             return Ok(None);
                         };
-                        let slice = FileSlice::build_checked(file, key, parse, resolution, guard)?;
-                        let Some(resolution) = resolved.encoded(file, key) else {
+                        let slice =
+                            FileSlice::build_checked(file, &key, &parse, &resolution, guard)?;
+                        let Some(resolution) = resolved.encoded(file, &key) else {
                             return Ok(None);
                         };
                         let refreshed = RefreshedFile {
                             resolution,
                             parse: (graph.record_key_of(file) != Some(key.as_str()))
-                                .then(|| Arc::clone(parse)),
+                                .then_some(parse),
                         };
                         Ok(Some((
-                            PreparedSlice::of(&slice, key, &cached_as),
+                            PreparedSlice::of(&slice, &key, &cached_as),
                             refreshed,
                         )))
                     })

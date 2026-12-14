@@ -1,6 +1,106 @@
 use super::*;
 use crate::bash_background::buffer::{running_disk_limit_bytes, OUTPUT_LIMIT_REASON};
 
+/// How an owner-directed stop is labelled to the agent: a run or scope end,
+/// a cancellation that leaves the scope usable, or the person revoking a
+/// folder the command's sandbox allowed.
+pub fn scope_end_label(reason: Option<&str>) -> Option<&'static str> {
+    match reason {
+        Some(SCOPE_REVOKED_REASON | "scope revoked") => Some("scope revoked"),
+        Some(RUN_ENDED_REASON) => Some("run ended"),
+        Some(OWNER_PAUSED_REASON) => Some("cancelled by owner"),
+        Some(folder_grants::FOLDER_ACCESS_REVOKED_REASON) => {
+            Some(folder_grants::FOLDER_ACCESS_REVOKED_LABEL)
+        }
+        _ => None,
+    }
+}
+
+pub const STOPPED_BY_PERSON_REASON: &str = "stopped_by_person";
+
+/// The desktop's Stop ends a command, not the scope that opened it.
+pub fn person_stop_label(reason: Option<&str>) -> Option<&'static str> {
+    (reason == Some(STOPPED_BY_PERSON_REASON)).then_some("stopped by the person")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellStop {
+    Stopped,
+    AlreadyFinished,
+    Pending,
+    Unconfirmed,
+}
+
+pub(super) fn kill_outcome_reason(reason: Option<&str>, detail: String) -> Option<String> {
+    Some(if person_stop_label(reason).is_some() {
+        STOPPED_BY_PERSON_REASON.into()
+    } else {
+        detail
+    })
+}
+
+fn unconfirmed_local_kill_reason(
+    metadata: &mut PersistedTask,
+    reason: Option<&str>,
+    detail: String,
+) -> Option<String> {
+    if person_stop_label(reason).is_none() {
+        return Some(detail);
+    }
+    // Keep the stop attribution separate from why termination was not confirmed.
+    match metadata.execution_note.as_mut() {
+        Some(note) => {
+            if !note.is_empty() {
+                note.push('\n');
+            }
+            note.push_str(&detail);
+        }
+        None => metadata.execution_note = Some(detail),
+    }
+    Some(STOPPED_BY_PERSON_REASON.into())
+}
+
+pub(super) fn mark_piped_kill_unconfirmed(
+    metadata: &mut PersistedTask,
+    reason: Option<&str>,
+    detail: String,
+) {
+    let reason = unconfirmed_local_kill_reason(metadata, reason, detail);
+    // An unconfirmed stop must not schedule the same kill on each poll.
+    metadata.mark_terminal(BgTaskStatus::FateUnknown, None, reason);
+}
+
+pub(super) fn saved_person_stop_reason(metadata: &PersistedTask) -> Option<String> {
+    person_stop_label(metadata.status_reason.as_deref()).map(|_| STOPPED_BY_PERSON_REASON.into())
+}
+
+/// Keep the reason for a confirmed stop even when writing its marker fails.
+pub(super) fn kill_marker_failure_reason(reason: Option<&str>, error: &str) -> String {
+    let failure = format!("the exit marker could not be written: {error}");
+    match reason {
+        Some(reason) => format!("{reason}; {failure}"),
+        None => failure,
+    }
+}
+
+pub(super) fn terminal_exit_code_for_status(status: &BgTaskStatus) -> Option<i64> {
+    match status {
+        BgTaskStatus::TimedOut => Some(124),
+        BgTaskStatus::Killed => Some(137),
+        _ => None,
+    }
+}
+
+pub(super) fn forced_terminal_exit_code(status: &BgTaskStatus, resource_kill: bool) -> Option<i64> {
+    // A failed resource-limit stop is still a known forced termination. Ordinary
+    // failures without an observed code must continue to report an unknown code.
+    if resource_kill {
+        Some(137)
+    } else {
+        terminal_exit_code_for_status(status)
+    }
+}
+
 /// What a kill does after it releases the task's state lock. See
 /// [`BgTaskRegistry::kill_with_status_reason`].
 pub(super) enum KillSignalPlan {
@@ -60,6 +160,33 @@ impl KillStateSave {
 }
 
 impl BgTaskRegistry {
+    pub(in crate::bash_background) fn stop_by_person(&self, task_id: &str) -> Option<ShellStop> {
+        let task = self.task(task_id)?;
+        if task.is_terminal() {
+            return Some(ShellStop::AlreadyFinished);
+        }
+        let kill = self.kill_with_reply_intent(
+            task_id,
+            &task.session_id,
+            BgTaskStatus::Killed,
+            Some(STOPPED_BY_PERSON_REASON.into()),
+            true,
+        );
+        let status = match kill {
+            Ok(snapshot) => snapshot.info.status,
+            Err(error) if error.is_missing_task() => return None,
+            // A remote cancel can outlast the reply wait, and a local kill can
+            // publish its outcome even if a separate cleanup step fails.
+            Err(_) => task.lock_state().ok()?.metadata.status.clone(),
+        };
+        Some(match status {
+            BgTaskStatus::Killed => ShellStop::Stopped,
+            BgTaskStatus::FateUnknown => ShellStop::Unconfirmed,
+            status if status.is_terminal() => ShellStop::AlreadyFinished,
+            _ => ShellStop::Pending,
+        })
+    }
+
     pub(crate) fn kill_for_scope_revocation(
         &self,
         task_id: &str,
@@ -257,7 +384,12 @@ impl BgTaskRegistry {
         if let Some(unconfirmed) = unconfirmed.clone() {
             if !state.metadata.status.is_terminal() {
                 state.pending_terminal_override = Some(BgTaskStatus::FateUnknown);
-                state.metadata.status_reason = Some(unconfirmed);
+                let reason = state.metadata.status_reason.take();
+                state.metadata.status_reason = unconfirmed_local_kill_reason(
+                    &mut state.metadata,
+                    reason.as_deref(),
+                    unconfirmed,
+                );
             }
         }
 
@@ -279,7 +411,14 @@ impl BgTaskRegistry {
                 .take()
                 .unwrap_or(default_status);
             let (target_status, reason) = match unconfirmed {
-                Some(unconfirmed) => (BgTaskStatus::FateUnknown, Some(unconfirmed)),
+                Some(unconfirmed) => (
+                    BgTaskStatus::FateUnknown,
+                    unconfirmed_local_kill_reason(
+                        &mut state.metadata,
+                        reason.as_deref(),
+                        unconfirmed,
+                    ),
+                ),
                 None => (target_status, reason),
             };
             if !task.paths.exit.exists() {

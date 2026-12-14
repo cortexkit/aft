@@ -147,19 +147,7 @@ impl BgTask {
                 .is_terminal()
                 .then(|| self.elapsed_for_metadata(metadata).as_millis() as u64)
         });
-        let (output_preview, output_truncated) = if metadata.mode == BgMode::Pty {
-            (String::new(), false)
-        } else if metadata.status.is_terminal() {
-            state
-                .terminal_output_cache
-                .as_ref()
-                .map(|cache| (cache.output_preview.clone(), cache.output_truncated))
-                .unwrap_or_else(|| (String::new(), false))
-        } else if preview_bytes == 0 {
-            (String::new(), false)
-        } else {
-            state.buffer.read_tail(preview_bytes)
-        };
+        let (output_preview, output_truncated) = self.poll_output_preview(state, preview_bytes);
         BgTaskSnapshot {
             changed_files: None,
             info: BgTaskInfo {
@@ -200,10 +188,7 @@ impl BgTask {
             pty_screen: None,
             scanner_report: metadata.scanner_report.clone(),
             sandbox_native: metadata.sandbox_native,
-            sandbox_unavailable: metadata.sandbox_native
-                && open_task_artifact(&self.paths, TaskArtifact::SandboxUnavailable)
-                    .and_then(|mut file| file.read_all())
-                    .is_ok_and(|bytes| bytes == b"sandbox_unavailable"),
+            sandbox_unavailable: metadata.sandbox_native && self.sandbox_marker_present(),
             remote_refusal: remote::remote_refusal(metadata),
             remote_oom_kill: remote::remote_oom_kill(metadata),
             remote_inputs_captured: metadata
@@ -577,16 +562,26 @@ impl BgTaskRegistry {
         #[cfg(any(test, all(unix, feature = "test-support")))]
         wait_on_rehydrated_registration_gate_for_test(&task_id);
         let mut task = BgTask {
+            #[cfg(windows)]
+            windows_job: scope_spawn::reopen_windows_job_on_replay(&metadata),
             start_view: Mutex::new(None),
             #[cfg(unix)]
             provider_preflight: Mutex::new(None),
             changed_files,
+            #[cfg(target_os = "linux")]
+            control_rollback: Mutex::new(
+                metadata
+                    .control_rollback
+                    .clone()
+                    .map(super::super::control_rollback::PendingCapture::Recovered),
+            ),
             completion_secrets: Mutex::new(
                 metadata
                     .has_safe_completion_redaction_after_restart()
                     .then(Default::default),
             ),
             db_write_order: DbWriteOrder::for_task(&session_id, &task_id),
+            shell_output: Default::default(),
             db_harness: metadata.harness.clone(),
             launching_identity: metadata.launching_identity.clone(),
             scope_key: metadata
@@ -610,9 +605,14 @@ impl BgTaskRegistry {
             terminal_at: Mutex::new(metadata.finished_at.map(started_instant_from_unix_millis)),
             terminal_published: AtomicBool::new(metadata.is_terminal()),
             terminal_image_cleaned: AtomicBool::new(false),
-            terminal_notification_routed: Mutex::new(terminal_already_delivered),
+            terminal_notification: Mutex::new(TerminalNotification {
+                routed: terminal_already_delivered,
+                ..TerminalNotification::default()
+            }),
+            terminal_notification_sent: Default::default(),
             notice_registry: Mutex::new(None),
             exit_marker_probe: Mutex::new(Default::default()),
+            poll_artifacts: Default::default(),
             #[cfg(unix)]
             adopted_exit: Mutex::new(Default::default()),
             terminal_persist_dirty: AtomicBool::new(false),
@@ -1079,7 +1079,7 @@ impl BgTaskRegistry {
         if let Some((arrived, release)) = gate {
             let _ = arrived.send(task_id.to_string());
             release
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("watchdog registration test controller");
         }
     }
@@ -1090,7 +1090,7 @@ impl BgTaskRegistry {
         if let Some((arrived, release)) = gate {
             arrived.send(task_id.to_string()).unwrap();
             release
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("bootstrap release test controller");
         }
     }

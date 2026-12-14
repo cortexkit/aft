@@ -67,7 +67,6 @@ fn sample(label: &str, roots: &[Arc<AppContext>], start: Instant) {
 #[test]
 #[ignore = "multi-root engine heap and idle-I/O measurement; run in isolation"]
 fn synthetic_bound_roots() {
-    let _env = crate::test_env::without_storage_override();
     let dir = tempfile::tempdir().unwrap();
     let storage = dir.path().join("storage");
     let app = crate::test_app();

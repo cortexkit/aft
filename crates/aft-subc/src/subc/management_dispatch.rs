@@ -186,79 +186,19 @@ pub(super) async fn handle_management_request(
             management::index_disk_pauses(crate::data_layer::checkout::disk_retry::paused_families)
         }
         crate::commands::health_digest::HEALTH_DIGEST_OPERATION => {
-            let params = decoded
-                .as_ref()
-                .and_then(|value| value.get("params"))
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            let Some(params) = params.as_object() else {
-                return send_management_response(
-                    tx,
-                    frame,
-                    operation,
-                    Response::error(
-                        "management-health-digest",
-                        "invalid_request",
-                        "health.digest params must be an object",
-                    ),
-                    metrics,
-                )
-                .await;
-            };
-            let root = params
-                .get("project_root")
-                .or_else(|| params.get("root"))
-                .and_then(Value::as_str);
-            let Some(root) = root else {
-                return send_management_response(
-                    tx,
-                    frame,
-                    operation,
-                    Response::error(
-                        "management-health-digest",
-                        "invalid_request",
-                        "health.digest requires params.project_root",
-                    ),
-                    metrics,
-                )
-                .await;
-            };
-
-            let mut request = params.clone();
-            request.insert("id".to_string(), json!("management-health-digest"));
-            request.insert(
-                "command".to_string(),
-                json!(crate::commands::health_digest::HEALTH_DIGEST_OPERATION),
+            management::health_digest(executor, decoded.as_ref())
+        }
+        crate::agent_data::copy_session::OPERATION => {
+            management::copy_session::spawn(
+                tx,
+                frame,
+                metrics,
+                principal.cloned(),
+                decoded,
+                shared_app,
+                storage_dir,
             );
-            let request = match serde_json::from_value::<RawRequest>(Value::Object(request)) {
-                Ok(request) => request,
-                // A malformed parameter (a non-string `session_id`, say) is
-                // this request's error, never a reason to end the frame loop.
-                Err(error) => {
-                    return send_management_response(
-                        tx,
-                        frame,
-                        operation,
-                        Response::error(
-                            "management-health-digest",
-                            "invalid_request",
-                            format!(
-                                "health.digest params do not decode: {}",
-                                brief_decode_error(&error)
-                            ),
-                        ),
-                        metrics,
-                    )
-                    .await;
-                }
-            };
-            match ProjectRootId::from_path(Path::new(root))
-                .ok()
-                .and_then(|root_id| executor.actor_context(&root_id))
-            {
-                Some(ctx) => crate::commands::health_digest::handle_health_digest(&request, &ctx),
-                None => crate::commands::health_digest::root_not_bound_response(&request, root),
-            }
+            return Ok(());
         }
         operation if page_collect::is_page_operation(operation) => {
             let params = decoded
@@ -313,7 +253,8 @@ fn census_route_rows(
         .iter()
         .map(|(root_id, meta)| CensusRouteRow {
             root_id: root_id.clone(),
-            bound_routes: root_channels.get(root_id).map_or(0, HashSet::len),
+            bound_routes: root_channels.get(root_id).map_or(0, HashSet::len)
+                + meta.project_holds.len(),
             last_touched: meta.last_touched,
         })
         .collect()
@@ -445,7 +386,7 @@ pub(super) fn spawn_gh_relay(
     metrics: &Arc<DispatchPathMetrics>,
     first_party: bool,
     route_scopes: crate::gh_shim_relay::RouteScopes,
-    requests: &gh_relay_wait::Requests,
+    requests: &management_wait::Requests,
     draining: bool,
 ) {
     let mut wait = requests.register(frame, draining);
@@ -477,7 +418,8 @@ pub(super) fn spawn_gh_relay(
             },
             &relay_log,
         );
-        let response = gh_relay_wait::terminal(&frame, &operation, &mut wait, relay_call).await;
+        let response =
+            management_wait::gh_relay_terminal(&frame, &operation, &mut wait, relay_call).await;
         let Ok(response) = response else {
             return;
         };
@@ -848,6 +790,7 @@ pub(super) async fn submit_provider_read(
     phase_trace.mark_executor_submitted();
     let (trace_tx, trace_rx) = oneshot::channel();
     let grant_executor = Arc::clone(executor);
+    let text_overrides = metrics.text_overrides.clone();
     let mut rx = submit_active_tool_call(
         executor,
         active,
@@ -862,22 +805,14 @@ pub(super) async fn submit_provider_read(
         request,
         Box::new(move |ctx| {
             phase_trace.mark_job_admitted();
-            let result = if job_operation == "role.describe" {
-                Ok(tool_provider::describe())
-            } else if job_operation == "tool.views" {
-                tool_views::answer(body)
-            } else if job_operation.starts_with("grants.") && ctx.database_runtime_initializing() {
-                Err(subc_protocol::ErrorBody::new(
-                    "grants_unavailable",
-                    "scope persistence unavailable",
-                ))
-            } else if job_operation.starts_with("grants.") {
-                access_grants::operation(body, &job_operation, &identity, ctx, |scope, path| {
-                    permissions::stop_folder_tasks(&grant_executor, scope, path);
-                })
-            } else {
-                remote_policy::catalog(body, &identity, ctx)
-            };
+            let result = metadata_route::provider_read(
+                &job_operation,
+                body,
+                &identity,
+                ctx,
+                &grant_executor,
+                &text_overrides,
+            );
             if job_operation == "tool.catalog" {
                 if let Err(error) = &result {
                     // Name the refused field and AFT's own message so a refused plan

@@ -33,6 +33,7 @@ fi
 
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
+python3 scripts/check-aft-tools-test-env.py
 
 # A test that exercises the plugin-less storage fallback must never inherit the
 # operator's real data root. Keep the whole gate hermetic, including test binaries

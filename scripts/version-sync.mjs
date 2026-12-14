@@ -266,6 +266,7 @@ const indexPath = join(root, "crates", "aft-index", "Cargo.toml");
 const inspectPath = join(root, "crates", "aft-inspect", "Cargo.toml");
 const githubPath = join(root, "crates", "aft-github", "Cargo.toml");
 const shellPath = join(root, "crates", "aft-shell", "Cargo.toml");
+const lspInstallPath = join(root, "crates", "aft-lsp-install", "Cargo.toml");
 const enginePath = join(root, "crates", "aft-engine", "Cargo.toml");
 const toolsPath = join(root, "crates", "aft-tools", "Cargo.toml");
 const subcPath = join(root, "crates", "aft-subc", "Cargo.toml");
@@ -277,6 +278,7 @@ results.push(updateCargoToml(indexPath, version, dryRun));
 results.push(updateCargoToml(inspectPath, version, dryRun));
 results.push(updateCargoToml(githubPath, version, dryRun));
 results.push(updateCargoToml(shellPath, version, dryRun));
+results.push(updateCargoToml(lspInstallPath, version, dryRun));
 results.push(updateCargoToml(enginePath, version, dryRun));
 results.push(updateCargoToml(toolsPath, version, dryRun));
 results.push(updateCargoToml(subcPath, version, dryRun));
@@ -311,6 +313,7 @@ for (const dep of [
 ]) {
   results.push(updateCargoPathDep(shellPath, dep, version, dryRun));
 }
+results.push(updateCargoPathDep(lspInstallPath, "aft-base", version, dryRun));
 for (const dep of [
   "aft-base",
   "aft-db",
@@ -318,6 +321,7 @@ for (const dep of [
   "aft-github",
   "aft-index",
   "aft-inspect",
+  "aft-lsp-install",
   "aft-parse",
   "aft-shell",
   "aft-store",

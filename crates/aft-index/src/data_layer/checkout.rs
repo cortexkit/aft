@@ -32,7 +32,7 @@ use aft_store::text::{
 };
 
 use super::callgraph::{CheckoutInputs, EncodedResolution, FileResolution};
-use super::content::language_for;
+use super::content::language_for_extraction;
 #[cfg(test)]
 use super::content::EXTRACTOR_VERSION;
 use super::graph_store::{Held, SectionsWriter, StoredSlices};
@@ -52,6 +52,7 @@ mod build_report;
 #[doc(hidden)]
 pub mod composed_checks;
 mod conversion;
+mod dead_code_files;
 pub mod disk_retry;
 pub(in crate::data_layer) use disk_retry::DiskWrite;
 pub(crate) use disk_retry::WriteClass;
@@ -63,8 +64,10 @@ pub mod exactness;
 pub mod exactness_port;
 mod fold;
 mod grammar;
+mod kept_graph;
 mod memory_profile;
 mod recording;
+use recording::{changed_members, same_member, with_changes};
 mod refresh;
 #[cfg(any(test, feature = "test-support"))]
 mod refresh_test_access;
@@ -83,7 +86,7 @@ mod grammar_parity_tests;
 pub(super) mod publication_tests;
 // CPU time comes from `getrusage`, which Windows lacks.
 #[cfg(all(test, unix))]
-mod refresh_cost_measure;
+pub(super) mod refresh_cost_measure;
 #[cfg(test)]
 mod resume_tests;
 #[cfg(test)]
@@ -1004,7 +1007,7 @@ impl Checkout {
             readiness: (Mutex::new(0), std::sync::Condvar::new()),
             todo_counts: Mutex::new(TodoCountMemo::default()),
         };
-        handle.adopt_newest()?;
+        handle.adopt_at_bind()?;
         Ok(handle)
     }
 
@@ -1765,6 +1768,7 @@ impl Checkout {
         #[cfg(any(test, feature = "test-support"))]
         crate::disk_full::inject_for_test(self.family.dir(), "publish")
             .map_err(DataError::store)?;
+        let earlier = self.previous_for_keep(started_from.as_ref());
         attempt.publish(
             &mut session,
             &Publication {
@@ -1806,6 +1810,9 @@ impl Checkout {
             .map(|entry| entry.len)
             .sum();
         self.serve_new(snapshot, covered)?;
+        if let Some(earlier) = earlier {
+            self.keep_after_publication(earlier, written);
+        }
         #[cfg(feature = "callgraph-shape-census")]
         _census
             .write_if_requested(
@@ -3807,12 +3814,12 @@ impl CheckoutView {
             })
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "test-support", feature = "test-hooks"))]
     /// The dead-code snapshot `aft_inspect` analyses: the call graph's
     /// files, exports and entry points, carrying this view's call graph for
     /// the rollup to read one file at a time. The parts it holds are built
     /// once per call graph: every view of the same publication and refresh
-    /// shares them.
+    /// shares them. `test-hooks` builds include it for the dead-code stream fixture.
     ///
     /// # Errors
     ///
@@ -4068,81 +4075,6 @@ impl ViewGraphFiles<'_> {
     }
 }
 
-impl super::dead_code_graph::CallGraphFiles for ViewGraphFiles<'_> {
-    fn is_regular_file(&self, path: &str) -> bool {
-        self.state
-            .get(path.as_bytes())
-            .is_some_and(|record| record.kind != PathKind::Symlink)
-    }
-
-    fn has_file(&self, path: &str) -> bool {
-        match self.refreshed {
-            Some(refreshed) if refreshed.removed.contains(path) => false,
-            Some(refreshed) if refreshed.replaced.contains_key(path) => true,
-            _ => self.published.has_parsed_file(path),
-        }
-    }
-
-    fn paths(&self) -> Vec<String> {
-        let mut paths = self
-            .published
-            .parsed_files()
-            .map(|(path, _)| path.clone())
-            .collect::<BTreeSet<_>>();
-        if let Some(refreshed) = self.refreshed {
-            for path in &refreshed.removed {
-                paths.remove(path);
-            }
-            paths.extend(refreshed.replaced.keys().cloned());
-        }
-        paths.into_iter().collect()
-    }
-
-    fn parse(&self, path: &str) -> Result<Arc<ParseBlob>, String> {
-        // A refreshed file without its own parse uses the publication's.
-        if let Some(parse) = self
-            .refreshed
-            .and_then(|refreshed| refreshed.replaced.get(path))
-            .and_then(|file| file.parse.as_ref())
-        {
-            return Ok(Arc::clone(parse));
-        }
-        self.published
-            .parse_of(path)
-            .map(|(_, parse)| parse)
-            .ok_or_else(|| format!("no stored parse for {path}"))
-    }
-
-    fn resolution(&self, path: &str) -> Result<Arc<FileResolution>, String> {
-        if let Some(file) = self
-            .refreshed
-            .and_then(|refreshed| refreshed.replaced.get(path))
-        {
-            return Ok(Arc::new(file.resolution.decode(path)));
-        }
-        self.published
-            .resolution_of(path)
-            .map(Arc::new)
-            .ok_or_else(|| format!("no stored resolution for {path}"))
-    }
-
-    fn dead_code_facts(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
-        if let Some(encoded) = self
-            .refreshed
-            .and_then(|refreshed| refreshed.records.get(path))
-        {
-            let record = encoded
-                .decode()
-                .map_err(|error| format!("{path}: changed content record: {error:?}"))?;
-            return Ok(match &record.data {
-                RecordBody::Parsed { body, .. } => body.dead_code.clone(),
-                RecordBody::Config { .. } | RecordBody::Markers => None,
-            });
-        }
-        self.published.dead_code_facts_of(path)
-    }
-}
-
 /// The resolver's inputs for the checkout's current `state`: `previous`'s
 /// parses and configuration, with each path in `changed` taken from what its
 /// change extracted.
@@ -4188,47 +4120,6 @@ fn next_inputs(
     })
 }
 
-/// `base` with every change's record in place of the base's.
-fn with_changes(base: &CheckoutState, changes: &BTreeMap<Vec<u8>, Change>) -> CheckoutState {
-    let mut records = base
-        .paths()
-        .iter()
-        .filter(|record| !changes.contains_key(&record.path))
-        .cloned()
-        .collect::<Vec<_>>();
-    records.extend(changes.values().filter_map(|change| change.record.clone()));
-    CheckoutState::new(base.git.clone(), base.conversion, records)
-        .expect("base paths without the changed ones, plus the changed ones")
-        .with_root_of(base)
-}
-
-/// Paths whose member differs between two states of one checkout: added,
-/// removed, or changed in content, kind, mode or link target.
-fn changed_members(before: &CheckoutState, after: &CheckoutState) -> Vec<Vec<u8>> {
-    let same = same_member;
-    let mut changed = BTreeSet::new();
-    for record in before.paths() {
-        match after.get(&record.path) {
-            Some(now) if same(record, now) => {}
-            _ => {
-                changed.insert(record.path.clone());
-            }
-        }
-    }
-    for record in after.paths() {
-        if before.get(&record.path).is_none() {
-            changed.insert(record.path.clone());
-        }
-    }
-    changed.into_iter().collect()
-}
-
-/// Whether two records of one path describe the same member: the same
-/// content, kind, mode and link target, whatever their stat says.
-fn same_member(a: &PathRecord, b: &PathRecord) -> bool {
-    a.kind == b.kind && a.content == b.content && a.mode == b.mode && a.link == b.link
-}
-
 /// A scan's sink that keeps nothing: the scan records each file's content
 /// key, and nothing else is needed from the bytes it reads.
 struct ContentOnly;
@@ -4244,18 +4135,6 @@ impl ContentSink for ContentOnly {
 fn is_unparsed(record: &PathRecord) -> bool {
     matches!(record.kind, PathKind::Text | PathKind::Large)
         && super::content::is_parsed_language(&record.language)
-}
-
-/// The language a changed file is parsed as: the one its path and bytes
-/// choose, for a text file.
-fn changed_language(record: &PathRecord, bytes: &[u8]) -> String {
-    if !matches!(record.kind, PathKind::Text | PathKind::Large) {
-        return String::new();
-    }
-    std::str::from_utf8(&record.path)
-        .ok()
-        .and_then(|path| language_for(path, bytes))
-        .unwrap_or_default()
 }
 
 /// The index of the newest segment `find` locates a key in.
@@ -4589,14 +4468,14 @@ impl ContentSink for BuildSink {
         let Ok(path_text) = std::str::from_utf8(path) else {
             return;
         };
-        let Some(language) = language_for(path_text, bytes) else {
+        let Some(classified) = language_for_extraction(path_text, bytes) else {
             return;
         };
         self.languages
             .lock()
             .expect("no panics while holding it")
-            .insert(path.to_vec(), language.clone());
-        let record_key = crate::data_layer::content::record_key(key, &language);
+            .insert(path.to_vec(), classified.name.clone());
+        let record_key = crate::data_layer::content::record_key(key, &classified.name);
         let parse_key = record_key.digest().to_string();
         let held = if self.stage.is_some() {
             self.staged
@@ -4636,12 +4515,7 @@ impl ContentSink for BuildSink {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 Ok(record)
             }
-            None => super::grammar::extract(bytes, &language).map(|mut record| {
-                // Without them a configuration file's TODOs are reported
-                // unread; the resolver still reads its bytes.
-                let _ = super::content::add_config_markers(&mut record, path_text, bytes);
-                record
-            }),
+            None => super::grammar::extract_classified(bytes, path_text, classified),
         };
         match extracted {
             Ok(record) if self.stage.is_some() => {
@@ -5557,7 +5431,7 @@ impl Checkout {
                 // retries transient gaps; a TODO query must not wait for a
                 // publication that cannot contain this file's markers yet.
                 if let Some(reason) = view.current_state().skipped_parses().get(path) {
-                    return Ok(grammar::todo_parse_gap(reason));
+                    return Ok(grammar::todo_parse_gap(path, reason));
                 }
                 let published = !view.published.state.skipped_parses().contains_key(path)
                     && view.published.state.get(path).is_some_and(|published| {
@@ -5595,7 +5469,7 @@ impl Checkout {
                         note_source_work(&self.root, |work| work.todo_decodes += 1);
                         PathTodos::Recorded(stored.todos().map_err(DataError::store)?)
                     }
-                    Extracted::GrammarGap(reason) => grammar::todo_parse_gap(reason),
+                    Extracted::GrammarGap(reason) => grammar::todo_parse_gap(path, reason),
                     Extracted::Nothing | Extracted::ConversionFailed => PathTodos::Unextracted,
                 })
             })

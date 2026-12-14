@@ -1,0 +1,15 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["crates/aft/tests/integration/tool_call_parity_test.rs"],
+  "fenced_files": [
+    "crates/aft-base/src/lib.rs",
+    "crates/aft-engine/src/lib.rs",
+    "crates/aft-github/src/lib.rs",
+    "crates/aft-shell/src/lib.rs",
+    "crates/aft-tools/src/lib.rs",
+    "crates/aft/src/lib.rs"
+  ],
+  "note": "Removes retired daemon route consumers and their re-exports. No search routing, scoring, candidate selection, or search text formatting changes; benchmark rows must remain identical."
+}

@@ -1,0 +1,10 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs",
+    "crates/aft-tools/src/commands/semantic_search/mod.rs"
+  ],
+  "note": "Test-only: the semantic_search change re-runs one ONNX download test in a child process without the AFT_STORAGE_DIR and ORT_DYLIB_PATH overrides. No ranking or reply code changes."
+}

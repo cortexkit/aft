@@ -478,7 +478,7 @@ fn admit_bounded(path: &Path, authorized_task_artifact: bool) -> std::io::Result
 /// view work can hold paths admitted before storage was configured.
 pub fn read(path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
     let path = path.as_ref();
-    admit(path, None)?;
+    let observed_file = admit(path, None)?;
     #[cfg(any(test, feature = "test-support"))]
     record_open(path);
     use std::io::Read;
@@ -486,7 +486,7 @@ pub fn read(path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
         .content_reads
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut bytes = Vec::new();
-    crate::task_temp_reads::open(path)?.read_to_end(&mut bytes)?;
+    crate::task_temp_reads::open_with_observation(path, observed_file)?.read_to_end(&mut bytes)?;
     crate::io_accounting::WORK
         .content_read_bytes
         .fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -500,16 +500,17 @@ pub fn read_to_string(path: impl AsRef<Path>) -> std::io::Result<String> {
 
 pub fn open(path: impl AsRef<Path>) -> std::io::Result<std::fs::File> {
     let path = path.as_ref();
-    admit(path, None)?;
+    let observed_file = admit(path, None)?;
     #[cfg(any(test, feature = "test-support"))]
     record_open(path);
     crate::io_accounting::WORK
         .content_reads
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    crate::task_temp_reads::open(path)
+    crate::task_temp_reads::open_with_observation(path, observed_file)
 }
 
-fn admit(path: &Path, file_type: Option<&std::fs::FileType>) -> std::io::Result<()> {
+// Return whether this check observed a regular file, not just a symlink.
+fn admit(path: &Path, file_type: Option<&std::fs::FileType>) -> std::io::Result<bool> {
     // Walker types are enough for name/storage exclusions and for entries that
     // cannot alias SQLite. Regular files still need inode checks: a harmless
     // source name may be a hard link to a live database or a newly created sidecar.
@@ -527,7 +528,7 @@ fn admit(path: &Path, file_type: Option<&std::fs::FileType>) -> std::io::Result<
         return Err(excluded_error());
     }
     if file_type.is_some_and(|kind| !kind.is_file() && !kind.is_symlink()) {
-        return Ok(());
+        return Ok(false);
     }
     let metadata = crate::live_db_files::candidate_metadata(path).ok();
     if file_type.is_none()
@@ -537,7 +538,7 @@ fn admit(path: &Path, file_type: Option<&std::fs::FileType>) -> std::io::Result<
         return Err(excluded_error());
     }
     if metadata.as_ref().is_some_and(std::fs::Metadata::is_dir) {
-        return Ok(());
+        return Ok(false);
     }
     let excluded_alias = metadata
         .as_ref()
@@ -548,7 +549,7 @@ fn admit(path: &Path, file_type: Option<&std::fs::FileType>) -> std::io::Result<
     {
         Err(excluded_error())
     } else {
-        Ok(())
+        Ok(metadata.as_ref().is_some_and(std::fs::Metadata::is_file))
     }
 }
 

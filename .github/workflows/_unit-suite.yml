@@ -53,6 +53,7 @@ on:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  CARGO_INCREMENTAL: "0"
   # Preserve the compiler cache daemon and its statistics between build steps.
   SCCACHE_IDLE_TIMEOUT: "0"
   # Other refs and the soak can still read main's shared compiler cache.
@@ -85,7 +86,6 @@ jobs:
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -130,6 +130,7 @@ jobs:
       - name: Report nextest archive size
         run: |
           bytes=$(stat -c %s "$LINUX_NEXTEST_ARCHIVE")
+          printf '%s\n' "$bytes" > "$LINUX_NEXTEST_ARCHIVE.size"
           printf 'Linux nextest archive: %.2f MiB (%s bytes)\n' "$(awk "BEGIN { print $bytes / 1048576 }")" "$bytes"
         env:
           LINUX_NEXTEST_ARCHIVE: ${{ runner.temp }}/linux-nextest.tar.zst
@@ -140,6 +141,7 @@ jobs:
           name: linux-nextest-archive
           path: |
             ${{ runner.temp }}/linux-nextest.tar.zst
+            ${{ runner.temp }}/linux-nextest.tar.zst.size
             ${{ runner.temp }}/linux-nextest.tar.json
           compression-level: 0
           if-no-files-found: error
@@ -157,7 +159,6 @@ jobs:
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -210,7 +211,6 @@ jobs:
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -369,7 +369,6 @@ jobs:
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -492,6 +491,9 @@ jobs:
         # Build all enabled binary targets, including hashline-schema-artifact.
         run: cargo build --features wasm-grammars -p agent-file-tools
 
+      - name: Check Linux glibc imports
+        run: python3 scripts/check-glibc-floor.py --native-ci target/debug/aft
+
       # release-gate --check-inputs validates JS artifacts without Cargo.
       # This full check also compares the committed hashline schema to its Rust
       # generator, preventing stale native schemas from landing on main while
@@ -545,7 +547,6 @@ jobs:
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -730,7 +731,7 @@ jobs:
           broker_listing="$(cargo test "${broker[@]}" --list)"
           [[ "$broker_listing" == *"gh_shim_worker_broker::tests::gh_shim_broker_reply_shapes_keep_the_decoder_contract: test"* ]] || { echo 'missing aft-github worker broker regression' >&2; exit 1; }
           [[ "$broker_listing" == *"gh_shim_worker_broker::tests::gh_shim_broker_t1_allowlist_precedes_authentication_and_upstream: test"* ]] || { echo 'missing aft-shell worker broker regression' >&2; exit 1; }
-          [[ "$broker_listing" == *"subc::gh_relay_wait::gh_shim_relay_tests::cancellation_and_drain_interrupt_the_reply_wait_with_one_terminal: test"* ]] || { echo 'missing aft-subc worker broker regression' >&2; exit 1; }
+          [[ "$broker_listing" == *"subc::management_wait::gh_shim_relay_tests::cancellation_and_drain_interrupt_the_reply_wait_with_one_terminal: test"* ]] || { echo 'missing aft-subc worker broker regression' >&2; exit 1; }
           seatbelt_listing="$(cargo test "${seatbelt[@]}" --list)"
           [[ "$seatbelt_listing" == *"gh_shim_broker_seatbelt_root_uses_the_shared_namespace_definition: test"* ]] || { echo 'missing aft-tools seatbelt regression' >&2; exit 1; }
           cargo test "${broker[@]}" --test-threads=1
@@ -837,7 +838,6 @@ jobs:
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_CI_STORM_LTO: "false"
     steps:
       - uses: actions/checkout@v5
@@ -870,7 +870,6 @@ jobs:
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_CI_STORM_LTO: thin
     steps:
       - uses: actions/checkout@v5
@@ -909,7 +908,6 @@ jobs:
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -964,7 +962,6 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -1032,6 +1029,7 @@ jobs:
       - name: Report nextest archive size
         run: |
           bytes=$(stat -f %z "$MACOS_NEXTEST_ARCHIVE")
+          printf '%s\n' "$bytes" > "$MACOS_NEXTEST_ARCHIVE.size"
           printf 'macOS nextest archive: %.2f MiB (%s bytes)\n' "$(awk "BEGIN { print $bytes / 1048576 }")" "$bytes"
         env:
           MACOS_NEXTEST_ARCHIVE: ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-nextest.tar.zst
@@ -1042,6 +1040,7 @@ jobs:
           name: macos-nextest-archive
           path: |
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-nextest.tar.zst
+            ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-nextest.tar.zst.size
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-integration-inventory.json
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-doctest-inventory.txt
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-doctest-inventory.txt.stderr
@@ -1059,7 +1058,6 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
       # Non-incremental Cargo builds default to 16 codegen units. Split the
       # large library harness more finely without changing dependency profiles,
       # debug assertions, unwind behavior, or the backtrace probe's line tables.
@@ -1142,6 +1140,7 @@ jobs:
       - name: Report macOS libtest archive size
         run: |
           bytes=$(stat -f %z "$MACOS_LIBTEST_ARCHIVE")
+          printf '%s\n' "$bytes" > "$MACOS_LIBTEST_ARCHIVE.size"
           printf 'macOS libtest archive: %.2f MiB (%s bytes)\n' "$(awk "BEGIN { print $bytes / 1048576 }")" "$bytes"
         env:
           MACOS_LIBTEST_ARCHIVE: ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-libtest-nextest.tar.zst
@@ -1152,6 +1151,7 @@ jobs:
           name: macos-libtest-archive
           path: |
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-libtest-nextest.tar.zst
+            ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-libtest-nextest.tar.zst.size
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-libtest-inventory.json
           compression-level: 0
           if-no-files-found: error
@@ -1175,7 +1175,6 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
       LIBTEST_CARGO_CONFIG: profile.test.package.agent-file-tools.codegen-units=256
     steps:
       - uses: actions/checkout@v5
@@ -1232,7 +1231,6 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -1290,6 +1288,7 @@ jobs:
       - name: Report macOS bin archive size
         run: |
           bytes=$(stat -f %z "$MACOS_BIN_ARCHIVE")
+          printf '%s\n' "$bytes" > "$MACOS_BIN_ARCHIVE.size"
           printf 'macOS bin archive: %.2f MiB (%s bytes)\n' "$(awk "BEGIN { print $bytes / 1048576 }")" "$bytes"
         env:
           MACOS_BIN_ARCHIVE: ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-bin-nextest.tar.zst
@@ -1300,6 +1299,7 @@ jobs:
           name: macos-bin-archive
           path: |
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-bin-nextest.tar.zst
+            ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-bin-nextest.tar.zst.size
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-bin-inventory.json
           compression-level: 0
           if-no-files-found: error
@@ -1527,7 +1527,6 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
     strategy:
       fail-fast: false
       max-parallel: 8
@@ -1623,7 +1622,6 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -1721,7 +1719,6 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -1900,7 +1897,6 @@ jobs:
       SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -1922,6 +1918,7 @@ jobs:
           package-manager-cache: false
 
       - uses: ./.github/actions/windows-ci-defender
+      - uses: ./.github/actions/windows-ci-pagefile
 
       - uses: ./.github/actions/windows-unit-rust
 
@@ -1975,6 +1972,7 @@ jobs:
       - name: Report nextest archive size
         run: |
           $bytes = (Get-Item $env:WINDOWS_NEXTEST_ARCHIVE).Length
+          Set-Content -LiteralPath "${env:WINDOWS_NEXTEST_ARCHIVE}.size" -Value $bytes -Encoding ascii -NoNewline
           "Windows nextest archive: {0:N2} MiB ({1:N0} bytes)" -f ($bytes / 1MB), $bytes
         shell: pwsh
         env:
@@ -1988,6 +1986,7 @@ jobs:
           name: ${{ runner.arch == 'ARM64' && 'windows-arm64' || 'windows' }}-nextest-archive
           path: |
             ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.zst
+            ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.zst.size
             ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.json
           compression-level: 0
           if-no-files-found: error
@@ -2007,7 +2006,6 @@ jobs:
       SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -2026,6 +2024,7 @@ jobs:
           node-version: "24"
           package-manager-cache: false
       - uses: ./.github/actions/windows-ci-defender
+      - uses: ./.github/actions/windows-ci-pagefile
       - uses: ./.github/actions/windows-unit-rust
       - name: Check CMake for wasm-grammars
         shell: bash
@@ -2086,6 +2085,7 @@ jobs:
           node-version: "24"
           package-manager-cache: false
       - uses: ./.github/actions/windows-ci-defender
+      - uses: ./.github/actions/windows-ci-pagefile
       - uses: ./.github/actions/windows-unit-rust
       - uses: ./.github/actions/setup-nextest
       - uses: ./.github/actions/download-artifact-retry
@@ -2120,7 +2120,6 @@ jobs:
       SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
     strategy:
       fail-fast: false
       max-parallel: 9
@@ -2147,6 +2146,7 @@ jobs:
           package-manager-cache: false
 
       - uses: ./.github/actions/windows-ci-defender
+      - uses: ./.github/actions/windows-ci-pagefile
 
       - uses: ./.github/actions/windows-unit-rust
 
@@ -2222,13 +2222,14 @@ jobs:
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     # A cold arm64 build and the serial watcher tests can take over 20 minutes.
-    timeout-minutes: ${{ inputs.windows_arm64_only && 30 || 20 }}
+    # On x64 the gate itself takes about 18 minutes, and a main run then saves
+    # the Rust cache in a post step, which ran past a 20-minute limit.
+    timeout-minutes: ${{ inputs.windows_arm64_only && 30 || 25 }}
     env:
       SCCACHE_GHA_ENABLED: "true"
       SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -2250,6 +2251,7 @@ jobs:
           package-manager-cache: false
 
       - uses: ./.github/actions/windows-ci-defender
+      - uses: ./.github/actions/windows-ci-pagefile
 
       - uses: ./.github/actions/windows-unit-rust
 
@@ -2324,6 +2326,7 @@ jobs:
         with:
           node-version: "24"
           package-manager-cache: false
+      - uses: ./.github/actions/windows-ci-pagefile
       - uses: ./.github/actions/integration-shard
         with:
           platform: windows
@@ -2355,6 +2358,7 @@ jobs:
         with:
           node-version: "24"
           package-manager-cache: false
+      - uses: ./.github/actions/windows-ci-pagefile
       - uses: ./.github/actions/integration-shard
         with:
           platform: windows
@@ -2386,6 +2390,7 @@ jobs:
         with:
           node-version: "24"
           package-manager-cache: false
+      - uses: ./.github/actions/windows-ci-pagefile
       - uses: ./.github/actions/integration-shard
         with:
           platform: windows
@@ -2409,7 +2414,6 @@ jobs:
       SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -2431,6 +2435,7 @@ jobs:
           package-manager-cache: false
 
       - uses: ./.github/actions/windows-ci-defender
+      - uses: ./.github/actions/windows-ci-pagefile
 
       - uses: ./.github/actions/windows-unit-rust
 
@@ -2502,14 +2507,15 @@ jobs:
     name: Bash permission e2e (Windows)
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
-    timeout-minutes: 20
+    # A change low in the crate stack misses the compiler cache, and the arm64
+    # runner then spends about 16 minutes building aft before the tests start.
+    timeout-minutes: 40
     continue-on-error: ${{ !inputs.windows_arm64_only }}
     env:
       SCCACHE_GHA_ENABLED: "true"
       SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -2531,6 +2537,7 @@ jobs:
           package-manager-cache: false
 
       - uses: ./.github/actions/windows-ci-defender
+      - uses: ./.github/actions/windows-ci-pagefile
 
       - uses: ./.github/actions/windows-unit-rust
 

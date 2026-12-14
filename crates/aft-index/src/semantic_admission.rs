@@ -313,14 +313,7 @@ pub fn take_notice(session: &str, root: &Path) -> Option<String> {
     {
         return None;
     }
-    let repo = root
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| root.display().to_string());
-    Some(format!(
-        "semantic search is off for {repo}: it is not open in any session. Ask the user before enabling it; they can add {} to index.roots in ~/.config/cortexkit/aft.jsonc.",
-        root.display()
-    ))
+    Some("This repository is not open for meaning search. Use exact search, or ask the person to include the repository in indexing.".into())
 }
 
 #[cfg(test)]
@@ -439,9 +432,7 @@ mod tests {
         let root = dir.path().join("openclaw");
         git_repo(&root);
         let first = take_notice("ses-notice", &root).expect("first search is told");
-        assert!(first
-            .starts_with("semantic search is off for openclaw: it is not open in any session."));
-        assert!(first.contains("index.roots in ~/.config/cortexkit/aft.jsonc"));
+        assert_eq!(first, "This repository is not open for meaning search. Use exact search, or ask the person to include the repository in indexing.");
         assert_eq!(take_notice("ses-notice", &root), None);
         assert!(take_notice("ses-other", &root).is_some());
     }

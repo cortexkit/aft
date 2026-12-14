@@ -117,9 +117,6 @@ fn write_env_config(path: &Path, value: &str) {
 }
 
 fn bash_env(aft: &mut AftProcess) -> Value {
-    #[cfg(windows)]
-    let command = "Write-Host -NoNewline $env:SYMLINK_CONFIG_MARK";
-    #[cfg(not(windows))]
     let command = "printf '%s' \"$SYMLINK_CONFIG_MARK\"";
     aft.send(
         &json!({

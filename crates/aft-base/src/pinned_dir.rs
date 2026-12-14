@@ -7,7 +7,7 @@ use linux_mount_identity::MountIdentity;
 type MountIdentity = (u64, Vec<u8>);
 
 #[cfg(unix)]
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 #[cfg(all(test, windows))]
@@ -540,6 +540,31 @@ impl PinnedDir {
 
     pub fn repair_child(&self, name: &OsStr) -> io::Result<Self> {
         self.repair_child_with_access(name, false)
+    }
+
+    // Retry an opened parent's single child as a directory link, without
+    // reopening its ancestors by path. Callers must verify the data they read.
+    pub(crate) fn follow_directory_link(
+        &self,
+        name: &OsStr,
+        no_follow_error: io::Error,
+    ) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            if !repair_leaf_error(&no_follow_error) {
+                return Err(no_follow_error);
+            }
+            self.open_dir_at_with_flags(name, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        }
+        #[cfg(windows)]
+        {
+            if no_follow_error.kind() != io::ErrorKind::InvalidData {
+                return Err(no_follow_error);
+            }
+            let file = windows_relative_repair_file(&self.file, name, RepairOpen::LinkedDirectory)?;
+            validate_directory_handle(&file)?;
+            Ok(Self::from_open_file(file, self.path.join(name), None))
+        }
     }
 
     fn repair_child_with_access(&self, name: &OsStr, _traversal_only: bool) -> io::Result<Self> {
@@ -1646,6 +1671,21 @@ pub struct DirectoryEntries {
     emitted: usize,
 }
 
+/// # Safety
+/// The entry must contain an initialized type byte and a valid C string at
+/// their field offsets. The name must remain readable and unchanged for the
+/// lifetime of the returned borrow.
+#[cfg(unix)]
+unsafe fn dirent_name_and_type<'a>(entry: *const libc::dirent) -> (&'a CStr, u8) {
+    // Like std, use byte offsets because readdir entries may be unaligned.
+    let bytes = entry.cast::<u8>();
+    unsafe {
+        let name = bytes.add(std::mem::offset_of!(libc::dirent, d_name));
+        let kind = bytes.add(std::mem::offset_of!(libc::dirent, d_type));
+        (CStr::from_ptr(name.cast()), kind.read())
+    }
+}
+
 #[cfg(unix)]
 impl Drop for DirectoryEntries {
     fn drop(&mut self) {
@@ -1681,7 +1721,8 @@ impl Iterator for DirectoryEntries {
                 let error = unsafe { *errno };
                 return (error != 0).then(|| Err(io::Error::from_raw_os_error(error)));
             }
-            let bytes = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()).to_bytes() };
+            let (name, kind) = unsafe { dirent_name_and_type(entry) };
+            let bytes = name.to_bytes();
             if bytes == b"." || bytes == b".." {
                 continue;
             }
@@ -1690,7 +1731,6 @@ impl Iterator for DirectoryEntries {
                 self.emitted += 1;
                 work_counts::record_directory_entry();
             }
-            let kind = unsafe { (*entry).d_type };
             return Some(Ok((
                 OsString::from_vec(bytes.to_vec()),
                 kind == libc::DT_DIR || kind == libc::DT_UNKNOWN,
@@ -2288,6 +2328,8 @@ pub mod work_counts {
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct Counts {
         pub opens: usize,
+        pub private_directory_opens: usize,
+        pub session_lock_opens: usize,
         pub metadata_opens: usize,
         pub metadata_writes: usize,
         pub metadata_reads: usize,
@@ -2324,6 +2366,13 @@ pub mod work_counts {
 
     pub fn record_open() {
         record(|counts| counts.opens += 1);
+    }
+    #[cfg(unix)]
+    pub(crate) fn record_private_directory_open() {
+        record(|counts| counts.private_directory_opens += 1);
+    }
+    pub fn record_session_lock_open() {
+        record(|counts| counts.session_lock_opens += 1);
     }
     pub fn record_metadata_open() {
         record(|counts| counts.metadata_opens += 1);
@@ -2758,6 +2807,7 @@ fn legacy_delete_disposition_is_reported_as_removed_with_warning() {
 #[derive(Clone, Copy)]
 pub(crate) enum RepairOpen {
     Directory,
+    LinkedDirectory,
     ReadFile,
     DeleteFile,
     Coordination,
@@ -2798,7 +2848,10 @@ pub(crate) fn windows_relative_repair_file(
     };
     let mut handle = std::ptr::null_mut();
     let mut io_status = std::mem::MaybeUninit::<WindowsIoStatusBlock>::uninit();
-    let directory = matches!(operation, RepairOpen::Directory | RepairOpen::NewDirectory);
+    let directory = matches!(
+        operation,
+        RepairOpen::Directory | RepairOpen::LinkedDirectory | RepairOpen::NewDirectory
+    );
     let create = matches!(operation, RepairOpen::Coordination);
     let new = matches!(operation, RepairOpen::NewDirectory | RepairOpen::NewFile);
     let access = GENERIC_READ
@@ -2812,7 +2865,11 @@ pub(crate) fn windows_relative_repair_file(
         };
     let options = FILE_SYNCHRONOUS_IO_NONALERT
         | FILE_OPEN_FOR_BACKUP_INTENT
-        | FILE_OPEN_REPARSE_POINT
+        | if matches!(operation, RepairOpen::LinkedDirectory) {
+            0
+        } else {
+            FILE_OPEN_REPARSE_POINT
+        }
         | if directory {
             FILE_DIRECTORY_FILE
         } else if matches!(operation, RepairOpen::RenameEntry) {
@@ -3408,6 +3465,26 @@ extern "system" {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn dirent_fields_can_be_read_from_unaligned_entry() {
+        let alignment = std::mem::align_of::<libc::dirent>();
+        let mut storage = vec![0u8; std::mem::size_of::<libc::dirent>() + alignment];
+        let offset = storage.as_ptr().align_offset(alignment) + 1;
+        let record = &mut storage[offset..];
+        record[std::mem::offset_of!(libc::dirent, d_type)] = libc::DT_DIR;
+        let expected_name = b"child\0";
+        let name_offset = std::mem::offset_of!(libc::dirent, d_name);
+        record[name_offset..name_offset + expected_name.len()].copy_from_slice(expected_name);
+        let entry = record.as_ptr().cast::<libc::dirent>();
+        assert!(!entry.is_aligned());
+
+        let (name, kind) = unsafe { dirent_name_and_type(entry) };
+
+        assert_eq!(name, c"child");
+        assert_eq!(kind, libc::DT_DIR);
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

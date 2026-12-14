@@ -12,6 +12,7 @@ import sys
 CAP = 128 * 1024
 MAX_CASES = 16
 MODULES = ("aft", "aft-test-scope-owner", "broca", "thalamus-harness", "claustrum")
+TEST_SOURCES = Path(__file__).resolve().parents[1] / "crates/aft/tests"
 TIMESTAMP = re.compile(r"^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z) ")
 PHASES = (
     "unit_test_db_fence_disabled", "unit_test_db_fence_enabled", "nonce_capture_start",
@@ -43,7 +44,8 @@ DAEMON_EVENT = re.compile(
 )
 PANIC = re.compile(
     r"^thread '.{1,180}' \([0-9]{1,10}\) panicked at "
-    r"(?:[A-Za-z0-9_.\-/]{1,140}/)?(tool_provider_subc_e2e\.rs):([0-9]{1,6}):([0-9]{1,6}):"
+    r"(?:[A-Za-z0-9_.\-/]{1,140}/)?"
+    r"(tool_provider_subc_e2e(?:/[A-Za-z0-9_/\-]{1,140})?\.rs):([0-9]{1,6}):([0-9]{1,6}):"
 )
 
 
@@ -78,7 +80,9 @@ def write_log(path, rows):
 
 def test_stderr(raw):
     for line in raw.splitlines():
-        if match := PANIC.match(line):
+        # A panic header can contain arbitrary text. Export only locations in
+        # real test sources, never the path prefix, thread name, or message.
+        if (match := PANIC.match(line)) and (TEST_SOURCES / match[1]).is_file():
             yield "panic at {}:{}:{} (message omitted)".format(*match.groups())
         if "module_warming" in line:
             yield "route.open: module_warming"

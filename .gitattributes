@@ -107,6 +107,8 @@ crates/aft/tests/fixtures/notice-records/phone-reader-*/** -text
 assets/aft.schema.json text eol=lf
 # The rendered settings layer policy is compared byte-for-byte with this golden.
 crates/aft-engine/tests/fixtures/settings_wire/layers.golden text eol=lf
+# Doctor validates the embedded manifest against its canonical bytes, including the final LF.
+crates/aft/doctor-manifest.json text eol=lf
 
 # Package-local fixture copies must retain the originals' checkout bytes.
 crates/aft-shell/fixtures/bash/synapse-cargo-test/** text eol=lf

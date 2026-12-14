@@ -5,6 +5,7 @@ pub(crate) mod inspect;
 
 use crate::commands::callgraph_store_adapter as adapter;
 use crate::context::AppContext;
+use crate::data_layer::checkout::CheckoutView;
 use crate::parent_search::query::{discovered, Gaps};
 use crate::parent_search::{display_relative, Child, ParentSession, Plane};
 use crate::protocol::{RawRequest, Response};
@@ -184,8 +185,10 @@ fn data_layer_callgraph(
         }
         return gap_response(req, operation, gaps);
     };
-    let reader = view.callgraph();
-    let answer = run_operation(req, ctx, session, operation, &reader, child, file, symbol);
+    if let Some(response) = coverage_refusal(req, ctx, &view, file) {
+        return response;
+    }
+    let answer = run_operation(req, ctx, session, operation, &view, child, file, symbol);
     // A file whose part of the call graph could not be read was seen as
     // absent, so the answer cannot be trusted.
     if let Some(response) =
@@ -196,10 +199,30 @@ fn data_layer_callgraph(
     match answer {
         Ok(mut value) => {
             prefix_paths(&mut value, &child.relative);
-            Response::success(&req.id, value)
+            let mut response = Response::success(&req.id, value);
+            adapter::coverage::disclose(&mut response, &view, &[file], |path| {
+                member_readable(req, ctx, &view, path)
+            });
+            response
         }
         Err(response) => response,
     }
+}
+
+fn member_readable(req: &RawRequest, ctx: &AppContext, view: &CheckoutView, path: &str) -> bool {
+    view.root().join(path).to_str().is_some_and(|path| {
+        crate::commands::data_callgraph::pending_path_admits(ctx, &req.id, req.session(), path)
+    })
+}
+
+fn coverage_refusal(
+    req: &RawRequest,
+    ctx: &AppContext,
+    view: &CheckoutView,
+    path: &Path,
+) -> Option<Response> {
+    let response = adapter::coverage::refusal(&req.id, view, path)?;
+    member_readable(req, ctx, view, path.to_str()?).then_some(response)
 }
 
 /// Runs call-graph `operation` for `symbol` in `file` over `store`, the
@@ -211,11 +234,12 @@ fn run_operation(
     ctx: &AppContext,
     session: &ParentSession,
     operation: &str,
-    store: &impl crate::callgraph_store::CallGraphRead,
+    view: &CheckoutView,
     child: &Child,
     file: &Path,
     symbol: &str,
 ) -> Result<Value, Response> {
+    let store = &view.callgraph();
     let tests = include_tests(req);
     let value = match operation {
         "callers" => adapter::callers_result(store, file, symbol, depth_param(req, 1, 100), tests)
@@ -250,6 +274,21 @@ fn run_operation(
                         ),
                     );
                     return Err(gap_response(req, operation, gaps));
+                }
+                if let Some(response) = coverage_refusal(req, ctx, view, to_file) {
+                    return Err(response);
+                }
+            } else if let Ok(candidates) = adapter::trace_to_symbol_candidates(store, to_symbol) {
+                let mut readable = candidates.iter().filter(|candidate| {
+                    (tests || !crate::file_kind::is_test_file(&candidate.file))
+                        && member_readable(req, ctx, view, &candidate.file)
+                });
+                if let (Some(candidate), None) = (readable.next(), readable.next()) {
+                    if let Some(response) =
+                        adapter::coverage::refusal(&req.id, view, Path::new(&candidate.file))
+                    {
+                        return Err(response);
+                    }
                 }
             }
             adapter::trace_to_symbol_result(

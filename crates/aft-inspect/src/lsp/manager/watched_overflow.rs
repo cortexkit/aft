@@ -62,24 +62,6 @@ impl LspManager {
             .map(|client| (client.instance, client.watched_epoch))
     }
 
-    #[doc(hidden)]
-    pub fn retain_current_watched_observations(
-        &self,
-        snapshots: &mut Vec<AcceptedDiagnosticSnapshot>,
-    ) {
-        snapshots.retain(|snapshot| {
-            snapshot.watched_epoch.is_none_or(|(instance, epoch)| {
-                self.clients
-                    .get(&snapshot.server_key)
-                    .is_some_and(|client| {
-                        client.instance == instance
-                            && client.watched_epoch == epoch
-                            && !client.watched_stale()
-                    })
-            })
-        });
-    }
-
     fn reload_after_watched_overflow(&mut self, key: ServerKey, instance: ServerInstanceId) {
         let (pending, previous) = match self.begin_rust_workspace_reload(&key) {
             Ok(Some(request)) => request,

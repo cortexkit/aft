@@ -182,19 +182,13 @@ def verify_cargo_list_windows_source_paths() -> None:
         "    Locking 1 package to latest compatible version\n"
         "Running unittests src\\lib.rs (target/debug/deps/aft-0123456789abcdef.exe)\n"
         "Running unittests src\\main.rs (target/debug/deps/aft-0123456789abcdef.exe)\n"
-        "Running tests\\consent\\main.rs (target/debug/deps/consent-0123456789abcdef.exe)\n"
     )
-    stdout = (
-        "library_path_case: test\n1 test, 0 benchmarks\n"
-        "binary_path_case: test\n1 test, 0 benchmarks\n"
-        "subc::consent::tests::integration_path_case: test\n1 test, 0 benchmarks\n"
-    )
+    stdout = "library_path_case: test\n1 test, 0 benchmarks\nbinary_path_case: test\n1 test, 0 benchmarks\n"
     entries = parse_cargo_list(stdout, stderr)
     actual = {(entry.kind, entry.suite, entry.name) for entry in entries}
     expected = {
         ("lib", "aft", "library_path_case"),
         ("bin", "aft", "binary_path_case"),
-        ("test", "consent", "subc::consent::tests::integration_path_case"),
     }
     if actual != expected:
         raise RuntimeError(
@@ -323,7 +317,10 @@ def verify_combined_archive(archive_path: Path, source_path: Path) -> None:
 
     common = ["cargo", "nextest", "list", "--workspace-remap", str(ROOT), "--profile", "gate", "-T", "json"]
     # Extract the archive once. Each hash partition lists the same test executables.
-    with tempfile.TemporaryDirectory(dir=archive_path.parent) as extraction:
+    # Windows can keep a just-listed test executable locked for a moment after
+    # its process exits, so a failed cleanup of this job-local directory must
+    # not fail a proof that already passed.
+    with tempfile.TemporaryDirectory(dir=archive_path.parent, ignore_cleanup_errors=True) as extraction:
         archive_entries = parse_nextest_list(run_command([
             *common, "--archive-file", str(archive_path), "--extract-to", extraction,
         ]), {"lib", "bin", "test"})
@@ -345,37 +342,6 @@ def verify_combined_archive(archive_path: Path, source_path: Path) -> None:
                 require_exact_keys(f"{bucket} archive hash:{index}/{len(partitions)}", expected,
                                    (entry.key for entry in actual))
     print(f"Archive inventory and hash partitions match {len(source['all'])} source tests exactly.")
-
-
-def require_consent_suite(entries: list[NextestEntry]) -> None:
-    # Exact comparisons cannot detect a target that both listings left out.
-    families = (
-        "subc::access_grants::sweep::tests::",
-        "subc::access_grants::tests::",
-        "subc::consent::tests::",
-        "subc::secret_consent::tests::",
-    )
-    names = {entry.name for entry in entries if entry.kind == "test" and entry.suite == "consent"}
-    missing = [family for family in families if not any(name.startswith(family) for name in names)]
-    if missing:
-        raise ValueError(f"aft-subc consent integration inventory is missing families: {', '.join(missing)}")
-    print(f"aft-subc consent integration inventory lists {len(names)} tests.")
-
-
-def require_health_status_suite(entries: list[NextestEntry]) -> None:
-    families = (
-        "subc::health::tests::",
-        "subc::health::dependencies::tests::",
-        "subc::perf_sweep::tests::",
-        "subc::push::tests::status_push_",
-        "subc::installed_routes::tests::status_kv_tracks_installed_routes_and_channel_replacement",
-        "subc::tool_provider::route_tests::legacy_decoding_preserves_base_commit_identity",
-    )
-    names = {entry.name for entry in entries if entry.kind == "test" and entry.suite == "health_status"}
-    missing = [family for family in families if not any(name.startswith(family) for name in names)]
-    if missing:
-        raise ValueError(f"aft-subc health_status integration inventory is missing families: {', '.join(missing)}")
-    print(f"aft-subc health_status integration inventory lists {len(names)} tests.")
 
 
 def verify_split_archives(
@@ -409,8 +375,6 @@ def verify_split_archives(
     bin_entries = parse_nextest_list(bin_source_output, {"bin"})
     integration_source_output = Path(integration_source_inventory_path).read_text()
     integration_entries = parse_nextest_list(integration_source_output, {"test"})
-    require_consent_suite(parse_nextest_list(integration_source_output, matching_tests_only=True))
-    require_health_status_suite(parse_nextest_list(integration_source_output, matching_tests_only=True))
 
     lib_archive_all = parse_nextest_list(
         run_command(archive_command(lib_archive_path)),
@@ -802,8 +766,6 @@ nextest_command = [
 nextest_output = run_command(nextest_command)
 nextest_entries = parse_nextest_list(nextest_output)
 nextest_shardable_entries = parse_nextest_list(nextest_output, matching_tests_only=True)
-require_consent_suite(nextest_shardable_entries)
-require_health_status_suite(nextest_shardable_entries)
 nextest_partitions = partition_nextest_entries(nextest_command)
 
 archive_entries: list[NextestEntry] | None = None

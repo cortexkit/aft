@@ -197,7 +197,9 @@ async fn subc_settings_real_daemon_reviews_and_delivers_project_settings() {
                     .modules
                     .iter()
                     .filter(|row| {
-                        row.ready && matches!(row.module_id.as_str(), "aft" | "entorhinal")
+                        row.is_running()
+                            && row.ready
+                            && matches!(row.module_id.as_str(), "aft" | "entorhinal")
                     })
                     .count()
                     == 2

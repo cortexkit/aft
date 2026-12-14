@@ -158,9 +158,9 @@ impl Round {
     }
 }
 
-/// The configuration a plane was made for, and the plane.
+/// The configuration revision a plane was made for, and the plane.
 struct Configured {
-    config: SemanticBackendConfig,
+    revision: u64,
     plane: Arc<VectorPlane>,
 }
 
@@ -174,14 +174,15 @@ pub(crate) struct Meaning {
     storage: PathBuf,
     /// The last bind or query's semantic configuration. A missing backend
     /// means meaning search is off; a missing configuration means the
-    /// checkout has not checked admission yet.
+    /// checkout has not checked admission yet. Take this before `plane` if
+    /// both are needed.
     config: Mutex<Option<ConfiguredMeaning>>,
     /// The plane for `config`, made by the first fill round under it.
     plane: Mutex<Option<Configured>>,
     /// The embedding model a fill uses, with the configuration it was made
     /// for, kept between the fill's rounds and dropped once the fill
-    /// finishes, so an idle checkout holds no model. Only a fill round
-    /// takes it, for the whole round.
+    /// finishes, so an idle checkout holds no model. Only background fills
+    /// take this mutex, so a Synapse embedding request cannot block readers.
     model: Mutex<Option<(SemanticBackendConfig, SemanticEmbeddingModel)>>,
     /// The last fill failure, until a fill round succeeds.
     failure: Mutex<Option<FillFailure>>,
@@ -211,6 +212,8 @@ pub(crate) struct Meaning {
 
 struct ConfiguredMeaning {
     admission_generation: u64,
+    /// An admission recheck for the same backend configuration keeps this revision.
+    revision: u64,
     backend: Option<SemanticBackendConfig>,
 }
 
@@ -273,13 +276,16 @@ impl Meaning {
                 return false;
             }
         }
+        let revision = current
+            .as_ref()
+            .map_or(0, |current| current.revision.wrapping_add(1));
         *current = Some(ConfiguredMeaning {
             admission_generation: generation,
+            revision,
             backend: config.cloned(),
         });
-        drop(current);
-        // A round in progress keeps its model; the next round sees the
-        // configuration changed and loads the new one.
+        // Clear the old state while still holding config so a new round
+        // cannot install a plane only to have it cleared here.
         *lock(&self.plane) = None;
         *lock(&self.failure) = None;
         *lock(&self.progress) = None;
@@ -309,7 +315,9 @@ impl Meaning {
         self.reads_only
             .store(true, std::sync::atomic::Ordering::Release);
         self.configure(Some(config));
-        self.plane_for(checkout, config, || Ok(fingerprint.clone()))?;
+        if let Some((revision, _)) = self.config().filter(|(_, current)| current == config) {
+            self.plane_for(checkout, config, revision, || Ok(fingerprint.clone()))?;
+        }
         self.refresh_read_only();
         Ok(())
     }
@@ -384,16 +392,16 @@ impl Meaning {
             .is_some_and(|config| config.backend.is_some())
     }
 
-    fn config(&self) -> Option<SemanticBackendConfig> {
-        lock(&self.config)
-            .as_ref()
-            .and_then(|config| config.backend.clone())
+    fn config(&self) -> Option<(u64, SemanticBackendConfig)> {
+        let current = lock(&self.config);
+        let current = current.as_ref()?;
+        Some((current.revision, current.backend.clone()?))
     }
 
     pub(super) fn synapse_lane(&self) -> Option<String> {
         self.config()
-            .filter(|config| config.backend == crate::config::SemanticBackend::Synapse)
-            .map(|config| config.model)
+            .filter(|(_, config)| config.backend == crate::config::SemanticBackend::Synapse)
+            .map(|(_, config)| config.model)
     }
 
     /// How meaning search stands for `view`, the checkout's current view
@@ -443,6 +451,21 @@ impl Meaning {
         Arc::clone(&lock(&self.plane).as_ref().unwrap().plane)
     }
 
+    #[cfg(test)]
+    pub(super) fn probe_plane_for_test(
+        &self,
+        checkout: &Arc<Checkout>,
+        probe: impl FnOnce(),
+    ) -> bool {
+        let (revision, config) = self.config().unwrap();
+        self.plane_for(checkout, &config, revision, || {
+            probe();
+            Ok(crate::semantic_index::SemanticIndexFingerprint::for_config_dimension(&config, 2))
+        })
+        .unwrap()
+        .is_some()
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn refresh_for_test(&self, view: Option<&CheckoutView>) {
@@ -464,7 +487,7 @@ impl Meaning {
         };
         let plane = {
             let slot = if on_cache_miss.is_some() {
-                // The fill can hold the slot while probing the model's dimensions.
+                // Push status only consumes cached data, even during plane replacement.
                 let Ok(slot) = self.plane.try_lock() else {
                     return MeaningState::Starting;
                 };
@@ -593,7 +616,7 @@ impl Meaning {
             crate::alloc_trace::Label::MEANING_FILL,
             Some(checkout.root()),
         );
-        let Some(config) = self.config() else {
+        let Some((revision, config)) = self.config() else {
             return Round::Idle;
         };
         if self.reads_only() {
@@ -605,7 +628,16 @@ impl Meaning {
         }
         self.note_round_started();
         let mut model = lock(&self.model);
-        let outcome = self.fill_round(checkout, &config, &mut model);
+        let outcome = self.fill_round(checkout, &config, revision, &mut model);
+        // A superseded round must not update the new configuration's fill status.
+        let current = lock(&self.config);
+        if !current
+            .as_ref()
+            .is_some_and(|config| config.revision == revision)
+        {
+            *model = None;
+            return Round::More;
+        }
         match &outcome {
             // A waiting round keeps its model for the round that follows
             // once the other fill lets go of the lock.
@@ -628,6 +660,7 @@ impl Meaning {
         self.note_round_ended(&outcome);
         self.memory_epoch
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        drop(current);
         #[cfg(any(test, feature = "test-support"))]
         if matches!(outcome, Round::Done) {
             if let Some(gate) = model_load_gate_for_test(checkout.root()) {
@@ -668,11 +701,12 @@ impl Meaning {
         &self,
         checkout: &Arc<Checkout>,
         config: &SemanticBackendConfig,
+        revision: u64,
         model: &mut Option<(SemanticBackendConfig, SemanticEmbeddingModel)>,
     ) -> Round {
         #[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
         if main_parity_vectors::uses_constant_vectors(checkout.root()) {
-            return self.fill_main_parity_vectors(checkout, config);
+            return self.fill_main_parity_vectors(checkout, config, revision);
         }
         if model
             .as_ref()
@@ -683,7 +717,7 @@ impl Meaning {
             // plane's stored vectors are keyed by the model that produced them.
             let existing = lock(&self.plane)
                 .as_ref()
-                .filter(|configured| &configured.config == config)
+                .filter(|configured| configured.revision == revision)
                 .map(|configured| Arc::clone(&configured.plane));
             if let Some(plane) = existing {
                 match plane.fill_waiting() {
@@ -710,7 +744,7 @@ impl Meaning {
             }
             #[cfg(any(test, feature = "test-support"))]
             if let Some(dimensions) = model_free_dimensions_for_test(checkout.root()) {
-                return self.fill_without_model_for_test(checkout, config, dimensions);
+                return self.fill_without_model_for_test(checkout, config, revision, dimensions);
             }
             #[cfg(any(test, feature = "test-support"))]
             let constant_dimensions = lock(constant_vectors_for_test())
@@ -718,7 +752,7 @@ impl Meaning {
                 .copied();
             #[cfg(any(test, feature = "test-support"))]
             if let Some(dimensions) = constant_dimensions {
-                return self.fill_constant_vectors_for_test(checkout, config, dimensions);
+                return self.fill_constant_vectors_for_test(checkout, config, revision, dimensions);
             }
             #[cfg(feature = "test-hooks")]
             hold_model_creation_for_exit_test();
@@ -728,8 +762,9 @@ impl Meaning {
             }
         }
         let (_, model) = model.as_mut().expect("loaded above");
-        let plane = match self.plane_for(checkout, config, || model.fingerprint(config)) {
-            Ok(plane) => plane,
+        let plane = match self.plane_for(checkout, config, revision, || model.fingerprint(config)) {
+            Ok(Some(plane)) => plane,
+            Ok(None) => return Round::More,
             Err(error) => return Round::Failed(self.failure(checkout.root(), error, false)),
         };
         let budget = FillBudget {
@@ -758,21 +793,38 @@ impl Meaning {
     }
 
     /// The plane for `config`, made now if no round under it has: its
-    /// producer is the model's `fingerprint`, as today's index records it.
+    /// producer is the model's `fingerprint`. Returns `None` if the config
+    /// changed while obtaining the fingerprint.
     fn plane_for(
         &self,
         checkout: &Arc<Checkout>,
         config: &SemanticBackendConfig,
+        revision: u64,
         fingerprint: impl FnOnce() -> Result<crate::semantic_index::SemanticIndexFingerprint, String>,
-    ) -> Result<Arc<VectorPlane>, String> {
-        let mut slot = lock(&self.plane);
-        if let Some(configured) = slot
+    ) -> Result<Option<Arc<VectorPlane>>, String> {
+        let existing = lock(&self.plane)
             .as_ref()
-            .filter(|configured| &configured.config == config)
-        {
-            return Ok(Arc::clone(&configured.plane));
+            .filter(|configured| configured.revision == revision)
+            .map(|configured| Arc::clone(&configured.plane));
+        if existing.is_some() {
+            return Ok(existing);
         }
-        let fingerprint = fingerprint()?;
+
+        // Learning the dimension can call the embedding backend. Checkout
+        // status readers must still be able to see that meaning is starting.
+        let fingerprint = fingerprint();
+        let current = lock(&self.config);
+        if !current
+            .as_ref()
+            .is_some_and(|config| config.revision == revision)
+        {
+            return Ok(None);
+        }
+        let mut slot = lock(&self.plane);
+        if let Some(configured) = slot.as_ref() {
+            return Ok(Some(Arc::clone(&configured.plane)));
+        }
+        let fingerprint = fingerprint?;
         // A read-only plane never fills, so it never opens the old index.
         let old = OldIndex::of_checkout(&self.storage, checkout.root(), fingerprint.clone());
         let plane = Arc::new(
@@ -784,14 +836,14 @@ impl Meaning {
             .reusing_old_index(old),
         );
         *slot = Some(Configured {
-            config: config.clone(),
+            revision,
             plane: Arc::clone(&plane),
         });
         self.memory_epoch
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.filled
             .store(false, std::sync::atomic::Ordering::Release);
-        Ok(plane)
+        Ok(Some(plane))
     }
 }
 
@@ -802,16 +854,18 @@ impl Meaning {
         &self,
         checkout: &Arc<Checkout>,
         config: &SemanticBackendConfig,
+        revision: u64,
         dimensions: usize,
     ) -> Round {
-        let plane = match self.plane_for(checkout, config, || {
+        let plane = match self.plane_for(checkout, config, revision, || {
             Ok(
                 crate::semantic_index::SemanticIndexFingerprint::for_config_dimension(
                     config, dimensions,
                 ),
             )
         }) {
-            Ok(plane) => plane,
+            Ok(Some(plane)) => plane,
+            Ok(None) => return Round::More,
             Err(error) => return Round::Failed(FillFailure::Failed(error)),
         };
         match plane.fill_rounds(
@@ -846,16 +900,18 @@ impl Meaning {
         &self,
         checkout: &Arc<Checkout>,
         config: &SemanticBackendConfig,
+        revision: u64,
         dimensions: usize,
     ) -> Round {
-        let plane = match self.plane_for(checkout, config, || {
+        let plane = match self.plane_for(checkout, config, revision, || {
             Ok(
                 crate::semantic_index::SemanticIndexFingerprint::for_config_dimension(
                     config, dimensions,
                 ),
             )
         }) {
-            Ok(plane) => plane,
+            Ok(Some(plane)) => plane,
+            Ok(None) => return Round::More,
             Err(error) => return Round::Failed(FillFailure::Failed(error)),
         };
         let budget = FillBudget {

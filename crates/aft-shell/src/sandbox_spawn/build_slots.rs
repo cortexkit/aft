@@ -160,6 +160,171 @@ pub(super) fn add_build_slot_grants(
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "measurement; run alone with an isolated HOME and XDG dirs"]
+    fn shell_cpu_macos_worker_profile_measurement() {
+        use super::super::{
+            absolute_env_path, native_launch, policy_fixture::SandboxFixture, with_worker_jail,
+            AuthenticatedPrincipal, SandboxMode, SandboxTaskKind, SpawnPlan,
+        };
+        use crate::bash_background::profile_steps::measure_profile_steps;
+        use std::{collections::BTreeMap, fs, os::unix::fs::symlink, path::PathBuf, time::Instant};
+
+        let home = absolute_env_path("HOME").unwrap().canonicalize().unwrap();
+        let isolated = PathBuf::from(std::env::var_os("AFT_SHELL_CPU_ISOLATED_HOME").unwrap());
+        assert_eq!(home, isolated.canonicalize().unwrap());
+        for key in [
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "CARGO_TARGET_DIR",
+            "CARGO_BUILD_TARGET_DIR",
+        ] {
+            std::env::remove_var(key);
+        }
+        let pool = home.join(".local/share/cortexkit/alfonso/worktrees");
+        let slots = pool.join(".build-slots");
+        let container = pool.join("container");
+        let project = container.join("worker");
+        let cargo = home.join(".cargo");
+        let store = home.join("aft-test-store");
+        for path in [&slots, &project, &cargo, &store] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let wrapper = slots.join("prefrontal-build-slot");
+        fs::write(&wrapper, "operator launcher").unwrap();
+        fs::write(slots.join("rustc-lowprio-direct"), "compiler launcher").unwrap();
+        fs::write(slots.join("limit"), "32\n").unwrap();
+        fs::write(
+            cargo.join("config.toml"),
+            format!("[build]\nrustc-wrapper = '{}'\n", wrapper.display()),
+        )
+        .unwrap();
+        let ctx = SandboxFixture::strict(project.clone());
+        ctx.update_config(|config| config.storage_dir = Some(store.clone()));
+        let _launcher = super::super::install_sandbox_launcher_for_test(
+            &project,
+            std::env::current_exe().unwrap(),
+        );
+        let io = store.join("bash-tasks/session/bash-0123456789abcdef/io");
+        fs::create_dir_all(&io).unwrap();
+        crate::effective_path::initialize_process_path();
+        assert!(std::process::Command::new("git")
+            .arg("init")
+            .arg("--quiet")
+            .arg(&project)
+            .status()
+            .unwrap()
+            .success());
+
+        let launch = || {
+            with_worker_jail(true, || {
+                native_launch::resolve_native_launch(
+                    &ctx,
+                    &AuthenticatedPrincipal::FirstParty,
+                    &io,
+                    SandboxTaskKind::BashForeground,
+                    SandboxMode::Strict,
+                    |error| panic!("native profile refused: {error}"),
+                )
+            })
+        };
+        let profile = |plan| match plan {
+            SpawnPlan::Launcher { profile, .. } => profile,
+            _ => panic!("native launch did not return a launcher"),
+        };
+        const CALLS: u32 = 30;
+        for entries in [16, 128, 512] {
+            for index in 0..entries {
+                let entry = container.join(format!("entry-{index}"));
+                if !entry.exists() {
+                    if index % 8 == 0 {
+                        symlink(&project, entry).unwrap();
+                    } else {
+                        fs::create_dir(entry).unwrap();
+                    }
+                }
+            }
+            let warm = profile(launch());
+            assert!(warm.writable_files.contains(&slots.join("32.lock")));
+            super::super::cleanup_task_temp_dir(&warm.temp_dir).unwrap();
+            let mut phases = BTreeMap::<_, f64>::new();
+            let mut launch_us = 0.0;
+            let mut serialize_us = 0.0;
+            for _ in 0..CALLS {
+                let started = Instant::now();
+                let (plan, steps) = measure_profile_steps(launch);
+                launch_us += started.elapsed().as_secs_f64() * 1e6;
+                let profile = profile(plan);
+                for (phase, elapsed) in steps {
+                    *phases.entry(phase).or_default() +=
+                        elapsed.as_secs_f64() * 1e6 / f64::from(CALLS);
+                }
+                let started = Instant::now();
+                std::hint::black_box(serde_json::to_vec(&profile).unwrap());
+                serialize_us += started.elapsed().as_secs_f64() * 1e6;
+                super::super::cleanup_task_temp_dir(&profile.temp_dir).unwrap();
+            }
+            eprintln!("SHELL_CPU macos slots=32 pool_entries={entries} native_launch_us/call={:.2} serialize_us/call={:.2} phase_us/call={phases:?}", launch_us / f64::from(CALLS), serialize_us / f64::from(CALLS));
+        }
+    }
+
+    #[test]
+    #[ignore = "measurement; run alone with an isolated HOME and XDG dirs"]
+    fn shell_cpu_worker_jail_grants_measurement() {
+        use super::super::worker_jail_grants;
+        use std::{fs, hint::black_box, time::Instant};
+
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        for key in [
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "CARGO_TARGET_DIR",
+            "CARGO_BUILD_TARGET_DIR",
+        ] {
+            std::env::remove_var(key);
+        }
+        let slots = home.join(".local/share/cortexkit/alfonso/worktrees/.build-slots");
+        let project = slots.with_file_name("container").join("checkout");
+        let cargo = home.join(".cargo");
+        for path in [&slots, &project, &cargo] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let wrapper = slots.join("prefrontal-build-slot");
+        fs::write(&wrapper, "operator launcher").unwrap();
+        fs::write(slots.join("rustc-lowprio-direct"), "compiler launcher").unwrap();
+        fs::write(
+            cargo.join("config.toml"),
+            format!("[build]\nrustc-wrapper = '{}'\n", wrapper.display()),
+        )
+        .unwrap();
+        let roots = vec![project];
+        let policy = crate::access_policy::AccessPolicy::from_config(
+            &crate::config::Config::default(),
+            &home.join("store"),
+            roots.clone(),
+            &home,
+        );
+        const CALLS: u32 = 200;
+        for n in [2, 32, 128] {
+            fs::write(slots.join("limit"), n.to_string()).unwrap();
+            let grants = worker_jail_grants(&home, &roots, &[], &policy);
+            assert_eq!(
+                grants.files.len(),
+                n + 2 + super::super::CARGO_HOME_FILES.len()
+            );
+            let start = Instant::now();
+            for _ in 0..CALLS {
+                black_box(worker_jail_grants(&home, &roots, &[], &policy));
+            }
+            eprintln!(
+                "SHELL_CPU jail_slots={n} wall_us/call={:.2}",
+                start.elapsed().as_secs_f64() * 1e6 / f64::from(CALLS)
+            );
+        }
+    }
+
     #[test]
     fn worker_build_slot_grants_read_the_launcher_directory_and_reject_model_writable_launchers() {
         let dir = tempfile::tempdir().unwrap();

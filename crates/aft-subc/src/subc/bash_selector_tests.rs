@@ -1,6 +1,12 @@
 use super::*;
 
-pub(super) use super::consent_fixtures::shell_fixture_arguments;
+pub(super) fn shell_fixture_arguments(name: &str, mut arguments: Value) -> Value {
+    if let Some(args) = arguments.as_object_mut().filter(|_| name == "bash") {
+        args.entry("description")
+            .or_insert_with(|| json!("Run the shell fixture"));
+    }
+    arguments
+}
 
 #[tokio::test]
 async fn exec_remote_v1_bash_runs_through_real_route_without_invalid_selector() {
@@ -41,26 +47,18 @@ async fn exec_remote_v1_bash_runs_through_real_route_without_invalid_selector() 
         made_tool_call: AtomicBool::new(false),
         run_owner: None,
     }));
-    // The bash tool runs PowerShell on Windows, where `printf` does not exist.
-    // Each command writes the proof text with no trailing newline, so the
-    // exact output comparison below holds on every platform.
-    let command = if cfg!(windows) {
-        "[Console]::Out.Write('v1-bash-proof')"
-    } else {
-        "printf v1-bash-proof"
-    };
-    let done = call_v1_bash(&executor, identity, command, None).await;
+    // Echo works across the default shell and the Windows discovery fallbacks.
+    let done = call_v1_bash(&executor, identity, "echo v1-bash-proof", None).await;
     let response = done.response_for_test();
     assert!(response.success, "{response:?}");
     assert_eq!(response.data["exit_code"], 0, "{response:?}");
     // A command that finishes within the call still names its task, so the
     // caller can find it again with bash_status.
     let task_id = response.data["task_id"].as_str().unwrap();
-    assert_eq!(
-        response.data["output"],
-        format!("v1-bash-proof\n[task {task_id}]"),
-        "{response:?}"
-    );
+    let output = response.data["output"].as_str().unwrap();
+    let (proof, footer) = output.rsplit_once('\n').unwrap();
+    assert_eq!(proof.trim_end_matches(['\r', '\n']), "v1-bash-proof");
+    assert_eq!(footer, format!("[task {task_id}]"));
 }
 
 pub(super) async fn call_v1_bash(
@@ -125,7 +123,7 @@ pub(super) async fn call_v1_bash(
     )
     .await
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         tokio::select! {
             done = bash_rx.recv() => done.unwrap(),
             reply = replies.recv() => {
@@ -321,7 +319,7 @@ async fn next_bash_reply(
 
 #[cfg(unix)]
 async fn next_cancel_test_tool_reply(replies: &mut mpsc::Receiver<wire::WriterFrame>) -> String {
-    let mut reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+    let mut reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
         .await
         .expect("tool call settles")
         .expect("tool call reply");
@@ -451,7 +449,7 @@ async fn cancelled_call_notice_read_case(intervening: NoticeInterveningCall, sta
                 false,
             )
             .await;
-            let mut reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+            let mut reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -607,7 +605,7 @@ async fn cancelled_wait_names_its_task_once_and_delivers_its_completion_after_re
     // Let the call settle into its wait before the transport goes away.
     tokio::time::sleep(Duration::from_millis(300)).await;
     connection.cancel();
-    let cancelled = tokio::time::timeout(Duration::from_secs(10), bash_rx.recv())
+    let cancelled = tokio::time::timeout(Duration::from_secs(30), bash_rx.recv())
         .await
         .expect("cancelled call settles")
         .expect("cancelled call completion");
@@ -829,13 +827,13 @@ async fn v1_bash_wait_limit_case(worker: bool) {
         elapsed >= Duration::from_millis(800) && elapsed < Duration::from_secs(15),
         "{elapsed:?}"
     );
-    assert!(
-        response.data["output"]
-            .as_str()
-            .unwrap()
-            .contains("was not killed"),
-        "{response:?}"
-    );
+    let task_id = response.data["task_id"].as_str().unwrap();
+    let output = response.data["output"].as_str().unwrap();
+    if worker {
+        assert!(output.starts_with(&format!("The command is still running after 1s, so it now runs in the background as {task_id}; it was not killed. Its result reaches you when it ends, even after you end your turn.")), "{response:?}");
+    } else {
+        assert!(output.starts_with(&format!("The wait ended; the command is still running in the background as {task_id}. A completion notice will bring the result.")), "{response:?}");
+    }
     assert!(
         response.data["output"]
             .as_str()

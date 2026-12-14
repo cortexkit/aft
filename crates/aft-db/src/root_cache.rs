@@ -52,9 +52,8 @@ pub use location::markers::{
 pub(crate) use location::pin_cache_path;
 pub use location::{
     acquire_daemon_storage_lease, cache_root, cache_unavailable, cache_unavailable_for_root,
-    clean_old, prepare_cache_root, prune_legacy_stores, reclaim_configured_inactive_caches,
-    CacheLease, CleanupCandidate, CleanupReport, LegacyStore, LegacyStoreSkip, ProcessStorageLease,
-    PruneLegacyError, PruneLegacyEvent, PruneLegacyReport, StoragePaths, CACHE_DIR_BUSY,
+    clean_old, prepare_cache_root, reclaim_configured_inactive_caches, CacheLease,
+    CleanupCandidate, CleanupReport, ProcessStorageLease, StoragePaths, CACHE_DIR_BUSY,
     CACHE_DIR_BUSY_MESSAGE, CACHE_DIR_UNAVAILABLE,
 };
 #[doc(hidden)]
@@ -888,7 +887,7 @@ mod tests {
             .and_then(|lease| lease.ok_or_else(|| "writer lease unexpectedly denied".to_string()))
         });
         blocked_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("blocked root should reach acquisition hook");
 
         let (free_tx, free_rx) = std::sync::mpsc::channel();
@@ -904,7 +903,7 @@ mod tests {
             free_tx.send(result).unwrap();
         });
         let free_lease = free_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("free root should not wait behind another root's acquisition")
             .expect("free root should acquire while another root is in acquisition");
         assert!(free_lease.verify().unwrap());

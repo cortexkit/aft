@@ -36,9 +36,9 @@ export const TRUNCATION_TRAILER_PATTERN =
  * - default limit, primary session: `AFT kills this task at 2026-09-10
  *   10:30:00Z, when it has run 30 minutes (its default background limit)
  *   unless you pass a longer \`timeout\`; about 12 minutes remain.`
- * - default limit, delegated worker: the same deadline and remaining-time
- *   clauses, with `, but each wait you make on it moves that kill … to set
- *   your own limit` before the remaining time.
+ * - default limit, delegated worker: `(its current deadline)` followed by
+ *   advice to keep watching and a sentence with the remaining time.
+ *   Captures made before that wording can still use the old continuation.
  * - caller timeout: `AFT kills this task at 2026-09-10 10:30:00Z, when it has
  *   run 45s (the \`timeout\` you passed); about 12s remain.`
  * - no deadline: `This task has no kill deadline.`
@@ -47,7 +47,7 @@ export const TRUNCATION_TRAILER_PATTERN =
  * change to the sentence is caught here rather than swallowed.
  */
 export const KILL_DEADLINE_PATTERN =
-  "^(?:AFT kills this task at (?<at>\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}(?:\\.\\d{3})?Z), when it has run (?<limit>\\d+(?:\\.\\d+)?(?: minutes?|s)) \\((?<source>its default background limit|the `timeout` you passed)\\)(?<primary> unless you pass a longer `timeout`)?(?<worker>, but each wait you make on it moves that kill to at least the worker wait limit \\(`bash\\.worker_wait_max_ms`\\) after the wait, so it is not killed while you keep waiting; pass a `timeout` to set your own limit)?(?:; about (?<remaining>\\d+(?:\\.\\d+)?(?: minutes?|s)) remain|(?<expired>; the kill deadline has passed))\\.|(?<none>This task has no kill deadline\\.))$";
+  "^(?:AFT kills this task at (?<at>\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}(?:\\.\\d{3})?Z), when it has run (?<limit>\\d+(?:\\.\\d+)?(?: minutes?|s)) \\((?<source>its default background limit|its current deadline|the `timeout` you passed)\\)(?<primary> unless you pass a longer `timeout`)?(?<worker>, but each wait you make on it moves that kill to at least the worker wait limit \\(`bash\\.worker_wait_max_ms`\\) after the wait, so it is not killed while you keep waiting; pass a `timeout` to set your own limit|\\. Keep watching to extend it, or set a longer `timeout` when launching a future command)?(?:(?:; about |\\. About )(?<remaining>\\d+(?:\\.\\d+)?(?: minutes?|s)) remain|(?<expired>; the kill deadline has passed|\\. The kill deadline has passed))\\.|(?<none>This task has no kill deadline\\.))$";
 
 /** The typed value of a kill-deadline line. */
 export interface KillDeadline {
@@ -64,7 +64,10 @@ export interface KillDeadline {
 
 function killDeadlineValue(groups: Record<string, string | undefined>): KillDeadline {
   if (groups.none !== undefined) return { source: "none", worker_renewal: false };
-  const source = groups.source === "its default background limit" ? "default" : "timeout";
+  const source = groups.source === "the `timeout` you passed" ? "timeout" : "default";
+  if (groups.source === "its current deadline" && groups.worker === undefined) {
+    throw new Error("kill deadline names the current deadline without worker guidance");
+  }
   // The default-limit wording always names either the primary or the worker
   // continuation; the caller-timeout wording names neither.
   if (source === "default" && groups.primary === undefined && groups.worker === undefined) {

@@ -1,6 +1,6 @@
 //! Explicit patterns against another Git project with no checkout in the index
 //! store use the same collectors and ranking engines as the current project,
-//! over an in-memory index of the files a bounded walk of that project read.
+//! over an in-memory index of the files a bounded walk of the requested scope read.
 
 use super::*;
 
@@ -58,10 +58,12 @@ impl Corpus<'_> {
             semantic.served = true;
             return semantic;
         }
-        let vector = match embed_query_for_dimension(prose, ctx, Some(index.dimension())) {
-            Ok(vector) => vector,
-            Err(error) => return SplitSemantic::from_gap(semantic_embed_gap(&error)),
-        };
+        let pin = index.fingerprint().and_then(|fp| fp.synapse_default_pin());
+        let vector =
+            match embed_query_for_dimension(prose, ctx, Some(index.dimension()), pin.as_ref()) {
+                Ok(vector) => vector,
+                Err(error) => return SplitSemantic::from_gap(semantic_embed_gap(&error)),
+            };
         let mut results = index.search_filtered(
             &vector,
             SEMANTIC_ENUMERATION_LIMIT.saturating_add(1),
@@ -106,6 +108,8 @@ impl Corpus<'_> {
 
     fn disclose(&self, response: &mut Response, semantic_served: bool) {
         let _ = semantic_served;
+        let folder = folder_scope::folder();
+        let searched = folder.as_deref().unwrap_or(self.root).display();
         if response.success {
             let Some(data) = response.data.as_object_mut() else {
                 return;
@@ -128,8 +132,7 @@ impl Corpus<'_> {
                 )
             };
             append_reply_paragraph(data, &format!(
-                "No AFT index is available for {}. The bounded lexical scan {coverage}; the pattern and query were searched over the text files admitted by that scan. Use grep with path {} for an exhaustive check.",
-                self.root.display(), self.root.display(),
+                "No AFT index is available for {searched}. The bounded lexical scan {coverage}; the pattern and query were searched over the text files admitted by that scan. Use grep with path {searched} for an exhaustive check.",
             ));
             data.insert("unindexed_scan".to_string(), self.check.to_json());
             if !self.check.verified() {
@@ -144,8 +147,7 @@ impl Corpus<'_> {
                 == Some(true)
             {
                 append_reply_paragraph(data, &format!(
-                    "The pattern examination was bounded; use grep with path {} for an exhaustive check.",
-                    self.root.display(),
+                    "The pattern examination was bounded; use grep with path {searched} for an exhaustive check.",
                 ));
             }
         }
@@ -173,7 +175,9 @@ pub(super) fn handle(
     }
     // A bounded, ignore-aware walk reads the project's files into an
     // in-memory index; nothing is saved to the other project's storage.
-    let checked = external_disk_check::collect_bounded_corpus(root);
+    let checked = external_disk_check::collect_bounded_corpus(root, |path| {
+        super::folder_scope::can_read_external_member(req, ctx, path)
+    });
     let generation = GenerationToken::new_with_str(&format!(
         "external:walk:{}",
         checked.applied_digest.as_deref().unwrap_or("empty"),

@@ -495,13 +495,23 @@ fn verify_worker_gh_fence(profile: &SandboxProfile) -> Result<(), SandboxLaunchE
 
 #[cfg(target_os = "linux")]
 fn apply_sandbox(profile: &SandboxProfile) -> Result<(), SandboxLaunchError> {
+    apply_linux_sandbox(profile, &[], &[])
+}
+
+#[cfg(target_os = "linux")]
+fn apply_linux_sandbox(
+    profile: &SandboxProfile,
+    listing_dirs: &[PathBuf],
+    exact_write_denies: &[PathBuf],
+) -> Result<(), SandboxLaunchError> {
     if profile.mode == aft::config::SandboxMode::Off {
         emit_off_worker_gh_warning(profile);
         return Ok(());
     }
-    let applied = landlock_backend::apply(profile).map_err(|error| {
-        SandboxLaunchError::unavailable(format!("failed to apply Landlock ruleset: {error}"))
-    })?;
+    let applied =
+        landlock_backend::apply(profile, listing_dirs, exact_write_denies).map_err(|error| {
+            SandboxLaunchError::unavailable(format!("failed to apply Landlock ruleset: {error}"))
+        })?;
     emit_linux_warning(profile, applied);
     verify_worker_gh_fence(profile)
 }
@@ -580,7 +590,6 @@ fn emit_linux_warning(profile: &SandboxProfile, applied: landlock_backend::Appli
     } else {
         ""
     };
-    // Both modes currently use the same allow-by-default Landlock policy.
     if matches!(
         profile.mode,
         aft::config::SandboxMode::Standard | aft::config::SandboxMode::Credentials
@@ -589,7 +598,11 @@ fn emit_linux_warning(profile: &SandboxProfile, applied: landlock_backend::Appli
         if profile.worker_jail {
             denies.push(SESSION_DBUS_KEYRING.to_string());
         }
-        for path in profile.read_deny.iter().chain(&profile.data_policy.deny) {
+        for path in applied
+            .unenforced_reads
+            .iter()
+            .chain(&profile.data_policy.deny)
+        {
             denies.push(format!("read:{}", path.display()));
         }
         for path in profile
@@ -604,15 +617,19 @@ fn emit_linux_warning(profile: &SandboxProfile, applied: landlock_backend::Appli
             denies.push(format!("read:{}*", path.display()));
             denies.push(format!("write:{}*", path.display()));
         }
-        // The allow-by-default Landlock policy cannot deny the gh-shim canary, so the shim
-        // cannot recognize this worker shell. Say so with the other denies.
+        // The direct Landlock policy does not install the gh-shim canary, so
+        // the shim cannot recognize this worker shell.
         if profile.worker_gh_fence == Some(aft::sandbox_profile::WorkerGhFence::Unenforced) {
             denies.push(format!(
                 "operator gh fence: unenforced ({} profile)",
                 profile.mode
             ));
         }
-        eprintln!("sandbox-launch: profile={} unenforced=[{}] (Landlock cannot subtract denies from default-allow root grants){session_bus_reason}", profile.mode, denies.join(","));
+        eprintln!(
+            "sandbox-launch: profile={} backend=landlock unenforced=[{}]{session_bus_reason}",
+            profile.mode,
+            denies.join(",")
+        );
         return;
     }
     let write_roots = profile.write_allow_roots();
@@ -777,6 +794,20 @@ fn print_json(value: serde_json::Value) -> Result<(), SandboxLaunchError> {
 mod tests {
     use super::*;
 
+    pub(super) fn home_startup_controls(home: &Path) -> [PathBuf; 8] {
+        [
+            ".zshenv",
+            ".zlogin",
+            ".bash_profile",
+            ".bash_login",
+            ".ssh/rc",
+            ".config/fish",
+            ".config/systemd/user",
+            ".config/autostart",
+        ]
+        .map(|path| home.join(path))
+    }
+
     fn os_args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
     }
@@ -818,6 +849,7 @@ mod tests {
                 partially_enforced: false,
                 yama_same_uid_exposed: false,
                 signal_scope_enforced: false,
+                unenforced_reads: Vec::new(),
             });
             assert_eq!(status["signal_scope"], "not_enforced");
             assert_eq!(status["signal_scope_profile"], "worker");

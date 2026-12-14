@@ -252,10 +252,78 @@ fn read_next_redirect_target(
 }
 
 fn tokenize_word(input: &str) -> Option<(String, usize)> {
-    tokenize_literal_word(input, false)
+    tokenize_literal_word(input, false, false, false)
 }
 
-fn tokenize_literal_word(input: &str, top_level: bool) -> Option<(String, usize)> {
+/// Decode one complete shell word, retaining an explicitly empty argument.
+pub(crate) fn decode_literal_word(input: &str) -> Option<String> {
+    let (word, consumed) = tokenize_literal_word(input, true, true, false)?;
+    (!input.is_empty() && consumed == input.len()).then_some(word)
+}
+
+/// Decode the fixed beginning of a parsed word, stopping at shell expansion.
+pub(crate) fn decode_literal_prefix(input: &str) -> String {
+    tokenize_literal_word(input, true, true, true).map_or_else(String::new, |(word, _)| word)
+}
+
+/// `word` with each ANSI-C quoted part (`$'…'`) replaced by a single-quoted
+/// spelling of the text bash makes of it, so quote removal can read the word
+/// as a literal. `$'…'` is quoting, not an expansion: `$'\x2e\x2e'` is the
+/// literal `..`. Inside double quotes `$'` is plain text and is kept. `None`
+/// when a part uses an escape whose result isn't modelled (`\c`, `\u`, a
+/// NUL) or is never closed.
+pub(crate) fn requote_ansi_c(word: &str) -> Option<String> {
+    let mut out = String::with_capacity(word.len());
+    let mut quote = Quote::None;
+    let mut chars = word.char_indices().peekable();
+    while let Some((_, ch)) = chars.next() {
+        match quote {
+            Quote::Single => {
+                out.push(ch);
+                if ch == '\'' {
+                    quote = Quote::None;
+                }
+            }
+            Quote::Double => {
+                out.push(ch);
+                match ch {
+                    '"' => quote = Quote::None,
+                    '\\' => out.extend(chars.next().map(|(_, next)| next)),
+                    _ => {}
+                }
+            }
+            Quote::None => match ch {
+                '$' if chars.next_if(|&(_, next)| next == '\'').is_some() => {
+                    let (decoded, _) = ansi_c_quote(&mut chars)?;
+                    out.push('\'');
+                    out.push_str(&decoded.replace('\'', "'\\''"));
+                    out.push('\'');
+                }
+                '\\' => {
+                    out.push(ch);
+                    out.extend(chars.next().map(|(_, next)| next));
+                }
+                '\'' => {
+                    out.push(ch);
+                    quote = Quote::Single;
+                }
+                '"' => {
+                    out.push(ch);
+                    quote = Quote::Double;
+                }
+                _ => out.push(ch),
+            },
+        }
+    }
+    Some(out)
+}
+
+fn tokenize_literal_word(
+    input: &str,
+    top_level: bool,
+    ansi_c: bool,
+    prefix: bool,
+) -> Option<(String, usize)> {
     let mut token = String::new();
     let mut quote = Quote::None;
     let mut consumed = 0;
@@ -268,7 +336,7 @@ fn tokenize_literal_word(input: &str, top_level: bool) -> Option<(String, usize)
                 break;
             }
             if matches!(ch, '(' | ')' | '<') {
-                return None;
+                return prefix.then_some((token, idx));
             }
         }
         consumed = idx + ch.len_utf8();
@@ -282,8 +350,10 @@ fn tokenize_literal_word(input: &str, top_level: bool) -> Option<(String, usize)
             }
             Quote::Double => match ch {
                 '"' => quote = Quote::None,
-                '`' => return None,
-                ch if !word_character_is_literal(ch, quote) => return None,
+                '`' => return prefix.then_some((token, idx)),
+                ch if !word_character_is_literal(ch, quote) => {
+                    return prefix.then_some((token, idx))
+                }
                 '\\' => match chars.next() {
                     Some((next_idx, escaped)) => {
                         consumed = next_idx + escaped.len_utf8();
@@ -300,6 +370,11 @@ fn tokenize_literal_word(input: &str, top_level: bool) -> Option<(String, usize)
                 }
                 '\'' => quote = Quote::Single,
                 '"' => quote = Quote::Double,
+                '$' if ansi_c && chars.next_if(|&(_, ch)| ch == '\'').is_some() => {
+                    let (quoted, end) = ansi_c_quote(&mut chars)?;
+                    token.push_str(&quoted);
+                    consumed = end;
+                }
                 '\\' => match chars.next() {
                     Some((next_idx, escaped)) => {
                         consumed = next_idx + escaped.len_utf8();
@@ -311,9 +386,13 @@ fn tokenize_literal_word(input: &str, top_level: bool) -> Option<(String, usize)
                     }
                     None => token.push('\\'),
                 },
-                '|' | ';' | '<' | '>' | '`' => return None,
-                '&' if matches!(chars.peek(), Some((_, '&'))) => return None,
-                ch if !word_character_is_literal(ch, quote) => return None,
+                '|' | ';' | '<' | '>' | '`' => return prefix.then_some((token, idx)),
+                '&' if matches!(chars.peek(), Some((_, '&'))) => {
+                    return prefix.then_some((token, idx))
+                }
+                ch if !word_character_is_literal(ch, quote) => {
+                    return prefix.then_some((token, idx))
+                }
                 _ => token.push(ch),
             },
         }
@@ -324,6 +403,59 @@ fn tokenize_literal_word(input: &str, top_level: bool) -> Option<(String, usize)
     } else {
         None
     }
+}
+
+fn ansi_c_quote(
+    chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
+) -> Option<(String, usize)> {
+    let mut bytes = Vec::new();
+    while let Some((index, ch)) = chars.next() {
+        match ch {
+            '\'' => return Some((String::from_utf8(bytes).ok()?, index + 1)),
+            '\\' => {
+                let (_, escape) = chars.next()?;
+                let byte = match escape {
+                    'a' => 7,
+                    'b' => 8,
+                    'e' | 'E' => 27,
+                    'f' => 12,
+                    'n' => b'\n',
+                    'r' => b'\r',
+                    't' => b'\t',
+                    'v' => 11,
+                    '\\' | '\'' | '"' | '?' => escape as u8,
+                    'x' => {
+                        let (_, first) = chars.next_if(|&(_, ch)| ch.is_ascii_hexdigit())?;
+                        let first = first.to_digit(16)?;
+                        if let Some((_, second)) = chars.next_if(|&(_, ch)| ch.is_ascii_hexdigit())
+                        {
+                            (first * 16 + second.to_digit(16)?) as u8
+                        } else {
+                            first as u8
+                        }
+                    }
+                    '0'..='7' => {
+                        let mut value = escape.to_digit(8)?;
+                        for _ in 0..2 {
+                            let Some((_, digit)) = chars.next_if(|&(_, ch)| ch.is_digit(8)) else {
+                                break;
+                            };
+                            value = value * 8 + digit.to_digit(8)?;
+                        }
+                        u8::try_from(value).ok()?
+                    }
+                    _ => return None,
+                };
+                // Do not guess how a shell version handles a decoded NUL.
+                if byte == 0 {
+                    return None;
+                }
+                bytes.push(byte);
+            }
+            ch => bytes.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes()),
+        }
+    }
+    None
 }
 
 /// Literal top-level commands for the legacy prefix policy. Unsupported
@@ -378,14 +510,14 @@ pub fn parse_top_level(line: &str) -> Option<Vec<Vec<String>>> {
                 tail = &tail[1..];
             }
             tail = tail.trim_start_matches([' ', '\t', '\r']);
-            let (target, consumed) = tokenize_literal_word(tail, true)?;
+            let (target, consumed) = tokenize_literal_word(tail, true, false, false)?;
             if target != "/dev/null" {
                 return None;
             }
             rest = &tail[consumed..];
             continue;
         }
-        let (word, consumed) = tokenize_literal_word(rest, true)?;
+        let (word, consumed) = tokenize_literal_word(rest, true, false, false)?;
         if consumed == 0 {
             return None;
         }
@@ -443,6 +575,20 @@ pub(super) mod tests {
     use super::parse;
 
     use super::LITERAL_APPEND_CASES;
+
+    #[test]
+    fn literal_prefix_retains_shell_quoting_without_resolving_expansions() {
+        for (raw, prefix) in [
+            (r#"'--pre'="$PROGRAM""#, "--pre="),
+            (r#""--pre=$PROGRAM""#, "--pre="),
+            (r#"--pre\=$PROGRAM"#, "--pre="),
+            (r#""$PROGRAM""#, ""),
+        ] {
+            assert_eq!(super::decode_literal_prefix(raw), prefix);
+            assert_eq!(super::decode_literal_word(raw), None);
+        }
+    }
+
     #[test]
     fn append_shell_control_syntax_declines() {
         for command in [

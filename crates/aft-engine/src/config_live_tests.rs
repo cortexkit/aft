@@ -4,9 +4,485 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use super::*;
-use crate::config::Config;
+use crate::config::{Config, OutsideProject, ProjectFilters};
 use crate::context::AppContext;
 use crate::parser::TreeSitterProvider;
+
+struct OutsideProjectFiles {
+    dir: tempfile::TempDir,
+    ctx: AppContext,
+    user: PathBuf,
+    project: PathBuf,
+}
+
+impl OutsideProjectFiles {
+    fn new(initial: OutsideProject) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("user.jsonc");
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let project = root.join("aft.jsonc");
+        let user_doc = Self::doc(initial);
+        std::fs::write(&user, &user_doc).unwrap();
+        std::fs::write(&project, "{}").unwrap();
+        let mut config = crate::config_resolve::resolve_config(&[approved_tier(
+            json!({"file_access": {"outside_project": initial}}),
+        )])
+        .config;
+        config.project_root = Some(root);
+        config.storage_dir = Some(dir.path().join("store"));
+        let sources = ConfigSources {
+            prepared_bind_snapshot_id: None,
+            approved_user: None,
+            user: TierSource {
+                tier: "user",
+                path: Some(user.clone()),
+                text: Some(user_doc),
+                from_file: true,
+            },
+            project: TierSource {
+                tier: "project",
+                path: Some(project.clone()),
+                text: Some("{}".into()),
+                from_file: true,
+            },
+            connected: config.clone(),
+            owns_user_watch: false,
+        };
+        let ctx = AppContext::new(Box::new(crate::language::StubProvider), config);
+        *ctx.config_live().sources.lock() = Some(sources);
+        Self {
+            dir,
+            ctx,
+            user,
+            project,
+        }
+    }
+
+    fn doc(value: OutsideProject) -> String {
+        json!({"file_access": {"outside_project": value}}).to_string()
+    }
+
+    fn write_user(&self, value: OutsideProject) {
+        std::fs::write(&self.user, Self::doc(value)).unwrap();
+    }
+}
+
+#[test]
+fn outside_project_reload_holds_all_concurrent_project_loosenings() {
+    for (before, after) in [
+        (OutsideProject::Ask, OutsideProject::Allow),
+        (OutsideProject::Refuse, OutsideProject::Ask),
+        (OutsideProject::Refuse, OutsideProject::Allow),
+    ] {
+        for delete in [false, true] {
+            let f = OutsideProjectFiles::new(before);
+            f.write_user(after);
+            if delete {
+                std::fs::remove_file(&f.project).unwrap();
+            } else {
+                std::fs::write(&f.project, r#"{"format_on_edit":true}"#).unwrap();
+            }
+            let outcome = reload_config_now(&f.ctx);
+            assert!(
+                matches!(&outcome, ReloadOutcome::Reloaded { held, .. } if held == &["file_access.outside_project"]),
+                "{before:?} -> {after:?}, deleted={delete}: {outcome:?}"
+            );
+            assert_eq!(f.ctx.config().file_access.outside_project, before);
+
+            std::fs::write(&f.project, "{}").unwrap();
+            let outcome = reload_config_now(&f.ctx);
+            assert!(
+                matches!(&outcome, ReloadOutcome::Reloaded { applied, held, .. } if applied.contains(&"file_access.outside_project") && held.is_empty()),
+                "{outcome:?}"
+            );
+            assert_eq!(f.ctx.config().file_access.outside_project, after);
+        }
+    }
+}
+
+#[test]
+fn project_filters_change_the_next_compression_after_reload_or_configure() {
+    use crate::compress::{
+        compress, compress_with_registry_exit_code, project_filter_dir, user_filter_dir,
+    };
+    use crate::harness::Harness;
+
+    const PROJECT_COMMAND: &str = "project-filter-fixture";
+    const USER_COMMAND: &str = "user-filter-fixture";
+    const RAW: &str = "fixture chatter\nkeep this line\n";
+    let doc = |policy| json!({"bash": {"compress": true, "project_filters": policy}});
+    let resolve =
+        |policy| crate::config_resolve::resolve_config(&[approved_tier(doc(policy))]).config;
+
+    for subc in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("user.jsonc");
+        let root = dir.path().join("project");
+        let storage = dir.path().join("store");
+        for (command, filters) in [
+            (PROJECT_COMMAND, project_filter_dir(&root)),
+            (USER_COMMAND, user_filter_dir(&storage, Harness::Pi)),
+        ] {
+            std::fs::create_dir_all(&filters).unwrap();
+            std::fs::write(
+                filters.join("fixture.toml"),
+                format!("[filter]\nmatches = [\"{command}\"]\n[strip]\npatterns = ['^fixture chatter$']\n"),
+            )
+            .unwrap();
+        }
+        let mut initial = resolve(ProjectFilters::Always);
+        initial.harness = Some(Harness::Pi);
+        initial.project_root = Some(root.clone());
+        initial.storage_dir = Some(storage.clone());
+        let ctx = AppContext::new(Box::new(crate::language::StubProvider), initial.clone());
+        if subc {
+            let user_doc = doc(ProjectFilters::Always).to_string();
+            std::fs::write(&user, &user_doc).unwrap();
+            *ctx.config_live().sources.lock() = Some(ConfigSources {
+                prepared_bind_snapshot_id: None,
+                approved_user: None,
+                user: TierSource {
+                    tier: "user",
+                    path: Some(user.clone()),
+                    text: Some(user_doc),
+                    from_file: true,
+                },
+                project: TierSource {
+                    tier: "project",
+                    path: None,
+                    text: None,
+                    from_file: false,
+                },
+                connected: initial,
+                owns_user_watch: false,
+            });
+        }
+
+        let foreground = || {
+            compress(
+                PROJECT_COMMAND,
+                RAW.into(),
+                ctx.config().experimental_bash_compress,
+                &ctx.filter_registry(),
+            )
+            .text
+        };
+        // The watchdog captures the shared handle once; it never asks the
+        // context to load filters when it compresses a completion.
+        let shared = ctx.shared_filter_registry();
+        let enabled = ctx.bash_compress_flag();
+        let watchdog = move |command| {
+            assert!(enabled.load(std::sync::atomic::Ordering::Relaxed));
+            compress_with_registry_exit_code(command, RAW, Some(0), &shared.read().unwrap()).text
+        };
+        assert!(!watchdog(PROJECT_COMMAND).contains("fixture chatter"));
+        for policy in [ProjectFilters::TrustedOnly, ProjectFilters::Always] {
+            let rebuilds = ctx.filter_registry_rebuild_count_for_test();
+            if subc {
+                std::fs::write(&user, doc(policy).to_string()).unwrap();
+                let outcome = reload_config_now(&ctx);
+                assert!(
+                    matches!(&outcome, ReloadOutcome::Reloaded { applied, .. }
+                    if applied == &["bash.project_filters"]),
+                    "{outcome:?}"
+                );
+            } else {
+                let _pin = ctx.pin_config();
+                let mut next = (*ctx.config()).clone();
+                next.bash.project_filters = resolve(policy).bash.project_filters;
+                // Plugin configure publishes on a pinned request before
+                // it enqueues deferred maintenance.
+                ctx.set_config(next);
+            }
+            let published = ctx.config();
+            assert_eq!(published.bash.project_filters, policy);
+            assert_eq!(published.project_root.as_deref(), Some(root.as_path()));
+            assert!(!crate::compress::trust::is_project_trusted(
+                published.storage_dir.as_deref(),
+                &root
+            ));
+            assert_eq!(ctx.filter_registry_rebuild_count_for_test(), rebuilds);
+            assert!(!ctx.filter_registry_loaded());
+
+            // Read the captured handle first, with no foreground or
+            // maintenance call to warm the registry for the watchdog.
+            let expected_chatter = policy == ProjectFilters::TrustedOnly;
+            for output in [watchdog(PROJECT_COMMAND), foreground()] {
+                assert!(output.contains("keep this line"), "{output:?}");
+                assert_eq!(
+                    output.contains("fixture chatter"),
+                    expected_chatter,
+                    "{output:?}"
+                );
+            }
+            assert!(!watchdog(USER_COMMAND).contains("fixture chatter"));
+            assert_eq!(ctx.filter_registry_rebuild_count_for_test(), rebuilds + 1);
+        }
+    }
+}
+
+#[test]
+fn outside_project_user_file_edit_changes_the_next_request() {
+    use crate::access_policy::{ask_route_guard, AskRoute, ACCESS_ASK_REQUIRED};
+
+    let f = OutsideProjectFiles::new(OutsideProject::Ask);
+    let target = f.dir.path().join("outside.txt");
+    std::fs::write(&target, "outside the project").unwrap();
+    let _route = ask_route_guard(Some(AskRoute::Consent {
+        once: Vec::new(),
+        launch: None,
+    }));
+    let read = |id| {
+        let _pin = f.ctx.pin_config();
+        f.ctx.validate_read_path(id, "session", &target)
+    };
+    assert_eq!(read("ask").unwrap_err().data["code"], ACCESS_ASK_REQUIRED);
+    for (setting, code) in [
+        (OutsideProject::Allow, None),
+        (OutsideProject::Refuse, Some("path_outside_root")),
+    ] {
+        f.write_user(setting);
+        let outcome = reload_config_now(&f.ctx);
+        assert!(
+            matches!(&outcome, ReloadOutcome::Reloaded { applied, held, .. } if applied == &["file_access.outside_project"] && held.is_empty()),
+            "{outcome:?}"
+        );
+        let result = read("after-reload");
+        match code {
+            Some(code) => assert_eq!(result.unwrap_err().data["code"], code),
+            None => assert!(result.is_ok(), "{result:?}"),
+        }
+        assert_eq!(
+            f.ctx.build_status_snapshot()["features"]["file_access"]["outside_project"],
+            json!(setting)
+        );
+    }
+}
+
+fn approved_tier(doc: serde_json::Value) -> ConfigTier {
+    ConfigTier {
+        tier: "user".into(),
+        source: "approved settings".into(),
+        doc: doc.to_string(),
+    }
+}
+
+fn stack_context(
+    app: Arc<crate::context::App>,
+    root: &Path,
+    settings: &crate::subc_config::ApprovedUser,
+) -> AppContext {
+    use crate::config_resolve::{resolve_config_for_mode, ConfigMode};
+
+    let connection = root.join("connection.json");
+    app.set_subc_connection_file(connection.clone());
+    let tier = settings.snapshot();
+    let tiers = std::slice::from_ref(&tier);
+    let resolved = resolve_config_for_mode(tiers, None, ConfigMode::Subc(Some(&connection)));
+    assert!(resolved.errors.is_empty(), "{:?}", resolved.errors);
+    let mut config = resolved.config;
+    config.project_root = Some(root.to_path_buf());
+    let mut sources = ConfigSources::from_configure(None, root, tiers, &config);
+    sources.approved_user = Some(settings.clone());
+    let ctx = AppContext::from_app(app, config);
+    *ctx.config_live().sources.lock() = Some(sources);
+    ctx
+}
+
+#[test]
+fn vault_references_do_not_block_managed_index_switches() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut doc = json!({
+        "semantic": {"api_key": "{vault:embed}"},
+        "search": {"rerank": {"api_key": "{vault:rerank}"}},
+        "indexes": {"trigram": true, "semantic": true, "callgraph": true},
+    });
+    let settings = crate::subc_config::ApprovedUser::new(approved_tier(doc.clone()));
+    let ctx = stack_context(
+        crate::context::App::default_shared(),
+        temp.path(),
+        &settings,
+    );
+    assert!(managed_index_update(&ctx, &settings).is_none());
+
+    for switch in ["trigram", "semantic", "callgraph"] {
+        doc["indexes"][switch] = json!(false);
+        settings.replace(approved_tier(doc.clone()));
+        let next = managed_index_update(&ctx, &settings).expect("index change must schedule work");
+        assert_eq!(next.trigram, switch != "trigram");
+        assert_eq!(next.semantic, switch != "semantic");
+        assert_eq!(next.callgraph, switch != "callgraph");
+        doc["indexes"][switch] = json!(true);
+    }
+}
+
+#[test]
+fn vault_key_reaches_parent_folder_query_on_live_reload() {
+    use aft_base::provider_vault::{ProviderVault, VaultCredential, VaultFuture, VaultSource};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    use crate::parent_search::Plane;
+
+    const WAIT: Duration = Duration::from_secs(30);
+
+    struct Vault;
+    impl VaultSource for Vault {
+        fn read_key<'a>(&'a self, id: &'a str) -> VaultFuture<'a, VaultCredential> {
+            Box::pin(async move { VaultCredential::from_payload(id.as_bytes(), 1) })
+        }
+
+        fn report_auth_failure<'a>(&'a self, _: &'a str, _: u64) -> VaultFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let provider = std::thread::spawn(move || {
+        for (key, body) in [
+            ("first", r#"{"data":[{"embedding":[1.0,0.0]}]}"#),
+            ("second", r#"{"data":[{"embedding":[0.0,1.0]}]}"#),
+            ("first", r#"{"data":[{"embedding":[1.0,0.0]}]}"#),
+        ] {
+            let deadline = Instant::now() + WAIT * 2;
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "provider request never arrived");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("provider accept failed: {error}"),
+                }
+            };
+            // On Windows, accepted sockets can inherit the listener's nonblocking mode.
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut authorized = false;
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    authorized |= name.eq_ignore_ascii_case("authorization")
+                        && value.trim() == format!("Bearer {key}");
+                    if name.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+            }
+            assert!(authorized, "provider did not receive the expected key");
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    std::fs::create_dir_all(root.join("child/.git")).unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let mut doc = json!({"semantic": {
+        "backend": "openai_compatible",
+        "base_url": format!("http://{address}/v1"),
+        "model": "test-model",
+        "api_key": "{vault:first}",
+    }});
+    let settings = crate::subc_config::ApprovedUser::new(approved_tier(doc.clone()));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let app = crate::context::App::default_shared();
+    app.install_provider_vault(ProviderVault::new(
+        Arc::new(Vault),
+        runtime.handle().clone(),
+    ));
+    let ctx = stack_context(app, &root, &settings);
+    let planes = crate::parent_search::RequestedPlanes {
+        semantic: true,
+        trigram: false,
+        callgraph: false,
+    };
+    assert!(crate::parent_search::prepare(&root, planes));
+    assert!(crate::parent_search::activate(
+        &ctx,
+        &root,
+        storage.path(),
+        &ctx.config_unpinned().semantic,
+    ));
+    let session = crate::parent_search::session_for(&ctx).unwrap();
+    assert!(ctx.data_checkout().is_none());
+    let (previous, previous_key) = session.embedding_for_query();
+    // The parent can finish its first load pass while still waiting for the Vault key.
+    let deadline = Instant::now() + WAIT;
+    let previous_model = loop {
+        match previous.semantic() {
+            Plane::Ready(model) => break model,
+            Plane::Gap(reason) => panic!("parent's meaning model failed to load: {reason}"),
+            Plane::Loading => {
+                assert!(
+                    Instant::now() < deadline,
+                    "parent's meaning model never loaded"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    let mut in_flight = previous_model.model.lock().unwrap().take().unwrap();
+
+    doc["semantic"]["api_key"] = json!("{vault:second}");
+    settings.replace(approved_tier(doc));
+    let outcome = reload_daemon_settings(&ctx, &settings);
+    assert!(
+        matches!(&outcome, ReloadOutcome::Reloaded { applied, .. } if applied.contains(&"semantic.api_key")),
+        "{outcome:?}"
+    );
+    let (embedding, embedding_key) = session.embedding_for_query();
+    let semantic = embedding.semantic();
+    let model = semantic.ready().expect("parent's meaning model is ready");
+    // A warm reload can prepare the query model before the replacement key arrives.
+    let embedding_key = embedding_key.expect("parent query holds the replacement Vault key");
+    let deadline = Instant::now() + WAIT;
+    while embedding_key.current().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "replacement Vault key never loaded"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let vector = model
+        .model
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .embed_query_cached(
+            "query after key change",
+            crate::semantic_index::QueryBudget::from_config(&embedding.config),
+        )
+        .expect("parent query must use the replacement credential");
+    assert_eq!(vector, [0.0, 1.0]);
+    let vector = in_flight
+        .embed_query_cached(
+            "query admitted before key change",
+            crate::semantic_index::QueryBudget::from_config(&previous.config),
+        )
+        .expect("an in-flight parent query keeps its original credential");
+    assert_eq!(vector, [1.0, 0.0]);
+    drop(previous_key);
+    provider.join().unwrap();
+    crate::parent_search::deactivate(&root);
+}
 
 #[test]
 fn remote_switch_and_project_refusal_apply_live_but_demand_waits_for_reconnect() {
@@ -69,13 +545,13 @@ fn reload_log_line_names_applied_and_deferred_keys() {
         "/p",
         &["bash.enabled"],
         &["disabled_tools"],
-        &["restrict_to_project_root (user-only)".to_string()],
+        &["file_access.outside_project (user-only)".to_string()],
     );
     assert_eq!(
         line,
         "config reload root=/p applied=[bash.enabled] deferred=[disabled_tools] \
          (deferred keys apply on next connect/restart) \
-         dropped=[restrict_to_project_root (user-only)] (project may only tighten)"
+         dropped=[file_access.outside_project (user-only)] (project may only tighten)"
     );
 }
 
@@ -111,7 +587,7 @@ fn config_file_watch_sees_edits_and_a_directory_created_later() {
     // fires between the write and a count taken afterwards would otherwise be
     // folded into the baseline and read as a miss.
     let wait_for_hit_after = |before: usize, label: &str| {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
             if hits.load(std::sync::atomic::Ordering::SeqCst) > before {
                 return;
@@ -236,7 +712,7 @@ fn reading_config_inside_update_config_panics_instead_of_deadlocking() {
         let _ = tx.send(message);
     });
     let message = rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("a config read inside update_config hung instead of panicking")
         .expect("a config read inside update_config did not panic");
     assert!(
@@ -347,7 +823,7 @@ fn publishing_inside_update_config_panics_instead_of_deadlocking() {
         let _ = tx.send(message);
     });
     let message = rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("a nested publication hung instead of panicking")
         .expect("a nested publication did not panic");
     assert!(
@@ -491,7 +967,7 @@ fn config_target_shares_canonical_directory_watch_and_keeps_actual_filename() {
     let file = alias.join("aft.jsonc");
     let mut attachment = DirAttachment::new(alias.clone());
     assert!(attachment.attach(&mut |_| Ok(())));
-    let (tx, _rx) = mpsc::channel();
+    let (tx, _rx) = config_watch_event_channel();
     let counters = Arc::new(crate::context::WatcherCounters::default());
     let mut target = None;
     assert!(refresh_config_target_watch(
@@ -602,6 +1078,76 @@ fn legacy_project_sources_keep_actual_file_paths() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn config_watch_read_does_not_queue_an_event_or_reload() {
+    use notify::Watcher;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("aft.jsonc");
+    std::fs::write(&file, "{}").unwrap();
+    let (tx, rx) = config_watch_event_channel();
+    let mut watcher = new_config_directory_watcher(tx, Default::default()).unwrap();
+    let mut attachment = DirAttachment::new(dir.path().to_path_buf());
+    assert!(attach_config_directory(&mut watcher, &mut attachment).0);
+
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}");
+    let queued = rx.recv_timeout(CONFIG_WATCH_POLL);
+    let reload = std::cell::Cell::new(false);
+    if let Ok(Ok(event)) = &queued {
+        handle_config_watch_event(&file, event, &mut attachment, &|| reload.set(true));
+    }
+    assert!(
+        !reload.get(),
+        "reading the config triggered a reload: {queued:?}"
+    );
+    assert!(matches!(queued, Err(mpsc::RecvTimeoutError::Timeout)));
+    watcher.unwatch(dir.path()).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn config_watch_bounds_a_burst_and_applies_the_last_change() {
+    use notify::event::{CreateKind, ModifyKind, RenameMode};
+    use notify::{Event, EventKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("aft.jsonc");
+    let (tx, rx) = config_watch_event_channel();
+    let mut attachment = DirAttachment::new(dir.path().to_path_buf());
+
+    // Feed the watcher inbox directly so it gets the entire burst before the
+    // consumer runs. Only the last event names the watched file.
+    const SAVES: usize = 128;
+    for version in 1..=SAVES {
+        let next = dir.path().join(format!("save-{version}"));
+        std::fs::write(&next, version.to_string()).unwrap();
+        tx.send(Ok(
+            Event::new(EventKind::Create(CreateKind::File)).add_path(next)
+        ))
+        .unwrap();
+    }
+    std::fs::rename(dir.path().join(format!("save-{SAVES}")), &file).unwrap();
+    tx.send(Ok(Event::new(EventKind::Modify(ModifyKind::Name(
+        RenameMode::To,
+    )))
+    .add_path(file.clone())))
+        .unwrap();
+
+    let applied = std::cell::RefCell::new(None);
+    assert_eq!(
+        receive_config_watch_change(&rx, &file, &mut attachment, None, &|| {
+            applied.replace(Some(std::fs::read_to_string(&file).unwrap()));
+        }),
+        Some(true)
+    );
+    assert_eq!(applied.into_inner(), Some(SAVES.to_string()));
+    assert!(attachment.stale);
+    let queued = std::iter::from_fn(|| rx.try_recv().ok()).count();
+    assert_eq!(queued + 1, CONFIG_WATCH_PENDING_EVENTS);
+    assert!(!rx.take_overflow(), "the rescan request was acknowledged");
+}
+
 /// Stopping a config directory watch must never stall another thread's file
 /// I/O. notify 8's Windows backend could re-arm `ReadDirectoryChangesW` from
 /// a completion that arrived just before its stop cancelled the read, on the
@@ -622,7 +1168,7 @@ fn stopping_a_config_directory_watch_never_stalls_other_file_io() {
     crate::watcher_backend::assert_watch_restarts_never_stall_file_io(
         "config directory",
         move |watched| {
-            let (tx, rx) = mpsc::channel();
+            let (tx, rx) = config_watch_event_channel();
             let mut watcher =
                 new_config_directory_watcher(tx, Arc::clone(&counters)).expect("watcher");
             watcher

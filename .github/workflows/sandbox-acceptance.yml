@@ -7,6 +7,10 @@ on:
 permissions:
   contents: read
 
+# CI builds are one-shot, so incremental compilation only adds disk writes.
+env:
+  CARGO_INCREMENTAL: "0"
+
 jobs:
   linux:
     name: Sandbox acceptance (Linux bubblewrap)
@@ -97,40 +101,31 @@ jobs:
           fi
 
   macos:
-    name: Sandbox acceptance (Mac mini Seatbelt)
-    runs-on: [self-hosted, mac-mini]
-    # MOTOR manages the build fleet that normally shares this host.
-    # Each job timeout includes 50 minutes for MOTOR to drain the fleet VMs.
-    timeout-minutes: 95
-    # The git osxkeychain oracle stays off here (no AFT_REQUIRE_ACCEPTANCE_OSXKEYCHAIN):
-    # the runner's processes have no user login session, so the helper sees
-    # the System keychain. The security CLI pair still measures the keychain block.
+    name: Sandbox acceptance (macOS Seatbelt)
+    runs-on: macos-26
+    timeout-minutes: 45
+    # Leave the optional Git osxkeychain probe off: it needs a user login session.
+    # If gh cannot see the fixture in its search list, the security CLI still
+    # tests the disposable keychain by path.
     steps:
       - uses: actions/checkout@v5
-        id: checkout
         with:
           persist-credentials: false
-      - name: Acquire MOTOR macOS hold
-        id: macos-hold
-        uses: ./.github/actions/macos-hold
-        with:
-          phase: acquire
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Require and unlock the Mac mini test keychain
+      - name: Create and unlock a disposable acceptance keychain
         shell: bash
         run: |
-          default=$(security default-keychain -d user)
-          default=${default#*\"}
-          default=${default%\"}
-          if [[ "$default" != /Users/ghrunner/Library/Keychains/ci.keychain-db ]]; then
-            echo '::error::The Mac mini runner must use its provisioned ci.keychain as the default keychain.'
-            exit 1
-          fi
-          security unlock-keychain -p "" "$default"
-          printf 'AFT_ACCEPTANCE_KEYCHAIN=%s\n' "$default" >> "$GITHUB_ENV"
+          keychain="$HOME/Library/Keychains/aft-sandbox-acceptance.keychain-db"
+          password=$(openssl rand -hex 32)
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -u -t 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security list-keychains -d user -s "$keychain"
+          security default-keychain -d user -s "$keychain"
+          printf 'AFT_ACCEPTANCE_KEYCHAIN=%s\n' "$keychain" >> "$GITHUB_ENV"
       - name: Run the role and credential acceptance matrix
         shell: bash
         run: |
@@ -156,13 +151,3 @@ jobs:
           bash crates/aft/tests/sandbox_acceptance/ci-test.sh \
             cargo test --features test-hooks -p agent-file-tools --test worker_jail -- \
             worker_gh_read_t8_first_bound_read_uses_broker_with_credentials_denied --exact --nocapture
-      - name: Clean native test processes
-        if: always() && steps.macos-hold.outcome == 'success'
-        uses: ./.github/actions/native-ci-state
-        with:
-          phase: cleanup
-      - name: Release MOTOR macOS hold
-        if: always() && steps.checkout.outcome == 'success'
-        uses: ./.github/actions/macos-hold
-        with:
-          phase: release

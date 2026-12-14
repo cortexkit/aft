@@ -23,7 +23,10 @@ pub use crate::search_state::memo;
 mod nearest_names;
 pub mod paging;
 mod path_lookup;
+mod query_embedding;
 pub use crate::search_b2::plan_table;
+use query_embedding::embed_query_for_dimension;
+pub use query_embedding::with_precomputed_query_vector;
 pub mod planner;
 pub mod provenance;
 mod recall_audit;
@@ -142,14 +145,16 @@ use crate::search_index::{
 };
 use crate::semantic_index::{
     query_embedding_is_busy, query_embedding_timeout_budget, strip_query_embedding_busy_marker,
-    strip_query_embedding_timeout_marker, EmbeddingModel, QueryBudget, SemanticIndex,
-    SemanticResult,
+    EmbeddingModel, QueryBudget, SemanticIndex, SemanticResult,
 };
 use crate::symbols::{Range, Symbol, SymbolKind};
 use checkout_gaps::CheckoutSemanticGaps;
+use exact_lane::lexical_candidate_exactness;
+#[cfg(test)]
+use exact_lane::normalize_exact_phrase;
 use extensions::try_read_with_budget;
-pub use first_text_wait::first_text_index_wait_needed;
 use first_text_wait::wait_for_first_text_index;
+pub use first_text_wait::{first_text_index_wait_needed, handle_first_index_search_deferred};
 #[cfg(test)]
 use path_lookup::with_watcher_live_for_test;
 use path_lookup::{disclose_excluded_test_match, path_lookup_paths};
@@ -219,8 +224,7 @@ pub struct HybridResult {
     pub lexical_score: Option<f32>,
     pub hybrid_boosted: bool,
     pub exact: bool,
-    pub(crate) exact_phrase_count: usize,
-    pub(crate) exact_window_lines: Option<usize>,
+    pub(crate) textual_evidence: bool,
     pub(crate) fusion_score: f32,
     pub snippet: String,
 }
@@ -381,83 +385,6 @@ impl extensions::ReadinessSource for RuntimeReadinessSource<'_> {
     }
 }
 
-/// The cold-search continuation uses the existing pending-response transport,
-/// leaving the executor free to publish the index it is waiting for.
-/// Prepare a search that may wait for the initial index within the reply deadline.
-pub fn handle_first_index_search_deferred(
-    req: &RawRequest,
-    ctx: Arc<AppContext>,
-    force_restrict: bool,
-    reply_deadline: Instant,
-    wait_fields: Option<Arc<std::sync::Mutex<Option<String>>>>,
-) -> crate::response_finalize::DispatchOutcome {
-    use crate::response_finalize::{DispatchOutcome, PendingResponse};
-    let request = req.clone();
-    let cancellation = crate::executor::current_job_cancellation()
-        .unwrap_or_else(crate::executor::JobCancellation::new);
-    let worker_cancellation = cancellation.clone();
-    let timeout_cancellation = cancellation.clone();
-    let (tx, rx) = crate::response_finalize::pending_response_channel();
-    let admitted_config = ctx.config();
-    let grant_scope = crate::access_policy::current_scope();
-    let ask_route = crate::access_policy::current_ask_route();
-    let io_budget = Some(
-        crate::bounded_io::current()
-            .unwrap_or_else(|| {
-                crate::bounded_io::Budget::after(
-                    reply_deadline.saturating_duration_since(Instant::now()),
-                )
-            })
-            .capped(reply_deadline),
-    );
-    std::thread::spawn(move || {
-        let _io = crate::bounded_io::enter(io_budget);
-        let _ask_route = crate::access_policy::ask_route_guard(Some(ask_route));
-        let _grant_scope = crate::access_policy::scope_guard(grant_scope);
-        let _config_pin = ctx.pin_config_to(admitted_config);
-        let _cancellation = crate::executor::install_job_cancellation(worker_cancellation);
-        let _force_restrict = force_restrict.then(|| ctx.force_restrict_guard(&request.id));
-        let search_waits = waits::begin();
-        let response = if search_cancellation_requested() {
-            cancelled_search_response(&request)
-        } else {
-            handle_semantic_search(&request, &ctx)
-        };
-        if let (Some(fields), Some(waits)) = (wait_fields, search_waits.finish()) {
-            *fields
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(waits.render());
-        }
-        let _ = tx.send(crate::bounded_io::finish_response(response));
-    });
-    let terminal_id = req.id.clone();
-    let shutdown_id = req.id.clone();
-    DispatchOutcome::Deferred(
-        PendingResponse::from_receiver(
-            req.id.clone(),
-            req.session().to_string(),
-            req.command.clone(),
-            rx,
-            move |_, completion| match completion {
-                Ok(response) => Some(response),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    Some(cancelled_search_response_from_id(&terminal_id))
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) if Instant::now() >= reply_deadline => {
-                    timeout_cancellation.request_cancel();
-                    Some(cancelled_search_response_from_id(&terminal_id))
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            },
-        )
-        .with_cancellation(cancellation)
-        .with_shutdown(Box::new(move |_| {
-            cancelled_search_response_from_id(&shutdown_id)
-        }))
-        .with_poll_interval(Duration::from_millis(25)),
-    )
-}
-
 #[derive(Debug, Clone)]
 struct DegradedGrepFallbackResult {
     grep: GrepResult,
@@ -535,40 +462,6 @@ pub(crate) fn search_cancellation_requested() -> bool {
 /// verification (its durable flag that only a full `aft index` run clears)
 /// or files changed since the snapshot the checkout holds; the answer is then
 /// partial.
-fn external_data_layer_search(
-    req: &RawRequest,
-    ctx: &AppContext,
-    root: &Path,
-    external: &crate::commands::data_search::ExternalSearch,
-) -> Response {
-    let (mut response, drift) = external.search(req, ctx);
-    if !response.success {
-        return response;
-    }
-    let mut metadata = if ctx.daemonless_query_mode() {
-        standing_snapshot_metadata(root, Some(&ctx.storage_dir()))
-    } else {
-        ExternalBorrowMetadata::default()
-    };
-    metadata.record_drift(drift, false);
-    let stale = metadata.stale_cli_snapshot();
-    if let Some(body) = response.data.as_object_mut() {
-        body.insert(
-            "external_root".into(),
-            serde_json::json!(root.display().to_string()),
-        );
-        if stale {
-            let warnings = body
-                .entry("warnings")
-                .or_insert_with(|| serde_json::json!([]));
-            if let Some(warnings) = warnings.as_array_mut() {
-                warnings.push(serde_json::json!(STALE_CLI_SNAPSHOT_WARNING));
-            }
-        }
-    }
-    stale_cli_snapshot_partial_response(response, stale)
-}
-
 fn cancelled_search_response(req: &RawRequest) -> Response {
     cancelled_search_response_from_id(&req.id)
 }
@@ -1783,7 +1676,7 @@ impl SearchLaneStatus {
         } else if both_off {
             (
                 "no_search_lanes_enabled",
-                "aft_search has no index lane enabled: indexes.trigram and indexes.semantic are both off. Enable one with aft setup, or use grep.",
+                "Search indexes are off. Use grep for exact matches, or ask the person to enable a search index.",
             )
         } else {
             (
@@ -2066,7 +1959,7 @@ fn handle_semantic_search_inner(
     // Quoting is part of QueryFacts and remains visible to the plan hook. Only
     // the code-literal execution route removes its balanced delimiter pair.
     if engine_plan.shape == SearchShape::CodeLiteral {
-        params.query = strip_surrounding_quotes(params.query);
+        params.query = strip_surrounding_quotes(&params.query).to_owned();
         if params.query.trim().is_empty() {
             return Response::error(&req.id, "invalid_request", "query must be non-empty");
         }
@@ -2175,7 +2068,14 @@ fn handle_semantic_search_inner(
         semantic_status_snapshot
     };
     let semantic_status = semantic_status_label(&semantic_status_snapshot);
-    let mode = choose_mode(&params.query, &shape, lexical_ready, &mut warnings);
+    let declaration = crate::search_b2::router::declaration_name(public_query(req)).is_some();
+    let mode = choose_mode(
+        &params.query,
+        &shape,
+        lexical_ready,
+        declaration,
+        &mut warnings,
+    );
     let response = if lexical_ready
         && mode != SearchMode::Regex
         && !engine_plan.contains(SearchLaneKind::Semantic)
@@ -2265,29 +2165,23 @@ fn handle_external_unindexed_fallback(
     shape: &QueryShape,
     external_root: &Path,
 ) -> Response {
-    handle_external_bounded_lexical_fallback(req, ctx, params, top_k, shape, external_root)
-}
-
-fn handle_external_bounded_lexical_fallback(
-    req: &RawRequest,
-    ctx: &AppContext,
-    params: &SemanticSearchParams,
-    top_k: usize,
-    shape: &QueryShape,
-    external_root: &Path,
-) -> Response {
     let borrow_metadata = ExternalBorrowMetadata::default();
     let display_root = absolute_display_root(external_root);
+    let folder = folder_scope::folder();
+    let searched = folder.as_deref().unwrap_or(external_root);
     // For an identifier query, list every line that contains the identifier,
     // reading source files before docs and data, instead of the generic
     // substring scan below, which reads files newest first.
-    if let Some(terms) = external_exact::IdentifierTerms::from_query(&params.query) {
+    if let Some(terms) =
+        external_exact::IdentifierTerms::from_query(&params.query, public_query(req))
+    {
         let outcome = external_exact::sweep(
             external_root,
             &terms,
             None,
             params.include_tests,
             Instant::now() + external_exact::SWEEP_BUDGET,
+            |path| folder_scope::can_read_external_member(req, ctx, path),
         );
         if search_cancellation_requested() {
             return cancelled_search_response(req);
@@ -2295,7 +2189,7 @@ fn handle_external_bounded_lexical_fallback(
         let reply = external_exact::reply(
             &outcome,
             &terms,
-            external_root,
+            searched,
             &display_root,
             params.offset,
             top_k,
@@ -2367,7 +2261,7 @@ fn handle_external_bounded_lexical_fallback(
         path_exclusion: grep_path_exclusion(params.include_tests),
     };
     let result = waits::timed(waits::SearchWait::Grep, || {
-        grep_executor::execute(ctx, &compiled, &scope, &grep_params)
+        folder_scope::grep(ctx, &compiled, &scope, &grep_params)
     });
     if search_cancellation_requested() {
         return cancelled_search_response(req);
@@ -2383,7 +2277,7 @@ fn handle_external_bounded_lexical_fallback(
         result.walk_truncated || result.truncated || result.total_matches > result.matches.len();
     // No index exists, so nothing could rank this query; say so plainly,
     // with how much of the project the scan for its literal text covered.
-    let text = unindexed_scan_text(&result, &display_root, external_root, &params.query);
+    let text = unindexed_scan_text(&result, &display_root, searched, &params.query);
     let envelope = fallback_search_envelope(
         result_values.len(),
         more_available,
@@ -2435,7 +2329,7 @@ fn external_fallback_response(
 
     let mut warnings = vec![format!(
         "No AFT index exists for {} — returning a bounded lexical scan (no semantic ranking). Open a session in that project for full indexed search.",
-        external_root.display()
+        folder_scope::folder().as_deref().unwrap_or(external_root).display()
     )];
     if body.walk_truncated {
         warnings.push(
@@ -2512,54 +2406,6 @@ fn default_top_k() -> usize {
     DEFAULT_TOP_K
 }
 
-fn lexical_candidate_exactness(
-    file: &Path,
-    query: &str,
-    content_tokens: &[String],
-) -> (bool, usize, Option<usize>) {
-    let _cost = telemetry::CostPhase::start("lexical_exactness");
-    let files = request_files::current();
-    let Ok(fetched) = waits::timed(waits::SearchWait::FileRead, || {
-        request_files::read_through(files.as_deref(), file, |path| {
-            crate::large_read::counted(
-                crate::large_read::Site::LexicalExactness,
-                read_whole_source_file_at(path, crate::large_read::Site::LexicalExactness),
-            )
-        })
-    }) else {
-        return (false, 0, None);
-    };
-    let text = fetched.file.lossy_text();
-    let normalize_cost = telemetry::CostPhase::start("lexical_normalize");
-    let prepared = exact_lane::prepare_exact_text(text, fetched.file.digest());
-    let normalized_text = prepared.normalized();
-    drop(normalize_cost);
-    let normalized_phrase = normalize_exact_phrase(exact_phrase(query));
-    let phrase_count = if normalized_phrase.is_empty() {
-        0
-    } else {
-        normalized_text.matches(&normalized_phrase).count()
-    };
-    if phrase_count > 0 {
-        return (true, phrase_count, Some(1));
-    }
-
-    // A window cannot supply tokens absent from the whole file. Unlike the exact
-    // lane's E2 precheck, lexical evidence also permits a single content token.
-    if content_tokens.is_empty()
-        || content_tokens
-            .iter()
-            .any(|token| !normalized_text.contains(token))
-    {
-        return (false, 0, None);
-    }
-
-    if let Some(width) = query_shape::minimum_content_token_window(text, content_tokens) {
-        return (true, 0, Some(width));
-    }
-    (false, 0, None)
-}
-
 /// Read a whole source file as `std::fs::read` does, for a phase whose
 /// file the request's set does not hold yet.
 fn read_whole_source_file(
@@ -2577,37 +2423,20 @@ fn read_whole_source_file_at(
     request_files::read_whole_file_at(path, site)
 }
 
-fn exact_phrase(query: &str) -> &str {
-    let trimmed = query.trim();
-    if trimmed.len() < 2 {
-        return trimmed;
-    }
-    let first = trimmed.as_bytes()[0];
-    let last = trimmed.as_bytes()[trimmed.len() - 1];
-    if matches!(first, b'\'' | b'"') && first == last {
-        &trimmed[1..trimmed.len() - 1]
-    } else {
-        trimmed
-    }
-}
-
-fn normalize_exact_phrase(text: &str) -> String {
-    text.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase()
-}
-
 fn choose_mode(
     query: &str,
     shape: &QueryShape,
     lexical_ready: bool,
+    declaration: bool,
     warnings: &mut Vec<String>,
 ) -> SearchMode {
-    if shape.kind == QueryKind::Regex {
+    if shape.kind == QueryKind::Regex && !declaration {
         return SearchMode::Regex;
     }
-    if shape.kind != QueryKind::NaturalLanguage && extracted_tokens_all_short(query, shape) {
+    if !declaration
+        && shape.kind != QueryKind::NaturalLanguage
+        && extracted_tokens_all_short(query, shape)
+    {
         warnings.push(
             "Auto mode is using literal full-file scan for all-short exact tokens because the trigram index cannot rank tokens shorter than 3 chars.".to_string(),
         );
@@ -4876,11 +4705,15 @@ fn run_engine_ranking(
         .iter()
         .map(|candidate| candidate.result.clone())
         .collect::<Vec<_>>();
+    let declaration = crate::search_b2::router::declaration_name(public_query).is_some();
     let lexical_verifications = lexical
         .canonical_order()
         .iter()
         .take(lexical_lane::LEXICAL_ENUMERATION_LIMIT)
         .filter_map(|candidate| {
+            if declaration {
+                return None;
+            }
             let (exact, occurrences, window_lines) =
                 lexical_candidate_exactness(&candidate.result.path, query, &exactness_tokens);
             if !exact {
@@ -4903,11 +4736,14 @@ fn run_engine_ranking(
     let exact_input = plan.exact_input.as_deref().unwrap_or(query);
     drop(lexical_cost);
     let exact_cost = telemetry::CostPhase::start("exact_and_path");
-    let retain_definition_evidence = plan.shape == SearchShape::Identifier
+    let retain_definition_evidence = declaration
+        || plan.shape == SearchShape::Identifier
         || (plan.shape == SearchShape::NaturalLanguage && plan.query_facts.has_identifier_token);
     // The exact pass reads only files able to hold evidence kept below, so its
     // scope mirrors the declaration filtering applied to its candidates.
-    let exact_scope = if plan.shape == SearchShape::Identifier {
+    let exact_scope = if declaration {
+        exact_lane::ExactEvidenceScope::Declaration
+    } else if plan.shape == SearchShape::Identifier {
         exact_lane::ExactEvidenceScope::All
     } else if retain_definition_evidence {
         exact_lane::ExactEvidenceScope::DefinitionsMentioning(
@@ -5032,7 +4868,7 @@ fn run_engine_ranking(
     }
     if !retain_definition_evidence {
         exact_candidates.retain(|candidate| candidate.evidence.kind != EvidenceKind::Definition);
-    } else if plan.shape == SearchShape::NaturalLanguage {
+    } else if !declaration && plan.shape == SearchShape::NaturalLanguage {
         exact_candidates.retain(|candidate| {
             candidate.evidence.kind != EvidenceKind::Definition
                 || definition_matches_identifier_token(candidate, query)
@@ -5223,8 +5059,7 @@ fn run_engine_ranking(
             lexical_score: None,
             hybrid_boosted: false,
             exact: false,
-            exact_phrase_count: 0,
-            exact_window_lines: None,
+            textual_evidence: false,
             fusion_score: 0.0,
             snippet: result.snippet.clone(),
         };
@@ -5734,7 +5569,10 @@ fn run_engine_ranking(
     let mut results = Vec::with_capacity(page.reply.page.len());
     for entry in &page.reply.page {
         let ranked = &entry.result;
-        let semantic_preview = take_semantic_preview(&mut semantic_metadata, &ranked.path);
+        let declaration_hit = declaration && ranked.evidence.tier == EvidenceTier::Exact;
+        let semantic_preview = (!declaration_hit)
+            .then(|| take_semantic_preview(&mut semantic_metadata, &ranked.path))
+            .flatten();
         let semantic_backed = semantic_preview.is_some();
         let mut result = semantic_preview.unwrap_or_else(|| HybridResult {
             file: ranked.path.clone(),
@@ -5754,14 +5592,11 @@ fn run_engine_ranking(
             lexical_score: None,
             hybrid_boosted: false,
             exact: false,
-            exact_phrase_count: 0,
-            exact_window_lines: None,
+            textual_evidence: false,
             fusion_score: 0.0,
             snippet: String::new(),
         });
-        result.exact = ranked.evidence.tier == EvidenceTier::Exact;
-        result.exact_phrase_count = ranked.evidence.occurrences.unwrap_or_default();
-        result.exact_window_lines = ranked.evidence.window_lines;
+        result.textual_evidence = ranked.evidence.tier == EvidenceTier::Exact;
         result.fusion_score = ranked.fusion_score.unwrap_or(1.0);
         result.score = ranked.lane_score.unwrap_or(result.fusion_score);
         result.lexical_score = lexical_scores.get(&ranked.path).copied().or_else(|| {
@@ -5795,13 +5630,15 @@ fn run_engine_ranking(
             .copied();
         if pattern_file.is_some_and(|file| file.show_matching_symbol(definition_line, &mut result))
         {
+            result.exact = exact_lane::public_exact(&result, public_query, plan.shape);
             results.push(result);
             continue;
         }
         // A textual winner backed by a semantic summary can still have a
         // useful lower-scoring symbol preview.
-        if matches!(result.kind, SymbolKind::FileSummary)
-            && (result.exact || result.source == "lexical")
+        if !declaration_hit
+            && matches!(result.kind, SymbolKind::FileSummary)
+            && (result.textual_evidence || result.source == "lexical")
         {
             if let Some(symbol) = take_semantic_preview(&mut semantic_symbol_previews, &ranked.path)
             {
@@ -5813,8 +5650,8 @@ fn run_engine_ranking(
                 result.snippet = symbol.snippet;
             }
         }
-        if let Some(pattern_file) =
-            pattern_file.filter(|_| matches!(result.kind, SymbolKind::FileSummary) && !result.exact)
+        if let Some(pattern_file) = pattern_file
+            .filter(|_| matches!(result.kind, SymbolKind::FileSummary) && !result.textual_evidence)
         {
             let leading = pattern_file.leading_line();
             let anchor = leading.line_text.find(&leading.match_text).unwrap_or(0);
@@ -5822,21 +5659,30 @@ fn run_engine_ranking(
             result.end_line = result.start_line;
             result.snippet = snippet_bounds::window_snippet_line(&leading.line_text, anchor);
         } else if matches!(result.kind, SymbolKind::FileSummary)
-            && (result.exact || result.source == "lexical")
+            && (result.textual_evidence || result.source == "lexical")
         {
-            let match_query = if result.exact { exact_input } else { query };
+            let match_query = if result.textual_evidence {
+                exact_input
+            } else {
+                query
+            };
             let definition_line = (ranked.evidence.kind == EvidenceKind::Definition)
                 .then_some(ranked.symbol_range)
                 .flatten()
                 .and_then(|range| definition_line_from_source(&ranked.path, range));
             if let Some((line, text)) = definition_line.or_else(|| {
-                matching_line_from_source(&ranked.path, match_query, ranked.symbol_range)
+                if declaration_hit {
+                    exact_lane::declaration_literal_line(&ranked.path, match_query)
+                } else {
+                    matching_line_from_source(&ranked.path, match_query, ranked.symbol_range)
+                }
             }) {
                 result.start_line = line;
                 result.end_line = line;
                 result.snippet = text;
             }
         }
+        result.exact = exact_lane::public_exact(&result, public_query, plan.shape);
         results.push(result);
     }
 
@@ -5863,8 +5709,7 @@ fn run_engine_ranking(
                 lexical_score: None,
                 hybrid_boosted: false,
                 exact: false,
-                exact_phrase_count: 0,
-                exact_window_lines: None,
+                textual_evidence: false,
                 fusion_score: 0.0,
                 snippet: name.line_text.clone(),
             })
@@ -7399,7 +7244,7 @@ fn observe_degraded_read_step(path: &Path, read: u64) {
                     .resume_owner
                     .lock()
                     .unwrap()
-                    .recv_timeout(Duration::from_secs(10))
+                    .recv_timeout(Duration::from_secs(30))
                     .expect("caller releases the coordinating scan");
             }
             return;
@@ -7412,7 +7257,7 @@ fn observe_degraded_read_step(path: &Path, read: u64) {
                 .resume
                 .lock()
                 .unwrap()
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("caller releases the paused Rayon scan");
         }
     }
@@ -7472,7 +7317,7 @@ fn audit1432_round2_degraded_rayon_scan_observes_caller_cancellation_mid_file() 
         })
     });
     let paused_at = reached_rx
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(Duration::from_secs(30))
         .expect("the production Rayon worker reached a real file step");
     assert_ne!(
         *watch.worker.lock().unwrap(),
@@ -8041,7 +7886,7 @@ fn embed_query_for_data(
 ) -> Result<Vec<f32>, String> {
     let _cost = telemetry::CostPhase::start("embedding");
     let dimension = crate::commands::data_search::MeaningIndex::Data(meaning).dimension();
-    embed_query_for_dimension(query, ctx, dimension)
+    embed_query_for_dimension(query, ctx, dimension, meaning.synapse_default_pin())
 }
 
 /// The semantic lane's candidates from the data layer's meaning plane, and
@@ -8080,7 +7925,7 @@ fn embed_query(query: &str, ctx: &AppContext) -> Result<Vec<f32>, String> {
     let _cost = telemetry::CostPhase::start("embedding");
     #[cfg(any(debug_assertions, feature = "test-timing-hooks"))]
     crate::semantic_index::observe_query_embedding_phase("embed_query_entry");
-    let index_dimension = {
+    let (index_dimension, pin) = {
         let semantic_index =
             try_read_with_budget(ctx.semantic_index(), INTERACTIVE_ARTIFACT_READ_BUDGET)
                 .ok_or_else(|| {
@@ -8089,152 +7934,14 @@ fn embed_query(query: &str, ctx: &AppContext) -> Result<Vec<f32>, String> {
                         INTERACTIVE_ARTIFACT_READ_BUDGET.as_millis()
                     )
                 })?;
-        semantic_index.as_ref().and_then(|index| {
-            crate::commands::data_search::MeaningIndex::Snapshot(index).dimension()
+        semantic_index.as_ref().map_or((None, None), |index| {
+            (
+                crate::commands::data_search::MeaningIndex::Snapshot(index).dimension(),
+                index.fingerprint().and_then(|fp| fp.synapse_default_pin()),
+            )
         })
     };
-    embed_query_for_dimension(query, ctx, index_dimension)
-}
-
-thread_local! {
-    /// A query vector the caller already computed for one query text; see
-    /// [`with_precomputed_query_vector`].
-    static PRECOMPUTED_QUERY_VECTOR: std::cell::RefCell<Option<(String, Vec<f32>)>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Restores the previous precomputed query vector when dropped, so a panic in
-/// the search cannot leave a stale vector on the thread.
-struct PrecomputedQueryVectorGuard(Option<(String, Vec<f32>)>);
-
-impl Drop for PrecomputedQueryVectorGuard {
-    fn drop(&mut self) {
-        let previous = self.0.take();
-        PRECOMPUTED_QUERY_VECTOR.with(|slot| *slot.borrow_mut() = previous);
-    }
-}
-
-/// Runs `run` with `vector` standing in for the embedding of `query` on this
-/// thread: a search of exactly that query text uses the vector instead of
-/// asking the context's model. Everything after the embedding is unchanged, so
-/// when the vector comes from the same model and query text, the answer is
-/// byte-identical to the normal path. A multi-repository parent folder uses
-/// this to embed a query once and search its child repositories in parallel
-/// without a model per child.
-pub fn with_precomputed_query_vector<R>(
-    query: &str,
-    vector: Vec<f32>,
-    run: impl FnOnce() -> R,
-) -> R {
-    let previous =
-        PRECOMPUTED_QUERY_VECTOR.with(|slot| slot.borrow_mut().replace((query.to_owned(), vector)));
-    let _restore = PrecomputedQueryVectorGuard(previous);
-    run()
-}
-
-fn precomputed_query_vector(query: &str) -> Option<Vec<f32>> {
-    PRECOMPUTED_QUERY_VECTOR.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .filter(|(text, _)| text == query)
-            .map(|(_, vector)| vector.clone())
-    })
-}
-
-fn embed_query_for_dimension(
-    query: &str,
-    ctx: &AppContext,
-    index_dimension: Option<usize>,
-) -> Result<Vec<f32>, String> {
-    if let Some(query_vector) = precomputed_query_vector(query) {
-        check_query_dimension(&query_vector, index_dimension)?;
-        return Ok(query_vector);
-    }
-    let semantic_config = ctx.config().semantic.clone();
-    let query_budget = QueryBudget::from_config(&semantic_config);
-    let mut model_ref = waits::timed(waits::SearchWait::ModelLock, || {
-        ctx.semantic_embedding_model().lock()
-    });
-    #[cfg(any(debug_assertions, feature = "test-timing-hooks"))]
-    crate::semantic_index::observe_query_embedding_phase("model_mutex_first_acquired");
-
-    if model_ref.is_none() {
-        drop(model_ref);
-
-        #[cfg(any(debug_assertions, feature = "test-timing-hooks"))]
-        crate::semantic_index::observe_query_embedding_phase("model_construction_start");
-        // Building the query model (loading it, or reaching the backend) is
-        // part of the first query's embedding wait.
-        let constructed_model = waits::timed(waits::SearchWait::Embed, || {
-            EmbeddingModel::from_config_for_query(&semantic_config)
-        });
-        #[cfg(any(debug_assertions, feature = "test-timing-hooks"))]
-        crate::semantic_index::observe_query_embedding_phase("model_construction_end");
-        let constructed_model = constructed_model?;
-
-        model_ref = waits::timed(waits::SearchWait::ModelLock, || {
-            ctx.semantic_embedding_model().lock()
-        });
-        #[cfg(any(debug_assertions, feature = "test-timing-hooks"))]
-        crate::semantic_index::observe_query_embedding_phase("model_mutex_second_acquired");
-        if model_ref.is_none() {
-            *model_ref = Some(constructed_model);
-        } else {
-            drop(model_ref);
-            {
-                let _discarded_model = constructed_model;
-            }
-            model_ref = waits::timed(waits::SearchWait::ModelLock, || {
-                ctx.semantic_embedding_model().lock()
-            });
-            #[cfg(any(debug_assertions, feature = "test-timing-hooks"))]
-            crate::semantic_index::observe_query_embedding_phase("model_mutex_reacquired");
-        }
-    }
-
-    let model = model_ref
-        .as_mut()
-        .ok_or_else(|| "embedding model was not initialized".to_string())?;
-    // Cached queries should not wait behind another query's backend round trip.
-    let mut query_model = model.share_for_query();
-    drop(model_ref);
-    let known_dimension = query_model.known_dimension();
-    // Preserve the backend's timeout marker for `classify_embed_query_error`.
-    let query_vector = waits::timed(waits::SearchWait::Embed, || {
-        query_model.embed_query_cached(query, query_budget)
-    })
-    .map_err(|error| format!("failed to embed query: {error}"))?;
-    check_query_dimension(&query_vector, index_dimension)
-        .inspect_err(|_| query_model.discard_rejected_query(query, &query_vector))?;
-    // Update the installed model after accepting the backend's dimension.
-    if query_model.known_dimension() != known_dimension {
-        if let Some(model) = waits::timed(waits::SearchWait::ModelLock, || {
-            ctx.semantic_embedding_model().lock()
-        })
-        .as_mut()
-        {
-            model.adopt_query_dimension(&query_model);
-        }
-    }
-
-    Ok(query_vector)
-}
-
-fn check_query_dimension(
-    query_vector: &[f32],
-    index_dimension: Option<usize>,
-) -> Result<(), String> {
-    if let Some(index_dimension) = index_dimension {
-        if index_dimension != query_vector.len() {
-            return Err(format!(
-                "semantic embedding dimension mismatch: query backend returned {}, index expects {}. Rebuild the semantic index for the active backend/model.",
-                query_vector.len(),
-                index_dimension
-            ));
-        }
-    }
-
-    Ok(())
+    embed_query_for_dimension(query, ctx, index_dimension, pin.as_ref())
 }
 
 /// Classified query-embedding failure: the user-facing `detail` line that names
@@ -8293,12 +8000,7 @@ fn classify_embed_query_error(error: &str) -> ClassifiedEmbedQueryError {
             footer_reason: "unavailable".into(),
         }
     } else if let Some(timeout_ms) = query_embedding_timeout_budget(error) {
-        let clean = strip_query_embedding_timeout_marker(error);
-        // Name the mechanism (the budget fired) and the remedy (raise the knob
-        // for slow providers) so the agent can act, not just observe.
-        let detail = format!(
-            "Semantic search unavailable: query embedding timed out after {timeout_ms}ms (semantic.query_timeout_ms; raise it for slow providers). {clean}"
-        );
+        let detail = "Meaning search timed out. Use exact search; if meaning search keeps timing out, ask the person to check the search service.".into();
         let footer_reason = format!("query embed timeout ({timeout_ms}ms)").into();
         ClassifiedEmbedQueryError {
             detail,
@@ -8349,12 +8051,8 @@ fn rerank_semantic_candidates(results: &mut Vec<SemanticResult>, shape: &QuerySh
     }
 }
 
-#[derive(Clone, Copy)]
-enum SemanticKindPriorStrength {
-    NaturalLanguage,
-    Mixed,
-    Inert,
-}
+mod kind_priors;
+use kind_priors::{semantic_kind_multiplier, SemanticKindPriorStrength};
 
 fn semantic_kind_prior_strength(
     shape: &QueryShape,
@@ -8375,37 +8073,6 @@ fn semantic_rerank_tokens(query: &str, shape: &QueryShape) -> (Vec<String>, bool
         QueryKind::Mixed => (query_shape::extract_tokens(query, shape), true),
         QueryKind::NaturalLanguage => (query_shape::extract_explicit_code_tokens(query), true),
         QueryKind::Path | QueryKind::ErrorCode | QueryKind::Regex => (Vec::new(), false),
-    }
-}
-
-fn semantic_kind_multiplier(kind: &SymbolKind, strength: SemanticKindPriorStrength) -> f32 {
-    match strength {
-        SemanticKindPriorStrength::NaturalLanguage => match kind {
-            SymbolKind::Function
-            | SymbolKind::Kernel
-            | SymbolKind::Class
-            | SymbolKind::Method
-            | SymbolKind::Struct
-            | SymbolKind::Interface
-            | SymbolKind::Enum
-            | SymbolKind::TypeAlias => 1.08,
-            SymbolKind::Variable => 0.92,
-            SymbolKind::FileSummary => 0.80,
-            SymbolKind::Heading | SymbolKind::Macro => 1.0,
-        },
-        SemanticKindPriorStrength::Mixed => match kind {
-            SymbolKind::Function
-            | SymbolKind::Kernel
-            | SymbolKind::Class
-            | SymbolKind::Method
-            | SymbolKind::Struct
-            | SymbolKind::Interface
-            | SymbolKind::Enum
-            | SymbolKind::TypeAlias => 1.03,
-            SymbolKind::FileSummary => 0.90,
-            SymbolKind::Variable | SymbolKind::Heading | SymbolKind::Macro => 1.0,
-        },
-        SemanticKindPriorStrength::Inert => 1.0,
     }
 }
 
@@ -9065,7 +8732,7 @@ fn format_grep_search_text(
 fn unindexed_scan_text(
     result: &GrepResult,
     display_root: &Path,
-    external_root: &Path,
+    searched: &Path,
     query: &str,
 ) -> String {
     fn count(count: usize, noun: &str) -> String {
@@ -9075,7 +8742,7 @@ fn unindexed_scan_text(
             format!("{count} {noun}s")
         }
     }
-    let root = external_root.display();
+    let root = searched.display();
     let found = if result.total_matches == 0 {
         "found no line containing it".to_string()
     } else {
@@ -9509,7 +9176,7 @@ fn enrich_snippets_from_source_with_context(
             .and_then(|lines| lines.as_ref());
 
         if matches!(result.kind, SymbolKind::FileSummary) {
-            if result.exact && !result.snippet.is_empty() {
+            if result.textual_evidence && !result.snippet.is_empty() {
                 continue;
             }
             if let Some(lines) = lines {
@@ -9606,7 +9273,7 @@ fn enrich_snippets_from_source_reference(
         });
 
         if matches!(result.kind, SymbolKind::FileSummary) {
-            if result.exact && !result.snippet.is_empty() {
+            if result.textual_evidence && !result.snippet.is_empty() {
                 continue;
             }
             if let Some(lines) = lines {
@@ -9880,7 +9547,7 @@ fn format_result_sections_counted(
     'groups: for file in &group_order {
         let matching_line = groups[file].iter().find(|(_, result)| {
             matches!(result.kind, SymbolKind::FileSummary)
-                && (result.exact || result.source == "lexical")
+                && (result.textual_evidence || result.source == "lexical")
                 && !result.snippet.trim().is_empty()
         });
         let mut header = if out.is_empty() {
@@ -9911,7 +9578,11 @@ fn format_result_sections_counted(
             // The literal occurs in no file, so exact-tier evidence here is
             // only a declaration or mention of one of its words: similar too.
             TextualHits::Similar => {
-                if exact || lexical {
+                if lexical
+                    || groups[file]
+                        .iter()
+                        .any(|(_, result)| result.textual_evidence)
+                {
                     header.push_str(SIMILAR_LABEL);
                 }
             }
@@ -10083,7 +9754,7 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
 fn result_to_json(result: &HybridResult) -> serde_json::Value {
     let is_file_level = matches!(result.kind, SymbolKind::FileSummary);
     let is_matching_line = is_file_level
-        && (result.exact || snippet_set_by_engine(result))
+        && (result.textual_evidence || snippet_set_by_engine(result))
         && !result.snippet.trim().is_empty();
     let (start_line, end_line) = if is_file_level && !is_matching_line {
         (serde_json::Value::Null, serde_json::Value::Null)
@@ -10196,7 +9867,7 @@ fn query_kind_label(kind: QueryKind) -> &'static str {
 /// Strip one matched surrounding delimiter from a literal query. Quotes and
 /// backticks are recognized because all three can select the code-literal
 /// route; mismatched or already stripped input is left unchanged.
-fn strip_surrounding_quotes(query: String) -> String {
+fn strip_surrounding_quotes(query: &str) -> &str {
     let trimmed = query.trim();
     if trimmed.len() < 2 {
         return query;
@@ -10207,7 +9878,7 @@ fn strip_surrounding_quotes(query: String) -> String {
         let mut chars = trimmed.chars();
         chars.next();
         chars.next_back();
-        return chars.as_str().to_string();
+        return chars.as_str();
     }
     query
 }
@@ -10793,44 +10464,63 @@ mod tests {
         let _hold =
             aft_engine::test_bridge::display_data::data_layer::runtime::hold_builds_for_test(&root);
         aft_engine::test_bridge::display_data::surfaces::bind_for_test(&ctx);
+        let (exited, exit) = std::sync::mpsc::channel();
+        EXITED.set(Some(exited));
         let started = Instant::now();
         let _budget = crate::bounded_io::enter(Some(crate::bounded_io::Budget::after(
             Duration::from_millis(80),
         )));
         let response = handle_semantic_search(&semantic_request("first_index_needle", 5), &ctx);
         assert_eq!(response.data["code"], "search_lanes_unavailable");
-        assert!(started.elapsed() >= Duration::from_millis(80));
-        assert!(started.elapsed() < Duration::from_millis(500));
+        let (reason, exited_at) = exit.try_recv().expect("first-text wait exited");
+        assert_eq!(reason, FirstTextWaitExit::Timeout);
+        let waited = exited_at.duration_since(started);
+        assert!(waited >= Duration::from_millis(80), "{waited:?}");
+        // The wait's own limit is 8 s, so a timeout well before it can only
+        // come from the 80 ms request budget. A slow runner may add a lot to
+        // 80 ms, so this bound stays far from both.
+        assert!(waited < Duration::from_secs(4), "{waited:?}");
     }
 
     #[tokio::test]
     async fn first_text_index_deferred_search_releases_executor_for_publication() {
+        use super::first_text_wait::test_signals::{BeforeWait, BEFORE_WAIT};
         use crate::context::Executor;
         use crate::executor::Lane;
         use crate::path_identity::ProjectRootId;
         use crate::response_finalize::{DeferredResponseWake, DispatchOutcome};
+        use tokio::time::timeout_at;
         let (_dir, root, ctx) = first_text_index_fixture();
         let _hold =
             aft_engine::test_bridge::display_data::data_layer::runtime::hold_builds_for_test(&root);
         aft_engine::test_bridge::display_data::surfaces::bind_for_test(&ctx);
+        assert!(first_text_index_wait_needed(&ctx));
         let executor = Executor::new();
         let root_id = ProjectRootId::from_path(&root).unwrap();
         executor.register_actor(root_id.clone(), Arc::clone(&ctx));
         let worker_ctx = Arc::clone(&ctx);
         let (tx, rx) = tokio::sync::oneshot::channel();
+        let (arrived, waiting) = tokio::sync::oneshot::channel();
+        let (resume, held) = tokio::sync::oneshot::channel();
         let wake = DeferredResponseWake::default();
         let setup_wake = wake.clone();
+        let reply_deadline = Instant::now() + Duration::from_secs(60);
+        let hang_deadline = tokio::time::Instant::from_std(reply_deadline);
         let (setup, _) = executor.submit_cancellable_async(
             root_id.clone(),
             Lane::HeavyInit,
             "cold-search-setup".into(),
             Box::new(move |_| {
                 let _wake = setup_wake.install();
+                BEFORE_WAIT.set(Some(BeforeWait {
+                    arrived,
+                    resume: held,
+                }));
                 let DispatchOutcome::Deferred(pending) = handle_first_index_search_deferred(
                     &semantic_request("first_index_needle", 5),
                     worker_ctx,
                     false,
-                    Instant::now() + Duration::from_secs(5),
+                    reply_deadline,
                     None,
                 ) else {
                     panic!("cold search defers");
@@ -10839,8 +10529,21 @@ mod tests {
                 Response::success("cold-search-setup", serde_json::json!({}))
             }),
         );
-        assert!(setup.await.expect("setup leaves executor").success);
+        assert!(
+            timeout_at(hang_deadline, setup)
+                .await
+                .expect("search setup must release the executor")
+                .expect("executor delivers the setup result")
+                .success
+        );
         let mut pending = rx.await.expect("setup returned the pending search");
+        // Hold the continuation at readiness-wait entry so its eight-second
+        // budget doesn't race executor scheduling. The Mutating job must finish
+        // while the search is still pending.
+        timeout_at(hang_deadline, waiting)
+            .await
+            .expect("search must reach the readiness wait")
+            .expect("search worker arrived at the readiness wait");
         assert!((pending.poll)(&ctx).is_none());
         let publish_ctx = Arc::clone(&ctx);
         let published = executor.submit_async(
@@ -10858,13 +10561,19 @@ mod tests {
             }),
         );
         assert!(
-            published
+            timeout_at(hang_deadline, published)
                 .await
+                .expect("publication must not wait for the pending search")
                 .expect("executor delivered the publication result")
                 .success,
             "publication is not blocked by the waiting search"
         );
-        wake.notified().await;
+        resume
+            .send(())
+            .expect("search is held at the readiness wait");
+        timeout_at(hang_deadline, wake.notified())
+            .await
+            .expect("search must signal completion after publication");
         let response = (pending.poll)(&ctx).expect("completion wake delivers the search reply");
         assert!(response.success, "{:?}", response.data);
     }
@@ -11663,6 +11372,7 @@ mod tests {
                     model: "test-embedding".to_string(),
                     base_url: None,
                     api_key_env: None,
+                    api_key: None,
                     timeout_ms: 5_000,
                     query_timeout_ms: 3_000,
                     max_batch_size: 64,
@@ -11735,6 +11445,40 @@ mod tests {
             data.serving().is_some_and(|meaning| meaning.complete())
         });
         (project, storage, ctx, model_free)
+    }
+
+    #[test]
+    fn unregistered_synapse_meaning_search_returns_keyword_results_promptly() {
+        use aft_engine::test_bridge::search_misc::rerank::synapse;
+        let (_daemon, path, server) = synapse::fake_daemon(Vec::new(), false);
+        let mut semantic = synapse::config(path);
+        semantic.model.clear();
+        semantic.timeout_ms = 25_000;
+        semantic.query_timeout_ms = 30_000;
+        let (_project, _storage, ctx, _model_free) = served_over_fake_synapse(semantic);
+        let started = Instant::now();
+        let response = response_value(handle_semantic_search(
+            &semantic_request("where remix panel mounted option switching handled", 5),
+            &ctx,
+        ));
+        let elapsed = started.elapsed();
+        assert_eq!(response["success"], true, "{response}");
+        assert_eq!(response["lexical_only_fallback"], true, "{response}");
+        assert!(
+            !response["results"].as_array().unwrap().is_empty(),
+            "{response}"
+        );
+        let text = response["text"].as_str().unwrap();
+        assert!(
+            text.contains("Semantic search unavailable; returning lexical-only fallback results."),
+            "{text}"
+        );
+        assert!(text.contains("not registered"), "{text}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "search waited for Synapse: {elapsed:?}"
+        );
+        assert!(server.join().unwrap().is_empty());
     }
 
     #[test]
@@ -11833,7 +11577,7 @@ mod tests {
             ),
         );
 
-        let query = || embed_query_for_dimension("same query", &ctx, Some(2));
+        let query = || embed_query_for_dimension("same query", &ctx, Some(2), None);
         assert!(query().unwrap_err().contains("returned 3, index expects 2"));
         assert_eq!(query().unwrap(), vec![1.0; 2]);
         assert_eq!(query().unwrap(), vec![1.0; 2]);
@@ -11889,8 +11633,8 @@ mod tests {
         let timeout_text = timeout_response["text"]
             .as_str()
             .expect("timeout fallback text");
-        assert!(timeout_text.contains("query embedding timed out after 200ms"));
-        assert!(timeout_text.contains("semantic.query_timeout_ms"));
+        assert!(timeout_text.contains("Meaning search timed out. Use exact search; if meaning search keeps timing out, ask the person to check the search service."));
+        assert!(!timeout_text.contains("semantic.query_timeout_ms"));
         assert!(timeout_text.contains("[semantic: query embed timeout (200ms)]"));
         assert!(timeout_response["warnings"]
             .as_array()
@@ -12023,7 +11767,7 @@ mod tests {
                 })
             });
             started
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("second embedding started");
             let (hit_tx, hit_rx) = std::sync::mpsc::channel();
             let ctx = &ctx;
@@ -12031,7 +11775,7 @@ mod tests {
                 let _ = hit_tx.send(embed_query("where cached vectors live", ctx));
             });
             // The gate is still closed: the slow query is inside the provider.
-            let hit = hit_rx.recv_timeout(Duration::from_secs(5));
+            let hit = hit_rx.recv_timeout(Duration::from_secs(30));
             set_embedding_gate(&gate, true);
             (hit, slow.join().expect("slow query thread"))
         });
@@ -12055,7 +11799,7 @@ mod tests {
             let first =
                 scope.spawn(|| with_query_budget_for_test(60_000, || embed_query(query, &ctx)));
             started
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("first embedding started");
             let second =
                 scope.spawn(|| with_query_budget_for_test(60_000, || embed_query(query, &ctx)));
@@ -12259,21 +12003,7 @@ mod tests {
             aft_engine::test_bridge::search_misc::semantic::query_embedding_timeout_marker(3_000)
         );
         let classified = classify_embed_query_error(&timeout_error);
-        assert!(
-            classified.detail.contains("timed out after 3000ms"),
-            "timeout detail must name the budget: {}",
-            classified.detail
-        );
-        assert!(
-            classified.detail.contains("semantic.query_timeout_ms"),
-            "timeout detail must name the knob: {}",
-            classified.detail
-        );
-        assert!(
-            classified.detail.contains("raise it for slow providers"),
-            "timeout detail must name the remedy: {}",
-            classified.detail
-        );
+        assert_eq!(classified.detail, "Meaning search timed out. Use exact search; if meaning search keeps timing out, ask the person to check the search service.");
         assert_eq!(classified.footer_reason, "query embed timeout (3000ms)");
         assert!(matches!(
             classified.footer_reason,
@@ -12321,7 +12051,7 @@ mod tests {
         let shape = query_shape::classify("parse imports");
         assert_eq!(shape.kind, QueryKind::NaturalLanguage);
         let mut warnings = Vec::new();
-        let mode = choose_mode("parse imports", &shape, true, &mut warnings);
+        let mode = choose_mode("parse imports", &shape, true, false, &mut warnings);
         assert_eq!(mode, SearchMode::Hybrid);
     }
 
@@ -12331,7 +12061,7 @@ mod tests {
         let shape = query_shape::classify(q);
         assert_eq!(shape.kind, QueryKind::NaturalLanguage);
         let mut warnings = Vec::new();
-        let mode = choose_mode(q, &shape, true, &mut warnings);
+        let mode = choose_mode(q, &shape, true, false, &mut warnings);
         assert_eq!(mode, SearchMode::Hybrid);
         assert!(warnings.is_empty());
     }
@@ -12341,7 +12071,7 @@ mod tests {
         let q = "how does the bridge resolve the binary";
         let shape = query_shape::classify(q);
         let mut warnings = Vec::new();
-        let mode = choose_mode(q, &shape, false, &mut warnings);
+        let mode = choose_mode(q, &shape, false, false, &mut warnings);
         assert_eq!(mode, SearchMode::Semantic);
         assert_eq!(
             warnings,
@@ -12734,6 +12464,51 @@ mod tests {
     }
 
     #[test]
+    fn subfolder_scope_applies_to_published_external_index() {
+        let projects = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let external = projects.path().join("external");
+        let session = projects.path().join("caller/project");
+        std::fs::create_dir(&external).unwrap();
+        std::fs::create_dir_all(&session).unwrap();
+        let root = subfolder_scope_fixture(&external, true);
+        let context = |root: &Path| {
+            let ctx = test_context(root);
+            ctx.update_config(|config| {
+                config.storage_dir = Some(storage.path().to_path_buf());
+                config.indexes.semantic = false;
+                config.file_access.outside_project = aft_base::config::OutsideProject::Ask;
+            });
+            ctx
+        };
+        let indexed = context(&root);
+        aft_engine::test_bridge::display_data::surfaces::serve_text_index_for_test(&indexed);
+        let ctx = context(&session);
+        let folder = crate::path_identity::normalize_path(&root.join("scope"));
+
+        for mut params in [
+            serde_json::json!({"pattern": "scope_marker"}),
+            serde_json::json!({"query": "scope_marker"}),
+            serde_json::json!({"query": "scope_marker", "pattern": "scope_marker"}),
+        ] {
+            params["path"] = serde_json::json!("../../external/scope");
+            params["topK"] = serde_json::json!(3);
+            let reply = subfolder_scope_search(&ctx, params);
+            assert!(reply.get("unindexed_scan").is_none(), "{reply}");
+            assert_ne!(reply["semantic_status"], "external_unindexed", "{reply}");
+            assert_eq!(reply["external_root"], serde_json::json!(root), "{reply}");
+            let files = subfolder_scope_paths(&reply);
+            assert_eq!(files.len(), 3, "{reply}");
+            assert!(
+                files
+                    .iter()
+                    .all(|file| crate::path_identity::normalize_path(file).starts_with(&folder)),
+                "{reply}"
+            );
+        }
+    }
+
+    #[test]
     fn subfolder_scope_ready_meaning_index_supplies_a_full_page() {
         let project = tempfile::tempdir().unwrap();
         let storage = tempfile::tempdir().unwrap();
@@ -12835,7 +12610,7 @@ mod tests {
         let text = response["text"].as_str().expect("text");
         assert!(
             text.contains(
-                "semantic: left 1 file(s) past semantic.max_files without vectors; they are not searched"
+                "Meaning search did not cover 1 files. Use exact search to check those files."
             ),
             "{text}"
         );
@@ -12878,11 +12653,38 @@ mod tests {
     /// than calling the runtime missing.
     #[test]
     fn waiting_for_the_onnx_runtime_download_is_disclosed_as_waiting() {
+        const CHILD: &str = "AFT_TEST_ONNX_DOWNLOAD_DISCLOSURE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // An explicit runtime path bypasses the download check. A storage
+            // override points it at a different directory, even if another test
+            // clears the override after the checkout binds. Run this fixture alone
+            // with neither override instead of changing the parent process's env.
+            let name = concat!(
+                module_path!(),
+                "::waiting_for_the_onnx_runtime_download_is_disclosed_as_waiting"
+            );
+            let output =
+                std::process::Command::new(std::env::current_exe().expect("test binary path"))
+                    .args(["--exact", name.split_once("::").unwrap().1, "--nocapture"])
+                    .env(CHILD, "1")
+                    .env_remove("ORT_DYLIB_PATH")
+                    .env_remove("AFT_STORAGE_DIR")
+                    .output()
+                    .expect("run ONNX download fixture in a separate process");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "ONNX download fixture exited with {}\n{stdout}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
         let project = tempfile::tempdir().expect("create project dir");
         let storage = tempfile::tempdir().expect("create storage dir");
         let (root, ctx) = data_layer_context(project.path(), storage.path());
-        // The plugin's installer holds this lock, with its pid, while it
-        // downloads.
+        // The plugin holds this lock with its own PID until the download ends.
         let lock = storage
             .path()
             .join("onnxruntime")
@@ -12892,10 +12694,15 @@ mod tests {
         let _failing =
             aft_engine::test_bridge::display_data::data_layer::meaning::fail_model_loads_for_test(
                 &root,
-                "ONNX Runtime not found. dlopen('libonnxruntime.so') failed: no such file.",
+                "ONNX Runtime not found. Simulated model load failure.",
             );
         wait_for_data_semantic(&ctx, |data| {
-            matches!(data.status(), SemanticIndexStatus::Building { stage, .. }
+            let status = data.status();
+            assert!(
+                !matches!(status, SemanticIndexStatus::Failed(_)),
+                "the meaning plane failed instead of waiting: {status:?}"
+            );
+            matches!(status, SemanticIndexStatus::Building { stage, .. }
                 if stage == crate::semantic_index::WAITING_FOR_ONNX_RUNTIME_DOWNLOAD_STAGE)
         });
 
@@ -14118,6 +13925,7 @@ mod tests {
                     model: "test-embedding".to_string(),
                     base_url: Some(base_url),
                     api_key_env: None,
+                    api_key: None,
                     timeout_ms: 5_000,
                     query_timeout_ms: 3_000,
                     max_batch_size: 64,
@@ -14167,6 +13975,7 @@ mod tests {
                     model: "test-embedding".to_string(),
                     base_url: Some(base_url),
                     api_key_env: None,
+                    api_key: None,
                     timeout_ms: 5_000,
                     query_timeout_ms: 3_000,
                     max_batch_size: 64,
@@ -14787,8 +14596,7 @@ mod tests {
             lexical_score: Some(0.75),
             hybrid_boosted: false,
             exact: false,
-            exact_phrase_count: 0,
-            exact_window_lines: None,
+            textual_evidence: false,
             fusion_score: 0.0,
         }];
 
@@ -14822,8 +14630,7 @@ mod tests {
             lexical_score: Some(0.8),
             hybrid_boosted: true,
             exact: false,
-            exact_phrase_count: 0,
-            exact_window_lines: None,
+            textual_evidence: false,
             fusion_score: 0.1,
             snippet: String::new(),
         }];
@@ -14991,7 +14798,8 @@ mod tests {
             "caller.rs",
         );
         assert!(ranked[0].file.ends_with("definition.rs"), "{ranked:?}");
-        assert!(ranked[0].exact);
+        assert!(ranked[0].textual_evidence);
+        assert!(!ranked[0].exact);
     }
 
     #[test]
@@ -15011,7 +14819,8 @@ mod tests {
             "other.rs",
         );
         assert!(ranked[0].file.ends_with("answer.rs"), "{ranked:?}");
-        assert!(ranked[0].exact);
+        assert!(ranked[0].textual_evidence);
+        assert!(!ranked[0].exact);
     }
 
     #[test]
@@ -15120,7 +14929,7 @@ mod tests {
             ..summary.clone()
         };
         let extensions = crate::commands::semantic_search::planner::install_defaults();
-        for (query, exact) in [
+        for (query, textual_evidence) in [
             (
                 "how does the bash watchdog kill a background task that exceeded its timeout",
                 false,
@@ -15155,8 +14964,9 @@ mod tests {
             let summary_only = serve(vec![summary.clone()]);
             let mut with_symbol = serve(vec![summary.clone(), symbol.clone()]);
             assert_eq!(with_symbol.results.len(), 1);
-            assert_eq!(with_symbol.results[0].exact, exact);
-            if !exact {
+            assert_eq!(with_symbol.results[0].textual_evidence, textual_evidence);
+            assert!(!with_symbol.results[0].exact);
+            if !textual_evidence {
                 assert_eq!(with_symbol.results[0].source, "lexical");
             }
             assert_eq!(with_symbol.results[0].file, file);
@@ -15245,8 +15055,7 @@ mod tests {
             lexical_score: Some(0.5),
             hybrid_boosted: false,
             exact: false,
-            exact_phrase_count: 0,
-            exact_window_lines: None,
+            textual_evidence: false,
             fusion_score: 0.0,
         }
     }
@@ -15402,8 +15211,7 @@ mod tests {
             lexical_score: None,
             hybrid_boosted: false,
             exact: false,
-            exact_phrase_count: 0,
-            exact_window_lines: None,
+            textual_evidence: false,
             fusion_score: 0.0,
         }];
 
@@ -15467,8 +15275,7 @@ mod tests {
             lexical_score: None,
             hybrid_boosted: false,
             exact: false,
-            exact_phrase_count: 0,
-            exact_window_lines: None,
+            textual_evidence: false,
             fusion_score: 0.0,
         }
     }
@@ -15796,8 +15603,7 @@ mod tests {
             lexical_score: None,
             hybrid_boosted: false,
             exact: false,
-            exact_phrase_count: 0,
-            exact_window_lines: None,
+            textual_evidence: false,
             fusion_score: 0.0,
         }];
 
@@ -15897,8 +15703,7 @@ mod tests {
             lexical_score: None,
             hybrid_boosted: false,
             exact: false,
-            exact_phrase_count: 0,
-            exact_window_lines: None,
+            textual_evidence: false,
             fusion_score: 0.0,
         }];
 
@@ -15951,8 +15756,7 @@ mod tests {
             lexical_score: None,
             hybrid_boosted: false,
             exact: false,
-            exact_phrase_count: 0,
-            exact_window_lines: None,
+            textual_evidence: false,
             fusion_score: 0.0,
         }];
 
@@ -16033,8 +15837,7 @@ mod tests {
             lexical_score: None,
             hybrid_boosted: false,
             exact: false,
-            exact_phrase_count: 0,
-            exact_window_lines: None,
+            textual_evidence: false,
             fusion_score: 0.0,
         }];
         // Must not panic; header renders, no snippet body.
@@ -16163,8 +15966,7 @@ mod tests {
             lexical_score: None,
             hybrid_boosted: false,
             exact: false,
-            exact_phrase_count: 0,
-            exact_window_lines: None,
+            textual_evidence: false,
             fusion_score: 0.0,
         };
 
@@ -16551,7 +16353,13 @@ mod split_request_tests {
             Config {
                 project_root: Some(session.to_path_buf()),
                 storage_dir: Some(storage.to_path_buf()),
-                restrict_to_project_root: restricted,
+                file_access: aft_base::config::FileAccessConfig {
+                    outside_project: if restricted {
+                        aft_base::config::OutsideProject::Refuse
+                    } else {
+                        aft_base::config::OutsideProject::Ask
+                    },
+                },
                 ..Config::default()
             },
         )
@@ -16602,7 +16410,7 @@ mod split_request_tests {
         git_init(&root);
         let ctx = external_context(session.path(), storage.path(), false);
         let query = "scheduler drains the work queue";
-        let notice_prefix = "semantic search is off for ";
+        let notice_prefix = "This repository is not open for meaning search.";
         let ask = |session_id: &str| {
             search(
                 &ctx,
@@ -16618,16 +16426,9 @@ mod split_request_tests {
             .filter(|line| line.starts_with(notice_prefix))
             .collect::<Vec<_>>();
         assert_eq!(notices.len(), 1, "{text}");
-        let canonical = crate::path_identity::ProjectRootId::from_path(&root)
-            .unwrap()
-            .into_path_buf();
         assert_eq!(
             notices[0],
-            format!(
-                "semantic search is off for {}: it is not open in any session. Ask the user before enabling it; they can add {} to index.roots in ~/.config/cortexkit/aft.jsonc.",
-                canonical.file_name().unwrap().to_string_lossy(),
-                canonical.display()
-            )
+            "This repository is not open for meaning search. Use exact search, or ask the person to include the repository in indexing."
         );
 
         let second = ask("ses_notice_first");

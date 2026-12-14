@@ -21,11 +21,13 @@ impl Meaning {
         &self,
         checkout: &Arc<Checkout>,
         config: &SemanticBackendConfig,
+        revision: u64,
     ) -> Round {
-        let plane = match self.plane_for(checkout, config, || {
+        let plane = match self.plane_for(checkout, config, revision, || {
             Ok(crate::semantic_index::SemanticIndexFingerprint::for_config_dimension(config, 2))
         }) {
-            Ok(plane) => plane,
+            Ok(Some(plane)) => plane,
+            Ok(None) => return Round::More,
             Err(error) => return Round::Failed(FillFailure::Failed(error)),
         };
         match plane.fill_rounds(

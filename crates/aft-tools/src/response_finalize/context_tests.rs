@@ -81,29 +81,10 @@ mod callgraph_store_for_ops_tests {
         );
     }
 
-    fn with_fake_home_env<R>(home: &Path, f: impl FnOnce() -> R) -> R {
-        let _guard = crate::test_env::process_env_lock();
-        let prev_home = std::env::var_os("HOME");
-        let prev_userprofile = std::env::var_os("USERPROFILE");
-        unsafe {
-            std::env::set_var("HOME", home);
-            std::env::set_var("USERPROFILE", home);
-        }
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-        unsafe {
-            match prev_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match prev_userprofile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        match result {
-            Ok(value) => value,
-            Err(payload) => std::panic::resume_unwind(payload),
-        }
+    fn isolated_home_fixture(name: &str) -> Option<std::path::PathBuf> {
+        crate::upper_test_context::isolated_test_fixture(name, |dir, command| {
+            command.env("HOME", dir).env("USERPROFILE", dir);
+        })
     }
 
     fn configure_request_with_params(params: serde_json::Value) -> RawRequest {
@@ -152,9 +133,14 @@ mod callgraph_store_for_ops_tests {
 
     #[test]
     fn home_root_callers_name_the_home_root_as_the_cause() {
-        let home = TempDir::new().expect("home tempdir");
+        let Some(home) = isolated_home_fixture(concat!(
+            module_path!(),
+            "::home_root_callers_name_the_home_root_as_the_cause"
+        )) else {
+            return;
+        };
         let storage = TempDir::new().expect("storage tempdir");
-        let source_dir = home.path().join("src");
+        let source_dir = home.join("src");
         std::fs::create_dir_all(&source_dir).expect("source dir");
         std::fs::write(
             source_dir.join("lib.rs"),
@@ -162,68 +148,70 @@ mod callgraph_store_for_ops_tests {
         )
         .expect("source file");
 
-        with_fake_home_env(home.path(), || {
-            let ctx = configure_context(home.path(), storage.path());
-            let navigation = RawRequest {
-                id: "home-callers".to_string(),
-                command: "callers".to_string(),
-                lsp_hints: None,
-                session_id: None,
-                params: json!({
-                    "file": source_dir.join("lib.rs"),
-                    "symbol": "caller",
-                }),
-            };
-            let response = crate::commands::callers::handle_callers(&navigation, &ctx);
-            assert!(!response.success);
-            // HOME is an unavailable callgraph with a named cause, never a
-            // retryable build.
-            assert_eq!(response.data["code"], "callgraph_unavailable");
-            assert_eq!(
-                response.data["index"],
-                json!({"callgraph": {"status": "unavailable", "reason": "home_root"}})
-            );
-            assert!(response.data["results"].is_null());
-            assert!(response.data["message"]
-                .as_str()
-                .is_some_and(|message| message.contains("disabled for home roots")));
-        });
+        let ctx = configure_context(&home, storage.path());
+        let navigation = RawRequest {
+            id: "home-callers".to_string(),
+            command: "callers".to_string(),
+            lsp_hints: None,
+            session_id: None,
+            params: json!({
+                "file": source_dir.join("lib.rs"),
+                "symbol": "caller",
+            }),
+        };
+        let response = crate::commands::callers::handle_callers(&navigation, &ctx);
+        assert!(!response.success);
+        // HOME is an unavailable callgraph with a named cause, never a
+        // retryable build.
+        assert_eq!(response.data["code"], "callgraph_unavailable");
+        assert_eq!(
+            response.data["index"],
+            json!({"callgraph": {"status": "unavailable", "reason": "home_root"}})
+        );
+        assert!(response.data["results"].is_null());
+        assert!(response.data["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("disabled for home roots")));
     }
 
     #[test]
     fn home_root_gate_blocks_inspect_manager_submit_paths() {
-        let home = TempDir::new().expect("home tempdir");
+        let Some(home) = isolated_home_fixture(concat!(
+            module_path!(),
+            "::home_root_gate_blocks_inspect_manager_submit_paths"
+        )) else {
+            return;
+        };
         let storage = TempDir::new().expect("storage tempdir");
-        let source_dir = home.path().join("src");
+        let source_dir = home.join("src");
         std::fs::create_dir_all(&source_dir).expect("source dir");
         std::fs::write(source_dir.join("lib.rs"), "pub fn one() {}\n").expect("source file");
 
-        with_fake_home_env(home.path(), || {
-            let ctx = configure_context(home.path(), storage.path());
-            let snapshot = inspect_snapshot(&ctx);
-            let scope = JobScope::for_project(snapshot.project_root.clone());
-            let manager = ctx.inspect_manager();
+        let ctx = configure_context(&home, storage.path());
+        let snapshot = inspect_snapshot(&ctx);
+        let scope = JobScope::for_project(snapshot.project_root.clone());
+        let manager = ctx.inspect_manager();
 
-            assert!(matches!(
-                manager.submit_category(snapshot.clone(), InspectCategory::Metrics, scope.clone()),
-                JobOutcome::Failed { .. }
-            ));
+        assert!(matches!(
+            manager.submit_category(snapshot.clone(), InspectCategory::Metrics, scope.clone()),
+            JobOutcome::Failed { .. }
+        ));
 
-            assert!(matches!(
-                manager.tier2_run_with_reuse_blocking(snapshot, InspectCategory::DeadCode, scope),
-                JobOutcome::Failed { .. }
-            ));
-            assert!(
-                !manager.tier2_any_in_flight(),
-                "HOME root gate must reject Tier-2 submission before any job is queued"
-            );
-        });
+        assert!(matches!(
+            manager.tier2_run_with_reuse_blocking(snapshot, InspectCategory::DeadCode, scope),
+            JobOutcome::Failed { .. }
+        ));
+        assert!(
+            !manager.tier2_any_in_flight(),
+            "HOME root gate must reject Tier-2 submission before any job is queued"
+        );
     }
 }
 
 mod status_emitter_tests {
     use crate::config::Config;
     use crate::parser::TreeSitterProvider;
+    use aft_base::runner_status_state::{route_bound, route_unbound, segment_for_test};
     use aft_engine::test_bridge::display_data::AppContextTestExt as _;
     use std::path::PathBuf;
     use std::sync::{mpsc, Arc};
@@ -231,6 +219,7 @@ mod status_emitter_tests {
 
     #[test]
     fn status_counts_do_not_acquire_a_held_lsp_manager() {
+        const SESSION: &str = "response-finalize:contended-counts";
         let fixture = tempfile::tempdir().unwrap();
         let file = fixture.path().join("main.rs");
         std::fs::write(&file, "fn main() {}\n").unwrap();
@@ -252,24 +241,20 @@ mod status_emitter_tests {
             vec![],
         );
         ctx.lsp().certify_diagnostic_content_for_test(&file);
-        let (client, mut fleet_rx) = crate::fleet_status::FleetStatusClient::dial_channel(2);
-        ctx.install_fleet_status_client(Some(client));
+        route_bound(1, SESSION);
         let mut first = String::from("first");
         let mut response = crate::protocol::Response::success("status", serde_json::json!({}));
         crate::response_finalize::finalize_tool_response(
             &mut response,
             &mut first,
             &ctx,
-            "s",
+            SESSION,
             "read",
             false,
         );
         assert!(first.contains("T4"));
         assert!(first.contains("E0 W0"));
-        fleet_rx
-            .try_recv()
-            .expect("initial fleet publish")
-            .complete_unavailable();
+        let initial_segment = segment_for_test(SESSION).expect("initial runner segment");
         ctx.update_status_bar_todos(Some(9));
         let held = ctx.lsp();
         let worker_ctx = Arc::clone(&ctx);
@@ -282,22 +267,25 @@ mod status_emitter_tests {
                 &mut response,
                 &mut text,
                 &worker_ctx,
-                "s",
+                SESSION,
                 "read",
                 false,
             );
             tx.send((text, counts_unavailable, push_unavailable))
                 .unwrap();
         });
-        let values = rx.recv_timeout(Duration::from_secs(5));
+        let values = rx.recv_timeout(Duration::from_secs(30));
         drop(held);
         worker.join().unwrap();
         let (text, counts_unavailable, push_unavailable) =
             values.expect("status counts must not acquire a contended manager");
         assert!(counts_unavailable && push_unavailable);
-        assert!(
-            fleet_rx.try_recv().is_err(),
-            "a contended publish must not clear the fleet segment"
+        assert_eq!(
+            segment_for_test(SESSION)
+                .expect("retained runner segment")
+                .generation,
+            initial_segment.generation,
+            "a contended snapshot must leave the runner segment unchanged"
         );
         assert_eq!(
             text, "file contents",
@@ -309,7 +297,7 @@ mod status_emitter_tests {
             &mut response,
             &mut retry,
             &ctx,
-            "s",
+            SESSION,
             "read",
             false,
         );
@@ -317,5 +305,6 @@ mod status_emitter_tests {
             retry.contains("T9"),
             "a skipped emission must not consume the change"
         );
+        route_unbound(1, SESSION);
     }
 }

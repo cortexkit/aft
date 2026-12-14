@@ -54,7 +54,7 @@ impl State {
     }
 
     pub(super) fn replace(&mut self, rows: Vec<Row>, status: Status) {
-        let mut incoming: BTreeMap<_, _> = rows
+        let incoming: BTreeMap<_, _> = rows
             .into_iter()
             .map(|row| (row.task_id.clone(), row))
             .collect();
@@ -65,13 +65,17 @@ impl State {
                 self.push(Change::Remove(row));
             }
         }
-        for (id, row) in std::mem::take(&mut incoming) {
-            if self.rows.get(&id) != Some(&row) {
-                let before = self.rows.insert(id, row.clone());
-                self.push(Change::Upsert { before, row });
-            }
+        for row in incoming.into_values() {
+            self.upsert(row);
         }
         self.update_status(status);
+    }
+
+    pub(super) fn upsert(&mut self, row: Row) {
+        if self.rows.get(&row.task_id) != Some(&row) {
+            let before = self.rows.insert(row.task_id.clone(), row.clone());
+            self.push(Change::Upsert { before, row });
+        }
     }
 
     pub(super) fn update_status(&mut self, status: Status) {
@@ -195,8 +199,13 @@ impl State {
 }
 
 pub(super) fn retained(row: &Row, now_ms: u64) -> bool {
-    row.ended_at_ms
-        .is_none_or(|ended| now_ms.saturating_sub(ended) < RETENTION_MS)
+    ended_retained(row.ended_at_ms, now_ms)
+}
+
+/// Whether a shell that ended at `ended_at_ms` (or is still running) is
+/// still inside the feed's retention window.
+pub(super) fn ended_retained(ended_at_ms: Option<u64>, now_ms: u64) -> bool {
+    ended_at_ms.is_none_or(|ended| now_ms.saturating_sub(ended) < RETENTION_MS)
 }
 
 pub(super) fn matches(row: &Row, filter: &Filter) -> bool {
@@ -271,6 +280,7 @@ mod tests {
             output_bytes: Offsets::default(),
             exit: None,
             end_reason: None,
+            stopped_by: None,
         }
     }
 
@@ -311,6 +321,21 @@ mod tests {
         agent.ended_at_ms = Some(100);
         assert!(retained(&agent, 100 + RETENTION_MS - 1));
         assert!(!retained(&agent, 100 + RETENTION_MS));
+    }
+
+    #[test]
+    fn shells_v1_finished_rows_stay_listed_for_sixty_minutes() {
+        // Finished Shells-pane rows stay in the feed for a full hour, so a
+        // row that ended 45 minutes ago is still listed while one that ended
+        // over an hour ago has expired; the window boundary is exact.
+        const MINUTE: u64 = 60_000;
+        let mut ended = row(9);
+        ended.state = "ended".into();
+        ended.ended_at_ms = Some(1_000_000);
+        assert!(retained(&ended, 1_000_000 + 45 * MINUTE));
+        assert!(retained(&ended, 1_000_000 + 60 * MINUTE - 1));
+        assert!(!retained(&ended, 1_000_000 + 60 * MINUTE));
+        assert!(!retained(&ended, 1_000_000 + 61 * MINUTE));
     }
 
     #[test]

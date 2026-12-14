@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "The bounded I/O queued-time test drives the limiter's deadlines with a test clock instead of wall-clock margins. No search ranking changes."
+}

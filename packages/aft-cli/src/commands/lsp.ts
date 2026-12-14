@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { readConfigTiers, resolveCortexKitProjectConfigPath } from "@cortexkit/aft-bridge";
@@ -9,7 +9,6 @@ import { sendAftRequests } from "../lib/aft-bridge.js";
 import { findAftBinary } from "../lib/binary-probe.js";
 import { CLI } from "../lib/cli.js";
 import { resolveAdaptersForCommand } from "../lib/harness-select.js";
-import { getAftLspBinariesDir, getAftLspPackagesDir } from "../lib/paths.js";
 import { log } from "../lib/prompts.js";
 import { getSelfVersion } from "../lib/self-version.js";
 
@@ -48,7 +47,7 @@ export interface LspServerInspection {
   binary_name: string;
   binary_names?: string[];
   binary_path: string | null;
-  binary_source: "path" | "lsp_paths_extra" | "project_node_modules" | "not_found" | string;
+  binary_source: string;
   workspace_root: string | null;
   spawn_status: string;
   args: string[];
@@ -192,7 +191,7 @@ export function renderLspInspection(inputFile: string, response: LspInspectRespo
   lines.push(
     `Active config: experimental_lsp_ty=${response.experimental_lsp_ty === true ? "true" : "false"}, disabled_lsp=${formatList(response.disabled_lsp ?? [])}`,
   );
-  lines.push(`lsp_paths_extra: ${formatList(response.lsp_paths_extra ?? [])}`);
+  lines.push(`AFT's managed cache: ${formatList(response.lsp_paths_extra ?? [])}`);
   lines.push("");
   lines.push("Server attempts:");
 
@@ -262,13 +261,7 @@ function parseFileArg(argv: string[]): string | null {
 }
 
 function buildConfigureParams(adapter: HarnessAdapter, projectRoot: string): AftRequest {
-  // P1 config relocation: core config (incl. LSP servers/disabled/python) is now
-  // resolved + trust-stripped in AFT-core from raw `config: [{tier, source, doc}]`
-  // tiers — the flat lsp_servers/disabled_lsp/experimental_lsp_ty params are no
-  // longer read by handle_configure. Send the raw user+project tiers so the user's
-  // custom/disabled LSP settings are honored again (and project-tier LSP settings
-  // are stripped by the resolver, same as the plugins). lsp_paths_extra is
-  // process-state (the install cache dirs) and stays a flat param.
+  // Send raw config tiers so AFT applies the same trust rules as for plugin requests.
   const userConfigPath = adapter.detectConfigPaths().aftConfig;
   // The project tier is the file the plugins load: the shared CortexKit
   // location for every harness. The per-harness `.pi/aft.json` and
@@ -282,36 +275,7 @@ function buildConfigureParams(adapter: HarnessAdapter, projectRoot: string): Aft
     project_root: projectRoot,
     harness: adapter.kind,
     config: readConfigTiers({ userConfigPath, projectConfigPath }),
-    lsp_paths_extra: inferLspPathsExtra({}),
   };
-}
-
-function inferLspPathsExtra(_lsp: Record<string, unknown>): string[] {
-  const paths = new Set<string>();
-  for (const entry of childDirs(getAftLspPackagesDir())) {
-    paths.add(join(entry, "node_modules", ".bin"));
-  }
-  for (const entry of childDirs(getAftLspBinariesDir())) {
-    paths.add(join(entry, "bin"));
-  }
-  return [...paths];
-}
-
-function childDirs(path: string): string[] {
-  if (!existsSync(path)) return [];
-  try {
-    return readdirSync(path)
-      .map((entry) => join(path, entry))
-      .filter((entry) => {
-        try {
-          return statSync(entry).isDirectory();
-        } catch {
-          return false;
-        }
-      });
-  } catch {
-    return [];
-  }
 }
 
 function formatBinary(server: LspServerInspection): string {
@@ -320,8 +284,8 @@ function formatBinary(server: LspServerInspection): string {
   if (!server.binary_path) {
     const locations =
       server.kind === "python" || server.kind === "ty"
-        ? "workspace virtualenv, node_modules/.bin, lsp_paths_extra, or PATH"
-        : "node_modules/.bin, lsp_paths_extra, or PATH";
+        ? "workspace virtualenv, project node_modules/.bin, AFT's managed cache, or PATH"
+        : "project node_modules/.bin, AFT's managed cache, or PATH";
     return `${names.join(" or ")} (NOT FOUND in ${locations})`;
   }
   return `${server.binary_path} (found via ${server.binary_source}${alternatives})`;
@@ -363,5 +327,5 @@ export function typescriptPackageWarning(response: LspInspectResponse): string |
 function installHint(binaryName: string): string {
   if (binaryName === "ty") return "Install with `uv tool install ty` or `pip install ty`.";
   if (binaryName === "pyright-langserver") return "Install with `npm install -g pyright`.";
-  return `Install ${binaryName} and ensure it is on PATH or in lsp_paths_extra.`;
+  return `Install ${binaryName} and ensure it is on PATH or in AFT's managed cache.`;
 }

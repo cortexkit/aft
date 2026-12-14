@@ -86,6 +86,44 @@ impl RelayContext {
     }
 }
 
+/// Share one authenticated session answer across read dispatch, repository
+/// selection, and the final check before delegating to native gh.
+pub(super) struct CommandRelay {
+    pub(super) relay: RelayContext,
+    session: std::cell::OnceCell<Result<Option<SessionContext>, String>>,
+}
+
+impl CommandRelay {
+    pub(super) fn from_process() -> Self {
+        Self {
+            relay: RelayContext::from_process(),
+            session: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn session(&self) -> Result<Option<&SessionContext>, String> {
+        self.session
+            .get_or_init(|| session_context(&self.relay))
+            .as_ref()
+            .map(Option::as_ref)
+            .map_err(Clone::clone)
+    }
+
+    pub(super) fn worker_session(&self) -> Result<Option<bool>, String> {
+        self.session().map(session_worker_role)
+    }
+
+    pub(super) fn worker_repository(&self) -> Result<&str, String> {
+        let context = self.session()?.ok_or("no authenticated session context")?;
+        if !context.worker {
+            return Err("the session is not a worker".into());
+        }
+        context.repository.as_deref().ok_or_else(|| {
+            "the ticket has no immutable repository snapshot; restart the command".into()
+        })
+    }
+}
+
 fn relay_budget_from_process() -> Duration {
     #[cfg(debug_assertions)]
     if let Some(millis) = std::env::var(REQUEST_TIMEOUT_TEST_ENV)
@@ -104,7 +142,8 @@ pub(super) fn relay_holder(entries: &[subc_client_rs::CatalogEntry]) -> Option<S
     entries
         .iter()
         .find(|entry| {
-            entry.module_id == RELAY_MODULE_ID
+            aft_base::protocol::catalog_presence::is_present(entry)
+                && entry.module_id == RELAY_MODULE_ID
                 && entry.roles.iter().any(|role| {
                     matches!(
                         role,
@@ -326,8 +365,16 @@ impl RefusalFacts {
 }
 
 fn refusal_text(origin: &str, code: &str, facts: &RefusalFacts, budget_ms: Option<u64>) -> String {
+    let prefix = code_prefix(code);
+    let digest_refusal =
+        prefix == crate::gh_shim_relay::ACTION_DIGEST_UNSUPPORTED && facts.not_sent;
+    let explanation_code = if digest_refusal {
+        "request_kind_unmapped"
+    } else {
+        prefix
+    };
     let explanation = REFUSAL_EXPLANATIONS.iter().find(|(name, selector, ..)| {
-        *name == code_prefix(code)
+        *name == explanation_code
             && (selector.is_empty()
                 || selector.split_once('=').is_some_and(|(key, value)| {
                     detail_field(code_detail(code), key)
@@ -338,7 +385,7 @@ fn refusal_text(origin: &str, code: &str, facts: &RefusalFacts, budget_ms: Optio
     if let Some(message) = facts
         .detail_message
         .as_deref()
-        .filter(|_| origin == "Plexus")
+        .filter(|_| origin == "Plexus" && !digest_refusal)
     {
         text.push_str(message);
     } else if let Some((_, _, sentence, _, _)) = explanation {
@@ -379,7 +426,11 @@ fn refusal_text(origin: &str, code: &str, facts: &RefusalFacts, budget_ms: Optio
             .collect();
         text.push_str(&format!(" Already-sent write steps: {}.", steps.join(", ")));
     }
-    let actor = explanation.map(|(_, _, _, _, actor)| *actor);
+    let actor = if digest_refusal {
+        Some(RefusalActor::Operator)
+    } else {
+        explanation.map(|(_, _, _, _, actor)| *actor)
+    };
     if let Some(actor) = actor {
         text.push_str(match actor {
             RefusalActor::Agent => " The agent must change the request.",
@@ -917,6 +968,7 @@ struct Exchange<'a, Io> {
 
 #[derive(Debug)]
 enum SendFailure {
+    Budget(RouteOutcome),
     Outcome(RouteOutcome),
     Module { code: String, message: String },
 }
@@ -924,7 +976,7 @@ enum SendFailure {
 impl SendFailure {
     fn into_outcome(self) -> RouteOutcome {
         match self {
-            Self::Outcome(outcome) => outcome,
+            Self::Budget(outcome) | Self::Outcome(outcome) => outcome,
             Self::Module { code, .. } if code == "module_warming" => RouteOutcome::RelayRefusal {
                 text: refusal_text(
                     "AFT",
@@ -982,6 +1034,14 @@ impl<Io: ExchangeIo> Exchange<'_, Io> {
         self.budget.as_millis() as u64
     }
 
+    fn write_window_fits(&self, body: &Value, remaining: Duration) -> bool {
+        // Explicit debug/test budget overrides deliberately allow shorter waits.
+        // Production must not enqueue a write that cannot get its full reply window.
+        body["op"] != BOT_REQUEST_OPERATION
+            || self.budget != RELAY_BUDGET
+            || remaining >= MIN_WRITE_DISPATCH_BUDGET
+    }
+
     /// Each attempt gets only what is left of the exchange's budget. With
     /// nothing left the request is not sent at all, which is a known
     /// not-sent outcome rather than an unknown one.
@@ -992,13 +1052,8 @@ impl<Io: ExchangeIo> Exchange<'_, Io> {
         })?;
         let now = self.io.now();
         let remaining = self.deadline().saturating_duration_since(now);
-        // Explicit debug/test budget overrides deliberately allow shorter waits.
-        // Production must not enqueue a write that cannot get its full reply window.
-        if body["op"] == BOT_REQUEST_OPERATION
-            && self.budget == RELAY_BUDGET
-            && remaining < MIN_WRITE_DISPATCH_BUDGET
-        {
-            return Err(SendFailure::Outcome(
+        if !self.write_window_fits(body, remaining) {
+            return Err(SendFailure::Budget(
                 RouteOutcome::GovernanceUnavailableTimedOut {
                     stage: ProbeStage::Request,
                     elapsed_ms: now.saturating_duration_since(self.started).as_millis() as u64,
@@ -1006,7 +1061,7 @@ impl<Io: ExchangeIo> Exchange<'_, Io> {
             ));
         }
         if remaining.is_zero() {
-            return Err(SendFailure::Outcome(RouteOutcome::Unavailable(format!(
+            return Err(SendFailure::Budget(RouteOutcome::Unavailable(format!(
                 "the gh relay's {} ms budget ran out before the request could be sent; nothing was sent",
                 self.budget_ms()
             ))));
@@ -1167,11 +1222,21 @@ async fn exchange(
     let mut reminted = false;
     let mut pre_read_retried = false;
     let mut sent_steps = Vec::new();
+    let mut connector_home_reply = None;
     loop {
-        let mut reply = match exchange.send(body).await {
-            Ok(bytes) => parse_reply(&bytes),
+        let previous_connector_home_reply = connector_home_reply.take();
+        let (mut reply, retry_cutoff) = match exchange.send(body).await {
+            Ok(bytes) => (parse_reply(&bytes), false),
             Err(SendFailure::Module { code, .. }) if code == "module_warming" => {
-                Reply::Warming { origin: "AFT" }
+                (Reply::Warming { origin: "AFT" }, false)
+            }
+            // A delayed wake may leave too little time to send the retry.
+            // No new request went out, so keep the refusal already received.
+            Err(error @ SendFailure::Budget(_)) => {
+                let Some(reply) = previous_connector_home_reply else {
+                    return error.into_outcome();
+                };
+                (reply, true)
             }
             Err(error) => return error.into_outcome(),
         };
@@ -1217,44 +1282,60 @@ async fn exchange(
                 }
             }
         }
-        let retry_same_nonce = match &reply {
+        let (retry_same_nonce, not_sent_code) = match &reply {
             Reply::Refused { code, facts, .. } | Reply::ModuleRefused { code, facts } => {
                 if facts.not_sent {
-                    // Safe to resend does not mean useful to resend: deterministic
-                    // read refusals (including 404/422) will just refuse again.
-                    Some(
-                        facts.retry_same_nonce == Some(true)
-                            && code_prefix(code) == "pre_dispatch_read_incomplete"
-                            && matches!(
-                                detail_field(code_detail(code), "reason").as_deref(),
-                                Some("transport_unknown" | "lease_expired")
-                            )
-                            && !pre_read_retried,
+                    // The connector-home lease can return, and a pre-dispatch
+                    // read can succeed after a transport failure or lease expiry.
+                    // Deterministic refusals (including 404/422) will recur.
+                    let kind = code_prefix(code);
+                    let useful = match kind {
+                        "connector_home_not_held" => true,
+                        "pre_dispatch_read_incomplete" => {
+                            !pre_read_retried
+                                && matches!(
+                                    detail_field(code_detail(code), "reason").as_deref(),
+                                    Some("transport_unknown" | "lease_expired")
+                                )
+                        }
+                        _ => false,
+                    };
+                    (
+                        Some(facts.retry_same_nonce == Some(true) && useful),
+                        Some(kind),
                     )
                 } else {
-                    facts.retry_same_nonce
+                    (facts.retry_same_nonce, None)
                 }
             }
-            _ => None,
+            _ => (None, None),
         };
         let mut retry_budget_ms = None;
-        if retry_same_nonce == Some(true) {
+        if retry_same_nonce == Some(true) && !retry_cutoff {
             if let Some(outcome) = mismatch {
                 return outcome;
             }
             // Pre-read retries have their own one-retry cap. Other explicit
             // retries keep the final backoff and stop at the shared deadline.
             let delay = transient_delays[transient_retries.min(transient_delays.len() - 1)];
-            if exchange.io.now() + delay < exchange.deadline() {
+            let retry_at = exchange.io.now() + delay;
+            let connector_home = not_sent_code == Some("connector_home_not_held");
+            if retry_at < exchange.deadline()
+                && (!connector_home
+                    || exchange.write_window_fits(body, exchange.deadline() - retry_at))
+            {
                 exchange.io.sleep(delay).await;
-                if matches!(&reply, Reply::Refused { facts, .. } | Reply::ModuleRefused { facts, .. } if facts.not_sent)
-                {
-                    pre_read_retried = true;
+                pre_read_retried |= not_sent_code == Some("pre_dispatch_read_incomplete");
+                if connector_home {
+                    connector_home_reply = Some(reply);
                 }
                 transient_retries += 1;
                 continue;
             }
-            retry_budget_ms = Some(exchange.budget_ms());
+            // Keep the existing connector-home refusal text after retries stop.
+            if !connector_home {
+                retry_budget_ms = Some(exchange.budget_ms());
+            }
         }
         match reply {
             Reply::Warming { origin } => {
@@ -1611,33 +1692,24 @@ mod partner_contract_tests;
 
 /// Resolve session kind from the daemon's ticket record, never from a body claim.
 pub(super) fn worker_session(relay: &RelayContext) -> Result<Option<bool>, String> {
-    session_context(relay).map(|context| {
-        context.and_then(|context| {
-            if context.worker {
-                Some(true)
-            } else if context.head {
-                Some(false)
-            } else {
-                None
-            }
-        })
-    })
+    session_context(relay).map(|context| session_worker_role(context.as_ref()))
+}
+
+fn session_worker_role(context: Option<&SessionContext>) -> Option<bool> {
+    let context = context?;
+    if context.worker {
+        Some(true)
+    } else if context.head {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 pub(super) struct SessionContext {
     pub(super) worker: bool,
     pub(super) head: bool,
     pub(super) repository: Option<String>,
-}
-
-pub(super) fn worker_repository(relay: &RelayContext) -> Result<String, String> {
-    let context = session_context(relay)?.ok_or("no authenticated session context")?;
-    if !context.worker {
-        return Err("the session is not a worker".into());
-    }
-    context.repository.ok_or_else(|| {
-        "the ticket has no immutable repository snapshot; restart the command".into()
-    })
 }
 
 fn session_context(relay: &RelayContext) -> Result<Option<SessionContext>, String> {

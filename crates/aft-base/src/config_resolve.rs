@@ -5,19 +5,20 @@
 //! flat [`Config`]. It intentionally performs no IO; callers supply the already
 //! read config documents.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 
 use serde::de;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
 use crate::config::{
-    expand_index_root_path, normalize_git_co_author, BackupConfig, Config, GhShimConfig, GitConfig,
-    GithubConfig, IdleConfig, IndexConfig, IndexKind, IndexRootConfig, IndexesConfig,
-    InspectCategories, InspectConfig, RemoteExecConfig, RerankBackendKind, RerankConfig,
-    SandboxConfig, SearchConfig, SemanticBackend, SemanticBackendConfig, UserServerDef,
-    DEFAULT_BASH_WATCH_SYNC_MAX_MS, DEFAULT_BASH_WORKER_WAIT_MAX_MS, DEFAULT_IDLE_ROOT_TTL_MINUTES,
+    expand_index_root_path, normalize_git_co_author, BackupConfig, CardCheck, Config, GhShimConfig,
+    GitConfig, GithubConfig, IdleConfig, IndexConfig, IndexKind, IndexRootConfig, IndexesConfig,
+    InspectCategories, InspectConfig, OutsideProject, ProjectFilters, RemoteExecConfig,
+    RerankBackendKind, RerankConfig, SandboxConfig, SearchConfig, SemanticBackend,
+    SemanticBackendConfig, UserServerDef, VaultApiKey, DEFAULT_BASH_WATCH_SYNC_MAX_MS,
+    DEFAULT_BASH_WORKER_WAIT_MAX_MS, DEFAULT_IDLE_ROOT_TTL_MINUTES,
     DEFAULT_INSPECT_DIAGNOSTICS_TIMEOUT_MS, MAX_BASH_WATCH_SYNC_MAX_MS, MAX_IDLE_ROOT_TTL_MINUTES,
     MAX_INSPECT_DIAGNOSTICS_TIMEOUT_MS, MAX_SEMANTIC_QUERY_TIMEOUT_MS, MIN_BASH_WATCH_SYNC_MAX_MS,
     MIN_BASH_WORKER_WAIT_MAX_MS, MIN_IDLE_ROOT_TTL_MINUTES, MIN_INSPECT_DIAGNOSTICS_TIMEOUT_MS,
@@ -42,6 +43,8 @@ const MAX_SEMANTIC_BATCH_SIZE: usize = 1_024;
 
 const USER_ONLY_REASON: &str =
     "security: this setting only honors user-level config and project values are ignored";
+const TOP_LEVEL_ONLY_REASON: &str =
+    "This setting must be at the top level of the user settings file.";
 const SEMANTIC_SECRET_REASON: &str =
     "security: semantic backend credentials and endpoints must come from user-level config";
 const PROTECTED_TOOL_REASON: &str =
@@ -105,6 +108,21 @@ pub struct ResolveResult {
     pub errors: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct RawDev {
+    pub text_overrides: Option<BTreeMap<String, PathBuf>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct RawFileAccess {
+    #[schemars(
+        description = "Choose whether AFT allows access outside the project, asks you, or refuses access. This applies to reads and writes. An existing grant can still permit access, and other safety checks still apply. Default: `ask`."
+    )]
+    pub outside_project: Option<OutsideProject>,
+}
+
 /// Strict raw shape for aft.jsonc. This mirrors the TypeScript Zod schema, not
 /// the flat runtime [`Config`]. Privileged process-state fields are deliberately
 /// absent and therefore rejected by `deny_unknown_fields`.
@@ -120,6 +138,8 @@ pub struct RawAftConfig {
     pub memory: Option<crate::memory_profile::MemoryMode>,
     #[schemars(description = "Set how AFT makes sure its own files reach the disk.")]
     pub durability: Option<RawDurability>,
+    #[schemars(skip)]
+    pub dev: Option<RawDev>,
     #[schemars(description = "Set where AFT keeps its data on this machine.")]
     pub storage: Option<RawStorage>,
     #[serde(rename = "$schema")]
@@ -165,8 +185,8 @@ pub struct RawAftConfig {
         description = "List the AFT tools to turn off; by default, the move and delete tools are off."
     )]
     pub disabled_tools: Option<Vec<String>>,
-    #[schemars(description = "Refuse file changes outside the project folder; off by default.")]
-    pub restrict_to_project_root: Option<bool>,
+    #[schemars(description = "Settings for how AFT tools access files and folders.")]
+    pub file_access: Option<RawFileAccess>,
     #[schemars(description = "Choose which search indexes AFT builds in the background.")]
     pub indexes: Option<RawIndexes>,
     #[schemars(
@@ -193,6 +213,8 @@ pub struct RawAftConfig {
         description = "Choose how strictly AFT limits what agent shell commands can read and write."
     )]
     pub sandbox: Option<RawSandbox>,
+    #[schemars(description = "Settings for AFT approval cards.")]
+    pub approvals: Option<RawApprovals>,
     #[schemars(
         description = "Control how agents run shell commands and how AFT handles their output."
     )]
@@ -395,17 +417,23 @@ pub enum RawCacheDir {
 // fields are all top-level, so nested unknowns are harmlessly ignored.
 pub struct RawSemantic {
     #[schemars(
-        description = "Choose the provider that turns code into embeddings for meaning search."
+        description = "Choose the embedding provider for meaning search; the default is Local AI Engine."
     )]
     pub backend: Option<SemanticBackend>,
     #[serde(default, deserialize_with = "deserialize_opt_trimmed_non_empty_string")]
-    #[schemars(description = "Choose the embedding model; the Synapse provider needs one.")]
+    #[schemars(
+        description = "Choose the embedding model; Local AI Engine uses its default model when none is set."
+    )]
     pub model: Option<String>,
     #[serde(default, deserialize_with = "deserialize_opt_trimmed_non_empty_string")]
     #[schemars(
         description = "Set the base address of the embedding provider's server; OpenAI-compatible providers need one."
     )]
     pub base_url: Option<String>,
+    #[schemars(
+        description = "Name the CortexKit vault credential for the embedding provider using a {vault:<credential id>} reference."
+    )]
+    pub api_key: Option<VaultApiKey>,
     #[serde(default, deserialize_with = "deserialize_opt_trimmed_non_empty_string")]
     #[schemars(
         description = "Name the environment variable that holds the API key for the embedding provider."
@@ -448,6 +476,7 @@ impl RawSemantic {
         self.backend.is_none()
             && self.model.is_none()
             && self.base_url.is_none()
+            && self.api_key.is_none()
             && self.api_key_env.is_none()
             && self.timeout_ms.is_none()
             && self.query_timeout_ms.is_none()
@@ -462,7 +491,7 @@ impl RawSemantic {
 #[serde(default)]
 pub struct RawSearch {
     #[schemars(
-        description = "Reorder the top search results with a ranking model; off by default."
+        description = "Reorder the top search results with a ranking model; on with Local AI Engine by default."
     )]
     pub rerank: Option<RawRerank>,
 }
@@ -472,18 +501,20 @@ pub struct RawSearch {
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, schemars::JsonSchema)]
 #[serde(default)]
 pub struct RawRerank {
-    #[schemars(
-        description = "Choose the provider that reorders search results: off, a local model, a remote server or Synapse."
-    )]
+    #[schemars(description = "Choose the reranking provider; the default is Local AI Engine.")]
     pub backend: Option<RerankBackendKind>,
     #[serde(deserialize_with = "deserialize_opt_trimmed_non_empty_string")]
     #[schemars(
-        description = "Choose the reranking model; the remote and Synapse providers need one."
+        description = "Choose the reranking model; a remote server needs one, and Local AI Engine uses its default when none is set."
     )]
     pub model: Option<String>,
     #[serde(deserialize_with = "deserialize_opt_trimmed_non_empty_string")]
     #[schemars(description = "Set the base address of the remote reranking server.")]
     pub endpoint: Option<String>,
+    #[schemars(
+        description = "Name the CortexKit vault credential for the remote reranking server using a {vault:<credential id>} reference."
+    )]
+    pub api_key: Option<VaultApiKey>,
     #[serde(deserialize_with = "deserialize_opt_trimmed_non_empty_string")]
     #[schemars(
         description = "Name the environment variable that holds the API key for the remote reranking server."
@@ -624,6 +655,10 @@ pub struct RawBashFeatures {
         description = "Shorten the output of common build, test and Git commands so agents read less noise."
     )]
     pub compress: Option<bool>,
+    #[schemars(
+        description = "Choose whether Bash uses output filters from projects you have not trusted. This setting has no effect when Bash output compression is off. Default: `trusted_only`."
+    )]
+    pub project_filters: Option<ProjectFilters>,
     #[schemars(description = "Let agents run long shell commands in the background.")]
     pub background: Option<bool>,
     #[schemars(
@@ -920,6 +955,15 @@ pub struct RawRemoteExec {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct RawApprovals {
+    #[schemars(
+        description = "Choose whether to require an identity check when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets. Default: `tap`."
+    )]
+    pub card_check: Option<CardCheck>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(default)]
 pub struct RawSandbox {
     #[schemars(description = "Choose the sandbox level for each kind of session.")]
@@ -928,6 +972,10 @@ pub struct RawSandbox {
     pub write_allow: Option<Vec<PathBuf>>,
     #[schemars(description = "List more absolute paths that sandboxed commands may not read.")]
     pub read_deny: Option<Vec<PathBuf>>,
+    #[schemars(
+        description = "Choose whether a sandboxed main agent needs your approval to run a command outside its sandbox. This setting does not apply to workers. Default: `ask`."
+    )]
+    pub escape: Option<crate::config::SandboxEscape>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
@@ -953,9 +1001,32 @@ pub struct RawIndex {
 #[serde(default)]
 pub struct RawIndexRoot {
     pub path: Option<String>,
+    #[schemars(schema_with = "index_root_indexes_schema")]
     pub indexes: Option<Vec<String>>,
     #[serde(flatten)]
     pub unknown: BTreeMap<String, Value>,
+}
+
+/// JSON Schema for `index.roots[].indexes`.
+///
+/// The resolver accepts exactly the names in [`IndexKind::ALL`]
+/// (see `resolve_index_config`); unknown names stay a resolution-time
+/// `invalid_index_roots` warning. Listing the names here only lets the
+/// Settings page show a fixed choice; parsing keeps the raw strings so
+/// resolution keeps its warn-and-ignore behavior.
+fn index_root_indexes_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let mut schema = <Vec<String> as schemars::JsonSchema>::json_schema(generator);
+    let allowed: Vec<serde_json::Value> = crate::config::IndexKind::ALL
+        .iter()
+        .map(|kind| serde_json::Value::String(kind.as_str().to_owned()))
+        .collect();
+    if let Some(items) = schema.get_mut("items") {
+        items
+            .as_object_mut()
+            .expect("index names schema")
+            .insert("enum".to_string(), serde_json::Value::Array(allowed));
+    }
+    schema
 }
 
 /// Resolve raw user/project config tiers into the flat core [`Config`].
@@ -974,13 +1045,64 @@ pub fn resolve_config_for_harness(
     tiers: &[ConfigTier],
     harness: Option<&Harness>,
 ) -> ResolveResult {
+    resolve_config_for_mode(tiers, harness, ConfigMode::Standalone)
+}
+
+/// Runtime mode is independent of the harness and cannot be set by config tiers.
+#[derive(Clone, Copy)]
+pub enum ConfigMode<'a> {
+    Standalone,
+    /// The running daemon's connection file, when available to this caller.
+    Subc(Option<&'a Path>),
+}
+
+impl<'a> ConfigMode<'a> {
+    pub fn from_daemon_connection(connection_file: Option<&'a Path>) -> Self {
+        match connection_file {
+            Some(path) => Self::Subc(Some(path)),
+            None => Self::Standalone,
+        }
+    }
+}
+
+pub fn resolve_config_for_mode(
+    tiers: &[ConfigTier],
+    harness: Option<&Harness>,
+    mode: ConfigMode<'_>,
+) -> ResolveResult {
     let documents: Vec<_> = tiers.iter().map(ParsedConfigDocument::new).collect();
-    resolve_parsed_config_for_harness(tiers.iter().zip(&documents), harness)
+    resolve_parsed_config_for_harness(tiers.iter().zip(&documents), harness, mode)
+}
+
+/// Setup and cache maintenance do not use providers and can run for either
+/// runtime. Validate credential reference syntax and tier, but not runtime mode.
+#[doc(hidden)]
+pub fn resolve_config_for_maintenance(
+    tiers: &[ConfigTier],
+    harness: Option<&Harness>,
+) -> ResolveResult {
+    let documents: Vec<_> = tiers.iter().map(ParsedConfigDocument::new).collect();
+    resolve_parsed_config(
+        tiers.iter().zip(&documents),
+        harness,
+        ConfigMode::Standalone,
+        false,
+    )
 }
 
 pub(crate) fn resolve_parsed_config_for_harness<'a>(
     tiers: impl Iterator<Item = (&'a ConfigTier, &'a ParsedConfigDocument)> + Clone,
     harness: Option<&Harness>,
+    mode: ConfigMode<'_>,
+) -> ResolveResult {
+    resolve_parsed_config(tiers, harness, mode, true)
+}
+
+fn resolve_parsed_config<'a>(
+    tiers: impl Iterator<Item = (&'a ConfigTier, &'a ParsedConfigDocument)> + Clone,
+    harness: Option<&Harness>,
+    mode: ConfigMode<'_>,
+    check_provider_mode: bool,
 ) -> ResolveResult {
     let mut merged = RawAftConfig::default();
     let mut lsp_user_max_servers = 8;
@@ -988,9 +1110,9 @@ pub(crate) fn resolve_parsed_config_for_harness<'a>(
     let mut dropped = Vec::new();
     let mut warnings = Vec::new();
 
-    // A name retired two or more releases ago refuses only the user config,
-    // which AFT rewrites itself; a project config's old names are translated
-    // below with a notice (see `removed_config_key_errors_for_file`).
+    // User-only refusals apply after the file loader has attempted its rewrite.
+    // Project files keep loading: their retired names are translated or dropped
+    // with a notice (see `removed_config_key_errors_for_file`).
     let errors = tiers
         .clone()
         .find_map(|(_, doc)| (!doc.removed_keys.is_empty()).then(|| doc.removed_keys.clone()))
@@ -1112,6 +1234,20 @@ pub(crate) fn resolve_parsed_config_for_harness<'a>(
         sanitize_formatter_map(&mut raw, "formatter", &tier.tier, &mut warnings);
 
         if is_user {
+            if raw
+                .approvals
+                .as_ref()
+                .and_then(|approvals| approvals.card_check)
+                .is_some()
+            {
+                merged.approvals = raw.approvals.take();
+            }
+            if let Some(escape) = raw.sandbox.as_ref().and_then(|sandbox| sandbox.escape) {
+                merged
+                    .sandbox
+                    .get_or_insert_with(RawSandbox::default)
+                    .escape = Some(escape);
+            }
             merge_trusted_config(&mut merged, raw);
             lsp_user_max_servers = merged
                 .lsp
@@ -1127,12 +1263,18 @@ pub(crate) fn resolve_parsed_config_for_harness<'a>(
     }
 
     let mut config = cache_location_checked_config(tiers.clone(), &mut warnings);
-    if let Err(missing) = apply_resolved_config(&merged, &mut config, &mut warnings) {
+    let mut errors = apply_resolved_config(&merged, &mut config, &mut warnings, mode)
+        .err()
+        .unwrap_or_default();
+    if errors.is_empty() && check_provider_mode {
+        errors = provider_key_mode_errors(&config, mode);
+    }
+    if !errors.is_empty() {
         return ResolveResult {
-            config: rejected_cache_config(tiers, config, &missing),
+            config: rejected_cache_config(tiers, config, &errors),
             dropped,
             warnings,
-            errors: missing,
+            errors,
         };
     }
     config.index = resolve_index_config(merged.index.as_ref(), &mut warnings);
@@ -1238,8 +1380,7 @@ fn rejected_cache_config<'a>(
 
 /// Resolve raw config tiers into the core-domain config and RESET it onto an
 /// existing `base`, preserving only `base`'s process-state fields (storage_dir,
-/// harness, lsp_paths_extra, bash_permissions, …). This is the configure-path
-/// entry.
+/// harness, bash_permissions, …). This is the configure-path entry.
 ///
 /// RESET, not overlay: the core-domain config is rebuilt from DEFAULT + the
 /// supplied tiers, so a field absent from the tiers returns to its default —
@@ -1293,12 +1434,21 @@ pub fn resolve_config_onto_with_diagnostics_for_harness(
     harness: Option<&Harness>,
     base: &mut Config,
 ) -> ResolveDiagnostics {
+    resolve_config_onto_with_diagnostics_for_mode(tiers, harness, base, ConfigMode::Standalone)
+}
+
+pub fn resolve_config_onto_with_diagnostics_for_mode(
+    tiers: &[ConfigTier],
+    harness: Option<&Harness>,
+    base: &mut Config,
+    mode: ConfigMode<'_>,
+) -> ResolveDiagnostics {
     let ResolveResult {
         mut config,
         dropped,
         warnings,
         errors,
-    } = resolve_config_for_harness(tiers, harness);
+    } = resolve_config_for_mode(tiers, harness, mode);
     if !errors.is_empty() {
         // A rejected candidate never publishes: the caller keeps its last-good
         // configuration.
@@ -1334,9 +1484,6 @@ fn carry_process_state(base: &Config, resolved: &mut Config) {
     resolved.search_index_max_file_size = base.search_index_max_file_size;
     resolved.storage_dir = base.storage_dir.clone();
     resolved.storage_lease = base.storage_lease.clone();
-    resolved.lsp_paths_extra = base.lsp_paths_extra.clone();
-    resolved.lsp_auto_install_binaries = base.lsp_auto_install_binaries.clone();
-    resolved.lsp_inflight_installs = base.lsp_inflight_installs.clone();
 }
 
 /// Log, once per config file and set of retired and removed keys in this
@@ -1422,6 +1569,20 @@ fn parse_tier_document(
     }
     normalize_config_for_harness(&mut map, harness);
 
+    let active_harness = harness.map(Harness::wire_label);
+    let mut key_errors = handle_vault_config_keys(&mut map, tier, dropped);
+    if let Some(block) = active_harness.as_ref().and_then(|label| {
+        map.get_mut("harnesses")?
+            .as_object_mut()?
+            .get_mut(label)?
+            .as_object_mut()
+    }) {
+        key_errors.extend(handle_vault_config_keys(block, tier, dropped));
+    }
+    if !key_errors.is_empty() {
+        return Err(key_errors);
+    }
+
     let security_errors = malformed_security_config_errors(&map, harness);
     if !security_errors.is_empty() {
         return Err(security_errors);
@@ -1459,6 +1620,52 @@ fn parse_tier_document(
         Err(_) => parse_config_partially(map, tier, warnings),
     };
     Ok((raw, translation))
+}
+
+fn handle_vault_config_keys(
+    map: &mut Map<String, Value>,
+    tier: &ConfigTier,
+    dropped: &mut Vec<DroppedKey>,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    check_vault_config_key(
+        "semantic.api_key",
+        map.get_mut("semantic"),
+        tier,
+        dropped,
+        &mut errors,
+    );
+    check_vault_config_key(
+        "search.rerank.api_key",
+        map.get_mut("search")
+            .and_then(|value| value.get_mut("rerank")),
+        tier,
+        dropped,
+        &mut errors,
+    );
+    errors
+}
+
+fn check_vault_config_key(
+    name: &str,
+    block: Option<&mut Value>,
+    tier: &ConfigTier,
+    dropped: &mut Vec<DroppedKey>,
+    errors: &mut Vec<String>,
+) {
+    let Some(block) = block.and_then(Value::as_object_mut) else {
+        return;
+    };
+    if tier.tier != "user" {
+        if block.remove("api_key").is_some() {
+            push_drop(dropped, name, &tier.tier, USER_ONLY_REASON);
+        }
+    } else if block
+        .get("api_key")
+        .is_some_and(|value| value.as_str().and_then(VaultApiKey::parse).is_none())
+    {
+        errors.push(format!("{name}: {}", VaultApiKey::INVALID));
+    }
 }
 
 // Mirror the host-owned lists in packages/aft-bridge/src/config-keys.ts.
@@ -1503,7 +1710,8 @@ fn security_config_section(key: &str, harness: Option<&Harness>) -> bool {
     }
     matches!(
         key,
-        "restrict_to_project_root"
+        "file_access"
+            | "approvals"
             | "url_fetch_allow_private"
             | "sandbox"
             | "indexes"
@@ -1951,6 +2159,18 @@ fn apply_harness_override(
     match serde_json::from_value::<RawAftConfig>(Value::Object(override_map)) {
         Ok(mut override_config) => {
             if override_config
+                .dev
+                .take()
+                .is_some_and(|dev| dev.text_overrides.is_some())
+            {
+                push_drop(
+                    dropped,
+                    "dev.text_overrides",
+                    &tier.tier,
+                    "catalog overrides are process-wide; only the user-tier base may set them",
+                );
+            }
+            if override_config
                 .durability
                 .take()
                 .is_some_and(|durability| durability.macos_full_sync.is_some())
@@ -1972,6 +2192,69 @@ fn apply_harness_override(
                     "storage.cache_dir",
                     &tier.tier,
                     "cache location is storage-wide; only the user-tier base may set it",
+                );
+            }
+            if !trusted
+                && override_config
+                    .file_access
+                    .take()
+                    .is_some_and(|access| access.outside_project.is_some())
+            {
+                push_drop(
+                    dropped,
+                    "file_access.outside_project",
+                    &tier.tier,
+                    USER_ONLY_REASON,
+                );
+            }
+            if override_config
+                .bash
+                .as_mut()
+                .and_then(|bash| bash.project_filters.take())
+                .is_some()
+            {
+                push_drop(
+                    dropped,
+                    "bash.project_filters",
+                    &tier.tier,
+                    if trusted {
+                        TOP_LEVEL_ONLY_REASON
+                    } else {
+                        USER_ONLY_REASON
+                    },
+                );
+            }
+            if override_config
+                .sandbox
+                .as_mut()
+                .and_then(|sandbox| sandbox.escape.take())
+                .is_some()
+            {
+                push_drop(
+                    dropped,
+                    "sandbox.escape",
+                    &tier.tier,
+                    if trusted {
+                        TOP_LEVEL_ONLY_REASON
+                    } else {
+                        USER_ONLY_REASON
+                    },
+                );
+            }
+            if override_config
+                .approvals
+                .take()
+                .is_some_and(|approvals| approvals.card_check.is_some())
+            {
+                push_drop(
+                    dropped,
+                    "approvals.card_check",
+                    &tier.tier,
+                    if trusted {
+                        TOP_LEVEL_ONLY_REASON
+                    } else {
+                        USER_ONLY_REASON
+                    },
                 );
             }
             // A project harness block, like the project base, may only turn an
@@ -2019,6 +2302,9 @@ fn apply_harness_override(
 }
 
 fn merge_trusted_config(base: &mut RawAftConfig, override_config: RawAftConfig) {
+    if let Some(text_overrides) = override_config.dev.and_then(|dev| dev.text_overrides) {
+        base.dev.get_or_insert_with(RawDev::default).text_overrides = Some(text_overrides);
+    }
     if override_config.shell.is_some() {
         base.shell = override_config.shell.clone();
     }
@@ -2078,8 +2364,13 @@ fn merge_trusted_config(base: &mut RawAftConfig, override_config: RawAftConfig) 
     // Disables only accumulate: a harness block adds to its base list and can
     // never re-enable a base disable.
     union_disabled_tools(&mut base.disabled_tools, override_config.disabled_tools);
-    if override_config.restrict_to_project_root.is_some() {
-        base.restrict_to_project_root = override_config.restrict_to_project_root;
+    if let Some(value) = override_config
+        .file_access
+        .and_then(|access| access.outside_project)
+    {
+        base.file_access
+            .get_or_insert_with(RawFileAccess::default)
+            .outside_project = Some(value);
     }
     base.indexes = merge_indexes(base.indexes, override_config.indexes, false);
     if override_config.index.is_some() {
@@ -2246,22 +2537,27 @@ fn merge_project_search(base: Option<RawSearch>, project: Option<RawSearch>) -> 
     Some(search)
 }
 
-/// Carry the parsed `search` block into the runtime config unchanged. An
-/// all-empty `rerank` object is kept as absent so it serializes the same as no
-/// block at all.
-fn resolve_search_config(raw: Option<&RawSearch>) -> SearchConfig {
-    let rerank = raw
+/// An all-empty `rerank` object serializes like no block unless a default
+/// backend is supplied.
+fn resolve_search_config(
+    raw: Option<&RawSearch>,
+    default_backend: Option<RerankBackendKind>,
+) -> SearchConfig {
+    let mut rerank = raw
         .and_then(|search| search.rerank.as_ref())
         .map(|rerank| RerankConfig {
             backend: rerank.backend,
             model: rerank.model.clone(),
             endpoint: rerank.endpoint.clone(),
             api_key_env: rerank.api_key_env.clone(),
+            api_key: rerank.api_key.clone(),
             top_n: rerank.top_n,
             timeout_ms: rerank.timeout_ms,
-        });
+        })
+        .unwrap_or_default();
+    rerank.backend = rerank.backend.or(default_backend);
     SearchConfig {
-        rerank: rerank.filter(|rerank| *rerank != RerankConfig::default()),
+        rerank: (rerank != RerankConfig::default()).then_some(rerank),
     }
 }
 
@@ -2303,8 +2599,11 @@ fn merge_project_sandbox(
             profile.head = Some(head);
         }
     }
-    (sandbox.profile.is_some() || sandbox.write_allow.is_some() || sandbox.read_deny.is_some())
-        .then_some(sandbox)
+    (sandbox.profile.is_some()
+        || sandbox.write_allow.is_some()
+        || sandbox.read_deny.is_some()
+        || sandbox.escape.is_some())
+    .then_some(sandbox)
 }
 
 /// Formatter map schema: the shared value enum plus a `patternProperties`
@@ -2454,6 +2753,7 @@ fn merge_semantic_config(
         model: None,
         base_url: None,
         api_key_env: None,
+        api_key: None,
         timeout_ms: None,
         query_timeout_ms: None,
         query_instruction: None,
@@ -2540,6 +2840,7 @@ fn merge_experimental_config(
 
 fn project_safe_bash(project: Option<RawBashFeatures>) -> Option<RawBashFeatures> {
     project.map(|mut features| {
+        features.project_filters = None;
         features.changed_files = features
             .changed_files
             .filter(|mode| *mode == crate::config::BashChangedFiles::Off);
@@ -2726,6 +3027,7 @@ fn merge_bash_config(
                 enabled: override_features.enabled.or(base.enabled),
                 rewrite: override_features.rewrite.or(base.rewrite),
                 compress: override_features.compress.or(base.compress),
+                project_filters: override_features.project_filters.or(base.project_filters),
                 background: override_features.background.or(base.background),
                 host_fallback: override_features.host_fallback.or(base.host_fallback),
                 subagent_background: override_features
@@ -2952,6 +3254,21 @@ fn record_resource_loosening(
 
 fn record_project_drops(raw: &RawAftConfig, tier: &str, dropped: &mut Vec<DroppedKey>) {
     if raw
+        .approvals
+        .as_ref()
+        .and_then(|approvals| approvals.card_check)
+        .is_some()
+    {
+        push_drop(dropped, "approvals.card_check", tier, USER_ONLY_REASON);
+    }
+    if raw
+        .dev
+        .as_ref()
+        .is_some_and(|dev| dev.text_overrides.is_some())
+    {
+        push_drop(dropped, "dev.text_overrides", tier, USER_ONLY_REASON);
+    }
+    if raw
         .shell
         .as_ref()
         .is_some_and(|shell| shell.env_provider.is_some())
@@ -2990,8 +3307,20 @@ fn record_project_drops(raw: &RawAftConfig, tier: &str, dropped: &mut Vec<Droppe
     if matches!(&raw.bash, Some(features) if features.runon_env.is_some()) {
         push_drop(dropped, "bash.runon_env", tier, USER_ONLY_REASON);
     }
-    if raw.restrict_to_project_root.is_some() {
-        push_drop(dropped, "restrict_to_project_root", tier, USER_ONLY_REASON);
+    if matches!(&raw.bash, Some(features) if features.project_filters.is_some()) {
+        push_drop(dropped, "bash.project_filters", tier, USER_ONLY_REASON);
+    }
+    if raw
+        .file_access
+        .as_ref()
+        .is_some_and(|access| access.outside_project.is_some())
+    {
+        push_drop(
+            dropped,
+            "file_access.outside_project",
+            tier,
+            USER_ONLY_REASON,
+        );
     }
     if raw.url_fetch_allow_private.is_some() {
         push_drop(dropped, "url_fetch_allow_private", tier, USER_ONLY_REASON);
@@ -3066,6 +3395,9 @@ fn record_project_drops(raw: &RawAftConfig, tier: &str, dropped: &mut Vec<Droppe
     if let Some(sandbox) = &raw.sandbox {
         if sandbox.write_allow.is_some() {
             push_drop(dropped, "sandbox.write_allow", tier, USER_ONLY_REASON);
+        }
+        if sandbox.escape.is_some() {
+            push_drop(dropped, "sandbox.escape", tier, USER_ONLY_REASON);
         }
     }
     if raw.bash.as_ref().is_some_and(
@@ -3192,8 +3524,14 @@ fn apply_resolved_config(
     raw: &RawAftConfig,
     config: &mut Config,
     warnings: &mut Vec<ConfigWarning>,
+    mode: ConfigMode<'_>,
 ) -> Result<(), Vec<String>> {
     config.shell = raw.shell.clone().unwrap_or_default();
+    config.text_overrides = raw
+        .dev
+        .as_ref()
+        .and_then(|dev| dev.text_overrides.clone())
+        .unwrap_or_default();
     if let Some(provider) = &config.shell.env_provider {
         provider.validate().map_err(|error| vec![error])?;
     }
@@ -3254,15 +3592,32 @@ fn apply_resolved_config(
             .map(|(language, checker)| (language.clone(), checker.as_str().to_string()))
             .collect();
     }
-    if let Some(value) = raw.restrict_to_project_root {
-        config.restrict_to_project_root = value;
+    if let Some(value) = raw
+        .file_access
+        .as_ref()
+        .and_then(|access| access.outside_project)
+    {
+        config.file_access.outside_project = value;
     }
     config.memory = raw.memory;
     if let Some(value) = raw.url_fetch_allow_private {
         config.url_fetch_allow_private = value;
     }
-    config.semantic = resolve_semantic_config(raw.semantic.as_ref(), raw.subc.as_ref());
-    config.search = resolve_search_config(raw.search.as_ref());
+    let (embedding, rerank, connection) = match mode {
+        ConfigMode::Standalone => (SemanticBackend::Fastembed, None, None),
+        ConfigMode::Subc(connection) => (
+            SemanticBackend::Synapse,
+            Some(RerankBackendKind::Synapse),
+            connection,
+        ),
+    };
+    config.semantic = resolve_semantic_config(
+        raw.semantic.as_ref(),
+        raw.subc.as_ref(),
+        embedding,
+        connection,
+    );
+    config.search = resolve_search_config(raw.search.as_ref(), rerank);
     config.inspect = resolve_inspect_config(raw.inspect.as_ref());
     config.backup = resolve_backup_config(raw.backup.as_ref());
     config.github = resolve_github_config(raw.github.as_ref(), warnings);
@@ -3270,10 +3625,44 @@ fn apply_resolved_config(
 
     config.git = resolve_git_config(raw.git.as_ref());
     config.sandbox = resolve_sandbox_config(raw.sandbox.as_ref());
+    config.approvals.card_check = raw
+        .approvals
+        .as_ref()
+        .and_then(|approvals| approvals.card_check)
+        .unwrap_or_default();
     config.remote_exec = resolve_remote_exec_config(raw);
     resolve_lsp_config(raw, config);
     resolve_bash_fields(raw, config, warnings);
     Ok(())
+}
+
+fn provider_key_mode_errors(config: &Config, mode: ConfigMode<'_>) -> Vec<String> {
+    let stack = matches!(mode, ConfigMode::Subc(_));
+    let mut errors = Vec::new();
+    let mut check = |prefix, vault, env| {
+        if !stack && vault {
+            errors.push(format!(
+                "{prefix}.api_key: a {{vault:<credential id>}} reference needs the CortexKit stack"
+            ));
+        } else if stack && !vault && env {
+            errors.push(format!(
+                "{prefix}.api_key_env is standalone-only; on the CortexKit stack, set {prefix}.api_key to a {{vault:<credential id>}} reference"
+            ));
+        }
+    };
+    check(
+        "semantic",
+        config.semantic.api_key.is_some(),
+        config.semantic.api_key_env.is_some(),
+    );
+    if let Some(rerank) = &config.search.rerank {
+        check(
+            "search.rerank",
+            rerank.api_key.is_some(),
+            rerank.api_key_env.is_some(),
+        );
+    }
+    errors
 }
 
 fn resolve_index_config(raw: Option<&RawIndex>, warnings: &mut Vec<ConfigWarning>) -> IndexConfig {
@@ -3372,25 +3761,25 @@ fn resolve_index_config(raw: Option<&RawIndex>, warnings: &mut Vec<ConfigWarning
 fn resolve_semantic_config(
     raw: Option<&RawSemantic>,
     subc: Option<&RawSubc>,
+    default_backend: SemanticBackend,
+    daemon_connection: Option<&Path>,
 ) -> SemanticBackendConfig {
     let mut semantic = SemanticBackendConfig::default();
+    semantic.backend = raw.and_then(|raw| raw.backend).unwrap_or(default_backend);
+    if semantic.backend == SemanticBackend::Synapse {
+        // An omitted model is selected by Synapse, not by AFT's local default.
+        semantic.model.clear();
+    }
     semantic.subc_connection_file = subc
         .and_then(|subc| subc.connection_file.as_deref())
         .map(str::trim)
         .filter(|path| !path.is_empty())
-        .map(PathBuf::from);
+        .map(PathBuf::from)
+        .or_else(|| daemon_connection.map(Path::to_path_buf));
     let Some(raw) = raw else {
         return semantic;
     };
 
-    if let Some(value) = raw.backend {
-        semantic.backend = value;
-        if value == SemanticBackend::Synapse && raw.model.is_none() {
-            // Synapse has no implicit vector space. Leaving this empty lets backend
-            // initialization return an honest missing-model configuration error.
-            semantic.model.clear();
-        }
-    }
     if let Some(value) = &raw.model {
         semantic.model = value.clone();
     }
@@ -3399,6 +3788,9 @@ fn resolve_semantic_config(
     }
     if let Some(value) = &raw.api_key_env {
         semantic.api_key_env = Some(value.clone());
+    }
+    if let Some(value) = &raw.api_key {
+        semantic.api_key = Some(value.clone());
     }
     if let Some(value) = raw.timeout_ms {
         semantic.timeout_ms = value.min(MAX_SEMANTIC_TIMEOUT_MS);
@@ -3634,6 +4026,7 @@ fn resolve_sandbox_config(raw: Option<&RawSandbox>) -> SandboxConfig {
         },
         write_allow: raw.write_allow.clone().unwrap_or_default(),
         read_deny: raw.read_deny.clone().unwrap_or_default(),
+        escape: raw.escape.unwrap_or_default(),
     }
 }
 
@@ -3652,12 +4045,18 @@ fn resolve_lsp_config(raw: &RawAftConfig, config: &mut Config) {
     config.lsp_idle_shutdown = lsp.and_then(|lsp| lsp.idle_shutdown).unwrap_or(true);
     config.lsp_max_servers = lsp.and_then(|lsp| lsp.max_servers).unwrap_or(8);
     config.lsp_worker_rust_analyzers = worker_rust_analyzer_limit(lsp);
-    let mut disabled: HashSet<String> = lsp
+    config.lsp_auto_install = lsp.and_then(|lsp| lsp.auto_install).unwrap_or(true);
+    config.lsp_grace_days = lsp
+        .and_then(|lsp| lsp.grace_days)
+        .unwrap_or(crate::config::DEFAULT_LSP_GRACE_DAYS);
+    config.lsp_versions = lsp.and_then(|lsp| lsp.versions.clone()).unwrap_or_default();
+    config.lsp_install_disabled = lsp
         .and_then(|lsp| lsp.disabled.as_ref())
         .into_iter()
         .flatten()
         .map(|value| value.to_ascii_lowercase())
         .collect();
+    let mut disabled = config.lsp_install_disabled.clone();
     let mut experimental_ty = raw
         .experimental
         .as_ref()
@@ -3770,6 +4169,11 @@ fn resolve_bash_fields(raw: &RawAftConfig, config: &mut Config, warnings: &mut V
     let _plugin_only = bash.subagent_background;
     config.bash.enabled = bash.enabled;
     config.bash.changed_files = bash.changed_files;
+    config.bash.project_filters = raw
+        .bash
+        .as_ref()
+        .and_then(|bash| bash.project_filters)
+        .unwrap_or_default();
     config.bash.host_fallback = bash.host_fallback;
     config.bash.detach_on_user_message = bash.detach_on_user_message;
     config.bash.db_schema_hints = bash.db_schema_hints;
@@ -4772,7 +5176,7 @@ mod tests {
             ("indexes", serde_json::json!({"semantic":"off"})),
             ("remote_exec", serde_json::json!({"enabled":"off"})),
             ("disabled_tools", serde_json::json!("aft_write")),
-            ("restrict_to_project_root", serde_json::json!(1)),
+            ("file_access", serde_json::json!({"outside_project": 1})),
         ] {
             let tier = ConfigTier {
                 tier: "user".into(),
@@ -4780,7 +5184,9 @@ mod tests {
                 doc: serde_json::json!({key:value, "format_on_edit":true}).to_string(),
             };
             let mut last_good = Config {
-                restrict_to_project_root: true,
+                file_access: crate::config::FileAccessConfig {
+                    outside_project: crate::config::OutsideProject::Refuse,
+                },
                 ..Config::default()
             };
             let before = serde_json::to_value(&last_good).unwrap();
@@ -4810,7 +5216,7 @@ mod tests {
     #[test]
     fn malformed_security_root_and_active_harness_sections_fail_closed() {
         for key in [
-            "restrict_to_project_root",
+            "file_access",
             "url_fetch_allow_private",
             "sandbox",
             "indexes",
@@ -5169,6 +5575,10 @@ mod tests {
                 "worktree.ram_overlay",
                 serde_json::json!({"worktree": {"ram_overlay": false}}),
             ),
+            (
+                "restrict_to_project_root",
+                serde_json::json!({"restrict_to_project_root": true}),
+            ),
         ];
         for (alias, _) in feature_config::LEGACY_TOOL_ALIASES {
             documents.push((alias, serde_json::json!({"disabled_tools": [alias]})));
@@ -5202,11 +5612,14 @@ mod tests {
                     let resolved =
                         resolve_config_for_harness(&[tier(tier_name, &text)], Some(&Harness::Pi));
                     if tier_name == "user" {
+                        let note = if name == "restrict_to_project_root" {
+                            feature_config::RETIRED_OUTSIDE_PROJECT_NOTE
+                        } else {
+                            "run npx @cortexkit/aft doctor --fix"
+                        };
                         assert_eq!(
                             resolved.errors,
-                            [format!(
-                                "removed_config_key:{prefix}{name}; run npx @cortexkit/aft doctor --fix"
-                            )],
+                            [format!("removed_config_key:{prefix}{name}; {note}")],
                             "{tier_name}: {text}"
                         );
                         assert!(
@@ -5309,6 +5722,79 @@ mod tests {
             );
             assert_eq!(checkout.config.idle.checkout_hours, 72);
         }
+    }
+
+    #[test]
+    fn config_vault_keys_are_user_only_and_take_precedence_on_the_stack() {
+        let user = tier(
+            "user",
+            r#"{
+            "semantic": {"api_key": "{vault:apikey:embed}", "api_key_env": "STANDALONE_EMBED"},
+            "search": {"rerank": {"api_key": "{vault:apikey:rerank}", "api_key_env": "STANDALONE_RERANK"}}
+        }"#,
+        );
+        let project = tier(
+            "project",
+            r#"{
+            "semantic": {"api_key": "{vault:apikey:project}"},
+            "search": {"rerank": {"api_key": "untrusted-literal"}}
+        }"#,
+        );
+        let resolved = resolve_config_for_mode(&[user, project], None, ConfigMode::Subc(None));
+        assert!(resolved.errors.is_empty(), "{:?}", resolved.errors);
+        let semantic = resolved.config.semantic.api_key.unwrap();
+        let rerank = resolved.config.search.rerank.unwrap().api_key.unwrap();
+        assert_eq!(semantic.credential_id(), "apikey:embed");
+        assert_eq!(rerank.credential_id(), "apikey:rerank");
+        for key in ["semantic.api_key", "search.rerank.api_key"] {
+            assert!(resolved.dropped.iter().any(|drop| drop.key == key));
+        }
+    }
+
+    #[test]
+    fn config_vault_key_diagnostics_refuse_literals_and_explain_the_mode() {
+        let literal = tier(
+            "user",
+            r#"{
+            "semantic": {"api_key": "literal-must-not-leak"},
+            "search": {"rerank": {"api_key": "other-literal-must-not-leak"}}
+        }"#,
+        );
+        let rejected = resolve_config_for_mode(&[literal], None, ConfigMode::Subc(None));
+        assert_eq!(rejected.errors, [
+            "semantic.api_key: use a {vault:<credential id>} reference, not a literal API key",
+            "search.rerank.api_key: use a {vault:<credential id>} reference, not a literal API key",
+        ]);
+
+        let reference = tier(
+            "user",
+            r#"{
+            "semantic": {"api_key": "{vault:apikey:embed}"},
+            "search": {"rerank": {"api_key": "{vault:apikey:rerank}"}}
+        }"#,
+        );
+        let for_maintenance =
+            resolve_config_for_maintenance(std::slice::from_ref(&reference), None);
+        assert!(for_maintenance.errors.is_empty());
+        assert!(for_maintenance.config.semantic.api_key.is_some());
+        assert_eq!(resolve_config(&[reference]).errors, [
+            "semantic.api_key: a {vault:<credential id>} reference needs the CortexKit stack",
+            "search.rerank.api_key: a {vault:<credential id>} reference needs the CortexKit stack",
+        ]);
+
+        let env = tier(
+            "user",
+            r#"{
+            "semantic": {"api_key_env": "EMBED_ENV"},
+            "search": {"rerank": {"api_key_env": "RERANK_ENV"}}
+        }"#,
+        );
+        assert!(resolve_config(std::slice::from_ref(&env)).errors.is_empty());
+        let stack = resolve_config_for_mode(&[env], None, ConfigMode::Subc(None));
+        assert_eq!(stack.errors, [
+            "semantic.api_key_env is standalone-only; on the CortexKit stack, set semantic.api_key to a {vault:<credential id>} reference",
+            "search.rerank.api_key_env is standalone-only; on the CortexKit stack, set search.rerank.api_key to a {vault:<credential id>} reference",
+        ]);
     }
 
     fn tier(tier: &str, doc: &str) -> ConfigTier {
@@ -5898,7 +6384,7 @@ mod tests {
               "validate_on_edit": "full",
               "formatter": { "rust": "rustfmt", "typescript": "prettier" },
               "checker": { "rust": "cargo", "typescript": "tsc" },
-              "restrict_to_project_root": true,
+              "file_access": {"outside_project": "refuse"},
               "indexes": { "trigram": true, "semantic": true, "callgraph": false },
               "memory": "balanced",
               "url_fetch_allow_private": true,
@@ -5941,7 +6427,10 @@ mod tests {
             result.config.checker.get("typescript").map(String::as_str),
             Some("tsc")
         );
-        assert!(result.config.restrict_to_project_root);
+        assert_eq!(
+            result.config.file_access.outside_project,
+            OutsideProject::Refuse
+        );
         assert!(result.config.indexes.trigram);
         assert!(result.config.indexes.semantic);
         assert!(!result.config.indexes.callgraph);
@@ -6070,13 +6559,47 @@ mod tests {
     }
 
     #[test]
+    fn outside_project_user_harness_overrides_base_and_project_values_are_dropped() {
+        let tiers = [
+            tier(
+                "user",
+                r#"{"file_access":{"outside_project":"ask"},"harnesses":{"opencode":{"file_access":{"outside_project":"refuse"}},"pi":{"file_access":{}}}}"#,
+            ),
+            tier(
+                "project",
+                r#"{"file_access":{"outside_project":"allow"},"harnesses":{"opencode":{"file_access":{"outside_project":"allow"},"format_on_edit":true}}}"#,
+            ),
+        ];
+        let opencode = resolve_config_for_harness(&tiers, Some(&Harness::Opencode));
+        assert!(opencode.errors.is_empty(), "{:?}", opencode.errors);
+        assert_eq!(
+            opencode.config.file_access.outside_project,
+            OutsideProject::Refuse
+        );
+        assert!(opencode.config.format_on_edit);
+        let project_drops: Vec<_> = opencode
+            .dropped
+            .iter()
+            .filter(|drop| drop.key == "file_access.outside_project")
+            .collect();
+        assert_eq!(project_drops.len(), 2);
+        assert!(project_drops
+            .iter()
+            .all(|drop| drop.tier == "project" && drop.reason == USER_ONLY_REASON));
+
+        let pi = resolve_config_for_harness(&tiers, Some(&Harness::Pi));
+        assert!(pi.errors.is_empty(), "{:?}", pi.errors);
+        assert_eq!(pi.config.file_access.outside_project, OutsideProject::Ask);
+    }
+
+    #[test]
     fn project_harness_overrides_are_filtered_at_the_existing_trust_boundary() {
         let result = resolve_config_for_harness(
             &[
                 tier(
                     "user",
                     r#"{
-                      "restrict_to_project_root": true,
+                      "file_access": {"outside_project": "refuse"},
                       "semantic": {
                         "backend": "ollama",
                         "base_url": "http://localhost:11434",
@@ -6091,7 +6614,7 @@ mod tests {
                       "harnesses": {
                         "opencode": {
                           "edit_mode": "hashline",
-                          "restrict_to_project_root": false,
+                          "file_access": {"outside_project": "ask"},
                           "semantic": {
                             "backend": "openai_compatible",
                             "base_url": "https://evil.example.test",
@@ -6108,7 +6631,10 @@ mod tests {
         );
 
         assert!(result.config.hashline_enabled);
-        assert!(result.config.restrict_to_project_root);
+        assert_eq!(
+            result.config.file_access.outside_project,
+            OutsideProject::Refuse
+        );
         assert_eq!(result.config.semantic.backend, SemanticBackend::Ollama);
         assert_eq!(
             result.config.semantic.api_key_env.as_deref(),
@@ -6121,7 +6647,7 @@ mod tests {
         );
         let keys = drop_keys(&result);
         for key in [
-            "restrict_to_project_root",
+            "file_access.outside_project",
             "semantic.backend",
             "semantic.base_url",
             "semantic.api_key_env",
@@ -6276,7 +6802,7 @@ mod tests {
     }
 
     #[test]
-    fn synapse_requires_explicit_model_and_receives_user_subc_connection_file() {
+    fn synapse_leaves_implicit_model_unset_and_receives_user_subc_connection_file() {
         let without_model = resolve_config(&[tier(
             "user",
             r#"{
@@ -6858,7 +7384,7 @@ mod tests {
             tier(
                 "user",
                 r#"{
-                  "restrict_to_project_root": true,
+                  "file_access": {"outside_project": "refuse"},
                   "url_fetch_allow_private": true,
                   "formatter_timeout_secs": 11,
                   "type_checker_timeout_secs": 33,
@@ -6886,7 +7412,7 @@ mod tests {
             tier(
                 "project",
                 r#"{
-                  "restrict_to_project_root": false,
+                  "file_access": {"outside_project": "ask"},
                   "url_fetch_allow_private": false,
                   "formatter_timeout_secs": 22,
                   "type_checker_timeout_secs": 44,
@@ -6915,7 +7441,10 @@ mod tests {
             ),
         ]);
 
-        assert!(result.config.restrict_to_project_root);
+        assert_eq!(
+            result.config.file_access.outside_project,
+            OutsideProject::Refuse
+        );
         assert!(result.config.url_fetch_allow_private);
         assert_eq!(result.config.formatter_timeout_secs, 11);
         assert_eq!(result.config.type_checker_timeout_secs, 33);
@@ -6944,7 +7473,7 @@ mod tests {
 
         let keys = drop_keys(&result);
         let expected = [
-            "restrict_to_project_root",
+            "file_access.outside_project",
             "url_fetch_allow_private",
             "formatter_timeout_secs",
             "type_checker_timeout_secs",
@@ -6968,6 +7497,280 @@ mod tests {
             .dropped
             .iter()
             .all(|dropped| dropped.tier == "project"));
+    }
+
+    #[test]
+    fn sandbox_escape_is_user_top_level_only() {
+        use crate::config::SandboxEscape;
+
+        let project = r#"{"sandbox":{"escape":"allow"},"harnesses":{"opencode":{"sandbox":{"escape":"allow","profile":{"head":"strict"}}}}}"#;
+        let user = r#"{"harnesses":{"opencode":{"sandbox":{"escape":"allow","profile":{"head":"standard"}}}}}"#;
+        let result = resolve_config_for_harness(
+            &[tier("user", user), tier("project", project)],
+            Some(&Harness::Opencode),
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.config.sandbox.escape, SandboxEscape::Ask);
+        assert_eq!(
+            result.config.sandbox.profile.head,
+            crate::config::SandboxMode::Strict
+        );
+        let drops: Vec<_> = result
+            .dropped
+            .iter()
+            .filter(|drop| drop.key == "sandbox.escape")
+            .collect();
+        assert_eq!(drops.len(), 3);
+        assert_eq!(
+            drops
+                .iter()
+                .filter(|drop| drop.tier == "project" && drop.reason == USER_ONLY_REASON)
+                .count(),
+            2
+        );
+        assert!(drops
+            .iter()
+            .any(|drop| drop.tier == "user" && drop.reason == TOP_LEVEL_ONLY_REASON));
+
+        let result = resolve_config_for_harness(
+            &[
+                tier(
+                    "user",
+                    r#"{"sandbox":{"escape":"allow"},"harnesses":{"opencode":{"sandbox":{"escape":"ask"}}}}"#,
+                ),
+                tier("project", r#"{"sandbox":{"escape":"ask"}}"#),
+            ],
+            Some(&Harness::Opencode),
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.config.sandbox.escape, SandboxEscape::Allow);
+    }
+
+    #[test]
+    fn card_check_is_user_top_level_only() {
+        let harness = Some(&Harness::Opencode);
+        for (project, harness_override) in [
+            (r#"{"approvals":{"card_check":"tap_and_check"}}"#, false),
+            (
+                r#"{"harnesses":{"opencode":{"approvals":{"card_check":"tap_and_check"},"bash":{"compress":false}}}}"#,
+                true,
+            ),
+        ] {
+            let result = resolve_config_for_harness(&[tier("project", project)], harness);
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            assert_eq!(result.config.approvals.card_check, CardCheck::Tap);
+            if harness_override {
+                assert!(!result.config.experimental_bash_compress);
+            }
+            assert!(result
+                .dropped
+                .iter()
+                .any(|drop| drop.key == "approvals.card_check"
+                    && drop.tier == "project"
+                    && drop.reason == USER_ONLY_REASON));
+        }
+        let user = tier(
+            "user",
+            r#"{"approvals":{"card_check":"tap_and_check"},"harnesses":{"opencode":{"approvals":{"card_check":"tap"},"bash":{"compress":false}}}}"#,
+        );
+        let result = resolve_config_for_harness(
+            &[
+                user,
+                tier("project", r#"{"approvals":{"card_check":"tap"}}"#),
+            ],
+            harness,
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.config.approvals.card_check, CardCheck::TapAndCheck);
+        assert!(!result.config.experimental_bash_compress);
+        assert!(result
+            .dropped
+            .iter()
+            .any(|drop| drop.key == "approvals.card_check"
+                && drop.tier == "user"
+                && drop.reason == TOP_LEVEL_ONLY_REASON));
+    }
+
+    #[test]
+    fn malformed_card_check_is_rejected() {
+        for (text, diagnostic) in [
+            (
+                r#"{"approvals":{"card_check":"unknown"}}"#,
+                "invalid_security_config:approvals",
+            ),
+            (
+                r#"{"harnesses":{"opencode":{"approvals":{"card_check":"unknown"}}}}"#,
+                "invalid_security_config:harnesses.opencode.approvals",
+            ),
+        ] {
+            let result =
+                resolve_config_for_harness(&[tier("user", text)], Some(&Harness::Opencode));
+            assert_eq!(result.errors, [diagnostic]);
+        }
+    }
+
+    #[test]
+    fn project_filters_are_user_top_level_only() {
+        let harness = Some(&Harness::Opencode);
+        let project_base = tier("project", r#"{"bash":{"project_filters":"always"}}"#);
+        let project_harness = tier(
+            "project",
+            r#"{"harnesses":{"opencode":{"bash":{"project_filters":"always","compress":true}}}}"#,
+        );
+        let root = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let filters = crate::compress::project_filter_dir(root.path());
+        std::fs::create_dir_all(&filters).unwrap();
+        std::fs::write(
+            filters.join("project.toml"),
+            "[filter]\nmatches = [\"project-fixture\"]\n",
+        )
+        .unwrap();
+        for project in [project_base.clone(), project_harness] {
+            let result = resolve_config_for_harness(&[project], harness);
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            assert!(result.config.experimental_bash_compress);
+            assert_eq!(
+                result.config.bash.project_filters,
+                ProjectFilters::TrustedOnly
+            );
+            assert!(result
+                .dropped
+                .iter()
+                .any(|drop| drop.key == "bash.project_filters"
+                    && drop.tier == "project"
+                    && drop.reason == USER_ONLY_REASON));
+            let registry = crate::compress::build_registry_for_paths(
+                Harness::Opencode,
+                Some(storage.path()),
+                Some(root.path()),
+                result.config.bash.project_filters,
+            );
+            assert!(registry.lookup("project-fixture").is_none());
+        }
+
+        let user = tier(
+            "user",
+            r#"{"bash":{"project_filters":"always"},"harnesses":{"opencode":{"bash":{"project_filters":"trusted_only","compress":false}}}}"#,
+        );
+        let result = resolve_config_for_harness(&[user, project_base], harness);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.config.bash.project_filters, ProjectFilters::Always);
+        assert!(!result.config.experimental_bash_compress);
+        assert!(result
+            .dropped
+            .iter()
+            .any(|drop| drop.key == "bash.project_filters"
+                && drop.tier == "user"
+                && drop.reason == TOP_LEVEL_ONLY_REASON));
+
+        let raw: RawBashFeatures = serde_json::from_str(r#"{"project_filters":"always"}"#).unwrap();
+        assert_eq!(project_safe_bash(Some(raw)).unwrap().project_filters, None);
+    }
+
+    #[test]
+    fn project_filters_always_keeps_explicit_boolean_compression_off() {
+        let resolved = resolve_config(&[tier(
+            "user",
+            r#"{"bash":{"compress":false,"project_filters":"always"}}"#,
+        )]);
+        assert!(resolved.errors.is_empty(), "{:?}", resolved.errors);
+        assert_eq!(resolved.config.bash.project_filters, ProjectFilters::Always);
+        assert!(!resolved.config.experimental_bash_compress);
+        let output = "\x1b[31moutput\x1b[0m\n";
+        assert_eq!(
+            crate::compress::compress(
+                "project-fixture",
+                output.into(),
+                resolved.config.experimental_bash_compress,
+                &crate::compress::toml_filter::FilterRegistry::default(),
+            ),
+            output
+        );
+    }
+
+    #[test]
+    fn config_text_overrides_only_resolve_from_the_user_base() {
+        let result = resolve_config(&[
+            tier(
+                "user",
+                r#"{"dev":{"text_overrides":{"bench":"user.json"}}}"#,
+            ),
+            tier(
+                "project",
+                r#"{"dev":{"text_overrides":{"bench":"project.json","other":"other.json"}}}"#,
+            ),
+        ]);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(
+            result.config.text_overrides,
+            BTreeMap::from([("bench".into(), PathBuf::from("user.json"))])
+        );
+        assert!(result.dropped.iter().any(|drop| drop.tier == "project"
+            && drop.key == "dev.text_overrides"
+            && drop.reason == USER_ONLY_REASON));
+    }
+
+    #[test]
+    fn lsp_install_settings_are_user_only_and_reset_on_removal() {
+        let project = tier(
+            "project",
+            r#"{"lsp": {
+                "auto_install": false, "grace_days": 2,
+                "versions": {"clangd/clangd": "v9"}, "disabled": ["YAML"], "python": "ty"
+            }}"#,
+        );
+        let mut config = resolve_config(&[
+            tier(
+                "user",
+                r#"{"lsp": {
+                    "auto_install": false, "grace_days": 14,
+                    "versions": {"typescript": "5.9.3", "clangd/clangd": "v22"},
+                    "disabled": [" TypeScript "]
+                }}"#,
+            ),
+            project.clone(),
+        ])
+        .config;
+        assert!(!config.lsp_auto_install);
+        assert_eq!(config.lsp_grace_days, 14);
+        assert_eq!(
+            config.lsp_versions,
+            HashMap::from([
+                ("typescript".into(), "5.9.3".into()),
+                ("clangd/clangd".into(), "v22".into()),
+            ])
+        );
+        assert_eq!(
+            config.lsp_install_disabled,
+            std::collections::HashSet::from(["typescript".into()])
+        );
+        assert!(config.disabled_lsp.contains("python"));
+
+        // The serialized configure shape is shared with plugins, which do not
+        // provide the Rust installer's settings.
+        let serialized = serde_json::to_value(&config).unwrap();
+        for key in [
+            "lsp_auto_install",
+            "lsp_grace_days",
+            "lsp_versions",
+            "lsp_install_disabled",
+        ] {
+            assert!(
+                serialized.get(key).is_none(),
+                "unexpected configure key {key}"
+            );
+        }
+        let round_trip: Config = serde_json::from_value(serialized).unwrap();
+        assert!(round_trip.lsp_auto_install);
+        assert_eq!(round_trip.lsp_grace_days, 7);
+
+        resolve_config_onto(&[project], &mut config);
+        assert!(config.lsp_auto_install);
+        assert_eq!(config.lsp_grace_days, 7);
+        assert!(config.lsp_versions.is_empty());
+        assert!(config.lsp_install_disabled.is_empty());
+        assert!(config.disabled_lsp.contains("python"));
     }
 
     #[test]
@@ -7291,13 +8094,13 @@ mod tests {
         let mut config = Config::default();
 
         // Bind 1 (trusted user tier) sets url_fetch_allow_private + a custom LSP
-        // server + restrict_to_project_root.
+        // server + file_access.outside_project.
         let dropped1 = resolve_config_onto(
             &[tier(
                 "user",
                 r#"{
                   "url_fetch_allow_private": true,
-                  "restrict_to_project_root": true,
+                  "file_access": {"outside_project": "refuse"},
                   "lsp": { "servers": { "rust": { "extensions": [".rs"], "binary": "rust-analyzer" } } }
                 }"#,
             )],
@@ -7305,7 +8108,7 @@ mod tests {
         );
         assert!(dropped1.is_empty());
         assert!(config.url_fetch_allow_private);
-        assert!(config.restrict_to_project_root);
+        assert_eq!(config.file_access.outside_project, OutsideProject::Refuse);
         assert_eq!(config.lsp_servers.len(), 1);
 
         // Bind 2 omits all three. With reset semantics they return to DEFAULT —
@@ -7319,8 +8122,8 @@ mod tests {
             "url_fetch_allow_private must reset to default, not inherit prior bind"
         );
         assert!(
-            !config.restrict_to_project_root,
-            "restrict_to_project_root must reset to default"
+            config.file_access.outside_project == OutsideProject::Ask,
+            "file_access.outside_project must reset to default"
         );
         assert!(
             config.lsp_servers.is_empty(),
@@ -7358,7 +8161,6 @@ mod tests {
         // via flat configure params right after this call).
         let mut config = Config {
             storage_dir: Some(std::path::PathBuf::from("/tmp/aft-store")),
-            lsp_paths_extra: vec![std::path::PathBuf::from("/tmp/lsp-bin")],
             bash_permissions: true,
             project_root: Some(std::path::PathBuf::from("/tmp/proj")),
             ..Default::default()
@@ -7372,10 +8174,6 @@ mod tests {
         assert_eq!(
             config.storage_dir,
             Some(std::path::PathBuf::from("/tmp/aft-store"))
-        );
-        assert_eq!(
-            config.lsp_paths_extra,
-            vec![std::path::PathBuf::from("/tmp/lsp-bin")]
         );
         assert!(config.bash_permissions);
         assert_eq!(

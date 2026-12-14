@@ -1,6 +1,7 @@
 //! Session-owned undo and checkpoint data carried through engram's session door.
 
 pub mod binding;
+pub mod copy_session;
 pub mod door;
 pub mod native;
 pub mod participant;

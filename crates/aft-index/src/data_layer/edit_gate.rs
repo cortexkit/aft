@@ -140,8 +140,8 @@ impl Files {
             if let Some(known) = self.records.get(&key) {
                 known.clone()
             } else {
-                let record =
-                    extract(bytes, &language).map_err(|error| format!("{path}: {error}"))?;
+                let record = extract(bytes, &language, std::path::Path::new(path))
+                    .map_err(|error| format!("{path}: {error}"))?;
                 let parsed = match &record.data {
                     RecordBody::Config { source } => {
                         Some(Parsed::Config(Arc::from(source.as_slice())))

@@ -4,7 +4,7 @@ use super::*;
 
 /// The I/O budget one plain tool-call run gets.
 pub(super) fn plain_run_io_budget(corr: u64) -> Duration {
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     if let Some(budget) = PLAIN_RUN_IO_BUDGET_FOR_TEST
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -18,8 +18,8 @@ pub(super) fn plain_run_io_budget(corr: u64) -> Duration {
 
 /// Per-call (by correlation id) I/O budgets for tests that need a run's
 /// budget to run out quickly.
-#[cfg(any(test, feature = "test-hooks"))]
-pub static PLAIN_RUN_IO_BUDGET_FOR_TEST: std::sync::LazyLock<
+#[cfg(test)]
+pub(crate) static PLAIN_RUN_IO_BUDGET_FOR_TEST: std::sync::LazyLock<
     std::sync::Mutex<HashMap<u64, Duration>>,
 > = std::sync::LazyLock::new(Default::default);
 
@@ -119,7 +119,7 @@ impl PlainToolRun {
             };
             let io_budget = if let Some(window) = approved_io_window {
                 let budget = crate::bounded_io::Budget::after(window).capped(reply_deadline);
-                #[cfg(any(test, feature = "test-hooks"))]
+                #[cfg(test)]
                 standalone::note_rerun_budget_for_test(budget.deadline);
                 budget
             } else {
@@ -128,8 +128,7 @@ impl PlainToolRun {
             let _io = crate::bounded_io::enter(Some(io_budget.clone()));
             let _fetch_deadline = secret_consent::FetchReplyDeadline::enter(reply_deadline);
             let _secret_scope = secret_consent::SecretScopeGuard::install(secret_scopes);
-            let _secret_identity =
-                secret_consent::SecretIdentityGuard::install(identity_for_run.clone());
+            let _identity = installed_routes::ToolIdentity::enter(&identity_for_run);
             // Translation resolves tool paths before dispatch. Keep the agent's
             // spelling for messages about folders a walk could not read, without
             // changing the translated paths.
@@ -162,10 +161,7 @@ impl PlainToolRun {
             log_ctx::with_session(Some(identity_for_run.session.clone()), || {
                 // Both the tool's run and the reply's finishing use the trace.
                 let phase_trace = std::cell::RefCell::new(Some(phase_trace));
-                // Classify before translation changes an agent's taskId to native task_id.
-                let agent_visible = !tool_call_context.preview
-                    && !manifest::is_native_plumbing_call(&bare_name, &arguments);
-                let finalizer = |response: &mut Response, text: &mut String| {
+                let finalizer = |response: &mut Response, text: &mut String, agent_visible| {
                     // A UI copy must leave completions and cancellation notices
                     // available to the session that actually owns the command.
                     if observation_only {
@@ -214,7 +210,7 @@ impl PlainToolRun {
                                             dispatch(request, ctx)
                                         }
                                     };
-                                    run_tool_call(
+                                    crate::run_tool_call::run_tool_call_with_reply_visibility(
                                         &bare_name,
                                         arguments,
                                         &format_context,
@@ -465,9 +461,9 @@ async fn hold_for_consent(
 
 // Direct decoder fixtures use the build's default HELLO capabilities. The live
 // loop passes the snapshot of the actual HELLO sent on that connection instead.
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub async fn handle_tool_call(
+pub(super) async fn handle_tool_call(
     tx: &WriterSender,
     frame: &Frame,
     parsed_body: Option<Result<Value, serde_json::Error>>,
@@ -1048,7 +1044,12 @@ pub(super) async fn handle_tool_call_with_capabilities(
     let bare_name = call.name;
     metrics.mark_frame_loop_tool(&bare_name, frame.header.corr);
     codemode::audit_call(&identity, &bare_name, frame.header.corr);
-    let arguments = strip_agent_preview_arg_owned(call.arguments);
+    let mut arguments = strip_agent_preview_arg_owned(call.arguments);
+    // Shell policy checks and reply observers must see the same key spellings
+    // as shell execution. Catalog admission and request identity precede this.
+    let shell_key_error = matches!(bare_name.as_str(), "bash" | "powershell")
+        .then(|| crate::subc_translate::normalize_deferred_shell_argument_keys(&mut arguments))
+        .and_then(Result::err);
     if bare_name == "bash_watch" {
         if let Some(ctx) = executor.actor_context(&identity.root) {
             let worker_limit_ms = crate::commands::bash_orchestrate::worker_wait_max_ms(&ctx);
@@ -1140,6 +1141,9 @@ pub(super) async fn handle_tool_call_with_capabilities(
         executor
             .actor_context(&identity.root)
             .and_then(|ctx| ctx.database_runtime_refusal(&request_id, &bare_name))
+    })
+    .or_else(|| {
+        shell_key_error.map(|error| Response::error(&request_id, error.code, error.message))
     })
     .or_else(|| {
         use consent::sandbox_escape::preflight_response;
@@ -1492,12 +1496,14 @@ pub(super) async fn handle_tool_call_with_capabilities(
         return Ok(());
     }
 
-    // Catalog role controls tool behavior, but a stamped worker must never
-    // enable Cargo indirectly by selecting a head catalog on its route.
-    // Inspect applies the policy inside its deadline-bounded deferred body.
-    if access_grants::alfonso_worker(&identity) && bare_name != "inspect" {
-        if let Some(ctx) = executor.actor_context(&identity.root) {
-            ctx.disable_rust_cargo_for_worker();
+    let rust_analyzer_session =
+        access_grants::rust_analyzer_session(&identity, role, call.worker_session);
+    if bare_name != "inspect" && (agent_tool || access_grants::alfonso_worker(&identity)) {
+        if let Some((ctx, session)) = executor
+            .actor_context(&identity.root)
+            .zip(rust_analyzer_session)
+        {
+            ctx.note_rust_analyzer_session_on_request_loop(session);
         }
     }
     let lane = queued_call::lane(executor, &identity.root, &bare_name, &arguments);
@@ -1606,8 +1612,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
             let _fetch_deadline = secret_consent::FetchReplyDeadline::enter(fetch_reply_deadline);
             let _deferred_wake_scope = completion_wake.install();
             let _secret_scope = secret_consent::SecretScopeGuard::install(secret_scopes.clone());
-            let _secret_identity =
-                secret_consent::SecretIdentityGuard::install(identity_for_run.clone());
+            let _identity = installed_routes::ToolIdentity::enter(&identity_for_run);
             let _grant_scope = crate::access_policy::scope_guard(Some(
                 access_grants::policy_scope_key(&identity_for_run),
             ));
@@ -1665,19 +1670,14 @@ pub(super) async fn handle_tool_call_with_capabilities(
                         response
                     }
                     Ok(prepared) => {
-                        let (mut request, surface_downgraded) = prepared.into_parts();
-                        if bare_name_for_run == "inspect"
-                            && access_grants::alfonso_worker(&identity_for_run)
-                        {
-                            request.params[crate::protocol::WORKER_SESSION_FIELD] =
-                                Value::Bool(true);
-                        }
+                        let (request, surface_downgraded, reply) = prepared.into_parts();
                         let outcome = if bare_name_for_run == "inspect" {
                             crate::commands::inspect::handle_inspect_deferred_with_reply_deadline(
                                 &request,
                                 Arc::clone(&deferred_ctx),
                                 matches!(bind_trust, BindTrust::Untrusted),
                                 Some(reply_budget.deadline),
+                                rust_analyzer_session,
                             )
                         } else if bare_name_for_run == "search" {
                             phase_trace.note_arg_shape(crate::run_tool_call::tool_call_arg_shape(
@@ -1728,6 +1728,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                                     pending,
                                     io_budget: io_budget.clone(),
                                     surface_downgraded,
+                                    format_context: reply.format_context,
                                     phase_trace,
                                 });
                                 Response::success(
@@ -1760,7 +1761,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                                 };
                                 let result = finish_tool_call_response(
                                     &bare_name_for_run,
-                                    &format_context_for_run,
+                                    &reply.format_context,
                                     response,
                                     surface_downgraded,
                                     Some(&finalizer),
@@ -1860,6 +1861,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                     pending,
                     io_budget,
                     surface_downgraded,
+                    format_context,
                     phase_trace,
                 }) => {
                     let pending = PendingSubcResponse {

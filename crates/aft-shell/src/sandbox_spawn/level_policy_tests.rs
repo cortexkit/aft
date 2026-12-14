@@ -98,7 +98,7 @@ fn sandbox_level_policy_windows_selects_real_roles_and_refuses_forced_strict() {
                     None,
                 );
                 assert_eq!(plan.refusal_code(), Some("sandbox_unavailable"));
-                assert_eq!(plan.refusal_message(), Some("sandbox profile strict is not enforced on Windows; select sandbox.profile off or run on macOS/Linux"));
+                assert_eq!(plan.refusal_message(), Some("This sandbox cannot run on Windows. Use a Linux or macOS runner, or ask the person to authorize another environment."));
             }
         });
     }
@@ -156,12 +156,11 @@ fn sandbox_level_policy_refuses_unresolved_account_home_for_credentials_head() {
         value.replace(Some(Err(std::io::Error::other(
             "test passwd lookup failed",
         ))));
-        let plan = resolve(&ctx, &AuthenticatedPrincipal::FirstParty, &io);
+        let (plan, notes) = crate::logging::capture_log_lines(|| resolve(&ctx, &AuthenticatedPrincipal::FirstParty, &io));
         value.replace(None);
         assert_eq!(plan.refusal_code(), Some("sandbox_unavailable"));
-        assert!(plan.refusal_message().unwrap().contains(
-            "cannot resolve account home for the credential floor: test passwd lookup failed"
-        ));
+        assert_eq!(plan.refusal_message(), Some("Sandbox setup failed before the command ran. Ask the person to repair sandboxing or authorize a safe alternative."));
+        assert!(notes.iter().any(|note| note.contains("cannot resolve account home for the credential floor: test passwd lookup failed")), "{notes:?}");
     });
 }
 
@@ -250,6 +249,9 @@ fn sandbox_level_policy_selects_real_roles_and_shares_the_full_credential_floor(
         std::fs::create_dir(path).unwrap();
     }
     symlink(&home, &home_alias).unwrap();
+    let startup_target = material.join("zlogin");
+    std::fs::write(&startup_target, "disposable startup fixture").unwrap();
+    symlink(&startup_target, home.join(".zlogin")).unwrap();
     std::fs::create_dir(material.join("gcloud-real")).unwrap();
     std::fs::create_dir(material.join("cargo")).unwrap();
     symlink(material.join("cargo"), material.join("cargo-alias")).unwrap();
@@ -265,6 +267,10 @@ fn sandbox_level_policy_selects_real_roles_and_shares_the_full_credential_floor(
     symlink(home.join(".kube/other/future"), home.join(".kube/config")).unwrap();
 
     let (ctx, project, io, _fixture) = unix_fixture(&base);
+    let mcp_config = project.join(".mcp.json");
+    let editor_config = project.join(".vscode");
+    std::fs::write(&mcp_config, "{}\n").unwrap();
+    assert!(!editor_config.exists());
     let checkout_kube = project.join("kube/inside");
     if cfg!(target_os = "linux") {
         std::fs::create_dir(project.join("kube")).unwrap();
@@ -330,6 +336,17 @@ fn sandbox_level_policy_selects_real_roles_and_shares_the_full_credential_floor(
     ]);
     let mut credential_denies = floor.clone();
     credential_denies.insert(base.join("private-notes"));
+    let startup_controls = [
+        ".zshenv",
+        ".zlogin",
+        ".bash_profile",
+        ".bash_login",
+        ".ssh/rc",
+        ".config/fish",
+        ".config/systemd/user",
+        ".config/autostart",
+    ]
+    .map(|path| home.join(path));
 
     for worker in [false, true] {
         with_worker_jail(worker, || {
@@ -362,6 +379,38 @@ fn sandbox_level_policy_selects_real_roles_and_shares_the_full_credential_floor(
                 assert_eq!(profile.mode, mode);
                 let read: BTreeSet<_> = profile.read_deny.iter().cloned().collect();
                 let write: BTreeSet<_> = profile.write_deny.iter().cloned().collect();
+                let protects_checkout =
+                    worker && matches!(mode, SandboxMode::Standard | SandboxMode::Strict);
+                for path in [&mcp_config, &editor_config] {
+                    assert_eq!(
+                        write.contains(path) || profile.write_deny_nested.contains(path),
+                        protects_checkout,
+                        "{mode} worker={worker}: {path:?}"
+                    );
+                    #[cfg(target_os = "linux")]
+                    assert_eq!(
+                        profile
+                            .linux_mounts
+                            .as_ref()
+                            .is_some_and(|mounts| mounts.read_only.contains(path)),
+                        protects_checkout,
+                        "{mode} worker={worker}: read-only bind for {path:?}"
+                    );
+                }
+                if matches!(mode, SandboxMode::Standard | SandboxMode::Strict) {
+                    #[cfg(target_os = "linux")]
+                    let startup_denies = &profile.linux_mounts.as_ref().unwrap().read_only;
+                    #[cfg(not(target_os = "linux"))]
+                    let startup_denies = &profile.write_deny;
+                    for path in &startup_controls {
+                        assert!(startup_denies.contains(path), "{mode} missing {path:?}");
+                    }
+                    #[cfg(target_os = "macos")]
+                    assert!(
+                        write.contains(&startup_target),
+                        "{mode} missing symlink target"
+                    );
+                }
                 if mode == SandboxMode::Off {
                     assert!(read.is_empty() && write.is_empty());
                     assert!(profile.linux_mounts.is_none());

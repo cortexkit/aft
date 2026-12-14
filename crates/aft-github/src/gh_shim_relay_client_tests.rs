@@ -15,6 +15,46 @@ use super::super::{
 };
 use super::*;
 
+#[test]
+fn catalog_state_gates_gh_routing_and_relay_holders() {
+    let entry = |module_id, operation, state| {
+        let mut data = json!({
+            "module_id": module_id,
+            "roles": [{"role":"management_surface", "operations":[{"name":operation,"kind":"query"}],
+                       "config_schema":{},"observability":[],"identity_scope":[]}],
+            "control_ops": []
+        });
+        if let Some(state) = state {
+            data["state"] = json!(state);
+        }
+        serde_json::from_value::<subc_client_rs::CatalogEntry>(data).unwrap()
+    };
+    use super::super::{route_holder, ROUTING_HOLDER_MODULE_ID, ROUTING_OPERATION};
+
+    for (state, expected) in [
+        (Some("stopped"), false),
+        (Some("running"), true),
+        (Some("restarting"), true),
+        (Some("starting"), true),
+        (None, true),
+    ] {
+        let router = entry(ROUTING_HOLDER_MODULE_ID, ROUTING_OPERATION, state);
+        let stopped_other = entry("other", ROUTING_OPERATION, Some("stopped"));
+        let holder = route_holder(&[router, stopped_other]);
+        assert_eq!(
+            holder.module_id.as_deref(),
+            expected.then_some(ROUTING_HOLDER_MODULE_ID)
+        );
+        assert!(holder.unexpected_advertisers.is_empty());
+
+        let relay = entry(RELAY_MODULE_ID, BOT_REQUEST_OPERATION, state);
+        assert_eq!(
+            relay_holder(&[relay]).as_deref(),
+            expected.then_some(RELAY_MODULE_ID)
+        );
+    }
+}
+
 fn assert_approved_background_refusal(
     refusal: crate::gh_shim_speech::Refusal,
     code: &str,
@@ -690,6 +730,55 @@ fn refusal_explanation_table_covers_bot_request_codes() {
             "status": "refused", "refusal_code": code, "retry_same_nonce": false,
         }})), format!("Plexus refused the bot write: {code}. A permission or service check stopped the current step. Earlier reads or writes may have reached GitHub. The agent must change the request. Check GitHub before rerunning; a rerun may repeat the steps that were sent."));
     }
+}
+
+#[test]
+fn plexus_bot_request_digest_reply_vectors() {
+    let matching: Value = serde_json::from_str(include_str!(
+        "../fixtures/test-vectors/plexus-action-digest-replies/bot-request-matching.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        parse_reply(&ok_envelope(matching["reply"].clone())),
+        Reply::Completed {
+            result: json!({"id":123}),
+            generation: Some(1)
+        }
+    );
+    let mismatching: Value = serde_json::from_str(include_str!(
+        "../fixtures/test-vectors/plexus-action-digest-replies/bot-request-mismatching.json"
+    ))
+    .unwrap();
+    let reply = &mismatching["reply"];
+    assert_eq!(refusal_explanation(reply.clone()), "Plexus refused the bot write: action_digest_unsupported. This request action or shape is not supported. Nothing reached GitHub. An operator must fix the setup, grants, or policy.");
+
+    let ticket = crate::gh_shim_ticket::ScopedTicket::issue("ses-digest", "call-digest", "/p");
+    let harness = harness(ticket_gated(vec![
+        json!({"op":BOT_REQUEST_OPERATION,"status":"ok","data":reply}),
+        plexus_completed(),
+    ]));
+    assert_eq!(
+        dispatch_comment(&harness, ticket.value(), "verified"),
+        (REFUSAL_EXIT_STATUS, false)
+    );
+    assert_eq!(nonces(&harness).len(), 1, "a mismatch is not a downgrade");
+}
+
+#[test]
+fn digest_mismatch_uses_existing_unsupported_action_text() {
+    let code = crate::gh_shim_relay::ACTION_DIGEST_UNSUPPORTED;
+    let facts =
+        RefusalFacts::from_reply(&json!({"transmission":"not_sent", "retry_same_nonce": false}));
+    let text = refusal_text("Plexus", code, &facts, None);
+    assert!(
+        text.contains("This request action or shape is not supported. Nothing reached GitHub."),
+        "{text}"
+    );
+    assert!(
+        text.contains("An operator must fix the setup, grants, or policy."),
+        "{text}"
+    );
+    assert!(!text.contains("Rerunning"), "{text}");
 }
 
 /// Every refusal code in the vendored Plexus reply vectors has its own
@@ -2137,44 +2226,43 @@ fn outcome_unknown_is_never_resent_and_exits_87() {
     assert_eq!(nonces(&harness).len(), 1);
 }
 
+struct RefusalRelay {
+    now: std::cell::Cell<Instant>,
+    attempts: std::cell::RefCell<Vec<(Instant, Duration, Value)>>,
+    sleeps: std::cell::RefCell<Vec<Duration>>,
+    sleep_overrun: Duration,
+    reply: Value,
+    recover: bool,
+}
+
+impl ExchangeIo for RefusalRelay {
+    fn now(&self) -> Instant {
+        self.now.get()
+    }
+    async fn sleep(&self, delay: Duration) {
+        self.sleeps.borrow_mut().push(delay);
+        self.now.set(self.now() + delay + self.sleep_overrun);
+    }
+    async fn request(&self, bytes: Vec<u8>, options: CallOptions) -> Result<Vec<u8>, CallError> {
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        if body["op"] == BINDINGS_READ_OPERATION {
+            return Ok(serde_json::to_vec(&bindings_ok()).unwrap());
+        }
+        self.attempts
+            .borrow_mut()
+            .push((self.now(), options.timeout, body));
+        self.now.set(self.now() + Duration::from_millis(100));
+        let reply = if self.recover && self.attempts.borrow().len() == 2 {
+            plexus_completed()
+        } else {
+            self.reply.clone()
+        };
+        Ok(serde_json::to_vec(&reply).unwrap())
+    }
+}
+
 #[test]
 fn not_sent_pre_reads_retry_only_transient_reasons_once_with_the_same_nonce_and_deadline() {
-    struct ReadRelay {
-        now: std::cell::Cell<Instant>,
-        attempts: std::cell::RefCell<Vec<(Instant, Duration, Value)>>,
-        sleeps: std::cell::RefCell<Vec<Duration>>,
-        reply: Value,
-        recover: bool,
-    }
-    impl ExchangeIo for ReadRelay {
-        fn now(&self) -> Instant {
-            self.now.get()
-        }
-        async fn sleep(&self, delay: Duration) {
-            self.sleeps.borrow_mut().push(delay);
-            self.now.set(self.now() + delay);
-        }
-        async fn request(
-            &self,
-            bytes: Vec<u8>,
-            options: CallOptions,
-        ) -> Result<Vec<u8>, CallError> {
-            let body: Value = serde_json::from_slice(&bytes).unwrap();
-            if body["op"] == BINDINGS_READ_OPERATION {
-                return Ok(serde_json::to_vec(&bindings_ok()).unwrap());
-            }
-            self.attempts
-                .borrow_mut()
-                .push((self.now(), options.timeout, body));
-            self.now.set(self.now() + Duration::from_millis(100));
-            let reply = if self.recover && self.attempts.borrow().len() == 2 {
-                plexus_completed()
-            } else {
-                self.reply.clone()
-            };
-            Ok(serde_json::to_vec(&reply).unwrap())
-        }
-    }
     let mut cases = Vec::new();
     for reason in ["transport_unknown", "lease_expired"] {
         for (recover, budget_ms, attempts) in [(false, 2000, 2), (true, 2000, 2), (false, 700, 1)] {
@@ -2222,10 +2310,11 @@ fn not_sent_pre_reads_retry_only_transient_reasons_once_with_the_same_nonce_and_
             reply["data"]["result"] = json!({"status": "outcome_unknown"});
         }
         let started = Instant::now();
-        let io = ReadRelay {
+        let io = RefusalRelay {
             now: std::cell::Cell::new(started),
             attempts: Default::default(),
             sleeps: Default::default(),
+            sleep_overrun: Duration::ZERO,
             reply,
             recover,
         };
@@ -2284,6 +2373,88 @@ fn not_sent_pre_reads_retry_only_transient_reasons_once_with_the_same_nonce_and_
             assert_eq!(sent, &body, "{code}: changed request or nonce");
         }
         assert!(io.now() <= timing.deadline());
+    }
+}
+
+#[test]
+fn not_sent_connector_home_refusal_retries_only_when_safe_and_within_the_shared_deadline() {
+    let code = "connector_home_not_held";
+    let refusal_text = concat!(
+        "Plexus refused the bot write: connector_home_not_held. ",
+        "This machine does not hold permission to send GitHub requests. ",
+        "Nothing reached GitHub. An operator must fix the setup, grants, or policy."
+    );
+    let short_budget = Duration::from_secs(26);
+    let cases = [
+        (false, true, short_budget, 0, 1, &[][..]),
+        (true, true, short_budget, 0, 2, &[5][..]),
+        (true, false, short_budget, 0, 4, &[5, 10, 10][..]),
+        // The next backoff fits the production deadline, but would leave less
+        // than the minimum write window.
+        (true, false, RELAY_BUDGET, 0, 4, &[5, 10, 10][..]),
+        // The first backoff fits when scheduled but oversleeps the write window.
+        (true, false, RELAY_BUDGET, 35, 1, &[5][..]),
+    ];
+    for (retry_safe, recover, budget, overrun_secs, expected_attempts, sleep_secs) in cases {
+        let mut reply = plexus_refused(code);
+        reply["data"]["result"]["transmission"] = json!("not_sent");
+        reply["data"]["result"]["retry_same_nonce"] = json!(retry_safe);
+        let started = Instant::now();
+        let io = RefusalRelay {
+            now: std::cell::Cell::new(started),
+            attempts: Default::default(),
+            sleeps: Default::default(),
+            sleep_overrun: Duration::from_secs(overrun_secs),
+            reply,
+            recover,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let paths = StatePaths::from_root(temp.path().join("state"));
+        let binding = AgentBinding {
+            repo: "cortexkit/aft".into(),
+            agent_id: "alfonso-aft".into(),
+        };
+        let stage = Mutex::new(ProbeStage::Request);
+        let timing = Exchange {
+            io: &io,
+            ticket: "test-ticket",
+            stage: &stage,
+            started,
+            budget,
+        };
+        let body = json!({"op": BOT_REQUEST_OPERATION, "params": {"request_nonce": "connector-home-nonce"}});
+        let outcome = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(exchange(
+                &timing,
+                &paths,
+                &binding,
+                &v12_manifest(),
+                &body,
+                TRANSIENT_RETRY_DELAYS,
+            ));
+        match outcome {
+            RouteOutcome::Result(_) if retry_safe && recover => {}
+            RouteOutcome::RelayRefusal { code: actual, text } if !retry_safe || !recover => {
+                assert_eq!(actual, code);
+                assert_eq!(text, refusal_text);
+            }
+            other => panic!("retry_safe={retry_safe}, recover={recover}, budget={budget:?}, overrun={overrun_secs}s: unexpected {other:?}"),
+        }
+        let attempts = io.attempts.borrow();
+        assert_eq!(attempts.len(), expected_attempts);
+        let expected_sleeps: Vec<_> = sleep_secs
+            .iter()
+            .copied()
+            .map(Duration::from_secs)
+            .collect();
+        assert_eq!(*io.sleeps.borrow(), expected_sleeps);
+        for (at, timeout, sent) in attempts.iter() {
+            assert_eq!(*at + *timeout, timing.deadline(), "reset deadline");
+            assert_eq!(sent, &body, "changed request or nonce");
+        }
+        assert!(io.now() < timing.deadline());
     }
 }
 

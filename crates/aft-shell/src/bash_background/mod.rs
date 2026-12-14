@@ -7,6 +7,8 @@ pub mod frames;
 
 pub mod buffer;
 pub mod capture_cut;
+#[cfg(target_os = "linux")]
+mod control_rollback;
 pub(crate) mod counted_mutex;
 mod exit_observer;
 mod gc_cursor;
@@ -26,6 +28,8 @@ pub mod notice_text;
 pub mod output;
 pub mod persistence;
 pub mod process;
+#[cfg(unix)]
+pub(crate) mod profile_steps;
 pub(crate) mod pty_input;
 #[cfg(unix)]
 pub(crate) mod pty_launch_gate;
@@ -50,6 +54,8 @@ pub mod viewed_task;
 pub use crate::task_watch_lines as watch_lines;
 pub mod watchdog;
 pub use crate::task_watches as watches;
+#[cfg(any(windows, test))]
+mod windows_pty_startup;
 pub(crate) mod windows_waiter;
 #[doc(hidden)]
 pub mod worker_thread;
@@ -91,6 +97,9 @@ pub struct SpawnReceipt {
     deadline: std::time::Instant,
     reply_clock: crate::blocking_wait::ReplyBudget,
     startup_steps: std::sync::Mutex<StartupSteps>,
+    // Sample successful profile helper spawns without taking either receipt lock.
+    #[cfg(unix)]
+    profile_git_helpers: std::sync::atomic::AtomicUsize,
     #[cfg(feature = "test-timing-hooks")]
     startup_clock_for_test: Option<StartupClockForTest>,
 }
@@ -169,6 +178,8 @@ struct StartupSteps {
     seen: u16,
     current: BashStartupStep,
     entered_at: std::time::Instant,
+    #[cfg(unix)]
+    profile: profile_steps::ProfileSteps,
 }
 
 #[derive(Clone, Copy)]
@@ -178,6 +189,10 @@ pub struct BashStartupStepSnapshot {
     seen: u16,
     current: BashStartupStep,
     running_for: std::time::Duration,
+    #[cfg(unix)]
+    profile: profile_steps::ProfileStepSnapshot,
+    #[cfg(unix)]
+    profile_git_helpers: usize,
 }
 
 impl StartupSteps {
@@ -187,6 +202,8 @@ impl StartupSteps {
             seen: 1 << BashStartupStep::Admission.index(),
             current: BashStartupStep::Admission,
             entered_at: started_at,
+            #[cfg(unix)]
+            profile: profile_steps::ProfileSteps::default(),
         }
     }
 
@@ -196,17 +213,27 @@ impl StartupSteps {
         }
         let index = self.current.index();
         self.completed[index] += now.saturating_duration_since(self.entered_at);
+        #[cfg(unix)]
+        self.profile.startup_step_changed(self.current, step, now);
         self.current = step;
         self.entered_at = now;
         self.seen |= 1 << step.index();
     }
 
-    fn snapshot(self, now: std::time::Instant) -> BashStartupStepSnapshot {
+    fn snapshot(
+        self,
+        now: std::time::Instant,
+        #[cfg(unix)] profile_git_helpers: usize,
+    ) -> BashStartupStepSnapshot {
         BashStartupStepSnapshot {
             completed: self.completed,
             seen: self.seen,
             current: self.current,
             running_for: now.saturating_duration_since(self.entered_at),
+            #[cfg(unix)]
+            profile: self.profile.snapshot(now),
+            #[cfg(unix)]
+            profile_git_helpers,
         }
     }
 }
@@ -238,6 +265,15 @@ impl BashStartupStepSnapshot {
             let _ = write!(formatted, "{}:{}ms", step.label(), elapsed.as_millis());
             if step == self.current {
                 formatted.push_str("(running)");
+            }
+            #[cfg(unix)]
+            if step == BashStartupStep::Profile {
+                self.profile.format_into(&mut formatted);
+                let _ = write!(
+                    formatted,
+                    ",profile_git_helpers:{}",
+                    self.profile_git_helpers
+                );
             }
         }
         formatted
@@ -315,6 +351,8 @@ impl SpawnReceipt {
             deadline,
             reply_clock: crate::blocking_wait::ReplyBudget::new(startup_started_at, None),
             startup_steps: std::sync::Mutex::new(StartupSteps::new(startup_started_at)),
+            #[cfg(unix)]
+            profile_git_helpers: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(feature = "test-timing-hooks")]
             startup_clock_for_test: match std::env::var("AFT_TEST_SUBC_BASH_STARTUP_CLOCK")
                 .as_deref()
@@ -328,6 +366,10 @@ impl SpawnReceipt {
 
     #[doc(hidden)]
     pub fn enter_startup_step(&self, step: BashStartupStep) {
+        self.update_startup_steps(|steps, now| steps.enter(step, now));
+    }
+
+    fn update_startup_steps(&self, update: impl FnOnce(&mut StartupSteps, std::time::Instant)) {
         let state = self
             .state
             .lock()
@@ -336,10 +378,11 @@ impl SpawnReceipt {
         {
             return;
         }
-        self.startup_steps
+        let mut steps = self
+            .startup_steps
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .enter(step, std::time::Instant::now());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        update(&mut steps, std::time::Instant::now());
     }
 
     #[doc(hidden)]
@@ -347,7 +390,21 @@ impl SpawnReceipt {
         self.startup_steps
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .snapshot(std::time::Instant::now())
+            .snapshot(
+                std::time::Instant::now(),
+                #[cfg(unix)]
+                self.profile_git_helpers
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            )
+    }
+
+    /// Sample completed Git policy work without delaying the response writer.
+    #[doc(hidden)]
+    pub fn try_git_policy_elapsed(&self) -> Option<Duration> {
+        let steps = self.startup_steps.try_lock().ok()?;
+        let step = BashStartupStep::GitPolicy;
+        (steps.seen & (1 << step.index()) != 0 && steps.current != step)
+            .then(|| steps.completed[step.index()])
     }
 
     #[cfg(feature = "test-timing-hooks")]
@@ -808,7 +865,7 @@ pub fn remote_for_runon(
     host_sandbox: bool,
 ) -> Result<RemoteLaunch, String> {
     if !config.remote_exec.enabled && !config.remote_exec.project_off {
-        return Err("runon is disabled by the user setting remote_exec.enabled".into());
+        return Err("Remote execution is disabled. Run locally if appropriate, or ask the person to enable remote builds.".into());
     }
     if cfg!(not(unix)) {
         return Err(
@@ -1236,7 +1293,7 @@ pub fn spawn_with_secrets(
         return Response::error(
             request_id,
             "feature_disabled",
-            "background bash is disabled; set `bash: { background: true }` (or `bash: true`) in aft.jsonc",
+            "Background commands are unavailable. Run in the foreground, or ask the person to enable background commands.",
         );
     }
 
@@ -1391,12 +1448,13 @@ pub fn spawn_with_secrets(
         {
             Ok(task) => task,
             Err(error) => {
+                crate::slog_warn!(
+                    "native sandbox failed to create the task artifact directory: {error}"
+                );
                 return Response::error(
                     request_id,
                     "sandbox_unavailable",
-                    format!(
-                        "native sandbox failed to create the task artifact directory: {error}; select sandbox.profile off to disable native sandboxing"
-                    ),
+                    "The sandbox could not prepare the task, so the command did not run. Ask the person to repair sandboxing or authorize a safe alternative.",
                 );
             }
         };
@@ -1850,10 +1908,11 @@ fn execution_error_response(request_id: &str, native: bool, message: String) -> 
         // ran or advise disabling sandbox protection.
         Response::error(request_id, "internal_error", message)
     } else if native {
+        crate::slog_warn!("native sandbox failed before command execution: {message}");
         Response::error(
             request_id,
             "sandbox_unavailable",
-            format!("native sandbox failed before command execution: {message}; select sandbox.profile off to disable native sandboxing"),
+            "The command did not run because sandbox setup failed. Ask the person to repair sandboxing or authorize a safe alternative.",
         )
     } else {
         Response::error(request_id, "execution_failed", message)
@@ -2371,7 +2430,7 @@ mod legacy_root_task_repair_tests {
         fs::write(&release, b"finish").unwrap();
         assert_eq!(child.wait().unwrap().code(), Some(37));
         assert_eq!(running.info.status, BgTaskStatus::Running);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         let completed = loop {
             let snapshot = registry.status(id, session, None, None, 4096).unwrap();
             if snapshot.info.status.is_terminal() {

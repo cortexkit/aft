@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "language": "hlsl",
+  "extensions": ["hlsl", "hlsli"],
+  "grammar": {
+    "repository": "https://github.com/tree-sitter-grammars/tree-sitter-hlsl",
+    "commit": "bab9111922d53d43668fabb61869bec51bbcb915",
+    "abi": 14,
+    "license": "MIT",
+    "files": {
+      "LICENSE": "dec735ccc031754dd05e6556dd9e959915eb367cf01cf009c77a1a38786932b1",
+      "src/parser.c": "42c4715ce9e4fa0de74778ae5af0e4d8d6976c786869b23049ba67776eb87527",
+      "src/scanner.c": "1c67f7a48120c161238d70abb8596c655b8f00c0fb7d4e3320a0edd0c4387df6",
+      "src/tree_sitter/alloc.h": "b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea",
+      "src/tree_sitter/array.h": "5bdf6ed1a78e3409fd443e085ca967a64c188a5d082aaf7f819bccd53a471c94",
+      "src/tree_sitter/parser.h": "a1f6ef161fbaf48a0e10fca90ef5290a062462b307b3898aa562993853b9f80a"
+    }
+  },
+  "wasi_sdk": {
+    "release": "wasi-sdk-34",
+    "url": "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-x86_64-linux.tar.gz",
+    "sha256": "b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4",
+    "root": "wasi-sdk-34.0-x86_64-linux"
+  },
+  "build": {
+    "flags": ["-fPIC", "-shared", "-Os", "-Wl,--export=tree_sitter_hlsl", "-Wl,--max-memory=4294967296"],
+    "include": "src",
+    "sources": ["src/parser.c", "src/scanner.c"]
+  },
+  "verifier": {
+    "release": "v0.27.1",
+    "url": "https://github.com/tree-sitter/tree-sitter/releases/download/v0.27.1/tree-sitter-linux-x64.gz",
+    "sha256": "d01042f94ba3d6827ddc9788e235f75d8366431be42bdf90ade534d960c98b7d"
+  },
+  "publication": {"repository": "cortexkit/aft", "tag": "grammars-1"},
+  "artifact": {
+    "sha256": "226a56d2c45a41b83dbd235519b8acf4deb7b78189938dc30bcddf28f4b5bb19",
+    "size": 4262676,
+    "sample": "grammars/corpus/hlsl.hlsl"
+  },
+  "provenance_notes": [
+    "The source commit is upstream v0.2.0. Its parser.c matched regeneration with the upstream lockfile's Tree-sitter CLI 0.24.7 and the pinned C and C++ grammars. The scanner matches the lockfile's C++ scanner except for its HLSL entry-point names.",
+    "The AFT-authored sample exercises shader semantics, a constant buffer, a struct, a typedef, and namespace and function definitions. The same pinned SDK, flags (except the exported name), and WASM-only verifier as Luau are used."
+  ]
+}

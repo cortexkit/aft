@@ -35,7 +35,7 @@ mkdirSync(join(env.XDG_CONFIG_HOME!, "cortexkit"));
 writeFileSync(
   join(env.XDG_CONFIG_HOME!, "cortexkit", "aft.jsonc"),
   JSON.stringify({
-    restrict_to_project_root: true,
+    file_access: { outside_project: "refuse" },
     auto_update: false,
     indexes: { semantic: false },
     storage_dir: join(root, "storage"),

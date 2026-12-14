@@ -19,7 +19,7 @@
  * symbolic links, reads patch targets, and reports `exec` when a path cannot
  * be resolved or a patch's targets cannot be read. (Arguments the tool's own
  * preparation rejects keep the tool's tier: that call fails before running.)
- * The engine still enforces its floors and `restrict_to_project_root`.
+ * The engine still enforces its floors and `file_access.outside_project`.
  *
  * Upstream Pi has no approval gate and gets no `approval` field.
  */
@@ -59,7 +59,6 @@ export const OMP_TOOL_TIERS: Readonly<Record<string, OmpToolTier>> = {
   apply_patch: "write",
   aft_delete: "write",
   aft_move: "write",
-  aft_import: "write",
   aft_safety: "write",
   ast_grep_replace: "write",
   // Run commands, or act on running ones.
@@ -180,6 +179,7 @@ export interface HashlinePatchSection {
 /**
  * The sections of a hashline patch, in patch order: each `[path#TAG]` section
  * header with the `MV` destinations that follow it (grammar: docs/hashline.md).
+ * The last `#` in the header separates the tag from the path.
  * Lines are classified in the engine parser's order (envelope, header,
  * directive, `+` body row), so every path the engine would act on is listed. It
  * extracts targets and does not validate the rest of the grammar, so it may
@@ -199,7 +199,7 @@ export function hashlinePatchSections(patch: string): HashlinePatchSection[] | u
     if (trimmed === "*** Begin Patch" || trimmed === "*** End Patch") continue;
     if (trimmed.length >= 2 && trimmed.startsWith("[") && trimmed.endsWith("]")) {
       const inner = trimmed.slice(1, -1);
-      const hash = inner.indexOf("#");
+      const hash = inner.lastIndexOf("#");
       if (hash <= 0) return undefined;
       sections.push({ path: inner.slice(0, hash), moves: [] });
       continue;

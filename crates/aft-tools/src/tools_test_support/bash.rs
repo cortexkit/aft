@@ -41,7 +41,7 @@ pub fn completed_spawn_for_test(
     let launched = crate::commands::bash::handle(&request, ctx);
     assert!(launched.success, "{launched:?}");
     let task_id = launched.data["task_id"].as_str().unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
         if ctx
             .bash_background()

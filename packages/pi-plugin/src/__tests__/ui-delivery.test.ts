@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { sendFeatureAnnouncement, sendLspInstallSummary } from "../notifications.js";
+import { sendFeatureAnnouncement } from "../notifications.js";
 
 function upgradeFixture(fn: (root: string, marker: string) => void): void {
   const root = mkdtempSync(join(tmpdir(), "aft-pi-ui-upgrade-"));
@@ -69,25 +69,5 @@ describe("approved Pi UI delivery", () => {
       expect(messages).toHaveLength(1);
       expect(readFileSync(marker, "utf8")).toBe("1.0.0");
     });
-  });
-  test("actionable install summary reaches UI without routine skips", () => {
-    const messages: Array<{ message: string; type: string | undefined }> = [];
-    const client = {
-      hasUI: true,
-      ui: { notify: (message: string, type?: string) => messages.push({ message, type }) },
-    };
-    expect(
-      sendLspInstallSummary(
-        [
-          { id: "routine", reason: "already installed" },
-          { id: "clangd", reason: "install failed" },
-        ],
-        client,
-      ),
-    ).toBe(true);
-    expect(messages).toHaveLength(1);
-    expect(messages[0]?.message).toContain("clangd: install failed");
-    expect(messages[0]?.message).not.toContain("routine");
-    expect(messages[0]?.type).toBe("warning");
   });
 });

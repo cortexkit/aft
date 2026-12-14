@@ -521,16 +521,6 @@ describe("AFT Pi tools (real Pi RPC)", () => {
         "export function applyRun() {\n  console.log('apply');\n}\n",
         "utf8",
       );
-      await writeFile(
-        join(env.workdir, "import-add.ts"),
-        "export const value = join('a', 'b');\n",
-        "utf8",
-      );
-      await writeFile(
-        join(env.workdir, "import-organize.ts"),
-        "import { b } from './b';\nimport { a } from './a';\nexport const value = a + b;\n",
-        "utf8",
-      );
       await writeFile(join(env.workdir, "delete-me.txt"), "delete\n", "utf8");
       await writeFile(join(env.workdir, "move-me.txt"), "move\n", "utf8");
 
@@ -564,20 +554,6 @@ describe("AFT Pi tools (real Pi RPC)", () => {
             paths: ["ast-apply.ts"],
             dryRun: false,
           },
-        },
-        {
-          name: "aft_import",
-          arguments: {
-            op: "add",
-            filePath: "import-add.ts",
-            module: "node:path",
-            names: ["join"],
-            validate: "syntax",
-          },
-        },
-        {
-          name: "aft_import",
-          arguments: { op: "organize", filePath: "import-organize.ts", validate: "syntax" },
         },
         { name: "aft_delete", arguments: { files: ["delete-me.txt"] } },
         {
@@ -620,15 +596,6 @@ describe("AFT Pi tools (real Pi RPC)", () => {
       expect(await readFile(join(env.workdir, "ast-apply.ts"), "utf8")).toContain(
         "logger.info('apply')",
       );
-
-      const importTexts = eventsForTool(events, "aft_import").map(resultText);
-      expect(importTexts.some((text) => text.includes("added join"))).toBe(true);
-      expect(importTexts.some((text) => text.includes("organized"))).toBe(true);
-      expect(await readFile(join(env.workdir, "import-add.ts"), "utf8")).toContain("node:path");
-      expect(await readFile(join(env.workdir, "import-organize.ts"), "utf8")).toContain(
-        "import { a } from './a';",
-      );
-
       const deleteText = resultText(eventsForTool(events, "aft_delete")[0]);
       expect(deleteText).toContain("Deleted");
       expect(existsSync(join(env.workdir, "delete-me.txt"))).toBe(false);

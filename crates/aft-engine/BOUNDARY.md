@@ -13,3 +13,9 @@ completion and backoff. The engine depends on neither the daemon nor the tool
 handlers.
 
 The read trace lives in the engine so revision reads and tool handlers record bytes in the same per-call scope.
+
+The engine owns the language server install coordinator and publishes the set of
+usable cache folders. `aft-lsp-install` owns installation and cache verification;
+it depends on `aft-base` and third-party crates only. Language server managers
+in `aft-inspect` consume the shared installer state without depending on the
+installer crate.

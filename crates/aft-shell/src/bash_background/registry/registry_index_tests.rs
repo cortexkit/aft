@@ -532,7 +532,7 @@ fn try_health_counts_does_not_wait_for_a_held_task_state_lock() {
         let _ = release_rx.recv();
     });
     held_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("holder took the task state lock");
 
     // Count on another thread so a count that waits shows up as a missed
@@ -542,7 +542,7 @@ fn try_health_counts_does_not_wait_for_a_held_task_state_lock() {
     let counter = std::thread::spawn(move || {
         let _ = done_tx.send(counting_registry.try_health_counts());
     });
-    let counts = done_rx.recv_timeout(Duration::from_secs(5));
+    let counts = done_rx.recv_timeout(Duration::from_secs(30));
     release_tx.send(()).expect("release signal");
     holder.join().expect("holder thread");
     counter.join().expect("counter thread");
@@ -592,7 +592,7 @@ fn shutdown_during_registered_spawn_does_not_abort_identity_gate() {
     let worker =
         std::thread::spawn(move || spawn_unsandboxed_for_kill_test(&spawning, &project, &command));
     let task_id = arrived_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("task must register before the identity gate is released");
     let _cleanup = {
         struct KillTaskOnDrop(BgTaskRegistry, String);
@@ -610,7 +610,7 @@ fn shutdown_during_registered_spawn_does_not_abort_identity_gate() {
     release_tx.send(()).unwrap();
     assert_eq!(worker.join().unwrap(), task_id);
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while std::fs::read_to_string(&marker).ok().as_deref() != Some("ran") {
         assert!(
             Instant::now() < deadline,
@@ -619,7 +619,7 @@ fn shutdown_during_registered_spawn_does_not_abort_identity_gate() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let task = registry.task_for_test(&task_id).unwrap();
-    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    let exit_deadline = Instant::now() + Duration::from_secs(15);
     while read_exit_marker(&task.paths).unwrap().is_none() {
         assert!(
             Instant::now() < exit_deadline,

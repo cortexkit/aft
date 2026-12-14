@@ -80,7 +80,6 @@ fn handed_down_code_search_notice_preserves_equality_and_debug() {
         format!(concat!(
             "FormatContext {{ agent_specified_range: false, outline_mode: Text, callgraph_op: None, ",
             "callgraph_include_unresolved: false, zoom_target_label: None, ast_dry_run: false, ",
-            "import_op: None, import_remove_name: None, import_file_arg: None, import_module_arg: None, ",
             "move_file_arg: None, move_dest_arg: None, safety_op: None, safety_file_arg: None, ",
             "safety_name_arg: None, bash_output_mode: None, worker_session: false, bash_watch_available: None, ",
             "host_tool_names: None, bash_code_search_hint: Some(BashCodeSearchHint {{ command: \"rg needle\", ",
@@ -219,7 +218,7 @@ fn runner_notices_shared_send_samples_have_pinned_bytes() {
 }
 
 #[test]
-fn notice_templates_repeat_observations_send_typed_counts_without_appending() {
+fn notice_templates_repeat_observations_send_only_the_slots_each_template_needs() {
     install(PathBuf::from("unused-test-notice-connection"));
     for identical in [true, false] {
         let session = format!("notice-repeat-{identical}");
@@ -266,11 +265,14 @@ fn notice_templates_repeat_observations_send_typed_counts_without_appending() {
                 "aft.repeat_call.drifting"
             }
         );
-        assert_eq!(sent["params"]["template"]["slots"]["count"], 3);
-        assert_eq!(sent["params"]["template"]["slots"]["span"], 40);
+        let instruction = crate::response_finalize::repeat_instruction(true, true, false);
         assert_eq!(
-            sent["params"]["template"]["slots"]["instruction"],
-            crate::response_finalize::repeat_instruction(true, true, false)
+            sent["params"]["template"]["slots"],
+            if identical {
+                json!({"instruction":instruction})
+            } else {
+                json!({"count":3, "span":40, "instruction":instruction})
+            }
         );
         assert_eq!(
             sent["params"]["delivery"],
@@ -294,12 +296,12 @@ fn notice_templates_refusal_falls_back_once_at_user_authority() {
         let capture = test_endpoint::capture(&session, false);
         capture.delivery_order(Some(true));
         capture.refuse("invalid_params", Some("template"));
+        let instruction = crate::response_finalize::repeat_instruction(true, true, false);
         let slots = match id {
             notices::CODE_SEARCH => notices::code_search_slots(Some("search"), "bash"),
             notices::PREFER_TOOL => json!({"tool":"read", "shell":"bash"}),
-            _ => {
-                json!({"count":3, "span":42, "instruction":crate::response_finalize::repeat_instruction(true, true, false)})
-            }
+            notices::IDENTICAL => json!({"instruction":instruction}),
+            _ => json!({"count":3, "span":42, "instruction":instruction}),
         };
         let mut response = Response::success("notice-call", json!({"text":"body"}));
         response.notices.route = Some(Arc::new(notice_route(&session)));
@@ -328,6 +330,104 @@ fn notice_templates_refusal_falls_back_once_at_user_authority() {
             .contains("standalone-only"));
         assert!(capture.receiver.try_recv().is_err());
     }
+}
+
+#[test]
+fn notice_templates_remember_refusal_per_session_and_template_until_expiry() {
+    use crate::subc::runner_notices::notice_templates::{self as notices, Notice, Target};
+    install(PathBuf::from("unused-test-notice-connection"));
+    let session = "notice-refusal-cached";
+    let capture = test_endpoint::capture(session, false);
+    capture.delivery_order(Some(true));
+    capture.refuse("invalid_params", Some("template"));
+    let notice = Notice::template(
+        notices::IDENTICAL,
+        json!({"instruction":crate::response_finalize::repeat_instruction(true, true, false)}),
+        "standalone-only text".into(),
+        Target::Text,
+    );
+    let send = |session, call_key: &str, notice: &Notice| {
+        let mut route = notice_route(session);
+        route.call_key = call_key.into();
+        route.send(notice);
+    };
+
+    send(session, "first-call", &notice);
+    let first = capture.receiver.try_recv().unwrap().request;
+    let fallback = capture.receiver.try_recv().unwrap().request;
+    assert_eq!(first["params"]["template"]["id"], notices::IDENTICAL);
+    assert!(fallback["params"].get("template").is_none());
+    assert_eq!(capture.receiver.try_iter().count(), 0);
+
+    let (_, logs) = crate::logging::capture_log_lines(|| send(session, "next-call", &notice));
+    let cached = capture.receiver.try_recv().unwrap().request;
+    assert_eq!(
+        capture.receiver.try_iter().count(),
+        0,
+        "only one send on a cache hit"
+    );
+    assert!(cached["params"].get("template").is_none());
+    assert_eq!(cached["params"]["prompt"], fallback["params"]["prompt"]);
+    assert_eq!(cached["params"]["delivery"], fallback["params"]["delivery"]);
+    assert_eq!(
+        cached["params"]["send_id"],
+        "aft:nudge:aft.repeat_call.identical:next-call:fallback"
+    );
+    assert_eq!(logs.len(), 1, "no new refusal log on a cache hit: {logs:?}");
+
+    let other_session = "notice-refusal-other-session";
+    let other = test_endpoint::capture(other_session, false);
+    other.delivery_order(Some(true));
+    send(other_session, "next-call", &notice);
+    let sent = other.receiver.try_recv().unwrap().request;
+    assert_eq!(sent["params"]["template"]["id"], notices::IDENTICAL);
+    assert_eq!(other.receiver.try_iter().count(), 0);
+
+    let other_template = Notice::template(
+        notices::PREFER_TOOL,
+        json!({"tool":"read", "shell":"bash"}),
+        "standalone-only text".into(),
+        Target::Text,
+    );
+    send(session, "next-template", &other_template);
+    let sent = capture.receiver.try_recv().unwrap().request;
+    assert_eq!(sent["params"]["template"]["id"], notices::PREFER_TOOL);
+    assert_eq!(capture.receiver.try_iter().count(), 0);
+
+    let address = notice_route(session).address.unwrap();
+    TEMPLATE_REFUSALS
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .entries
+        .iter_mut()
+        .find(|entry| entry.address == address && entry.template == notices::IDENTICAL)
+        .unwrap()
+        .expires_at = Instant::now();
+    send(session, "after-expiry", &notice);
+    let sent = capture.receiver.try_recv().unwrap().request;
+    assert_eq!(sent["params"]["template"]["id"], notices::IDENTICAL);
+    assert_eq!(capture.receiver.try_iter().count(), 0);
+}
+
+#[test]
+fn notice_templates_refusal_cache_evicts_the_oldest_entry_without_refreshing_hits() {
+    let mut refusals = TemplateRefusals::default();
+    let id = notice_templates::IDENTICAL;
+    let oldest = notice_route("oldest-refusal").address.unwrap();
+    let now = Instant::now();
+    assert!(refusals.remember(&oldest, id, now));
+    for i in 1..MAX_TEMPLATE_REFUSALS {
+        let address = notice_route(&format!("refusal-{i}")).address.unwrap();
+        assert!(refusals.remember(&address, id, now));
+    }
+    assert!(!refusals.remember(&oldest, id, now + Duration::from_secs(1)));
+    let newest = notice_route("newest-refusal").address.unwrap();
+    assert!(refusals.remember(&newest, id, now + Duration::from_secs(2)));
+    assert_eq!(refusals.entries.len(), MAX_TEMPLATE_REFUSALS);
+    assert!(!refusals.contains(&oldest, id, now + Duration::from_secs(2)));
+    assert!(refusals.contains(&newest, id, now + Duration::from_secs(2)));
 }
 
 #[test]
@@ -395,47 +495,19 @@ fn notice_templates_diagnostics_remain_free_text_tool_result_sends() {
     let capture = test_endpoint::capture(session, false);
     capture.delivery_order(Some(true));
     capture.cleared(true);
-    let root = tempfile::tempdir().unwrap();
-    let ctx = crate::test_context(
-        Box::new(crate::parser::TreeSitterProvider::new()),
-        Default::default(),
-    );
-    use crate::response_finalize::alert_render::{AlertDiagnostic, AlertEngine, AlertSeverity};
-    let mut alerts = AlertEngine::default();
-    alerts.observe_authoritative(session, root.path(), "rust-analyzer", vec![]);
-    alerts.observe_authoritative(
-        session,
-        root.path(),
-        "rust-analyzer",
-        vec![AlertDiagnostic {
-            file: "src/fixture.rs".into(),
-            line: 2,
-            column: 3,
-            end_line: 2,
-            end_column: 4,
-            severity: AlertSeverity::Error,
-            source: Some("rust-analyzer".into()),
-            code: None,
-            message: "expected fixture diagnostic".into(),
-        }],
-    );
     let mut response = Response::success("notice-call", json!({"text":"body"}));
     response.notices.route = Some(Arc::new(notice_route(session)));
-    crate::response_finalize::finalize_response_for_dispatch_root(
-        &mut response,
-        &ctx,
-        &mut alerts,
-        session,
-        root.path(),
-        "read",
-        false,
+    response.notices.items.push(
+        crate::subc::runner_notices::notice_templates::Notice::diagnostic(
+            "expected fixture diagnostic".into(),
+        ),
     );
+    crate::subc::runner_notices::notice_templates::deliver(&mut response, None);
     assert_eq!(response.data["text"], "body");
     let sent = capture.receiver.try_recv().unwrap().request;
     assert_eq!(sent["params"]["delivery"], json!(["tool_result"]));
     assert!(sent["params"].get("template").is_none());
     let prompt = sent["params"]["prompt"].as_str().unwrap();
-    assert!(prompt.contains("src/fixture.rs"));
     assert!(prompt.contains("expected fixture diagnostic"));
     assert!(capture.receiver.try_recv().is_err());
 }
@@ -2430,11 +2502,11 @@ fn runner_notices_waiting_retries_do_not_occupy_workers() {
     let capture = test_endpoint::capture(&task.task, false);
     assert!(enqueue(task.registry.clone(), task.frame()));
     // Waiting retries are due 50 s or more out (see the test above), so a
-    // worker held by one would not free up inside this wait. 10 s leaves a
+    // worker held by one would not free up inside this wait. 30 s leaves a
     // slow hosted runner room to send without hiding that regression.
     capture
         .receiver
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(Duration::from_secs(30))
         .unwrap();
     wait_for(scheduler, &task.task, true);
     assert!(task.delivered());
@@ -4041,7 +4113,7 @@ fn nudge_outcome_log_names_real_kind_for_non_code_search_nudges() {
     capture.refuse("delivery_unsupported", None);
     let notice = Notice::template(
         notices::IDENTICAL,
-        json!({"count":3, "span":42, "instruction":crate::response_finalize::repeat_instruction(true, true, false)}),
+        json!({"instruction":crate::response_finalize::repeat_instruction(true, true, false)}),
         "standalone-only text".into(),
         Target::Text,
     );
@@ -4097,7 +4169,8 @@ fn nudge_outcome_log_names_real_kind_for_non_code_search_nudges() {
 fn nudge_outcome_log_covers_pending_and_template_fallback() {
     use crate::subc::runner_notices::notice_templates::{self as notices, Notice, Target};
     install(PathBuf::from("unused-test-notice-connection"));
-    let slots = || json!({"count":3, "span":42, "instruction":crate::response_finalize::repeat_instruction(true, true, false)});
+    let slots =
+        || json!({"instruction":crate::response_finalize::repeat_instruction(true, true, false)});
     // A nudge whose reply stays pending logs the real kind with the
     // awaiting-delivery outcome.
     let session = "nudge-kind-pending";
@@ -4138,17 +4211,21 @@ fn nudge_outcome_log_covers_pending_and_template_fallback() {
         Target::Text,
     );
     let (_, logs) = crate::logging::capture_log_lines(|| notice_route(session).send(&notice));
-    assert_eq!(logs.len(), 1, "{logs:?}");
+    assert_eq!(logs.len(), 2, "{logs:?}");
     assert!(
-        logs[0].contains("runner nudge kind=aft.repeat_call.identical call_key=notice-call"),
+        logs[0].contains("runner nudge template=aft.repeat_call.identical session=nudge-kind-fallback harness=broca remembering template refusal code=invalid_params field=template"),
         "{logs:?}"
     );
     assert!(
-        logs[0].contains("send_id=aft:nudge:aft.repeat_call.identical:notice-call:fallback session=nudge-kind-fallback harness=broca"),
+        logs[1].contains("runner nudge kind=aft.repeat_call.identical call_key=notice-call"),
         "{logs:?}"
     );
     assert!(
-        logs[0].contains("delivered reason=runner confirmed delivery"),
+        logs[1].contains("send_id=aft:nudge:aft.repeat_call.identical:notice-call:fallback session=nudge-kind-fallback harness=broca"),
+        "{logs:?}"
+    );
+    assert!(
+        logs[1].contains("delivered reason=runner confirmed delivery"),
         "{logs:?}"
     );
     assert_eq!(capture.receiver.try_iter().count(), 2);

@@ -93,7 +93,10 @@ describe("AST renderers", () => {
     expect(search).toContain("src/a.ts");
     expect(search).toContain("$MSG = alpha");
     expect(replace).toContain("[dry run]");
-    expect(replace).toContain("logger.info(alpha)");
+    expect(replace).toContain("-1 console.log(alpha)");
+    expect(replace).toContain("+1 logger.info(alpha)");
+    expect(replace).not.toContain("a/src/a.ts");
+    expect(replace).not.toContain("b/src/a.ts");
   });
 
   test("renderAstResult shows a variadic capture as its source text", () => {
