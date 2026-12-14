@@ -1570,6 +1570,12 @@ fn translate_bash(args: Value, project_root: &Path) -> Result<Translated, Transl
         "block_to_completion".to_string(),
         Value::Bool(block_to_completion),
     );
+    if let Some(structured_output) = map_in.get("structured_output") {
+        out.insert(
+            "structured_output".to_string(),
+            Value::Bool(coerce_boolean(structured_output)),
+        );
+    }
 
     if let Some(permissions_granted) = map_in.get("permissions_granted") {
         out.insert(
@@ -4933,6 +4939,22 @@ mod tests {
         }
         // A name that is not a tool must be rejected by both.
         assert!(!supports_tool("definitely_not_a_tool"));
+    }
+
+    #[test]
+    fn bash_foreground_structured_output_preserves_explicit_boolean() {
+        for flag in [true, false] {
+            let translated = subc_translate_owned(
+                "bash",
+                serde_json::json!({"command": "printf ok", "structured_output": flag}),
+                Path::new("/project"),
+            )
+            .expect("bash must translate");
+            assert_eq!(
+                translated.args.get("structured_output"),
+                Some(&Value::Bool(flag))
+            );
+        }
     }
 
     #[test]
