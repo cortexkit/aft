@@ -7172,7 +7172,7 @@
       "line": 709,
       "column": 92,
       "token": "filePath",
-      "text": "{ name: \"callgraph_building_error\", tool_name: \"callgraph\", agent_args: { op: \"callers\", filePath: \"src/main.ts\", symbol: \"run\" }, native_response_json: { id: \"1\", success: false, code: \"callgraph_building\", message: \"The call graph for this folder is still being built. Retry in about a minute; meanwhile zoom on the symbol or grep for its name, which don't give resolved callers.\" } },",
+      "text": "{ name: \"callgraph_building_error\", tool_name: \"callgraph\", agent_args: { op: \"callers\", filePath: \"src/main.ts\", symbol: \"run\" }, native_response_json: { id: \"1\", success: false, code: \"callgraph_building\", message: CALLGRAPH_BUILDING_MESSAGE }, server_text: `callers: callgraph_building — ${CALLGRAPH_BUILDING_MESSAGE}` },",
       "location": "line 709, column 92",
       "ordinal": 1,
       "class": "audit-implementation",
