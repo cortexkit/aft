@@ -10,8 +10,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "33e627de227b37780259a0d37de5a5311835c8a79b8f1b9780eb71c82647f737",
-      "catalog_digest": "33e627de227b37780259a0d37de5a5311835c8a79b8f1b9780eb71c82647f737",
+      "generation": "61ae986477d6acf6ba88f9aef9e1f09b00f5b5280a08c27f8c1d111341ff799f",
+      "catalog_digest": "61ae986477d6acf6ba88f9aef9e1f09b00f5b5280a08c27f8c1d111341ff799f",
       "tools": [
         {
           "remote": true,
@@ -31,7 +31,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background as a task that never wakes you. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile, then wait on it with bash_watch before you report; never poll bash_status in a loop. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background as a task that never wakes you. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile, then wait on it with bash_watch before you report; never poll bash_status in a loop. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -1196,8 +1196,8 @@
     "disabled_tools": [],
     "powershell_available": true,
     "reply": {
-      "generation": "19f1765fd2fdc56cef26f742bea5766caf3124625931b72a47a80912e258f62a",
-      "catalog_digest": "19f1765fd2fdc56cef26f742bea5766caf3124625931b72a47a80912e258f62a",
+      "generation": "e8a156c179a638f2f69c9c19e6ff351f2883e0fdeac68a0a1114fcd661144be8",
+      "catalog_digest": "e8a156c179a638f2f69c9c19e6ff351f2883e0fdeac68a0a1114fcd661144be8",
       "tools": [
         {
           "remote": true,
@@ -1217,7 +1217,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background as a task that never wakes you. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile, then wait on it with bash_watch before you report; never poll bash_status in a loop. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background as a task that never wakes you. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile, then wait on it with bash_watch before you report; never poll bash_status in a loop. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -3389,8 +3389,8 @@
     "powershell_available": false,
     "remote_runs": true,
     "reply": {
-      "generation": "6d1325dbe6cc6cffd2fdeb669eab38382d9bbb76431506c26d85456aba7c2b4c",
-      "catalog_digest": "6d1325dbe6cc6cffd2fdeb669eab38382d9bbb76431506c26d85456aba7c2b4c",
+      "generation": "9077955be89c909c2a31a53b9465b4448b0968dccfbd0e009ac6dbd2ab9ac644",
+      "catalog_digest": "9077955be89c909c2a31a53b9465b4448b0968dccfbd0e009ac6dbd2ab9ac644",
       "tools": [
         {
           "remote": true,
@@ -3410,7 +3410,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background as a task that never wakes you. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile, then wait on it with bash_watch before you report; never poll bash_status in a loop. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nWhen remote runs are available, put builds and tests on a build server with runon. Only output, the exit code and return_paths files come back, so edit locally first. Keep git, gh, file edits and anything that needs this machine itself (its sandbox, signing, services, prompts or windows) local. Ask for the CPUs and memory the command will actually use.\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background as a task that never wakes you. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile, then wait on it with bash_watch before you report; never poll bash_status in a loop. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nWhen remote runs are available, put builds and tests on a build server with runon. Only output, the exit code and return_paths files come back, so edit locally first. Keep git, gh, file edits and anything that needs this machine itself (its sandbox, signing, services, prompts or windows) local. Ask for the CPUs and memory the command will actually use.\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -4588,8 +4588,8 @@
     "powershell_available": true,
     "remote_runs": true,
     "reply": {
-      "generation": "4675d3f085c150b7eb6abdf93ee5bb9cafbd1595f1fa76605657aaf98fca4457",
-      "catalog_digest": "4675d3f085c150b7eb6abdf93ee5bb9cafbd1595f1fa76605657aaf98fca4457",
+      "generation": "6160b9560d275256faf79f181bee36fe67b14beb54bf160c3b4ea09da3ef2442",
+      "catalog_digest": "6160b9560d275256faf79f181bee36fe67b14beb54bf160c3b4ea09da3ef2442",
       "tools": [
         {
           "remote": true,
@@ -4609,7 +4609,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background as a task that never wakes you. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile, then wait on it with bash_watch before you report; never poll bash_status in a loop. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nWhen remote runs are available, put builds and tests on a build server with runon. Only output, the exit code and return_paths files come back, so edit locally first. Keep git, gh, file edits and anything that needs this machine itself (its sandbox, signing, services, prompts or windows) local. Ask for the CPUs and memory the command will actually use.\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background as a task that never wakes you. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile, then wait on it with bash_watch before you report; never poll bash_status in a loop. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nWhen remote runs are available, put builds and tests on a build server with runon. Only output, the exit code and return_paths files come back, so edit locally first. Keep git, gh, file edits and anything that needs this machine itself (its sandbox, signing, services, prompts or windows) local. Ask for the CPUs and memory the command will actually use.\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -5856,8 +5856,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "4aea5b323d44059d41ad683c3a47ff011115c8eb05a0dd921b4f52eb17416380",
-      "catalog_digest": "4aea5b323d44059d41ad683c3a47ff011115c8eb05a0dd921b4f52eb17416380",
+      "generation": "6fe9a2012ad2c71c763165e371c3bbce68a341b1ea2ab06d4f9b8baa5a6081c4",
+      "catalog_digest": "6fe9a2012ad2c71c763165e371c3bbce68a341b1ea2ab06d4f9b8baa5a6081c4",
       "tools": [
         {
           "remote": true,
@@ -5877,7 +5877,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -6976,8 +6976,8 @@
     "disabled_tools": [],
     "powershell_available": true,
     "reply": {
-      "generation": "3d8e2c70987fe6dfec668994a33f2c0f1cb028b61f5439df31d8d57fe3900afa",
-      "catalog_digest": "3d8e2c70987fe6dfec668994a33f2c0f1cb028b61f5439df31d8d57fe3900afa",
+      "generation": "44834fcacfa1e233b1ce6618f08cec2e16460c2c27134f0fab0746b3eaf6f75b",
+      "catalog_digest": "44834fcacfa1e233b1ce6618f08cec2e16460c2c27134f0fab0746b3eaf6f75b",
       "tools": [
         {
           "remote": true,
@@ -6997,7 +6997,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -8172,8 +8172,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "449bf983bc2282ab68819282c47b382a6938de37dbcd8900fb23dad1c8803736",
-      "catalog_digest": "449bf983bc2282ab68819282c47b382a6938de37dbcd8900fb23dad1c8803736",
+      "generation": "bea88b6839ee7879fd9c3b4f2a4af7e4caf6e8c3299a27427e68fc952b538241",
+      "catalog_digest": "bea88b6839ee7879fd9c3b4f2a4af7e4caf6e8c3299a27427e68fc952b538241",
       "tools": [
         {
           "remote": true,
@@ -8193,7 +8193,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. bash_watch is for a short remaining wait; for anything longer, keep working and let the reminder wake you. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use aft_search (a question, or a pattern ranked by relevance), grep (every matching line), read, aft_outline or aft_zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. bash_watch is for a short remaining wait; for anything longer, keep working and let the reminder wake you. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nDon't use bash to search or read code: use aft_search (a question, or a pattern ranked by relevance), grep (every matching line), read, aft_outline or aft_zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -9232,8 +9232,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "a86e5b07edd5fc956df96ee5f4e2a2bc95df1a8a442eb13cd17e33e681326cbf",
-      "catalog_digest": "a86e5b07edd5fc956df96ee5f4e2a2bc95df1a8a442eb13cd17e33e681326cbf",
+      "generation": "e0e2d36527b39833bd4631aaafdf90183af7f12f4482acd697a91288ddb6633c",
+      "catalog_digest": "e0e2d36527b39833bd4631aaafdf90183af7f12f4482acd697a91288ddb6633c",
       "tools": [
         {
           "remote": true,
@@ -9253,7 +9253,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. bash_watch is for a short remaining wait; for anything longer, keep working and let the reminder wake you. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use aft_search (a question, or a pattern ranked by relevance), grep (every matching line), read, aft_outline or aft_zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. bash_watch is for a short remaining wait; for anything longer, keep working and let the reminder wake you. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nDon't use bash to search or read code: use aft_search (a question, or a pattern ranked by relevance), grep (every matching line), read, aft_outline or aft_zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -10385,8 +10385,8 @@
       "hashline": true
     },
     "reply": {
-      "generation": "32242879f841c3f0d23dd38337de651e4782efc3a2fd598c8ec7307d677222be",
-      "catalog_digest": "32242879f841c3f0d23dd38337de651e4782efc3a2fd598c8ec7307d677222be",
+      "generation": "24ffe02ad1b8af14a0b657527826b78153282967f36b9c27c8074faad0d27bcd",
+      "catalog_digest": "24ffe02ad1b8af14a0b657527826b78153282967f36b9c27c8074faad0d27bcd",
       "tools": [
         {
           "remote": true,
@@ -10406,7 +10406,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. bash_watch is for a short remaining wait; for anything longer, keep working and let the reminder wake you. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use aft_search (a question, or a pattern ranked by relevance), grep (every matching line), read, aft_outline or aft_zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. bash_watch is for a short remaining wait; for anything longer, keep working and let the reminder wake you. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nDon't use bash to search or read code: use aft_search (a question, or a pattern ranked by relevance), grep (every matching line), read, aft_outline or aft_zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
