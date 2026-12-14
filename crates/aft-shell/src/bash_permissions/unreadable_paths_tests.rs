@@ -48,19 +48,33 @@ fn unreadable_paths_follow_known_launchers_and_literal_payloads() {
 #[test]
 fn unreadable_paths_follow_launchers_with_redirects() {
     let project = tempfile::tempdir().unwrap();
+    let exec = [
+        "exec touch /usr/aft-out >log",
+        "exec >log touch /usr/aft-out",
+        ">log exec touch /usr/aft-out",
+        "exec touch /usr/aft-out <<<log",
+    ];
+    let other_launchers = [
+        "command >log touch /usr/aft-out",
+        "env >log touch /usr/aft-out",
+        "sudo >log touch /usr/aft-out",
+        "nice >log touch /usr/aft-out",
+        "nohup >log touch /usr/aft-out",
+        "timeout >log 5 touch /usr/aft-out",
+        "time touch /usr/aft-out >log",
+        "xargs >log cp -t /usr/aft-out",
+        "watch >log touch /usr/aft-out",
+        "bash >log -c 'touch /usr/aft-out'",
+        "sh >log -c 'touch /usr/aft-out'",
+        "trap >log 'rm /usr/aft-out' EXIT",
+    ];
     let mut missed = Vec::new();
-    for (prefix, command, suffix) in [
-        ("", "exec touch /usr/aft-out", " >log"),
-        ("", "exec >log touch /usr/aft-out", ""),
-        ("", ">log exec touch /usr/aft-out", ""),
-        ("", "exec touch /usr/aft-out", " <<<log"),
-        ("sed -n 'e :' f; ", "command >log touch /usr/aft-out", ""),
-        ("sed -n 'e :' f; ", "env >log touch /usr/aft-out", ""),
-        ("sed -n 'e :' f; ", "sudo >log touch /usr/aft-out", ""),
-        ("sed -n 'e :' f; ", "time touch /usr/aft-out", " >log"),
-        ("sed -n 'e :' f; ", "bash >log -c 'touch /usr/aft-out'", ""),
-    ] {
-        let line = format!("{prefix}{command}{suffix}");
+    // The other launchers need an independent unreadable statement to enter recovery.
+    for line in exec.into_iter().map(str::to_owned).chain(
+        other_launchers
+            .into_iter()
+            .map(|command| format!("sed -n 'e :' f; {command}")),
+    ) {
         let targets = recovered(&line, project.path());
         if !matches!(targets.as_slice(), [target] if target.path == Path::new("/usr/aft-out")
             && target.operation == AccessOperation::Write)

@@ -185,7 +185,7 @@ impl Recovery<'_> {
                     _ => {}
                 }
             }
-            if let Some(readable) = readability::check_command(
+            if let Some(readable) = readability::check_command_for_path_recovery(
                 command,
                 source,
                 input_tail,

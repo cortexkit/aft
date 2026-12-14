@@ -11,7 +11,7 @@ mod lines;
 mod numbers;
 mod words;
 use super::{executable_case::ExecutableNames, indirect::ShellSyntax};
-use commands::Assignment;
+use commands::{Assignment, CommandCheck};
 pub(super) use numbers::integer;
 pub(super) use words::{bare_comparison_word, locale_quote};
 use words::{children, fields, fixed, name, text};
@@ -160,10 +160,9 @@ pub(super) fn check(
     }
 }
 
-/// Interpret one command using the same rules as the full readability check.
-/// Surrounding code may be unknown, so this check does not assume anything
+/// Interpret one command to recover literal paths, without assuming anything
 /// about inherited exports or the current directory.
-pub(super) fn check_command<'a>(
+pub(super) fn check_command_for_path_recovery<'a>(
     node: Node<'_>,
     source: &'a str,
     input_tail: bool,
@@ -183,7 +182,7 @@ pub(super) fn check_command<'a>(
         may_change_cwd: false,
         readable: Readable::default(),
     };
-    checker.command(node, local)?;
+    checker.command(node, local, CommandCheck::RecoverPaths)?;
     Some(checker.readable)
 }
 
@@ -298,7 +297,7 @@ impl<'a> Checker<'a> {
                 }
                 Some(())
             }
-            "command" => self.command(node, local),
+            "command" => self.command(node, local, CommandCheck::Full),
             "declaration_command" => self.declaration(node, local),
             "unset_command" => self.unset(children(node).filter(Node::is_named)),
             "variable_assignment" => self.assignment(node, Assignment::Local, local),
