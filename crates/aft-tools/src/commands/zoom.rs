@@ -3070,15 +3070,17 @@ fn match_heading_identity(
     query: &str,
     anchors: &[HeadingAnchor],
 ) -> Vec<SymbolMatch> {
-    // Tier 1: full-name match with the explicit id included. A query that names
-    // a heading exactly (for example `FAQ [#first]`) selects only that heading,
-    // even when other headings share the same stripped title.
+    // Tier 1: full-name match for queries that carry their own explicit id
+    // (for example `FAQ [#first]`). The id selects only that heading, even
+    // when other headings share the same stripped title. A plain query skips
+    // this tier so a bare heading and an id-suffixed heading with the same
+    // visible title meet in the stripped-title tier as ambiguous.
     let full: Vec<_> = headings
         .iter()
         .filter(|candidate| heading_identity_is_full_name(&candidate.symbol, query))
         .cloned()
         .collect();
-    if !full.is_empty() {
+    if !full.is_empty() && split_trailing_explicit_anchor(query).is_some() {
         return full;
     }
 
@@ -5588,6 +5590,59 @@ def local():
                 .unwrap_or_default()
                 .contains("second body"),
             "{second:?}"
+        );
+    }
+
+    #[test]
+    fn zoom_heading_plain_text_mixed_bare_and_id_is_ambiguous() {
+        let ctx = make_ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("converted.md");
+        let url = "https://example.com/docs";
+        let source = "## FAQ\n\nbare body\n\n## FAQ [#second]\n\nsecond body\n";
+        std::fs::write(&path, source).unwrap();
+        let lines = source.lines().collect::<Vec<_>>();
+        let req = make_zoom_request("heading-mixed-bare-id", url, "FAQ", None);
+        let ask = |name: &str| {
+            zoom_one_symbol(
+                &req,
+                &ctx,
+                &path,
+                url,
+                source,
+                &lines,
+                name,
+                0,
+                false,
+                &mut ZoomAnalysisMemo::default(),
+            )
+        };
+
+        // Both headings render as "FAQ" on the page because the explicit id is
+        // not visible text, so the plain title must stay ambiguous instead of
+        // selecting only the bare heading.
+        let ambiguous = ask("FAQ");
+        assert_eq!(ambiguous.data["kind"], "ambiguous_symbol", "{ambiguous:?}");
+        // The full name with its explicit id still selects exactly one heading.
+        let second = ask("FAQ [#second]");
+        assert!(second.success, "FAQ [#second]: {second:?}");
+        assert_eq!(second.data["kind"], "heading", "{second:?}");
+        assert!(
+            second.data["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("second body"),
+            "{second:?}"
+        );
+        let anchor = ask("#second");
+        assert!(anchor.success, "#second: {anchor:?}");
+        assert_eq!(anchor.data["kind"], "heading", "{anchor:?}");
+        assert!(
+            anchor.data["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("second body"),
+            "{anchor:?}"
         );
     }
 
