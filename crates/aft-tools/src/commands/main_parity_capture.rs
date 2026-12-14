@@ -464,11 +464,15 @@ fn align_intended_deltas(name: &str, reference: &Value, found: &mut Value) {
     // JavaScript-and-TypeScript-only section in a project holding other
     // languages. Only the invalid-UTF-8 case adds such a file (b.rs).
     let flagged = remove_coverage_flags(found);
-    assert_eq!(
-        flagged > 0,
-        !symbols_complete,
-        "{name}: language coverage flags"
-    );
+    let expected_flags = if symbols_complete {
+        vec![]
+    } else {
+        vec![
+            "/summary/unused_exports/includes_other_source_languages",
+            "/summary/cycles/includes_other_source_languages",
+        ]
+    };
+    assert_eq!(flagged, expected_flags, "{name}: language coverage flags");
     // The count line names the languages the check covers only when the
     // fixture also holds a file it doesn't cover (the invalid-UTF-8 case adds
     // a Rust file).
@@ -505,20 +509,33 @@ fn align_intended_deltas(name: &str, reference: &Value, found: &mut Value) {
 }
 
 /// Removes every `includes_other_source_languages: true` from a reply and
-/// returns how many it removed.
-fn remove_coverage_flags(value: &mut Value) -> usize {
-    match value {
-        Value::Object(map) => {
-            let mut removed = 0;
-            if map.get("includes_other_source_languages") == Some(&Value::Bool(true)) {
-                map.shift_remove("includes_other_source_languages");
-                removed += 1;
+/// returns the JSON pointers of the removed fields in traversal order.
+fn remove_coverage_flags(value: &mut Value) -> Vec<String> {
+    fn visit(value: &mut Value, pointer: &str, removed: &mut Vec<String>) {
+        const FLAG: &str = "includes_other_source_languages";
+        match value {
+            Value::Object(map) => {
+                if map.get(FLAG) == Some(&Value::Bool(true)) {
+                    map.shift_remove(FLAG);
+                    removed.push(format!("{pointer}/{FLAG}"));
+                }
+                for (key, value) in map {
+                    let key = key.replace('~', "~0").replace('/', "~1");
+                    visit(value, &format!("{pointer}/{key}"), removed);
+                }
             }
-            removed + map.values_mut().map(remove_coverage_flags).sum::<usize>()
+            Value::Array(items) => {
+                for (index, value) in items.iter_mut().enumerate() {
+                    visit(value, &format!("{pointer}/{index}"), removed);
+                }
+            }
+            _ => (),
         }
-        Value::Array(items) => items.iter_mut().map(remove_coverage_flags).sum(),
-        _ => 0,
     }
+
+    let mut removed = Vec::new();
+    visit(value, "", &mut removed);
+    removed
 }
 
 fn align_inspect_text(name: &str, reference: &Value, found: &mut Value, text: &str) {
