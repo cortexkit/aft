@@ -79,12 +79,7 @@ fn derive_with_home(
     let roots = worktrees::checkout_roots(&project_root, &mut bounds)?;
     bounds.trees.extend(roots.iter().cloned());
     worker_jail_candidates(&home, &roots, env_path, &mut bounds)?;
-    // The bound project's own tiers were resolved above. A linked worktree of
-    // it can carry its own project file, read like another project's.
-    for root in roots.iter().filter(|root| **root != project_root) {
-        configured_bounds(&project, root, &home, &mut bounds)?;
-    }
-    other_project_roots(&project, &home, &mut bounds)?;
+    other_project_roots(&project, &mut bounds)?;
     for (path, kind) in access_grant_rows::live_write_paths(project.db).map_err(io::Error::other)? {
         match kind {
             GrantKind::Subtree => bounds.trees.push(path),
@@ -102,13 +97,12 @@ fn derive_with_home(
 /// A sandboxed agent in any project AFT knows of can write that project's
 /// roots and registered worktrees, so a program or PATH folder there cannot be
 /// trusted from this project either. Known projects are the ones bound in this
-/// process and every project folder the database records. Each known root's
-/// own project file adds its sandbox levels.
-fn other_project_roots(
-    project: &ProjectInputs<'_>,
-    home: &Path,
-    bounds: &mut WriteBounds,
-) -> io::Result<()> {
+/// process and every project folder the database records. Their project files
+/// are not read: a project file cannot widen writes, because
+/// `sandbox.write_allow` is user-only and a project may only choose a stricter
+/// sandbox profile (`config_resolve`), so the user tier counted above already
+/// bounds every project's agents.
+fn other_project_roots(project: &ProjectInputs<'_>, bounds: &mut WriteBounds) -> io::Result<()> {
     let recorded = program_grants::known_project_roots(project.db).map_err(io::Error::other)?;
     for root in project.known_roots.iter().chain(&recorded) {
         // A relative spelling names no folder on its own.
@@ -118,74 +112,12 @@ fn other_project_roots(
         match existing_dir(root) {
             Ok(root) => {
                 let roots = worktrees::checkout_roots(&root, bounds)?;
-                for root in &roots {
-                    configured_bounds(project, root, home, bounds)?;
-                }
                 bounds.trees.extend(roots);
             }
             // A missing or replaced root is still bounded by its spelling,
             // in case it is created again.
             Err(_) => bounds.trees.push(root.clone()),
         }
-    }
-    Ok(())
-}
-
-/// Largest project file read, the same bound AFT applies when it binds.
-const PROJECT_CONFIG_LIMIT: u64 = 1024 * 1024;
-
-/// The sandbox levels another checkout's agents get: the user tier with that
-/// checkout's own `.cortexkit/aft.jsonc`. Write areas (`sandbox.write_allow`)
-/// are user-only, so they come from the user tier already counted; they are
-/// read here too in case a resolution ever returns one. A checkout with no
-/// project file adds nothing beyond the user tier. A file that cannot be read
-/// or resolved is an error, so the command gets the card rather than a bound
-/// that may be too small.
-fn configured_bounds(
-    project: &ProjectInputs<'_>,
-    root: &Path,
-    home: &Path,
-    bounds: &mut WriteBounds,
-) -> io::Result<()> {
-    use std::io::Read;
-    let path = root.join(".cortexkit").join("aft.jsonc");
-    let mut text = String::new();
-    match fs::File::open(&path) {
-        Ok(file) => {
-            file.take(PROJECT_CONFIG_LIMIT + 1)
-                .read_to_string(&mut text)?;
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    }
-    if text.len() as u64 > PROJECT_CONFIG_LIMIT {
-        return Err(io::Error::other(
-            "another project's configuration is too large",
-        ));
-    }
-    let mut tiers = project
-        .tiers
-        .iter()
-        .filter(|tier| tier.tier == "user")
-        .cloned()
-        .collect::<Vec<_>>();
-    tiers.push(aft_base::config_resolve::ConfigTier {
-        tier: "project".into(),
-        source: path.to_string_lossy().into_owned(),
-        doc: text,
-    });
-    for (_, sandbox) in
-        resolve_sandbox_for_all_harnesses(&tiers, project.config_mode).map_err(io::Error::other)?
-    {
-        bounds.broad |= [sandbox.profile.head, sandbox.profile.worker]
-            .into_iter()
-            .any(|mode| matches!(mode, SandboxMode::Standard | SandboxMode::Credentials));
-        bounds.trees.extend(
-            sandbox
-                .write_allow
-                .iter()
-                .map(|path| expand_home(path, home)),
-        );
     }
     Ok(())
 }
