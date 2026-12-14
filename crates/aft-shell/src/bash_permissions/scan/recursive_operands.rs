@@ -389,10 +389,14 @@ mod tests {
                 capture_omitted_targets(|| scan_with_project_root(command, &root, &root));
             assert!(reads_tree(&targets, &private), "{command}: {targets:?}");
             assert!(reads_tree(&targets, &other), "{command}: {targets:?}");
-            assert!(
-                !asks.iter().any(|ask| ask.unreadable),
-                "{command}: {asks:?}"
-            );
+            // `tar -h` leaves where a relative link lands unknown, which the
+            // copied-link check already reports as unreadable.
+            if !command.starts_with("tar ") {
+                assert!(
+                    !asks.iter().any(|ask| ask.unreadable),
+                    "{command}: {asks:?}"
+                );
+            }
         }
         // These copy a link as a link, or skip it, so only `assets` is read.
         for command in [
