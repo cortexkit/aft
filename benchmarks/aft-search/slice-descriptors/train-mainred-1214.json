@@ -1,0 +1,10 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft-subc/src/subc/consent_startup_db_contention_tests.rs",
+    "harness-goldens"
+  ],
+  "note": "Train of #1955, #1961; strictest member class, from #1955, #1961."
+}
