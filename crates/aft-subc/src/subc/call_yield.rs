@@ -1284,6 +1284,8 @@ mod tests {
             .await
             .expect("the registered watch ends");
         }
+        let settlement_bound = std::time::Duration::from_secs(3);
+        let settlement_started = tokio::time::Instant::now();
         let row = tokio::time::timeout(std::time::Duration::from_secs(15), async {
             loop {
                 if let Some(row) = ledger::get(&db.lock().unwrap(), &key)
@@ -1296,7 +1298,12 @@ mod tests {
             }
         })
         .await
-        .expect("stop ends the watch before the original timeout");
+        .expect("stop settles the recovered watch");
+        let elapsed = settlement_started.elapsed();
+        assert!(
+            elapsed < settlement_bound,
+            "stopped watch settled in {elapsed:?}; expected less than {settlement_bound:?} without waiting for its timeout"
+        );
         let body: Value = serde_json::from_slice(&row.frame.unwrap().body).unwrap();
         if stop_before_registration {
             assert_eq!(body["code"], "cancelled", "{body}");

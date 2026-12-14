@@ -5234,6 +5234,7 @@ mod tests {
         let (tx, rx) = crossbeam_channel::bounded(1);
         let (started_tx, started_rx) = crossbeam_channel::bounded(1);
         let state = app.installer_state();
+        let warning_bound = Duration::from_secs(5);
         let start = Instant::now();
         let bind = executor.submit_async(
             root_id,
@@ -5285,9 +5286,14 @@ mod tests {
                 .unwrap()
                 .success
         );
-        let remaining = || Duration::from_secs(5).saturating_sub(start.elapsed());
+        let remaining = || warning_bound.saturating_sub(start.elapsed());
         started_rx.recv_timeout(remaining()).unwrap();
         let (_, frame) = rx.recv_timeout(remaining()).unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < warning_bound,
+            "configure warning took {elapsed:?}; expected less than {warning_bound:?} while installation is pending"
+        );
         assert_eq!(frame.frame_type, "configure_warnings");
         let inflight = &state.snapshot().inflight_by_root[&root_b];
         assert!(

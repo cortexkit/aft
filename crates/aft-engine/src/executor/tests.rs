@@ -2427,16 +2427,23 @@ fn cancel_cancellable_mutating_signals_running_job_and_preserves_actor() {
     // The completion event settles scheduler state asynchronously after the
     // receiver resolves, and the label probe is try-lock (None = contended):
     // poll until the settled state is observable.
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let settlement_bound = Duration::from_secs(5);
+    let settlement_started = Instant::now();
+    let deadline = settlement_started + Duration::from_secs(15);
     loop {
         match executor.try_mutating_job_state_label(&root, "running-configure") {
             Some("not_found") => break,
             _ if Instant::now() >= deadline => {
-                panic!("cancelled job must fully settle scheduler state within 5s")
+                panic!("cancelled job never settled scheduler state")
             }
             _ => thread::sleep(Duration::from_millis(2)),
         }
     }
+    let elapsed = settlement_started.elapsed();
+    assert!(
+        elapsed < settlement_bound,
+        "cancelled job settled scheduler state in {elapsed:?}; expected less than {settlement_bound:?}"
+    );
 
     // Actor must remain usable: a follow-up mutating job completes normally.
     let follow_up = executor.submit(

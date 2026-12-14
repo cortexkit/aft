@@ -938,15 +938,20 @@ mod unix {
         assert!(state.snapshot().inflight_by_root[&root_b].contains(TEXLAB));
         assert!(paths.install_lock(REPO).is_file());
 
+        let cancellation_bound = Duration::from_secs(2);
         let start = Instant::now();
         b.mark_subc_unbound();
         tokio::time::timeout(Duration::from_secs(30), closed_rx)
             .await
             .unwrap()
             .unwrap();
-        wait_for(
-            Duration::from_secs(2).saturating_sub(start.elapsed()),
-            || !paths.install_lock(REPO).exists(),
+        wait_for(cancellation_bound.saturating_sub(start.elapsed()), || {
+            !paths.install_lock(REPO).exists()
+        });
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < cancellation_bound,
+            "last-route cancellation did not close the download and release the lock within {cancellation_bound:?}: {elapsed:?}"
         );
         assert!(GithubFailureMarker::read(&paths.github(TEXLAB)).is_none());
         assert!(!paths.github(TEXLAB).join(texlab_asset("1")).exists());
