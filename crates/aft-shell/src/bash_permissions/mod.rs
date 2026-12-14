@@ -115,6 +115,8 @@ mod token_boundaries_tests;
 #[cfg(test)]
 mod tool_review_tests;
 mod tracked_cwd;
+#[cfg(all(test, unix))]
+mod unreadable_paths_tests;
 mod working_directory;
 pub use host::PermissionScanHost;
 use serde::{Deserialize, Serialize};
