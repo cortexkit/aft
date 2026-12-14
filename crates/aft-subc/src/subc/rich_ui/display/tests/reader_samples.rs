@@ -296,10 +296,14 @@ fn finish_background(
     let (metadata, layout) = wait_terminal(&ctx, &session, &task);
     let stdout = std::fs::read_to_string(&layout.paths.stdout).unwrap();
     let stderr = std::fs::read_to_string(&layout.paths.stderr).unwrap();
-    let display = metadata
+    let mut display = metadata
         .display
         .clone()
         .expect("background display capture");
+    // Replay the launch-time claim on this thread. A background observer may
+    // already have marked its own delivery attempt, but the sample's sink lives
+    // on the thread that recorded the launch publication.
+    display.attempted = false;
     bash_terminal(
         &display,
         terminal_bodies(&metadata, &stdout, &stderr),
