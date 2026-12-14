@@ -3138,9 +3138,24 @@ fn match_heading_identity(
     }
 
     // Tier 2 for queries carrying their own trailing explicit id: when the raw
-    // full name missed (for example extra spacing), the id still selects the
-    // intended heading before the stripped-title search can go ambiguous.
+    // full name missed (for example extra spacing), a whitespace-normalized
+    // full-name match still names one heading, so it runs before the id-only
+    // fallback that would otherwise select every heading sharing the id as
+    // ambiguous.
     if let Some((_, query_id)) = split_trailing_explicit_anchor(query) {
+        let normalized_full_query = normalize_heading_label(query);
+        let normalized_full: Vec<_> = headings
+            .iter()
+            .filter(|candidate| {
+                normalize_heading_label(&candidate.symbol.name) == normalized_full_query
+                    || normalize_heading_label(&qualified_heading_name(&candidate.symbol))
+                        == normalized_full_query
+            })
+            .cloned()
+            .collect();
+        if !normalized_full.is_empty() {
+            return normalized_full;
+        }
         let id_matches: Vec<_> = headings
             .iter()
             .filter(|candidate| {
@@ -5629,6 +5644,45 @@ def local():
                 .contains("second body"),
             "{second:?}"
         );
+    }
+
+    #[test]
+    fn zoom_heading_normalized_full_name_wins_over_shared_explicit_id() {
+        // The raw full-name tier misses when only spacing differs
+        // (`First  topic` vs `First topic`), so without a normalized full-name
+        // tier the id-only fallback selects both headings sharing `[#shared]`
+        // as ambiguous instead of the one the query names.
+        fn heading(name: &str, start_line: u32) -> SymbolMatch {
+            SymbolMatch {
+                file: "shared-explicit-id.md".to_string(),
+                symbol: Symbol {
+                    name: name.to_string(),
+                    kind: SymbolKind::Heading,
+                    range: Range {
+                        start_line,
+                        start_col: 0,
+                        end_line: start_line,
+                        end_col: 1,
+                    },
+                    signature: None,
+                    scope_chain: Vec::new(),
+                    exported: false,
+                    parent: None,
+                },
+            }
+        }
+
+        let headings = vec![
+            heading("First  topic [#shared]", 1),
+            heading("Second topic [#shared]", 3),
+        ];
+        let matched = match_heading_identity(&headings, "First topic [#shared]", &[]);
+        assert_eq!(
+            matched.len(),
+            1,
+            "normalized full name must select one heading: {matched:?}"
+        );
+        assert_eq!(matched[0].symbol.name, "First  topic [#shared]");
     }
 
     #[test]
