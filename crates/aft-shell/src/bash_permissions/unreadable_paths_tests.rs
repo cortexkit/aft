@@ -46,6 +46,44 @@ fn unreadable_paths_follow_known_launchers_and_literal_payloads() {
 }
 
 #[test]
+fn unreadable_paths_follow_launchers_with_redirects() {
+    let project = tempfile::tempdir().unwrap();
+    let mut missed = Vec::new();
+    for (prefix, command, suffix) in [
+        ("", "exec touch /usr/aft-out", " >log"),
+        ("", "exec >log touch /usr/aft-out", ""),
+        ("", ">log exec touch /usr/aft-out", ""),
+        ("", "exec touch /usr/aft-out", " <<<log"),
+        ("sed -n 'e :' f; ", "command >log touch /usr/aft-out", ""),
+        ("sed -n 'e :' f; ", "env >log touch /usr/aft-out", ""),
+        ("sed -n 'e :' f; ", "sudo >log touch /usr/aft-out", ""),
+        ("sed -n 'e :' f; ", "time touch /usr/aft-out", " >log"),
+        ("sed -n 'e :' f; ", "bash >log -c 'touch /usr/aft-out'", ""),
+    ] {
+        let line = format!("{prefix}{command}{suffix}");
+        let targets = recovered(&line, project.path());
+        if !matches!(targets.as_slice(), [target] if target.path == Path::new("/usr/aft-out")
+            && target.operation == AccessOperation::Write)
+        {
+            missed.push((line, targets));
+        }
+    }
+    assert!(missed.is_empty(), "incorrect launcher targets: {missed:?}");
+}
+
+#[test]
+fn unreadable_paths_do_not_infer_launcher_targets_from_unknown_argv() {
+    let project = tempfile::tempdir().unwrap();
+    for command in [
+        "exec touch ../aft-out >log",
+        r#"exec touch "$PWD/aft-out" >log"#,
+        "exec() { :; }; exec touch /usr/aft-out >log",
+    ] {
+        assert!(recovered(command, project.path()).is_empty(), "{command}");
+    }
+}
+
+#[test]
 fn unreadable_paths_follow_function_definition_order() {
     let project = tempfile::tempdir().unwrap();
     let before = "sed -n 'e :' f; cp f /usr/aft-out; cp() { :; }";
