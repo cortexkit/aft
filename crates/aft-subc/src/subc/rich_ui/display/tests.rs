@@ -3,6 +3,8 @@ use crate::edit::report_file as file;
 
 #[path = "tests/file_page_samples.rs"]
 mod file_page_samples;
+#[path = "tests/hashline_samples.rs"]
+mod hashline_samples;
 
 #[test]
 fn display_read_with_no_discovered_server_returns_module_warming() {
