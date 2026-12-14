@@ -16,13 +16,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "d906677c32742655f59c10307872fca7f7e3e3b3d5ccb396de5e8814985ddadd",
-      "catalog_digest": "d906677c32742655f59c10307872fca7f7e3e3b3d5ccb396de5e8814985ddadd",
+      "generation": "8c8d9522a7197dcd7f09ff13a85eefa0b3da4ed1676a16a464fd3552c3fa91e8",
+      "catalog_digest": "8c8d9522a7197dcd7f09ff13a85eefa0b3da4ed1676a16a464fd3552c3fa91e8",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
+          "schema_digest": "cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e",
           "semantics": 3,
           "modes": [
             "classic",
@@ -63,18 +63,15 @@
                 "description": "Human-readable description shown in UI (5-10 words)",
                 "type": "string"
               },
-              "escape_sandbox": {
-                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
-                "type": "string"
+              "ptyCols": {
+                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 140
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -93,12 +90,6 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 60
-              },
-              "ptyCols": {
-                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 140
               }
             },
             "required": [
@@ -1156,13 +1147,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "ee1e6bd9685821b4cca93eb38a873ef34dc1cdc500f94e6c73407b3842b6819a",
-      "catalog_digest": "ee1e6bd9685821b4cca93eb38a873ef34dc1cdc500f94e6c73407b3842b6819a",
+      "generation": "26bf8a9937f3f1630cf436cddacf4edc6d63e3a6a3505f6c09795d3da07d5e58",
+      "catalog_digest": "26bf8a9937f3f1630cf436cddacf4edc6d63e3a6a3505f6c09795d3da07d5e58",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
+          "schema_digest": "cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e",
           "semantics": 3,
           "modes": [
             "classic",
@@ -1203,18 +1194,15 @@
                 "description": "Human-readable description shown in UI (5-10 words)",
                 "type": "string"
               },
-              "escape_sandbox": {
-                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
-                "type": "string"
+              "ptyCols": {
+                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 140
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -1233,12 +1221,6 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 60
-              },
-              "ptyCols": {
-                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 140
               }
             },
             "required": [
@@ -3351,13 +3333,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "da62143bd07b27c5d8d52b1a7491fecfa645d946e547101192641e9f22823b65",
-      "catalog_digest": "da62143bd07b27c5d8d52b1a7491fecfa645d946e547101192641e9f22823b65",
+      "generation": "2600c94cc51ec76e30036d93c455a36924e4f3a4e282e30dc5de6ccbdeabfe7f",
+      "catalog_digest": "2600c94cc51ec76e30036d93c455a36924e4f3a4e282e30dc5de6ccbdeabfe7f",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
+          "schema_digest": "cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e",
           "semantics": 3,
           "modes": [
             "classic",
@@ -3398,18 +3380,15 @@
                 "description": "Human-readable description shown in UI (5-10 words)",
                 "type": "string"
               },
-              "escape_sandbox": {
-                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
-                "type": "string"
+              "ptyCols": {
+                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 140
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -3428,12 +3407,6 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 60
-              },
-              "ptyCols": {
-                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 140
               }
             },
             "required": [
@@ -4444,13 +4417,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "37ee04d459d2b23d225bae0ed74069d106b8ff2953c70e78a24a1faff150174a",
-      "catalog_digest": "37ee04d459d2b23d225bae0ed74069d106b8ff2953c70e78a24a1faff150174a",
+      "generation": "723d861d6774c244a3e92744d270ed3ab25eb75f55b3abd7337c42bf7de2fc1e",
+      "catalog_digest": "723d861d6774c244a3e92744d270ed3ab25eb75f55b3abd7337c42bf7de2fc1e",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
+          "schema_digest": "cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e",
           "semantics": 3,
           "modes": [
             "classic",
@@ -4491,18 +4464,15 @@
                 "description": "Human-readable description shown in UI (5-10 words)",
                 "type": "string"
               },
-              "escape_sandbox": {
-                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
-                "type": "string"
+              "ptyCols": {
+                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 140
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -4521,12 +4491,6 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 60
-              },
-              "ptyCols": {
-                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 140
               }
             },
             "required": [
@@ -5535,13 +5499,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "5d8e6b1814f7ea5e7808d542a30a05458978a30b865390461ff26632715ade53",
-      "catalog_digest": "5d8e6b1814f7ea5e7808d542a30a05458978a30b865390461ff26632715ade53",
+      "generation": "eb8a0dc05d013b395532dba9d768e3e4f4c197e842e4da9bed500ce17b832721",
+      "catalog_digest": "eb8a0dc05d013b395532dba9d768e3e4f4c197e842e4da9bed500ce17b832721",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
+          "schema_digest": "cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e",
           "semantics": 3,
           "modes": [
             "classic",
@@ -5582,18 +5546,15 @@
                 "description": "Human-readable description shown in UI (5-10 words)",
                 "type": "string"
               },
-              "escape_sandbox": {
-                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
-                "type": "string"
+              "ptyCols": {
+                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 140
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -5612,12 +5573,6 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 60
-              },
-              "ptyCols": {
-                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 140
               }
             },
             "required": [
@@ -6568,13 +6523,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "08bbb2e29c482cb282a3ce2dfa102ecfe5064fafc41a45199063770cf111dbd9",
-      "catalog_digest": "08bbb2e29c482cb282a3ce2dfa102ecfe5064fafc41a45199063770cf111dbd9",
+      "generation": "a0f8895773154f4cd5a8eb0bafcf547b12af9cb97d80f41334478b93a69c7d67",
+      "catalog_digest": "a0f8895773154f4cd5a8eb0bafcf547b12af9cb97d80f41334478b93a69c7d67",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
+          "schema_digest": "cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e",
           "semantics": 3,
           "modes": [
             "classic",
@@ -6615,18 +6570,15 @@
                 "description": "Human-readable description shown in UI (5-10 words)",
                 "type": "string"
               },
-              "escape_sandbox": {
-                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
-                "type": "string"
+              "ptyCols": {
+                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 140
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -6645,12 +6597,6 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 60
-              },
-              "ptyCols": {
-                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 140
               }
             },
             "required": [
@@ -7598,13 +7544,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "9bea66e2428d37fb1195c43ed1f1fbc108cfb8eafa4b1baf8fe25adc0be12cb7",
-      "catalog_digest": "9bea66e2428d37fb1195c43ed1f1fbc108cfb8eafa4b1baf8fe25adc0be12cb7",
+      "generation": "9db900ffd0b7e187797e5f1c9ca00f5530cf003831bf5d69386a62480e63c416",
+      "catalog_digest": "9db900ffd0b7e187797e5f1c9ca00f5530cf003831bf5d69386a62480e63c416",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
+          "schema_digest": "cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e",
           "semantics": 3,
           "modes": [
             "classic",
@@ -7645,18 +7591,15 @@
                 "description": "Human-readable description shown in UI (5-10 words)",
                 "type": "string"
               },
-              "escape_sandbox": {
-                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
-                "type": "string"
+              "ptyCols": {
+                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 140
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -7675,12 +7618,6 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 60
-              },
-              "ptyCols": {
-                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 140
               }
             },
             "required": [
@@ -8623,13 +8560,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "ca1808064e2c2c11e8f9d86ba3bdb3592cf6cf0ce829f47f244dcc755d2f3d78",
-      "catalog_digest": "ca1808064e2c2c11e8f9d86ba3bdb3592cf6cf0ce829f47f244dcc755d2f3d78",
+      "generation": "d978a9ca10a38333cfa8f03f1ff77b63236a5834325f074eb90e812af59b8906",
+      "catalog_digest": "d978a9ca10a38333cfa8f03f1ff77b63236a5834325f074eb90e812af59b8906",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
+          "schema_digest": "cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e",
           "semantics": 3,
           "modes": [
             "classic",
@@ -8670,18 +8607,15 @@
                 "description": "Human-readable description shown in UI (5-10 words)",
                 "type": "string"
               },
-              "escape_sandbox": {
-                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
-                "type": "string"
+              "ptyCols": {
+                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 140
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -8700,12 +8634,6 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 60
-              },
-              "ptyCols": {
-                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 140
               }
             },
             "required": [
@@ -9642,13 +9570,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "a8dda8d6aeac2cb9b10cbc4b2a80beec3ec4c25482d971b43e3f178c8b4b9bfc",
-      "catalog_digest": "a8dda8d6aeac2cb9b10cbc4b2a80beec3ec4c25482d971b43e3f178c8b4b9bfc",
+      "generation": "4ebb39530d7713aabebe5f51033074ac919cc4c81d15feff0f22d589660dd5b3",
+      "catalog_digest": "4ebb39530d7713aabebe5f51033074ac919cc4c81d15feff0f22d589660dd5b3",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
+          "schema_digest": "cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e",
           "semantics": 3,
           "modes": [
             "classic",
@@ -9689,18 +9617,15 @@
                 "description": "Human-readable description shown in UI (5-10 words)",
                 "type": "string"
               },
-              "escape_sandbox": {
-                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
-                "type": "string"
+              "ptyCols": {
+                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 140
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -9719,12 +9644,6 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 60
-              },
-              "ptyCols": {
-                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 140
               }
             },
             "required": [
@@ -9735,7 +9654,7 @@
         },
         {
           "name": "powershell",
-          "schema_digest": "da852fe71bf96fc7597ea7236d99a23f311dbd1d32f6ef026259c7140a70fc0a",
+          "schema_digest": "39a2b2afd831ede8062e1a10d522fe75ceda269ee96e761940a05e12d4a95faf",
           "semantics": 1,
           "modes": [
             "classic",
@@ -9771,11 +9690,6 @@
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -10857,13 +10771,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "dfa0df674a5b28d1afb374c06dcc3bc2fe50ede84c959f70b1e1b93740f573dc",
-      "catalog_digest": "dfa0df674a5b28d1afb374c06dcc3bc2fe50ede84c959f70b1e1b93740f573dc",
+      "generation": "6bda4607fea68cbb7fb11a8c178b65b7515286fcbc8bd3c8ec2900053fe90561",
+      "catalog_digest": "6bda4607fea68cbb7fb11a8c178b65b7515286fcbc8bd3c8ec2900053fe90561",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
+          "schema_digest": "cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e",
           "semantics": 3,
           "modes": [
             "classic",
@@ -10904,18 +10818,15 @@
                 "description": "Human-readable description shown in UI (5-10 words)",
                 "type": "string"
               },
-              "escape_sandbox": {
-                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
-                "type": "string"
+              "ptyCols": {
+                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 140
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -10934,12 +10845,6 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 60
-              },
-              "ptyCols": {
-                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 140
               }
             },
             "required": [
@@ -10950,7 +10855,7 @@
         },
         {
           "name": "powershell",
-          "schema_digest": "da852fe71bf96fc7597ea7236d99a23f311dbd1d32f6ef026259c7140a70fc0a",
+          "schema_digest": "39a2b2afd831ede8062e1a10d522fe75ceda269ee96e761940a05e12d4a95faf",
           "semantics": 1,
           "modes": [
             "classic",
@@ -10986,11 +10891,6 @@
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -12074,12 +11974,12 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "bbf97fcc7a79d082f3312f60a4df67e9fd54d27a77425d11454a854bcdc99d21",
-      "catalog_digest": "bbf97fcc7a79d082f3312f60a4df67e9fd54d27a77425d11454a854bcdc99d21",
+      "generation": "350b04a6ca29d9baea5f2dc889f725885a41a1ca52d8714098a9ca981a648f15",
+      "catalog_digest": "350b04a6ca29d9baea5f2dc889f725885a41a1ca52d8714098a9ca981a648f15",
       "tools": [
         {
           "name": "powershell",
-          "schema_digest": "da852fe71bf96fc7597ea7236d99a23f311dbd1d32f6ef026259c7140a70fc0a",
+          "schema_digest": "39a2b2afd831ede8062e1a10d522fe75ceda269ee96e761940a05e12d4a95faf",
           "semantics": 1,
           "modes": [
             "classic",
@@ -12115,11 +12015,6 @@
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -13202,13 +13097,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "c0bbfd977a98b9104b15a8879b266863f0507b74ab1d03e39fba285ffc90d444",
-      "catalog_digest": "c0bbfd977a98b9104b15a8879b266863f0507b74ab1d03e39fba285ffc90d444",
+      "generation": "8be25b3f56a60b549e91e2b0003da4b78ae5c3cd162c216ad1e6aefc3842604a",
+      "catalog_digest": "8be25b3f56a60b549e91e2b0003da4b78ae5c3cd162c216ad1e6aefc3842604a",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
+          "schema_digest": "cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e",
           "semantics": 3,
           "modes": [
             "classic",
@@ -13249,18 +13144,15 @@
                 "description": "Human-readable description shown in UI (5-10 words)",
                 "type": "string"
               },
-              "escape_sandbox": {
-                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
-                "type": "string"
+              "ptyCols": {
+                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 140
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -13279,12 +13171,6 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 60
-              },
-              "ptyCols": {
-                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 140
               }
             },
             "required": [
@@ -13295,7 +13181,7 @@
         },
         {
           "name": "powershell",
-          "schema_digest": "da852fe71bf96fc7597ea7236d99a23f311dbd1d32f6ef026259c7140a70fc0a",
+          "schema_digest": "39a2b2afd831ede8062e1a10d522fe75ceda269ee96e761940a05e12d4a95faf",
           "semantics": 1,
           "modes": [
             "classic",
@@ -13331,11 +13217,6 @@
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -14370,13 +14251,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "184b0f5abbae57588ea9062d706f47e5bcaaf27d9191dc91fc5764994f2b1da1",
-      "catalog_digest": "184b0f5abbae57588ea9062d706f47e5bcaaf27d9191dc91fc5764994f2b1da1",
+      "generation": "fb99be5234f65a114e76a0a7851452d45787c1edaeb7b04db328e493eec007b2",
+      "catalog_digest": "fb99be5234f65a114e76a0a7851452d45787c1edaeb7b04db328e493eec007b2",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
+          "schema_digest": "cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e",
           "semantics": 3,
           "modes": [
             "classic",
@@ -14417,18 +14298,15 @@
                 "description": "Human-readable description shown in UI (5-10 words)",
                 "type": "string"
               },
-              "escape_sandbox": {
-                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
-                "type": "string"
+              "ptyCols": {
+                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 140
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -14447,12 +14325,6 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 60
-              },
-              "ptyCols": {
-                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 140
               }
             },
             "required": [
@@ -14463,7 +14335,7 @@
         },
         {
           "name": "powershell",
-          "schema_digest": "da852fe71bf96fc7597ea7236d99a23f311dbd1d32f6ef026259c7140a70fc0a",
+          "schema_digest": "39a2b2afd831ede8062e1a10d522fe75ceda269ee96e761940a05e12d4a95faf",
           "semantics": 1,
           "modes": [
             "classic",
@@ -14499,11 +14371,6 @@
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -15536,13 +15403,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "aa44df1f622389a91ed7b95f98f5b182c718afff0919879e6ed9c89cfb54d823",
-      "catalog_digest": "aa44df1f622389a91ed7b95f98f5b182c718afff0919879e6ed9c89cfb54d823",
+      "generation": "d46e25dbd72e6a5ed7452221e56d02b957ba4b6c4f66a12ee1c1b9ff08e4cd6e",
+      "catalog_digest": "d46e25dbd72e6a5ed7452221e56d02b957ba4b6c4f66a12ee1c1b9ff08e4cd6e",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
+          "schema_digest": "cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e",
           "semantics": 3,
           "modes": [
             "classic",
@@ -15583,18 +15450,15 @@
                 "description": "Human-readable description shown in UI (5-10 words)",
                 "type": "string"
               },
-              "escape_sandbox": {
-                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
-                "type": "string"
+              "ptyCols": {
+                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 140
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -15613,12 +15477,6 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 60
-              },
-              "ptyCols": {
-                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 140
               }
             },
             "required": [
@@ -15629,7 +15487,7 @@
         },
         {
           "name": "powershell",
-          "schema_digest": "da852fe71bf96fc7597ea7236d99a23f311dbd1d32f6ef026259c7140a70fc0a",
+          "schema_digest": "39a2b2afd831ede8062e1a10d522fe75ceda269ee96e761940a05e12d4a95faf",
           "semantics": 1,
           "modes": [
             "classic",
@@ -15665,11 +15523,6 @@
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -16644,13 +16497,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "dcf9dcf968c49f41e0a73b7b0cb69e852b06a99b8aa9396fda2374540db340ce",
-      "catalog_digest": "dcf9dcf968c49f41e0a73b7b0cb69e852b06a99b8aa9396fda2374540db340ce",
+      "generation": "9368e42b582871aacd0bc373f18e18de6b36bb3da0e751dcc8bcbfa7b5d98944",
+      "catalog_digest": "9368e42b582871aacd0bc373f18e18de6b36bb3da0e751dcc8bcbfa7b5d98944",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
+          "schema_digest": "cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e",
           "semantics": 3,
           "modes": [
             "classic",
@@ -16691,18 +16544,15 @@
                 "description": "Human-readable description shown in UI (5-10 words)",
                 "type": "string"
               },
-              "escape_sandbox": {
-                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
-                "type": "string"
+              "ptyCols": {
+                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 140
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -16721,12 +16571,6 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 60
-              },
-              "ptyCols": {
-                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 140
               }
             },
             "required": [
@@ -16737,7 +16581,7 @@
         },
         {
           "name": "powershell",
-          "schema_digest": "da852fe71bf96fc7597ea7236d99a23f311dbd1d32f6ef026259c7140a70fc0a",
+          "schema_digest": "39a2b2afd831ede8062e1a10d522fe75ceda269ee96e761940a05e12d4a95faf",
           "semantics": 1,
           "modes": [
             "classic",
@@ -16773,11 +16617,6 @@
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -17749,13 +17588,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "80955a3ec2418ee31d0e680d28dbc1e6f19f7fb69c05b91525a8b5b37d34f27f",
-      "catalog_digest": "80955a3ec2418ee31d0e680d28dbc1e6f19f7fb69c05b91525a8b5b37d34f27f",
+      "generation": "44a0e0f7306c153cf64b8118ce1eb72d37ffd2b0092fd2c66c5616a2f9b8b459",
+      "catalog_digest": "44a0e0f7306c153cf64b8118ce1eb72d37ffd2b0092fd2c66c5616a2f9b8b459",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
+          "schema_digest": "cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e",
           "semantics": 3,
           "modes": [
             "classic",
@@ -17796,18 +17635,15 @@
                 "description": "Human-readable description shown in UI (5-10 words)",
                 "type": "string"
               },
-              "escape_sandbox": {
-                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
-                "type": "string"
+              "ptyCols": {
+                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 140
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -17826,12 +17662,6 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 60
-              },
-              "ptyCols": {
-                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 140
               }
             },
             "required": [
@@ -17842,7 +17672,7 @@
         },
         {
           "name": "powershell",
-          "schema_digest": "da852fe71bf96fc7597ea7236d99a23f311dbd1d32f6ef026259c7140a70fc0a",
+          "schema_digest": "39a2b2afd831ede8062e1a10d522fe75ceda269ee96e761940a05e12d4a95faf",
           "semantics": 1,
           "modes": [
             "classic",
@@ -17878,11 +17708,6 @@
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -18849,13 +18674,13 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "206d5a4dade80548c7444e817e2c083699b5ac95344c701487cbc2adfb961b07",
-      "catalog_digest": "206d5a4dade80548c7444e817e2c083699b5ac95344c701487cbc2adfb961b07",
+      "generation": "a615e8453d453ec1e6beaad06d8597a290ceefe1c788665cb0b48919c930bb66",
+      "catalog_digest": "a615e8453d453ec1e6beaad06d8597a290ceefe1c788665cb0b48919c930bb66",
       "tools": [
         {
           "remote": true,
           "name": "bash",
-          "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
+          "schema_digest": "cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e",
           "semantics": 3,
           "modes": [
             "classic",
@@ -18896,18 +18721,15 @@
                 "description": "Human-readable description shown in UI (5-10 words)",
                 "type": "string"
               },
-              "escape_sandbox": {
-                "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
-                "type": "string"
+              "ptyCols": {
+                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 140
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
@@ -18926,12 +18748,6 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 60
-              },
-              "ptyCols": {
-                "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 140
               }
             },
             "required": [
@@ -18942,7 +18758,7 @@
         },
         {
           "name": "powershell",
-          "schema_digest": "da852fe71bf96fc7597ea7236d99a23f311dbd1d32f6ef026259c7140a70fc0a",
+          "schema_digest": "39a2b2afd831ede8062e1a10d522fe75ceda269ee96e761940a05e12d4a95faf",
           "semantics": 1,
           "modes": [
             "classic",
@@ -18978,11 +18794,6 @@
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
                 "type": "boolean"
-              },
-              "sandbox": {
-                "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-                "type": "string",
-                "const": "host"
               },
               "background": {
                 "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
