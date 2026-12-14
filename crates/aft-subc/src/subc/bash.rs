@@ -1412,9 +1412,7 @@ pub(super) fn prepare_bash_elicitation_plan(
     })
 }
 
-pub(super) fn permission_grants_for_retry(
-    asks: &[crate::bash_permissions::PermissionAsk],
-) -> Vec<String> {
+pub fn permission_grants_for_retry(asks: &[crate::bash_permissions::PermissionAsk]) -> Vec<String> {
     asks.iter()
         .flat_map(|ask| {
             if ask.always.is_empty() {

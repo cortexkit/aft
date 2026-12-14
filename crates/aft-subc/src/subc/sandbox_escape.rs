@@ -188,7 +188,7 @@ fn preflight(
     (!sandbox_active()).then(|| unavailable(request_id))
 }
 
-pub(in crate::subc) fn dispatch_with_setting(
+pub fn dispatch_with_setting(
     dispatch: DispatchFn,
     mut request: RawRequest,
     ctx: &AppContext,
@@ -448,7 +448,7 @@ pub fn decode_record(record: &Value) -> Result<Settlement, ConsentError> {
 
 /// Prepare a sandbox card in the same access_asks row machinery as a shell
 /// permission. The row's added variant remains readable as Shell by old builds.
-pub(super) fn prepare(
+pub fn prepare(
     conn: &rusqlite::Connection,
     identity: &RouteIdentity,
     tool: &str,

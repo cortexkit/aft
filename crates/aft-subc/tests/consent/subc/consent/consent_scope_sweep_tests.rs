@@ -68,7 +68,7 @@ async fn consent_folder_grant_withdraw_race_uses_recorded_outcome() {
     // denial, not expiry of the hold or the I/O budget.
     set_hold_budget_for_test(Some(Duration::from_secs(60)));
     let _budgets = [CallOverrides(921), CallOverrides(922)];
-    crate::subc::PLAIN_RUN_IO_BUDGET_FOR_TEST
+    aft_subc::testing::PLAIN_RUN_IO_BUDGET_FOR_TEST
         .lock()
         .unwrap()
         .extend([921, 922].map(|corr| (corr, Duration::from_secs(120))));

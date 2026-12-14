@@ -1,4 +1,5 @@
 use super::*;
+use aft_base::config::CardCheck;
 #[cfg(unix)]
 use aft_base::config::{SandboxEscape, SandboxMode};
 #[cfg(unix)]
@@ -336,7 +337,7 @@ fn submit_head_bash(
     request_id: &str,
     arguments: Value,
 ) -> (
-    mpsc::Receiver<super::super::bash::BashDeferredCompletion>,
+    mpsc::Receiver<bash::BashDeferredCompletion>,
     mpsc::Receiver<ProjectRootId>,
 ) {
     submit_head_dispatch(f, identity, request_id, arguments, |req, ctx| {
@@ -352,14 +353,13 @@ fn submit_head_dispatch(
     arguments: Value,
     dispatch: DispatchFn,
 ) -> (
-    mpsc::Receiver<super::super::bash::BashDeferredCompletion>,
+    mpsc::Receiver<bash::BashDeferredCompletion>,
     mpsc::Receiver<ProjectRootId>,
 ) {
-    use super::super::{bash, remote_policy, Flags, Priority, PROTOCOL_VERSION};
-
     let (done, completed) = mpsc::channel(2);
     let (touch, touched) = mpsc::channel(2);
-    let _identity = super::super::secret_consent::SecretIdentityGuard::install(identity.clone());
+    let _identity =
+        aft_subc::testing::secret_consent::SecretIdentityGuard::install(identity.clone());
     bash::submit_deferred_bash(
         false,
         &f.executor,
@@ -467,7 +467,7 @@ async fn sandbox_escape_head_scanner_asks_before_the_card_and_keeps_its_approval
     // grant from the host is ignored: the escape still needs the person's card.
     let asks: Vec<crate::bash_permissions::PermissionAsk> =
         serde_json::from_value(response.data["asks"].clone()).unwrap();
-    let mut grants = super::super::bash::permission_grants_for_retry(&asks);
+    let mut grants = bash::permission_grants_for_retry(&asks);
     grants.push("esc_forged".into());
     let mut retry = arguments;
     retry["permissions_granted"] = json!(grants);
@@ -510,8 +510,8 @@ fn publish_escape_setting(f: &Fixture, setting: SandboxEscape) {
 
 #[cfg(unix)]
 async fn escape_reply(
-    mut completed: mpsc::Receiver<super::super::bash::BashDeferredCompletion>,
-) -> super::super::bash::BashDeferredCompletion {
+    mut completed: mpsc::Receiver<bash::BashDeferredCompletion>,
+) -> bash::BashDeferredCompletion {
     tokio::time::timeout(Duration::from_secs(10), completed.recv())
         .await
         .expect("sandbox escape settled")
@@ -522,7 +522,7 @@ async fn escape_reply(
 async fn decline_escape(
     f: &Fixture,
     index: usize,
-    mut completed: mpsc::Receiver<super::super::bash::BashDeferredCompletion>,
+    mut completed: mpsc::Receiver<bash::BashDeferredCompletion>,
 ) {
     let card = tokio::select! {
         card = wait_for_request_at(&f.fake, index) => card,
@@ -620,8 +620,7 @@ async fn sandbox_escape_allow_keeps_shell_scanner_and_launches_once() {
         response.data["asks"].clone(),
     )
     .unwrap();
-    arguments["permissions_granted"] =
-        json!(super::super::bash::permission_grants_for_retry(&asks));
+    arguments["permissions_granted"] = json!(bash::permission_grants_for_retry(&asks));
     let (completed, _touched) = submit_head_bash(&f, &identity, "scanner-approved", arguments);
     let done = escape_reply(completed).await;
     let response = done.response_for_test();
@@ -770,7 +769,8 @@ async fn sandbox_escape_allow_does_not_change_an_untrusted_bind_result() {
         .update_config(|config| config.sandbox.profile.head = SandboxMode::Strict);
     publish_escape_setting(&f, SandboxEscape::Allow);
     let identity = head(&f);
-    let _identity = super::super::secret_consent::SecretIdentityGuard::install(identity.clone());
+    let _identity =
+        aft_subc::testing::secret_consent::SecretIdentityGuard::install(identity.clone());
     let request = bash_request(
         &identity,
         "untrusted-bind",
@@ -913,8 +913,7 @@ async fn sandbox_escape_card_approved_after_a_restart_runs_with_the_retry_grant(
     if first.data["code"] == crate::protocol::ERROR_PERMISSION_REQUIRED {
         let asks: Vec<crate::bash_permissions::PermissionAsk> =
             serde_json::from_value(first.data["asks"].clone()).unwrap();
-        arguments["permissions_granted"] =
-            json!(super::super::bash::permission_grants_for_retry(&asks));
+        arguments["permissions_granted"] = json!(bash::permission_grants_for_retry(&asks));
         first = actual_bash(
             bash_request(&identity, "restart-escape-scanned", arguments.clone()),
             &identity,
@@ -954,7 +953,7 @@ async fn sandbox_escape_card_approved_after_a_restart_runs_with_the_retry_grant(
             &arguments,
             &before_restart,
             None,
-            consent::CardCheck::Tap,
+            CardCheck::Tap,
         )
         .unwrap() else {
             panic!("the saved card was not opened");
@@ -1369,8 +1368,8 @@ fn sandbox_escape_development_vectors_roundtrip_through_answer_types() {
 fn card_check_sandbox_escape_serializes_presence_in_the_outer_object_only() {
     let (response, _) = request_plan("test", "printf sample", Path::new("/example/project"));
     let permission = escape::requested_permission(&response).unwrap();
-    let tap = escape::request_params("example", &permission, consent::CardCheck::Tap);
-    let checked = escape::request_params("example", &permission, consent::CardCheck::TapAndCheck);
+    let tap = escape::request_params("example", &permission, CardCheck::Tap);
+    let checked = escape::request_params("example", &permission, CardCheck::TapAndCheck);
     // AFT-authored comparison for consent-requester-v2's card-presence/v1 extension:
     // require_presence belongs beside kind, not inside sandbox_escape.
     let fields = r#"{"background":false,"call_key":"example","command":"printf sample","cwd":"/example/project","escapes_level":"strict","expires_in_ms":600000,"reason":"Read this file with the person's login.","shell":"/bin/sh"}"#;

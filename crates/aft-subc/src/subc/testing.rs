@@ -51,7 +51,7 @@ pub mod consent {
 
     pub mod presence {
         pub use super::super::super::consent::presence::{
-            required, CapabilityFuture, ANSWER_REFUSAL,
+            required, CapabilityFuture, ANSWER_REFUSAL, FILING_REFUSAL,
         };
     }
 
@@ -61,8 +61,9 @@ pub mod consent {
 
     pub mod sandbox_escape {
         pub use super::super::super::consent::sandbox_escape::{
-            complete, decode_elicitation_id, decode_record, preflight_response, refused_answer,
-            request_params, AnswerRecord, CardFields, CardRequest,
+            complete, decode_elicitation_id, decode_record, dispatch_with_setting,
+            preflight_response, prepare, refused_answer, request_params, requested_permission,
+            AnswerRecord, CardFields, CardRequest,
         };
     }
 }
@@ -82,7 +83,8 @@ pub mod access_grants {
     pub use super::super::access_grants::{
         alfonso, alfonso_worker, answer_source, ask_route, catalog, head_default_allows,
         head_scope, launch_key, operation, policy_for_scope, policy_scope_key, policy_snapshot,
-        register, restore_launch, restore_launch_before, scope_grants_denial, scope_key, validate,
+        register, restore_launch, restore_launch_before, rust_analyzer_session,
+        scope_grants_denial, scope_key, validate,
     };
 
     pub mod unlocked_hook {
@@ -163,7 +165,7 @@ pub mod stop_session {
 
 pub mod tool_provider {
     pub use super::super::tool_provider::{
-        check_program_scope, ledger_scope, LedgerEdge, RouteRole,
+        check_program_scope, ledger_scope, CallerRole, LedgerEdge, RouteRole,
     };
 }
 
@@ -179,7 +181,7 @@ pub mod bash {
     pub use super::super::bash::program_approval::{DenialHandoffGate, TEST_DENIAL_HANDOFF};
     pub use super::super::bash::{
         answer_held_bash_calls_from_module_loop, handle_bash_deferred_completion,
-        submit_deferred_bash, BashWaitCancel,
+        permission_grants_for_retry, submit_deferred_bash, BashDeferredCompletion, BashWaitCancel,
     };
 }
 
@@ -191,6 +193,11 @@ pub mod standalone {
 }
 
 pub use super::tool_dispatch::PLAIN_RUN_IO_BUDGET_FOR_TEST;
+
+#[cfg(unix)]
+pub fn register_lower_hooks() {
+    super::lower_hooks::register();
+}
 
 #[cfg(unix)]
 pub use super::rich_ui::display::RoutedTestSink;

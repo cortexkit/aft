@@ -110,6 +110,10 @@ select_path() {
     crates/aft-inspect/src/*.rs|crates/aft-shell/src/*.rs)
       module=${path#*/src/}; module=${module%%/*}; module=${module%.rs}
       add_job lib '' "$module::" ;;
+    crates/aft-subc/tests/consent/*)
+      add_job test consent '' ;;
+    crates/aft-subc/tests/health_status/*)
+      add_job test health_status '' ;;
     crates/aft/tests/*.rs)
       rest=${path#crates/aft/tests/}; target=${rest%%/*}; test_file=${rest##*/}
       if [[ "$target" == helpers || "$target" == fixtures ]]; then
@@ -151,6 +155,10 @@ else
 fi
 
 if ((full)); then add_job lib '' ''; add_job test integration ''; fi
+if ((full)) && [[ -z "$filter" ]]; then
+  add_job test consent ''
+  add_job test health_status ''
+fi
 if [[ -n "$filter" ]]; then
   job_kinds=(); job_targets=(); job_filters=()
   add_job lib '' "$filter"
@@ -188,7 +196,9 @@ if ((${#job_kinds[@]} == 0)); then
 fi
 print_job() {
   local kind=$1 target=$2 test_filter=$3
-  local -a args=(test --locked -j 4 -p agent-file-tools)
+  local package=agent-file-tools
+  if [[ "$kind" == test && ( "$target" == consent || "$target" == health_status ) ]]; then package=aft-subc; fi
+  local -a args=(test --locked -j 4 -p "$package")
   [[ "$kind" != lib ]] || args+=("${lib_packages[@]}")
   args+=("--$kind")
   [[ -z "$target" ]] || args+=("$target")
@@ -253,7 +263,9 @@ export GIT_CONFIG_GLOBAL
 started=$SECONDS
 run_job() {
   local kind=$1 target=$2 test_filter=$3 label=$4 remaining output code
-  local -a args=(test --locked -j 4 -p agent-file-tools)
+  local package=agent-file-tools
+  if [[ "$kind" == test && ( "$target" == consent || "$target" == health_status ) ]]; then package=aft-subc; fi
+  local -a args=(test --locked -j 4 -p "$package")
   [[ "$kind" != lib ]] || args+=("${lib_packages[@]}")
   args+=("--$kind")
   [[ -z "$target" ]] || args+=("$target")

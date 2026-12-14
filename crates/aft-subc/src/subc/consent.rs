@@ -310,12 +310,14 @@ impl TestTransportGuard {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn blocking_lock() -> Self {
         Self {
             _lock: CONSENT_TEST_LOCK.blocking_lock(),
         }
     }
 
+    #[cfg(test)]
     pub(super) fn install(&self, transport: Arc<dyn ConsentTransport>) {
         install_test_transport(Some(transport));
     }

@@ -478,7 +478,7 @@ pub fn alfonso_worker(identity: &RouteIdentity) -> bool {
     })
 }
 
-pub(super) fn rust_analyzer_session(
+pub fn rust_analyzer_session(
     identity: &RouteIdentity,
     role: super::tool_provider::CallerRole,
     plugin_worker: bool,

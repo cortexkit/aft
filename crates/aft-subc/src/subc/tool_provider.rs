@@ -4792,7 +4792,7 @@ fn admit_arguments_for(
 /// preset the runner fetched its catalog with. Neither the scope's kind nor
 /// the call's arguments ever decide it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum CallerRole {
+pub enum CallerRole {
     #[default]
     Head,
     Worker,

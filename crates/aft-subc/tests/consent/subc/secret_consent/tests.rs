@@ -1921,7 +1921,7 @@ async fn lost_or_garbled_secret_filing_is_refiled_identically_once_then_withdraw
                 let expected = br#"{"method":"consent.request","params":{"kind":"secret_use","secret_use":{"items":[{"request_id":"01HF7YAT000000000000000001","statement_b64url":"c3RhdGVtZW50"}]}}}"#;
                 for call in &calls[..2] {
                     assert_eq!(
-                        super::super::consent::encode(call.method, &call.params).unwrap(),
+                        aft_subc::testing::consent::encode(call.method, &call.params).unwrap(),
                         expected.as_slice()
                     );
                 }

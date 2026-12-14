@@ -73,7 +73,7 @@ fn context(root: &Path, storage: &Path) -> AppContext {
 
 #[test]
 fn shared_rust_analyzer_policy_uses_scope_not_catalog() {
-    use crate::lsp::manager::RustAnalyzerSession;
+    use aft_engine::lsp::manager::RustAnalyzerSession;
     use tool_provider::CallerRole;
 
     let root = tempfile::tempdir().unwrap();

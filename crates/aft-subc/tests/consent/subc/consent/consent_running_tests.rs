@@ -344,7 +344,7 @@ async fn assert_program_bash_startup_deadline_display(needs_approval: bool) {
     }
 
     let _lock = CONSENT_TEST_LOCK.lock().await;
-    crate::subc::lower_hooks::register();
+    aft_subc::testing::register_lower_hooks();
     let f = fixture(FakeCingulate::up());
     f.ctx.update_config(|config| {
         config.sandbox.profile.head = crate::config::SandboxMode::Off;

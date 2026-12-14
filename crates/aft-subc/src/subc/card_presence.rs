@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::{future::Future, pin::Pin};
 
 pub(super) const CAPABILITY: &str = "card-presence/v1";
-pub(in crate::subc) const FILING_REFUSAL: &str =
+pub const FILING_REFUSAL: &str =
     "This action requires an identity check, but the approval service could not request one.";
 pub const ANSWER_REFUSAL: &str = "The approval did not include the required identity check. Retry the request to ask for approval with a check.";
 pub(super) const ANSWER_CODE: &str = "access_declined";
