@@ -787,11 +787,11 @@ async fn sandbox_escape_setting_is_live_and_project_harness_cannot_skip_card() {
     });
 
     let (completed, _touched) =
-        submit_head_bash(&f, &identity, "project-harness-ask", arguments.clone());
+        submit_scoped_bash(&f, &identity, "project-harness-ask", arguments.clone());
     decline_escape(&f, 0, completed).await;
 
     publish_escape_setting(&f, SandboxEscape::Allow);
-    let (completed, _touched) = submit_head_bash(&f, &identity, "live-allow", arguments.clone());
+    let (completed, _touched) = submit_scoped_bash(&f, &identity, "live-allow", arguments.clone());
     let done = escape_reply(completed).await;
     let response = done.response_for_test();
     assert!(response.success, "{response:?}");
@@ -810,7 +810,7 @@ async fn sandbox_escape_setting_is_live_and_project_harness_cannot_skip_card() {
     );
 
     publish_escape_setting(&f, SandboxEscape::Ask);
-    let (completed, _touched) = submit_head_bash(&f, &identity, "live-ask", arguments);
+    let (completed, _touched) = submit_scoped_bash(&f, &identity, "live-ask", arguments);
     decline_escape(&f, 1, completed).await;
 }
 
@@ -829,7 +829,8 @@ async fn sandbox_escape_allow_keeps_shell_scanner_and_launches_once() {
         "escape_sandbox": "Write the fixture marker.",
         "permissions_requested": true,
     });
-    let (completed, _touched) = submit_head_bash(&f, &identity, "scanner-first", arguments.clone());
+    let (completed, _touched) =
+        submit_scoped_bash(&f, &identity, "scanner-first", arguments.clone());
     let done = escape_reply(completed).await;
     let response = done.response_for_test();
     assert_eq!(
@@ -846,7 +847,7 @@ async fn sandbox_escape_allow_keeps_shell_scanner_and_launches_once() {
     .unwrap();
     arguments["permissions_granted"] =
         json!(super::super::bash::permission_grants_for_retry(&asks));
-    let (completed, _touched) = submit_head_bash(&f, &identity, "scanner-approved", arguments);
+    let (completed, _touched) = submit_scoped_bash(&f, &identity, "scanner-approved", arguments);
     let done = escape_reply(completed).await;
     let response = done.response_for_test();
     assert!(response.success, "{response:?}");
@@ -885,7 +886,7 @@ async fn sandbox_escape_allow_does_not_authorize_an_ordinary_shell() {
             launcher,
         );
     install_sandbox_spawn_test_seam(identity.project_root.clone());
-    let (completed, _touched) = submit_head_bash(
+    let (completed, _touched) = submit_scoped_bash(
         &f,
         &identity,
         "ordinary-allow",
@@ -919,7 +920,7 @@ async fn sandbox_escape_allow_does_not_authorize_an_ordinary_shell() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn sandbox_escape_allow_never_automatically_approves_a_strict_principal() {
+async fn sandbox_escape_allow_denies_a_strict_principal_without_a_card() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
     f.ctx
@@ -934,7 +935,7 @@ async fn sandbox_escape_allow_never_automatically_approves_a_strict_principal() 
     assert!(crate::sandbox_spawn::principal_requires_strict(
         &identity.spawn_principal
     ));
-    let (completed, _touched) = submit_head_bash(
+    let (completed, _touched) = submit_scoped_bash(
         &f,
         &identity,
         "strict-allow",
@@ -943,7 +944,11 @@ async fn sandbox_escape_allow_never_automatically_approves_a_strict_principal() 
             "permissions_granted":["printf strict"],
         }),
     );
-    decline_escape(&f, 0, completed).await;
+    assert_eq!(
+        escape_reply(completed).await.response_for_test().data["code"],
+        "sandbox_escalation_denied"
+    );
+    assert!(f.fake.calls("consent.request").is_empty());
 }
 
 #[cfg(unix)]
@@ -961,7 +966,7 @@ async fn sandbox_escape_allow_cannot_approve_for_an_ended_head_scope() {
         &access_grants::scope_key(&identity),
     )
     .unwrap();
-    let (completed, _touched) = submit_head_bash(
+    let (completed, _touched) = submit_scoped_bash(
         &f,
         &identity,
         "ended-head",
