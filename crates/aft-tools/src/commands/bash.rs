@@ -432,10 +432,9 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
         .unwrap_or_else(|| default_workdir(ctx));
     crate::bash_background::enter_runon_phase("permission_preflight");
     let host_requested = params.escape_sandbox.is_some();
-    let local_trusted_shell = !remote_requested
-        && remote.is_none()
-        && !crate::sandbox_spawn::principal_requires_strict(&principal);
-    if host_requested && !crate::sandbox_spawn::principal_is_first_party(&principal) {
+    let requires_strict = crate::sandbox_spawn::principal_requires_strict(&principal);
+    let local_trusted_shell = !remote_requested && remote.is_none() && !requires_strict;
+    if host_requested && requires_strict {
         return Response::error(
             &req.id,
             "sandbox_escalation_denied",

@@ -515,8 +515,8 @@ pub(super) fn prepare(
 ) -> rusqlite::Result<Prep> {
     let stamp =
         consent_stamp(identity).expect("sandbox escape preflight requires an approval scope");
-    // Keep the request under the caller's ask key so a codemode retry keeps
-    // its approved scanner grants even though its session owns the card.
+    // Key the ask to the caller so a codemode retry keeps approvals for paths
+    // flagged by the shell scanner, even though its session owns the card.
     let key = AskKey {
         scope: access_grants::scope_key(identity),
         args_hash: args_hash(identity, tool, arguments),
