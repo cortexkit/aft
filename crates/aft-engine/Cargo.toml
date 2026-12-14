@@ -193,7 +193,7 @@ subc-protocol = "=0.40.0"
 subc-control = "=0.49.0"
 subc-transport = "=0.20.0"
 subc-client-rs = ">=0.49.1, <0.50"
-subc-config = "=0.2.0"
+subc-config = "=0.2.3"
 # The one reader of the daemon's launch nonce (pipe first, environment copy
 # second). subc-client-rs reads through the same cached accessor, so this pin
 # must match the version subc-client-rs depends on.

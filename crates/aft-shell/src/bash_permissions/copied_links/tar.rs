@@ -17,6 +17,7 @@ struct Tar<'a> {
     create: bool,
     writes: bool,
     extract: bool,
+    recursive: bool,
     known_layout: bool,
 }
 
@@ -28,6 +29,7 @@ impl<'a> Tar<'a> {
             create: false,
             writes: false,
             extract: false,
+            recursive: true,
             known_layout: true,
         };
         let mut only_members = false;
@@ -55,6 +57,10 @@ impl<'a> Tar<'a> {
                     "create" => tar.create = true,
                     "append" | "catenate" | "concatenate" | "update" => tar.writes = true,
                     "extract" | "get" => tar.extract = true,
+                    "no-recursion" => {
+                        tar.recursive = false;
+                        tar.known_layout = false;
+                    }
                     "verbose" | "gzip" | "bzip2" | "xz" | "zstd" => {}
                     _ => tar.known_layout = false,
                 }
@@ -96,7 +102,7 @@ pub(super) fn inspect(
     cwd: Option<&Path>,
     unquote: &impl Fn(&str) -> String,
     paths: &Paths<'_>,
-    inspect: &mut impl FnMut(&str, Option<&Path>, &dyn Fn(&Path) -> Placement),
+    inspect: &mut impl FnMut(&str, Option<&Path>, &dyn Fn(&Path) -> Placement, bool),
 ) {
     let tar = Tar::parse(args, unquote);
     if !tar.create && !tar.writes {
@@ -111,29 +117,34 @@ pub(super) fn inspect(
     for operand in tar.operands {
         match operand {
             Operand::Directory(word) => folder = change_folder(word, folder.as_deref(), paths),
-            Operand::Member(word) => inspect(word, folder.as_deref(), &|_| {
-                if !tar.known_layout {
-                    return Placement::Unknown;
-                }
-                let Some(extraction) = extraction.as_deref() else {
-                    return Placement::Archive;
-                };
-                // -C changes where tar finds the source, not its member name.
-                // Tar removes leading slashes by default when writing names.
-                let word = unquote(word);
-                if word.starts_with(['~', '@']) || word.contains(['$', '`']) {
-                    return Placement::Unknown;
-                }
-                let mut root = extraction.to_owned();
-                for component in Path::new(&word).components() {
-                    match component {
-                        Component::Normal(name) => root.push(name),
-                        Component::RootDir | Component::CurDir => {}
-                        _ => return Placement::Unknown,
+            Operand::Member(word) => inspect(
+                word,
+                folder.as_deref(),
+                &|_| {
+                    if !tar.known_layout {
+                        return Placement::Unknown;
                     }
-                }
-                Placement::Filesystem(vec![root])
-            }),
+                    let Some(extraction) = extraction.as_deref() else {
+                        return Placement::Archive;
+                    };
+                    // -C changes where tar finds the source, not its member name.
+                    // Tar removes leading slashes by default when writing names.
+                    let word = unquote(word);
+                    if word.starts_with(['~', '@']) || word.contains(['$', '`']) {
+                        return Placement::Unknown;
+                    }
+                    let mut root = extraction.to_owned();
+                    for component in Path::new(&word).components() {
+                        match component {
+                            Component::Normal(name) => root.push(name),
+                            Component::RootDir | Component::CurDir => {}
+                            _ => return Placement::Unknown,
+                        }
+                    }
+                    Placement::Filesystem(vec![root])
+                },
+                tar.recursive,
+            ),
         }
     }
 }

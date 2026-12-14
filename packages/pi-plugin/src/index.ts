@@ -190,11 +190,11 @@ const PLUGIN_VERSION: string = (() => {
   }
 })();
 
-const ANNOUNCEMENT_VERSION = "0.73.3";
+const ANNOUNCEMENT_VERSION = "0.74.0";
 const ANNOUNCEMENT_FEATURES: string[] = [
-  "aft_inspect no longer reports stale Pyright errors after an edit.",
-  "Hashline patches can edit existing GitHub comments.",
-  "SystemVerilog edits get syntax checks, and slang-server is supported.",
+  "New settings control file access outside the project and leaving the sandbox.",
+  "aft_inspect checks your approved project folders and reads Pyright correctly after edits.",
+  "Pi code-mode scripts get exact bash output and fuller grep results.",
 ];
 
 /**
