@@ -276,24 +276,23 @@ impl super::AppContext {
         &self,
         req_id: &str,
         asks: &[crate::bash_permissions::PermissionAsk],
-        omitted: &[(AccessOperation, PathBuf)],
+        omitted: &[access_policy::AccessGrant],
     ) -> Result<(), Response> {
         let policy = self.access_policy(req_id)?;
         let named = asks
             .iter()
             .flat_map(|ask| &ask.targets)
-            .map(|target| (target.operation, target.kind, target.path.as_path()));
-        let omitted = omitted
-            .iter()
-            .map(|(op, path)| (*op, GrantKind::File, path.as_path()));
-        for (operation, kind, path) in named.chain(omitted) {
+            .map(|target| (target, false));
+        for (target, captured) in named.chain(omitted.iter().map(|target| (target, true))) {
+            let path = target.path.as_path();
+            let (operation, kind) = (target.operation, target.kind);
             let identity = shell_policy_path(path);
             match policy.decide_capability(operation, kind, &identity) {
                 // The ordinary outside-ask filter handles configured outside
                 // refusal, without taking away project or temp exemptions.
                 AccessDecision::Allow
                 | AccessDecision::Ask
-                | AccessDecision::Deny(AccessDenial::OutsideRoots) => continue,
+                | AccessDecision::Deny(AccessDenial::OutsideRoots) => {}
                 AccessDecision::Deny(AccessDenial::Floor) => {
                     return Err(Response::error(
                         req_id,
@@ -307,6 +306,24 @@ impl super::AppContext {
                         refusal_reason(&reason),
                         format!("path '{}' is denied by the access policy", path.display()),
                     ));
+                }
+            }
+            // Only workers whose sandbox protects project controls have
+            // this extra restriction. Keep ordinary working-directory
+            // checks out of the recursive write check.
+            if captured && operation == AccessOperation::Write && kind == GrantKind::Subtree {
+                match policy.decide_file_write(path, &identity, true) {
+                    AccessDecision::Deny(AccessDenial::ProjectControl) => {
+                        return Err(project_control_refusal(self, req_id, path));
+                    }
+                    AccessDecision::Deny(reason @ AccessDenial::ProjectControlUnverified(..)) => {
+                        return Err(Response::error(
+                            req_id,
+                            refusal_reason(&reason),
+                            format!("path '{}' is denied by the access policy", path.display()),
+                        ));
+                    }
+                    _ => {}
                 }
             }
         }

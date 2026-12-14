@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::context::AppContext;
-#[cfg(any(unix, test))]
+#[cfg(all(unix, test))]
 use crate::protocol::ERROR_PERMISSION_REQUIRED;
 use crate::protocol::{RawRequest, Response};
 

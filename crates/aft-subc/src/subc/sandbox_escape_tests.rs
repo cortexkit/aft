@@ -1036,6 +1036,74 @@ async fn head_bash_reply(
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_broca_checks_recursive_operands_before_the_card() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    let identity = broca_head(&f);
+    let root = &identity.project_root;
+    let private = root.join("private");
+    let public = root.join("public");
+    let ordinary = root.join("ordinary");
+    for folder in [&private, &public, &ordinary] {
+        std::fs::create_dir(folder).unwrap();
+    }
+    let denied = private.join("denied.txt");
+    let visible = private.join("x");
+    std::fs::File::create(&denied).unwrap();
+    std::fs::File::create(&visible).unwrap();
+    std::fs::File::create(ordinary.join("x")).unwrap();
+    f.ctx.update_config(|cfg| {
+        cfg.sandbox.profile.head = SandboxMode::Credentials;
+        cfg.sandbox.read_deny = vec![denied];
+    });
+    assert!(!f.ctx.config().bash_permissions);
+
+    let arguments = |command: String| json!({"command": command, "escape_sandbox": "Check the sandbox escape policy."});
+    let refused = head_bash_reply(
+        &f,
+        &identity,
+        "recursive-denied",
+        arguments(format!(
+            "cp -r '{}' '{}'",
+            private.display(),
+            public.display()
+        )),
+    )
+    .await;
+    assert_eq!(
+        refused.response_for_test().data["code"],
+        "path_access_denied"
+    );
+    assert!(f.fake.calls("consent.request").is_empty());
+
+    for (index, (id, command)) in [
+        (
+            "recursive-public",
+            format!("cp -r '{}' '{}'", ordinary.display(), public.display()),
+        ),
+        (
+            "single-file",
+            format!("cp '{}' '{}'", visible.display(), public.display()),
+        ),
+        ("cwd-only", format!("cd '{}' && pwd", private.display())),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let arguments = arguments(command);
+        let completed = {
+            let _route = crate::access_policy::ask_route_guard(Some(
+                access_grants::ask_route_for_call(&identity, "bash", &arguments),
+            ));
+            submit_scoped_bash(&f, &identity, id, arguments).0
+        };
+        decline_escape(&f, index, completed).await;
+    }
+    assert!(public.read_dir().unwrap().next().is_none());
+}
+
 /// Every head's sandbox escape keeps the shell scanner, whether or not its
 /// route can answer shell questions. So the outside-project policy refuses, or
 /// asks about, a named write outside the project before any escape card is

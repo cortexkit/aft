@@ -131,6 +131,48 @@ pub(super) fn reads_command<'tree>(
     Some(reads)
 }
 
+/// Explicit roots of the recursive readers, not the ordinary working directory.
+pub(super) fn recursive_read_paths<'s>(
+    command: Node<'_>,
+    source: &'s str,
+    extra: &[Node<'_>],
+    program: &str,
+) -> Option<Vec<&'s str>> {
+    if !matches!(program, "du" | "grep" | "egrep" | "fgrep" | "ls") {
+        return None;
+    }
+    let options = reader_options::for_program(program)?;
+    let mut words = super::redirect_args::arguments(command, source)?;
+    words.extend_from_slice(extra);
+    let parsed = parse(source, &words, &options)?;
+    let is_grep = matches!(program, "grep" | "egrep" | "fgrep");
+    let recursive = program == "du"
+        || parsed.recursive
+        || (is_grep
+            && (parsed.lower_r
+                || parsed.values.iter().any(|(option, value)| {
+                    matches!(*option, "d" | "directories")
+                        && decode_literal_word(value).as_deref() == Some("recurse")
+                })));
+    if !recursive {
+        return None;
+    }
+    let has_pattern_option = parsed
+        .values
+        .iter()
+        .any(|(option, _)| matches!(*option, "e" | "regexp" | "f" | "file"));
+    if is_grep && !has_pattern_option && parsed.operands.is_empty() {
+        return None;
+    }
+    Some(
+        parsed
+            .operands
+            .into_iter()
+            .skip(usize::from(is_grep && !has_pattern_option))
+            .collect(),
+    )
+}
+
 /// `sed` without a script that can write (`w`, `W`) or run a command (`e`).
 /// Any script holding one of those letters anywhere counts, which also
 /// refuses some harmless text. A script whose text is not fixed (`"$s"`)
@@ -158,6 +200,8 @@ fn sed_reads_only(parsed: &Parsed<'_>) -> bool {
 struct Parsed<'s> {
     values: Vec<(&'s str, &'s str)>,
     operands: Vec<&'s str>,
+    recursive: bool,
+    lower_r: bool,
 }
 
 /// Read the words the way GNU tools do, with options anywhere before `--`;
@@ -200,6 +244,7 @@ fn parse<'s>(source: &'s str, words: &[Node<'_>], options: &Options) -> Option<P
             if options.long_optional.contains(&name)
                 || (value.is_none() && options.long_flags.contains(&name))
             {
+                parsed.recursive |= matches!(name, "recursive" | "dereference-recursive");
                 continue;
             }
             if !options.long_valued.contains(&name) {
@@ -228,6 +273,8 @@ fn parse<'s>(source: &'s str, words: &[Node<'_>], options: &Options) -> Option<P
                 return None;
             }
             if options.flags.contains(letter) {
+                parsed.recursive |= letter == 'R';
+                parsed.lower_r |= letter == 'r';
                 continue;
             }
             let takes_next = options.valued.contains(letter);
