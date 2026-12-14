@@ -288,6 +288,44 @@ describe("read structured results", () => {
     expect(result.structuredContent).toBe("issue body");
   });
 
+  test("tagged read is opt-in and does not pair an unchecked raw read with a tag", async () => {
+    const { tools, calls } = hoisted(
+      () => ({
+        success: true,
+        text: "[target.txt#ABCD]\n1:before\n",
+        raw_text: "later\n",
+        hashline_tag: "ABCD",
+      }),
+      { read: true },
+    );
+    const tool = tools.get("read")!;
+    expect(tool.parameters).toMatchObject({
+      properties: { with_hashline_tag: { type: "boolean" } },
+    });
+    const plain = await run(tool, { path: "target.txt", with_hashline_tag: false });
+    expect(plain.structuredContent).toBe("later\n");
+    expect(calls[0].params.arguments).toMatchObject({ raw_text: true });
+    await expect(run(tool, { path: "target.txt", with_hashline_tag: true })).rejects.toThrow(
+      "Hashline tag unavailable",
+    );
+    expect(calls[1].params.arguments).toMatchObject({ raw_text: "hashline" });
+    expect(calls[1].params.arguments).not.toHaveProperty("with_hashline_tag");
+  });
+
+  test("tagless results fail an explicit request instead of falling back to text", async () => {
+    const { tools } = hoisted(
+      () => ({
+        success: true,
+        text: "Read image",
+        attachments: [{ kind: "image", mime: "image/png", data: "iVBORw0K" }],
+      }),
+      { read: true },
+    );
+    await expect(
+      run(tools.get("read")!, { path: "image.png", with_hashline_tag: true }),
+    ).rejects.toThrow("Hashline tag unavailable");
+  });
+
   test("an image resolves to Pi's image object with the model's note", async () => {
     const { tools } = hoisted(
       () => ({

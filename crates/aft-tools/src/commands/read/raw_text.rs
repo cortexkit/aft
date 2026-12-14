@@ -11,6 +11,8 @@ use super::{
     read_window, scan_budget_note, Path, RawRequest, Response, MAX_BYTES, MAX_FILE_READ_BYTES,
 };
 
+pub(crate) const HASHLINE_MODE: &str = "hashline";
+
 const CHUNK_BYTES: usize = 16 * 1024;
 /// Existing read wording, used when the first selected line alone is larger
 /// than the byte budget and is therefore cut.
@@ -35,17 +37,36 @@ pub(super) fn attach(req: &RawRequest, path: &Path, response: &mut Response) {
 /// task's output file.
 pub(super) fn attach_bytes(req: &RawRequest, bytes: &[u8], response: &mut Response) {
     attach_with(req, response, |start, last_requested| {
-        let mut chunks = bytes.chunks(CHUNK_BYTES);
-        select_lines(
-            |mut buffer| {
-                buffer.clear();
-                buffer.extend_from_slice(chunks.next().unwrap_or_default());
-                Ok(buffer)
-            },
-            start,
-            last_requested,
-        )
+        select_bytes(bytes, start, last_requested)
     });
+}
+
+pub(super) fn wants_hashline_text(req: &RawRequest) -> bool {
+    req.params.get("raw_text").and_then(Value::as_str) == Some(HASHLINE_MODE)
+}
+
+/// Render from the bytes used to mint the tag, preserving original line endings.
+pub(super) fn from_hashline_capture(
+    req: &RawRequest,
+    bytes: &[u8],
+    total: usize,
+) -> Option<String> {
+    selected_text(req, Some(total), |start, last_requested| {
+        select_bytes(bytes, start, last_requested)
+    })
+}
+
+fn select_bytes(bytes: &[u8], start: usize, last_requested: usize) -> std::io::Result<Selection> {
+    let mut chunks = bytes.chunks(CHUNK_BYTES);
+    select_lines(
+        |mut buffer| {
+            buffer.clear();
+            buffer.extend_from_slice(chunks.next().unwrap_or_default());
+            Ok(buffer)
+        },
+        start,
+        last_requested,
+    )
 }
 
 fn attach_with(
@@ -76,9 +97,19 @@ fn attach_with(
         .get("total_lines")
         .and_then(Value::as_u64)
         .map(|total| total as usize);
-    let Ok(window) = read_window(req) else {
-        return;
-    };
+    if let Some(text) = selected_text(req, known_total, select) {
+        if let Some(object) = response.data.as_object_mut() {
+            object.insert("raw_text".to_string(), Value::String(text));
+        }
+    }
+}
+
+fn selected_text(
+    req: &RawRequest,
+    known_total: Option<usize>,
+    select: impl FnOnce(usize, usize) -> std::io::Result<Selection>,
+) -> Option<String> {
+    let window = read_window(req).ok()?;
     let has_explicit_range = ["start_line", "end_line", "limit"]
         .into_iter()
         .any(|field| req.params.get(field).is_some());
@@ -88,19 +119,14 @@ fn attach_with(
             .saturating_add(window.limit as usize)
             .saturating_sub(1)
     });
-    let Ok(selection) = select(start, last_requested) else {
-        return;
-    };
-    let text = render(
+    let selection = select(start, last_requested).ok()?;
+    Some(render(
         &selection,
         start,
         last_requested,
         known_total,
         has_explicit_range,
-    );
-    if let Some(object) = response.data.as_object_mut() {
-        object.insert("raw_text".to_string(), Value::String(text));
-    }
+    ))
 }
 
 /// The selected lines and where the selection ended.

@@ -1856,9 +1856,15 @@ fn translate_read(args: Value, project_root: &Path) -> Result<Translated, Transl
             Value::Bool(vision_capability),
         );
     }
-    // Host plugins ask for the selected lines as plain text (no line numbers
-    // or clipping) when a script, not the model, consumes the result.
-    if map_in.get("raw_text").and_then(model_boolean) == Some(true) {
+    // Code-mode callers may need the plain lines from the same capture as the
+    // Hashline tag, rather than ordinary raw text from a separate open.
+    let raw_text = map_in.get("raw_text");
+    if raw_text.and_then(Value::as_str) == Some(crate::commands::read::HASHLINE_RAW_TEXT_MODE) {
+        out.insert(
+            "raw_text".to_string(),
+            Value::from(crate::commands::read::HASHLINE_RAW_TEXT_MODE),
+        );
+    } else if raw_text.and_then(model_boolean) == Some(true) {
         out.insert("raw_text".to_string(), Value::Bool(true));
     }
 

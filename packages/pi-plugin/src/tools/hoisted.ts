@@ -383,6 +383,7 @@ const ReadParams = Type.Object({
     Number.MAX_SAFE_INTEGER,
     "1-based line or directory entry to start reading from (use with limit). Ignored if startLine is provided",
   ),
+  with_hashline_tag: Type.Optional(Type.Boolean()),
 });
 
 const WriteParams = Type.Object({
@@ -730,18 +731,36 @@ export function registerHoistedTools(
           if (ref !== undefined) rawArgs.ref = ref;
           const visionCapability = visionCapabilityForPiModel(extCtx);
           if (visionCapability !== undefined) rawArgs.vision_capability = visionCapability;
-          // The selected lines as plain text, for the structured result.
-          rawArgs.raw_text = true;
-          const { raw_text: rawText, ...response } = await callToolCall(
-            bridge,
-            "read",
-            rawArgs,
-            extCtx,
-          );
+          const wantsTag = params.with_hashline_tag === true;
+          // The tagged result needs text from the same capture that minted the
+          // tag; ordinary raw_text can come from a separate open.
+          rawArgs.raw_text = wantsTag ? "hashline" : true;
+          const {
+            raw_text: rawText,
+            hashline_raw_text: hashlineRawText,
+            ...response
+          } = await callToolCall(bridge, "read", rawArgs, extCtx);
           if (response.success === false) {
             throw new Error(response.text || response.message || "read failed");
           }
           const agentText = response.text;
+          if (wantsTag) {
+            const tag = response.hashline_tag;
+            if (
+              typeof tag !== "string" ||
+              tag.length === 0 ||
+              typeof hashlineRawText !== "string"
+            ) {
+              const reason = response.hashline_tag_unavailable_reason;
+              throw new Error(
+                `read: Hashline tag unavailable${typeof reason === "string" ? `: ${reason}` : " for this read"}`,
+              );
+            }
+            return withStructuredContent(textResult(agentText, response), {
+              text: hashlineRawText,
+              hashline_tag: tag,
+            });
+          }
           const attachments = readAttachments(response);
           if (attachments.length > 0) {
             const first = attachments[0];
