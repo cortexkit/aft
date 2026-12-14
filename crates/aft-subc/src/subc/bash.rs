@@ -2601,9 +2601,14 @@ fn submit_admitted_bash(
                         {
                             translated.args.insert("permissions_requested".to_string(), Value::Bool(true));
                         }
-                        let head = !program_call && !worker_escape && matches!(bind_trust, BindTrust::FirstParty);
+                        let head = !program_call
+                            && !worker_escape
+                            && !no_shell_permission_responder
+                            && matches!(bind_trust, BindTrust::FirstParty);
                         let grants = program_approval::rerun_grants(grants, &translated.args, head);
                         translated.args.insert("permissions_granted".to_string(), Value::Array(grants.into_iter().map(Value::String).collect()));
+                    } else if no_shell_permission_responder {
+                        translated.args.remove("permissions_granted");
                     }
                     // `worker_session` comes from the plugin-set field of the subc
                     // call body, never from the agent's arguments: an agent must not be able to claim it is a

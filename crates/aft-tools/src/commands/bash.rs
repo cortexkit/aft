@@ -540,7 +540,9 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
                         || !ask.targets.is_empty()
                 });
             }
-            if !permissions_granted_cover(&asks, &params.permissions_granted) {
+            if (no_responder && !asks.is_empty())
+                || !permissions_granted_cover(&asks, &params.permissions_granted)
+            {
                 return crate::bash_permissions::permission_required(
                     &req.id,
                     &params.command,

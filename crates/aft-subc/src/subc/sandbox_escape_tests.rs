@@ -244,6 +244,24 @@ async fn sandbox_escape_catalog_uses_the_stamped_sessions_own_level() {
 }
 
 #[cfg(unix)]
+fn head_with_plugin(f: &Fixture) -> RouteIdentity {
+    let mut identity = head(f);
+    let data = Arc::get_mut(&mut identity.0).unwrap();
+    data.harness = "opencode".into();
+    let AuthenticatedPrincipal::RouteBind {
+        harness,
+        principal_id,
+        ..
+    } = &mut data.spawn_principal
+    else {
+        unreachable!("head fixture has an authenticated route bind");
+    };
+    *harness = "opencode".into();
+    *principal_id = Some("reserved:opencode".into());
+    identity
+}
+
+#[cfg(unix)]
 fn request_plan(request_id: &str, command: &str, cwd: &Path) -> (Response, Value) {
     let arguments = json!({
         "command": command,
@@ -645,7 +663,7 @@ async fn sandbox_escape_head_scanner_asks_before_the_card_and_keeps_its_approval
     let f = fixture(FakeCingulate::up());
     f.ctx
         .update_config(|config| config.sandbox.profile.head = SandboxMode::Strict);
-    let identity = head(&f);
+    let identity = head_with_plugin(&f);
     assert!(identity.run_owner.is_none());
     let marker = identity.project_root.join("head-escape-marker");
     let command = format!("printf x >> {}", marker.display());
@@ -935,6 +953,15 @@ async fn sandbox_escape_broca_classic_head_files_one_card_and_preserves_refusals
     assert_eq!(unreadable.text_for_test().unwrap(),
         "Permission required to run echo '. This session cannot approve shell permissions. The command was not run.");
 
+    f.ctx.update_config(|cfg| cfg.bash_permissions = true);
+    let configured = escape_reply(invoke("echo requires-approval", true)).await;
+    assert_eq!(
+        configured.response_for_test().data["code"],
+        crate::protocol::ERROR_PERMISSION_REQUIRED,
+    );
+    assert_eq!(configured.text_for_test().unwrap(),
+        "Permission required to run echo requires-approval. This session cannot approve shell permissions. The command was not run.");
+
     assert_eq!(f.fake.calls("consent.request").len(), 1);
     let db = db.lock().unwrap();
     let entry = records::get(&db, card_key).unwrap().unwrap();
@@ -1051,7 +1078,7 @@ async fn sandbox_escape_allow_keeps_shell_scanner_and_launches_once() {
     f.ctx
         .update_config(|config| config.sandbox.profile.head = SandboxMode::Strict);
     publish_escape_setting(&f, SandboxEscape::Allow);
-    let identity = head(&f);
+    let identity = head_with_plugin(&f);
     let marker = identity.project_root.join("scanner-marker");
     let mut arguments = json!({
         "command": format!("printf x >> {}", marker.display()),
