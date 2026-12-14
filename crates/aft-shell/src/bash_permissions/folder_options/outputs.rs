@@ -135,7 +135,19 @@ fn rsync(words: &[&str]) -> Vec<FolderWord> {
     };
     let mut out = Vec::new();
     for reading in &readings {
+        let destination = reading
+            .split()
+            .map(|(destination, _)| destination.as_deref());
+        let local = destination.flatten().filter(|text| {
+            !text
+                .split_once(':')
+                .is_some_and(|(host, _)| !host.contains('/'))
+        });
         for (option, value) in &reading.auxiliary_outputs {
+            let receiver_side = matches!(*option, "backup-dir" | "partial-dir" | "temp-dir");
+            if receiver_side && local.is_none() {
+                continue;
+            }
             let Some(path) = value.as_deref() else {
                 out.push(FolderWord::Unknown);
                 continue;
@@ -145,27 +157,17 @@ fn rsync(words: &[&str]) -> Vec<FolderWord> {
                 out.push(FolderWord::Parent(raw)); // Rsync also creates a .sh beside the batch.
                 continue;
             }
-            if matches!(*option, "backup-dir" | "partial-dir" | "temp-dir") {
-                if let Some((Some(destination), _)) = reading.split() {
-                    if !destination.contains(':') {
-                        let base = FolderWord::Raw(super::super::indirect::quote(destination));
-                        out.push(join(Some(base), FolderWord::Raw(raw.clone())));
-                    }
-                }
+            if let Some(destination) = local.filter(|_| receiver_side) {
+                let base = FolderWord::Raw(super::super::indirect::quote(destination));
+                out.push(join(Some(base), FolderWord::Raw(raw.clone())));
             }
             out.push(FolderWord::Raw(raw));
         }
-        let Some((destination, _)) = reading.split() else {
-            continue;
-        };
-        match destination {
-            None => out.push(FolderWord::Unknown),
-            Some(text)
-                if text
-                    .split_once(':')
-                    .is_some_and(|(host, _)| !host.contains('/')) => {}
-            Some(text) => {
-                let destination = FolderWord::Raw(super::super::indirect::quote(text));
+        match (local, destination) {
+            (None, Some(None)) => out.push(FolderWord::Unknown),
+            (None, _) => {}
+            (Some(destination), _) => {
+                let destination = FolderWord::Raw(super::super::indirect::quote(destination));
                 // Rsync reads a relative link-dest from its destination.
                 for dir in &reading.link_destinations {
                     out.push(match dir {
@@ -209,7 +211,6 @@ fn tar_archive(words: &[&str]) -> Vec<FolderWord> {
         "owner",
         "owner-map",
         "rsh-command",
-        "seek",
         "strip-components",
         "suffix",
         "tape-length",

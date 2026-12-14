@@ -98,6 +98,8 @@ const TAR: Options = Options::new(
         "catenate",
         "concatenate",
         "delete",
+        "seek",
+        "no-seek",
         "extract",
         "list",
         "verbose",
@@ -220,6 +222,9 @@ const RSYNC: Options = Options::new(
         "backup-dir",
         "partial-dir",
         "temp-dir",
+        "compare-dest",
+        "copy-dest",
+        "link-dest",
     ],
 );
 

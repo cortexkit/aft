@@ -653,7 +653,7 @@ fn cpio(words: &[&str]) -> Vec<FolderWord> {
         "rename-batch-file",
     ];
     let values = Spec {
-        values: "DOHEFMRCIJ",
+        values: "DOHEFMRCI",
         long_values: LONG_VALUES,
         bundles: true,
         abbreviate: true,
@@ -704,14 +704,14 @@ fn cpio(words: &[&str]) -> Vec<FolderWord> {
         Spec {
             short: "DOF",
             long: &["directory", "file"],
-            values: "HEMRCIJ",
+            values: "HEMRCI",
             ..values
         }
     } else {
         Spec {
             short: "DO",
             long: &["directory"],
-            values: "HEFMRCIJ",
+            values: "HEFMRCI",
             ..values
         }
     };

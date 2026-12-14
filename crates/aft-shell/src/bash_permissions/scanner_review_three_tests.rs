@@ -494,13 +494,19 @@ fn rsync_receiver_outputs_are_local_only_for_a_local_destination() {
         "host::module/dest/",
         "rsync://host/module/dest/",
     ] {
-        let line = format!("rsync --backup-dir /usr/backup --partial-dir /usr/partial --temp-dir /usr/temp --log-file /usr/log --write-batch /usr/batch f {destination}");
+        let line = format!("rsync --backup-dir /usr/backup --partial-dir /usr/partial --temp-dir /usr/temp -T /usr/short-temp --link-dest /usr/link --copy-dest /usr/copy --compare-dest /usr/compare --log-file /usr/log --write-batch /usr/batch f {destination}");
         let asks = scan(&line);
         let paths: Vec<_> = targets(&asks)
             .filter(|target| target.operation == AccessOperation::Write)
             .map(|target| target.path.clone())
             .collect();
-        for path in ["/usr/backup", "/usr/partial", "/usr/temp"] {
+        for path in [
+            "/usr/backup",
+            "/usr/partial",
+            "/usr/temp",
+            "/usr/short-temp",
+            "/usr/link",
+        ] {
             assert_eq!(
                 paths.iter().any(|target| target == Path::new(path)),
                 destination == "local/",
@@ -515,7 +521,19 @@ fn rsync_receiver_outputs_are_local_only_for_a_local_destination() {
             paths.iter().any(|target| target == Path::new("/usr")),
             "{line}: {asks:?}"
         );
+        assert!(
+            paths
+                .iter()
+                .all(|target| !matches!(target.to_str(), Some("/usr/copy" | "/usr/compare"))),
+            "{line}: {asks:?}"
+        );
     }
+    let asks = scan("rsync -T /usr/temp host:source/ local/");
+    assert!(
+        targets(&asks).any(|target| target.path == Path::new("/usr/temp")
+            && target.operation == AccessOperation::Write),
+        "{asks:?}"
+    );
 }
 
 #[test]
@@ -543,6 +561,16 @@ fn auxiliary_writer_options_keep_named_targets() {
         ),
         ("codesign-requirements", "codesign -d -r /usr/x local"),
         ("cmake-trace", "cmake --trace-redirect=/usr/x -S . -B build"),
+        ("cpio-xz-flag", "cpio -J -o -O /usr/x"),
+        ("darwin-linker-obsolete-flag", "ld64 -m -o /usr/x local.o"),
+        (
+            "codesign-cert-prefix",
+            "codesign -d --extract-certificates=/usr/x local",
+        ),
+        (
+            "gpg-current-log-spelling",
+            "gpg --log-file /usr/x --verify local.sig",
+        ),
         ("gcc-dependencies", "gcc -MMD -MF /usr/x -c local.c"),
         ("clang-compilation-entry", "clang -MJ/usr/x -c local.c"),
         ("link-map", "ld -Map=/usr/x -o local local.o"),
@@ -570,6 +598,10 @@ fn auxiliary_writer_options_keep_named_targets() {
     ];
     assert_rows(&outputs, &scan, writes_usr);
     let reads = [
+        (
+            "codesign-default-cert-prefix",
+            "codesign -d --extract-certificates /usr/x",
+        ),
         (
             "tar-snapshot-extract",
             "tar -x -f local.tar --listed-incremental /usr/x",

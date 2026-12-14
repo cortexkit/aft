@@ -381,7 +381,7 @@ pub(super) struct Reading {
     pub(super) folder: Option<Option<String>>,
     /// The reference directories rsync hardlinks files from.
     pub(super) link_destinations: Vec<Option<String>>,
-    /// Named local files, prefixes and working folders aside from the destination.
+    /// Named files, prefixes and working folders aside from the destination.
     pub(super) auxiliary_outputs: Vec<(&'static str, Option<String>)>,
     /// The operands; `None` for a word with an expansion.
     pub(super) operands: Vec<Option<String>>,
@@ -417,7 +417,7 @@ pub(super) fn readings(program: &str, words: &[Option<String>]) -> Option<Vec<Re
     let spec = spec(program)?;
     let mut readings: Vec<Reading> = Vec::new();
     for (permute, bsd) in [(true, false), (false, false), (false, true)] {
-        let reading = match read(spec, words, permute, bsd) {
+        let reading = match read(spec, words, permute, bsd, program == "rsync") {
             Some(reading) => reading,
             None if bsd => continue,
             None => return None,
@@ -432,7 +432,13 @@ pub(super) fn readings(program: &str, words: &[Option<String>]) -> Option<Vec<Re
 /// One reading of `words`; `None` when the tool refuses them. `permute`
 /// reads options after operands (GNU without `POSIXLY_CORRECT`, rsync).
 /// `bsd` reads the BSD tool's options.
-fn read(spec: &Spec, words: &[Option<String>], permute: bool, bsd: bool) -> Option<Reading> {
+fn read(
+    spec: &Spec,
+    words: &[Option<String>],
+    permute: bool,
+    bsd: bool,
+    rsync: bool,
+) -> Option<Reading> {
     let (flags, values) = if bsd {
         (spec.bsd_flags, spec.bsd_values)
     } else {
@@ -501,6 +507,8 @@ fn read(spec: &Spec, words: &[Option<String>], permute: bool, bsd: bool) -> Opti
                 };
                 if target == Some(flag) {
                     reading.folder = Some(value);
+                } else if rsync && flag == 'T' {
+                    reading.auxiliary_outputs.push(("temp-dir", value));
                 }
                 reading.options.push(format!("-{flag}"));
                 break;

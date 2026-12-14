@@ -73,7 +73,7 @@ pub(super) fn written_paths(head: &str, words: &[&str]) -> Vec<FolderWord> {
             words,
         )),
         "ar" | "gar" | "llvm-ar" => ar(words),
-        "ld" | "ld.bfd" | "ld.gold" | "ld.lld" | "ld64" | "ld64.lld" | "gld" => linker(words),
+        "ld" | "ld.bfd" | "ld.gold" | "ld.lld" | "ld64" | "ld64.lld" | "gld" => linker(head, words),
         "strip" | "gstrip" | "llvm-strip" => strip(words),
         "objcopy" | "gobjcopy" | "llvm-objcopy" => objcopy(words),
         "rename" => rename(words),
@@ -142,7 +142,8 @@ fn last(words: Vec<&str>) -> Vec<FolderWord> {
     )
 }
 
-fn linker(words: &[&str]) -> Vec<FolderWord> {
+fn linker(head: &str, words: &[&str]) -> Vec<FolderWord> {
+    let darwin = matches!(head, "ld64" | "ld64.lld") || (head == "ld" && cfg!(target_os = "macos"));
     let spec = Spec {
         short: "o",
         long: &[
@@ -152,7 +153,8 @@ fn linker(words: &[&str]) -> Vec<FolderWord> {
             "reproduce",
             "Map",
         ],
-        values: "LTRelmuYz",
+        // Darwin's obsolete -m is a flag; GNU's selects an emulation.
+        values: if darwin { "LeluY" } else { "LTRelmuYz" },
         long_values: &[
             "library",
             "library-path",
@@ -782,14 +784,17 @@ fn codesign(words: &[&str]) -> Vec<FolderWord> {
             long: &["extract-certificates"],
             ..options
         };
-        out.extend(
-            write_options(&certs, words)
-                .into_iter()
-                .map(|value| match value {
-                    FolderWord::Raw(raw) => FolderWord::Parent(raw),
-                    other => other,
-                }),
-        );
+        // The optional prefix is joined with '='. A bare option uses a
+        // prefix in the working directory rather than consuming a path.
+        out.extend(option_words(&options, words).filter_map(|raw| {
+            let Found::Attached(value) = read_word(&certs, raw) else {
+                return None;
+            };
+            Some(match value {
+                FolderWord::Raw(raw) => FolderWord::Parent(raw),
+                other => other,
+            })
+        }));
     }
     if signs {
         out.extend(write_options(
@@ -1008,6 +1013,7 @@ fn gpg(words: &[&str]) -> Vec<FolderWord> {
         long: &[
             "output",
             "status-file",
+            "log-file",
             "logger-file",
             "attribute-file",
             "homedir",
