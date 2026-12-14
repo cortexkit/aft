@@ -258,7 +258,7 @@ pub(crate) fn apply_mxc(
     environment: &mut HashMap<String, String>,
     memory_mib: Option<u64>,
 ) -> Result<Option<String>, String> {
-    use crate::sandbox_spawn::windows_mxc;
+    use crate::sandbox_spawn::windows_mxc::{self, provider::CaptureOutcome};
     clear_request_control(environment);
     let timeout_ms = provider_timeout_ms(provider);
     if timeout_ms < 100 {
@@ -281,9 +281,12 @@ pub(crate) fn apply_mxc(
         crate::slog_warn!("could not run the Windows sandbox environment provider: {error}");
         windows_mxc::START_FAILED.to_owned()
     })?;
-    match result.map_or(Err(Failure::Timeout(timeout_ms)), |result| {
-        parse_result(provider, result)
-    }) {
+    let export = match result {
+        CaptureOutcome::Completed(output) => parse_result(provider, output),
+        CaptureOutcome::TimedOut => Err(Failure::Timeout(timeout_ms)),
+        CaptureOutcome::ProviderStartFailed(reason) => Err(Failure::Spawn(reason)),
+    };
+    match export {
         Ok(export) => {
             apply_export(export, plan, environment);
             Ok(None)
@@ -703,11 +706,62 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn mxc_env_provider_falls_back_on_lookup_but_not_launcher_failure() {
+        use crate::bash_background::persistence::allocate_task_layout;
+        use crate::sandbox_spawn::windows_mxc::START_FAILED;
+
+        let project = tempfile::tempdir().unwrap();
+        let task = allocate_task_layout(project.path(), "test-provider-launch").unwrap();
+        let mut plan = mxc_provider_test_plan(project.path());
+        let mut environment = HashMap::new();
+        let mut provider = ShellEnvProvider {
+            kind: ShellEnvProviderKind::Custom,
+            command: Some(vec![project
+                .path()
+                .join("missing-provider.exe")
+                .into_os_string()
+                .into_string()
+                .unwrap()]),
+            timeout_ms: 2000,
+            watch: vec![],
+        };
+        let mut apply = |provider: &ShellEnvProvider| {
+            apply_mxc(
+                provider,
+                &mut plan,
+                &task.paths,
+                project.path(),
+                &mut environment,
+                None,
+            )
+        };
+        let notice = apply(&provider).unwrap().unwrap();
+        assert!(notice.starts_with("Project environment not loaded (could not start provider:"));
+
+        provider.command = Some(vec![std::env::current_exe()
+            .unwrap()
+            .into_os_string()
+            .into_string()
+            .unwrap()]);
+        assert_eq!(apply(&provider).unwrap_err(), START_FAILED);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn mxc_env_provider_does_not_fall_back_to_a_direct_launch() {
         let project = tempfile::tempdir().unwrap();
         let output = project.path().join("provider.json");
         std::fs::write(&output, r#"{"AFT_PROVIDER_TEST":"direct"}"#).unwrap();
         let provider = fake(ShellEnvProviderKind::Custom, &output);
+        let plan = mxc_provider_test_plan(project.path());
+        assert!(matches!(
+            run(&provider, &plan, project.path(), &HashMap::new()),
+            Err(Failure::Spawn(message)) if message == crate::sandbox_spawn::windows_mxc::START_FAILED
+        ));
+    }
+
+    #[cfg(windows)]
+    fn mxc_provider_test_plan(project: &Path) -> SpawnPlan {
         let profile = crate::sandbox_profile::SandboxProfile::build(
             vec![],
             vec![],
@@ -716,18 +770,14 @@ mod tests {
             vec![],
             vec![],
             vec![],
-            project.path().into(),
+            project.into(),
         )
         .unwrap();
-        let plan = SpawnPlan::Launcher {
+        SpawnPlan::Launcher {
             profile,
-            launcher_path: project.path().join("missing-launcher.exe"),
+            launcher_path: project.join("missing-launcher.exe"),
             task_launcher: None,
-        };
-        assert!(matches!(
-            run(&provider, &plan, project.path(), &HashMap::new()),
-            Err(Failure::Spawn(message)) if message == crate::sandbox_spawn::windows_mxc::START_FAILED
-        ));
+        }
     }
 
     #[test]

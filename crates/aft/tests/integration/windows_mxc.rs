@@ -114,6 +114,32 @@ fn windows_mxc_env_provider_shares_the_shell_scratch() {
     );
 }
 
+#[test]
+fn windows_mxc_env_provider_missing_executable_still_runs_sandboxed_shell() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    std::fs::write(fixture.project.join("blocked.txt"), "blocked-content").unwrap();
+    let mut aft = fixture.configure(
+        false,
+        0,
+        OsStr::new(""),
+        Some(json!({
+            "kind": "custom",
+            "command": [fixture.project.join("missing-provider.exe")],
+        })),
+    );
+    let command = r".\guest.exe read blocked.txt; if ($LASTEXITCODE -ne 31) { exit 1 }; exit 0";
+    let response = run(&mut aft, command, false);
+    expect_response(&response, command, "READ_DENIED", 0);
+    let output = response["output"].as_str().unwrap();
+    assert!(
+        output.contains("Project environment not loaded (could not start provider:")
+            && output.contains("this command used AFT's default PATH."),
+        "{response}"
+    );
+}
+
 fn run(aft: &mut AftProcess, command: &str, background: bool) -> Value {
     run_with_shell(aft, command, background, "powershell")
 }

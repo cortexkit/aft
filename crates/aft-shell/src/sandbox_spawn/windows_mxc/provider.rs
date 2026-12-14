@@ -6,6 +6,12 @@ use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+pub(crate) enum CaptureOutcome {
+    Completed(SubprocessOutcome),
+    TimedOut,
+    ProviderStartFailed(String),
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn capture(
     plan: &mut SpawnPlan,
@@ -16,7 +22,7 @@ pub(crate) fn capture(
     memory_mib: Option<u64>,
     deadline: Instant,
     capture_bytes: usize,
-) -> Result<Option<SubprocessOutcome>, Box<dyn std::error::Error>> {
+) -> Result<CaptureOutcome, Box<dyn std::error::Error>> {
     let SpawnPlan::Launcher { profile, .. } = plan else {
         return Err(io::Error::other("provider requires an MXC launch plan").into());
     };
@@ -33,13 +39,19 @@ pub(crate) fn capture(
     let path = environment
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("PATH"));
-    let executable = which::which_in(&argv[0], path.map(|(_, path)| path), cwd)?;
+    let executable = match which::which_in(&argv[0], path.map(|(_, path)| path), cwd) {
+        Ok(executable) => executable,
+        Err(error) => return Ok(CaptureOutcome::ProviderStartFailed(error.to_string())),
+    };
+    // Path normalization is lossy for non-Unicode names. Do not let it
+    // turn the configured executable into a different name.
+    if executable.to_str().is_none() {
+        return Ok(CaptureOutcome::ProviderStartFailed(
+            "non-Unicode provider executable path".into(),
+        ));
+    }
     let executable = crate::windows_path::normalize_windows_path(&executable);
-    let mut command_line = spawn::quote(
-        executable
-            .to_str()
-            .ok_or_else(|| io::Error::other("non-Unicode provider executable path"))?,
-    );
+    let mut command_line = spawn::quote(&executable.to_string_lossy());
     for arg in &argv[1..] {
         command_line.push(' ');
         command_line.push_str(&spawn::quote(arg));
@@ -65,7 +77,7 @@ pub(crate) fn capture(
         &failure,
     )?;
     if Instant::now() >= deadline {
-        return Ok(None);
+        return Ok(CaptureOutcome::TimedOut);
     }
     let child = spawn::start_provider(launcher_path, payload)?;
     let completed = || {
@@ -99,10 +111,12 @@ pub(crate) fn capture(
                 .code()
                 .is_some_and(|code| completed() == Some(code)) =>
         {
-            Ok(Some(output))
+            Ok(CaptureOutcome::Completed(output))
         }
+        // MXC cannot reliably distinguish a found-but-invalid executable from
+        // a sandbox setup failure. Without confirmed completion, refuse.
         Ok(_) => Err(io::Error::other("MXC provider completion was not confirmed").into()),
-        Err(FormatError::Timeout { .. }) => Ok(None),
+        Err(FormatError::Timeout { .. }) => Ok(CaptureOutcome::TimedOut),
         Err(error) => Err(io::Error::other(error.to_string()).into()),
     }
 }
