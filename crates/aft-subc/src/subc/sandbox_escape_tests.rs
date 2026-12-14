@@ -1848,9 +1848,10 @@ fn sandbox_escape_windows_card_accepts_absolute_windows_paths() {
 async fn sandbox_escape_windows_mxc_is_offered_for_an_active_profile() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
+    let head = head(&f);
     f.ctx
         .update_config(|config| config.sandbox.profile.head = crate::config::SandboxMode::Strict);
-    let catalog = super::super::remote_policy::catalog(json!({}), &f.head, &f.ctx).unwrap();
+    let catalog = super::super::remote_policy::catalog(json!({}), &head, &f.ctx).unwrap();
     let bash = catalog["tools"]
         .as_array()
         .unwrap()
@@ -1862,12 +1863,12 @@ async fn sandbox_escape_windows_mxc_is_offered_for_an_active_profile() {
         "string"
     );
     assert!(bash["input_schema"]["properties"].get("sandbox").is_none());
-    assert!(escape::preflight_response(
+    let response = escape::preflight_response(
         &f.executor,
-        &f.head,
+        &head,
         "windows-escape",
         &json!({"command":"pwd", "escape_sandbox":"Windows request"}),
-    )
-    .is_none());
+    );
+    assert!(response.is_none(), "{response:?}");
     assert!(f.fake.calls("consent.request").is_empty());
 }
