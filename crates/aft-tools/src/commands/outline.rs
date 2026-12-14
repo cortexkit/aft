@@ -2428,6 +2428,18 @@ fn analyze_downloaded_file(
         return Count(0, None);
     }
     let ambiguous = crate::parser::downloaded::ambiguous_hdl_path(path);
+    if !ambiguous {
+        if let Some(outline) = parser.cached_outline_or_symbols(path, false) {
+            // Fresh cached symbols with a known syntax verdict need neither
+            // grammar preparation nor another parse. Record-loaded symbols
+            // without a verdict continue below, where one parse establishes
+            // whether recovery occurred.
+            return Count(
+                outline.symbols.len(),
+                OutlineRecovery::from_outline(&outline),
+            );
+        }
+    }
     #[cfg(feature = "test-hooks")]
     if path.file_name().is_some_and(|name| {
         std::env::var_os("AFT_TEST_OUTLINE_HDL_ROW_TIMEOUT").as_deref() == Some(name)
