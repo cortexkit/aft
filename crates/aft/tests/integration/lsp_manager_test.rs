@@ -1367,6 +1367,125 @@ fn test_custom_server_env_and_initialization_options_reach_spawned_server() {
 }
 
 #[test]
+fn sourcekit_scratch_path_is_per_checkout_and_outside_workspace() {
+    let temp_dir = tempdir().unwrap();
+    let first_root = temp_dir.path().join("first-workspace");
+    let second_root = temp_dir.path().join("second-workspace");
+    let first_source = swift_fixture(&first_root);
+    let second_source = swift_fixture(&second_root);
+    let log = temp_dir.path().join("sourcekit-initialization.jsonl");
+    let cache_parent = temp_dir.path().join("cache");
+    let config = Config {
+        storage_dir: Some(temp_dir.path().join("storage")),
+        cache_dir: Some(cache_parent.clone()),
+        ..Config::default()
+    };
+    let mut manager = LspManager::new();
+    manager.override_binary(ServerKind::SourceKit, fake_server_path());
+    manager.set_extra_env(
+        "AFT_FAKE_LSP_INITIALIZATION_LOG",
+        &log.display().to_string(),
+    );
+
+    for source in [&first_source, &second_source] {
+        let outcomes = crate::test_helpers::settled_lsp(&mut manager, |startup_manager| {
+            startup_manager.ensure_server_for_file_detailed(source, &config)
+        });
+        assert_eq!(outcomes.successful.len(), 1, "outcomes: {outcomes:?}");
+    }
+
+    let requests = fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(requests.len(), 2);
+    let scratch_paths = requests
+        .iter()
+        .map(|request| {
+            PathBuf::from(
+                request["swiftPM"]["scratchPath"]
+                    .as_str()
+                    .expect("SourceKit scratch path must be a string"),
+            )
+        })
+        .collect::<Vec<_>>();
+    for (root, scratch) in [
+        (&first_root, &scratch_paths[0]),
+        (&second_root, &scratch_paths[1]),
+    ] {
+        assert!(
+            !scratch.starts_with(root),
+            "scratch path is inside the checkout: {scratch:?}"
+        );
+        let expected = cache_parent
+            .join("aft")
+            .join("inspect")
+            .join(aft::path_identity::project_scope_key(root))
+            .join("sourcekit-lsp");
+        assert_eq!(scratch, &expected);
+    }
+    assert_ne!(scratch_paths[0], scratch_paths[1]);
+}
+
+#[test]
+fn sourcekit_user_initialization_options_win() {
+    let temp_dir = tempdir().unwrap();
+    let root = temp_dir.path().join("workspace");
+    let source = swift_fixture(&root);
+    let override_scratch = temp_dir.path().join("user-sourcekit-scratch");
+    let log = temp_dir.path().join("sourcekit-initialization.jsonl");
+    let config = Config {
+        storage_dir: Some(temp_dir.path().join("storage")),
+        cache_dir: Some(temp_dir.path().join("cache")),
+        lsp_servers: vec![UserServerDef {
+            id: "sourcekit-lsp".to_string(),
+            extensions: Vec::new(),
+            binary: String::new(),
+            args: Vec::new(),
+            root_markers: Vec::new(),
+            env: HashMap::new(),
+            initialization_options: Some(json!({
+                "swiftPM": {
+                    "scratchPath": override_scratch.to_string_lossy(),
+                    "userSwiftPMSetting": true
+                },
+                "userTopLevelSetting": "kept"
+            })),
+            disabled: false,
+        }],
+        ..Config::default()
+    };
+    let mut manager = LspManager::new();
+    manager.override_binary(ServerKind::SourceKit, fake_server_path());
+    manager.set_extra_env(
+        "AFT_FAKE_LSP_INITIALIZATION_LOG",
+        &log.display().to_string(),
+    );
+
+    let outcomes = crate::test_helpers::settled_lsp(&mut manager, |startup_manager| {
+        startup_manager.ensure_server_for_file_detailed(&source, &config)
+    });
+    assert_eq!(outcomes.successful.len(), 1, "outcomes: {outcomes:?}");
+    let request =
+        serde_json::from_str::<Value>(fs::read_to_string(&log).unwrap().trim_end()).unwrap();
+    assert_eq!(
+        request["swiftPM"]["scratchPath"],
+        override_scratch.to_string_lossy().as_ref()
+    );
+    assert_eq!(request["swiftPM"]["userSwiftPMSetting"], true);
+    assert_eq!(request["userTopLevelSetting"], "kept");
+}
+
+fn swift_fixture(root: &std::path::Path) -> PathBuf {
+    let source = root.join("Sources/Example/Example.swift");
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    fs::write(root.join("Package.swift"), "// swift-tools-version: 5.9\n").unwrap();
+    fs::write(&source, "struct Example {}\n").unwrap();
+    source
+}
+
+#[test]
 fn astro_uses_the_nearest_project_typescript_sdk() {
     let temp_dir = tempdir().unwrap();
     let root = temp_dir.path().join("workspace");

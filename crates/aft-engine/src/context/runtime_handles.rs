@@ -365,3 +365,56 @@ impl AppContext {
         self.app.stdout_writer()
     }
 }
+
+#[cfg(test)]
+mod sourcekit_scratch_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn deleted_root_teardown_removes_only_its_sourcekit_scratch() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        let other_root = temp.path().join("other-project");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&other_root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let other_root = fs::canonicalize(other_root).unwrap();
+        let config = Config {
+            project_root: Some(root.clone()),
+            storage_dir: Some(temp.path().join("storage")),
+            cache_dir: Some(temp.path().join("cache")),
+            ..Config::default()
+        };
+        let ctx = AppContext::new(Box::new(crate::parser::TreeSitterProvider::new()), config);
+        ctx.set_canonical_cache_root(root.clone());
+        let scratch = |workspace: &Path| {
+            ctx.cache_dir()
+                .join("inspect")
+                .join(crate::path_identity::project_scope_key(workspace))
+                .join("sourcekit-lsp")
+        };
+        let root_scratch = scratch(&root);
+        let other_scratch = scratch(&other_root);
+        let external_scratch = temp.path().join("user-configured-scratch");
+        for directory in [&root_scratch, &other_scratch, &external_scratch] {
+            fs::create_dir_all(directory).unwrap();
+            fs::write(directory.join("index.mdb"), "index").unwrap();
+        }
+
+        ctx.teardown_deleted_root();
+        assert!(root_scratch.is_dir(), "a live checkout keeps its index");
+
+        fs::remove_dir_all(&root).unwrap();
+        ctx.teardown_deleted_root();
+        assert!(!root_scratch.exists(), "a deleted checkout loses its index");
+        assert!(
+            other_scratch.is_dir(),
+            "another checkout's index is untouched"
+        );
+        assert!(
+            external_scratch.is_dir(),
+            "cleanup never follows a user-configured external path"
+        );
+    }
+}
