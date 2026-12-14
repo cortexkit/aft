@@ -93,9 +93,9 @@ pub struct BashDeferredCompletion {
     settles_hold: bool,
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(unix, feature = "test-hooks")))]
 impl BashDeferredCompletion {
-    pub(super) fn response_for_test(&self) -> &Response {
+    pub fn response_for_test(&self) -> &Response {
         &self
             .result
             .as_ref()
