@@ -398,12 +398,14 @@ mod sourcekit_scratch_tests {
         let other_root = fs::canonicalize(other_root).unwrap();
         let cache_parent = temp.path().join("cache");
         fs::create_dir(&cache_parent).unwrap();
-        let config = Config {
+        let mut config = Config {
             project_root: Some(root.clone()),
             storage_dir: Some(temp.path().join("storage")),
             cache_dir: Some(cache_parent),
             ..Config::default()
         };
+        let warning = crate::root_cache::prepare_cache_root_for_test(&mut config);
+        assert!(warning.is_none(), "cache root not enrolled: {warning:?}");
         let ctx = AppContext::new(Box::new(crate::parser::TreeSitterProvider::new()), config);
         ctx.set_canonical_cache_root(root.clone());
         let source = |workspace: &Path| {
