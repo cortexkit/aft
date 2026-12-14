@@ -10,6 +10,7 @@ use std::sync::Mutex;
 #[derive(Clone, Default)]
 pub(super) struct DaemonScript {
     pub(super) reply: Option<Arc<dyn Fn(&Value, Option<&Value>) -> Value + Send + Sync>>,
+    pub(super) silence_describe: bool,
     pub(super) scoped_open_pause: Option<Arc<LeaseTestPause>>,
     /// Refuse every route.open that carries a scope with this code.
     pub(super) refuse_scoped_opens: Option<String>,
@@ -253,6 +254,9 @@ pub(super) async fn fake_daemon(script: DaemonScript) -> FakeDaemon {
                                     log.request_channels.push(header.channel);
                                     log.requests.len()
                                 };
+                                if script.silence_describe && body["name"] == "role.describe" {
+                                    continue;
+                                }
                                 let response = script.reply.as_ref().map(|reply| reply(&body,route_scopes.get(&header.channel)))
                                     .unwrap_or_else(|| json!({"repo_binding_generation":1,"result":{"status":"completed"}}));
                                 let reply = respond(response);
@@ -267,7 +271,11 @@ pub(super) async fn fake_daemon(script: DaemonScript) -> FakeDaemon {
                                 if let Some(first) = held.take() {
                                     deferred.push(first);
                                 }
-                                if script.end_scope_after_first_write && scoped && !scope_ended {
+                                if script.end_scope_after_first_write
+                                    && scoped
+                                    && !scope_ended
+                                    && body["arguments"]["op"] == "bot_request"
+                                {
                                     scope_ended = true;
                                     replies.push(
                                         Frame::build(

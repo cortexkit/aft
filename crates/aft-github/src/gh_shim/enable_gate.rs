@@ -152,11 +152,11 @@ mod tests {
 
             let status = run_with_native(
                 &["version".into()],
-                |guard, args| {
+                |guard, args, relay| {
                     assert!(guard.is_some(), "worker took the operator opt-out path");
-                    native_guard::delegate(guard, args)
+                    native_guard::delegate(guard, args, relay)
                 },
-                |_, _, _, _| panic!("version cannot use the worker read broker"),
+                &mut |_, _, _, _| panic!("version cannot use the worker read broker"),
             );
             assert_eq!(status, REFUSAL_EXIT_STATUS);
             return;

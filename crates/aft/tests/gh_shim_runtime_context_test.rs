@@ -511,6 +511,76 @@ mod environment_secret_stdin;
 mod variable_stdin;
 
 #[test]
+fn gh_shim_governed_latch_refuses_bot_commands_across_restarts() {
+    let temp = tempfile::tempdir().expect("create test root");
+    let config = temp.path().join("config");
+    let home = temp.path().join("home");
+    let state = temp.path().join("state");
+    let root = state.join("cortexkit/aft/gh-shim");
+    let project = write_project_repo(temp.path());
+    let upstream = temp.path().join("upstream-bin");
+    let recorder = temp.path().join("upstream-invocations.txt");
+    write_upstream_gh(&upstream);
+    write_user_config(&config, &write_dead_connection_file(temp.path()), None);
+
+    let run = |args: &[&str], ticket: bool| {
+        let mut command =
+            shim_command(args, &project, &config, &state, &home, &upstream, &recorder);
+        if !ticket {
+            command.env_remove("AFT_GH_SHIM_TICKET");
+        }
+        command.output().expect("spawn a new gh shim process")
+    };
+    let write = ["issue", "comment", "42", "--body", "test"];
+    let read = ["issue", "view", "42"];
+    assert_eq!(run(&write, true).status.code(), Some(73));
+    assert_eq!(run(&read, true).status.code(), Some(73));
+
+    write_fresh_manifest_from_fixture(
+        &state,
+        unix_seconds(),
+        include_str!("fixtures/gh_shim/v20-manifest.json"),
+        20,
+    );
+    assert_eq!(run(&["--version"], false).status.code(), Some(73));
+    let marker = root.join("ever-governed");
+    assert!(
+        marker.is_file(),
+        "accepting a signed manifest must latch governance"
+    );
+    let read_with_manifest = run(&read, true);
+    assert_eq!(read_with_manifest.status.code(), Some(73));
+    for entry in fs::read_dir(&root).unwrap().map(Result::unwrap) {
+        if entry.path() != marker {
+            if entry.file_type().unwrap().is_dir() {
+                fs::remove_dir_all(entry.path()).unwrap();
+            } else {
+                fs::remove_file(entry.path()).unwrap();
+            }
+        }
+    }
+    fs::remove_file(&recorder).unwrap();
+
+    let refused = run(&write, true);
+    assert_eq!(refused.status.code(), Some(86));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("gh_shim_manifest_unavailable: GitHub writes are refused because this machine's signed routing manifest is missing or invalid"));
+    let worker_read = shim_command(
+        &read, &project, &config, &state, &home, &upstream, &recorder,
+    )
+    .env_remove("AFT_GH_SHIM_TICKET")
+    .env("AFT_GH_SHIM_WORKER", "1")
+    .output()
+    .expect("spawn a worker read after restart");
+    assert_eq!(worker_read.status.code(), Some(86));
+    assert!(
+        !recorder.exists(),
+        "bot commands went through the operator's gh"
+    );
+    assert_eq!(run(&read, true).status.code(), Some(73));
+    assert_eq!(run(&read, false).status.code(), Some(73));
+}
+
+#[test]
 fn gh_shim_child_override_leaves_operator_state_canary_untouched() {
     let temp = tempfile::tempdir().expect("create test root");
     let config_home = temp.path().join("config");

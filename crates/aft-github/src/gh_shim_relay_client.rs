@@ -86,6 +86,44 @@ impl RelayContext {
     }
 }
 
+/// Share one authenticated session answer across read dispatch, repository
+/// selection, and the final check before delegating to native gh.
+pub(super) struct CommandRelay {
+    pub(super) relay: RelayContext,
+    session: std::cell::OnceCell<Result<Option<SessionContext>, String>>,
+}
+
+impl CommandRelay {
+    pub(super) fn from_process() -> Self {
+        Self {
+            relay: RelayContext::from_process(),
+            session: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn session(&self) -> Result<Option<&SessionContext>, String> {
+        self.session
+            .get_or_init(|| session_context(&self.relay))
+            .as_ref()
+            .map(Option::as_ref)
+            .map_err(Clone::clone)
+    }
+
+    pub(super) fn worker_session(&self) -> Result<Option<bool>, String> {
+        self.session().map(session_worker_role)
+    }
+
+    pub(super) fn worker_repository(&self) -> Result<&str, String> {
+        let context = self.session()?.ok_or("no authenticated session context")?;
+        if !context.worker {
+            return Err("the session is not a worker".into());
+        }
+        context.repository.as_deref().ok_or_else(|| {
+            "the ticket has no immutable repository snapshot; restart the command".into()
+        })
+    }
+}
+
 fn relay_budget_from_process() -> Duration {
     #[cfg(debug_assertions)]
     if let Some(millis) = std::env::var(REQUEST_TIMEOUT_TEST_ENV)
@@ -327,8 +365,16 @@ impl RefusalFacts {
 }
 
 fn refusal_text(origin: &str, code: &str, facts: &RefusalFacts, budget_ms: Option<u64>) -> String {
+    let prefix = code_prefix(code);
+    let digest_refusal =
+        prefix == crate::gh_shim_relay::ACTION_DIGEST_UNSUPPORTED && facts.not_sent;
+    let explanation_code = if digest_refusal {
+        "request_kind_unmapped"
+    } else {
+        prefix
+    };
     let explanation = REFUSAL_EXPLANATIONS.iter().find(|(name, selector, ..)| {
-        *name == code_prefix(code)
+        *name == explanation_code
             && (selector.is_empty()
                 || selector.split_once('=').is_some_and(|(key, value)| {
                     detail_field(code_detail(code), key)
@@ -339,7 +385,7 @@ fn refusal_text(origin: &str, code: &str, facts: &RefusalFacts, budget_ms: Optio
     if let Some(message) = facts
         .detail_message
         .as_deref()
-        .filter(|_| origin == "Plexus")
+        .filter(|_| origin == "Plexus" && !digest_refusal)
     {
         text.push_str(message);
     } else if let Some((_, _, sentence, _, _)) = explanation {
@@ -380,7 +426,11 @@ fn refusal_text(origin: &str, code: &str, facts: &RefusalFacts, budget_ms: Optio
             .collect();
         text.push_str(&format!(" Already-sent write steps: {}.", steps.join(", ")));
     }
-    let actor = explanation.map(|(_, _, _, _, actor)| *actor);
+    let actor = if digest_refusal {
+        Some(RefusalActor::Operator)
+    } else {
+        explanation.map(|(_, _, _, _, actor)| *actor)
+    };
     if let Some(actor) = actor {
         text.push_str(match actor {
             RefusalActor::Agent => " The agent must change the request.",
@@ -1642,33 +1692,24 @@ mod partner_contract_tests;
 
 /// Resolve session kind from the daemon's ticket record, never from a body claim.
 pub(super) fn worker_session(relay: &RelayContext) -> Result<Option<bool>, String> {
-    session_context(relay).map(|context| {
-        context.and_then(|context| {
-            if context.worker {
-                Some(true)
-            } else if context.head {
-                Some(false)
-            } else {
-                None
-            }
-        })
-    })
+    session_context(relay).map(|context| session_worker_role(context.as_ref()))
+}
+
+fn session_worker_role(context: Option<&SessionContext>) -> Option<bool> {
+    let context = context?;
+    if context.worker {
+        Some(true)
+    } else if context.head {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 pub(super) struct SessionContext {
     pub(super) worker: bool,
     pub(super) head: bool,
     pub(super) repository: Option<String>,
-}
-
-pub(super) fn worker_repository(relay: &RelayContext) -> Result<String, String> {
-    let context = session_context(relay)?.ok_or("no authenticated session context")?;
-    if !context.worker {
-        return Err("the session is not a worker".into());
-    }
-    context.repository.ok_or_else(|| {
-        "the ticket has no immutable repository snapshot; restart the command".into()
-    })
 }
 
 fn session_context(relay: &RelayContext) -> Result<Option<SessionContext>, String> {

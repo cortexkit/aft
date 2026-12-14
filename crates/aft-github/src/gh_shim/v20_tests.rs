@@ -2747,23 +2747,19 @@ fn v20_worker_lookup_failures_keep_cause_and_plain_reads_recover() {
     let get = |body: Value| json!({"status":"ok","data":{"result":{"status":200,"body":body,"next_page":null}}});
     let replies = vec![
         ("gh_shim.session_context", refused("broker_busy", busy)),
-        ("gh_shim.session_context", context.clone()),
         (
             "gh_shim.session_context",
             refused("request_rate_exceeded", rate),
         ),
         ("gh_shim.session_context", context.clone()),
-        ("gh_shim.session_context", context.clone()),
         ("gh_shim.read_request", get(json!({"id":42793233115u64}))),
         ("gh_shim.read_request", get(json!({"jobs":[]}))),
         ("gh_shim.session_context", refused("broker_busy", busy)),
-        ("gh_shim.session_context", context.clone()),
         ("gh_shim.session_context", context.clone()),
         (
             "gh_shim.read_request",
             get(json!({"number":7,"title":"Title","user":{"login":"author"},"state":"open"})),
         ),
-        ("gh_shim.session_context", context.clone()),
         ("gh_shim.session_context", context),
         (
             "gh_shim.read_request",

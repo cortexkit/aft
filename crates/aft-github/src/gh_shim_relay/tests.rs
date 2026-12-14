@@ -1078,6 +1078,7 @@ async fn production_transport_opens_a_delegating_stamps_route_under_its_scope() 
     );
     let requests = daemon.requests();
     assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["arguments"]["op"], "bot_request");
     assert!(requests[0]["arguments"].get("assertion").is_none());
     let closes = daemon.closes(1).await;
     assert_eq!(
@@ -1153,7 +1154,11 @@ async fn a_write_after_a_scope_close_relays_the_daemons_typed_refusal() {
     assert_eq!(opens.len(), 2, "one open per write: {opens:?}");
     assert!(opens.iter().all(is_scoped_open), "{opens:?}");
     assert_eq!(
-        daemon.requests().len(),
+        daemon
+            .requests()
+            .iter()
+            .filter(|body| body["arguments"]["op"] == "bot_request")
+            .count(),
         1,
         "the refused write was never sent"
     );
@@ -1650,6 +1655,500 @@ async fn read_bulk_selection_follows_each_routes_live_advertisement() {
     }
 }
 
+#[tokio::test]
+async fn action_digest_read_routing_requires_advertisement_and_uses_the_matching_action() {
+    let advertised = Arc::new(Mutex::new(json!({})));
+    let description = advertised.clone();
+    let daemon = fake_daemon(DaemonScript {
+        reply: Some(Arc::new(move |body, _| {
+            if body["name"] == "role.describe" {
+                description.lock().unwrap().clone()
+            } else {
+                json!({"result":{"sent":true}})
+            }
+        })),
+        ..Default::default()
+    })
+    .await;
+    let transport = daemon.transport().await;
+    let selector = scope_selector(&read_worker_stamp());
+    for (caps, path, digest, bulk) in [
+        (
+            vec![capabilities::ACTION_DIGEST_CAPABILITY],
+            "issues/42",
+            Some("f1b5b722c455cee2c8a00420c04c6bbe34751fb3545ba470f3a6721d8293d0fb"),
+            false,
+        ),
+        (
+            vec![capabilities::ACTION_DIGEST_CAPABILITY],
+            "actions/jobs/42/logs",
+            Some("328aeab3a08d126b7e46ce23bda9a7af8972141bc2448801d07b17b9776be079"),
+            false,
+        ),
+        (
+            vec![capabilities::ACTION_DIGEST_CAPABILITY, READ_BULK_CAPABILITY],
+            "",
+            Some("a287d5850f77faa962b925b23092270ded62651ea4d76c24c558427b5680fe9e"),
+            true,
+        ),
+        (
+            vec![capabilities::ACTION_DIGEST_CAPABILITY],
+            "unsupported/path",
+            None,
+            false,
+        ),
+        (vec![], "unsupported/path", None, false),
+    ] {
+        let rejects = !caps.is_empty() && digest.is_none();
+        *advertised.lock().unwrap() = json!({"capabilities":caps});
+        let mut request = read_params("unused")["request"].clone();
+        request["args"]["path"] = json!(path);
+        let parsed = serde_json::from_value(request).unwrap();
+        let call = read_call(&parsed, false);
+        let before = daemon.requests().len();
+        let reply = transport
+            .plexus("/p", "read-digest-session", Some(&selector), call.clone())
+            .await
+            .unwrap();
+        let all_requests = daemon.requests();
+        let sent = &all_requests[before..];
+        assert_eq!(sent[0]["name"], "role.describe");
+        if rejects {
+            assert_eq!(sent.len(), 1, "unmatched read reached Service Connections");
+            assert_eq!(reply["error"]["code"], ACTION_DIGEST_UNSUPPORTED);
+            assert_eq!(reply["error"]["transmission"], "not_sent");
+        } else {
+            assert_eq!(sent.len(), 2);
+            assert_eq!(reply["result"]["sent"], true);
+            let args = if bulk {
+                assert_eq!(sent[1]["method"], READ_BULK_OPERATION);
+                &sent[1]["params"]
+            } else {
+                assert_eq!(sent[1]["name"], "github_read");
+                &sent[1]["arguments"]
+            };
+            assert_eq!(args["action"], "github.repo.get");
+            assert_eq!(args["action_digest"].as_str(), digest);
+            if digest.is_none() {
+                assert_eq!(
+                    serde_json::to_vec(&sent[1]).unwrap(),
+                    serde_json::to_vec(&call).unwrap()
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn not_sent_invalid_read_retries_without_digest_on_the_same_route() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for bulk in [false, true] {
+        // Live Service Connections reply for an extra member in github_read.
+        // Exercise the same refusal shape for the bulk operation.
+        let legacy_refusal: Value = serde_json::from_str(
+            r#"{"error":{"code":"invalid_request","message":"github_read requires only action, repository (string or string array), and args (object)","transmission":"not_sent"}}"#,
+        )
+        .unwrap();
+        let refresh = Arc::new(tokio::sync::Notify::new());
+        let refreshed = refresh.clone();
+        let connection_probes = AtomicUsize::new(0);
+        let daemon = fake_daemon(DaemonScript {
+            reply: Some(Arc::new(move |body, scope| {
+                if body["name"] == "role.describe" {
+                    if scope.is_none() && connection_probes.fetch_add(1, Ordering::SeqCst) != 0 {
+                        refreshed.notify_one();
+                        return json!({});
+                    }
+                    let mut capabilities = vec![capabilities::ACTION_DIGEST_CAPABILITY];
+                    if bulk {
+                        capabilities.push(READ_BULK_CAPABILITY);
+                    }
+                    return json!({"capabilities": capabilities});
+                }
+                let key = if bulk { "params" } else { "arguments" };
+                if body[key]["action_digest"].is_string() {
+                    legacy_refusal.clone()
+                } else {
+                    json!({"result":{"sent":true}})
+                }
+            })),
+            ..Default::default()
+        })
+        .await;
+        let transport = daemon.transport().await;
+        let consumer = transport.consumer().await.unwrap();
+        transport
+            .write_capabilities
+            .discover(consumer.clone())
+            .unwrap()
+            .await
+            .unwrap();
+        let writer = github_call(
+            json!({"op":"bot_request", "request_nonce":"nonce", "request":{"action":"issue comment"}}),
+        );
+        let mut prepared = writer.clone();
+        transport
+            .write_capabilities
+            .prepare_write(&consumer, &mut prepared);
+        assert!(prepared["arguments"]["action_digest"].is_string());
+
+        let mut request = read_params("unused")["request"].clone();
+        request["args"]["path"] = json!("");
+        let request = serde_json::from_value(request).unwrap();
+        let tool = read_call(&request, false);
+        let undecorated = read_call(&request, bulk);
+        let selector = scope_selector(&read_worker_stamp());
+        for _ in 0..2 {
+            let reply = transport
+                .plexus("/p", "read-downgrade", Some(&selector), tool.clone())
+                .await
+                .unwrap();
+            assert_eq!(reply, json!({"result":{"sent":true}}), "bulk: {bulk}");
+            tokio::time::timeout(Duration::from_secs(3), refresh.notified())
+                .await
+                .unwrap();
+        }
+        let mut prepared = writer.clone();
+        transport
+            .write_capabilities
+            .prepare_write(&consumer, &mut prepared);
+        assert_eq!(prepared, writer);
+
+        let log = daemon.log.lock().unwrap();
+        let mut reads = log
+            .requests
+            .iter()
+            .zip(&log.request_channels)
+            .filter(|(request, _)| request["name"] != "role.describe");
+        for _ in 0..2 {
+            let (mut decorated, channel) = reads
+                .next()
+                .map(|(body, channel)| (body.clone(), channel))
+                .unwrap();
+            let (retried, retry_channel) = reads.next().unwrap();
+            let key = if bulk { "params" } else { "arguments" };
+            assert_eq!(
+                decorated[key]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("action_digest"),
+                Some(json!(
+                    "a287d5850f77faa962b925b23092270ded62651ea4d76c24c558427b5680fe9e"
+                ))
+            );
+            assert_eq!(decorated, undecorated);
+            assert_eq!(retried, &undecorated);
+            assert_eq!(channel, retry_channel);
+        }
+        assert!(reads.next().is_none());
+        assert_eq!(
+            log.opens
+                .iter()
+                .filter(|open| open["scope"].is_object())
+                .count(),
+            2
+        );
+    }
+}
+
+#[tokio::test]
+async fn digest_read_downgrade_requires_not_sent_invalid_request_and_is_not_repeated() {
+    let mismatching: Value = serde_json::from_str(include_str!(
+        "../../fixtures/test-vectors/plexus-action-digest-replies/github-read-mismatching.json"
+    ))
+    .unwrap();
+    let mut request = mismatching["request"].clone();
+    request["arguments"]
+        .as_object_mut()
+        .unwrap()
+        .remove("action_digest");
+    let invalid =
+        |transmission| json!({"error":{"code":"invalid_request", "transmission":transmission}});
+    for (advertised, refusal, sends) in [
+        (true, mismatching["reply"].clone(), 1),
+        (true, invalid("unknown"), 1),
+        (true, invalid("sent"), 1),
+        (true, json!({"error":{"code":"invalid_request"}}), 1),
+        (
+            true,
+            json!({"error":invalid("not_sent")["error"],"result":{"status":200}}),
+            1,
+        ),
+        (false, invalid("not_sent"), 1),
+        (true, invalid("not_sent"), 2),
+    ] {
+        let response = refusal.clone();
+        let daemon = fake_daemon(DaemonScript {
+            reply: Some(Arc::new(move |body, _| {
+                if body["name"] == "role.describe" {
+                    json!({"capabilities": if advertised { vec![capabilities::ACTION_DIGEST_CAPABILITY] } else { vec![] }})
+                } else {
+                    response.clone()
+                }
+            })),
+            ..Default::default()
+        }).await;
+        let transport = daemon.transport().await;
+        let selector = scope_selector(&read_worker_stamp());
+        let reply = transport
+            .plexus("/p", "read-refusal", Some(&selector), request.clone())
+            .await
+            .unwrap();
+        assert_eq!(reply, refusal);
+        let requests: Vec<_> = daemon
+            .requests()
+            .into_iter()
+            .filter(|request| request["name"] == "github_read")
+            .collect();
+        assert_eq!(requests.len(), sends, "{refusal}");
+        assert_eq!(
+            requests[0]["arguments"]["action_digest"].is_string(),
+            advertised
+        );
+        if sends == 2 {
+            assert!(requests[1]["arguments"].get("action_digest").is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn action_digest_in_scoped_reservation_stays_outside_the_bot_request() {
+    let advertised = Arc::new(Mutex::new(json!({})));
+    let description = advertised.clone();
+    let daemon = fake_daemon(DaemonScript {
+        reply: Some(Arc::new(move |body, _| {
+            if body["name"] == "role.describe" {
+                description.lock().unwrap().clone()
+            } else {
+                json!({"result":{"sent":true}})
+            }
+        })),
+        ..Default::default()
+    })
+    .await;
+    let transport = daemon.transport().await;
+    let legacy = github_call(
+        json!({"op":"bot_request", "request_nonce":"nonce", "expect":{"repo_binding_generation":1}, "request":{"action":"issue comment","number":42,"body":"hello"}}),
+    );
+    for (index, digest) in [
+        Some("050bff41fb2c09da3e0554b5d32d0de0c3b865a568cfaea81eba4a20d079619c"),
+        None,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        *advertised.lock().unwrap() = if digest.is_some() {
+            json!({"capabilities":[capabilities::ACTION_DIGEST_CAPABILITY]})
+        } else {
+            json!({})
+        };
+        // Reconnecting must forget the old advertisement, even when the new
+        // provider answers that it supports only the legacy request.
+        let consumer = Arc::new(daemon.consumer().await);
+        *transport.consumer.lock().await = Some(consumer.clone());
+        transport
+            .write_capabilities
+            .discover(consumer.clone())
+            .unwrap()
+            .await
+            .unwrap();
+        assert!(transport.write_capabilities.discover(consumer).is_none());
+        let stamp = delegating_stamp();
+        let slot = transport
+            .reserve_scoped(
+                "/p",
+                "write-digest-session",
+                &stamp,
+                legacy.clone(),
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let reply = slot.send().unwrap().response().await.unwrap();
+        assert_eq!(reply["result"]["sent"], true);
+        let direct = transport
+            .plexus(
+                "/p",
+                "direct-digest-session",
+                Some(&scope_selector(&stamp)),
+                legacy.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(direct["result"]["sent"], true);
+        let sent = daemon.requests();
+        assert_eq!(sent.len(), (index + 1) * 3);
+        assert_eq!(sent[index * 3]["name"], "role.describe");
+        for mut actual in sent[index * 3 + 1..].iter().cloned() {
+            let digest_field = actual["arguments"]
+                .as_object_mut()
+                .unwrap()
+                .remove("action_digest");
+            assert_eq!(digest_field.as_ref().and_then(Value::as_str), digest);
+            assert_eq!(
+                serde_json::to_vec(&actual).unwrap(),
+                serde_json::to_vec(&legacy).unwrap()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn bound_bot_observation_survives_relay_restart_and_empty_binding_read() {
+    let response = Arc::new(Mutex::new(
+        json!({"result":{"repo_binding_generation":1,"bindings":[]}}),
+    ));
+    let bindings = response.clone();
+    let daemon = fake_daemon(DaemonScript {
+        reply: Some(Arc::new(move |_, _| bindings.lock().unwrap().clone())),
+        ..Default::default()
+    })
+    .await;
+    let root = daemon._dir.path().join("governance-state");
+    let marker = root.join("ever-governed");
+    let mut transport = daemon.transport().await;
+    transport.governed_state_root = Some(root.clone());
+    transport
+        .plexus(
+            "/p",
+            "binding-session",
+            None,
+            agent_bindings_call("agent-x"),
+        )
+        .await
+        .unwrap();
+    assert!(!marker.exists());
+    *response.lock().unwrap() = json!({"result":{"repo_binding_generation":2,"bindings":[
+        {"agent_id":"agent-x","repository":"cortexkit/aft","app_handle_id":"app-x"}
+    ]}});
+    transport
+        .plexus(
+            "/p",
+            "binding-session",
+            None,
+            agent_bindings_call("agent-x"),
+        )
+        .await
+        .unwrap();
+    assert!(marker.is_file());
+    drop(transport);
+    *response.lock().unwrap() = json!({"result":{"repo_binding_generation":3,"bindings":[]}});
+    let mut transport = daemon.transport().await;
+    transport.governed_state_root = Some(root);
+    transport
+        .plexus(
+            "/p",
+            "binding-session",
+            None,
+            agent_bindings_call("agent-x"),
+        )
+        .await
+        .unwrap();
+    assert!(marker.is_file());
+}
+
+#[tokio::test]
+async fn write_never_waits_for_role_description() {
+    for silence_describe in [true, false] {
+        let daemon = fake_daemon(DaemonScript {
+            silence_describe,
+            reply: Some(Arc::new(|body, _| {
+                if body["name"] == "role.describe" {
+                    json!({"error":{"code":"unavailable"}})
+                } else {
+                    json!({"result":{"sent":true}})
+                }
+            })),
+            ..Default::default()
+        })
+        .await;
+        let transport = daemon.transport().await;
+        let probe = transport
+            .write_capabilities
+            .discover(transport.consumer().await.unwrap())
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while daemon.requests().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(daemon.requests()[0]["name"], "role.describe");
+        if !silence_describe {
+            // Exercise a failed, rather than a still-pending, discovery.
+            probe.await.unwrap();
+            assert_legacy_writes(&transport, &daemon).await;
+            continue;
+        }
+        assert_legacy_writes(&transport, &daemon).await;
+        assert!(
+            !probe.is_finished(),
+            "the silent probe returned before the writes"
+        );
+        probe.await.unwrap();
+    }
+}
+
+async fn assert_legacy_writes(transport: &SubcRelayTransport, daemon: &FakeDaemon) {
+    let stamp = delegating_stamp();
+    let body = github_call(
+        json!({"op":"bot_request", "request_nonce":"nonce", "request":{"action":"issue comment"}}),
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let slot = transport
+        .reserve_scoped("/p", "reserved", &stamp, body.clone(), deadline)
+        .await
+        .unwrap();
+    assert_eq!(
+        slot.send().unwrap().response().await.unwrap()["result"]["sent"],
+        true
+    );
+    let selector = scope_selector(&stamp);
+    let answer = tokio::time::timeout(
+        Duration::from_secs(2),
+        transport.plexus("/p", "direct", Some(&selector), body.clone()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(answer["result"]["sent"], true);
+    let writes: Vec<_> = daemon
+        .requests()
+        .into_iter()
+        .filter(|request| request["arguments"]["op"] == "bot_request")
+        .collect();
+    assert_eq!(writes, vec![body.clone(), body]);
+}
+
+#[tokio::test]
+async fn binding_reply_survives_governance_marker_io_failure() {
+    let response = json!({"result":{"repo_binding_generation":1,"bindings":[
+        {"agent_id":"agent-x","repository":"cortexkit/aft","app_handle_id":"app-x"}
+    ]}});
+    let expected = response.clone();
+    let daemon = fake_daemon(DaemonScript {
+        reply: Some(Arc::new(move |_, _| response.clone())),
+        ..Default::default()
+    })
+    .await;
+    let inaccessible_root = daemon._dir.path().join("not-a-directory");
+    std::fs::write(&inaccessible_root, b"regular file").unwrap();
+    let mut transport = daemon.transport().await;
+    transport.governed_state_root = Some(inaccessible_root);
+    let reply = transport
+        .plexus(
+            "/p",
+            "binding-session",
+            None,
+            agent_bindings_call("agent-x"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply, expected);
+}
+
 #[test]
 fn read_relay_uses_github_read_and_the_ticket_scope_without_identity_fields() {
     let ticket = crate::gh_shim_ticket::ScopedTicket::issue("ses-read", "read-call", "/p");
@@ -1936,6 +2435,7 @@ async fn gh_shim_relay_cancellation_after_acquisition_releases_lease() {
         route_request(
             &consumer,
             &task_leases,
+            &Arc::default(),
             subc_protocol::RouteTarget::ToolProvider {
                 module_id: "plexus".into(),
             },
@@ -2123,6 +2623,13 @@ async fn published_sdk_reservation_does_not_send_until_committed_and_releases_on
     let relay = GhRelay {
         transport: daemon.transport().await,
     };
+    let writes = || {
+        daemon
+            .requests()
+            .into_iter()
+            .filter(|body| body["arguments"]["op"] == "bot_request")
+            .collect::<Vec<_>>()
+    };
     let body = github_call(
         json!({"op":"bot_request","request_nonce":"reserved-before-send","request":{"action":"issue comment"}}),
     );
@@ -2137,13 +2644,13 @@ async fn published_sdk_reservation_does_not_send_until_committed_and_releases_on
         .await
         .expect("published SUBC 0.32.7 must reserve rather than return guard_unsupported");
     assert!(
-        daemon.requests().is_empty(),
+        writes().is_empty(),
         "reserving a writer slot must not enqueue the mutation"
     );
     assert_eq!(daemon.opens()[0]["scope"]["scope_epoch"], 7);
     drop(reservation);
     assert_eq!(daemon.closes(1).await.len(), 1);
-    assert!(daemon.requests().is_empty());
+    assert!(writes().is_empty());
     let sent = ManualSocketClock::new()
         .wait(relay.reserve_bot(
             "/project",
@@ -2154,13 +2661,14 @@ async fn published_sdk_reservation_does_not_send_until_committed_and_releases_on
         ))
         .await
         .unwrap();
-    assert!(daemon.requests().is_empty());
+    assert!(writes().is_empty());
     let queued = sent.send().unwrap();
     let reply = queued.response().await.unwrap();
     assert_eq!(facade_reply(&reply)["result"]["status"], "completed");
-    assert_eq!(daemon.requests().len(), 1);
+    let writes = writes();
+    assert_eq!(writes.len(), 1);
     assert_eq!(
-        daemon.requests()[0]["arguments"]["request_nonce"],
+        writes[0]["arguments"]["request_nonce"],
         "reserved-committed"
     );
     assert_eq!(daemon.closes(2).await.len(), 2);

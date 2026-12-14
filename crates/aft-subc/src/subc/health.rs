@@ -11578,6 +11578,7 @@ mod tests {
     #[test]
     fn manifest_sync_health_stays_inside_existing_budget() {
         let sync = crate::gh_shim::manifest_sync::health();
+        assert!(sync["governed"].is_boolean());
         for key in [
             "active_version",
             "newest_version_seen",
