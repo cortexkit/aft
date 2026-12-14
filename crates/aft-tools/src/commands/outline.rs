@@ -7198,6 +7198,51 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
         );
     }
 
+    #[test]
+    fn outline_files_mode_replan_reports_a_failed_parse_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        for i in 0..8 {
+            std::fs::write(nested.join(format!("f{i}.ts")), "export function ok() {}\n").unwrap();
+        }
+        let direct = dir.path().join("direct.ts");
+        std::fs::write(&direct, "export function ok() {}\n").unwrap();
+        let unparseable = dir.path().join("unparseable.md");
+        // Markdown beyond the nesting guard returns an error instead of a
+        // recovery tree, so this file must remain a parse_error skip.
+        std::fs::write(&unparseable, format!("# Title\n\n{}x\n", "> ".repeat(129))).unwrap();
+        let ctx = restricted_outline_context(dir.path());
+        let request = serde_json::from_value(serde_json::json!({
+            "id":"outline-replan-parse-failure", "command":"outline", "directory":dir.path(), "files":true,
+        }))
+        .unwrap();
+        let budget = 700;
+        let clean = handle_outline_files_mode(&request, &ctx, budget);
+        assert_eq!(clean.data["rollup_count"], 0, "{clean:?}");
+
+        for path in std::fs::read_dir(&nested)
+            .unwrap()
+            .map(|file| file.unwrap().path())
+            .chain([direct])
+        {
+            std::fs::write(path, "export function ok() {}\nconst bad = ;\n").unwrap();
+        }
+        let before = crate::parser::work_counters::FILE_PARSE_READS.with(|count| count.get());
+        let partial = handle_outline_files_mode(&request, &ctx, budget);
+        let parse_reads =
+            crate::parser::work_counters::FILE_PARSE_READS.with(|count| count.get()) - before;
+        assert!(partial.success, "{partial:?}");
+        assert_eq!(partial.data["rollup_count"], 1, "{partial:?}");
+        let skipped = partial.data["skipped_files"].as_array().unwrap();
+        assert_eq!(
+            skipped,
+            &vec![serde_json::json!({"file":"unparseable.md", "reason":"parse_error"})],
+            "{partial:?}"
+        );
+        assert_eq!(parse_reads, 10, "nine recovered files and one failed file");
+    }
+
     /// Multi-file outline checks each file's syntax and then extracts its
     /// symbols. Both steps must share one parse; the syntax check used to
     /// build its own parser and tree, so every outlined file was parsed twice
