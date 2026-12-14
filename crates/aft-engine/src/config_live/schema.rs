@@ -40,9 +40,11 @@ pub fn settings_declaration() -> Value {
     // Older user files can still reach the daemon before a plugin rewrites them.
     fields.insert(
         "restrict_to_project_root".into(),
-        json!({"type": "boolean", "x-ck-hidden": true}),
+        json!({"type": "boolean"}),
     );
     let overrides = harness::fields(fields);
+    // The daemon does not allow hidden marks inside dynamic maps like harnesses.
+    fields["restrict_to_project_root"]["x-ck-hidden"] = json!(true);
     let harnesses = fields.get_mut("harnesses").expect("harness map");
     harnesses["additionalProperties"] = json!({"type": "object", "properties": overrides});
     for key in ["root_ttl_minutes", "checkout_hours"] {

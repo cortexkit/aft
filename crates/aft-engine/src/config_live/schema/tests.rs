@@ -54,6 +54,18 @@ fn config_settings_daemon_accepts_all_declared_user_keys() {
         .expect("the daemon accepts the historical user settings inventory");
 }
 
+#[test]
+fn config_settings_daemon_refuses_hidden_marks_inside_harness_maps() {
+    let path = "/properties/harnesses/patternProperties/^.+$/properties/restrict_to_project_root";
+    let mut declaration = settings_declaration();
+    declaration.pointer_mut(path).unwrap()["x-ck-hidden"] = json!(true);
+    let refusal = Schema::new(declaration)
+        .err()
+        .expect("forbidden hidden mark");
+    assert_eq!(refusal.code, RefusalCode::SchemaInvalid);
+    assert_eq!(refusal.path, path.strip_prefix("/properties").unwrap());
+}
+
 fn user_fixture(value: Value) -> crate::config_resolve::ConfigTier {
     crate::config_resolve::ConfigTier {
         tier: "user".into(),
@@ -738,12 +750,12 @@ fn outside_project_declaration_is_simple_live_and_user_only() {
     assert_eq!(outside["x-ck-level"], "simple");
     assert_eq!(outside["x-ck-apply"], "live");
     assert_eq!(outside["x-ck-layers"], json!(["user"]));
-    for fields in [
-        fields,
-        &fields["harnesses"]["patternProperties"][MAP_KEY]["properties"],
-    ] {
-        let legacy = &fields["restrict_to_project_root"];
-        assert_eq!(legacy["x-ck-hidden"], true);
+    let legacy = &fields["restrict_to_project_root"];
+    assert_eq!(legacy["x-ck-hidden"], true);
+    let harness_legacy = &fields["harnesses"]["patternProperties"][MAP_KEY]["properties"]
+        ["restrict_to_project_root"];
+    assert!(harness_legacy.get("x-ck-hidden").is_none());
+    for legacy in [legacy, harness_legacy] {
         assert_eq!(legacy["x-ck-layers"], json!(["user"]));
         assert!(legacy.get("default").is_none());
     }
