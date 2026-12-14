@@ -5,6 +5,9 @@ use crate::edit::report_file as file;
 mod file_page_samples;
 #[path = "tests/hashline_samples.rs"]
 mod hashline_samples;
+#[cfg(unix)]
+#[path = "tests/reader_samples.rs"]
+mod reader_samples;
 
 #[test]
 fn display_read_with_no_discovered_server_returns_module_warming() {
