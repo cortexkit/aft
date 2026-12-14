@@ -30,6 +30,7 @@ pub const EXCLUDED_FINALIZATION_COMMANDS: &[&str] = &[
     "bash_wait_detach",
     "bash_regex_match",
     "bash_artifact_owned",
+    "outside_grant_covers",
     "bash_owned_tasks",
     "bash_drain_completions",
     "bash_notify",
@@ -642,6 +643,7 @@ pub fn attach_bg_completions(
             | "bash_wait_detach"
             | "bash_regex_match"
             | "bash_artifact_owned"
+            | "outside_grant_covers"
             | "bash_owned_tasks"
             | "bash_drain_completions"
             | "bash_notify"
@@ -910,12 +912,14 @@ mod tests {
                 .with_admitted_config(ctx.config()),
             )
             .unwrap_or_else(|_| panic!("pending request id must be unique"));
-        ctx.update_config(|config| config.restrict_to_project_root = true);
+        ctx.update_config(|config| {
+            config.file_access.outside_project = aft_base::config::OutsideProject::Refuse
+        });
         let mut delivered = Vec::new();
         pending.drain_on_shutdown_delivering(&ctx, |resolved| {
             assert!(cancellation.cancel_requested_before_commit());
             assert!(
-                !ctx.config().restrict_to_project_root,
+                ctx.config().file_access.outside_project == aft_base::config::OutsideProject::Ask,
                 "shutdown finalization must retain admission config"
             );
             delivered.push(resolved);

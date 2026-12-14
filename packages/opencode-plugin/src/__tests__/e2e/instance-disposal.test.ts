@@ -119,7 +119,7 @@ maybeDescribe("OpenCode plugin instance disposal", () => {
         backup: { enabled: false },
         bash: { background: true, compress: false, host_fallback: false, rewrite: false },
         lsp: { auto_install: false },
-        restrict_to_project_root: true,
+        file_access: { outside_project: "refuse" },
         sandbox: { enabled: false },
         indexes: { trigram: false, semantic: false },
       }),

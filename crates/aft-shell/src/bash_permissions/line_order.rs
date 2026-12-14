@@ -18,9 +18,8 @@ use tree_sitter::Node;
 
 use super::path_resolution::{path_starts_with, FOLD_CASE};
 
-/// Programs and builtins known never to create, remove, rename or link a
-/// name, or to change who may enter a folder: they only read files and
-/// print. Every other command may change names (`zip -m` and `trash`
+/// Programs and builtins that preserve names and have no argument rules in
+/// the reader classifier. Other commands may change names (`zip -m` and `trash`
 /// remove them, `rename` renames them, `patch` and `git apply` can create
 /// symlinks, a build tool or an interpreter can do anything), so a name a
 /// later command relies on is no longer settled once one of them may have
@@ -28,65 +27,10 @@ use super::path_resolution::{path_starts_with, FOLD_CASE};
 /// folder into something else.
 const NAME_KEEPERS: &[&str] = &[
     // Readers and text tools.
-    "cat",
-    "head",
-    "tail",
-    "grep",
-    "egrep",
-    "fgrep",
-    "rg",
-    "wc",
-    "ls",
-    "echo",
-    "printf",
-    "true",
-    "false",
-    "test",
-    "[",
-    "pwd",
-    "cut",
-    "tr",
-    "uniq",
-    "sort",
-    "diff",
-    "cmp",
-    "comm",
-    "jq",
-    "nl",
-    "basename",
-    "dirname",
-    "realpath",
-    "readlink",
-    "stat",
-    "file",
-    "which",
-    "du",
-    "df",
-    "date",
-    "sleep",
-    "id",
-    "uname",
-    "md5sum",
-    "sha1sum",
-    "sha256sum",
-    "shasum",
+    "rg", "uniq", "comm", "jq", "nl", "df", "date", "sleep", "id",
     // Shell builtins that change only the shell's own state.
-    "cd",
-    "pushd",
-    "popd",
-    ":",
-    "export",
-    "local",
-    "declare",
-    "typeset",
-    "readonly",
-    "unset",
-    "read",
-    "shift",
-    "return",
-    "exit",
-    "wait",
-    "type",
+    "cd", "pushd", "popd", ":", "export", "local", "declare", "typeset", "readonly", "unset",
+    "read", "shift", "return", "exit", "wait", "type",
 ];
 
 /// Whether the program (or builtin) `head` may create, remove, rename or

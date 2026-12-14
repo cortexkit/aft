@@ -60,7 +60,7 @@ maybeDescribe("e2e bg notifications (OpenCode adapter + bridge + Rust)", () => {
       { timeoutMs: 20_000 },
       configureParamsFromLegacyOverrides({
         project_root: h.tempDir,
-        restrict_to_project_root: false,
+        file_access: { outside_project: "ask" },
         bash_permissions: false,
         experimental_bash_background: true,
         storage_dir: h.path(".aft-storage"),
@@ -118,7 +118,7 @@ maybeDescribe("e2e bg notifications (OpenCode adapter + bridge + Rust)", () => {
       transport: "subc",
       bridgeOptions: { timeoutMs: 20_000 },
       configOverrides: {
-        restrict_to_project_root: false,
+        file_access: { outside_project: "ask" },
         bash_permissions: false,
         experimental_bash_background: true,
         bash: { background: true, foreground_wait_window_ms: 250 },

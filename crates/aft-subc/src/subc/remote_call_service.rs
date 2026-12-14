@@ -156,6 +156,7 @@ impl Service {
         dispatch: DispatchFn,
         max_body: usize,
     ) -> Self {
+        let config_executor = Arc::clone(&executor);
         Self {
             edge: Arc::new(Edge {
                 writer,
@@ -171,7 +172,15 @@ impl Service {
             connection_file: connection_file.to_path_buf(),
             jobs: JoinSet::new(),
             requests: RequestCancels::default(),
-            authorizer: authorization::Authorizer::new(None, connection_file.to_path_buf()),
+            authorizer: authorization::Authorizer::new(
+                None,
+                connection_file.to_path_buf(),
+                Arc::new(move |root| {
+                    config_executor
+                        .actor_context(root)
+                        .map(|ctx| ctx.config_unpinned().approvals.card_check)
+                }),
+            ),
             scopes: scope_lifetime::Tracker::new(control),
             bash: Running::default(),
         }
@@ -503,28 +512,31 @@ impl Service {
                     .spawn(async move { edge.preflight(call, folder, request, root).await });
             }
             Progress::Preflight(ready, consent) => {
-                let live = locally_bound_root(&consent.folder, root_channels, routes)
-                    .map(|_| ())
-                    .and_then(|()| {
+                let live =
+                    locally_bound_root(&consent.folder, root_channels, routes).and_then(|root| {
                         if ready.call.lifetime.ended() {
                             Err(authorization::denied())
                         } else {
-                            Ok(())
+                            Ok(root)
                         }
                     });
                 self.authorizer.set_db(ready.call.record.db.clone());
-                let decision = if live.is_ok()
-                    && !ready.call.route_cancel.is_cancelled()
-                    && !ready.call.request_cancel.token.is_cancelled()
-                {
-                    Some(self.authorizer.request_with_lifetime(
-                        consent,
-                        ready.call.lifetime.can_ask(),
-                        ready.call.lifetime.clone(),
-                    ))
-                } else {
-                    None
-                };
+                let decision = live
+                    .as_ref()
+                    .ok()
+                    .filter(|_| {
+                        !ready.call.route_cancel.is_cancelled()
+                            && !ready.call.request_cancel.token.is_cancelled()
+                    })
+                    .map(|root| {
+                        self.authorizer.request_with_lifetime(
+                            consent,
+                            root,
+                            ready.call.lifetime.can_ask(),
+                            ready.call.lifetime.clone(),
+                        )
+                    });
+                let live = live.map(|_| ());
                 self.jobs.spawn(async move {
                     let authorization = match decision {
                         Some(decision) => tokio::select! {

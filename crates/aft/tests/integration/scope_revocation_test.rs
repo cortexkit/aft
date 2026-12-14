@@ -1447,7 +1447,7 @@ fn codemode_path_outside_head_root_or_denied_by_head_policy_is_refused() {
             // The head restricts itself to its root and denies one path in it.
             std::fs::write(
                 &input.user_config_path,
-                serde_json::to_vec(&json!({"restrict_to_project_root": true})).unwrap(),
+                serde_json::to_vec(&json!({"file_access": {"outside_project": "refuse"}})).unwrap(),
             )
             .unwrap();
             let mut daemon = open_scope_daemon_session(input).await;
@@ -2333,7 +2333,7 @@ fn worker_codemode_run_uses_the_workers_root_and_frozen_params_never_the_heads()
             // access only the head (and its agent runs) hold.
             std::fs::write(
                 &input.user_config_path,
-                serde_json::to_vec(&json!({"restrict_to_project_root": true})).unwrap(),
+                serde_json::to_vec(&json!({"file_access": {"outside_project": "refuse"}})).unwrap(),
             )
             .unwrap();
             let mut daemon = open_scope_daemon_session(input).await;

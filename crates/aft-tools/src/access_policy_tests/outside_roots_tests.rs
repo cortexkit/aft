@@ -1,6 +1,5 @@
-//! `restrict_to_project_root` is the user-facing spelling of the policy's
-//! "outside roots: deny" rule. These tests pin that a configuration written
-//! before the rule existed keeps every outcome it had: the same allowed path,
+//! The `ask` and `refuse` values of `file_access.outside_project` preserve the
+//! outcomes of the old off and on values: the same allowed path,
 //! the same refusal code and the same refusal text, for reads, mutations and
 //! preserved-final-component writes, on every ask route, with and without the
 //! per-request restriction an untrusted subc consumer's calls force onto
@@ -23,12 +22,14 @@ use crate::config_resolve::{resolve_config, ConfigTier};
 use crate::context::AppContext;
 use std::path::{Path, PathBuf};
 
-/// The `aft.jsonc` user documents existing installations have: the key
-/// absent, explicitly off, and on.
+/// Current spellings of the absent, off and on cases in the legacy table.
 const EXISTING_CONFIGS: [(&str, &str); 3] = [
     ("absent", "{}"),
-    ("false", r#"{ "restrict_to_project_root": false }"#),
-    ("true", r#"{ "restrict_to_project_root": true }"#),
+    ("false", r#"{ "file_access": {"outside_project": "ask"} }"#),
+    (
+        "true",
+        r#"{ "file_access": {"outside_project": "refuse"} }"#,
+    ),
 ];
 
 const LEGACY_OUTCOMES: &str =

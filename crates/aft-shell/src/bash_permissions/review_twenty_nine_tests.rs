@@ -164,13 +164,11 @@ fn folders_named_by_options_are_write_targets() {
         unknown_cwd(asks) || asks.iter().any(|ask| ask.unreadable)
     });
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    // Folders inside the project, readers, and values that aren't folders.
+    // Folders inside the project and values that aren't folders. Even Git
+    // readers need access when they select an outside repository.
     let controls = [
         ("inside", "tar -xf a.tar -C sub"),
         ("archive-name", "tar -cf a.tar -C sub ."),
-        ("reader", "git -C ../other log --oneline"),
-        ("branch-list", "git -C ../other branch --list 'x*'"),
-        ("status", "git --work-tree=../other status"),
         ("clone-url", "git clone https://example.com/x.git"),
         (
             "clone-branch",

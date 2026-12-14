@@ -194,7 +194,9 @@ fn confined_glob_without_path_honors_the_trees_gitignore() {
         std::fs::write(root.path().join(file), "fn token() {}\n").unwrap();
     }
     let ctx = context(root.path(), storage.path(), None);
-    ctx.update_config(|config| config.restrict_to_project_root = false);
+    ctx.update_config(|config| {
+        config.file_access.outside_project = aft_base::config::OutsideProject::Ask
+    });
     let route = identity(root.path(), "designer", 7, true);
     catalog(
         json!({"preset":"worker", "params":{"confine":"root"}}),
@@ -2897,7 +2899,9 @@ fn siblings_catalog_refuses_outside_checkout_and_dotdot_escape() {
     std::fs::create_dir_all(root.join(".git")).unwrap();
     std::fs::create_dir_all(outside.join(".git")).unwrap();
     let ctx = context(&root, &dir.path().join("store"), None);
-    ctx.update_config(|config| config.restrict_to_project_root = false);
+    ctx.update_config(|config| {
+        config.file_access.outside_project = aft_base::config::OutsideProject::Ask
+    });
     let worker = identity(&root, "siblings-outside", 7, true);
     for sibling in [outside.clone(), root.join("..").join("unrelated-checkout")] {
         assert_siblings_refused(
@@ -2923,7 +2927,9 @@ fn siblings_catalog_refuses_symlink_to_outside_checkout() {
     std::os::unix::fs::symlink(outside.path(), &link).unwrap();
     let ctx = context(root.path(), storage.path(), None);
     let worker = identity(root.path(), "siblings-symlink", 7, true);
-    ctx.update_config(|config| config.restrict_to_project_root = false);
+    ctx.update_config(|config| {
+        config.file_access.outside_project = aft_base::config::OutsideProject::Ask
+    });
     // The link's target is named, as the path that was refused.
     assert_siblings_refused(
         catalog(
@@ -3591,7 +3597,9 @@ async fn siblings_submit_refuses_withdrawn_catalog_grant_before_daemon_contact()
         storage.path(),
         Some(daemon.connection().clone()),
     );
-    ctx.update_config(|config| config.restrict_to_project_root = false);
+    ctx.update_config(|config| {
+        config.file_access.outside_project = aft_base::config::OutsideProject::Ask
+    });
     let mut head = identity(root.path(), "siblings-submit-head", 7, true);
     let stamp = Arc::get_mut(&mut head.0).unwrap().scope.as_mut().unwrap();
     stamp.kind = subc_protocol::scope::ScopeKind::Head;

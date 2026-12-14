@@ -1,0 +1,15 @@
+{
+  "sandbox": {
+    "escape": "allow"
+  },
+  "harnesses": {
+    "opencode": {
+      "sandbox": {
+        "escape": "allow",
+        "profile": {
+          "worker": "strict"
+        }
+      }
+    }
+  }
+}

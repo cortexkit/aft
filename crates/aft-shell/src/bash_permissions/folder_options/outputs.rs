@@ -7,7 +7,10 @@
 //! like a file command's operand; a value it can't place leaves the line's
 //! directory unknown.
 
-use super::{join, literal_start, read_word, tar_letters, write_options, FolderWord, Found, Spec};
+use super::{
+    join, literal_start, option_words, read_word, tar_letters, write_options, FolderWord, Found,
+    Spec,
+};
 use crate::bash_parse::decode_literal_word;
 
 /// The files and folders `head words…` (its words as written) writes
@@ -29,17 +32,64 @@ pub(super) fn output_paths(head: &str, words: &[&str]) -> Vec<FolderWord> {
         "7z" | "7za" | "7zr" | "7zz" => seven_zip(words),
         "cmake" => cmake(words),
         "curl" => curl(words),
-        "cc" | "gcc" | "clang" | "c++" | "g++" | "clang++" => write_options(
-            &Spec {
-                short: "o",
-                long: &["output"],
-                ..Spec::default()
-            },
-            words,
-        ),
+        "cc" | "gcc" | "clang" | "c++" | "g++" | "clang++" => compiler(words),
         _ if python(head) => python_module(words),
         _ => Vec::new(),
     }
+}
+
+fn compiler(words: &[&str]) -> Vec<FolderWord> {
+    let spec = Spec {
+        short: "o",
+        long: &["output"],
+        values: "IDLlUBx",
+        ..Spec::default()
+    };
+    let mut out = Vec::new();
+    let mut args = words.iter().copied();
+    while let Some(raw) = args.next() {
+        let literal = decode_literal_word(raw);
+        let text = literal.as_deref().unwrap_or_else(|| literal_start(raw));
+        if matches!(
+            text,
+            "-aux-info" | "-serialize-diagnostics" | "--serialize-diagnostics"
+        ) || matches!(text, "-MF" | "-MJ")
+        {
+            out.extend(args.next().map(|value| FolderWord::Raw(value.to_owned())));
+            continue;
+        }
+        if let Some(value) = text
+            .strip_prefix("-MF")
+            .or_else(|| text.strip_prefix("-MJ"))
+        {
+            out.push(match literal {
+                Some(_) => FolderWord::Raw(super::super::indirect::quote(value)),
+                None if raw.starts_with("-MF") || raw.starts_with("-MJ") => {
+                    FolderWord::Raw(raw[3..].to_owned())
+                }
+                None => FolderWord::Unknown,
+            });
+            continue;
+        }
+        match text {
+            "-Xclang" | "-Xlinker" | "-isystem" | "-iquote" | "-idirafter" | "-include"
+            | "-imacros" | "-MT" | "-MQ" | "--sysroot" | "-target" => {
+                args.next();
+                continue;
+            }
+            _ => {}
+        }
+        match read_word(&spec, raw) {
+            Found::End => break,
+            Found::Next => out.extend(args.next().map(|value| FolderWord::Raw(value.to_owned()))),
+            Found::Attached(value) => out.push(value),
+            Found::SkipNext => {
+                args.next();
+            }
+            Found::Nothing => {}
+        }
+    }
+    out
 }
 
 /// File operands and the values of any output options. Unless an option
@@ -75,9 +125,14 @@ fn operands(words: &[&str], spec: Option<&Spec>) -> Vec<FolderWord> {
     out
 }
 
-/// Where `rsync` copies to, in every way it may read its words (see
-/// `copy_options`), and the directories it updates by hardlinking from
-/// them. A remote `host:path` destination isn't local.
+enum RsyncReceiver<'a> {
+    Remote,
+    Local(&'a str),
+    Unknown,
+}
+
+/// Where `rsync` may write, in every way it may read the words. Only a
+/// known remote receiver rules out local receiver-side writes.
 fn rsync(words: &[&str]) -> Vec<FolderWord> {
     let decoded: Vec<Option<String>> = words.iter().map(|word| decode_literal_word(word)).collect();
     let Some(readings) = super::super::copy_options::readings("rsync", &decoded) else {
@@ -85,30 +140,62 @@ fn rsync(words: &[&str]) -> Vec<FolderWord> {
     };
     let mut out = Vec::new();
     for reading in &readings {
-        let Some((destination, _)) = reading.split() else {
-            continue;
-        };
-        match destination {
-            None => out.push(FolderWord::Unknown),
+        let destination = reading
+            .split()
+            .map(|(destination, _)| destination.as_deref());
+        let receiver = match destination.flatten() {
             Some(text)
                 if text
                     .split_once(':')
-                    .is_some_and(|(host, _)| !host.contains('/')) => {}
-            Some(text) => {
-                let destination = FolderWord::Raw(super::super::indirect::quote(text));
-                // Rsync reads a relative link-dest from its destination.
-                for dir in &reading.link_destinations {
-                    out.push(match dir {
-                        Some(dir) => join(
-                            Some(destination.clone()),
-                            FolderWord::Raw(super::super::indirect::quote(dir)),
-                        ),
-                        None => FolderWord::Unknown,
-                    });
-                }
-                out.push(destination);
+                    .is_some_and(|(host, _)| !host.is_empty() && !host.contains('/')) =>
+            {
+                RsyncReceiver::Remote
+            }
+            Some(text) => RsyncReceiver::Local(text),
+            None => RsyncReceiver::Unknown,
+        };
+        let base = match receiver {
+            RsyncReceiver::Local(text) => {
+                Some(FolderWord::Raw(super::super::indirect::quote(text)))
+            }
+            RsyncReceiver::Remote | RsyncReceiver::Unknown => None,
+        };
+        for (option, value) in &reading.auxiliary_outputs {
+            let receiver_side = matches!(*option, "backup-dir" | "partial-dir" | "temp-dir");
+            if receiver_side && matches!(receiver, RsyncReceiver::Remote) {
+                continue;
+            }
+            let Some(path) = value.as_deref() else {
+                out.push(FolderWord::Unknown);
+                continue;
+            };
+            let raw = super::super::indirect::quote(path);
+            if matches!(*option, "write-batch" | "only-write-batch") {
+                out.push(FolderWord::Parent(raw)); // Rsync also creates a .sh beside the batch.
+                continue;
+            }
+            if receiver_side && base.is_some() {
+                out.push(join(base.clone(), FolderWord::Raw(raw.clone())));
+            }
+            out.push(FolderWord::Raw(raw));
+        }
+        if !matches!(receiver, RsyncReceiver::Remote) {
+            // A relative link-dest is based at the destination. If that base
+            // is unknown, keep the named directory and ask about the command.
+            for dir in &reading.link_destinations {
+                out.push(match dir {
+                    Some(dir) => join(
+                        base.clone(),
+                        FolderWord::Raw(super::super::indirect::quote(dir)),
+                    ),
+                    None => FolderWord::Unknown,
+                });
             }
         }
+        if matches!(receiver, RsyncReceiver::Unknown) && destination.is_some() {
+            out.push(FolderWord::Unknown);
+        }
+        out.extend(base);
     }
     out
 }
@@ -117,17 +204,58 @@ fn rsync(words: &[&str]) -> Vec<FolderWord> {
 /// archive writes. One that only extracts, lists or compares reads it; a
 /// line where the scan sees no mode is read as writing.
 fn tar_archive(words: &[&str]) -> Vec<FolderWord> {
-    let spec = Spec {
-        short: "f",
-        long: &["file"],
-        values: "bCFgHIKLNTVX",
+    const VALUES: &str = "bCFfgHIKLNTVX";
+    const LONG_VALUES: &[&str] = &[
+        "blocking-factor",
+        "directory",
+        "exclude",
+        "exclude-from",
+        "file",
+        "files-from",
+        "format",
+        "group",
+        "group-map",
+        "index-file",
+        "info-script",
+        "label",
+        "listed-incremental",
+        "mode",
+        "mtime",
+        "newer",
+        "newer-mtime",
+        "owner",
+        "owner-map",
+        "rsh-command",
+        "strip-components",
+        "suffix",
+        "tape-length",
+        "to-command",
+        "transform",
+        "use-compress-program",
+        "volno-file",
+        "xform",
+    ];
+    let options = Spec {
+        values: VALUES,
+        long_values: LONG_VALUES,
         bundles: true,
         abbreviate: true,
         ..Spec::default()
     };
     let mut writes = false;
     let mut reads = false;
-    for (index, raw) in words.iter().enumerate() {
+    let old_style = words
+        .first()
+        .and_then(|raw| decode_literal_word(raw))
+        .filter(|text| !text.starts_with('-'));
+    let (_, index) = tar_letters(&options, words);
+    let rest = words.get(index..).unwrap_or_default();
+    for (index, raw) in old_style
+        .iter()
+        .map(String::as_str)
+        .chain(option_words(&options, rest))
+        .enumerate()
+    {
         let Some(word) = decode_literal_word(raw) else {
             continue;
         };
@@ -145,7 +273,7 @@ fn tar_archive(words: &[&str]) -> Vec<FolderWord> {
             continue;
         } else if let Some(letters) = word.strip_prefix('-') {
             letters
-        } else if index == 0 {
+        } else if index == 0 && old_style.is_some() {
             // Old-style letters without a dash.
             word.as_str()
         } else {
@@ -158,16 +286,26 @@ fn tar_archive(words: &[&str]) -> Vec<FolderWord> {
                 _ => {}
             }
             // After a dash the rest of the word is this letter's value.
-            if word.starts_with('-') && (spec.values.contains(letter) || letter == 'f') {
+            if word.starts_with('-') && VALUES.contains(letter) {
                 break;
             }
         }
     }
-    if reads && !writes {
-        return Vec::new();
-    }
-    let (mut out, index) = tar_letters(&spec, words);
-    out.extend(write_options(&spec, &words[index..]));
+    let spec = if reads && !writes {
+        Spec {
+            long: &["index-file", "volno-file"],
+            ..options
+        }
+    } else {
+        Spec {
+            short: "fg",
+            long: &["file", "listed-incremental", "index-file", "volno-file"],
+            values: "bCFHIKLNTVX",
+            ..options
+        }
+    };
+    let (mut out, _) = tar_letters(&spec, words);
+    out.extend(write_options(&spec, rest));
     out
 }
 
@@ -243,10 +381,37 @@ const CMAKE_FOLDERS: &[&str] = &[
 /// folders a `-D` definition of one of [`CMAKE_FOLDERS`] names
 /// (`-DCMAKE_INSTALL_PREFIX=DIR`, `-D CMAKE_INSTALL_PREFIX:PATH=DIR`).
 fn cmake(words: &[&str]) -> Vec<FolderWord> {
-    if let Some(at) = words
-        .iter()
-        .position(|word| decode_literal_word(word).as_deref() == Some("-E"))
-    {
+    let spec = Spec {
+        long: &["trace-redirect", "profiling-output", "graphviz"],
+        long_values: &[
+            "toolchain",
+            "install-prefix",
+            "trace-source",
+            "profiling-format",
+            "preset",
+            "build",
+            "install",
+            "prefix",
+        ],
+        values: "DSBGCATU",
+        ..Spec::default()
+    };
+    let mut args = words.iter().enumerate();
+    let mut exec = None;
+    while let Some((at, raw)) = args.next() {
+        if decode_literal_word(raw).as_deref() == Some("-E") {
+            exec = Some(at);
+            break;
+        }
+        match read_word(&spec, raw) {
+            Found::End => break,
+            Found::SkipNext | Found::Next => {
+                args.next();
+            }
+            _ => {}
+        }
+    }
+    if let Some(at) = exec {
         let Some(tool) = words.get(at + 1) else {
             return Vec::new();
         };
@@ -282,7 +447,7 @@ fn cmake(words: &[&str]) -> Vec<FolderWord> {
             Some(_) => Vec::new(),
         };
     }
-    let mut out = Vec::new();
+    let mut out = write_options(&spec, words);
     let mut index = 0;
     while let Some(raw) = words.get(index) {
         index += 1;
@@ -298,7 +463,14 @@ fn cmake(words: &[&str]) -> Vec<FolderWord> {
                 None => continue,
             },
             _ if start.starts_with("-D") => (*raw, 2),
-            _ => continue,
+            _ => {
+                match read_word(&spec, raw) {
+                    Found::End => break,
+                    Found::SkipNext | Found::Next => index += 1,
+                    _ => {}
+                }
+                continue;
+            }
         };
         if let Some(folder) = cmake_definition(definition, skip) {
             out.push(folder);
@@ -342,8 +514,10 @@ fn cmake_definition(raw: &str, skip: usize) -> Option<FolderWord> {
 }
 
 /// The files `curl` writes (`-o`, `--dump-header`, `--cookie-jar`, trace
-/// and log files) and the `--output-dir` folder, which it puts in front of
-/// each output name.
+/// and log files, the HSTS, Alt-Svc and TLS session caches it rewrites)
+/// and the `--output-dir` folder, which it puts in front of each output
+/// name. A config file (`-K`) may set any output, and so may a `-w`
+/// format that uses `%output{FILE}`, so those are unknown.
 fn curl(words: &[&str]) -> Vec<FolderWord> {
     const VALUES: &str = "AbCdEeFHKmPQrTtUuwXxYyz";
     let files = Spec {
@@ -357,6 +531,9 @@ fn curl(words: &[&str]) -> Vec<FolderWord> {
             "stderr",
             "libcurl",
             "etag-save",
+            "hsts",
+            "alt-svc",
+            "ssl-sessions",
         ],
         values: VALUES,
         bundles: true,
@@ -380,6 +557,36 @@ fn curl(words: &[&str]) -> Vec<FolderWord> {
     }
     out.extend(files);
     out.extend(folders);
+    let config = Spec {
+        short: "K",
+        long: &["config"],
+        values: "AbCdEeFHmPQrTtUuwXxYyzoDc",
+        bundles: true,
+        abbreviate: true,
+        ..Spec::default()
+    };
+    if !write_options(&config, words).is_empty() {
+        out.push(FolderWord::Unknown);
+    }
+    let formats = Spec {
+        short: "w",
+        long: &["write-out"],
+        values: "AbCdEeFHKmPQrTtUuXxYyzoDc",
+        bundles: true,
+        abbreviate: true,
+        ..Spec::default()
+    };
+    for format in write_options(&formats, words) {
+        // `@FILE` reads the format from a file.
+        let names_file = match &format {
+            FolderWord::Raw(raw) => decode_literal_word(raw)
+                .is_none_or(|text| text.starts_with('@') || text.contains("%output{")),
+            _ => true,
+        };
+        if names_file {
+            out.push(FolderWord::Unknown);
+        }
+    }
     out
 }
 
@@ -467,7 +674,8 @@ mod tests {
             .map(|folder| match folder {
                 FolderWord::Raw(raw) => raw,
                 FolderWord::Chain(words) => words.join(" | "),
-                FolderWord::Unknown => "?".to_owned(),
+                FolderWord::Unknown | FolderWord::Unreadable => "?".to_owned(),
+                FolderWord::Parent(raw) => format!("{raw}/.."),
             })
             .collect()
     }

@@ -1,5 +1,14 @@
 {
-  "restrict_to_project_root": true,
+  "file_access": {
+    "outside_project": "ask"
+  },
+  "harnesses": {
+    "pi": {
+      "file_access": {
+        "outside_project": "refuse"
+      }
+    }
+  },
   "semantic": {
     "backend": "ollama",
     "base_url": "http://localhost:11434",

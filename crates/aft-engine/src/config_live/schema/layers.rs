@@ -9,15 +9,18 @@ pub(crate) fn user_only(path: &str) -> bool {
         "github",
         "gh_shim",
         "auto_update",
+        "approvals",
         "index.roots",
         "shell.env_provider",
         "lsp.servers",
         "lsp.versions",
         "lsp.disabled",
+        "bash.project_filters",
         "bash.runon_env",
         "storage",
         "durability",
         "memory",
+        "sandbox.escape",
         "sandbox.read_deny",
         "sandbox.write_allow",
         "disabled_tools",
@@ -50,7 +53,7 @@ pub(crate) fn user_only(path: &str) -> bool {
             | "type_checker_timeout_secs"
             | "backup.enabled"
             | "backup.max_depth"
-            | "restrict_to_project_root"
+            | "file_access.outside_project"
             | "url_fetch_allow_private"
     )
 }

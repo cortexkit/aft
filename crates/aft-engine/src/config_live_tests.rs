@@ -4,9 +4,261 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use super::*;
-use crate::config::Config;
+use crate::config::{Config, OutsideProject, ProjectFilters};
 use crate::context::AppContext;
 use crate::parser::TreeSitterProvider;
+
+struct OutsideProjectFiles {
+    dir: tempfile::TempDir,
+    ctx: AppContext,
+    user: PathBuf,
+    project: PathBuf,
+}
+
+impl OutsideProjectFiles {
+    fn new(initial: OutsideProject) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("user.jsonc");
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let project = root.join("aft.jsonc");
+        let user_doc = Self::doc(initial);
+        std::fs::write(&user, &user_doc).unwrap();
+        std::fs::write(&project, "{}").unwrap();
+        let mut config = crate::config_resolve::resolve_config(&[approved_tier(
+            json!({"file_access": {"outside_project": initial}}),
+        )])
+        .config;
+        config.project_root = Some(root);
+        config.storage_dir = Some(dir.path().join("store"));
+        let sources = ConfigSources {
+            prepared_bind_snapshot_id: None,
+            approved_user: None,
+            user: TierSource {
+                tier: "user",
+                path: Some(user.clone()),
+                text: Some(user_doc),
+                from_file: true,
+            },
+            project: TierSource {
+                tier: "project",
+                path: Some(project.clone()),
+                text: Some("{}".into()),
+                from_file: true,
+            },
+            connected: config.clone(),
+            owns_user_watch: false,
+        };
+        let ctx = AppContext::new(Box::new(crate::language::StubProvider), config);
+        *ctx.config_live().sources.lock() = Some(sources);
+        Self {
+            dir,
+            ctx,
+            user,
+            project,
+        }
+    }
+
+    fn doc(value: OutsideProject) -> String {
+        json!({"file_access": {"outside_project": value}}).to_string()
+    }
+
+    fn write_user(&self, value: OutsideProject) {
+        std::fs::write(&self.user, Self::doc(value)).unwrap();
+    }
+}
+
+#[test]
+fn outside_project_reload_holds_all_concurrent_project_loosenings() {
+    for (before, after) in [
+        (OutsideProject::Ask, OutsideProject::Allow),
+        (OutsideProject::Refuse, OutsideProject::Ask),
+        (OutsideProject::Refuse, OutsideProject::Allow),
+    ] {
+        for delete in [false, true] {
+            let f = OutsideProjectFiles::new(before);
+            f.write_user(after);
+            if delete {
+                std::fs::remove_file(&f.project).unwrap();
+            } else {
+                std::fs::write(&f.project, r#"{"format_on_edit":true}"#).unwrap();
+            }
+            let outcome = reload_config_now(&f.ctx);
+            assert!(
+                matches!(&outcome, ReloadOutcome::Reloaded { held, .. } if held == &["file_access.outside_project"]),
+                "{before:?} -> {after:?}, deleted={delete}: {outcome:?}"
+            );
+            assert_eq!(f.ctx.config().file_access.outside_project, before);
+
+            std::fs::write(&f.project, "{}").unwrap();
+            let outcome = reload_config_now(&f.ctx);
+            assert!(
+                matches!(&outcome, ReloadOutcome::Reloaded { applied, held, .. } if applied.contains(&"file_access.outside_project") && held.is_empty()),
+                "{outcome:?}"
+            );
+            assert_eq!(f.ctx.config().file_access.outside_project, after);
+        }
+    }
+}
+
+#[test]
+fn project_filters_change_the_next_compression_after_reload_or_configure() {
+    use crate::compress::{
+        compress, compress_with_registry_exit_code, project_filter_dir, user_filter_dir,
+    };
+    use crate::harness::Harness;
+
+    const PROJECT_COMMAND: &str = "project-filter-fixture";
+    const USER_COMMAND: &str = "user-filter-fixture";
+    const RAW: &str = "fixture chatter\nkeep this line\n";
+    let doc = |policy| json!({"bash": {"compress": true, "project_filters": policy}});
+    let resolve =
+        |policy| crate::config_resolve::resolve_config(&[approved_tier(doc(policy))]).config;
+
+    for subc in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("user.jsonc");
+        let root = dir.path().join("project");
+        let storage = dir.path().join("store");
+        for (command, filters) in [
+            (PROJECT_COMMAND, project_filter_dir(&root)),
+            (USER_COMMAND, user_filter_dir(&storage, Harness::Pi)),
+        ] {
+            std::fs::create_dir_all(&filters).unwrap();
+            std::fs::write(
+                filters.join("fixture.toml"),
+                format!("[filter]\nmatches = [\"{command}\"]\n[strip]\npatterns = ['^fixture chatter$']\n"),
+            )
+            .unwrap();
+        }
+        let mut initial = resolve(ProjectFilters::Always);
+        initial.harness = Some(Harness::Pi);
+        initial.project_root = Some(root.clone());
+        initial.storage_dir = Some(storage.clone());
+        let ctx = AppContext::new(Box::new(crate::language::StubProvider), initial.clone());
+        if subc {
+            let user_doc = doc(ProjectFilters::Always).to_string();
+            std::fs::write(&user, &user_doc).unwrap();
+            *ctx.config_live().sources.lock() = Some(ConfigSources {
+                prepared_bind_snapshot_id: None,
+                approved_user: None,
+                user: TierSource {
+                    tier: "user",
+                    path: Some(user.clone()),
+                    text: Some(user_doc),
+                    from_file: true,
+                },
+                project: TierSource {
+                    tier: "project",
+                    path: None,
+                    text: None,
+                    from_file: false,
+                },
+                connected: initial,
+                owns_user_watch: false,
+            });
+        }
+
+        let foreground = || {
+            compress(
+                PROJECT_COMMAND,
+                RAW.into(),
+                ctx.config().experimental_bash_compress,
+                &ctx.filter_registry(),
+            )
+            .text
+        };
+        // The watchdog captures the shared handle once; it never asks the
+        // context to load filters when it compresses a completion.
+        let shared = ctx.shared_filter_registry();
+        let enabled = ctx.bash_compress_flag();
+        let watchdog = move |command| {
+            assert!(enabled.load(std::sync::atomic::Ordering::Relaxed));
+            compress_with_registry_exit_code(command, RAW, Some(0), &shared.read().unwrap()).text
+        };
+        assert!(!watchdog(PROJECT_COMMAND).contains("fixture chatter"));
+        for policy in [ProjectFilters::TrustedOnly, ProjectFilters::Always] {
+            let rebuilds = ctx.filter_registry_rebuild_count_for_test();
+            if subc {
+                std::fs::write(&user, doc(policy).to_string()).unwrap();
+                let outcome = reload_config_now(&ctx);
+                assert!(
+                    matches!(&outcome, ReloadOutcome::Reloaded { applied, .. }
+                    if applied == &["bash.project_filters"]),
+                    "{outcome:?}"
+                );
+            } else {
+                let _pin = ctx.pin_config();
+                let mut next = (*ctx.config()).clone();
+                next.bash.project_filters = resolve(policy).bash.project_filters;
+                // Plugin configure publishes on a pinned request before
+                // it enqueues deferred maintenance.
+                ctx.set_config(next);
+            }
+            let published = ctx.config();
+            assert_eq!(published.bash.project_filters, policy);
+            assert_eq!(published.project_root.as_deref(), Some(root.as_path()));
+            assert!(!crate::compress::trust::is_project_trusted(
+                published.storage_dir.as_deref(),
+                &root
+            ));
+            assert_eq!(ctx.filter_registry_rebuild_count_for_test(), rebuilds);
+            assert!(!ctx.filter_registry_loaded());
+
+            // Read the captured handle first, with no foreground or
+            // maintenance call to warm the registry for the watchdog.
+            let expected_chatter = policy == ProjectFilters::TrustedOnly;
+            for output in [watchdog(PROJECT_COMMAND), foreground()] {
+                assert!(output.contains("keep this line"), "{output:?}");
+                assert_eq!(
+                    output.contains("fixture chatter"),
+                    expected_chatter,
+                    "{output:?}"
+                );
+            }
+            assert!(!watchdog(USER_COMMAND).contains("fixture chatter"));
+            assert_eq!(ctx.filter_registry_rebuild_count_for_test(), rebuilds + 1);
+        }
+    }
+}
+
+#[test]
+fn outside_project_user_file_edit_changes_the_next_request() {
+    use crate::access_policy::{ask_route_guard, AskRoute, ACCESS_ASK_REQUIRED};
+
+    let f = OutsideProjectFiles::new(OutsideProject::Ask);
+    let target = f.dir.path().join("outside.txt");
+    std::fs::write(&target, "outside the project").unwrap();
+    let _route = ask_route_guard(Some(AskRoute::Consent {
+        once: Vec::new(),
+        launch: None,
+    }));
+    let read = |id| {
+        let _pin = f.ctx.pin_config();
+        f.ctx.validate_read_path(id, "session", &target)
+    };
+    assert_eq!(read("ask").unwrap_err().data["code"], ACCESS_ASK_REQUIRED);
+    for (setting, code) in [
+        (OutsideProject::Allow, None),
+        (OutsideProject::Refuse, Some("path_outside_root")),
+    ] {
+        f.write_user(setting);
+        let outcome = reload_config_now(&f.ctx);
+        assert!(
+            matches!(&outcome, ReloadOutcome::Reloaded { applied, held, .. } if applied == &["file_access.outside_project"] && held.is_empty()),
+            "{outcome:?}"
+        );
+        let result = read("after-reload");
+        match code {
+            Some(code) => assert_eq!(result.unwrap_err().data["code"], code),
+            None => assert!(result.is_ok(), "{result:?}"),
+        }
+        assert_eq!(
+            f.ctx.build_status_snapshot()["features"]["file_access"]["outside_project"],
+            json!(setting)
+        );
+    }
+}
 
 fn approved_tier(doc: serde_json::Value) -> ConfigTier {
     ConfigTier {
@@ -293,13 +545,13 @@ fn reload_log_line_names_applied_and_deferred_keys() {
         "/p",
         &["bash.enabled"],
         &["disabled_tools"],
-        &["restrict_to_project_root (user-only)".to_string()],
+        &["file_access.outside_project (user-only)".to_string()],
     );
     assert_eq!(
         line,
         "config reload root=/p applied=[bash.enabled] deferred=[disabled_tools] \
          (deferred keys apply on next connect/restart) \
-         dropped=[restrict_to_project_root (user-only)] (project may only tighten)"
+         dropped=[file_access.outside_project (user-only)] (project may only tighten)"
     );
 }
 

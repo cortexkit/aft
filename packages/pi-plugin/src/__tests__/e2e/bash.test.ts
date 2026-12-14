@@ -80,7 +80,7 @@ maybeDescribe("e2e bash command (Pi adapter + bridge + Rust)", () => {
       { timeoutMs: 60_000, ...bridgeOptions },
       configureParamsFromLegacyOverrides({
         project_root: h.tempDir,
-        restrict_to_project_root: false,
+        file_access: { outside_project: "ask" },
         storage_dir: join(h.tempDir, ".aft-storage"),
         harness: "pi",
         ...configOverrides,

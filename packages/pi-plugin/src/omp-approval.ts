@@ -19,7 +19,7 @@
  * symbolic links, reads patch targets, and reports `exec` when a path cannot
  * be resolved or a patch's targets cannot be read. (Arguments the tool's own
  * preparation rejects keep the tool's tier: that call fails before running.)
- * The engine still enforces its floors and `restrict_to_project_root`.
+ * The engine still enforces its floors and `file_access.outside_project`.
  *
  * Upstream Pi has no approval gate and gets no `approval` field.
  */

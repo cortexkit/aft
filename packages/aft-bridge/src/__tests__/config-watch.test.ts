@@ -27,12 +27,27 @@ import {
   startLiveConfigReload,
   watchAftConfigFiles,
 } from "../config-watch.js";
+import {
+  ConfigRejectedError,
+  removedConfigKeyErrors,
+  translateConfigDocument,
+} from "../feature-config.js";
+import {
+  type CardCheck,
+  DEFAULT_PROJECT_FILTERS,
+  type OutsideProject,
+  resolveCardCheck,
+  resolveSandboxEscape,
+  type SandboxEscape,
+} from "../settings-shape.js";
 
 type TestConfig = {
   remote_exec?: { enabled?: boolean; project_off?: boolean; default_demand?: string };
   durability?: { macos_full_sync?: boolean };
   lsp?: { idle_minutes?: number | "never"; max_servers?: number; worker_rust_analyzers?: number };
-  restrict_to_project_root?: boolean;
+  file_access?: { outside_project?: OutsideProject };
+  approvals?: { card_check?: CardCheck };
+  sandbox?: { escape?: SandboxEscape; profile?: { head: "strict" | "standard" } };
   disabled_tools?: string[];
   bash?: boolean | Record<string, unknown>;
   inspect?: Record<string, unknown>;
@@ -45,6 +60,7 @@ function resolveBash(config: TestConfig): ResolvedBashForLiveReload & Record<str
   return {
     enabled: top !== false,
     compress: top === true || (object.compress ?? true) === true,
+    project_filters: object.project_filters === "always" ? "always" : DEFAULT_PROJECT_FILTERS,
     background: top === true || (object.background ?? true) === true,
     host_fallback: object.host_fallback === true,
     subagent_background: object.subagent_background !== false,
@@ -131,17 +147,20 @@ describe("applyLiveConfigKeys", () => {
     expect(rule?.loosens(undefined, 0)).toBe(false);
   });
   test("applies a live key and defers the rest", () => {
-    const current: TestConfig = { restrict_to_project_root: false, disabled_tools: [] };
-    const next: TestConfig = { restrict_to_project_root: true, disabled_tools: ["aft_zoom"] };
+    const current: TestConfig = { file_access: { outside_project: "ask" }, disabled_tools: [] };
+    const next: TestConfig = {
+      file_access: { outside_project: "refuse" },
+      disabled_tools: ["aft_zoom"],
+    };
 
     const result = applyLiveConfigKeys(current, next, KEYS);
 
-    expect(result.applied).toEqual(["restrict_to_project_root"]);
+    expect(result.applied).toEqual(["file_access.outside_project"]);
     expect(result.deferred).toEqual(["disabled_tools"]);
-    expect(result.config.restrict_to_project_root).toBe(true);
+    expect(result.config.file_access?.outside_project).toBe("refuse");
     expect(result.config.disabled_tools).toEqual([]);
     // The caller's old snapshot is not mutated.
-    expect(current.restrict_to_project_root).toBe(false);
+    expect(current.file_access?.outside_project).toBe("ask");
   });
   test("bash.env changes apply to future commands without a reconnect", () => {
     const current: TestConfig = { bash: { env: { TZ: "UTC" } } };
@@ -150,6 +169,57 @@ describe("applyLiveConfigKeys", () => {
     expect(result.applied).toContain("bash.env");
     expect(result.deferred).toEqual([]);
     expect(result.config).toMatchObject(next);
+  });
+
+  test("approvals.card_check applies live and resets to tap when removed", () => {
+    const current: TestConfig = { approvals: { card_check: "tap" }, disabled_tools: [] };
+    const next: TestConfig = {
+      approvals: { card_check: "tap_and_check" },
+      disabled_tools: ["aft_zoom"],
+    };
+    const tightened = applyLiveConfigKeys(current, next, KEYS);
+    expect(tightened.applied).toEqual(["approvals.card_check"]);
+    expect(tightened.deferred).toEqual(["disabled_tools"]);
+    expect(tightened.config.approvals?.card_check).toBe("tap_and_check");
+    expect(current.approvals?.card_check).toBe("tap");
+
+    const reset = applyLiveConfigKeys(tightened.config, { disabled_tools: [] }, KEYS);
+    expect(reset.applied).toEqual(["approvals.card_check"]);
+    expect(reset.config.approvals?.card_check).toBeUndefined();
+    expect(resolveCardCheck(reset.config.approvals)).toBe("tap");
+  });
+
+  test("bash.project_filters applies live without changing boolean compression", () => {
+    const current: TestConfig = { bash: { compress: false, runon_env: ["TZ"] } };
+    const next: TestConfig = { bash: { compress: true, project_filters: "always" } };
+
+    const enabled = applyLiveConfigKeys(current, next, KEYS);
+    expect(enabled.applied).toEqual(["bash.project_filters"]);
+    expect(enabled.deferred).toContain("bash.compress");
+    expect(enabled.config.bash).toMatchObject({
+      compress: false,
+      project_filters: "always",
+      runon_env: ["TZ"],
+    });
+    const reset = applyLiveConfigKeys(enabled.config, current, KEYS);
+    expect(reset.applied).toEqual(["bash.project_filters"]);
+    expect(reset.config.bash).toMatchObject({ compress: false, project_filters: "trusted_only" });
+  });
+
+  test("sandbox.escape applies live without changing the sandbox profile", () => {
+    const current: TestConfig = { sandbox: { profile: { head: "strict" } } };
+    const next: TestConfig = { sandbox: { escape: "allow", profile: { head: "standard" } } };
+
+    const updated = applyLiveConfigKeys(current, next, KEYS);
+    expect(updated.applied).toEqual(["sandbox.escape"]);
+    expect(updated.deferred).toEqual(["sandbox.profile.head"]);
+    expect(updated.config.sandbox).toEqual({ escape: "allow", profile: { head: "strict" } });
+    expect(current.sandbox?.escape).toBeUndefined();
+
+    const reset = applyLiveConfigKeys(updated.config, current, KEYS);
+    expect(reset.applied).toEqual(["sandbox.escape"]);
+    expect(reset.config.sandbox).toEqual({ profile: { head: "strict" } });
+    expect(resolveSandboxEscape(reset.config.sandbox)).toBe("ask");
   });
 
   test("a live bash key keeps every other bash setting as loaded", () => {
@@ -166,8 +236,8 @@ describe("applyLiveConfigKeys", () => {
   });
 
   test("the log line names applied and deferred keys", () => {
-    expect(liveConfigReloadLogLine(["restrict_to_project_root"], ["disabled_tools"])).toBe(
-      "config reload applied=[restrict_to_project_root] deferred=[disabled_tools] (deferred keys apply on next connect/restart)",
+    expect(liveConfigReloadLogLine(["file_access.outside_project"], ["disabled_tools"])).toBe(
+      "config reload applied=[file_access.outside_project] deferred=[disabled_tools] (deferred keys apply on next connect/restart)",
     );
   });
 });
@@ -194,6 +264,7 @@ describe("startLiveConfigReload", () => {
       initialSources,
       initialProjectText,
       keys: KEYS,
+      securityKeys: aftLiveSecurityKeys(KEYS),
       getConfig: () => config,
       setConfig: (next) => {
         config = next;
@@ -214,66 +285,115 @@ describe("startLiveConfigReload", () => {
   }
 
   test("an invalid file keeps the last valid config and is reported once", () => {
-    const h = harness({ restrict_to_project_root: true });
+    const h = harness({ file_access: { outside_project: "refuse" } });
     h.loads({ ok: false, message: "AFT config at /x failed to parse: bad" });
 
     h.reload.reload();
     h.reload.reload();
 
-    expect(h.config().restrict_to_project_root).toBe(true);
+    expect(h.config().file_access?.outside_project).toBe("refuse");
     expect(h.errors).toEqual([`AFT config at /x failed to parse: bad. ${CONFIG_LIVE_KEEP_NOTE}`]);
+  });
+
+  test("a retired key beside scalar file_access keeps the published allow", () => {
+    const h = harness({ file_access: { outside_project: "allow" } });
+    const candidate = { restrict_to_project_root: true, file_access: false };
+    // Both plugin loaders leave the rewrite to the binary and validate the clean copy.
+    expect(removedConfigKeyErrors(candidate, undefined, false)).toEqual([]);
+    try {
+      translateConfigDocument(candidate, "user");
+      throw new Error("expected to reject the untranslatable retired key");
+    } catch (error) {
+      if (!(error instanceof ConfigRejectedError)) throw error;
+      h.loads({ ok: false, message: error.message });
+    }
+    expect(h.reload.reload()).toBeNull();
+    expect(h.config().file_access?.outside_project).toBe("allow");
+    expect(h.errors[0]).toContain("use `file_access.outside_project` instead");
+    expect(h.errors[0]).toEndWith(CONFIG_LIVE_KEEP_NOTE);
   });
 
   test("a load that no longer read a file it relied on keeps the last valid config", () => {
     // The file vanished before the loader looked, so the loader resolved it as
     // absent without any error; only its record of what it read tells.
-    const h = harness({ restrict_to_project_root: true }, ["/cfg/user/aft.jsonc"]);
-    h.loads({ ok: true, config: { restrict_to_project_root: false }, sources: [] });
+    const h = harness({ file_access: { outside_project: "refuse" } }, ["/cfg/user/aft.jsonc"]);
+    h.loads({ ok: true, config: {}, sources: [] });
 
     h.reload.reload();
 
-    expect(h.config().restrict_to_project_root).toBe(true);
+    expect(h.config().file_access?.outside_project).toBe("refuse");
     expect(h.errors[0]).toContain("/cfg/user/aft.jsonc was deleted");
   });
 
   test("a missing project file removes its live settings", () => {
     const projectPath = "/cfg/project/aft.jsonc";
-    const h = harness({ restrict_to_project_root: true }, [projectPath], projectPath, "{}");
+    const h = harness({ bash: { watch_sync_max_ms: 5000 } }, [projectPath], projectPath, "{}");
     h.loads({
       ok: true,
-      config: { restrict_to_project_root: false },
+      config: { bash: { watch_sync_max_ms: 120_000 } },
       sources: [],
       projectText: null,
     });
 
     h.reload.reload();
 
-    expect(h.config().restrict_to_project_root).toBe(false);
+    expect(h.config().bash).toMatchObject({ watch_sync_max_ms: 120_000 });
     expect(h.errors).toEqual([]);
   });
 
   test("a file absent at startup may appear later", () => {
-    const h = harness({ restrict_to_project_root: false }, []);
+    const h = harness({}, []);
     h.loads({
       ok: true,
-      config: { restrict_to_project_root: true },
+      config: { file_access: { outside_project: "refuse" } },
       sources: ["/cfg/user/aft.jsonc"],
     });
     h.reload.reload();
-    expect(h.config().restrict_to_project_root).toBe(true);
+    expect(h.config().file_access?.outside_project).toBe("refuse");
   });
 
   test("a valid edit swaps in a new config object", () => {
-    const initial: TestConfig = { restrict_to_project_root: false };
+    const initial: TestConfig = { file_access: { outside_project: "ask" } };
     const h = harness(initial);
-    h.loads({ ok: true, config: { restrict_to_project_root: true }, sources: [] });
+    h.loads({ ok: true, config: { file_access: { outside_project: "refuse" } }, sources: [] });
 
     h.reload.reload();
 
     expect(h.config()).not.toBe(initial);
-    expect(h.config().restrict_to_project_root).toBe(true);
-    expect(h.logs).toEqual(["config reload applied=[restrict_to_project_root]"]);
+    expect(h.config().file_access?.outside_project).toBe("refuse");
+    expect(h.logs).toEqual(["config reload applied=[file_access.outside_project]"]);
   });
+
+  for (const [before, after] of [
+    ["ask", "allow"],
+    ["refuse", "ask"],
+    ["refuse", "allow"],
+    [undefined, "allow"],
+    ["refuse", undefined],
+  ] as const)
+    test(`holds ${before} to ${after} only while project text differs`, () => {
+      const user = "/cfg/user/aft.jsonc";
+      const project = "/cfg/project/aft.jsonc";
+      const original = "{}";
+      for (const projectText of ['{"format_on_edit":true}', null]) {
+        const current: TestConfig = { file_access: { outside_project: before } };
+        const next: TestConfig = { file_access: { outside_project: after } };
+        const h = harness(current, [user, project], project, original);
+        h.loads({
+          ok: true,
+          config: next,
+          sources: projectText === null ? [user] : [user, project],
+          projectText,
+        });
+        expect(h.reload.reload()?.held).toEqual(["file_access.outside_project"]);
+        expect(h.config().file_access?.outside_project).toBe(before);
+
+        const userOnly = harness(current, [user, project], project, original);
+        userOnly.loads({ ok: true, config: next, sources: [user, project], projectText: original });
+        expect(userOnly.reload.reload()?.applied).toEqual(["file_access.outside_project"]);
+        expect(userOnly.config().file_access?.outside_project).toBe(after);
+      }
+    });
 });
 
 describe("watchAftConfigFiles", () => {
@@ -633,11 +753,15 @@ describe("watchAftConfigFiles recovery", () => {
 
 describe("startLiveConfigReload start-up", () => {
   test("an edit made before the watch started is applied at once", () => {
-    let config: TestConfig = { restrict_to_project_root: false };
+    let config: TestConfig = {};
     const reload = startLiveConfigReload<TestConfig>({
       paths: [join(tempDir(), "aft.jsonc")],
       // The host loaded its config before this edit; the file now says true.
-      load: () => ({ ok: true, config: { restrict_to_project_root: true }, sources: [] }),
+      load: () => ({
+        ok: true,
+        config: { file_access: { outside_project: "refuse" } },
+        sources: [],
+      }),
       initialSources: [],
       keys: KEYS,
       getConfig: () => config,
@@ -648,7 +772,7 @@ describe("startLiveConfigReload start-up", () => {
       reportError: () => {},
     });
     try {
-      expect(config.restrict_to_project_root).toBe(true);
+      expect(config.file_access?.outside_project).toBe("refuse");
     } finally {
       reload.stop();
     }
@@ -659,7 +783,7 @@ describe("startLiveConfigReload accepted texts", () => {
   test("a transient rejection at start-up is retried", async () => {
     const file = join(tempDir(), "aft.jsonc");
     writeFileSync(file, '{ "restrict_to_project_root": true }');
-    let config: TestConfig = { restrict_to_project_root: false };
+    let config: TestConfig = {};
     let loads = 0;
     const reload = startLiveConfigReload<TestConfig>({
       paths: [file],
@@ -667,7 +791,7 @@ describe("startLiveConfigReload accepted texts", () => {
       load: () =>
         loads++ === 0
           ? { ok: false, message: "AFT config at x failed to parse: truncated" }
-          : { ok: true, config: { restrict_to_project_root: true }, sources: [file] },
+          : { ok: true, config: { file_access: { outside_project: "refuse" } }, sources: [file] },
       initialSources: [],
       keys: KEYS,
       getConfig: () => config,
@@ -678,7 +802,11 @@ describe("startLiveConfigReload accepted texts", () => {
       reportError: () => {},
     });
     try {
-      await waitUntil(() => config.restrict_to_project_root === true, "start-up retry", 4_000);
+      await waitUntil(
+        () => config.file_access?.outside_project === "refuse",
+        "start-up retry",
+        4_000,
+      );
     } finally {
       reload.stop();
     }

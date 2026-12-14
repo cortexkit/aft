@@ -257,7 +257,7 @@ export async function createHarness(
     format_on_edit: false,
     validate_on_edit: "syntax",
     indexes: { trigram: true, semantic: false },
-    restrict_to_project_root: false,
+    file_access: { outside_project: "ask" },
     ...(options.config ?? {}),
   };
 

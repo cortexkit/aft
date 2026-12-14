@@ -65,6 +65,14 @@ pub(super) fn map(text: &str, root: Option<&Path>, temp: &Path) -> Native {
     let Some(rest) = text.strip_prefix('/') else {
         return Native::Same;
     };
+    // `/proc` and `/dev/fd` are the shell's own folders and descriptors, as
+    // on Linux (`/proc/self/cwd`, `/dev/fd/3`), which no Windows path
+    // names; a path that passes through one, even before a `..`, is
+    // unknown. Extra leading separators and `\` (which MSYS2 also reads as
+    // a separator) don't hide one.
+    if through_per_process(rest) {
+        return Native::Unknown;
+    }
     // `//server/share` is a network path in both.
     if rest.starts_with(['/', '\\']) {
         return Native::Same;
@@ -105,6 +113,40 @@ pub(super) fn map(text: &str, root: Option<&Path>, temp: &Path) -> Native {
         return Native::Mapped(under(temp, tail));
     }
     Native::Mapped(under(root, rest))
+}
+
+/// Whether the names below the root, read in turn with `.`, `..` and
+/// repeated separators folded, ever start with `proc` or `dev/fd`, in any
+/// letter case.
+#[cfg(any(windows, test))]
+fn through_per_process(rest: &str) -> bool {
+    let mut names: Vec<&str> = Vec::new();
+    for name in rest.split(['/', '\\']) {
+        match name {
+            "" | "." => {}
+            ".." => {
+                names.pop();
+            }
+            name => names.push(name),
+        }
+        if per_process(&names) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the names below the root start with `proc` or `dev/fd`, in any
+/// letter case.
+#[cfg(any(windows, test))]
+fn per_process(names: &[&str]) -> bool {
+    match names {
+        [first, ..] if first.eq_ignore_ascii_case("proc") => true,
+        [first, second, ..] => {
+            first.eq_ignore_ascii_case("dev") && second.eq_ignore_ascii_case("fd")
+        }
+        _ => false,
+    }
 }
 
 /// Whether `path` (absolute, as joined, before `..` is folded) climbs above
@@ -234,6 +276,48 @@ mod tests {
             assert_eq!(map(text, None, temp), Native::Unknown, "{text}");
         }
         assert_eq!(map("relative", None, temp), Native::Same);
+    }
+
+    /// Git Bash emulates `/proc` and `/dev/fd` like Linux: a path through
+    /// them leads to the shell's own folders and descriptors, and mapping it
+    /// below the install folder would name a place that isn't there. `..`
+    /// is folded only after the name was passed, so `/dev/fd/../sda` counts.
+    #[test]
+    fn per_process_folders_are_unknown_before_mapping() {
+        let root = Path::new(r"C:\Program Files\Git");
+        let temp = Path::new(r"C:\Users\me\AppData\Local\Temp");
+        for text in [
+            "/proc/self/cwd/.ssh/authorized_keys",
+            "/proc",
+            "/proc/cygdrive/c/x",
+            "/./proc/self/cwd",
+            "/PROC/self/cwd",
+            "/dev/fd/3/x",
+            "/dev/fd",
+            "/dev/fd/../sda",
+            "/dev/./fd/2x",
+            "/c/../proc/self/root",
+            "///proc/self/cwd",
+            "//proc/self/cwd",
+            "/\\proc/self/cwd",
+            "/proc\\self\\cwd",
+            "/dev\\fd\\3",
+            "/c\\..\\proc\\self\\cwd",
+        ] {
+            assert_eq!(map(text, Some(root), temp), Native::Unknown, "{text}");
+            assert_eq!(map(text, None, temp), Native::Unknown, "{text}");
+        }
+        for (text, expected) in [
+            ("/dev/sda", r"C:\Program Files\Git\dev\sda"),
+            ("/procs/x", r"C:\Program Files\Git\procs\x"),
+            ("/dev/fdx", r"C:\Program Files\Git\dev\fdx"),
+        ] {
+            assert_eq!(
+                map(text, Some(root), temp),
+                Native::Mapped(expected.to_owned()),
+                "{text}"
+            );
+        }
     }
 
     #[test]

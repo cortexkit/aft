@@ -711,7 +711,7 @@ fn settings_standalone_observation_still_reads_file_and_project() {
     let project = root.join(".cortexkit/aft.jsonc");
     std::fs::write(
         project,
-        r#"{"indexes":{"semantic":false},"restrict_to_project_root":true}"#,
+        r#"{"indexes":{"semantic":false},"file_access": {"outside_project": "refuse"}}"#,
     )
     .unwrap();
     let snapshot = crate::subc_config::PreparedBindConfig::read(
@@ -722,7 +722,10 @@ fn settings_standalone_observation_still_reads_file_and_project() {
     .unwrap();
     assert!(!snapshot.resolved().format_on_edit);
     assert!(!snapshot.resolved().indexes.semantic);
-    assert!(!snapshot.resolved().restrict_to_project_root);
+    assert_eq!(
+        snapshot.resolved().file_access.outside_project,
+        aft_base::config::OutsideProject::Ask
+    );
     assert!(snapshot.sources(snapshot.resolved()).project.path.is_some());
 }
 

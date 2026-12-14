@@ -115,7 +115,7 @@ fn configured(fixture: &Fixture, revision_reads: bool) -> AftProcess {
             "storage_dir": fixture.storage,
             "config": [user_config_tier(json!({
                 "revision_reads": revision_reads,
-                "restrict_to_project_root": true,
+                "file_access": {"outside_project": "refuse"},
             }))],
         })
         .to_string(),
@@ -308,7 +308,7 @@ fn revision_read_deny_checks_historical_location_before_today_symlink() {
             "id": "cfg", "command": "configure", "harness": "opencode",
             "project_root": fixture.repo, "storage_dir": fixture.storage,
             "config": [user_config_tier(json!({
-                "revision_reads": true, "restrict_to_project_root": true,
+                "revision_reads": true, "file_access": {"outside_project": "refuse"},
                 "sandbox": { "read_deny": [fixture.repo.join("secrets")] },
             }))],
         })
@@ -501,7 +501,7 @@ fn revision_reads_work_from_a_linked_worktree_of_the_repository() {
             "storage_dir": fixture.storage,
             "config": [user_config_tier(json!({
                 "revision_reads": true,
-                "restrict_to_project_root": true,
+                "file_access": {"outside_project": "refuse"},
             }))],
         })
         .to_string(),
@@ -595,7 +595,7 @@ fn revision_read_through_a_symlink_into_the_root_cannot_reach_a_path_outside_it(
             "storage_dir": fixture.storage,
             "config": [user_config_tier(json!({
                 "revision_reads": true,
-                "restrict_to_project_root": true,
+                "file_access": {"outside_project": "refuse"},
             }))],
         })
         .to_string(),

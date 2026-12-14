@@ -255,49 +255,52 @@ async function bridgeSearchPathArg(cwd: string, paths: string[]): Promise<string
 }
 
 /**
- * Enforce AFT's `restrict_to_project_root` isolation for an out-of-root target.
- *
- * Pi has no host-level permission/allow-list system to bubble to. So the knob
- * is binary: when `restrict_to_project_root` is false (Pi default) the path is
- * allowed (Rust accepts it); when true, the path is hard-blocked with a clear,
- * actionable error — never a prompt. A per-call grant could never override the
- * Rust-side boundary anyway, which is exactly the issue #125 footgun this
- * avoids. The thrown error surfaces as the tool result (Pi's user surface).
+ * Under `refuse`, only an engine-confirmed saved grant passes the precheck.
+ * Under `ask` and `allow`, the engine handles access on the tool call itself.
  */
 export async function assertExternalDirectoryPermission(
-  extCtx: { cwd: string },
+  ctx: PluginContext,
+  extCtx: ExtensionContext,
   target: string,
-  options: { restrictToProjectRoot?: boolean } = {},
+  options: {
+    restrictToProjectRoot?: boolean;
+    operation?: "read" | "write";
+    kind?: "file" | "subtree";
+  } = {},
 ): Promise<void> {
   if (!target) return;
   const expanded = normalizePathInput(target);
   const absoluteTarget = isAbsolute(expanded) ? expanded : resolve(extCtx.cwd, expanded);
   if (containsPath(extCtx.cwd, absoluteTarget)) return;
 
-  // User has explicitly opted out of path restriction (the Pi default).
-  // Pi has no host-level external_directory allow-list to consult, so a
-  // ui.confirm prompt has no policy behind it — it would just nag the
-  // user on every external path. Defer to Rust, which will accept the
-  // path because `restrict_to_project_root` is false.
   if (options.restrictToProjectRoot === false) return;
 
-  // restrict_to_project_root is AFT's full-isolation knob — NOT a per-call
-  // permission. When it's on, an out-of-root path is hard-blocked: do NOT
-  // prompt (a grant could never override the Rust-side boundary anyway — that
-  // produced issue #125's "approved but still fails"). Throw the clear,
-  // actionable denial; Pi renders it as the tool result, which IS the user
-  // surface here (no separate ignored-panel channel like OpenCode).
+  try {
+    const grant = await callBridge(
+      bridgeFor(ctx, extCtx.cwd),
+      "outside_grant_covers",
+      {
+        path: absoluteTarget,
+        operation: options.operation ?? "write",
+        kind: options.kind ?? "file",
+      },
+      extCtx,
+    );
+    if (grant.success === true && grant.covered === true) return;
+  } catch {
+    // An unavailable or older bridge cannot confirm a saved grant.
+  }
   throw new Error(
-    "The path is outside the allowed project. Use a project path, or ask the person to allow access outside the project. This call cannot override the restriction.",
+    `Blocked: '${absoluteTarget}' is outside the project. This call cannot ask for access.`,
   );
 }
 
-/** Allow only Rust-confirmed, exact session-owned artifacts outside a restricted root. */
+/** Also allow Rust-confirmed session-owned artifacts for reads. */
 export async function assertExternalReadPermission(
   ctx: PluginContext,
   extCtx: ExtensionContext,
   target: string,
-  restrictToProjectRoot = ctx.config.restrict_to_project_root ?? false,
+  restrictToProjectRoot = ctx.config.file_access?.outside_project === "refuse",
 ): Promise<void> {
   const expanded = normalizePathInput(target);
   const absoluteTarget = isAbsolute(expanded) ? expanded : resolve(extCtx.cwd, expanded);
@@ -315,7 +318,10 @@ export async function assertExternalReadPermission(
   } catch {
     // An unavailable ownership check must not relax the plugin's root restriction.
   }
-  await assertExternalDirectoryPermission(extCtx, absoluteTarget, { restrictToProjectRoot });
+  await assertExternalDirectoryPermission(ctx, extCtx, absoluteTarget, {
+    restrictToProjectRoot,
+    operation: "read",
+  });
 }
 
 // OpenAI-compatible tool calling requires a root JSON Schema object.
@@ -515,18 +521,7 @@ export interface ToolSurfaceFlags {
   hoistWrite: boolean;
   hoistEdit: boolean;
   hoistGrep: boolean;
-  /**
-   * Mirrors the user's `restrict_to_project_root` AFT config (Pi default
-   * `false`). When false, the user has explicitly opted into "no
-   * restriction" — Pi has no host-level external_directory allow-list, so
-   * a `ui.confirm` prompt has no policy to consult and would only annoy
-   * the user. When true, Rust hard-rejects out-of-root paths before the
-   * plugin layer sees them anyway, so the prompt is also unreachable. We
-   * pass this through so `assertExternalDirectoryPermission` can skip the
-   * prompt in the false case (the common one) and the helper stays in
-   * place as a safety net for unusual contexts that opt into restriction
-   * but still want a chance to allow a one-off external write.
-   */
+  /** True when `file_access.outside_project` is `refuse`. */
   restrictToProjectRoot: boolean;
 }
 
@@ -846,7 +841,7 @@ export function registerHoistedTools(
           // original path string in the request so the path the agent receives
           // stays exactly as provided.
           const filePath = await resolvePathArg(extCtx.cwd, filePathArg);
-          await assertExternalDirectoryPermission(extCtx, filePath, {
+          await assertExternalDirectoryPermission(ctx, extCtx, filePath, {
             restrictToProjectRoot: surface.restrictToProjectRoot,
           });
           const bridge = bridgeFor(ctx, extCtx.cwd);
@@ -908,6 +903,7 @@ export function registerHoistedTools(
         }
         for (const target of targets) {
           await assertExternalDirectoryPermission(
+            ctx,
             extCtx,
             await resolvePathArg(extCtx.cwd, target),
             {
@@ -990,7 +986,7 @@ export function registerHoistedTools(
           // original path string in the request so the path the agent receives
           // stays exactly as provided.
           const filePath = await resolvePathArg(extCtx.cwd, filePathArg);
-          await assertExternalDirectoryPermission(extCtx, filePath, {
+          await assertExternalDirectoryPermission(ctx, extCtx, filePath, {
             restrictToProjectRoot: surface.restrictToProjectRoot,
           });
           const bridge = bridgeFor(ctx, extCtx.cwd);

@@ -1231,7 +1231,7 @@ fn edit_match_handles_brackets_in_relative_literal_path() {
             "command": "configure",
             "harness": "opencode",
             "project_root": root.to_string_lossy(),
-            "config": user_config(serde_json::json!({ "restrict_to_project_root": true }))
+            "config": user_config(serde_json::json!({ "file_access": {"outside_project": "refuse"} }))
         })
         .to_string(),
     );

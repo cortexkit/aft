@@ -4,6 +4,266 @@ use crate::harness::Harness;
 use serde_json::json;
 
 #[test]
+fn outside_project_retirement_rewrites_user_jsonc_once() {
+    use crate::config::OutsideProject;
+
+    let dir = tempfile::tempdir().unwrap();
+    let user = dir.path().join("user.jsonc");
+    let source = r#"{
+  // Keep the base comment.
+  "restrict_to_project_root": true,
+  "harnesses": {
+    "pi": {
+      "restrict_to_project_root": false,
+      "file_access": {
+        // Keep the existing section comment.
+      },
+    },
+  },
+}"#;
+    let load = |harness| {
+        with_backup_dir_for_test(dir.path(), || {
+            crate::subc_config::read_local_cortexkit_config_tiers_for_harness(
+                Some(&user),
+                dir.path(),
+                harness,
+            )
+        })
+    };
+    fs::write(&user, source).unwrap();
+    let (tiers, outcome) = load(None);
+    let Some(UserConfigMigration::Migrated { backup, .. }) = outcome else {
+        panic!("expected a user rewrite, got {outcome:?}");
+    };
+    assert_eq!(fs::read_to_string(backup).unwrap(), source);
+    let output = fs::read_to_string(&user).unwrap();
+    assert_eq!(tiers[0].doc, output);
+    assert!(output.contains("// Keep the base comment."), "{output}");
+    assert!(
+        output.contains("// Keep the existing section comment."),
+        "{output}"
+    );
+    assert!(!output.contains("restrict_to_project_root"), "{output}");
+    let value = parse_document(&output).unwrap();
+    assert_eq!(value["file_access"], json!({"outside_project": "refuse"}));
+    assert_eq!(
+        value["harnesses"]["pi"]["file_access"],
+        json!({"outside_project": "ask"})
+    );
+    let merged = migrate_user_config_text(
+        r#"{"restrict_to_project_root":true,"file_access":{"future_leaf":"keep"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        parse_document(&merged.text).unwrap()["file_access"],
+        json!({"outside_project": "refuse", "future_leaf": "keep"})
+    );
+    let explicit = migrate_config_text(source, FixTier::User).unwrap();
+    assert_eq!(explicit.text, output);
+    assert_eq!(explicit.notes, [
+        "Removed restrict_to_project_root. file_access.outside_project is set to refuse.",
+        "Removed harnesses.pi.restrict_to_project_root. harnesses.pi.file_access.outside_project is set to ask.",
+    ]);
+    assert!(load(Some(&Harness::Pi)).1.is_none());
+    assert_eq!(fs::read_to_string(&user).unwrap(), output);
+    assert!(!migrate_config_text(&output, FixTier::User).unwrap().changed);
+    for (harness, expected) in [
+        (None, OutsideProject::Refuse),
+        (Some(&Harness::Pi), OutsideProject::Ask),
+    ] {
+        let result = resolve_config_for_harness(&tiers, harness);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.config.file_access.outside_project, expected);
+    }
+}
+
+#[test]
+fn outside_project_retirement_keeps_valid_new_values_regardless_of_old_value() {
+    use crate::config::OutsideProject;
+
+    let dir = tempfile::tempdir().unwrap();
+    let user = dir.path().join("user.jsonc");
+    for legacy in [json!(true), json!(false), json!("invalid"), Value::Null] {
+        let block = json!({"restrict_to_project_root": legacy, "file_access": {"outside_project": "allow"}});
+        for doc in [block.clone(), json!({"harnesses": {"pi": block}})] {
+            fs::write(&user, doc.to_string()).unwrap();
+            let (tiers, migration) = with_backup_dir_for_test(dir.path(), || {
+                crate::subc_config::read_local_cortexkit_config_tiers_with_migration(
+                    Some(&user),
+                    dir.path(),
+                )
+            });
+            assert!(matches!(
+                migration,
+                Some(UserConfigMigration::Migrated { .. })
+            ));
+            assert!(!tiers[0].doc.contains("restrict_to_project_root"));
+            let result = resolve_config_for_harness(&tiers, Some(&Harness::Pi));
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            assert_eq!(
+                result.config.file_access.outside_project,
+                OutsideProject::Allow
+            );
+        }
+    }
+}
+
+#[test]
+fn outside_project_retirement_refuses_untranslatable_user_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let user = dir.path().join("user.jsonc");
+    for block in [
+        json!({"restrict_to_project_root": "not a boolean"}),
+        json!({"restrict_to_project_root": true, "file_access": 1}),
+        json!({"restrict_to_project_root": true, "file_access": {"outside_project": "invalid"}}),
+        json!({"restrict_to_project_root": true, "file_access": {"outside_project": null}}),
+    ] {
+        for (prefix, doc) in [
+            ("", block.clone()),
+            ("harnesses.pi.", json!({"harnesses": {"pi": block}})),
+        ] {
+            let text = doc.to_string();
+            let old = format!("{prefix}restrict_to_project_root");
+            let new = format!("{prefix}file_access.outside_project");
+            let expected = format!("AFT did not change {old}. Set {new} to `allow`, `ask` or `refuse`, then remove {old}.");
+            fs::write(&user, &text).unwrap();
+            let fixed = fix_files(&[(user.clone(), FixTier::User)]);
+            assert_eq!(fixed[0].status, "unchanged");
+            assert_eq!(fixed[0].notes, [expected.clone()]);
+            let (tiers, outcome) = with_backup_dir_for_test(dir.path(), || {
+                crate::subc_config::read_local_cortexkit_config_tiers_with_migration(
+                    Some(&user),
+                    dir.path(),
+                )
+            });
+            assert_eq!(fs::read_to_string(&user).unwrap(), text);
+            assert!(
+                matches!(outcome, Some(UserConfigMigration::NotMigrated { notice, .. }) if notice == expected)
+            );
+            assert!(backups(dir.path()).is_empty());
+            let result = resolve_config_for_harness(&tiers, Some(&Harness::Pi));
+            assert_eq!(
+                result.errors,
+                [format!(
+                    "removed_config_key:{old}; {}",
+                    feature_config::RETIRED_OUTSIDE_PROJECT_NOTE
+                )]
+            );
+        }
+    }
+}
+
+#[test]
+fn outside_project_retirement_repairs_other_blocks_in_a_partly_invalid_user_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let user = dir.path().join("user.jsonc");
+    let source = r#"{"restrict_to_project_root":true,"file_access":false,"search_index":false,
+        "harnesses":{"pi":{"restrict_to_project_root":false}}}"#;
+    fs::write(&user, source).unwrap();
+    let (tiers, outcome) = with_backup_dir_for_test(dir.path(), || {
+        crate::subc_config::read_local_cortexkit_config_tiers_with_migration(
+            Some(&user),
+            dir.path(),
+        )
+    });
+    let Some(UserConfigMigration::Migrated { backup, notice, .. }) = outcome else {
+        panic!("expected a partial rewrite, got {outcome:?}");
+    };
+    assert_eq!(fs::read_to_string(backup).unwrap(), source);
+    assert!(
+        notice.contains("AFT did not change restrict_to_project_root."),
+        "{notice}"
+    );
+    assert!(
+        notice.contains("Removed harnesses.pi.restrict_to_project_root."),
+        "{notice}"
+    );
+    assert!(!notice.contains("search_index"), "{notice}");
+    let value = parse_document(&tiers[0].doc).unwrap();
+    assert_eq!(value["restrict_to_project_root"], true);
+    assert_eq!(value["file_access"], false);
+    assert_eq!(value["search_index"], false);
+    assert_eq!(
+        value["harnesses"]["pi"],
+        json!({"file_access":{"outside_project":"ask"}})
+    );
+}
+
+#[test]
+fn outside_project_retirement_project_load_and_explicit_fix_keep_other_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = crate::subc_config::project_config_read_path(dir.path(), None);
+    fs::create_dir(project.parent().unwrap()).unwrap();
+    let source = r#"{
+      // Keep this project's choices.
+      "restrict_to_project_root": true, "format_on_edit": true, "search_index": false,
+      "harnesses": {"pi": {"restrict_to_project_root": false, "validate_on_edit": "syntax", "semantic_search": false}}
+    }"#;
+    fs::write(&project, source).unwrap();
+    let load = || {
+        crate::subc_config::read_local_cortexkit_config_tiers_for_harness(
+            None,
+            dir.path(),
+            Some(&Harness::Pi),
+        )
+    };
+    let assert_project_settings = |tiers: &[ConfigTier]| {
+        let result = resolve_config_for_harness(tiers, Some(&Harness::Pi));
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert!(result.config.format_on_edit);
+        assert_eq!(result.config.validate_on_edit.as_deref(), Some("syntax"));
+        assert!(!result.config.indexes.trigram);
+        assert!(!result.config.indexes.semantic);
+        assert_eq!(
+            result.config.file_access.outside_project,
+            crate::config::OutsideProject::Ask
+        );
+    };
+    let (unfixed, migration) = load();
+    assert!(migration.is_none());
+    assert_project_settings(&unfixed);
+    assert_eq!(fs::read_to_string(&project).unwrap(), source);
+    let mut map = parse_document(&unfixed[0].doc)
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .clone();
+    let report =
+        feature_config::translate_document(&mut map, feature_config::DocumentTier::Project);
+    assert!(report
+        .retired_keys
+        .contains(&"restrict_to_project_root".into()));
+    assert!(report
+        .retired_keys
+        .contains(&"harnesses.pi.restrict_to_project_root".into()));
+    let notice = feature_config::project_retired_keys_notice(&unfixed[0].source, &report);
+    assert!(
+        notice.contains(feature_config::RETIRED_OUTSIDE_PROJECT_NOTE),
+        "{notice}"
+    );
+
+    let targets = fix_targets(None, dir.path());
+    let fixed = fix_files(&targets);
+    assert_eq!(fixed[0].status, "rewritten");
+    assert_eq!(fixed[0].notes, [
+        "Removed restrict_to_project_root. This setting had no effect in a project file.",
+        "Removed harnesses.pi.restrict_to_project_root. This setting had no effect in a project file.",
+    ]);
+    let current = fs::read_to_string(&project).unwrap();
+    assert!(
+        current.contains("// Keep this project's choices."),
+        "{current}"
+    );
+    assert!(!current.contains("restrict_to_project_root"), "{current}");
+    assert!(!current.contains("file_access"), "{current}");
+    assert!(!current.contains("search_index"), "{current}");
+    assert!(!current.contains("semantic_search"), "{current}");
+    assert_project_settings(&load().0);
+    assert_eq!(fix_files(&targets)[0].status, "unchanged");
+    assert_eq!(fs::read_to_string(&project).unwrap(), current);
+}
+
+#[test]
 fn sandbox_profile_cutover_matches_doctor_and_preserves_explicit_roles() {
     for (enabled, worker, head) in [(true, "strict", "strict"), (false, "standard", "off")] {
         let source = format!("{{\n// operator choice\n\"sandbox\":{{\"enabled\":{enabled},}},\n}}");

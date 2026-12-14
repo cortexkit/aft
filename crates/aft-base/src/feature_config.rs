@@ -193,9 +193,9 @@ pub fn removed_config_key_errors(map: &Map<String, Value>) -> Vec<String> {
 /// [`REFUSED_RETIRED_PATHS`] and the prefixed tool names refuse
 /// only the user file, which AFT rewrites itself. A project file belongs to
 /// its repository, where a refusal would leave everyone who opens it without
-/// AFT until a tracked file is edited, so those names are translated with a
-/// notice there. Settings removed outright still refuse either file. Mirrors
-/// the plugins' `removedConfigKeyErrors(..., refuseRetired)`.
+/// AFT until a tracked file is edited, so those names are translated or
+/// dropped with a notice there. Settings removed outright still refuse either
+/// file. Mirrors the plugins' `removedConfigKeyErrors(..., refuseRetired)`.
 pub fn removed_config_key_errors_for_file(
     map: &Map<String, Value>,
     user_file: bool,
@@ -238,11 +238,13 @@ fn removed_block_key_errors(
 ) -> Vec<String> {
     let mut errors = removed_opencode_key_errors(map);
     if refuse_retired {
-        errors.extend(
-            refused_retired_names(map).into_iter().map(|name| {
+        errors.extend(refused_retired_names(map).into_iter().map(|name| {
+            if name == RETIRED_OUTSIDE_PROJECT.0 {
+                format!("removed_config_key:{name}; {RETIRED_OUTSIDE_PROJECT_NOTE}")
+            } else {
                 format!("removed_config_key:{name}; run npx @cortexkit/aft doctor --fix")
-            }),
-        );
+            }
+        }));
     }
     if refuse_retired && release >= DATA_LAYER_KEYS_REFUSED_FROM {
         for path in DATA_LAYER_RETIRED_PATHS {
@@ -286,7 +288,7 @@ fn removed_opencode_key_errors(map: &Map<String, Value>) -> Vec<String> {
 /// more recently (`bridge.hang_threshold`) are not
 /// listed: they are still translated, with a notice. Mirrors the TypeScript
 /// `REFUSED_RETIRED_PATHS`.
-pub const REFUSED_RETIRED_PATHS: [&str; 23] = [
+pub const REFUSED_RETIRED_PATHS: [&str; 24] = [
     "sandbox.enabled",
     "tool_surface",
     "hoist_builtin_tools",
@@ -310,6 +312,7 @@ pub const REFUSED_RETIRED_PATHS: [&str; 23] = [
     "views.callgraph_copies",
     "views.enabled",
     "worktree.ram_overlay",
+    RETIRED_OUTSIDE_PROJECT.0,
 ];
 
 /// The refused retired names one block sets: the paths in
@@ -333,7 +336,7 @@ fn refused_retired_names(map: &Map<String, Value>) -> Vec<String> {
 }
 
 /// Retired top-level (or nested) config paths and their replacement.
-pub const RETIRED_PATHS: [(&str, &str); 15] = [
+pub const RETIRED_PATHS: [(&str, &str); 16] = [
     ("sandbox.enabled", "sandbox.profile"),
     ("tool_surface", "disabled_tools"),
     ("hoist_builtin_tools", "disabled_tools"),
@@ -349,7 +352,12 @@ pub const RETIRED_PATHS: [(&str, &str); 15] = [
     ("experimental_bash_compress", "bash.compress"),
     ("experimental_bash_background", "bash.background"),
     ("experimental.bash", "bash"),
+    RETIRED_OUTSIDE_PROJECT,
 ];
+
+pub(crate) const RETIRED_OUTSIDE_PROJECT: (&str, &str) =
+    ("restrict_to_project_root", "file_access.outside_project");
+pub(crate) const RETIRED_OUTSIDE_PROJECT_NOTE: &str = "The setting `restrict_to_project_root` is retired. In your user settings, use `file_access.outside_project` instead. Use `refuse` in place of `true`, and `ask` in place of `false`.";
 
 /// Retired inspect/LSP paths and their replacement. `idle.lsp_ttl_minutes`
 /// moves to `lsp.idle_minutes`; the two inspect keys never had an effect and
@@ -1134,12 +1142,14 @@ pub fn translate_document(map: &mut Map<String, Value>, tier: DocumentTier) -> D
     let mut out = DocumentTranslation::default();
     translate_runon_enabled(map, tier, "", &mut out);
     translate_block(map, tier == DocumentTier::User, "base", &mut out);
+    drop_project_outside_key(map, tier);
     translate_shapes(map, tier, "", &mut out);
     if let Some(Value::Object(harnesses)) = map.get_mut("harnesses") {
         for (name, block) in harnesses.iter_mut() {
             if let Value::Object(block) = block {
                 translate_runon_enabled(block, tier, &format!("harnesses.{name}."), &mut out);
                 translate_block(block, false, &format!("harnesses.{name}"), &mut out);
+                drop_project_outside_key(block, tier);
                 translate_shapes(block, tier, &format!("harnesses.{name}."), &mut out);
             }
         }
@@ -1147,6 +1157,13 @@ pub fn translate_document(map: &mut Map<String, Value>, tier: DocumentTier) -> D
     out.retired_keys.sort();
     out.retired_keys.dedup();
     out
+}
+
+fn drop_project_outside_key(map: &mut Map<String, Value>, tier: DocumentTier) {
+    // The user-file key must go through the rewrite, not an in-memory alias.
+    if tier == DocumentTier::Project {
+        map.remove(RETIRED_OUTSIDE_PROJECT.0);
+    }
 }
 
 fn translate_shapes(
@@ -1231,7 +1248,7 @@ fn no_effect_note(key: &str) -> Option<&'static str> {
 }
 
 /// Whether `key`, which may carry a `harnesses.<id>.` prefix, is `path`.
-fn names_path(key: &str, path: &str) -> bool {
+pub(crate) fn names_path(key: &str, path: &str) -> bool {
     key == path
         || key
             .strip_suffix(path)
@@ -1281,7 +1298,13 @@ fn retired_keys_notice(
     let mut equivalents = Vec::new();
     let mut notes: Vec<&str> = Vec::new();
     for key in &translation.retired_keys {
-        match no_effect_note(key) {
+        let note = if still_in_file && names_path(key, RETIRED_OUTSIDE_PROJECT.0) {
+            // A project file's key is dropped without applying a replacement.
+            Some(RETIRED_OUTSIDE_PROJECT_NOTE)
+        } else {
+            no_effect_note(key)
+        };
+        match note {
             Some(note) => {
                 if !notes.contains(&note) {
                     notes.push(note);

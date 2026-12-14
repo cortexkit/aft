@@ -112,6 +112,7 @@ mod outline_fetch_tests;
 mod outline_parser_tests;
 #[cfg(test)]
 mod outline_storage_tests;
+pub mod outside_grant_covers;
 pub mod read;
 pub(crate) mod read_manifest;
 pub mod restore_checkpoint;

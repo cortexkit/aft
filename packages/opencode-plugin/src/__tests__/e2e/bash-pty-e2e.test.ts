@@ -46,7 +46,7 @@ maybeDescribe("e2e bash PTY (OpenCode adapter + bridge + Rust)", () => {
       h.binaryPath,
       { timeoutMs: 20_000 },
       configureParamsFromLegacyOverrides({
-        restrict_to_project_root: false,
+        file_access: { outside_project: "ask" },
         storage_dir: join(h.tempDir, ".aft-storage"),
         harness: "opencode",
         experimental_bash_background: true,

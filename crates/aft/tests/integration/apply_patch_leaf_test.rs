@@ -34,7 +34,7 @@ fn configured_restricted_aft(project: &Path) -> AftProcess {
             "command": "configure",
             "harness": "opencode",
             "project_root": project,
-            "config": user_config(json!({ "restrict_to_project_root": true })),
+            "config": user_config(json!({ "file_access": {"outside_project": "refuse"} })),
         })
         .to_string(),
     );
@@ -618,7 +618,7 @@ fn restricted_apply_patch_move_onto_symlink_to_outside_file_is_refused() {
 
 /// A move back onto the same symlink is otherwise turned into an in-place
 /// update of the link's location, which writes through to the target while
-/// the undo snapshot records only the link. (Under `restrict_to_project_root`
+/// the undo snapshot records only the link. (Under `file_access.outside_project`
 /// an outside target is refused earlier, as a move source read through a link.)
 #[cfg(unix)]
 #[test]
