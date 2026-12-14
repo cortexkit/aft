@@ -501,6 +501,7 @@ fn write_tool_call_posts_comment_and_returns_url_when_write_is_on() {
 #[test]
 fn edit_tool_call_patches_the_addressed_comment_when_write_is_on() {
     let fixture = Fixture::new(json!({ "write": true, "read": true }));
+    fixture.set_issue_comment(901, "one\n");
     let mut aft = fixture.spawn(false);
     let before = project_entries(&fixture.project);
 
@@ -518,8 +519,8 @@ fn edit_tool_call_patches_the_addressed_comment_when_write_is_on() {
         "github-edit-tool-call",
         "edit",
         json!({
-            "path": "issue://owner/repo/7/comments/1",
-            "edits": [{ "oldString": "stale target", "newString": "fresh target" }],
+            "path": COMMENT_ADDRESS,
+            "edits": [{ "oldString": "one", "newString": "two" }],
         }),
     );
 
@@ -536,8 +537,14 @@ fn edit_tool_call_patches_the_addressed_comment_when_write_is_on() {
         "https://github.com/owner/repo/issues/7#issuecomment-901"
     );
     assert_eq!(
+        response["diff"],
+        json!({ "before": "one\n", "after": "two\n", "additions": 1, "deletions": 1 })
+    );
+    let patch = response["metadata"]["diff"].as_str().expect("unified diff");
+    assert!(patch.contains("\n-one\n+two\n"), "{patch:?}");
+    assert_eq!(
         fs::read_to_string(&fixture.edit_stdin).expect("read edit stdin"),
-        r#"{"body":"exact body with fresh target"}"#
+        r#"{"body":"two\n"}"#
     );
     assert_eq!(project_entries(&fixture.project), before);
     assert!(aft.shutdown().success());
@@ -617,6 +624,15 @@ fn hashline_comment_read_previews_and_edits_through_the_governed_shim() {
 
     let response = hashline_comment_call(&mut aft, "comment-apply", "edit", args, false);
     assert_eq!(response["success"], true, "{response:#}");
+    assert_eq!(
+        response["diff"],
+        json!({
+            "before": COMMENT_BODY,
+            "after": "untouched\nfresh target\nnew last",
+            "additions": 2,
+            "deletions": 2,
+        })
+    );
     assert_eq!(
         response["comment_url"],
         "https://github.com/owner/repo/issues/7#issuecomment-901"
