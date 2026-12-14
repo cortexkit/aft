@@ -277,19 +277,34 @@ struct ObservedFake {
     transport: SharedFake,
     awaiting: Arc<tokio::sync::Notify>,
     answered: Arc<tokio::sync::Notify>,
+    release_answer: Option<Arc<tokio::sync::Notify>>,
 }
 
 #[cfg(unix)]
 impl ConsentTransport for ObservedFake {
+    fn supports_card_presence(&self, _: Duration) -> consent::presence::CapabilityFuture {
+        Box::pin(async { true })
+    }
+
     fn sandbox_escape_always(&self) -> Pin<Box<dyn Future<Output = bool> + Send>> {
         self.transport.sandbox_escape_always()
     }
 
-    fn call(&self, call: ConsentCall) -> ConsentFuture {
+    fn call(&self, mut call: ConsentCall) -> ConsentFuture {
+        if self.release_answer.is_some() && call.method == "consent.request" {
+            // The fake models the older server's request decoder.
+            let presence = call
+                .params
+                .as_object_mut()
+                .unwrap()
+                .remove("require_presence");
+            assert_eq!(presence, Some(json!(true)));
+        }
         let is_await = call.method == "consent.await";
         let reply = self.transport.call(call);
         let awaiting = self.awaiting.clone();
         let answered = self.answered.clone();
+        let release_answer = self.release_answer.clone();
         Box::pin(async move {
             if is_await {
                 awaiting.notify_one();
@@ -297,6 +312,9 @@ impl ConsentTransport for ObservedFake {
             let record = reply.await?;
             if is_await && record["state"] == "answered" {
                 answered.notify_one();
+                if let Some(release_answer) = release_answer {
+                    release_answer.notified().await;
+                }
             }
             Ok(record)
         })
@@ -320,6 +338,7 @@ async fn sandbox_escape_always_two_observers_wait_for_one_save_even_when_it_fail
             transport: SharedFake(f.fake.clone()),
             awaiting: awaiting.clone(),
             answered: answered.clone(),
+            release_answer: None,
         })));
         let identity = head(&f);
         let gate = f.ctx.app().grant_revoke_gate().clone();
@@ -445,6 +464,92 @@ async fn sandbox_escape_always_two_observers_wait_for_one_save_even_when_it_fail
         assert!(crate::db::program_grants::list(&db.lock().unwrap(), None)
             .unwrap()
             .is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_always_requires_verified_presence_to_save_or_run() {
+    use aft_engine::test_bridge::display_data::late_result_bus;
+    use tokio::sync::Notify;
+
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let transport_guard = consent::TestTransportGuard::lock().await;
+    for verified in [false, true] {
+        let f = fixture(FakeCingulate::up());
+        f.ctx
+            .update_config(|cfg| cfg.approvals.card_check = consent::CardCheck::TapAndCheck);
+        f.fake.state.lock().unwrap().sandbox_escape_always = true;
+        let release_answer = Arc::new(Notify::new());
+        let awaiting = Arc::new(Notify::new());
+        transport_guard.install(Arc::new(ObservedFake {
+            transport: SharedFake(f.fake.clone()),
+            awaiting: awaiting.clone(),
+            answered: Arc::new(Notify::new()),
+            release_answer: Some(release_answer.clone()),
+        }));
+        let gate = f.ctx.app().grant_revoke_gate().clone();
+        let _running = gate.start_for_test();
+        gate.drain_for_test();
+        let identity = head(&f);
+        let (first, args, grant_id) = analyzed_plan(&f, &identity);
+        let call = held_call(&f, &identity, args);
+        let id = call.request_id.clone();
+        let _attached = late_result_bus::readers::TestAttachment::new("el_1", true);
+        let run = tokio::spawn(run_with_consent(
+            call,
+            (first, String::new()),
+            move |_, grants| {
+                assert!(verified, "an unverified answer cannot launch");
+                assert_eq!(grants, [grant_id.clone()]);
+                std::future::ready(Some((Response::success(&id, json!({})), String::new())))
+            },
+        ));
+        let filed = wait_for_request(&f.fake).await;
+        assert!(filed["sandbox_escape"]["always_programs"].is_object());
+        tokio::time::timeout(Duration::from_secs(5), awaiting.notified())
+            .await
+            .unwrap();
+        let mut record = answer(&filed, "answered", Some("always_programs"));
+        record["elicitation_id"] = json!("el_1");
+        if verified {
+            record["presence"] = json!("verified");
+        }
+        f.fake.answer(
+            filed["sandbox_escape"]["call_key"].as_str().unwrap(),
+            record,
+        );
+
+        // Check the bus path before the requester can apply the answer.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            late_result_bus::card_wake(
+                br#"{"elicitation_id":"el_1","feed":"answers","seq":1}"#,
+                "el_1:aft:1",
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        wait_for_method(&f.fake, "consent.get").await;
+        let saved_count = || {
+            crate::db::program_grants::list(&f.ctx.db().unwrap().lock().unwrap(), None)
+                .unwrap()
+                .len()
+        };
+        assert_eq!(saved_count(), usize::from(verified));
+
+        release_answer.notify_one();
+        let (result, _) = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.success, verified, "{result:?}");
+        if !verified {
+            assert_eq!(result.data["code"], "access_declined");
+        }
+        assert_eq!(saved_count(), usize::from(verified));
     }
 }
 
