@@ -720,6 +720,164 @@ async fn sandbox_escape_head_scanner_asks_before_the_card_and_keeps_its_approval
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_broca_classic_head_returns_echo_ask_without_card() {
+    use super::super::{bash, remote_policy, Flags, Priority, PROTOCOL_VERSION};
+    use crate::{config_resolve, db::call_ledger, harness::Harness};
+
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    let root = f.ctx.config().project_root.clone().unwrap();
+    let resolved = config_resolve::resolve_config_for_mode(
+        &[config_resolve::ConfigTier {
+            tier: "user".into(),
+            source: "user/aft.jsonc".into(),
+            doc: r#"{"github":{"shim":true},"sandbox":{"profile":{"head":"credentials"}}}"#.into(),
+        }],
+        Some(&Harness::Runner),
+        config_resolve::ConfigMode::Subc(None),
+    );
+    assert!(resolved.errors.is_empty(), "{:?}", resolved.errors);
+    f.ctx.update_config(|config| {
+        let storage = config.storage_dir.clone();
+        *config = resolved.config;
+        config.project_root = Some(root.clone());
+        config.storage_dir = storage;
+    });
+    let config = f.ctx.config();
+    assert!(config.github.shim);
+    assert_eq!(config.sandbox.profile.head, SandboxMode::Credentials);
+    assert_eq!(config.sandbox.escape, SandboxEscape::Ask);
+    assert!(!config.bash_permissions);
+
+    let session = "alfonso:head:agent_8c1a90a53dcf9ed7";
+    let mut scope = stamp(session, "head", None);
+    scope.attributes.agent_id = Some("agent_8c1a90a53dcf9ed7".into());
+    let mut identity = identity(&root, Some(scope));
+    let data = Arc::get_mut(&mut identity.0).unwrap();
+    data.harness = "broca".into();
+    data.held_reply = true;
+    data.call_keepalive = true;
+    data.call_yield = true;
+    data.tool_result_body = true;
+    if let AuthenticatedPrincipal::RouteBind {
+        harness,
+        route_channel,
+        ..
+    } = &mut data.spawn_principal
+    {
+        *harness = "broca".into();
+        *route_channel = 10;
+    }
+    assert!(identity.run_owner.is_none());
+    assert!(!identity.consumer_elicitation_capable);
+    access_grants::register(&identity, &f.ctx).unwrap();
+
+    let call_key = "broca-first-card";
+    let ledger_key = super::super::tool_provider::LedgerEdge::key(&identity, call_key);
+    let db = f.ctx.db().unwrap();
+    assert!(matches!(
+        call_ledger::admit(
+            &db.lock().unwrap(),
+            &ledger_key,
+            "escape-fixture",
+            None,
+            call_ledger::State::DispatchStarted,
+        )
+        .unwrap(),
+        call_ledger::Admission::New
+    ));
+    let arguments = json!({
+        "command": "echo first-card",
+        "description": "Testing the Run once card",
+        "escape_sandbox": "Test of the sandbox escape card: Run once",
+        "wait": true,
+    });
+    let (done, mut completed) = mpsc::channel(2);
+    let (touch, _touched) = mpsc::channel(2);
+    {
+        let _identity =
+            super::super::secret_consent::SecretIdentityGuard::install(identity.clone());
+        let ask_route = access_grants::ask_route_for_call(&identity, "bash", &arguments);
+        assert!(matches!(ask_route, AskRoute::Consent { .. }));
+        let _ask_route = crate::access_policy::ask_route_guard(Some(ask_route));
+        bash::submit_deferred_bash(
+            false,
+            &f.executor,
+            &done,
+            &touch,
+            &Arc::new(DispatchPathMetrics::new()),
+            |req, ctx| crate::commands::bash::handle(&req, ctx),
+            identity.root.clone(),
+            root,
+            identity.session.clone(),
+            "broca-first-card".into(),
+            RouteChannel {
+                channel: 10,
+                epoch: 1,
+            },
+            212,
+            Flags::new(false, Priority::Interactive, false),
+            PROTOCOL_VERSION,
+            arguments,
+            Default::default(),
+            bash::BashWaitCancel {
+                keepalive: None,
+                speech_seed: None,
+                run_scope: None,
+                scope: identity.scope.clone(),
+                late_results: true,
+                ledger_carrier: None,
+                connection: f.connection_cancel.clone(),
+                route: PersistentCancelSignal::new(),
+                drain: drain::ModuleDrainWindow::default(),
+            },
+            BindTrust::FirstParty,
+            identity.spawn_principal.clone(),
+            None,
+            Some(call_key.into()),
+            None,
+            None,
+            None,
+            false,
+            false,
+            false,
+            true,
+            remote_policy::RemoteSource::None,
+            Instant::now(),
+        );
+    }
+
+    let terminal = tokio::time::timeout(Duration::from_secs(10), async {
+        let held = completed.recv().await.expect("permission hold marker");
+        assert_eq!(held.text_for_test(), None);
+        completed.recv().await.expect("terminal bash reply")
+    })
+    .await
+    .expect("a scanner refusal does not wait for a phone answer");
+    let response = terminal.response_for_test();
+    assert!(!response.success, "{response:?}");
+    assert_eq!(
+        response.data["code"],
+        crate::protocol::ERROR_PERMISSION_REQUIRED
+    );
+    assert_eq!(response.data["message"], "bash command requires permission");
+    assert_eq!(
+        response.data["asks"],
+        json!([{"kind": "bash", "patterns": ["echo first-card"], "always": ["echo *"]}]),
+    );
+    assert!(f.fake.calls("consent.request").is_empty());
+    let db = db.lock().unwrap();
+    records::install(&db).unwrap();
+    let count: u64 = db
+        .query_row("SELECT COUNT(*) FROM sandbox_escape_records", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[cfg(unix)]
 fn publish_escape_setting(f: &Fixture, setting: SandboxEscape) {
     let before = f.ctx.config_unpinned();
     let mut candidate = (*before).clone();
