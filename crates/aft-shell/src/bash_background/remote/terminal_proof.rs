@@ -200,6 +200,14 @@ pub(super) async fn read_proof(
             connected = connect(task).await?;
             &connected
         };
+        if sink.registry.inner.detached.load(Ordering::Acquire)
+            || task
+                .state
+                .lock()
+                .is_ok_and(|state| state.metadata.is_terminal() && !awaiting_proof(&state.metadata))
+        {
+            return None;
+        }
         *stream = Some(client.attach(point).await.ok()?);
     }
     let stream = stream.as_mut()?;
@@ -269,30 +277,40 @@ pub(super) async fn follow(
         std::future::pending::<()>().await;
     };
     let result = async {
-        loop {
-            if let Some(record) = task
-                .state
-                .lock()
-                .ok()
-                .and_then(|state| saved_proof(&state.metadata).cloned())
-            {
-                break record;
+        let mut failures = 0u32;
+        while !registry.inner.detached.load(Ordering::Acquire) {
+            let saved = {
+                let state = task.state.lock().ok()?;
+                if !awaiting_proof(&state.metadata) {
+                    return None;
+                }
+                saved_proof(&state.metadata).cloned()
+            };
+            if let Some(record) = saved {
+                return Some(record);
             }
             if let Some(record) = read_proof(task, None, &mut active.stream, &mut sink).await {
-                break record;
+                return Some(record);
+            }
+            if registry.inner.detached.load(Ordering::Acquire) {
+                break;
             }
             let _ = sink.checkpoint_progress();
             active.stream = None;
-            tokio::time::sleep(OWED_CANCEL_FIRST_BACKOFF).await;
+            tokio::time::sleep(reattach_backoff(failures)).await;
+            failures = failures.saturating_add(1);
         }
+        None
     };
     tokio::select! {
         proof = tokio::time::timeout(follow_limit, result) => {
-            if let Ok(record) = proof {
+            if let Ok(Some(record)) = proof {
                 registry.remote_terminal(task, exec::grade(&record), None);
             }
         }
         () = retries => unreachable!("cancel retries leave the result watcher running"),
     }
-    let _ = sink.checkpoint_progress();
+    if !registry.inner.detached.load(Ordering::Acquire) {
+        let _ = sink.checkpoint_progress();
+    }
 }
