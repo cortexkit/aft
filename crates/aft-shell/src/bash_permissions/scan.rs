@@ -961,7 +961,9 @@ fn scan_at_depth(
             }
             if (FILE_COMMANDS.contains(&head) || link_maker) && !unreadable_code_file {
                 for cwd in tracked.bases() {
-                    for (word, operation, kind) in file_operands(head, &parts, &words, cwd) {
+                    for (word, operation, kind) in
+                        file_operands(head, &parts, &words, cwd, &settled)
+                    {
                         let exemption = if head == "cat" { read_exemption } else { None };
                         let mut report = |path: &Path| {
                             push_scoped_external_path(
@@ -1000,7 +1002,7 @@ fn scan_at_depth(
                     let readers =
                         super::working_directory::recursive_read_paths(node, source, extra, head);
                     for cwd in tracked.bases() {
-                        recursive_operands::collect(head, &words, cwd);
+                        recursive_operands::collect(head, &words, cwd, &settled);
                         if let Some(paths) = &readers {
                             let paths = if paths.is_empty() { &["."][..] } else { paths };
                             for path in paths {

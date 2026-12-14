@@ -843,8 +843,10 @@ mod tests {
         let root = dir.path().canonicalize().unwrap().join("project");
         let private = root.join("private");
         let public = root.join("public");
+        let assets = root.join("assets");
         std::fs::create_dir_all(&private).unwrap();
-        std::fs::create_dir_all(&public).unwrap();
+        std::fs::create_dir_all(public.join("assets")).unwrap();
+        std::fs::create_dir(&assets).unwrap();
         let blocked = private.join("denied.txt");
         std::fs::File::create(&blocked).unwrap();
         let ctx = super::super::AppContext::new(
@@ -863,6 +865,16 @@ mod tests {
         let denied = ctx
             .check_shell_escape_targets("escape", &asks, &omitted)
             .expect_err("the recursive source contains a protected descendant");
+        assert_eq!(denied.data["code"], "path_access_denied");
+
+        let protected_landing = public.join("assets/denied.txt");
+        std::fs::File::create(&protected_landing).unwrap();
+        ctx.update_config(|cfg| cfg.sandbox.read_deny.push(protected_landing));
+        let (asks, omitted) =
+            capture_omitted_targets(|| scan_with_project_root("cp -r assets public", &root, &root));
+        let denied = ctx
+            .check_shell_escape_targets("escape", &asks, &omitted)
+            .expect_err("the landing tree contains a protected descendant");
         assert_eq!(denied.data["code"], "path_access_denied");
     }
 

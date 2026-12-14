@@ -1045,15 +1045,15 @@ async fn sandbox_escape_broca_checks_recursive_operands_before_the_card() {
     let root = &identity.project_root;
     let private = root.join("private");
     let public = root.join("public");
-    let ordinary = root.join("ordinary");
-    for folder in [&private, &public, &ordinary] {
+    let assets = root.join("assets");
+    for folder in [&private, &public, &assets] {
         std::fs::create_dir(folder).unwrap();
     }
     let denied = private.join("denied.txt");
     let visible = private.join("x");
     std::fs::File::create(&denied).unwrap();
     std::fs::File::create(&visible).unwrap();
-    std::fs::File::create(ordinary.join("x")).unwrap();
+    std::fs::File::create(assets.join("x")).unwrap();
     f.ctx.update_config(|cfg| {
         cfg.sandbox.profile.head = SandboxMode::Credentials;
         cfg.sandbox.read_deny = vec![denied];
@@ -1085,15 +1085,18 @@ async fn sandbox_escape_broca_checks_recursive_operands_before_the_card() {
         arguments("cp -r private .".to_owned()),
     )
     .await;
-    assert_eq!(refused.response_for_test().data["code"], "path_access_denied");
+    assert_eq!(
+        refused.response_for_test().data["code"],
+        "path_access_denied"
+    );
     assert!(f.fake.calls("consent.request").is_empty());
 
     for (index, (id, command)) in [
         (
             "recursive-public",
-            format!("cp -r '{}' '{}'", ordinary.display(), public.display()),
+            format!("cp -r '{}' '{}'", assets.display(), public.display()),
         ),
-        ("recursive-root-destination", "cp -r ordinary .".to_owned()),
+        ("recursive-root-destination", "cp -r assets .".to_owned()),
         (
             "single-file",
             format!("cp '{}' '{}'", visible.display(), public.display()),

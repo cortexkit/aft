@@ -17,7 +17,6 @@
 use std::path::Path;
 
 use super::scan::PathArgTarget;
-use crate::access_policy::AccessOperation;
 use crate::bash_parse::decode_literal_word;
 
 mod awk;
@@ -25,12 +24,10 @@ mod file_writes;
 mod outputs;
 mod writers;
 
-pub(super) fn recursive_copy_paths(
+pub(super) fn recursive_copy_operands<'a>(
     head: &str,
-    words: &[&str],
-) -> Vec<(FolderWord, AccessOperation)> {
-    use AccessOperation::{Read, Write};
-
+    words: &[&'a str],
+) -> Option<(Vec<&'a str>, Option<&'a str>)> {
     let spec = match head {
         "scp" => file_writes::scp_options(),
         "zip" => Spec {
@@ -39,7 +36,7 @@ pub(super) fn recursive_copy_paths(
             bundles: true,
             ..Spec::default()
         },
-        _ => return Vec::new(),
+        _ => return None,
     };
     if !option_words(&spec, words).any(|word| {
         decode_literal_word(word).is_some_and(|word| {
@@ -55,29 +52,16 @@ pub(super) fn recursive_copy_paths(
                 })
         })
     }) {
-        return Vec::new();
+        return None;
     }
-    let operands = file_writes::operands(&spec, words);
-    let (sources, destination) = if head == "zip" {
+    let mut operands = file_writes::operands(&spec, words);
+    if head == "zip" {
         // The archive is a file, even when the inputs are walked recursively.
-        (operands.get(1..).unwrap_or_default(), None)
-    } else if let Some((destination, sources)) = operands.split_last() {
-        (sources, Some(*destination))
+        Some((operands.into_iter().skip(1).collect(), None))
     } else {
-        return Vec::new();
-    };
-    sources
-        .iter()
-        .copied()
-        .map(|word| (word, Read))
-        .chain(destination.map(|word| (word, Write)))
-        .filter(|(word, _)| {
-            head != "scp"
-                || !decode_literal_word(word)
-                    .is_some_and(|path| super::scan::recursive_operands::remote(&path))
-        })
-        .map(|(word, operation)| (FolderWord::Raw(word.to_owned()), operation))
-        .collect()
+        let destination = operands.pop()?;
+        Some((operands, Some(destination)))
+    }
 }
 
 /// A folder named by an option, as the scan should check it.
