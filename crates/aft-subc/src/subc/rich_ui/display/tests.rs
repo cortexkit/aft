@@ -182,10 +182,25 @@ fn fixture_with_pin(tool: &str, name: &str, pin: Option<String>) -> Fixture {
 }
 
 fn fixture_with_call(tool: &str, name: &str, pin: Option<String>, arguments: Value) -> Fixture {
+    fixture_with_call_in_root(
+        tool,
+        name,
+        pin,
+        arguments,
+        crate::subc::test_support::test_root(name),
+    )
+}
+
+fn fixture_with_call_in_root(
+    tool: &str,
+    name: &str,
+    pin: Option<String>,
+    arguments: Value,
+    (dir, root): (tempfile::TempDir, crate::path_identity::ProjectRootId),
+) -> Fixture {
     TEST_SINK.with(|sink| {
         sink.replace(Some(Vec::new()));
     });
-    let (dir, root) = crate::subc::test_support::test_root(name);
     let mut route = crate::subc::test_support::route_identity(&root, name);
     let data = Arc::get_mut(&mut route.0).unwrap();
     data.role = crate::subc::tool_provider::RouteRole::ToolProviderV1;

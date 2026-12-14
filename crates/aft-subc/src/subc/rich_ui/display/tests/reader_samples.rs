@@ -466,8 +466,8 @@ fn file_case(
 
 fn hashline_case(name: &'static str, edits: &[(&str, &str, &str)]) -> RecordedCase {
     let session = format!("reader-sample-{name}");
-    let (_dir, root) = crate::subc::test_support::test_root(name);
-    let root = root.as_path();
+    let project = crate::subc::test_support::test_root(name);
+    let root = project.1.as_path();
     let ctx = native_context(root);
     let registration = ctx.hashline_bindings().register(
         root,
@@ -496,7 +496,9 @@ fn hashline_case(name: &'static str, edits: &[(&str, &str, &str)]) -> RecordedCa
         })
         .collect::<Vec<_>>();
     let input = json!({"patch":sections.join("\n")});
-    let f = fixture_with_call("edit", name, Some(hashline_pin()), input.clone());
+    // The tagged reads and display route must use the same project so AFT can
+    // publish the relative paths instead of marking the files outside_project.
+    let f = fixture_with_call_in_root("edit", name, Some(hashline_pin()), input.clone(), project);
     let active = enter(Some(&f.key));
     let response = crate::commands::hashline::handle_edit(
         &direct_request("hashline_edit", &session, input.clone()),
@@ -608,9 +610,14 @@ fn assert_hashline_shape(case: &RecordedCase) {
         assert_eq!(record[field], count, "{}: {record}", case.name);
     }
     if counts.0 == 1 {
-        assert_eq!(record["path"], files[0]["path"]);
+        assert_eq!(record["path"], files[0]["path"], "{}: {record}", case.name);
     }
-    assert_eq!(case.body(DisplayKind::Detail).unwrap()["files"], files);
+    assert_eq!(
+        case.body(DisplayKind::Detail).unwrap()["files"],
+        files,
+        "{}",
+        case.name
+    );
 }
 
 struct NoticeSample {
