@@ -8,6 +8,61 @@ const FIRST_VIEW_RETRY_MIN: Duration = Duration::from_secs(1);
 const FIRST_VIEW_RETRY_MAX: Duration = Duration::from_secs(30);
 pub(in crate::subc) const PROJECT_SETTINGS_CAPABILITY: &str = "config.settings.projects/v1";
 
+pub(super) enum FirstViewError {
+    Waiting(&'static str),
+    Refused(String),
+}
+
+impl From<&'static str> for FirstViewError {
+    fn from(reason: &'static str) -> Self {
+        Self::Waiting(reason)
+    }
+}
+
+impl FirstViewError {
+    fn reason(&self) -> &str {
+        match self {
+            Self::Waiting(reason) => reason,
+            Self::Refused(code) => code,
+        }
+    }
+
+    fn health_detail(&self) -> String {
+        match self {
+            Self::Waiting(_) => WAITING_HEALTH.into(),
+            Self::Refused(code) => format!("{REFUSED_HEALTH} ({code})."),
+        }
+    }
+}
+
+async fn first_request<T: serde::Serialize, R: serde::de::DeserializeOwned>(
+    control: &readiness::DaemonControl,
+    op: &str,
+    request: &T,
+) -> Result<R, FirstViewError> {
+    match request_reply(control, request).await {
+        Err(readiness::ControlError::Refused { code, detail, .. })
+            if matches!(
+                code.as_str(),
+                "value_invalid"
+                    | "schema_invalid"
+                    | "declaration_order"
+                    | "invalid_control_body"
+                    | "layer_forbidden"
+                    | "bound_violated"
+                    | "credential_shared"
+            ) =>
+        {
+            crate::slog_error!(
+                "daemon refused settings startup request {op} ({code}); detail={}",
+                detail.unwrap_or(Value::Null)
+            );
+            Err(FirstViewError::Refused(code))
+        }
+        outcome => outcome.map_err(|error| request_failure(error).into()),
+    }
+}
+
 pub(in crate::subc) struct LegacySettings {
     _watch: Option<crate::config_live::ConfigFileWatch>,
 }
@@ -192,9 +247,9 @@ pub(super) async fn drive_first_view(
 ) -> Result<Result<Arc<Session>, ModuleLoopExit>, SubcError> {
     let declaration = declaration.map(|(request, schema)| (request, Arc::new(schema)));
     let mut reason = if declaration.is_some() {
-        "waiting_for_settings"
+        "waiting_for_settings".into()
     } else {
-        "settings_declaration_unavailable"
+        "settings_declaration_unavailable".into()
     };
     let mut should_fetch = declaration.is_some();
     // The declaration counts as sent only once the daemon acknowledged it; a
@@ -224,10 +279,11 @@ pub(super) async fn drive_first_view(
                 .as_ref()
                 .ok_or("settings_declaration_unavailable")?;
             if attempt_declare {
-                let _: ConfigDeclareReply = request(control, input).await?;
+                let _: ConfigDeclareReply = first_request(control, "config.declare", input).await?;
                 declared.store(true, std::sync::atomic::Ordering::Release);
             }
-            let reply: ConfigGetReply = request(control, &ConfigGetRequest::new()).await?;
+            let reply: ConfigGetReply =
+                first_request(control, "config.get", &ConfigGetRequest::new()).await?;
             let recovery = reply.pending.as_ref().and_then(|_| reply.active.clone());
             let mut view = view_from_reply(reply)?;
             let candidate = view.clone();
@@ -261,7 +317,7 @@ pub(super) async fn drive_first_view(
             .map_err(|_| "settings_catalog_unavailable")?
             .map_err(|_| "settings_catalog_unavailable")?;
             report(control, &view, Ok(())).await?;
-            Ok::<_, &'static str>(Arc::new(Session::new(
+            Ok::<_, FirstViewError>(Arc::new(Session::new(
                 schema.clone(),
                 ctx.clone(),
                 tier,
@@ -278,7 +334,13 @@ pub(super) async fn drive_first_view(
                         if changed { session.notify_user_changed(); }
                         return Ok(Ok(session));
                     }
-                    Err(error) => { log::warn!("settings startup waiting: {error}"); reason = error; break; }
+                    Err(error) => {
+                        if let FirstViewError::Waiting(reason) = error {
+                            log::warn!("settings startup waiting: {reason}");
+                        }
+                        reason = error;
+                        break;
+                    }
                 },
                 incoming = reader.recv() => {
                     let Some(incoming) = incoming else { return Ok(Err(ModuleLoopExit::ConnectionLost)); };
@@ -291,18 +353,18 @@ pub(super) async fn drive_first_view(
                     } else if declaration.is_some() && is_changed(&frame) {
                         changed = true;
                         if !should_fetch || backing_off.load(std::sync::atomic::Ordering::Acquire) { break; }
-                    } else if let Some(reply) = pre_ready_reply(&frame, declaration.as_ref().map(|(_, schema)| schema), reason).await? {
+                    } else if let Some(reply) = pre_ready_reply(&frame, declaration.as_ref().map(|(_, schema)| schema), &reason).await? {
                         send_frame(writer, metrics, reply).await?;
                     }
                 }
             }
         }
         // A transient control failure (a timeout or a lost reply) is retried
-        // with backoff even without a `config.changed` push; an unapproved or
-        // invalid configuration still waits for the daemon's push.
+        // with backoff even without a `config.changed` push. An unapproved or
+        // invalid configuration waits for the daemon to signal a change.
         let transient = matches!(
             reason,
-            "settings_request_failed" | "settings_catalog_unavailable"
+            FirstViewError::Waiting("settings_request_failed" | "settings_catalog_unavailable")
         );
         if changed {
             backoff = FIRST_VIEW_RETRY_MIN;
@@ -312,7 +374,7 @@ pub(super) async fn drive_first_view(
         }
         should_fetch = changed || retry_delay.is_some();
         if declaration.is_none() {
-            reason = "settings_declaration_unavailable";
+            reason = "settings_declaration_unavailable".into();
         }
     }
 }
@@ -339,7 +401,7 @@ fn apply_initial(
 pub(super) async fn pre_ready_reply(
     frame: &Frame,
     schema: Option<&Arc<Schema>>,
-    reason: &str,
+    error: &FirstViewError,
 ) -> Result<Option<Frame>, SubcError> {
     if let Some(schema) = schema {
         if let Some(reply) = review::response(schema, frame).await? {
@@ -355,8 +417,8 @@ pub(super) async fn pre_ready_reply(
             if health_check {
                 let report = HealthReport {
                     status: HealthStatus::Degraded,
-                    detail: Some(WAITING_HEALTH.into()),
-                    metrics: Some(json!({"settings": {"ready": false, "reason": reason}})),
+                    detail: Some(error.health_detail()),
+                    metrics: Some(json!({"settings": {"ready": false, "reason": error.reason()}})),
                     summary: None,
                 };
                 (
