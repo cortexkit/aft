@@ -981,6 +981,36 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         sleep.assert_called_once_with(30)
         cancel.assert_not_called()
 
+    def test_tag_canceller_retries_failed_reads_and_still_cancels_after_one(self):
+        script = inline_python(self.jobs["cancel-failed-tag-builds"], "Watch builds and cancel on failure")
+        environment = {"GITHUB_REPOSITORY": "cortexkit/aft", "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2"}
+        api_error = subprocess.CalledProcessError(1, ["gh", "api"])
+        failed = json.dumps([{"jobs": [{"name": "Build Linux x64", "status": "completed", "conclusion": "failure"}]}])
+        with mock.patch.dict(os.environ, environment), \
+             mock.patch("subprocess.check_output", side_effect=[api_error, "not json", failed]), \
+             mock.patch("subprocess.run") as cancel, mock.patch("time.sleep") as sleep, \
+             mock.patch("builtins.print"):
+            exec(script, {})
+        self.assertEqual(sleep.call_count, 2)
+        cancel.assert_called_once_with(["gh", "run", "cancel", "123", "--repo", "cortexkit/aft"], check=True)
+
+    def test_tag_canceller_fails_after_ten_consecutive_misses_and_a_success_resets_the_count(self):
+        script = inline_python(self.jobs["cancel-failed-tag-builds"], "Watch builds and cancel on failure")
+        environment = {"GITHUB_REPOSITORY": "cortexkit/aft", "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2"}
+        api_error = subprocess.CalledProcessError(1, ["gh", "api"])
+        pending = json.dumps([{"jobs": [{"name": "Build Linux x64", "status": "in_progress", "conclusion": None}]}])
+        # Nine misses, one good poll, then ten more misses: only the last run of
+        # ten in a row fails the job.
+        reads = [api_error] * 9 + [pending] + [api_error] * 10
+        with mock.patch.dict(os.environ, environment), \
+             mock.patch("subprocess.check_output", side_effect=reads) as api, \
+             mock.patch("subprocess.run") as cancel, mock.patch("time.sleep"), \
+             mock.patch("builtins.print"):
+            with self.assertRaises(subprocess.CalledProcessError):
+                exec(script, {})
+        self.assertEqual(api.call_count, 20)
+        cancel.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
