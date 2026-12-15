@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Bash escape preflight: zip's -R flag is read from its option grammar, not from option values. No search code, ranking input or reference changes."
+}

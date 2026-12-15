@@ -70,13 +70,25 @@ const SPAWN_BUSY_RETRY_DELAY: Duration = Duration::from_millis(10);
 #[cfg(unix)]
 const EFFECTIVE_PATH_CACHE_SCHEMA: u32 = 1;
 
-/// Compute and export AFT's process PATH.
+/// Compute and export the serving process's PATH, refreshing a cache hit in
+/// the background for future invocations.
 ///
 /// Call this during process startup, before AFT starts worker threads or async
 /// executors. Mutating process environment variables while other threads may be
 /// reading them is not safe on Unix, so later code should read the cached value
 /// with [`effective_path`] instead of calling this initializer again.
 pub fn initialize_process_path() -> &'static OsStr {
+    initialize_path(true)
+}
+
+/// Compute and export PATH for a one-shot command. A cache miss is still
+/// probed synchronously, but a cache hit must not leave a refresh helper
+/// running after the command exits.
+pub fn initialize_cli_path() -> &'static OsStr {
+    initialize_path(false)
+}
+
+fn initialize_path(_refresh_cached_path: bool) -> &'static OsStr {
     let path = effective_path();
 
     #[cfg(unix)]
@@ -85,7 +97,9 @@ pub fn initialize_process_path() -> &'static OsStr {
         if !path.is_empty() && inherited.as_deref() != Some(path) {
             std::env::set_var("PATH", path);
         }
-        spawn_cached_path_refresh(inherited.as_deref());
+        if _refresh_cached_path {
+            spawn_cached_path_refresh(inherited.as_deref());
+        }
     }
 
     path

@@ -34,6 +34,10 @@ pub(super) struct ReattachClock {
     pub(super) ticks: tokio::sync::watch::Sender<Duration>,
     pub(super) resets: tokio::sync::watch::Sender<u64>,
     pub(super) waits: tokio::sync::watch::Sender<u64>,
+    #[cfg(test)]
+    pub(super) pauses: std::sync::OnceLock<tokio::sync::watch::Sender<Duration>>,
+    #[cfg(test)]
+    pub(super) worker_exits: tokio::sync::watch::Sender<u64>,
 }
 
 impl ReattachClock {

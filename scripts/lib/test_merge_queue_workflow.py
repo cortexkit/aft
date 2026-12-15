@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
+TOOL_CALL_PARITY_FIXTURE = "crates/aft/tests/integration/tool_call_parity_test.rs"
 SPEC = importlib.util.spec_from_file_location(
     "workflow_gates", Path(__file__).with_name("workflow-gates.py")
 )
@@ -201,7 +202,10 @@ class MergeQueueDescriptorTests(unittest.TestCase):
         self.git("add", path)
         self.git("-c", "core.hooksPath=/dev/null", "commit", "-qm", "fixture")
 
-    def member(self, number: int, slice_class: str = "non_ranking", *, descriptor: bool = True, schema: dict | None = None) -> str:
+    def member(
+        self, number: int, slice_class: str = "non_ranking", *,
+        descriptor: bool = True, schema: dict | None = None, fixtures: list[str] | None = None,
+    ) -> str:
         branch = f"train/member-{number}"
         self.git("checkout", "-qb", branch, self.base)
         if schema is not None:
@@ -212,11 +216,13 @@ class MergeQueueDescriptorTests(unittest.TestCase):
             self.commit_file(f"docs/member{number}.md", "delivery\n")
         path = f"benchmarks/aft-search/slice-descriptors/train-member-{number}.json"
         if descriptor:
+            if fixtures is None:
+                fixtures = ["harness-goldens"] if slice_class == "non_ranking" else [TOOL_CALL_PARITY_FIXTURE]
             value = {
                 "slice_class": slice_class,
                 "targeted_mechanism": "wrong_lane_nl" if slice_class == "ranking" else "none",
                 "kind": "ranking" if slice_class == "ranking" else "harness",
-                "fixtures": ["crates/aft/tests/integration/tool_call_parity_test.rs"],
+                "fixtures": fixtures,
             }
             self.commit_file(path, json.dumps(value))
         head = self.git("rev-parse", "HEAD")
@@ -248,6 +254,12 @@ class MergeQueueDescriptorTests(unittest.TestCase):
         candidate = self.selected(self.select())
         self.assertEqual(candidate["evaluations"], [one, two, three])
         self.assertEqual([member["number"] for member in candidate["members"]], [1, 2, 3])
+
+    def test_non_ranking_member_rejects_parity_source_as_binary_fixture(self) -> None:
+        self.member(1, fixtures=["harness-goldens", TOOL_CALL_PARITY_FIXTURE])
+        result = self.select()
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn(f"unknown fixture {TOOL_CALL_PARITY_FIXTURE!r}", result.stderr)
 
     def schema_base(self) -> dict:
         schema = {"search": {"type": "object", "properties": {}}, "zoom": {"type": "object", "properties": {}}}

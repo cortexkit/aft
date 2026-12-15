@@ -14,13 +14,12 @@ impl TaskSink {
     ) -> io::Result<bool> {
         let progress = self.output_progress;
         let previous = progress.output_limit_dropped_bytes;
-        let total = progress
-            .stdout_len
-            .saturating_add(progress.stderr_len)
-            .saturating_add(progress.unknown_len)
-            .saturating_add(bytes);
         if bytes == 0
-            || (previous == 0 && total <= running_disk_limit_bytes(&self.task.paths.session_dir))
+            || (previous == 0
+                && progress.retains(
+                    bytes,
+                    running_disk_limit_bytes(&self.task.paths.session_dir),
+                ))
         {
             return Ok(false);
         }
