@@ -827,6 +827,81 @@ mod tests {
     }
 
     #[test]
+    fn diagnostics_findings_briefly_busy_root_does_not_warn() {
+        let mut metrics = healthy_metrics();
+        let mut busy = metrics["roots"][0].clone();
+        busy["project_root"] = json!("/private/busy");
+        busy["state"] = json!("busy");
+        busy["diagnostics_unavailable_elapsed_ms"] = json!(599_999);
+        metrics["roots"].as_array_mut().unwrap().push(busy);
+        // The age of a cached observation does not add to the measured outage.
+        let findings =
+            from_health_with_budget(&metrics, Some(1_000), None, 1_000_000, &[], || false);
+        assert!(findings.is_empty(), "unexpected findings: {findings:?}");
+    }
+
+    #[test]
+    fn diagnostics_findings_persistently_busy_root_warns_with_observed_duration() {
+        let mut metrics = healthy_metrics();
+        let root = &mut metrics["roots"][0];
+        root["state"] = json!("busy");
+        root["diagnostics_unavailable_elapsed_ms"] = json!(601_000);
+        let expected_key = format!("unavailable/{}/busy_or_unhosted", root_key(root));
+        let findings =
+            from_health_with_budget(&metrics, Some(1_000), None, 1_000_000, &[], || false);
+        let [finding] = findings.as_slice() else {
+            panic!("expected one finding, got {findings:?}");
+        };
+        assert_eq!(
+            (finding.check.as_str(), finding.key.as_str()),
+            ("root_health", expected_key.as_str())
+        );
+        assert_eq!(finding.severity, Severity::Warn);
+        assert_eq!(finding.first_seen_ms, 398_000);
+        assert_eq!(finding.samples[0]["elapsed_ms"], 601_000);
+        assert!(finding.summary.contains("601 seconds"), "{finding:?}");
+    }
+
+    #[test]
+    fn diagnostics_findings_missing_evidence_uses_same_grace_as_busy() {
+        let mut metrics = healthy_metrics();
+        let unhosted = json!({"project_root": "/private/unhosted", "state": "unhosted",
+            "diagnostics_unavailable_elapsed_ms": 1_000});
+        metrics["roots"].as_array_mut().unwrap().push(unhosted);
+        assert!(snapshot(&metrics).is_empty());
+
+        metrics["roots"][1]["diagnostics_unavailable_elapsed_ms"] = json!(600_000);
+        let findings = snapshot(&metrics);
+        let [finding] = findings.as_slice() else {
+            panic!("expected one finding, got {findings:?}");
+        };
+        assert_eq!(finding.check, "root_health");
+        assert_eq!(finding.severity, Severity::Warn);
+        assert_eq!(finding.samples[0]["reason"], "unhosted");
+        assert_eq!(finding.samples[0]["elapsed_ms"], 600_000);
+    }
+
+    #[test]
+    fn diagnostics_findings_wholly_unmeasured_fleet_still_warns() {
+        let mut metrics = healthy_metrics();
+        metrics["roots"][0]["state"] = json!("busy");
+        let findings = snapshot(&metrics);
+        let [finding] = findings.as_slice() else {
+            panic!("expected one finding, got {findings:?}");
+        };
+        assert_eq!(finding.key, "unavailable/all_roots_unmeasured");
+        assert_eq!(finding.severity, Severity::Warn);
+
+        metrics["roots"] = json!([]);
+        assert!(snapshot(&metrics).is_empty());
+        metrics["roots"] = Value::Null;
+        let findings = snapshot(&metrics);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].key, "unavailable/roots_unmeasured");
+        assert_eq!(findings[0].severity, Severity::Error);
+    }
+
+    #[test]
     fn diagnostics_findings_root_deadline_keeps_failures_from_examined_roots() {
         let mut metrics = healthy_metrics();
         let root = metrics["roots"][0].clone();
