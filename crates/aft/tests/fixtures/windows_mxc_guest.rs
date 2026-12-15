@@ -39,8 +39,20 @@ fn main() -> io::Result<()> {
         }
         "memory" => allocate()?,
         "env-provider" => {
-            assert_eq!(args[1], r#"space and "quotes""#);
+            // Write evidence outside captured provider stderr, which also includes
+            // launcher diagnostics and may hide the guest's assertion details.
+            let mut diagnostic = std::fs::File::create("provider-diagnostic.txt").ok();
+            if let Some(file) = &mut diagnostic {
+                let _ = writeln!(file, "args = {args:?}");
+                for name in ["TEMP", "TMP", "TMPDIR"] {
+                    let _ = writeln!(file, "{name} = {:?}", std::env::var_os(name));
+                }
+            }
             let temp = std::env::temp_dir();
+            if let Some(file) = &mut diagnostic {
+                let _ = writeln!(file, "std::env::temp_dir() = {temp:?}");
+            }
+            assert_eq!(args[1], r#"space and "quotes""#);
             assert_eq!(temp.file_name().and_then(|name| name.to_str()), Some("mxc-temp"));
             std::fs::write(temp.join("provider-marker"), "MXC_PROVIDER_READY")?;
             println!(r#"{{"AFT_MXC_PROVIDER":"ready"}}"#);

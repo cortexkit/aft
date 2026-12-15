@@ -106,12 +106,13 @@ fn windows_mxc_env_provider_shares_the_shell_scratch() {
             "command": [fixture.project.join("guest.exe"), "env-provider", r#"space and "quotes""#],
         })),
     );
-    expect(
-        &mut aft,
-        "if ($env:AFT_MXC_PROVIDER -ne 'ready') { exit 1 }; Get-Content -LiteralPath (Join-Path $env:TEMP 'provider-marker')",
-        "MXC_PROVIDER_READY",
-        0,
-    );
+    let command = "if ($env:AFT_MXC_PROVIDER -ne 'ready') { exit 1 }; Get-Content -LiteralPath (Join-Path $env:TEMP 'provider-marker')";
+    let response = run(&mut aft, command, false);
+    match std::fs::read_to_string(fixture.project.join("provider-diagnostic.txt")) {
+        Ok(diagnostic) => eprintln!("MXC provider guest:\n{diagnostic}"),
+        Err(error) => eprintln!("MXC provider guest produced no diagnostic file: {error}"),
+    }
+    expect_response(&response, command, "MXC_PROVIDER_READY", 0);
 }
 
 #[test]
