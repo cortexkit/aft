@@ -132,7 +132,7 @@ impl Capture {
                         self.path(value, cwd, AttachedValue);
                     });
                 }
-                if let Some(driver) = driver {
+                if let Some(driver) = driver.as_ref() {
                     self.unknown |= driver.uses_config(word);
                     driver.forwarded_response_files(word, |value, may_be_missing| {
                         self.path(value, cwd, ResponseFile { may_be_missing });
