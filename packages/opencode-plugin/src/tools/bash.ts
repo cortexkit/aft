@@ -771,7 +771,11 @@ export function createBashStatusTool(ctx: PluginContext): ToolDefinition {
       if (paging) {
         text = formatBashOutputPages(data, true);
       } else {
-        const isSubagent = await resolveIsSubagent(ctx.client, context.sessionID, context.directory);
+        const isSubagent = await resolveIsSubagent(
+          ctx.client,
+          context.sessionID,
+          context.directory,
+        );
         text = await formatBashStatusText(
           context,
           taskId,
