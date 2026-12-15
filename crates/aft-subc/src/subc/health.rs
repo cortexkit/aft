@@ -49,7 +49,7 @@ pub(super) use reply_tracking::bash_watch_warning_wait_ms;
 use reply_tracking::UnansweredTool;
 use rollup_timing::RollupStepTimer;
 use root_evidence::{
-    health_failure_evidence, health_failure_field, health_nondefault, root_findings_evidence,
+    health_failure_evidence, health_failure_field, health_nondefault, RootEvidenceGaps,
 };
 use standing_roots::{standing_health_entries, StandingHealthEntry};
 
@@ -1656,7 +1656,7 @@ const HEALTH_METRICS_BUDGET_BYTES: usize = 12 * 1024;
 // telemetry is allocated first; this is a ceiling, not reserved project space.
 const HEALTH_PROJECT_BUDGET_BYTES: usize = HEALTH_METRICS_BUDGET_BYTES / 2;
 const HEALTH_ROOT_GROUP_EXAMPLES: usize = 3;
-const HEALTH_BUILD_STALL_MS: u64 = 10 * 60 * 1000;
+pub(super) const HEALTH_BUILD_STALL_MS: u64 = 10 * 60 * 1000;
 const HEALTH_PROJECT_FIELDS: [&str; 7] = [
     "roots",
     "root_groups",
@@ -2836,6 +2836,7 @@ pub(super) struct HealthRollupCache {
     snapshot: std::sync::RwLock<Arc<HealthDiagnosticRollup>>,
     plane_timings: std::sync::Mutex<HashMap<(String, &'static str), PlaneTiming>>,
     root_contention: std::sync::Mutex<RootContention>,
+    root_evidence_gaps: std::sync::Mutex<RootEvidenceGaps>,
     index_plane_outages: index_planes::IndexPlaneOutageTracker,
     storage_disk: storage_disk::StorageDisk,
     allocator: std::sync::Mutex<Option<CachedAllocatorObservation>>,
@@ -2904,6 +2905,7 @@ impl HealthRollupCache {
             snapshot: std::sync::RwLock::new(Arc::new(HealthDiagnosticRollup::unavailable())),
             plane_timings: std::sync::Mutex::new(HashMap::new()),
             root_contention: std::sync::Mutex::new(RootContention::default()),
+            root_evidence_gaps: Default::default(),
             index_plane_outages: Default::default(),
             storage_disk: Default::default(),
             allocator: std::sync::Mutex::new(None),
@@ -4600,10 +4602,16 @@ fn build_health_diagnostic_rollup_from_actors(
     });
     // Only fields used by diagnosis are copied for all roots. Rich health and
     // memory rendering stays capped, without discarding evidence for diagnosis.
-    let diagnostics_roots = candidates
-        .iter()
-        .map(|candidate| root_findings_evidence(&candidate.health, &candidate.diagnostics_evidence))
-        .collect::<Vec<_>>();
+    let diagnostics_roots = cache
+        .root_evidence_gaps
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .snapshot(
+            candidates
+                .iter()
+                .map(|candidate| (&candidate.health, &candidate.diagnostics_evidence)),
+            cache.now_ms(),
+        );
     let mut selected = 0;
     let roots: Vec<(String, Value)> = candidates
         .into_iter()
@@ -8831,6 +8839,49 @@ mod tests {
             HealthStatus::Ok,
             "a new miss after recovery starts a new grace period"
         );
+    }
+
+    #[test]
+    fn health_findings_track_root_evidence_gaps_across_rollups_and_recovery() {
+        let (_dir, executor, cache, app) = contended_health_fixture();
+        let ctx = Arc::clone(&executor.actor_entries()[0].1);
+        let rollup = |now_ms, busy| {
+            cache.clock_ms.store(now_ms, Ordering::Relaxed);
+            if busy {
+                ctx.hold_health_snapshot_lock_for_test(|| cache.refresh_for_test(&executor, &app));
+            } else {
+                cache.refresh_for_test(&executor, &app);
+            }
+            serde_json::to_value(cache.findings(now_ms + 1_000_000))
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|finding| finding["check"] == "root_health")
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+
+        let first = 2_000;
+        let overdue = first + HEALTH_BUILD_STALL_MS;
+        for now_ms in [first, overdue - 1] {
+            let findings = rollup(now_ms, true);
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0]["key"], "unavailable/all_roots_unmeasured");
+        }
+        let findings = rollup(overdue, true);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0]["severity"], "warn");
+        assert_eq!(findings[0]["first_seen_ms"], first + 1_000_000);
+        assert_eq!(
+            findings[0]["samples"][0]["elapsed_ms"],
+            HEALTH_BUILD_STALL_MS
+        );
+
+        assert!(rollup(overdue + 1, false).is_empty());
+        let findings = rollup(overdue + 2, true);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0]["key"], "unavailable/all_roots_unmeasured");
     }
 
     #[test]
