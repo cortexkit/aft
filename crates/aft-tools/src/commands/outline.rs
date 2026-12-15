@@ -19,8 +19,8 @@ use crate::edit;
 use crate::error::AftError;
 use crate::file_kind::is_test_file;
 use crate::parser::{
-    node_range_with_decorators, node_text, FileParser, LangId, ParsedFile, RustModule,
-    TreeSitterProvider,
+    node_range_with_decorators, node_text, CachedOutline, FileParser, LangId, ParsedFile,
+    RustModule, TreeSitterProvider,
 };
 use crate::protocol::{RawRequest, Response};
 use crate::symbols::{Range, Symbol};
@@ -49,8 +49,8 @@ pub use crate::parser::outline_facts::OutlineEntry;
 
 /// Handle an `outline` request.
 ///
-/// Expects `file` or `files` in request params. Calls `list_symbols()` on the provider,
-/// then builds a nested tree and returns compact tree-text output.
+/// Expects `file` or `files` in request params. Builds a nested tree from the
+/// file's symbols and returns compact tree-text output.
 ///
 /// - Single-file mode: includes signatures (e.g. `function greet(name: string): void 5:12`,
 ///   or `E function greet(...) 5:12` when exported without a visibility keyword in the signature)
@@ -337,47 +337,30 @@ fn outline_single_file(
     if let Err(error) = crate::data_layer::grammar::prepare_for_read(ctx, &path) {
         return crate::data_layer::grammar::error_response_for_path(&req.id, &error, &path);
     }
-    let symbols = match crate::parser::list_symbols_shared(
-        ctx.provider(),
-        &path,
-        cfg!(feature = "wasm-grammars"),
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            return crate::data_layer::grammar::error_response_for_path(&req.id, &e, &path);
-        }
-    };
     if aft_base::work_deadline::expired() {
         return url_outline_deadline_response(&req.id);
     }
 
-    let mut parser = ctx
-        .provider()
-        .as_any()
-        .downcast_ref::<TreeSitterProvider>()
-        .map(|provider| FileParser::with_symbol_cache(provider.symbol_cache()))
-        .unwrap_or_else(FileParser::new)
-        .with_dynamic_languages(cfg!(feature = "wasm-grammars"));
-    let structure = if detect_language(&path) == Some(LangId::Rust)
-        && ctx.provider().as_any().is::<TreeSitterProvider>()
-    {
-        parser
-            .extract_rust_outline(&path)
-            .map(|(symbols, modules)| rust_modules_outline(&modules, &symbols, &[], &[]))
+    let structure = if let Some(mut parser) = outline_provider_parser(ctx) {
+        outline_snapshot(&path, &mut parser, false).map(|outline| FileStructure {
+            entries: match &outline.modules {
+                Some(modules) => rust_modules_outline(modules, &outline.symbols, &[], &[]),
+                None => build_outline_tree_for_path(&path, &outline.symbols),
+            },
+            recovery: OutlineRecovery::from_outline(&outline),
+        })
     } else {
-        outline_structure_entries(
+        fallback_file_structure(
             &path,
-            &symbols,
-            &mut parser,
+            &mut FileParser::new().with_dynamic_languages(cfg!(feature = "wasm-grammars")),
             ctx,
             &req.id,
             req.session(),
             false,
-            None,
         )
     };
-    let entries = match structure {
-        Ok(entries) => entries,
+    let FileStructure { entries, recovery } = match structure {
+        Ok(structure) => structure,
         Err(error) => {
             return crate::data_layer::grammar::error_response_for_path(&req.id, &error, &path)
         }
@@ -399,7 +382,10 @@ fn outline_single_file(
     } else {
         format_single_file_tree(&filename, &entries)
     };
-    let mut complete = true;
+    let mut complete = recovery.is_none();
+    if let Some(recovery) = recovery {
+        text.insert_str(filename.len() + 1, &format!("{}\n", recovery.warning()));
+    }
     if is_http_url(file) {
         let notice = crate::url_fetch::download_notice(&path);
         if notice.is_some() {
@@ -420,10 +406,15 @@ fn outline_single_file(
         );
     }
 
-    Response::success(
-        &req.id,
-        serde_json::json!({ "text": text, "complete": complete, "content_files": if is_http_url(file) { vec![] } else { vec![path] } }),
-    )
+    let mut body = serde_json::json!({ "text": text, "complete": complete, "content_files": if is_http_url(file) { vec![] } else { vec![&path] } });
+    if let Some(recovery) = recovery {
+        body["gaps"] = serde_json::json!([recovery.gap(if is_http_url(file) {
+            Path::new(file)
+        } else {
+            &path
+        })]);
+    }
+    Response::success(&req.id, body)
 }
 
 fn format_url_outline(
@@ -525,6 +516,9 @@ fn handle_revision_outline(req: &RawRequest, ctx: &AppContext, reference: &str) 
     if let Some(data) = response.data.as_object_mut() {
         if data.contains_key("content_files") {
             data.insert("content_files".into(), serde_json::json!([requested]));
+        }
+        if let Some(gap) = data.get_mut("gaps").and_then(|gaps| gaps.get_mut(0)) {
+            gap["path"] = serde_json::json!(requested);
         }
     }
     session.annotate(&mut response);
@@ -745,11 +739,63 @@ fn insert_at_scope_indexed(
 struct FileOutline {
     absolute_path: PathBuf,
     path: String, // relative path
-    entries: Vec<OutlineEntry>,
+    structure: FileStructure,
     language: Option<LangId>,
 }
 
 use crate::parser::outline_facts::{OutlineParseFacts, TestRegion, TestSummary};
+
+struct FileStructure {
+    entries: Vec<OutlineEntry>,
+    recovery: Option<OutlineRecovery>,
+}
+
+pub(crate) const PARTIAL_OUTLINE: &str = "partial_outline";
+
+#[derive(Clone, Copy, Debug)]
+struct OutlineRecovery(Option<usize>);
+
+impl OutlineRecovery {
+    fn from_outline(outline: &CachedOutline) -> Option<Self> {
+        outline
+            .has_error
+            .then_some(Self(outline.facts.first_recovery_line))
+    }
+
+    fn warning(self) -> String {
+        match self.0 {
+            Some(line) => format!("Partial outline: the parser couldn't read line {line}; symbols near or after it may be missing or misplaced."),
+            None => "Partial outline: the parser encountered syntax it could not parse; some symbols may be missing or misplaced.".to_string(),
+        }
+    }
+
+    fn gap(self, path: &Path) -> serde_json::Value {
+        serde_json::json!({"code": PARTIAL_OUTLINE, "path": path, "message": self.warning()})
+    }
+
+    fn table_bytes(self) -> usize {
+        self.warning().len() + 3 // Two spaces and a newline.
+    }
+}
+
+fn first_recovery_line(mut node: tree_sitter::Node) -> Option<usize> {
+    if !node.has_error() {
+        return None;
+    }
+    loop {
+        // A recovery node can span otherwise well-formed code. Prefer the
+        // earliest concrete recovery inside it, including anonymous MISSING nodes.
+        let mut cursor = node.walk();
+        let child = node.children(&mut cursor).find(|child| child.has_error());
+        match child {
+            Some(child) => node = child,
+            None => {
+                return (node.is_error() || node.is_missing())
+                    .then(|| node.start_position().row + 1)
+            }
+        }
+    }
+}
 
 /// Languages whose structure map collapses test code into summary rows.
 fn structure_language(path: &Path) -> Option<LangId> {
@@ -766,8 +812,8 @@ fn structure_language(path: &Path) -> Option<LangId> {
     })
 }
 
-/// Derive [`OutlineParseFacts`] from a parsed file. A file with syntax errors
-/// is skipped by the structure map, so its regions are not collected.
+/// Derive outline facts from the same tree as the file's symbols. Don't use a
+/// recovery tree's test regions to hide symbols: their bounds may be wrong.
 fn outline_parse_facts(path: &Path, parsed: &ParsedFile) -> OutlineParseFacts {
     let root = parsed.tree.root_node();
     let mut test_regions = Vec::new();
@@ -777,10 +823,11 @@ fn outline_parse_facts(path: &Path, parsed: &ParsedFile) -> OutlineParseFacts {
         }
     }
     let mut trait_previews = Vec::new();
-    if parsed.lang == LangId::Rust {
+    if parsed.lang == LangId::Rust && !root.has_error() {
         collect_trait_member_previews(root, &parsed.source, &mut trait_previews);
     }
     OutlineParseFacts {
+        first_recovery_line: first_recovery_line(root),
         test_regions,
         trait_previews,
     }
@@ -1078,13 +1125,8 @@ fn outline_structure_entries(
         captured = (source, tree);
         (captured.0.as_str(), &captured.1)
     };
-    if collapse_tests && tree.root_node().has_error() {
-        return Err(AftError::ParseError {
-            message: format!("syntax errors in {}", path.display()),
-        });
-    }
     let mut regions = Vec::new();
-    if collapse_tests {
+    if collapse_tests && !tree.root_node().has_error() {
         collect_test_regions(tree.root_node(), &source, lang, &mut regions);
     }
     let scanned_modules;
@@ -1112,7 +1154,6 @@ fn structure_entries_from_facts(
     path: &Path,
     symbols: &[Symbol],
     modules: Option<&[RustModule]>,
-    has_error: bool,
     facts: &OutlineParseFacts,
     parser: &mut FileParser,
     ctx: &AppContext,
@@ -1122,11 +1163,6 @@ fn structure_entries_from_facts(
     let Some(lang) = structure_language(path) else {
         return Ok(build_outline_tree_for_path(path, symbols));
     };
-    if has_error {
-        return Err(AftError::ParseError {
-            message: format!("syntax errors in {}", path.display()),
-        });
-    }
     if lang == LangId::Rust && modules.is_none() {
         return Err(AftError::ParseError {
             message: format!("module layout missing for {}", path.display()),
@@ -1212,7 +1248,7 @@ fn structure_entries_from_regions(
             // product API or bypass the project's path restrictions.
             match ctx.validate_read_path(req_id, session_id, &included) {
                 Ok(included) => {
-                    let count = match outline_skip_reason(&included, Some(&mut *parser)) {
+                    let count = match test_include_skip_reason(&included, parser) {
                         Some(reason) => Err(reason),
                         None => test_include_symbol_count(&included, parser)
                             .map_err(|error| outline_error_reason(&error)),
@@ -1386,6 +1422,11 @@ struct OutlineFileEntry {
     absolute_path: PathBuf,
     #[serde(skip)]
     data_doc: bool,
+    #[serde(skip)]
+    recovery: Option<OutlineRecovery>,
+    // A replan must not retry a failed parse or report the same skip again.
+    #[serde(skip)]
+    parse_failed: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1744,32 +1785,51 @@ fn handle_outline_files_mode(
     for root in &tree_roots {
         aggregate_outline_directory(*root, &mut directory_nodes, &file_entries);
     }
-    let rows = plan_outline_file_rows(
-        &tree_roots,
-        &directory_nodes,
-        &file_entries,
-        max_output_bytes.saturating_sub(empty_targets.iter().map(String::len).sum::<usize>()),
-    );
-    // Count ordinary symbols first so optional SystemVerilog work cannot
-    // exhaust the read budget before these rows are ready.
-    populate_rendered_file_symbols(&rows, &mut file_entries, ctx);
-    let file_rows = rows.iter().filter_map(|row| match row {
-        OutlineTableRow::File(id) => Some(*id),
-        OutlineTableRow::Rollup(_) => None,
-    });
+    let table_budget =
+        max_output_bytes.saturating_sub(empty_targets.iter().map(String::len).sum::<usize>());
+    let plan = |entries: &[OutlineFileEntry]| {
+        plan_outline_file_rows(&tree_roots, &directory_nodes, entries, table_budget)
+    };
+    let mut rows = plan(&file_entries);
+    let mut analyzed_hdl = HashSet::new();
     // Discovery has already used part of the request's read budget.
     let hdl_deadline = Instant::now() + hdl_file_symbol_budget();
     let hdl_deadline = crate::bounded_io::current()
         .map_or(hdl_deadline, |budget| hdl_deadline.min(budget.deadline));
-    grammar_gaps.extend(populate_downloaded_file_symbols(
-        file_rows,
-        &mut file_entries,
-        ctx,
-        &mut skipped_files,
-        |language| language == "systemverilog",
-        Some(hdl_deadline),
-    ));
-    let table = format_files_table(&rows, &directory_nodes, &file_entries, max_output_bytes);
+    let table = loop {
+        // Count ordinary symbols first so optional SystemVerilog work cannot
+        // exhaust the read budget before these rows are ready.
+        populate_rendered_file_symbols(&rows, &mut file_entries, ctx, &mut skipped_files);
+        let file_rows = rows.iter().filter_map(|row| match row {
+            OutlineTableRow::File(id) if analyzed_hdl.insert(*id) => Some(*id),
+            _ => None,
+        });
+        grammar_gaps.extend(populate_downloaded_file_symbols(
+            file_rows,
+            &mut file_entries,
+            ctx,
+            &mut skipped_files,
+            |language| language == "systemverilog",
+            Some(hdl_deadline),
+        ));
+        let table = format_files_table(&rows, &directory_nodes, &file_entries, table_budget);
+        if table.len() <= table_budget
+            || !rows.iter().any(|row| {
+                matches!(
+                    row, OutlineTableRow::File(id) if file_entries[*id].recovery.is_some()
+                )
+            })
+        {
+            break table;
+        }
+        // Recovery warnings add bytes to the visible table. Replan only when
+        // those rows don't fit; a rollup can leave room to show another sibling.
+        let revised = plan(&file_entries);
+        if revised == rows {
+            break table;
+        }
+        rows = revised;
+    };
     let mut text = table.into_string();
     for explanation in empty_targets {
         text.push_str(&explanation);
@@ -1838,6 +1898,16 @@ fn handle_outline_files_mode(
         // A read manifest is a set: sorted and without duplicates, whatever
         // order the rows are displayed in.
         .collect::<BTreeSet<_>>();
+    let recovery_gaps = rows.iter().filter_map(|row| match row {
+        OutlineTableRow::File(id) => {
+            let entry = &file_entries[*id];
+            entry
+                .recovery
+                .map(|recovery| recovery.gap(&entry.absolute_path))
+        }
+        OutlineTableRow::Rollup(_) => None,
+    });
+    let recovery_gaps: Vec<_> = recovery_gaps.collect();
     file_entries.sort_by(|a, b| a.path.cmp(&b.path));
     let mut response_data = serde_json::json!({
         "text": text,
@@ -1847,7 +1917,8 @@ fn handle_outline_files_mode(
             && !collection_truncated
             && skipped_foreign_mounts == 0
             && skipped_files.is_empty()
-            && unknown_lines.is_empty(),
+            && unknown_lines.is_empty()
+            && recovery_gaps.is_empty(),
         "line_count_gaps": unknown_lines,
         "entries_examined": entries_examined,
         "walk_truncated": walk_truncated,
@@ -1873,8 +1944,11 @@ fn handle_outline_files_mode(
             response_data["text"].as_str().unwrap_or_default()
         )
         .into();
-        response_data["gaps"] = serde_json::json!(grammar_gaps);
         response_data["complete"] = false.into();
+    }
+    grammar_gaps.extend(recovery_gaps);
+    if !grammar_gaps.is_empty() {
+        response_data["gaps"] = serde_json::json!(grammar_gaps);
     }
     if let Some(env) = envelope {
         response_data["files_list_envelope"] = serde_json::to_value(&env).unwrap();
@@ -2266,6 +2340,8 @@ fn outline_file_entry(path: &Path, display_root: &Path) -> Option<OutlineFileEnt
         lines: content.lines,
         absolute_path: path.to_path_buf(),
         data_doc: !hdl_candidate && is_data_doc_outline_file(path, detected_language),
+        recovery: None,
+        parse_failed: false,
     })
 }
 
@@ -2281,7 +2357,7 @@ fn hdl_file_symbol_budget() -> Duration {
 }
 
 enum FileSymbolOutcome {
-    Count(usize),
+    Count(usize, Option<OutlineRecovery>),
     Skip(&'static str),
     GrammarGap(AftError),
 }
@@ -2318,7 +2394,10 @@ fn populate_downloaded_file_symbols(
         };
         dynamic_parser.evict_parse_tree(&entry.absolute_path);
         match outcome {
-            FileSymbolOutcome::Count(count) => entry.symbols = Some(count),
+            FileSymbolOutcome::Count(count, recovery) => {
+                entry.symbols = Some(count);
+                entry.recovery = recovery;
+            }
             FileSymbolOutcome::Skip(reason) => {
                 skipped_files.push(SkippedFile::new(&entry.path, reason))
             }
@@ -2350,17 +2429,19 @@ fn analyze_downloaded_file(
         return Skip("too_large");
     }
     if entry.language == "binary" {
-        return Count(0);
+        return Count(0, None);
     }
     let ambiguous = crate::parser::downloaded::ambiguous_hdl_path(path);
     if !ambiguous {
-        if let Some(count) = cached_symbol_count(ctx, path, &metadata) {
-            match parser.cached_has_error(path) {
-                Some(true) => return Skip("parse_error"),
-                Some(false) => return Count(count),
-                // Index-store symbols do not carry a syntax verdict.
-                None => (),
-            }
+        if let Some(outline) = parser.cached_outline_or_symbols(path, false) {
+            // Fresh cached symbols with a known syntax verdict need neither
+            // grammar preparation nor another parse. Record-loaded symbols
+            // without a verdict continue below, where one parse establishes
+            // whether recovery occurred.
+            return Count(
+                outline.symbols.len(),
+                OutlineRecovery::from_outline(&outline),
+            );
         }
     }
     #[cfg(feature = "test-hooks")]
@@ -2374,21 +2455,20 @@ fn analyze_downloaded_file(
         }
     }
     let symbols = crate::data_layer::grammar::prepare_for_read(ctx, path).and_then(|_| {
-        let parsed = parser.parse_snapshot(path)?;
         if ambiguous {
-            entry.language = language_id(parsed.lang).to_string();
+            let (_, lang) = parser.parse(path)?;
+            entry.language = language_id(lang).to_string();
             entry.data_doc = false;
         }
-        if parsed.tree.root_node().has_error() {
-            return Ok(Skip("parse_error"));
-        }
-        parser
-            .extract_symbols_from_snapshot(path, &parsed)
-            .map(|symbols| Count(symbols.len()))
+        let outline = outline_snapshot(path, parser, false)?;
+        Ok(Count(
+            outline.symbols.len(),
+            OutlineRecovery::from_outline(&outline),
+        ))
     });
     match symbols {
         Ok(outcome) => outcome,
-        Err(AftError::InvalidRequest { .. }) if ambiguous => Count(0),
+        Err(AftError::InvalidRequest { .. }) if ambiguous => Count(0, None),
         Err(error) if crate::data_layer::grammar::is_grammar_error(&error) => GrammarGap(error),
         Err(error) => Skip(outline_error_reason(&error)),
     }
@@ -2398,14 +2478,18 @@ fn populate_rendered_file_symbols(
     rows: &[OutlineTableRow],
     file_entries: &mut [OutlineFileEntry],
     ctx: &AppContext,
+    skipped_files: &mut Vec<SkippedFile>,
 ) {
+    let mut parser = outline_provider_parser(ctx).unwrap_or_else(|| {
+        FileParser::new().with_dynamic_languages(cfg!(feature = "wasm-grammars"))
+    });
     for row in rows {
         let OutlineTableRow::File(file_id) = *row else {
             continue;
         };
         let entry = &mut file_entries[file_id];
         let path = &entry.absolute_path;
-        if entry.symbols.is_some() || downloaded_language(path).is_some() {
+        if entry.symbols.is_some() || entry.parse_failed || downloaded_language(path).is_some() {
             continue;
         }
         if entry.language == "binary" || detect_language(path).is_none() {
@@ -2416,20 +2500,36 @@ fn populate_rendered_file_symbols(
             entry.symbols = Some(0);
             continue;
         };
-        let symbols = cached_symbol_count(ctx, path, &metadata).unwrap_or_else(|| {
-            if metadata.len() > MAX_OUTLINE_FILE_BYTES {
-                0
-            } else {
-                crate::parser::list_symbols_shared(
-                    ctx.provider(),
-                    path,
-                    cfg!(feature = "wasm-grammars"),
-                )
-                .map(|symbols| symbols.len())
-                .unwrap_or(0)
+        if metadata.len() > MAX_OUTLINE_FILE_BYTES {
+            entry.symbols = Some(cached_symbol_count(ctx, path, &metadata).unwrap_or(0));
+            continue;
+        }
+        let outline = outline_snapshot(path, &mut parser, false);
+        parser.evict_parse_tree(path);
+        match outline {
+            Ok(outline) => {
+                entry.recovery = OutlineRecovery::from_outline(&outline);
+                entry.symbols = Some(
+                    if entry.recovery.is_none()
+                        && !ctx.provider().as_any().is::<TreeSitterProvider>()
+                    {
+                        crate::parser::list_symbols_shared(
+                            ctx.provider(),
+                            path,
+                            cfg!(feature = "wasm-grammars"),
+                        )
+                        .map_or(0, |symbols| symbols.len())
+                    } else {
+                        outline.symbols.len()
+                    },
+                );
             }
-        });
-        entry.symbols = Some(symbols);
+            Err(error) if outline_error_reason(&error) == "parse_error" => {
+                entry.parse_failed = true;
+                skipped_files.push(SkippedFile::new(&entry.path, "parse_error"));
+            }
+            Err(_) => entry.symbols = Some(0),
+        }
     }
 }
 
@@ -2611,6 +2711,11 @@ fn format_files_table(
             "{path:<path_width$}  {middle:<middle_width$} {lines:>7} lines\n",
             lines = lines.as_deref().unwrap_or("unknown"),
         ));
+        if let OutlineTableRow::File(id) = *row {
+            if let Some(recovery) = file_entries[id].recovery {
+                output.push_str(&format!("  {}\n", recovery.warning()));
+            }
+        }
     }
     let rendered_len = output.len() + files_table_trailer_len(rows, directory_nodes);
     OutlineTable {
@@ -2714,6 +2819,11 @@ fn files_table_rendered_len(
             + lines.len()
             + 7usize.saturating_sub(lines.chars().count())
             + 10;
+        if let OutlineTableRow::File(id) = *row {
+            bytes += file_entries[id]
+                .recovery
+                .map_or(0, OutlineRecovery::table_bytes);
+        }
     }
     bytes
 }
@@ -3046,22 +3156,10 @@ fn outline_many_files(
     }
 
     let mut writer = MultiFileTreeWriter::new(&budget);
-    // Skipped files are reported in request order, keyed by request index.
-    // One parser for the whole batch, sharing the provider's symbol cache:
-    // the syntax check below leaves its tree in this parser's tree cache, and
-    // symbol extraction for the same file then reuses that tree instead of
-    // parsing the file a second time. Other providers keep the old path.
-    let mut batch_parser = ctx
-        .provider()
-        .as_any()
-        .downcast_ref::<TreeSitterProvider>()
-        .map(|provider| {
-            FileParser::with_symbol_cache(provider.symbol_cache())
-                .with_source_capture()
-                .with_dynamic_languages(cfg!(feature = "wasm-grammars"))
-        });
-    let mut fallback_parser =
-        FileParser::new().with_dynamic_languages(cfg!(feature = "wasm-grammars"));
+    let mut batch_parser = outline_provider_parser(ctx);
+    let mut fallback_parser = FileParser::new()
+        .with_source_capture()
+        .with_dynamic_languages(cfg!(feature = "wasm-grammars"));
 
     let mut current_group = None;
     for (examined, item) in ordered.into_iter().enumerate() {
@@ -3108,6 +3206,7 @@ fn outline_many_files(
                     .to_string(),
                 Vec::new(),
                 None,
+                response.data["gaps"].get(0).cloned(),
             ) {
                 break;
             }
@@ -3158,7 +3257,7 @@ fn outline_many_files(
                     continue;
                 }
                 writer.content_incomplete = true;
-                if !writer.push_text(format!("{rel_path}\n{}", error), Vec::new(), None) {
+                if !writer.push_text(format!("{rel_path}\n{}", error), Vec::new(), None, None) {
                     break;
                 }
                 let mut gap = error.to_error_json();
@@ -3167,10 +3266,14 @@ fn outline_many_files(
                 continue;
             }
         }
-        if let Some(reason) = outline_skip_reason(
-            &path,
-            Some(batch_parser.as_mut().unwrap_or(&mut fallback_parser)),
-        ) {
+        let skip = if !metadata.is_file() {
+            Some("file_not_found")
+        } else if detect_language(&path).is_none() {
+            Some("unsupported_language")
+        } else {
+            None
+        };
+        if let Some(reason) = skip {
             writer.content_incomplete |= downloaded_language(&path).is_some();
             batch_parser
                 .as_mut()
@@ -3183,7 +3286,7 @@ fn outline_many_files(
         let structure = match batch_parser.as_mut() {
             Some(parser) => {
                 let structure = batch_file_structure(&path, parser, ctx, &req.id, req.session());
-                // Extraction and test classification share the validated parse tree.
+                // Keep the symbols and outline facts, but not every tree in the batch.
                 parser.evict_parse_tree(&path);
                 structure
             }
@@ -3194,18 +3297,19 @@ fn outline_many_files(
                     ctx,
                     &req.id,
                     req.session(),
+                    true,
                 );
                 fallback_parser.evict_parse_tree(&path);
                 structure
             }
         };
         match structure {
-            Ok(entries) => {
+            Ok(structure) => {
                 crate::tool_progress::report();
                 let outline = FileOutline {
                     absolute_path: path.clone(),
                     path: rel_path,
-                    entries,
+                    structure,
                     language: detect_language(&path),
                 };
                 if !writer.push(&outline) {
@@ -3218,7 +3322,7 @@ fn outline_many_files(
                     let mut gap = error.to_error_json();
                     gap["path"] = serde_json::json!(path);
                     writer.gaps.push(gap);
-                    if !writer.push_text(format!("{rel_path}\n{error}"), Vec::new(), None) {
+                    if !writer.push_text(format!("{rel_path}\n{error}"), Vec::new(), None, None) {
                         break;
                     }
                 } else {
@@ -3243,48 +3347,65 @@ fn outline_many_files(
     ))
 }
 
-/// One file's structure-map entries through the batch parser. A fresh cache
-/// entry with outline facts renders without reading or parsing the file;
-/// otherwise the file is parsed once and the facts are stored for next time.
-fn batch_file_structure(
+fn outline_provider_parser(ctx: &AppContext) -> Option<FileParser> {
+    ctx.provider()
+        .as_any()
+        .downcast_ref::<TreeSitterProvider>()
+        .map(|provider| {
+            FileParser::with_symbol_cache(provider.symbol_cache())
+                .with_source_capture()
+                .with_dynamic_languages(cfg!(feature = "wasm-grammars"))
+        })
+}
+
+/// A fresh entry can render without reopening the file. On a miss, derive
+/// the symbols and recovery facts together so an edit cannot separate them.
+fn outline_snapshot(
     path: &Path,
     parser: &mut FileParser,
-    ctx: &AppContext,
-    req_id: &str,
-    session_id: &str,
-) -> Result<Vec<OutlineEntry>, AftError> {
-    if let Some(cached) = parser.cached_outline(path) {
-        // A Rust entry whose module layout was dropped cannot render its
-        // modules; parse it again instead.
-        if detect_language(path) != Some(LangId::Rust) || cached.modules.is_some() {
-            return structure_entries_from_facts(
-                path,
-                &cached.symbols,
-                cached.modules.as_deref().map(Vec::as_slice),
-                cached.has_error,
-                &cached.facts,
-                parser,
-                ctx,
-                req_id,
-                session_id,
-            );
+    need_structure: bool,
+) -> Result<CachedOutline, AftError> {
+    if let Some(lang) = detect_language(path) {
+        if let Some(cached) = parser.cached_outline_or_symbols(path, need_structure) {
+            if lang != LangId::Rust || cached.modules.is_some() {
+                return Ok(cached);
+            }
         }
     }
     let parsed = parser.parse_snapshot(path)?;
     let symbols = parser.extract_symbols_from_snapshot(path, &parsed)?;
     let facts = Arc::new(outline_parse_facts(path, &parsed));
     parser.store_outline_facts(path, &parsed, Arc::clone(&facts));
-    structure_entries_from_facts(
+    Ok(CachedOutline {
+        symbols,
+        modules: parsed.modules,
+        has_error: parsed.tree.root_node().has_error(),
+        facts,
+    })
+}
+
+fn batch_file_structure(
+    path: &Path,
+    parser: &mut FileParser,
+    ctx: &AppContext,
+    req_id: &str,
+    session_id: &str,
+) -> Result<FileStructure, AftError> {
+    let outline = outline_snapshot(path, parser, true)?;
+    let entries = structure_entries_from_facts(
         path,
-        &symbols,
-        parsed.modules.as_deref().map(Vec::as_slice),
-        parsed.tree.root_node().has_error(),
-        &facts,
+        &outline.symbols,
+        outline.modules.as_deref().map(Vec::as_slice),
+        &outline.facts,
         parser,
         ctx,
         req_id,
         session_id,
-    )
+    )?;
+    Ok(FileStructure {
+        entries,
+        recovery: OutlineRecovery::from_outline(&outline),
+    })
 }
 
 /// Count an included test module without reopening its validated source or
@@ -3317,18 +3438,40 @@ fn fallback_file_structure(
     ctx: &AppContext,
     req_id: &str,
     session_id: &str,
-) -> Result<Vec<OutlineEntry>, AftError> {
-    let symbols =
+    collapse_tests: bool,
+) -> Result<FileStructure, AftError> {
+    let mut symbols =
         crate::parser::list_symbols_shared(ctx.provider(), path, cfg!(feature = "wasm-grammars"))?;
-    let mut entries =
-        outline_structure_entries(path, &symbols, parser, ctx, req_id, session_id, true, None)?;
-    if detect_language(path) == Some(LangId::Rust) {
-        if let (Ok(source), Ok((tree, _))) = (crate::parser::read_source(path), parser.parse(path))
-        {
-            add_trait_member_previews(tree.root_node(), &source, &mut entries);
-        }
+    if detect_language(path).is_none() {
+        return Ok(FileStructure {
+            entries: build_outline_tree_for_path(path, &symbols),
+            recovery: None,
+        });
     }
-    Ok(entries)
+    let parsed = parser.parse_snapshot(path)?;
+    let root = parsed.tree.root_node();
+    let recovery = root
+        .has_error()
+        .then(|| OutlineRecovery(first_recovery_line(root)));
+    if recovery.is_some() {
+        // A provider can have read a different version of the file. Pair a
+        // recovery warning only with symbols from its own snapshot.
+        symbols = parser.extract_symbols_from_snapshot(path, &parsed)?;
+    }
+    let mut entries = outline_structure_entries(
+        path,
+        &symbols,
+        parser,
+        ctx,
+        req_id,
+        session_id,
+        collapse_tests,
+        Some(&parsed),
+    )?;
+    if collapse_tests && parsed.lang == LangId::Rust {
+        add_trait_member_previews(root, &parsed.source, &mut entries);
+    }
+    Ok(FileStructure { entries, recovery })
 }
 
 fn common_outline_path_ancestor(paths: &[PathBuf]) -> Option<PathBuf> {
@@ -3819,7 +3962,7 @@ fn display_path(path: &Path, fallback: &str, project_root: Option<&Path>) -> Str
         .unwrap_or_else(|| fallback.to_string())
 }
 
-fn outline_skip_reason(path: &Path, parser: Option<&mut FileParser>) -> Option<&'static str> {
+fn test_include_skip_reason(path: &Path, parser: &mut FileParser) -> Option<&'static str> {
     if !path.is_file() {
         return Some("file_not_found");
     }
@@ -3836,20 +3979,11 @@ fn outline_skip_reason(path: &Path, parser: Option<&mut FileParser>) -> Option<&
         return Some("unsupported_language");
     }
 
-    // Honest reporting: tree-sitter is fault-tolerant and `list_symbols()` will
-    // return whatever symbols it can recover from a partially-broken file rather
-    // than surfacing a parse error. To honor the contract that parse-error files
-    // land in `skipped_files` (not the rendered outline), we still run
-    // `validate_syntax()` here. With a batch parser the tree it builds is
-    // reused by the symbol extraction that follows, so the file is parsed once.
-    // A fresh symbol-cache entry already records the verdict of the parse its
-    // symbols came from, so a warm file is not parsed at all.
-    let validated = match parser {
-        Some(parser) => match parser.cached_has_error(path) {
-            Some(has_error) => Ok(Some(!has_error)),
-            None => edit::validate_syntax_with_parser(parser, path),
-        },
-        None => edit::validate_syntax(path),
+    // Test includes are shown only as a count. A recovery tree cannot give
+    // an exact count, so keep reporting the count as unknown for that include.
+    let validated = match parser.cached_has_error(path) {
+        Some(has_error) => Ok(Some(!has_error)),
+        None => edit::validate_syntax_with_parser(parser, path),
     };
     match validated {
         Ok(Some(false)) => Some("parse_error"),
@@ -4259,7 +4393,7 @@ struct RenderedOutline {
     cut_short: bool,
     /// Outlining stopped because the request deadline was close.
     deadline_reached: bool,
-    /// A shown URL was incomplete even though its outline fit the batch budget.
+    /// Analysis of at least one input was incomplete independently of the batch budget.
     content_incomplete: bool,
     shown: usize,
     footer: String,
@@ -4305,7 +4439,7 @@ struct MultiFileTreeWriter {
     content_files: BTreeSet<PathBuf>,
     /// Where each shown file's text starts in `output`, and its path, so a
     /// longer deadline footer can take back the last file if it must.
-    shown_blocks: Vec<(usize, Option<PathBuf>)>,
+    shown_blocks: Vec<(usize, Option<PathBuf>, Option<serde_json::Value>)>,
     /// Path components of the last shown file, for directory grouping.
     prev_parts: Vec<String>,
     max_bytes: usize,
@@ -4314,7 +4448,14 @@ struct MultiFileTreeWriter {
     trailer_reserve: usize,
     /// A rendered file that fits only if no trailer follows it, which is
     /// known only once no later file is offered.
-    pending: Option<(String, Vec<String>, Option<PathBuf>)>,
+    pending: Option<OutlineBlock>,
+}
+
+struct OutlineBlock {
+    text: String,
+    parts: Vec<String>,
+    path: Option<PathBuf>,
+    recovery_gap: Option<serde_json::Value>,
 }
 
 impl MultiFileTreeWriter {
@@ -4392,11 +4533,15 @@ impl MultiFileTreeWriter {
         // Emit file name
         let file_indent = "  ".repeat(dir_parts.len());
         file_output.push_str(&format!("{}{}\n", file_indent, file_name));
+        let recovery_gap = fo.structure.recovery.map(|recovery| {
+            file_output.push_str(&format!("{file_indent}  {}\n", recovery.warning()));
+            recovery.gap(&fo.absolute_path)
+        });
 
         // Directory outlines are a structure map; members remain available
         // from the single-file outline to keep broad results bounded.
         render_top_level_entries(
-            &fo.entries,
+            &fo.structure.entries,
             dir_parts.len() + 1,
             &mut file_output,
             false,
@@ -4404,7 +4549,12 @@ impl MultiFileTreeWriter {
         );
 
         let parts = parts.iter().map(|part| part.to_string()).collect();
-        self.push_text(file_output, parts, Some(fo.absolute_path.clone()))
+        self.push_text(
+            file_output,
+            parts,
+            Some(fo.absolute_path.clone()),
+            recovery_gap,
+        )
     }
 
     /// URL blocks use their single-target rendering and have no local read manifest.
@@ -4413,6 +4563,7 @@ impl MultiFileTreeWriter {
         file_output: String,
         parts: Vec<String>,
         path: Option<PathBuf>,
+        recovery_gap: Option<serde_json::Value>,
     ) -> bool {
         if self.truncated {
             return false;
@@ -4424,22 +4575,35 @@ impl MultiFileTreeWriter {
             return false;
         }
         let used = self.output.len() + file_output.len();
+        let block = OutlineBlock {
+            text: file_output,
+            parts,
+            path,
+            recovery_gap,
+        };
         if used + self.trailer_reserve <= self.max_bytes {
-            self.accept(file_output, parts, path);
+            self.accept(block);
             return true;
         }
         if !self.walk_incomplete && !self.cut_short() && used <= self.max_bytes {
             // Fits only as the last file; keep looking for a later one.
-            self.pending = Some((file_output, parts, path));
+            self.pending = Some(block);
             return true;
         }
         self.truncated = true;
         false
     }
 
-    fn accept(&mut self, file_output: String, parts: Vec<String>, path: Option<PathBuf>) {
-        self.shown_blocks.push((self.output.len(), path.clone()));
-        self.output.push_str(&file_output);
+    fn accept(&mut self, block: OutlineBlock) {
+        let OutlineBlock {
+            text,
+            parts,
+            path,
+            recovery_gap,
+        } = block;
+        self.shown_blocks
+            .push((self.output.len(), path.clone(), recovery_gap));
+        self.output.push_str(&text);
         if let Some(path) = path {
             self.content_files.insert(path);
         }
@@ -4450,7 +4614,7 @@ impl MultiFileTreeWriter {
     /// Remove the last shown file from the output so a longer footer fits.
     /// Returns `false` when no file is shown.
     fn take_back_last_file(&mut self) -> bool {
-        let Some((start, path)) = self.shown_blocks.pop() else {
+        let Some((start, path, _)) = self.shown_blocks.pop() else {
             return false;
         };
         self.output.truncate(start);
@@ -4461,7 +4625,7 @@ impl MultiFileTreeWriter {
             !self
                 .shown_blocks
                 .iter()
-                .any(|(_, shown)| shown.as_ref() == Some(path))
+                .any(|(_, shown, _)| shown.as_ref() == Some(path))
         }) {
             self.content_files.remove(&path);
         }
@@ -4471,13 +4635,13 @@ impl MultiFileTreeWriter {
     }
 
     fn finish(mut self) -> RenderedOutline {
-        if let Some((file_output, parts, path)) = self.pending.take() {
+        if let Some(block) = self.pending.take() {
             if self.cut_short() {
                 // Stopped at the deadline after this file: the footer follows
                 // it after all, and there is no room for both.
                 self.truncated = true;
             } else {
-                self.accept(file_output, parts, path);
+                self.accept(block);
             }
         }
         // The output budget and the file-list cap are budget stops; the
@@ -4505,6 +4669,12 @@ impl MultiFileTreeWriter {
         if !footer.is_empty() {
             output.push('\n');
             output.push_str(&footer);
+        }
+        for (_, _, gap) in self.shown_blocks {
+            if let Some(gap) = gap {
+                self.content_incomplete = true;
+                self.gaps.push(gap);
+            }
         }
         RenderedOutline {
             directory_discovery: OutlineDirectoryDiscovery::default(),
@@ -5832,6 +6002,8 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
                 lines: Some(i + 1),
                 absolute_path: PathBuf::new(),
                 data_doc: false,
+                recovery: None,
+                parse_failed: false,
             })
             .collect::<Vec<_>>();
         let mut nodes = vec![OutlineDirectoryNode {
@@ -5900,13 +6072,15 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
                 lines: Some(2),
                 absolute_path: path.clone(),
                 data_doc: false,
+                recovery: None,
+                parse_failed: false,
             })
             .collect::<Vec<_>>();
         let rows = (0..entries.len())
             .map(OutlineTableRow::File)
             .collect::<Vec<_>>();
         let before = crate::parser::work_counters::OWNED_SYMBOL_COPIES.with(|count| count.get());
-        populate_rendered_file_symbols(&rows, &mut entries, &ctx);
+        populate_rendered_file_symbols(&rows, &mut entries, &ctx, &mut Vec::new());
         assert!(entries.iter().all(|entry| entry.symbols == Some(2)));
         assert_eq!(
             crate::parser::work_counters::OWNED_SYMBOL_COPIES.with(|count| count.get()) - before,
@@ -6490,9 +6664,9 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
     }
 
     #[test]
-    fn outline_structure_read_and_parse_failures_skip_only_the_affected_file() {
-        // Change a file after syntax validation and symbol extraction, without
-        // relying on scheduling a concurrent writer at exactly the right time.
+    fn outline_structure_read_failures_are_skipped_but_recovery_trees_are_shown() {
+        // Change a file after a custom provider reads it, without scheduling
+        // a concurrent writer at exactly the right time.
         struct ChangingProvider {
             affected: PathBuf,
             break_syntax: bool,
@@ -6524,7 +6698,7 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
                 Ok(symbols)
             }
         }
-        for (break_syntax, reason) in [(false, "file_not_found"), (true, "parse_error")] {
+        for break_syntax in [false, true] {
             let temp = tempfile::tempdir().unwrap();
             let affected = temp.path().join("affected.rs");
             let good = temp.path().join("good.rs");
@@ -6541,15 +6715,24 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
             let response = handle_outline(&req, &ctx);
             assert!(response.success, "{response:?}");
             assert_eq!(response.data["complete"], false);
-            assert_eq!(
-                response.data["skipped_files"],
-                serde_json::json!([{"file":"affected.rs", "reason":reason}])
-            );
             let text = response.data["text"].as_str().unwrap();
-            assert!(
-                text.contains("good.rs") && !text.contains("affected.rs"),
-                "{text}"
-            );
+            assert!(text.contains("good.rs"), "{text}");
+            if break_syntax {
+                assert!(
+                    text.contains("affected.rs") && text.contains("Partial outline:"),
+                    "{text}"
+                );
+                assert!(!text.contains("fn   affected"), "{text}");
+                assert_eq!(response.data["skipped_files"], serde_json::json!([]));
+            } else {
+                assert!(!text.contains("affected.rs"), "{text}");
+                assert_eq!(
+                    response.data["skipped_files"],
+                    serde_json::json!([
+                        {"file":"affected.rs", "reason":"file_not_found"}
+                    ])
+                );
+            }
         }
     }
 
@@ -6826,6 +7009,247 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
         assert!(!text.contains('\r'));
     }
 
+    fn assert_outline_recovery_in_each_mode(
+        filename: &str,
+        source: &str,
+        symbol: &str,
+        line: usize,
+        mode: &str,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let affected = temp.path().join(filename);
+        let good = temp.path().join("good.ts");
+        std::fs::write(&affected, source).unwrap();
+        std::fs::write(&good, "export function good() {}\n").unwrap();
+        let request = |params: serde_json::Value| {
+            let mut request = serde_json::json!({"id":"outline-recovery", "command":"outline"});
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(params.as_object().unwrap().clone());
+            serde_json::from_value::<RawRequest>(request).unwrap()
+        };
+        let warning = format!("Partial outline: the parser couldn't read line {line}; symbols near or after it may be missing or misplaced.");
+        let ctx = restricted_outline_context(temp.path());
+        let req = request(match mode {
+            "single" => serde_json::json!({"file": affected}),
+            "batch" => serde_json::json!({"files": [affected, good]}),
+            "files" => serde_json::json!({"directory": temp.path(), "files": true}),
+            _ => panic!("unknown test mode: {mode}"),
+        });
+        // Check both the initial result and the result with symbols already cached.
+        for _ in 0..2 {
+            let response = handle_outline(&req, &ctx);
+            assert!(response.success, "{mode}: {response:?}");
+            let text = response.data["text"].as_str().unwrap();
+            assert!(text.contains(filename), "{mode}: {text}");
+            assert_eq!(response.data["complete"], false, "{mode}: {response:?}");
+            assert_eq!(
+                text.matches("Partial outline:").count(),
+                1,
+                "{mode}: {text}"
+            );
+            assert!(
+                text.lines().any(|line| line.trim() == warning),
+                "{mode}: {text}"
+            );
+            let gaps = response.data["gaps"].as_array().unwrap();
+            assert_eq!(gaps.len(), 1, "{mode}: {response:?}");
+            assert!(Path::new(gaps[0]["path"].as_str().unwrap()).ends_with(filename));
+            assert!(response.data["skipped_files"]
+                .as_array()
+                .is_none_or(Vec::is_empty));
+            assert!(response.data["content_files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|path| { Path::new(path.as_str().unwrap()).ends_with(filename) }));
+            if mode == "files" {
+                let row = response.data["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["path"] == filename)
+                    .unwrap();
+                assert!(row["symbols"].as_u64().unwrap() > 0, "{mode}: {response:?}");
+            } else {
+                assert!(text.contains(symbol), "{mode}: {text}");
+            }
+            if mode == "batch" {
+                assert_eq!(response.data["files_shown"], 2, "{mode}: {response:?}");
+                assert!(
+                    text.contains("good.ts") && text.contains("fn   good"),
+                    "{mode}: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn outline_recovery_swift_tuple_metatype() {
+        for mode in ["single", "batch", "files"] {
+            assert_outline_recovery_in_each_mode(
+                "metatype.swift",
+                "func sink<T>(_ value: T) {}\nsink((Int, Array<Bool>).self)\n",
+                "sink",
+                2,
+                mode,
+            );
+        }
+    }
+
+    #[test]
+    fn outline_recovery_swift_empty_tuple() {
+        for mode in ["single", "batch", "files"] {
+            assert_outline_recovery_in_each_mode(
+                "empty_tuple.swift",
+                "func survives() {}\nlet value = ()\n",
+                "survives",
+                2,
+                mode,
+            );
+        }
+    }
+
+    #[test]
+    fn outline_recovery_typescript_syntax_error() {
+        for mode in ["single", "batch", "files"] {
+            assert_outline_recovery_in_each_mode(
+                "partial.ts",
+                "export function survives() {}\nconst bad = ;\n",
+                "survives",
+                2,
+                mode,
+            );
+        }
+    }
+
+    #[test]
+    fn outline_recovery_warns_without_reparsing_a_warm_symbol_only_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("partial.ts");
+        std::fs::write(&file, "export function survives() {}\nconst bad = ;\n").unwrap();
+        let ctx = restricted_outline_context(&root);
+        let mut parser = outline_provider_parser(&ctx).unwrap();
+        parser.extract_symbols_shared(&file).unwrap();
+        assert_eq!(parser.cached_has_error(&file), Some(true));
+        assert!(parser.cached_outline(&file).is_none());
+
+        let before = crate::parser::work_counters::tree_parses();
+        let warning = "Partial outline: the parser encountered syntax it could not parse; some symbols may be missing or misplaced.";
+        for input in [
+            serde_json::json!({"id":"outline-warm", "command":"outline", "file":file}),
+            serde_json::json!({"id":"outline-warm", "command":"outline", "files":[file]}),
+            serde_json::json!({"id":"outline-warm", "command":"outline", "directory":root, "files":true}),
+        ] {
+            let request = serde_json::from_value(input).unwrap();
+            let response = handle_outline(&request, &ctx);
+            assert!(response.success, "{response:?}");
+            assert_eq!(response.data["complete"], false, "{response:?}");
+            assert_eq!(response.data["gaps"][0]["message"], warning, "{response:?}");
+            let text = response.data["text"].as_str().unwrap();
+            assert_eq!(
+                text.lines().filter(|line| line.trim() == warning).count(),
+                1,
+                "{text}"
+            );
+        }
+        assert_eq!(crate::parser::work_counters::tree_parses(), before);
+    }
+
+    #[test]
+    fn outline_files_mode_replans_when_recovery_warnings_do_not_fit() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        for i in 0..8 {
+            std::fs::write(nested.join(format!("f{i}.ts")), "export function ok() {}\n").unwrap();
+        }
+        let direct = dir.path().join("direct.ts");
+        std::fs::write(&direct, "export function ok() {}\n").unwrap();
+        let ctx = restricted_outline_context(dir.path());
+        let request = serde_json::from_value(serde_json::json!({
+            "id":"outline-recovery-budget", "command":"outline", "directory":dir.path(), "files":true,
+        })).unwrap();
+        let budget = 700;
+        let clean = handle_outline_files_mode(&request, &ctx, budget);
+        assert_eq!(clean.data["rollup_count"], 0, "{clean:?}");
+
+        for path in std::fs::read_dir(&nested)
+            .unwrap()
+            .map(|file| file.unwrap().path())
+            .chain([direct])
+        {
+            std::fs::write(path, "export function ok() {}\nconst bad = ;\n").unwrap();
+        }
+        let partial = handle_outline_files_mode(&request, &ctx, budget);
+        assert!(partial.success, "{partial:?}");
+        assert_eq!(partial.data["rollup_count"], 1, "{partial:?}");
+        assert_eq!(partial.data["complete"], false, "{partial:?}");
+        assert_eq!(
+            partial.data["gaps"].as_array().unwrap().len(),
+            1,
+            "{partial:?}"
+        );
+        let rendered = crate::subc_format::format_response("outline", &partial, false);
+        assert!(rendered.len() <= budget, "{rendered}");
+        assert_eq!(
+            rendered.matches("Partial outline:").count(),
+            1,
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("nested/") && !rendered.contains("nested/f0.ts"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn outline_files_mode_replan_reports_a_failed_parse_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        for i in 0..8 {
+            std::fs::write(nested.join(format!("f{i}.ts")), "export function ok() {}\n").unwrap();
+        }
+        let direct = dir.path().join("direct.ts");
+        std::fs::write(&direct, "export function ok() {}\n").unwrap();
+        let unparseable = dir.path().join("unparseable.md");
+        // Markdown beyond the nesting guard returns an error instead of a
+        // recovery tree, so this file must remain a parse_error skip.
+        std::fs::write(&unparseable, format!("# Title\n\n{}x\n", "> ".repeat(129))).unwrap();
+        let ctx = restricted_outline_context(dir.path());
+        let request = serde_json::from_value(serde_json::json!({
+            "id":"outline-replan-parse-failure", "command":"outline", "directory":dir.path(), "files":true,
+        }))
+        .unwrap();
+        let budget = 700;
+        let clean = handle_outline_files_mode(&request, &ctx, budget);
+        assert_eq!(clean.data["rollup_count"], 0, "{clean:?}");
+
+        for path in std::fs::read_dir(&nested)
+            .unwrap()
+            .map(|file| file.unwrap().path())
+            .chain([direct])
+        {
+            std::fs::write(path, "export function ok() {}\nconst bad = ;\n").unwrap();
+        }
+        let before = crate::parser::work_counters::FILE_PARSE_READS.with(|count| count.get());
+        let partial = handle_outline_files_mode(&request, &ctx, budget);
+        let parse_reads =
+            crate::parser::work_counters::FILE_PARSE_READS.with(|count| count.get()) - before;
+        assert!(partial.success, "{partial:?}");
+        assert_eq!(partial.data["rollup_count"], 1, "{partial:?}");
+        let skipped = partial.data["skipped_files"].as_array().unwrap();
+        assert_eq!(
+            skipped,
+            &vec![serde_json::json!({"file":"unparseable.md", "reason":"parse_error"})],
+            "{partial:?}"
+        );
+        assert_eq!(parse_reads, 10, "nine recovered files and one failed file");
+    }
+
     /// Multi-file outline checks each file's syntax and then extracts its
     /// symbols. Both steps must share one parse; the syntax check used to
     /// build its own parser and tree, so every outlined file was parsed twice
@@ -6866,9 +7290,12 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
         for index in 0..20 {
             assert!(text.contains(&format!("f{index}")), "{text}");
         }
-        let skipped = response["skipped_files"].as_array().expect("skipped files");
-        assert_eq!(skipped.len(), 1, "{response}");
-        assert_eq!(skipped[0]["reason"], "parse_error");
+        assert_eq!(response["skipped_files"], serde_json::json!([]));
+        assert!(
+            text.contains("broken.ts") && text.contains("Partial outline:"),
+            "{text}"
+        );
+        assert_eq!(response["complete"], false);
     }
 
     #[test]
@@ -8433,6 +8860,8 @@ impl<T> Boxed for GenericBox<T> { pub fn boxed(&self) {} }
             lines,
             absolute_path: PathBuf::from(path),
             data_doc,
+            recovery: None,
+            parse_failed: false,
         }
     }
 
