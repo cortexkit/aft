@@ -437,6 +437,160 @@ fn subc_block_to_completion_answers_timed_out_within_timeout_plus_margin() {
     assert_subc_held_call_times_out("block_to_completion");
 }
 
+#[cfg(target_os = "macos")]
+const TIMEOUT_CLEANUP_LINE: &str = "The command timed out. AFT could not confirm that all child processes stopped; some may still be running.";
+
+// The ancestry cases need Python to start and both children to register before
+// the watchdog fires, even on a cold hosted runner.
+#[cfg(target_os = "macos")]
+const MACOS_ANCESTRY_TIMEOUT_MS: u64 = 10_000;
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_bash_timeout_stops_a_child_in_its_own_group() {
+    assert_macos_timeout_ancestry(None, &[], false, false);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_bash_timeout_reports_a_failed_walk_without_signaling_escaped_children() {
+    assert_macos_timeout_ancestry(Some("root"), &["first", "second"], true, false);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_bash_timeout_with_partial_ancestry_stops_only_the_proven_child() {
+    assert_macos_timeout_ancestry(Some("second"), &["second"], true, false);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_bash_timeout_does_not_stop_detached_children_of_a_completed_command() {
+    assert_macos_timeout_ancestry(None, &["first", "second"], false, true);
+}
+
+#[cfg(target_os = "macos")]
+fn assert_macos_timeout_ancestry(
+    unreadable: Option<&str>,
+    survivors: &[&str],
+    warn: bool,
+    exit_before_timeout: bool,
+) {
+    use aft_base::process::{has_exited, ProcessIdentity};
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = dir.path().join("storage");
+    let script = dir.path().join("escape.py");
+    std::fs::write(&script, include_str!("fixtures/macos_timeout_children.py")).unwrap();
+    let unreadable = unreadable.map(|label| dir.path().join(format!("{label}.pid")));
+    let mut aft = match unreadable {
+        Some(path) => AftProcess::spawn_with_env(&[(
+            "AFT_TEST_MACOS_TIMEOUT_ANCESTRY_UNREADABLE",
+            path.as_os_str(),
+        )]),
+        None => AftProcess::spawn(),
+    };
+    configure(&mut aft, dir.path(), &storage);
+
+    let request = bash_request(
+        "macos-timeout-ancestry",
+        json!({
+            "command": format!("exec /usr/bin/python3 {} {} {}", shell_quote(&script), shell_quote(dir.path()), if exit_before_timeout { "detach" } else { "wait" }),
+            "foreground_orchestrate": true,
+            "block_to_completion": true,
+            "timeout": MACOS_ANCESTRY_TIMEOUT_MS,
+            "compressed": false,
+        }),
+    );
+    let timeout = Duration::from_millis(MACOS_ANCESTRY_TIMEOUT_MS);
+    let started = Instant::now();
+    let (response, children) = std::thread::scope(|scope| {
+        let reply = scope.spawn(|| aft.send_with_timeout(&request, HANG_CATCH));
+        assert!(
+            wait_for_macos_fixture(timeout, || dir.path().join("ready").is_file()),
+            "Python fixture did not register both escaped children before the timeout"
+        );
+        let parent_pgid = std::fs::read_to_string(dir.path().join("parent.pgid")).unwrap();
+        let children = ["first", "second"].map(|label| {
+            let pid = std::fs::read_to_string(dir.path().join(format!("{label}.pid"))).unwrap();
+            let pgid = std::fs::read_to_string(dir.path().join(format!("{label}.pgid"))).unwrap();
+            assert_eq!(pid, pgid, "{label} did not create its own group");
+            assert_ne!(
+                pgid, parent_pgid,
+                "{label} did not escape the original group"
+            );
+            let pid = pid.parse().unwrap();
+            let identity = ProcessIdentity::of(pid).expect("ready child has a birth identity");
+            assert!(
+                !has_exited(pid),
+                "{label} exited before readiness was checked"
+            );
+            (label, identity)
+        });
+        eprintln!("macOS ancestry fixture ready after {:?}", started.elapsed());
+        if exit_before_timeout {
+            std::fs::write(dir.path().join("detach"), b"").unwrap();
+        }
+        (reply.join().unwrap(), children)
+    });
+    if exit_before_timeout {
+        assert_eq!(response["status"], "completed", "{response:?}");
+        assert_eq!(response["exit_code"], 0, "{response:?}");
+        // Challenge the detached processes after the old command's deadline.
+        std::thread::sleep(timeout + Duration::from_millis(600));
+    } else {
+        assert_eq!(response["status"], "timed_out", "{response:?}");
+        assert_eq!(response["exit_code"], 124, "{response:?}");
+        assert_eq!(response["timed_out"], true, "{response:?}");
+        assert_reply_window_for_timeout("block_to_completion", started.elapsed(), timeout);
+    }
+
+    // Check deaths before releasing the children to exit on their own. A late
+    // challenge marker alone would not distinguish death from slow scheduling.
+    for (label, identity) in &children {
+        if !survivors.contains(label) {
+            assert!(
+                wait_for_macos_fixture(Duration::from_secs(2), || {
+                    has_exited(identity.pid)
+                        || ProcessIdentity::of(identity.pid)
+                            .is_some_and(|current| !identity.same_process(&current))
+                }),
+                "escaped child {label} survived the timeout: {response:?}"
+            );
+        }
+    }
+    // A surviving child must answer a challenge issued after the timeout reply;
+    // an unreaped zombie or a reused numeric PID cannot write this marker.
+    std::fs::write(dir.path().join("after-reply"), b"").unwrap();
+    assert!(
+        wait_for_macos_fixture(REPLY_MARGIN, || survivors
+            .iter()
+            .all(|label| dir.path().join(format!("{label}.alive")).is_file())),
+        "not all expected survivors ({survivors:?}) answered the challenge: {response:?}"
+    );
+    let output = response["output"].as_str().unwrap();
+    assert_eq!(
+        output.lines().any(|line| line == TIMEOUT_CLEANUP_LINE),
+        warn,
+        "{response:?}"
+    );
+    assert!(aft.shutdown().success());
+}
+
+#[cfg(target_os = "macos")]
+fn wait_for_macos_fixture(limit: Duration, mut check: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + limit;
+    loop {
+        if check() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn assert_standalone_held_call_times_out(flag: &str) {
     let dir = tempfile::tempdir().unwrap();
     let storage = dir.path().join("storage");
@@ -506,7 +660,10 @@ fn sleeping_command(pidfile: &Path) -> String {
 }
 
 fn assert_reply_window(flag: &str, elapsed: Duration) {
-    let timeout = Duration::from_millis(TIMEOUT_MS);
+    assert_reply_window_for_timeout(flag, elapsed, Duration::from_millis(TIMEOUT_MS));
+}
+
+fn assert_reply_window_for_timeout(flag: &str, elapsed: Duration, timeout: Duration) {
     assert!(
         elapsed >= timeout,
         "{flag}: answered after {elapsed:?}, before its {timeout:?} timeout could fire"

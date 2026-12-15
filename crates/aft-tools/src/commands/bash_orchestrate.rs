@@ -101,6 +101,12 @@ pub fn format_foreground_result(snapshot: &BgTaskSnapshot) -> String {
             rendered.push(' ');
             rendered.push_str(reason);
         }
+        if snapshot
+            .timeout_cleanup
+            .is_some_and(|cleanup| cleanup.is_unconfirmed())
+        {
+            push_line(&mut rendered, "The command timed out. AFT could not confirm that all child processes stopped; some may still be running.");
+        }
     }
     if let Some(exit) = snapshot.exit_code.filter(|exit| *exit != 0) {
         rendered.push_str(&format!("\n[exit code: {exit}]"));
@@ -1675,6 +1681,7 @@ mod tests {
                 status_reason: None,
             },
             exit_code,
+            timeout_cleanup: None,
             child_pid: None,
             workdir: "/tmp".to_string(),
             output_preview: output_preview.to_string(),
