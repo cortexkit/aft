@@ -54,7 +54,7 @@ fn grant_revoke_gate_withholds_programs_after_a_stale_probe() {
         !gate.programs_ready(),
         "a stale probe does not prove the reader live"
     );
-    gate.probed(gate.probe_time(), 0);
+    gate.probed(gate.probe_time(), (0, 0));
     assert!(gate.programs_ready());
 }
 
@@ -95,12 +95,12 @@ fn grant_revoke_gate_withholds_programs_after_suspend_until_a_new_probe() {
     );
     set_now(Duration::from_secs(11));
     assert!(!gate.programs_ready(), "suspend made the last probe stale");
-    gate.probed(before, 0);
+    gate.probed(before, (0, 0));
     assert!(
         !gate.programs_ready(),
         "a pre-suspend probe cannot restore freshness"
     );
-    gate.probed(gate.probe_time(), 0);
+    gate.probed(gate.probe_time(), (0, 0));
     assert!(gate.programs_ready());
 
     now.lock().continuous = None;
@@ -178,7 +178,11 @@ async fn two_consecutive_probes_with_unsettled_revokes_withhold_programs() {
             _ = &mut pull => panic!("the pull must stay waiting for delivery"),
             _ = bus.polled.notified() => {},
         }
-        assert_eq!(gate.programs_ready(), ready, "pending: {pending}, ack pending: {ack_pending}");
+        assert_eq!(
+            gate.programs_ready(),
+            ready,
+            "pending: {pending}, ack pending: {ack_pending}"
+        );
     }
 }
 

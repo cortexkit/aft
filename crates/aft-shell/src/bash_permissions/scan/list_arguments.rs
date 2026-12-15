@@ -1,10 +1,12 @@
 use std::cell::RefCell;
 
-use super::{AccessGrant, AccessOperation, GrantKind, Path, PermissionAsk};
+use super::{AccessGrant, AccessOperation, GrantKind, Path, PathBuf, PermissionAsk};
 use crate::bash_parse::decode_literal_word;
 
-#[derive(Default)]
+mod indirect_reads;
+
 struct Capture {
+    project: PathBuf,
     candidates: Vec<AccessGrant>,
     unknown: bool,
 }
@@ -27,7 +29,11 @@ pub fn capture_list_argument_targets(
             CAPTURE.replace(self.0.take());
         }
     }
-    let _restore = Restore(CAPTURE.replace(Some(Capture::default())));
+    let _restore = Restore(CAPTURE.replace(Some(Capture {
+        project: project.to_path_buf(),
+        candidates: Vec::new(),
+        unknown: false,
+    })));
     let (mut asks, omitted) = super::capture_omitted_targets(scan);
     let capture = CAPTURE.take().expect("the list argument capture is active");
     let mut seen = std::collections::HashSet::new();
@@ -49,24 +55,32 @@ pub(super) fn active() -> bool {
     CAPTURE.with_borrow(Option::is_some)
 }
 
-pub(super) fn collect(args: &[String], cwd: Option<&Path>) {
+pub(super) fn collect(program: &str, args: &[String], cwd: Option<&Path>) {
     CAPTURE.with_borrow_mut(|state| {
         if let Some(state) = state {
-            state.collect(args, cwd);
+            state.collect(program, args, cwd);
         }
     });
 }
 
+enum Candidate {
+    Plain,
+    ProtectedOnly,
+    ResponseFile,
+    ShortSuffix,
+}
+
 impl Capture {
-    fn collect(&mut self, args: &[String], cwd: Option<&Path>) {
+    fn collect(&mut self, program: &str, args: &[String], cwd: Option<&Path>) {
+        use Candidate::*;
+
+        let words: Vec<_> = args.iter().map(|arg| decode_literal_word(arg)).collect();
+        // Bash can compute arguments at runtime; even today's glob matches
+        // need not be the same when the program launches.
+        self.unknown |= words.iter().any(Option::is_none);
+        self.unknown |= indirect_reads::unresolved(program, &words, cwd);
         let mut options = true;
-        for arg in args {
-            let Some(word) = decode_literal_word(arg) else {
-                // Require one-time approval when Bash can compute arguments
-                // at runtime. Today's glob matches need not be the same.
-                self.unknown = true;
-                continue;
-            };
+        for word in words.iter().flatten().map(String::as_str) {
             if options && word == "--" {
                 options = false;
                 continue;
@@ -77,31 +91,36 @@ impl Capture {
             let is_flag = options && word.starts_with('-');
             // A flag or number does not create an outside-project ask by
             // itself, but it can still be the literal name of a denied file.
-            self.path(&word, cwd, is_flag || (options && numeric(&word)));
+            let candidate = if is_flag || (options && numeric(word)) {
+                ProtectedOnly
+            } else {
+                Plain
+            };
+            self.path(word, cwd, candidate);
             if let Some(value) = word.strip_prefix('@') {
-                self.path(value, cwd, false);
+                self.path(value, cwd, ResponseFile);
             }
             if options || !word.starts_with('-') {
                 if let Some((_, value)) = word.split_once('=').filter(|(key, _)| option_key(key)) {
                     // This includes assignment-style operands such as `if=FILE`.
-                    self.path(value, cwd, false);
+                    self.path(value, cwd, Plain);
                     if let Some(value) = value.strip_prefix('@') {
-                        self.path(value, cwd, false);
+                        self.path(value, cwd, ResponseFile);
                     }
                 }
                 if let Some(short) = word.strip_prefix('-').filter(|s| !s.starts_with('-')) {
                     // A single dash does not tell us where the option name
                     // ends. Check every possible value against protected files,
-                    // but do not ask for outside access to speculative suffixes.
+                    // and use the card if any value could name an outside path.
                     for (at, _) in short.char_indices().skip(1) {
-                        self.path(&short[at..], cwd, true);
+                        self.path(&short[at..], cwd, ShortSuffix);
                     }
                 }
             }
         }
     }
 
-    fn path(&mut self, text: &str, cwd: Option<&Path>, protected_only: bool) {
+    fn path(&mut self, text: &str, cwd: Option<&Path>, candidate: Candidate) {
         if text.is_empty() || remote_url(text) || super::is_device_file(text) {
             return;
         }
@@ -111,14 +130,7 @@ impl Capture {
             self.unknown = true;
             return;
         }
-        let path = super::joined_path(text, cwd).and_then(|path| {
-            super::resolve_physical_using(&path, |path| {
-                // Do not guess the path when no person will approve the
-                // command and a filesystem error prevents resolving it.
-                super::super::path_resolution::resolve(path, false)
-            })
-        });
-        let Some(path) = path else {
+        let Some(path) = resolve(text, cwd) else {
             self.unknown = true;
             return;
         };
@@ -128,14 +140,30 @@ impl Capture {
             GrantKind::File
         };
         super::record_omitted_target(&path, AccessOperation::Read, kind);
-        if !protected_only {
-            self.candidates.push(AccessGrant {
-                path,
-                operation: AccessOperation::Read,
-                kind,
-            });
+        match candidate {
+            Candidate::ShortSuffix => self.unknown |= !super::within(&path, &self.project),
+            Candidate::ProtectedOnly => {}
+            Candidate::Plain | Candidate::ResponseFile => {
+                // A response file can contain more paths than the shell sees.
+                self.unknown |= matches!(candidate, Candidate::ResponseFile)
+                    && kind == GrantKind::File
+                    && path.exists();
+                self.candidates.push(AccessGrant {
+                    path,
+                    operation: AccessOperation::Read,
+                    kind,
+                });
+            }
         }
     }
+}
+
+fn resolve(text: &str, cwd: Option<&Path>) -> Option<PathBuf> {
+    let path = super::joined_path(text, cwd)?;
+    super::resolve_physical_using(&path, |path| {
+        // Do not guess when a filesystem error prevents resolving the path.
+        super::super::path_resolution::resolve(path, false)
+    })
 }
 
 fn option_key(key: &str) -> bool {
@@ -198,7 +226,10 @@ mod tests {
             "find . -print0 | sort --files0-from=-",
             "find . -name '*.txt' -print0 | sort --files0-from=-",
         ];
-        let missed: Vec<_> = cases.into_iter().filter(|cmd| !unresolved(cmd, &root)).collect();
+        let missed: Vec<_> = cases
+            .into_iter()
+            .filter(|cmd| !unresolved(cmd, &root))
+            .collect();
         assert!(missed.is_empty(), "not marked unresolved: {missed:?}");
         for command in ["gcc @missing", "sort -- --files0-from=names", "cpio -i"] {
             assert!(!unresolved(command, &root), "{command}");
@@ -228,7 +259,10 @@ mod tests {
             "tar -cf archive.tar --dereference fixtures",
             "tar chf archive.tar fixtures",
         ];
-        let missed: Vec<_> = cases.into_iter().filter(|cmd| !unresolved(cmd, &root)).collect();
+        let missed: Vec<_> = cases
+            .into_iter()
+            .filter(|cmd| !unresolved(cmd, &root))
+            .collect();
         assert!(missed.is_empty(), "not marked unresolved: {missed:?}");
         for command in [
             "grep -R pattern fixture.txt",

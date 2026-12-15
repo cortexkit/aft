@@ -808,7 +808,7 @@ fn scan_at_depth(
         #[cfg(unix)]
         if !cwd_builtin && list_arguments::active() {
             for cwd in tracked.bases() {
-                list_arguments::collect(&tokens[1..], cwd);
+                list_arguments::collect(head, &tokens[1..], cwd);
             }
         }
         if function_call

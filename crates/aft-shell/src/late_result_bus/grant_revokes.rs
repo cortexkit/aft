@@ -173,13 +173,13 @@ impl Gate {
     }
 
     /// A probe of the drained session's durable succeeded.
-    fn probed(&self, probed_at: ProbeTime, num_pending: u64) {
+    fn probed(&self, probed_at: ProbeTime, pending: (u64, usize)) {
         let mut state = self.state.lock();
         if state.session_drained_at.is_some() {
             state.probed_at = Some(probed_at);
-            // Allow one observation for normal delivery. Repeated undelivered
-            // messages mean a live connection alone is not proof of freshness.
-            state.consecutive_pending = if num_pending == 0 {
+            // Allow one observation for normal delivery and acknowledgement.
+            // A live connection does not prove freshness while revokes remain unsettled.
+            state.consecutive_pending = if pending == (0, 0) {
                 0
             } else {
                 state.consecutive_pending.saturating_add(1)
@@ -616,7 +616,7 @@ async fn next<P: Pull>(
             // fresh again on wake. Use the time the request was sent.
             let sent_at = gate.probe_time();
             let pending = match bus.pending().await {
-                Ok((pending, _)) => pending,
+                Ok(pending) => pending,
                 Err(reason) => return reason,
             };
             gate.probed(sent_at, pending);

@@ -199,7 +199,7 @@ impl Escape<'_> {
         environment: &BTreeMap<OsString, OsString>,
         analysis: &Analysis,
     ) -> Result<bool, Response> {
-        use crate::bash_permissions::{self, scan, PermissionKind};
+        use crate::bash_permissions::{scan, PermissionKind};
 
         let names = environment
             .keys()
@@ -236,14 +236,12 @@ impl Escape<'_> {
         asks.retain(|ask| ask.kind == PermissionKind::ExternalDirectory);
         self.ctx
             .filter_bash_outside_asks(request_id, &mut asks, true)?;
-        if !super::permissions_granted_cover(&asks, &params.permissions_granted) {
-            return Err(bash_permissions::permission_required(
-                request_id,
-                self.command,
-                asks,
-            ));
-        }
-        Ok(!unknown && !unreadable)
+        // An outside path discovered only for saved programs needs a Run once
+        // card, not a second shell permission prompt. Policy refusals above
+        // still stop the launch before a card can be filed.
+        Ok(!unknown
+            && !unreadable
+            && super::permissions_granted_cover(&asks, &params.permissions_granted))
     }
 
     pub(super) fn file_card(
