@@ -567,6 +567,113 @@ impl PinnedDir {
         }
     }
 
+    #[cfg(unix)]
+    pub(crate) fn follow_directory_link_for_publication(
+        &self,
+        name: &OsStr,
+        no_follow_error: io::Error,
+    ) -> io::Result<Self> {
+        use std::path::Component;
+
+        if !repair_leaf_error(&no_follow_error) {
+            return Err(no_follow_error);
+        }
+        let name_c = os_cstring(name)?;
+        let mut buffer = vec![0_u8; libc::PATH_MAX as usize + 1];
+        // Read the one allowed link relative to the already pinned parent.
+        let length = unsafe {
+            libc::readlinkat(
+                self.as_raw_fd(),
+                name_c.as_ptr(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+            )
+        };
+        let link = self.path.join(name);
+        let refused = |error: io::Error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "refusing grammar directory link {}: {error}",
+                    link.display()
+                ),
+            )
+        };
+        if length < 0 {
+            let error = io::Error::last_os_error();
+            return Err(if error.raw_os_error() == Some(libc::EINVAL) {
+                no_follow_error
+            } else {
+                refused(error)
+            });
+        }
+        if length == 0 || length as usize == buffer.len() {
+            return Err(refused(io::Error::other(
+                "invalid directory link target length",
+            )));
+        }
+        let target = Path::new(OsStr::from_bytes(&buffer[..length as usize]));
+        let opened = (|| {
+            let mut directory = if target.is_absolute() {
+                Self::open_with_access(Path::new("/"), true)?
+            } else {
+                self.repair_clone()?
+            };
+            for component in target.components() {
+                match component {
+                    Component::RootDir | Component::CurDir => {}
+                    Component::ParentDir => {
+                        let parent = directory.path.parent().unwrap_or(&directory.path);
+                        let mut opened = directory.open_dir_at_with_flags(
+                            OsStr::new(".."),
+                            crate::private_storage::ancestor_dir_flags(),
+                        )?;
+                        opened.path = parent.to_path_buf();
+                        directory = opened;
+                    }
+                    Component::Normal(name) => {
+                        directory =
+                            directory
+                                .repair_child_with_access(name, true)
+                                .map_err(|error| {
+                                    io::Error::new(
+                                        error.kind(),
+                                        format!(
+                                "cannot open target component {} without following links: {error}",
+                                directory.path.join(name).display()
+                            ),
+                                    )
+                                })?;
+                    }
+                    Component::Prefix(_) => unreachable!("Unix paths have no prefix component"),
+                }
+            }
+            // Linux traversal may use O_PATH; reopen only through the descriptor.
+            directory.file = directory.open_dir_at(OsStr::new("."))?.file;
+            check_publication_target(&directory.file)?;
+            Ok(directory)
+        })();
+        opened.map_err(refused)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn follow_directory_link_for_publication(
+        &self,
+        name: &OsStr,
+        no_follow_error: io::Error,
+    ) -> io::Result<Self> {
+        if no_follow_error.kind() != io::ErrorKind::InvalidData {
+            return Err(no_follow_error);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing grammar directory link {}: target ownership and ACLs are not verified on Windows",
+                self.path.join(name).display()
+            ),
+        ))
+    }
+
     fn repair_child_with_access(&self, name: &OsStr, _traversal_only: bool) -> io::Result<Self> {
         let mut components = Path::new(name).components();
         if !matches!(components.next(), Some(std::path::Component::Normal(_)))
@@ -2097,6 +2204,63 @@ fn repair_leaf_error(error: &io::Error) -> bool {
         return true;
     }
     error.kind() == io::ErrorKind::NotADirectory
+}
+
+#[cfg(all(unix, test))]
+thread_local! {
+    pub(crate) static PUBLICATION_EUID_FOR_TEST: std::cell::Cell<Option<libc::uid_t>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(unix)]
+fn check_publication_target(file: &File) -> io::Result<()> {
+    let metadata = file.metadata()?;
+    let euid = unsafe { libc::geteuid() };
+    #[cfg(test)]
+    let euid = PUBLICATION_EUID_FOR_TEST.with(|uid| uid.get().unwrap_or(euid));
+    if metadata.uid() != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "target directory is not owned by the current user",
+        ));
+    }
+    // On Linux the group bits include the POSIX ACL mask for non-owner users.
+    if metadata.mode() & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "target directory is writable by group or others",
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    check_publication_target_acl(file)?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn check_publication_target_acl(file: &File) -> io::Result<()> {
+    // Darwin extended ACLs can grant write access independently of mode bits.
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: libc::c_int, acl_type: libc::c_int) -> *mut libc::c_void;
+        fn acl_free(object: *mut libc::c_void) -> libc::c_int;
+    }
+    let acl = unsafe { acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        let error = io::Error::last_os_error();
+        // ENOENT on the open descriptor means there is no extended ACL.
+        if error.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(());
+        }
+        return Err(io::Error::new(
+            error.kind(),
+            format!("cannot check target extended ACL: {error}"),
+        ));
+    }
+    unsafe { acl_free(acl) };
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "target directory has an extended ACL",
+    ))
 }
 
 fn repair_remove_contents(
