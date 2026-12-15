@@ -500,8 +500,6 @@ mod tests {
         for (command, tree) in [
             // `--no-recursion` is the pattern `--exclude` takes.
             ("tar -cf out.tar --exclude --no-recursion private", &private),
-            // GNU tar stops recursing only for the members after it.
-            ("tar -cf out.tar private --no-recursion", &private),
             // GNU reads `80` and `3` as values and walks the working folder.
             ("ls -R -w 80", &root),
             ("grep -r -C 3 pattern", &root),
@@ -527,11 +525,14 @@ mod tests {
         });
         assert!(reads_tree(&targets, &private), "{targets:?}");
         assert!(!asks.iter().any(|ask| ask.unreadable), "{asks:?}");
-        // An exclude list named `--no-recursion` reads as unreadable in the
-        // scan of option paths; either way the walk is never missed.
+        // These read as unreadable elsewhere in the scan: an exclude list
+        // named `--no-recursion`, and an option after a member. Either way
+        // the walk is never missed; GNU tar stops recursing only for the
+        // members after `--no-recursion`.
         for command in [
             "tar -c -X --no-recursion -f out.tar private",
             "tar cXf --no-recursion out.tar private",
+            "tar -cf out.tar private --no-recursion",
         ] {
             let (asks, targets) =
                 capture_omitted_targets(|| scan_with_project_root(command, &root, &root));
