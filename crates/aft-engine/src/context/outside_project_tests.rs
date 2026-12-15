@@ -441,6 +441,32 @@ fn outside_project_still_checks_known_writes_on_an_unreadable_shell_line() {
 
 #[cfg(unix)]
 #[test]
+fn outside_project_refuses_fixed_link_destination_with_expanded_source() {
+    let f = Fixture::new();
+    let _temp = access_policy::temp::override_roots_for_test(Vec::new());
+    let root = f.target.with_file_name("project");
+    let destination = f.target.with_file_name("new-link");
+    let command = format!(
+        "exit; eval \"$fixture\"; ln -s \"$source\" '{}'",
+        destination.display()
+    );
+    let scan = || aft_shell::bash_permissions::scan::scan_with_project_root(&command, &root, &root);
+
+    f.ctx
+        .update_config(|config| config.sandbox.profile.head = crate::config::SandboxMode::Off);
+    f.set(OutsideProject::Refuse);
+    let mut asks = scan();
+    assert!(asks.iter().any(|ask| ask.unreadable), "{asks:?}");
+    let error = f
+        .ctx
+        .filter_bash_outside_asks("outside", &mut asks, true)
+        .expect_err("the fixed link destination is outside the project");
+    assert_eq!(error.data["code"], "path_outside_root");
+    assert!(!destination.exists());
+}
+
+#[cfg(unix)]
+#[test]
 fn outside_project_refuses_literal_writes_in_unreadable_sed_and_rsync() {
     let f = Fixture::new();
     let _temp = access_policy::temp::override_roots_for_test(Vec::new());
