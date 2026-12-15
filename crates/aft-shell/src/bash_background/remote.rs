@@ -11,6 +11,11 @@ mod output_progress;
 #[path = "remote/phase_timing.rs"]
 mod phase_timing;
 pub(crate) use phase_timing::{remote_phase_note, remote_reminder_timing};
+#[cfg(unix)]
+#[path = "remote/reattach.rs"]
+mod reattach;
+#[cfg(unix)]
+use reattach::Attached;
 #[path = "remote/refusal_text.rs"]
 mod refusal_text;
 #[cfg(unix)]
@@ -699,6 +704,21 @@ impl ReattachBudget {
     async fn pause(&mut self, job_id: Uuid) -> Result<(), String> {
         let delay = reattach_backoff(self.attempts);
         self.attempts = self.attempts.saturating_add(1);
+        #[cfg(test)]
+        if let Some(clock) = self
+            .clock
+            .clone()
+            .filter(|clock| clock.pauses.get().is_some())
+        {
+            let deadline = clock.now().saturating_add(delay);
+            let mut ticks = clock.ticks.subscribe();
+            clock.pauses.get().unwrap().send_replace(delay);
+            return self
+                .wait(job_id, async {
+                    let _ = ticks.wait_for(|now| *now >= deadline).await;
+                })
+                .await;
+        }
         #[cfg(any(test, feature = "test-support"))]
         if self.clock.is_some() {
             // Paused-clock tests drive only the deadline; keep real pauses short
@@ -2236,19 +2256,6 @@ struct LocalFallback {
     linux_scope_max_runtime_secs: u64,
 }
 
-/// How `attach_remote` ended when it did not fail.
-#[cfg(unix)]
-enum Attached {
-    /// Re-attached to the job; its records continue on this stream.
-    Stream(exec::RemoteStream),
-    /// The scope's owner paused it through `bash.kill_scope`, which stopped
-    /// this task locally and was waiting for this worker to send the runner's
-    /// cancellation. That cancel result is now recorded, so the worker must end
-    /// here: another reconnect would only send the cancel again, and giving up
-    /// later would overwrite the recorded result with a recovery failure.
-    OwnerPauseSettled,
-}
-
 #[cfg(unix)]
 enum RemoteRequestError {
     Build(exec::Error),
@@ -3155,6 +3162,9 @@ impl BgTaskRegistry {
         timings: Option<exec::LaunchTimings>,
         active: &mut worker::ActiveRemote,
     ) -> Result<(), String> {
+        if self.remote_worker_should_stop(&task)? {
+            return Ok(());
+        }
         let mut timings =
             timings.unwrap_or_else(|| exec::LaunchTimings::new(Instant::now(), "recovery_setup"));
         let remote = task
@@ -3300,6 +3310,9 @@ impl BgTaskRegistry {
                 .map_err(|e| e.to_string())?;
         }
         let client = active.client.insert(loop {
+            if self.remote_worker_should_stop(&task)? {
+                return Ok(());
+            }
             let connect = async {
                 match &connection {
                     Ok(path) => ExecRemoteClient::connect(
@@ -3561,13 +3574,16 @@ impl BgTaskRegistry {
                 .await?
             {
                 Attached::Stream(stream) => stream,
-                Attached::OwnerPauseSettled => return Ok(()),
+                Attached::Stopped => return Ok(()),
             }
         });
         let mut cancelled = false;
         let mut pending_cancel_deadline = None;
         let mut keyed_recovery_error = None;
         loop {
+            if self.remote_worker_should_stop(&task)? {
+                return Ok(());
+            }
             // Poll intent even when every stream read is immediately ready.
             // A new sleep per read cannot provide fairness under steady output.
             let cancel = task
@@ -3608,7 +3624,7 @@ impl BgTaskRegistry {
                         .await?
                     {
                         Attached::Stream(stream) => stream,
-                        Attached::OwnerPauseSettled => return Ok(()),
+                        Attached::Stopped => return Ok(()),
                     };
                     cancelled = true;
                 } else {
@@ -3844,6 +3860,9 @@ impl BgTaskRegistry {
                     return Ok(());
                 }
                 Err(error) => {
+                    if self.remote_worker_should_stop(&task)? {
+                        return Ok(());
+                    }
                     #[cfg(any(test, feature = "test-support"))]
                     if stream
                         .resume_point()
@@ -3890,11 +3909,8 @@ impl BgTaskRegistry {
                         return Err(format!("remote outcome unknown; not resubmitted: {error}"));
                     };
                     sink.checkpoint_progress().map_err(|e| e.to_string())?;
-                    // Even an undecodable frame proves this was not an empty
-                    // attach. A quiet but open stream has no output deadline.
-                    if stream.received_frame() {
-                        recovery.reset();
-                    }
+                    // A rejected frame isn't progress. The successful-record
+                    // path alone can reset the deadline and retry delay.
                     if stream.is_attach() {
                         recovery.log_attach_failure(&task.task_id, point.job_id, &error);
                     }
@@ -3905,7 +3921,7 @@ impl BgTaskRegistry {
                         .await?
                     {
                         Attached::Stream(stream) => stream,
-                        Attached::OwnerPauseSettled => return Ok(()),
+                        Attached::Stopped => return Ok(()),
                     };
                 }
             }
@@ -4229,71 +4245,6 @@ impl BgTaskRegistry {
         }
     }
 
-    async fn attach_remote(
-        &self,
-        client: &mut ExecRemoteClient,
-        point: ResumePoint,
-        remote: &RemoteTask,
-        task: &Arc<BgTask>,
-        recovery: &mut ReattachBudget,
-    ) -> Result<Attached, String> {
-        point.attach_request().map_err(|e| e.to_string())?;
-        loop {
-            let cancel = {
-                let state = task.state.lock().map_err(|_| "task lock poisoned")?;
-                let Some(remote) = state.metadata.remote.as_ref() else {
-                    return Err("remote record absent".into());
-                };
-                if remote.owner_pause_cancel.is_some() && !remote.cancel_pending {
-                    return Ok(Attached::OwnerPauseSettled);
-                }
-                remote.cancel_requested && recovery.cancel_acknowledged != Some(point.job_id)
-            };
-            let mut cancel_acknowledged = false;
-            recovery.attach_attempts = recovery.attach_attempts.saturating_add(1);
-            let attempt = recovery
-                .wait(point.job_id, async {
-                    if cancel {
-                        let result = source_cancel::cancel_job(client, task, point.job_id).await;
-                        cancel_acknowledged = result.is_ok();
-                        if self.finish_owner_pause_cancel(task, result) {
-                            return Ok(Attached::OwnerPauseSettled);
-                        }
-                    }
-                    let stream = client.attach_once(point.clone()).await?;
-                    Ok(Attached::Stream(stream))
-                })
-                .await;
-            if cancel_acknowledged {
-                recovery.cancel_acknowledged = Some(point.job_id);
-            }
-            match attempt? {
-                Ok(attached) => return Ok(attached),
-                Err(error) => recovery.log_attach_failure(&task.task_id, point.job_id, &error),
-            }
-            // The route may have closed with the runner (a ck-motor restart).
-            // Back off, then reconnect and attach again; never resubmit.
-            recovery.pause(point.job_id).await?;
-            if let Some(path) = &remote.connection_file {
-                let identity = subc_protocol::BindIdentity::new(
-                    remote.harness.clone(),
-                    remote.session.clone(),
-                );
-                let _ = recovery
-                    .wait(point.job_id, async {
-                        // The SDK reconnects its transport, but the old provider
-                        // route stays closed. Reuse that connection when possible;
-                        // reread the connection file if the daemon itself changed.
-                        if client.reopen_route().await.is_err() {
-                            *client = ExecRemoteClient::connect(path, identity).await?;
-                        }
-                        Ok::<_, exec::Error>(())
-                    })
-                    .await?;
-            }
-        }
-    }
-
     async fn fallback_off_executor(
         &self,
         task: &Arc<BgTask>,
@@ -4477,6 +4428,9 @@ impl BgTaskRegistry {
             let Ok(mut state) = task.state.lock() else {
                 return;
             };
+            if self.inner.detached.load(Ordering::Acquire) {
+                return;
+            }
             let Some(worker::RemoteTaskOutcome {
                 status,
                 code,
@@ -5594,6 +5548,9 @@ pub(crate) mod seams;
 #[path = "remote/source_cancel.rs"]
 mod source_cancel;
 
+#[cfg(all(test, unix))]
+#[path = "remote/reattach_tests.rs"]
+mod reattach_tests;
 #[cfg(all(test, unix))]
 #[path = "remote_tests.rs"]
 mod tests;
