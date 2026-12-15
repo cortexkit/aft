@@ -209,6 +209,49 @@ fn health_contention_waits_for_three_refresh_intervals_and_recovers() {
 }
 
 #[test]
+fn health_findings_track_root_evidence_gaps_across_rollups_and_recovery() {
+    let (_dir, executor, cache, app) = contended_health_fixture();
+    let ctx = Arc::clone(&executor.actor_entries()[0].1);
+    let rollup = |now_ms, busy| {
+        cache.clock_ms.store(now_ms, Ordering::Relaxed);
+        if busy {
+            ctx.hold_health_snapshot_lock_for_test(|| cache.refresh_for_test(&executor, &app));
+        } else {
+            cache.refresh_for_test(&executor, &app);
+        }
+        serde_json::to_value(cache.findings(now_ms + 1_000_000))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|finding| finding["check"] == "root_health")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    let first = 2_000;
+    let overdue = first + HEALTH_BUILD_STALL_MS;
+    for now_ms in [first, overdue - 1] {
+        let findings = rollup(now_ms, true);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0]["key"], "unavailable/all_roots_unmeasured");
+    }
+    let findings = rollup(overdue, true);
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["severity"], "warn");
+    assert_eq!(findings[0]["first_seen_ms"], first + 1_000_000);
+    assert_eq!(
+        findings[0]["samples"][0]["elapsed_ms"],
+        HEALTH_BUILD_STALL_MS
+    );
+
+    assert!(rollup(overdue + 1, false).is_empty());
+    let findings = rollup(overdue + 2, true);
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["key"], "unavailable/all_roots_unmeasured");
+}
+
+#[test]
 fn health_reports_root_and_executor_contention_together() {
     let (_dir, executor, cache, app) = contended_health_fixture();
     let ctx = Arc::clone(&executor.actor_entries()[0].1);

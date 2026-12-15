@@ -589,6 +589,37 @@ pub fn assert_reply_contract(vector: &Value) {
     let request = &vector["request"];
     let kind = judge(request).unwrap_or_else(|code| panic!("{name}: request refused: {code}"));
     let reads = vector["github_reads"].as_array().expect("GitHub pre-reads");
+    let result = &vector["reply"]["result"];
+    if matches!(
+        name,
+        "pr-create-vendor-500-outcome-unknown" | "pr-create-vendor-500-same-nonce-retry"
+    ) {
+        assert_eq!(kind, "pr_create", "{name}");
+        assert!(reads.is_empty(), "{name}: unexpected GitHub pre-read");
+        assert_eq!(
+            result,
+            &serde_json::json!({"status": "outcome_unknown"}),
+            "{name}"
+        );
+        if name == "pr-create-vendor-500-outcome-unknown" {
+            assert_eq!(
+                vector["github_writes"],
+                serde_json::json!([{
+                    "request_line": format!("POST /repos/{}/pulls HTTP/1.1", request["repository"].as_str().unwrap()),
+                    "request_body": request["body"],
+                    "status": 500,
+                    "response": null,
+                }]),
+                "{name}"
+            );
+        } else {
+            assert!(
+                vector.get("github_writes").is_none(),
+                "{name}: repeated the GitHub write"
+            );
+        }
+        return;
+    }
     assert!(!reads.is_empty(), "{name}: reply requires a pre-read");
     let writes = vector.get("github_writes").and_then(Value::as_array);
     for leg in reads.iter().chain(writes.into_iter().flatten()) {
@@ -597,7 +628,6 @@ pub fn assert_reply_contract(vector: &Value) {
         assert!(leg["status"].is_u64(), "{name}");
         assert!(leg.get("response").is_some(), "{name}");
     }
-    let result = &vector["reply"]["result"];
     if matches!(
         name,
         "comment-edit-pre-read-unknown"

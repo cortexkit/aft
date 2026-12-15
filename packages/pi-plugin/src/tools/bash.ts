@@ -1200,17 +1200,16 @@ export function createBashStatusTool(ctx: PluginContext) {
           )
         : await bashStatusSnapshot(bridge, extCtx, params.task_id, params.output_mode);
       if (data.success === false) throw new Error(String(data.message ?? "bash_status failed"));
-      if (paging)
-        return bashStatusResult(
-          formatBashOutputPages(data, false),
-          data as unknown as BashStatusDetails,
-        );
       const details = data as unknown as BashStatusDetails;
+      const text = paging
+        ? formatBashOutputPages(data, false)
+        : await formatBashStatus(extCtx, params.task_id, details, params.output_mode, {
+            role: watchCallerRole(extCtx),
+            capMs: resolveBashConfig(ctx.config).watch_sync_max_ms,
+          });
+      const warning = data.timeout_cleanup_warning;
       return bashStatusResult(
-        await formatBashStatus(extCtx, params.task_id, details, params.output_mode, {
-          role: watchCallerRole(extCtx),
-          capMs: resolveBashConfig(ctx.config).watch_sync_max_ms,
-        }),
+        typeof warning === "string" ? [text, warning].filter(Boolean).join("\n") : text,
         details,
       );
     },

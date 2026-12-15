@@ -1,6 +1,8 @@
 use super::*;
+#[cfg(any(unix, windows))]
+use aft_base::config::SandboxMode;
 #[cfg(unix)]
-use aft_base::config::{CardCheck, SandboxEscape, SandboxMode};
+use aft_base::config::{CardCheck, SandboxEscape};
 #[cfg(unix)]
 use aft_engine::db::sandbox_escape_records as records;
 #[cfg(unix)]
@@ -12,7 +14,7 @@ use std::sync::atomic::AtomicU64;
 #[cfg(unix)]
 static CORR: AtomicU64 = AtomicU64::new(20_000);
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn head(f: &Fixture) -> RouteIdentity {
     let root = f.ctx.config().project_root.clone().unwrap();
     let mut stamp = stamp("escape-head", "head", None);
@@ -22,7 +24,7 @@ fn head(f: &Fixture) -> RouteIdentity {
     identity
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn escape_worker(f: &Fixture) -> RouteIdentity {
     let root = f.ctx.config().project_root.clone().unwrap();
     let mut stamp = stamp("escape-worker", "worker", Some("escape-head"));
@@ -204,7 +206,7 @@ async fn worker_escape(scan: bool) {
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn sandbox_escape_catalog_uses_the_stamped_sessions_own_level() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -2396,6 +2398,21 @@ fn sandbox_escape_release_vectors_roundtrip_through_request_and_answer_types() {
         "../../../../src/subc/fixtures/sandbox-escape-v1/cases.json"
     ))
     .unwrap();
+    let validate = |fields: escape::CardFields| {
+        // Keep the shared wire vectors unchanged. The path validator needs
+        // native absolute paths, but relative paths must stay relative.
+        #[cfg(windows)]
+        let fields = {
+            let mut fields = fields;
+            for path in [&mut fields.cwd, &mut fields.shell] {
+                if path.starts_with('/') {
+                    *path = format!("C:{}", path.replace('/', "\\"));
+                }
+            }
+            fields
+        };
+        fields.validate()
+    };
     let valid = [
         "file-worker",
         "replay",
@@ -2419,12 +2436,12 @@ fn sandbox_escape_release_vectors_roundtrip_through_request_and_answer_types() {
             let decoded = serde_json::from_value::<escape::CardRequest>(params.clone());
             if valid.contains(&name.as_str()) {
                 let decoded = decoded.unwrap();
-                decoded.sandbox_escape.validate().unwrap();
+                validate(decoded.sandbox_escape).unwrap();
                 assert_roundtrip::<escape::CardRequest>(params);
             } else if invalid.contains(&name.as_str()) {
                 let invalid_request = match decoded {
                     Err(_) => true,
-                    Ok(request) => request.sandbox_escape.validate().is_err(),
+                    Ok(request) => validate(request.sandbox_escape).is_err(),
                 };
                 assert!(invalid_request, "{name} must be invalid");
             } else {
@@ -2685,37 +2702,52 @@ async fn sandbox_escape_run_once_reads_a_blocked_path_at_off() {
 }
 
 #[cfg(windows)]
+#[test]
+fn sandbox_escape_windows_card_accepts_absolute_windows_paths() {
+    let mut fields = escape::CardFields {
+        call_key: "windows-escape".into(),
+        command: "pwd".into(),
+        cwd: r"C:\project".into(),
+        shell: r"C:\Program Files\PowerShell\7\pwsh.exe".into(),
+        escapes_level: SandboxMode::Strict,
+        background: false,
+        reason: "Windows request".into(),
+        expires_in_ms: 10_000,
+    };
+    assert_eq!(fields.validate(), Ok(()));
+    fields.shell = r"C:pwsh.exe".into();
+    assert_eq!(
+        fields.validate(),
+        Err("shell must be an absolute path without NUL")
+    );
+}
+
+#[cfg(windows)]
 #[tokio::test]
-async fn sandbox_escape_windows_is_refused_before_filing() {
+async fn sandbox_escape_windows_mxc_is_offered_for_an_active_profile() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
-    f.ctx.update_config(|config| {
-        config.sandbox.profile.head = aft_base::config::SandboxMode::Strict
-    });
-    let catalog = remote_policy::catalog(json!({}), &f.head, &f.ctx).unwrap();
+    let head = head(&f);
+    f.ctx
+        .update_config(|config| config.sandbox.profile.head = SandboxMode::Strict);
+    let catalog = remote_policy::catalog(json!({}), &head, &f.ctx).unwrap();
     let bash = catalog["tools"]
         .as_array()
         .unwrap()
         .iter()
         .find(|tool| tool["name"] == "bash")
         .unwrap();
-    assert!(bash["input_schema"]["properties"]
-        .get("escape_sandbox")
-        .is_none());
+    assert_eq!(
+        bash["input_schema"]["properties"]["escape_sandbox"]["type"],
+        "string"
+    );
+    assert!(bash["input_schema"]["properties"].get("sandbox").is_none());
     let response = escape::preflight_response(
         &f.executor,
-        &f.head,
+        &head,
         "windows-escape",
         &json!({"command":"pwd", "escape_sandbox":"Windows request"}),
-    )
-    .unwrap();
-    assert_eq!(
-        response.data["code"],
-        aft_engine::sandbox_spawn::sandbox_escape::UNAVAILABLE_CODE
     );
-    assert_eq!(
-        response.data["message"],
-        aft_engine::sandbox_spawn::sandbox_escape::UNAVAILABLE
-    );
+    assert!(response.is_none(), "{response:?}");
     assert!(f.fake.calls("consent.request").is_empty());
 }

@@ -1362,6 +1362,7 @@ pub(super) fn provider_shell_selector(name: &str, args: &mut serde_json::Map<Str
 pub(super) fn prepare_bash_elicitation_plan(
     arguments: &Value,
     project_root: &Path,
+    sandboxed: bool,
 ) -> Result<BashElicitationPlan, crate::subc_translate::TranslateError> {
     let translated = crate::subc_translate::subc_translate("bash", arguments, project_root)?;
     let command = translated
@@ -1388,6 +1389,12 @@ pub(super) fn prepare_bash_elicitation_plan(
             copy_budget_only: false,
             targets: Vec::new(),
         }]
+    } else if sandboxed && !translated.args.contains_key("runon") {
+        crate::bash_permissions::scan::scan_with_project_root_for_sandbox(
+            &command,
+            project_root,
+            &workdir,
+        )
     } else {
         crate::bash_permissions::scan::scan_with_project_root(&command, project_root, &workdir)
     };

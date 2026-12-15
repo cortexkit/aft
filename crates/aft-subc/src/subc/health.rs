@@ -50,7 +50,7 @@ pub use reply_tracking::bash_watch_warning_wait_ms;
 use reply_tracking::UnansweredTool;
 use rollup_timing::RollupStepTimer;
 use root_evidence::{
-    health_failure_evidence, health_failure_field, health_nondefault, root_findings_evidence,
+    health_failure_evidence, health_failure_field, health_nondefault, RootEvidenceGaps,
 };
 use standing_roots::{standing_health_entries, StandingHealthEntry};
 
@@ -2833,6 +2833,7 @@ pub struct HealthRollupCache {
     pub snapshot: std::sync::RwLock<Arc<HealthDiagnosticRollup>>,
     plane_timings: std::sync::Mutex<HashMap<(String, &'static str), PlaneTiming>>,
     root_contention: std::sync::Mutex<RootContention>,
+    root_evidence_gaps: std::sync::Mutex<RootEvidenceGaps>,
     index_plane_outages: index_planes::IndexPlaneOutageTracker,
     storage_disk: storage_disk::StorageDisk,
     pub allocator: std::sync::Mutex<Option<CachedAllocatorObservation>>,
@@ -2901,6 +2902,7 @@ impl HealthRollupCache {
             snapshot: std::sync::RwLock::new(Arc::new(HealthDiagnosticRollup::unavailable())),
             plane_timings: std::sync::Mutex::new(HashMap::new()),
             root_contention: std::sync::Mutex::new(RootContention::default()),
+            root_evidence_gaps: Default::default(),
             index_plane_outages: Default::default(),
             storage_disk: Default::default(),
             allocator: std::sync::Mutex::new(None),
@@ -4227,10 +4229,16 @@ pub fn build_health_diagnostic_rollup_from_actors(
     });
     // Only fields used by diagnosis are copied for all roots. Rich health and
     // memory rendering stays capped, without discarding evidence for diagnosis.
-    let diagnostics_roots = candidates
-        .iter()
-        .map(|candidate| root_findings_evidence(&candidate.health, &candidate.diagnostics_evidence))
-        .collect::<Vec<_>>();
+    let diagnostics_roots = cache
+        .root_evidence_gaps
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .snapshot(
+            candidates
+                .iter()
+                .map(|candidate| (&candidate.health, &candidate.diagnostics_evidence)),
+            cache.now_ms(),
+        );
     let mut selected = 0;
     let roots: Vec<(String, Value)> = candidates
         .into_iter()

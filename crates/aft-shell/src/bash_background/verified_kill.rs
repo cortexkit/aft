@@ -202,6 +202,7 @@ impl GroupEvidence {
 /// reply should carry, if any.
 pub(super) fn terminate_piped_task(
     metadata: &PersistedTask,
+    #[cfg_attr(not(windows), allow(unused_variables))] paths: &TaskPaths,
     pgid: Option<i32>,
     child_pid: Option<u32>,
     reason: &str,
@@ -237,12 +238,60 @@ pub(super) fn terminate_piped_task(
         let pid = child.as_ref().map(|child| child.id()).or(child_pid)?;
         log_bash_kill(task_id, Some(pid), None, reason);
         before_first_signal();
+        if metadata.sandbox_native {
+            let confirmed = mxc_stop_confirmed(
+                std::time::Duration::from_secs(3),
+                || {
+                    let requested = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(crate::sandbox_spawn::windows_mxc::cancel(paths));
+                    !requested.is_err_and(|error| error.kind() != std::io::ErrorKind::AlreadyExists)
+                },
+                || match &mut child {
+                    Some(child) => matches!(child.try_wait(), Ok(None)),
+                    None => {
+                        is_process_alive(pid)
+                            && super::windows_kill::verified_root(metadata) == Some(pid)
+                    }
+                },
+                || matches!(read_exit_marker(paths), Ok(Some(ExitMarker::Code(_)))),
+                || terminate_pid(pid),
+            );
+            return (!confirmed)
+                .then(|| crate::sandbox_spawn::windows_mxc::STOP_UNCONFIRMED.to_owned());
+        }
         let failure = taskkill_failure_note(terminate_pid(pid), || match child {
             Some(child) => child.try_wait().is_ok_and(|status| status.is_some()),
             None => !is_process_alive(pid),
         });
         Some(taskkill_without_job_note(failure))
     }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn mxc_stop_confirmed(
+    grace: std::time::Duration,
+    request_cancel: impl FnOnce() -> bool,
+    mut launcher_alive: impl FnMut() -> bool,
+    completed: impl Fn() -> bool,
+    kill_tree: impl FnOnce() -> bool,
+) -> bool {
+    if request_cancel() {
+        let deadline = std::time::Instant::now() + grace;
+        while std::time::Instant::now() < deadline && launcher_alive() {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+    if completed() {
+        return true;
+    }
+    if launcher_alive() {
+        let _ = kill_tree();
+    }
+    // Neither a vanished launcher nor taskkill's success proves every MXC
+    // process stopped. Only the launcher's native exit marker confirms it.
+    completed()
 }
 
 /// Signal a PTY task's process group, whose number is its session leader's
@@ -327,6 +376,10 @@ pub(super) fn unconfirmed_kill_reason(
 
 /// Whether a kill note says the kill was not confirmed.
 fn note_is_unconfirmed(note: &str) -> bool {
+    #[cfg(windows)]
+    if note == crate::sandbox_spawn::windows_mxc::STOP_UNCONFIRMED {
+        return true;
+    }
     #[cfg(any(windows, test))]
     if note.starts_with(WINDOWS_KILL_UNCONFIRMED) {
         return true;
@@ -527,6 +580,7 @@ impl BgTaskRegistry {
                 let note = match metadata.mode {
                     BgMode::Pipes => terminate_piped_task(
                         metadata,
+                        paths,
                         metadata.pgid,
                         Some(pid),
                         reason,
@@ -707,6 +761,7 @@ impl BgTaskRegistry {
         }
         let note = terminate_piped_task(
             &metadata,
+            &task.paths,
             pgid,
             child_pid,
             reason,
@@ -1117,6 +1172,57 @@ pub(crate) static KILL_PANICS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::ne
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mxc_unconfirmed_cancellation_tries_the_tree_kill_before_returning() {
+        for cancel_requested in [false, true] {
+            let mut tried = false;
+            let confirmed = mxc_stop_confirmed(
+                std::time::Duration::ZERO,
+                || cancel_requested,
+                || true,
+                || false,
+                || {
+                    tried = true;
+                    true
+                },
+            );
+            assert!(
+                tried,
+                "tree fallback was skipped (cancel requested: {cancel_requested})"
+            );
+            assert!(
+                !confirmed,
+                "taskkill success alone cannot confirm the MXC tree"
+            );
+        }
+    }
+
+    #[test]
+    fn mxc_cancel_requires_a_completion_marker_to_confirm_stop() {
+        for marker in [false, true] {
+            assert_eq!(
+                mxc_stop_confirmed(
+                    std::time::Duration::ZERO,
+                    || true,
+                    || false,
+                    || marker,
+                    || panic!("a dead launcher must not be signalled"),
+                ),
+                marker,
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mxc_cancel_without_confirmation_leaves_the_kill_outcome_unknown() {
+        let note = crate::sandbox_spawn::windows_mxc::STOP_UNCONFIRMED;
+        assert_eq!(
+            unconfirmed_kill_reason(&Ok(()), Some(note)).as_deref(),
+            Some(note)
+        );
+    }
 
     #[test]
     fn taskkill_success_without_job_does_not_confirm_the_tree() {

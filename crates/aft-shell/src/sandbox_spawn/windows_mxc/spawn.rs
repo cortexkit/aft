@@ -1,0 +1,307 @@
+use super::*;
+use crate::bash_background::persistence::{TaskArtifact, TaskIoHandles, TaskPaths};
+use crate::bash_background::BashShell;
+use crate::sandbox_profile::SandboxProfile;
+use crate::windows_shell::WindowsShell;
+use serde_json::json;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
+use std::io::Write;
+
+const NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+const BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+pub(crate) fn cancel(paths: &TaskPaths) -> PathBuf {
+    paths.control_dir.join("mxc-cancel")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn(
+    plan: &SpawnPlan,
+    profile: &SandboxProfile,
+    aft: &Path,
+    command: &str,
+    requested_shell: BashShell,
+    paths: &TaskPaths,
+    workdir: &Path,
+    env: &HashMap<String, String>,
+    handles: &TaskIoHandles,
+    memory_mib: Option<u64>,
+) -> Result<std::process::Child, String> {
+    launch(
+        plan,
+        profile,
+        aft,
+        command,
+        requested_shell,
+        paths,
+        workdir,
+        env,
+        handles,
+        memory_mib,
+    )
+    .map_err(|error| {
+        crate::slog_warn!("could not start Windows sandbox launcher: {error}");
+        START_FAILED.to_owned()
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch(
+    plan: &SpawnPlan,
+    profile: &SandboxProfile,
+    aft: &Path,
+    command: &str,
+    requested_shell: BashShell,
+    paths: &TaskPaths,
+    workdir: &Path,
+    env: &HashMap<String, String>,
+    handles: &TaskIoHandles,
+    memory_mib: Option<u64>,
+) -> Result<std::process::Child, Box<dyn std::error::Error>> {
+    let shell = super::shells::shell_for_launch(requested_shell)
+        .map_err(|_| io::Error::other("no compatible shell"))?;
+    let executable =
+        crate::windows_path::normalize_windows_path(&which::which(shell.binary().as_ref())?);
+    let mut profile = profile.clone();
+    prepare_temp(&mut profile, paths)?;
+    let script_path =
+        crate::windows_path::normalize_windows_path(&paths.command.with_extension(match shell {
+            WindowsShell::Cmd => "cmd",
+            WindowsShell::Pwsh => "ps1",
+            _ => "sh",
+        }));
+    let mut environment = environment(plan, &profile.temp_dir, env)?;
+    let capture_pipes = matches!(shell, WindowsShell::Posix(_));
+    if capture_pipes {
+        environment.entry("HOME".into()).or_insert_with(|| {
+            crate::windows_path::normalize_windows_path(&profile.temp_dir).into_os_string()
+        });
+    }
+    let script = match shell {
+        WindowsShell::Cmd => {
+            format!("@echo off\r\nsetlocal DisableDelayedExpansion\r\n{command}\r\n")
+        }
+        WindowsShell::Pwsh => crate::windows_shell::powershell_payload(command, None),
+        _ => command.to_owned(),
+    };
+    std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&script_path)?
+        .write_all(script.as_bytes())?;
+    profile.data_policy.read_files.push(script_path.clone());
+    if let Some(dir) = executable.parent() {
+        let install = match shell {
+            WindowsShell::Posix(_) => dir.parent().unwrap_or(dir),
+            _ => dir,
+        };
+        profile.read_allow.push(install.to_path_buf());
+    }
+    let mut command_line = quote(
+        executable
+            .to_str()
+            .ok_or_else(|| io::Error::other("non-Unicode executable path"))?,
+    );
+    if matches!(shell, WindowsShell::Cmd) {
+        // The script path is expanded after cmd reads its command syntax, so
+        // metacharacters in a directory name are not interpreted as operators.
+        environment.insert("AFT_MXC_SCRIPT".into(), script_path.into_os_string());
+        command_line.push_str(" /d /s /v:on /c \"\"!AFT_MXC_SCRIPT!\"\"");
+    } else {
+        let args = if capture_pipes {
+            // Use Git Bash's -c startup, but keep the potentially long command
+            // text in a file rather than in the Windows process arguments.
+            vec![
+                "--noprofile".into(),
+                "--norc".into(),
+                "-c".into(),
+                r#". "$1""#.into(),
+                "aft-bash".into(),
+                script_path.display().to_string(),
+            ]
+        } else {
+            shell.wrapper_file_args(&script_path)
+        };
+        for arg in args {
+            command_line.push(' ');
+            command_line.push_str(&quote(&arg));
+        }
+    }
+    let payload = payload(
+        &profile,
+        command_line,
+        capture_pipes,
+        workdir,
+        environment,
+        memory_mib,
+        &cancel(paths),
+        &paths.exit,
+        &paths.sandbox_unavailable,
+    )?;
+    Ok(start(aft, &payload, || {
+        Ok((
+            Stdio::from(handles.clone_file(TaskArtifact::Stdout)?),
+            Stdio::from(handles.clone_file(TaskArtifact::Stderr)?),
+        ))
+    })?)
+}
+
+pub(super) fn prepare_temp(profile: &mut SandboxProfile, paths: &TaskPaths) -> io::Result<()> {
+    let temp = paths.io_dir.canonicalize()?.join("mxc-temp");
+    if profile.temp_dir != temp {
+        std::fs::create_dir(&temp)?;
+        profile.temp_dir = temp.clone();
+        profile.data_policy.read_allow.push(temp.clone());
+        profile.data_policy.write_allow.push(temp.clone());
+    }
+    // The provider can write inside scratch, but it must not redirect the
+    // shell's scratch grant by replacing the directory with a junction.
+    use std::os::windows::fs::MetadataExt;
+    if std::fs::symlink_metadata(&temp)?.file_attributes() & 0x400 != 0
+        || !std::fs::metadata(&temp)?.is_dir()
+    {
+        return Err(io::Error::other("invalid MXC scratch directory"));
+    }
+    Ok(())
+}
+
+pub(super) fn environment(
+    plan: &SpawnPlan,
+    temp: &Path,
+    env: &HashMap<String, String>,
+) -> io::Result<BTreeMap<OsString, OsString>> {
+    let mut environment = super::super::isolated_environment_for_plan(plan, env)
+        .ok_or_else(|| io::Error::other("missing sandbox environment"))?;
+    if let Some(ticket) = super::super::memory_only_ticket(env) {
+        environment.insert(
+            crate::gh_shim_paths::GH_SHIM_TICKET_ENV.into(),
+            ticket.into(),
+        );
+    }
+    for key in super::profile::tool_homes::environment_keys() {
+        if let Some(value) = std::env::var_os(key) {
+            environment.entry(key.into()).or_insert(value);
+        }
+    }
+    let dos_temp = crate::windows_path::normalize_windows_path(temp);
+    environment.retain(|key, _| {
+        !["TEMP", "TMP", "TMPDIR"]
+            .iter()
+            .any(|name| key.eq_ignore_ascii_case(name))
+    });
+    for key in ["TEMP", "TMP", "TMPDIR"] {
+        environment.insert(key.into(), dos_temp.as_os_str().to_owned());
+    }
+    crate::agent_child_env::gradle_home::use_task_gradle_home(&mut environment, temp);
+    Ok(environment)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn payload(
+    profile: &SandboxProfile,
+    command_line: String,
+    capture_pipes: bool,
+    workdir: &Path,
+    environment: BTreeMap<OsString, OsString>,
+    memory_mib: Option<u64>,
+    cancel: &Path,
+    exit: &Path,
+    failure: &Path,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let environment = environment
+        .into_iter()
+        .map(|(key, value)| {
+            let key = key
+                .into_string()
+                .map_err(|_| io::Error::other("non-Unicode environment key"))?;
+            let value = value
+                .into_string()
+                .map_err(|_| io::Error::other("non-Unicode environment value"))?;
+            Ok(format!("{key}={value}"))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    Ok(serde_json::to_vec(&json!({
+        "profile": serde_json::to_value(profile)?,
+        "command_line": command_line,
+        "capture_pipes": capture_pipes,
+        "cwd": crate::windows_path::normalize_windows_path(&workdir.canonicalize()?),
+        "environment": environment,
+        "memory_mib": memory_mib.filter(|&mib| mib > 0),
+        "cancel": cancel,
+        "exit": exit,
+        "failure": failure,
+    }))?)
+}
+
+fn start(
+    aft: &Path,
+    payload: &[u8],
+    output: impl Fn() -> io::Result<(Stdio, Stdio)>,
+) -> io::Result<std::process::Child> {
+    let mut child = start_process(aft, output)?;
+    let wrote = child.stdin.take().expect("piped stdin").write_all(payload);
+    if let Err(error) = wrote {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+    Ok(child)
+}
+
+pub(super) fn start_provider(aft: &Path, payload: Vec<u8>) -> io::Result<std::process::Child> {
+    let mut child = start_process(aft, || Ok((Stdio::piped(), Stdio::piped())))?;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    // Begin supervision even if the launcher stalls before reading its request.
+    if let Err(error) = std::thread::Builder::new().spawn(move || stdin.write_all(&payload)) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+    Ok(child)
+}
+
+fn start_process(
+    aft: &Path,
+    output: impl Fn() -> io::Result<(Stdio, Stdio)>,
+) -> io::Result<std::process::Child> {
+    let start = |flags| -> io::Result<std::process::Child> {
+        let (stdout, stderr) = output()?;
+        Command::new(aft)
+            .args(["sandbox-launch", "--mxc-stdin"])
+            .creation_flags(flags)
+            .stdin(Stdio::piped())
+            .stdout(stdout)
+            .stderr(stderr)
+            .spawn()
+    };
+    let flags = NO_WINDOW | NEW_PROCESS_GROUP;
+    start(flags | BREAKAWAY_FROM_JOB).or_else(|error| {
+        if error.raw_os_error() == Some(5) {
+            start(flags)
+        } else {
+            Err(error)
+        }
+    })
+}
+
+pub fn quote(arg: &str) -> String {
+    // The Windows C runtime treats backslashes specially only before quotes.
+    let mut quoted = String::from("\"");
+    let mut slashes = 0;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            slashes += 1;
+            continue;
+        }
+        quoted.extend(std::iter::repeat_n(
+            '\\',
+            if ch == '"' { slashes * 2 + 1 } else { slashes },
+        ));
+        quoted.push(ch);
+        slashes = 0;
+    }
+    quoted.extend(std::iter::repeat_n('\\', slashes * 2));
+    quoted.push('"');
+    quoted
+}

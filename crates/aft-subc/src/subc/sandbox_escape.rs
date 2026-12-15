@@ -53,10 +53,10 @@ impl CardFields {
         }
         aft_engine::sandbox_spawn::sandbox_escape::validate_fields(&self.command, &self.reason)
             .map_or(Ok(()), |refusal| Err(refusal.message))?;
-        if !self.cwd.starts_with('/') || self.cwd.contains('\0') {
+        if !Path::new(&self.cwd).is_absolute() || self.cwd.contains('\0') {
             return Err("cwd must be an absolute path without NUL");
         }
-        if !self.shell.starts_with('/') || self.shell.contains('\0') {
+        if !Path::new(&self.shell).is_absolute() || self.shell.contains('\0') {
             return Err("shell must be an absolute path without NUL");
         }
         if aft_engine::sandbox_spawn::sandbox_escape::escaped_level_name(self.escapes_level)
@@ -144,7 +144,7 @@ fn level(ctx: &AppContext, identity: &RouteIdentity, worker: bool) -> SandboxMod
 }
 
 pub(in crate::subc) fn offered(ctx: &AppContext, identity: &RouteIdentity) -> bool {
-    cfg!(any(target_os = "macos", target_os = "linux"))
+    cfg!(any(target_os = "macos", target_os = "linux", windows))
         && !crate::sandbox_spawn::principal_requires_strict(&identity.spawn_principal)
         && consent_stamp(identity).is_some()
         && level(ctx, identity, access_grants::alfonso_worker(identity)) != SandboxMode::Off
@@ -192,7 +192,7 @@ fn preflight(
     if remote_requested(arguments) {
         return refuse(aft_engine::sandbox_spawn::sandbox_escape::LOCAL_ONLY);
     }
-    if !cfg!(any(target_os = "macos", target_os = "linux")) {
+    if !cfg!(any(target_os = "macos", target_os = "linux", windows)) {
         return Some(unavailable(request_id));
     }
     let Some(reason) = reason.as_str() else {
@@ -371,7 +371,7 @@ pub fn is_escape(permission: &Permission) -> bool {
     matches!(permission, Permission::SandboxEscape { .. })
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) fn approve_worker_grant(call: &HeldCall, permission: &Permission) {
     if !access_grants::alfonso_worker(&call.identity) {
         return;
