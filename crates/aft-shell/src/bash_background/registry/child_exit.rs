@@ -356,6 +356,15 @@ impl BgTaskRegistry {
                 state.pending_terminal_override = None;
                 return Ok(());
             }
+            // A committed macOS piped timeout publishes the cleanup result
+            // with the exit status. Until it commits, a natural exit wins.
+            #[cfg(target_os = "macos")]
+            if state.kill_in_flight
+                && state.metadata.mode == BgMode::Pipes
+                && state.pending_terminal_override == Some(BgTaskStatus::TimedOut)
+            {
+                return Ok(());
+            }
 
             let memory_reason = pending_resource_stop_reason(&state);
             let pending_override = state.pending_terminal_override.take();
