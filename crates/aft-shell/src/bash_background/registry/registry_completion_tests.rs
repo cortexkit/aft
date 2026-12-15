@@ -1,5 +1,64 @@
 // Completion token accounting, rendering, delivery, and promotion tests.
 
+#[cfg(unix)]
+#[test]
+fn bash_background_timeout_cleanup_notice_survives_restart() {
+    use crate::bash_background::process::TimeoutCleanup;
+
+    const WARNING: &str = "The command timed out. AFT could not confirm that all child processes stopped; some may still be running.";
+    let session = "session";
+    let task_id = "bash-aaaaaaaaaaaaaaa1";
+    for (cleanup, expected_warning) in [
+        (TimeoutCleanup::default(), "".to_string()),
+        (
+            TimeoutCleanup {
+                incomplete: true,
+                observed_survivors: 0,
+            },
+            format!("\n    {WARNING}"),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = create_task_layout(dir.path(), session, task_id).unwrap();
+        fs::write(&layout.paths.stdout, "captured output\n").unwrap();
+        let mut metadata = PersistedTask::starting(
+            task_id.into(),
+            session.into(),
+            "printf 'captured output\\n'; sleep 60".into(),
+            dir.path().to_path_buf(),
+            Some(dir.path().to_path_buf()),
+            Some(30_000),
+            true,
+            false,
+        );
+        metadata.harness = Some(Harness::Opencode.storage_segment());
+        metadata.completion_has_env_secrets = Some(false);
+        metadata.completion_has_non_ticket_env_secrets = Some(false);
+        metadata.mark_terminal(BgTaskStatus::TimedOut, Some(124), None);
+        // Model the timeout's terminal record without needing macOS process cleanup.
+        metadata.timeout_cleanup = Some(cleanup);
+
+        let (original, _, _) = registry_with_db_and_frames(dir.path());
+        original.persist_task(&layout.paths, &metadata).unwrap();
+        original.enqueue_completion_if_needed(&metadata, Some(&layout.paths), false);
+
+        let assert_notice = |completion: BgCompletion| {
+            assert_eq!(completion.status, BgTaskStatus::TimedOut);
+            assert_eq!(completion.exit_code, Some(124));
+            let frame = serde_json::to_value(completion.into_push_frame()).unwrap();
+            let notice = crate::bash_background::notice_text::completion(&frame);
+            assert_eq!(notice, format!("<system-reminder>\n[BACKGROUND BASH COMPLETED]\n- task {task_id} (timed out)\n    captured output{expected_warning}\n</system-reminder>"));
+        };
+        assert_notice(wait_for_pending_completion(&original, session, task_id));
+        original.detach();
+
+        let (restarted, _, _) = registry_with_db_and_frames(dir.path());
+        restarted.replay_session(dir.path(), session).unwrap();
+        assert_notice(wait_for_pending_completion(&restarted, session, task_id));
+        restarted.detach();
+    }
+}
+
 #[test]
 fn bash_background_saved_render_golden() {
     let dir = tempfile::tempdir().unwrap();

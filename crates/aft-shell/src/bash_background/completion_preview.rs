@@ -109,6 +109,19 @@ pub(super) fn completion_note(metadata: &PersistedTask) -> Option<String> {
 }
 
 impl BgCompletion {
+    pub(super) fn with_timeout_cleanup_warning(mut self, metadata: &PersistedTask) -> Self {
+        if let Some(warning) =
+            super::registry::timeout_cleanup_warning(&metadata.status, metadata.timeout_cleanup)
+        {
+            // Add the warning after redacting command output so its wording stays intact.
+            if !self.output_preview.is_empty() && !self.output_preview.ends_with('\n') {
+                self.output_preview.push('\n');
+            }
+            self.output_preview.push_str(warning);
+        }
+        self
+    }
+
     pub(super) fn with_single_remote_refusal(
         mut self,
         registry: &BgTaskRegistry,

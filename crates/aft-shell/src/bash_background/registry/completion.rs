@@ -1279,7 +1279,11 @@ impl BgTaskRegistry {
             live_descendants_unavailable: snapshot.live_descendants_unavailable,
             live_descendants_summary: snapshot.live_descendants_summary,
         };
-        Some(completion.with_single_remote_refusal(self, &metadata))
+        Some(
+            completion
+                .with_single_remote_refusal(self, &metadata)
+                .with_timeout_cleanup_warning(&metadata),
+        )
     }
 
     /// Whether a watchdog wake is queued and not yet consumed by a pass.
