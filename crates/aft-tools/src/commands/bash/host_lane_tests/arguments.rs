@@ -14,9 +14,10 @@ fn expect_codes(ctx: &AppContext, cases: &[String], expected: &str, model_only: 
     let mut unexpected = Vec::new();
     for command in cases {
         let req = request(command);
-        let response = crate::bash_permissions::with_no_shell_permission_responder(model_only, || {
-            launch_and_settle(ctx, &req)
-        });
+        let response =
+            crate::bash_permissions::with_no_shell_permission_responder(model_only, || {
+                launch_and_settle(ctx, &req)
+            });
         if response.data["code"] != expected {
             unexpected.push((command, response.data["code"].clone()));
         }
@@ -27,16 +28,21 @@ fn expect_codes(ctx: &AppContext, cases: &[String], expected: &str, model_only: 
 #[test]
 fn saved_arguments_check_read_deny_and_recursive_paths() {
     let (_dir, base, project, ctx, _reader) = drained_project();
-    let [dd, head, tail, sort, tool]: [PathBuf; 5] =
-        fixture_programs(&base, &project, &ctx, &["dd", "head", "tail", "sort", "xcodebuild"])
-            .try_into()
-            .unwrap();
+    let [dd, head, tail, sort, tool]: [PathBuf; 5] = fixture_programs(
+        &base,
+        &project,
+        &ctx,
+        &["dd", "head", "tail", "sort", "xcodebuild"],
+    )
+    .try_into()
+    .unwrap();
     fs::create_dir(project.join("fixtures")).unwrap();
     let file = project.join("fixtures/blocked.txt");
     fs::write(&file, "test fixture").unwrap();
     ctx.update_config(|cfg| cfg.sandbox.read_deny = vec![file.clone()]);
     std::os::unix::fs::symlink("fixtures/blocked.txt", project.join("alias.txt")).unwrap();
-    let [dd, head, tail, sort, tool] = [dd, head, tail, sort, tool].map(|p| p.display().to_string());
+    let [dd, head, tail, sort, tool] =
+        [dd, head, tail, sort, tool].map(|p| p.display().to_string());
 
     let cases = [
         format!("'{dd}' if='fixtures/blocked.txt'"),
@@ -124,7 +130,11 @@ fn saved_arguments_check_read_deny_despite_host_granted_patterns() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|value| value.as_str().is_some_and(|pattern| pattern.ends_with(" *")))
+            .find(|value| {
+                value
+                    .as_str()
+                    .is_some_and(|pattern| pattern.ends_with(" *"))
+            })
             .unwrap_or_else(|| panic!("{:?}", first.data));
         req.params["params"]["permissions_granted"] = json!([always]);
         let response = launch_and_settle(&ctx, &req);
@@ -132,7 +142,10 @@ fn saved_arguments_check_read_deny_despite_host_granted_patterns() {
             unexpected.push((program, response.data["code"].clone()));
         }
     }
-    assert!(unexpected.is_empty(), "expected policy refusal: {unexpected:?}");
+    assert!(
+        unexpected.is_empty(),
+        "expected policy refusal: {unexpected:?}"
+    );
 }
 
 #[test]
@@ -141,7 +154,10 @@ fn saved_arguments_with_unknown_values_require_the_card() {
     let paths = fixture_programs(&base, &project, &ctx, &["xcodebuild"]);
     let tool = paths[0].display();
     for arg in ["$DEST", "$(true)", "fixture*.txt"] {
-        card(&launch_and_settle(&ctx, &request(&format!("'{tool}' {arg}"))));
+        card(&launch_and_settle(
+            &ctx,
+            &request(&format!("'{tool}' {arg}")),
+        ));
     }
 }
 

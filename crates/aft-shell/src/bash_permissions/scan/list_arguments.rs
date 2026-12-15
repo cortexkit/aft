@@ -1,0 +1,198 @@
+use std::cell::RefCell;
+
+use super::{AccessGrant, AccessOperation, GrantKind, Path, PermissionAsk};
+use crate::bash_parse::decode_literal_word;
+
+#[derive(Default)]
+struct Capture {
+    candidates: Vec<AccessGrant>,
+    unknown: bool,
+}
+
+thread_local! {
+    static CAPTURE: RefCell<Option<Capture>> = const { RefCell::new(None) };
+}
+
+/// Supplement an escape scan only when considering a saved-program launch.
+/// Keep the usual scanner's targets (including copied links and write scopes),
+/// along with generic read candidates it does not recognize as operands.
+pub fn capture_list_argument_targets(
+    scan: impl FnOnce() -> Vec<PermissionAsk>,
+    project: &Path,
+    is_exempt: impl Fn(&Path) -> bool,
+) -> (Vec<PermissionAsk>, Vec<AccessGrant>, bool) {
+    struct Restore(Option<Capture>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CAPTURE.replace(self.0.take());
+        }
+    }
+    let _restore = Restore(CAPTURE.replace(Some(Capture::default())));
+    let (mut asks, omitted) = super::capture_omitted_targets(scan);
+    let capture = CAPTURE.take().expect("the list argument capture is active");
+    let mut seen = std::collections::HashSet::new();
+    for candidate in capture.candidates {
+        super::push_scoped_external_path(
+            &mut asks,
+            &mut seen,
+            project,
+            &candidate.path,
+            AccessOperation::Read,
+            candidate.kind,
+            Some(&is_exempt),
+        );
+    }
+    (asks, omitted, capture.unknown)
+}
+
+pub(super) fn active() -> bool {
+    CAPTURE.with_borrow(Option::is_some)
+}
+
+pub(super) fn collect(args: &[String], cwd: Option<&Path>) {
+    CAPTURE.with_borrow_mut(|state| {
+        if let Some(state) = state {
+            state.collect(args, cwd);
+        }
+    });
+}
+
+impl Capture {
+    fn collect(&mut self, args: &[String], cwd: Option<&Path>) {
+        let mut options = true;
+        for arg in args {
+            let Some(word) = decode_literal_word(arg) else {
+                // Require one-time approval when Bash can compute arguments
+                // at runtime. Today's glob matches need not be the same.
+                self.unknown = true;
+                continue;
+            };
+            if options && word == "--" {
+                options = false;
+                continue;
+            }
+            if word.is_empty() || (options && word == "-") {
+                continue;
+            }
+            let is_flag = options && word.starts_with('-');
+            // A flag or number does not create an outside-project ask by
+            // itself, but it can still be the literal name of a denied file.
+            self.path(&word, cwd, is_flag || (options && numeric(&word)));
+            if let Some(value) = word.strip_prefix('@') {
+                self.path(value, cwd, false);
+            }
+            if options || !word.starts_with('-') {
+                if let Some((key, value)) = word.split_once('=').filter(|(key, _)| option_key(key))
+                {
+                    // This includes assignment-style operands such as `if=FILE`.
+                    self.path(value, cwd, false);
+                    if let Some(value) = value.strip_prefix('@') {
+                        self.path(value, cwd, false);
+                    }
+                }
+                if let Some(short) = word.strip_prefix('-').filter(|s| !s.starts_with('-')) {
+                    // A single dash does not tell us where the option name
+                    // ends. Check every possible value against protected files,
+                    // but do not ask for outside access to speculative suffixes.
+                    for (at, _) in short.char_indices().skip(1) {
+                        self.path(&short[at..], cwd, true);
+                    }
+                }
+            }
+        }
+    }
+
+    fn path(&mut self, text: &str, cwd: Option<&Path>, protected_only: bool) {
+        if text.is_empty() || remote_url(text) || super::is_device_file(text) {
+            return;
+        }
+        if text.split_once(':').is_some_and(|(scheme, rest)| {
+            scheme.eq_ignore_ascii_case("file") && rest.starts_with('/')
+        }) {
+            self.unknown = true;
+            return;
+        }
+        let path = super::joined_path(text, cwd).and_then(|path| {
+            super::resolve_physical_using(&path, |path| {
+                // Do not guess the path when no person will approve the
+                // command and a filesystem error prevents resolving it.
+                super::super::path_resolution::resolve(path, false)
+            })
+        });
+        let Some(path) = path else {
+            self.unknown = true;
+            return;
+        };
+        let kind = if path.is_dir() {
+            GrantKind::Subtree
+        } else {
+            GrantKind::File
+        };
+        super::record_omitted_target(&path, AccessOperation::Read, kind);
+        if !protected_only {
+            self.candidates.push(AccessGrant {
+                path,
+                operation: AccessOperation::Read,
+                kind,
+            });
+        }
+    }
+}
+
+fn option_key(key: &str) -> bool {
+    let name = key
+        .strip_prefix("--")
+        .or_else(|| key.strip_prefix('-'))
+        .unwrap_or(key);
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn numeric(text: &str) -> bool {
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn remote_url(text: &str) -> bool {
+    // URL schemes known not to name local files. Other colon-containing
+    // strings can be local paths, including ordinary filenames with a colon.
+    text.split_once("://").is_some_and(|(scheme, authority)| {
+        !authority.is_empty()
+            && ["http", "https", "ftp", "ssh", "git", "sftp"]
+                .iter()
+                .any(|known| scheme.eq_ignore_ascii_case(known))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_arguments_follow_links_copied_earlier_in_the_command() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let target = root.join("fixture.txt");
+        std::fs::write(&target, "test fixture").unwrap();
+        std::os::unix::fs::symlink("fixture.txt", root.join("source")).unwrap();
+        let (_, targets, unknown) = capture_list_argument_targets(
+            || {
+                super::super::scan_with_project_root(
+                    "cp -P source copied; xcodebuild @copied",
+                    &root,
+                    &root,
+                )
+            },
+            &root,
+            |_| false,
+        );
+        assert!(!unknown, "{targets:?}");
+        // The copy's write check also inspects the link, but only the later
+        // unmodeled operand reports that it reads the referent.
+        assert!(targets
+            .iter()
+            .any(|grant| grant.operation == AccessOperation::Read && grant.path == target));
+    }
+}

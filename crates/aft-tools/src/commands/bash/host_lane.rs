@@ -101,7 +101,11 @@ impl Escape<'_> {
         &self,
         snapshot: &ProviderApprovalSnapshot,
         list_environment: bool,
-    ) -> Result<Option<String>, String> {
+        request_id: &str,
+        params: &BashParams,
+    ) -> Result<Option<String>, Response> {
+        let escalation_error =
+            |error| Response::error(request_id, "sandbox_escalation_denied", error);
         let gate = self.ctx.grant_revoke_gate();
         if !cfg!(any(target_os = "macos", target_os = "linux"))
             || !list_environment
@@ -114,11 +118,13 @@ impl Escape<'_> {
             return Ok(None);
         };
         let payload =
-            EscapePayload::prepare(self.task_storage, self.session, &snapshot.environment)?;
+            EscapePayload::prepare(self.task_storage, self.session, &snapshot.environment)
+                .map_err(escalation_error)?;
         let Some(known_roots) = bound_roots(self.ctx) else {
             return Ok(None);
         };
         let mut waited = false;
+        let mut checked_programs = None;
         loop {
             let Ok(conn) = db.lock() else {
                 return Ok(None);
@@ -138,6 +144,25 @@ impl Escape<'_> {
                 return Ok(None);
             }
             if gate.programs_ready() {
+                if checked_programs.is_none() {
+                    // File access policy can read the same database. Do not
+                    // hold the program-grant lock while checking it; verify
+                    // coverage again on the next pass before binding.
+                    drop(conn);
+                    if !self.check_list_arguments(
+                        request_id,
+                        params,
+                        payload.environment(),
+                        &analysis,
+                    )? {
+                        return Ok(None);
+                    }
+                    checked_programs = Some(analysis.programs);
+                    continue;
+                }
+                if checked_programs.as_ref() != Some(&analysis.programs) {
+                    return Ok(None);
+                }
                 // Revoke and the binding use the same owning connection. This
                 // one launch remains authorized if a revoke commits afterwards.
                 return payload
@@ -150,7 +175,8 @@ impl Escape<'_> {
                         self.shell_path,
                         analysis,
                     )
-                    .map(Some);
+                    .map(Some)
+                    .map_err(escalation_error);
             }
             drop(conn);
             if waited
@@ -160,9 +186,64 @@ impl Escape<'_> {
                 return Ok(None);
             }
             waited = true;
+            checked_programs = None;
             // The drain can revoke either the covering programs or filesystem
             // grants used by analysis. Recheck both before binding this layout.
         }
+    }
+
+    fn check_list_arguments(
+        &self,
+        request_id: &str,
+        params: &BashParams,
+        environment: &BTreeMap<OsString, OsString>,
+        analysis: &Analysis,
+    ) -> Result<bool, Response> {
+        use crate::bash_permissions::{self, scan, PermissionKind};
+
+        let names = environment
+            .keys()
+            .filter_map(|name| name.to_str().map(str::to_owned))
+            .collect();
+        let (mut asks, omitted, unknown) = scan::capture_list_argument_targets(
+            || {
+                scan::scan_with_cwd_for_session_and_launch_env(
+                    self.command,
+                    self.ctx,
+                    self.cwd,
+                    self.session,
+                    Some(&names),
+                    true,
+                    false,
+                )
+            },
+            self.root,
+            |path| {
+                // A wrapper's executable is already covered by the list. Its
+                // path still goes through the protected-file check below.
+                analysis.programs.contains(path)
+                    || self
+                        .ctx
+                        .bash_background()
+                        .is_session_owned_artifact_path(self.session, path)
+            },
+        );
+        self.ctx
+            .check_shell_escape_targets(request_id, &asks, &omitted)?;
+        let unreadable = asks.iter().any(|ask| {
+            ask.unreadable || ask.reason.as_deref() == Some(scan::UNKNOWN_CWD_PERMISSION_REASON)
+        });
+        asks.retain(|ask| ask.kind == PermissionKind::ExternalDirectory);
+        self.ctx
+            .filter_bash_outside_asks(request_id, &mut asks, true)?;
+        if !super::permissions_granted_cover(&asks, &params.permissions_granted) {
+            return Err(bash_permissions::permission_required(
+                request_id,
+                self.command,
+                asks,
+            ));
+        }
+        Ok(!unknown && !unreadable)
     }
 
     pub(super) fn file_card(

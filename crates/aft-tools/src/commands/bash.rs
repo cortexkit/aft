@@ -650,7 +650,7 @@ fn handle_with_preflight(
                 command: &execution_command,
                 session: req.session(),
             };
-            match escape.mint_match(&snapshot, list_environment) {
+            match escape.mint_match(&snapshot, list_environment, &req.id, &params) {
                 Ok(Some(grant_id)) => {
                     host_provider_failure = snapshot.failure.clone();
                     host_escalation = Some(crate::sandbox_spawn::HostEscalationAttempt {
@@ -668,9 +668,7 @@ fn handle_with_preflight(
                 Ok(None) => {
                     return escape.file_card(&req.id, &params, snapshot);
                 }
-                Err(error) => {
-                    return Response::error(&req.id, "sandbox_escalation_denied", error);
-                }
+                Err(response) => return response,
             }
         }
     }
