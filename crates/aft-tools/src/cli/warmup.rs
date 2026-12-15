@@ -1,6 +1,5 @@
 use aft::config::Config;
-use aft::context::{AppContext, SemanticIndexEvent, SemanticIndexStatus};
-use aft::parser::TreeSitterProvider;
+use aft::context::{App, AppContext, SemanticIndexEvent, SemanticIndexStatus};
 use aft::protocol::{RawRequest, Response};
 use serde_json::json;
 use std::ffi::OsString;
@@ -62,7 +61,7 @@ fn run_with_storage(
         );
     }
 
-    let ctx = AppContext::new(Box::new(TreeSitterProvider::new()), Config::default());
+    let ctx = AppContext::from_app(App::for_index_warmup(), Config::default());
     configure(&ctx, &root, &storage_dir, args.areas, args.force)?;
     // Normal daemon binds run this tail after acknowledging the client. Warmup
     // has no request loop, so it must release the artifact start gates itself.
@@ -696,6 +695,7 @@ fn format_response_error(command: &str, response: Response) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aft::parser::TreeSitterProvider;
 
     fn args(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()

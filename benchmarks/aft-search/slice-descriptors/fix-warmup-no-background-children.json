@@ -1,0 +1,12 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "readiness",
+  "fixtures": [
+    "crates/aft/tests/integration/cli_ort_exit_test.rs",
+    "crates/aft/tests/integration/effective_path_cache_test.rs",
+    "scripts/lib/test_native_release_workflow.py"
+  ],
+  "slices": ["warmup-child-lifecycle"],
+  "note": "One-shot startup skips language-server installation during index warmup and detached PATH refresh on cache hits. The release smoke diagnoses failed workspace cleanup. Search ranking is unchanged."
+}
