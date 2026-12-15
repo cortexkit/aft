@@ -646,6 +646,8 @@ pub struct BgTaskSnapshot {
     #[serde(flatten)]
     pub info: BgTaskInfo,
     pub exit_code: Option<i64>,
+    #[serde(skip)]
+    pub timeout_cleanup: Option<super::process::TimeoutCleanup>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_marker_unavailable: Option<String>,
     pub child_pid: Option<u32>,
