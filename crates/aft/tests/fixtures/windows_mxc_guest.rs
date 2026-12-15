@@ -43,6 +43,13 @@ fn main() -> io::Result<()> {
             // launcher diagnostics and may hide the guest's assertion details.
             let mut diagnostic = std::fs::File::create("provider-diagnostic.txt").ok();
             if let Some(file) = &mut diagnostic {
+                if let Ok(panic_file) = file.try_clone() {
+                    let default_hook = std::panic::take_hook();
+                    std::panic::set_hook(Box::new(move |panic| {
+                        let _ = writeln!(&panic_file, "{panic}");
+                        default_hook(panic);
+                    }));
+                }
                 let _ = writeln!(file, "args = {args:?}");
                 for name in ["TEMP", "TMP", "TMPDIR"] {
                     let _ = writeln!(file, "{name} = {:?}", std::env::var_os(name));
@@ -55,19 +62,28 @@ fn main() -> io::Result<()> {
             assert_eq!(args[1], r#"space and "quotes""#);
             assert_eq!(temp.file_name().and_then(|name| name.to_str()), Some("mxc-temp"));
             let control = temp.parent().and_then(Path::parent).unwrap().join("control");
+            let list_controls = std::fs::read_dir(&control);
+            let write_control = std::fs::write(control.join("provider-write-test"), "blocked");
+            if let Some(file) = &mut diagnostic {
+                let _ = writeln!(file, "read_dir({control:?}) = {list_controls:?}");
+                let _ = writeln!(file, "write provider control file = {write_control:?}");
+            }
             assert_eq!(
-                std::fs::read_dir(&control).err().map(|error| error.kind()),
+                list_controls.err().map(|error| error.kind()),
                 Some(io::ErrorKind::PermissionDenied),
                 "the provider may not list the task control directory",
             );
             assert_eq!(
-                std::fs::write(control.join("provider-write-test"), "blocked")
-                    .err().map(|error| error.kind()),
+                write_control.err().map(|error| error.kind()),
                 Some(io::ErrorKind::PermissionDenied),
                 "the provider may not write task control files",
             );
-            std::fs::write(temp.join("provider-marker"), "MXC_PROVIDER_READY")?;
-            println!(r#"{{"AFT_MXC_PROVIDER":"ready"}}"#);
+            let marker = std::fs::write(temp.join("provider-marker"), "MXC_PROVIDER_READY");
+            if let Some(file) = &mut diagnostic {
+                let _ = writeln!(file, "write scratch marker = {marker:?}");
+            }
+            marker?;
+            println!(r#"{{"MXC_PROVIDER_TEST_VALUE":"ready"}}"#);
             0
         },
         "tree" => {

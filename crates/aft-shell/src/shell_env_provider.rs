@@ -1262,7 +1262,14 @@ mod tests {
 
     #[test]
     fn shell_env_provider_output_contract_and_shared_filter() {
-        let export = parse_export(br#"{"PATH":"/tools","GIT_AUTHOR_NAME":"Author","GIT_COMMITTER_EMAIL":"a@b","REMOVE":null,"LD_PRELOAD":"bad","GIT_SSH_COMMAND":"bad","SUBC_DAEMON_PID":"bad","AFT_INTERNAL":"bad"}"#).unwrap();
+        let export = parse_export(
+            br#"{
+            "PATH":"/tools","GIT_AUTHOR_NAME":"Author","GIT_COMMITTER_EMAIL":"a@b",
+            "REMOVE":null,"LD_PRELOAD":"bad","GIT_SSH_COMMAND":"bad","SUBC_DAEMON_PID":"bad",
+            "AFT_INTERNAL":"bad","AFT_MXC_PROVIDER":"reserved","MXC_PROVIDER_TEST_VALUE":"ready"
+        }"#,
+        )
+        .unwrap();
         assert_eq!(
             export,
             BTreeMap::from([
@@ -1270,6 +1277,7 @@ mod tests {
                 ("GIT_AUTHOR_NAME".into(), Some("Author".into())),
                 ("GIT_COMMITTER_EMAIL".into(), Some("a@b".into())),
                 ("REMOVE".into(), None),
+                ("MXC_PROVIDER_TEST_VALUE".into(), Some("ready".into())),
             ])
         );
         for (output, reason) in [

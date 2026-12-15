@@ -106,7 +106,7 @@ fn windows_mxc_env_provider_shares_the_shell_scratch() {
             "command": [fixture.project.join("guest.exe"), "env-provider", r#"space and "quotes""#],
         })),
     );
-    let command = "if ($env:AFT_MXC_PROVIDER -ne 'ready') { exit 1 }; Get-Content -LiteralPath (Join-Path $env:TEMP 'provider-marker')";
+    let command = "if ($env:MXC_PROVIDER_TEST_VALUE -ne 'ready') { exit 1 }; Get-Content -LiteralPath (Join-Path $env:TEMP 'provider-marker')";
     let response = run(&mut aft, command, false);
     match std::fs::read_to_string(fixture.project.join("provider-diagnostic.txt")) {
         Ok(diagnostic) => eprintln!("MXC provider guest:\n{diagnostic}"),
