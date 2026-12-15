@@ -108,13 +108,21 @@ fn saved_arguments_send_outside_project_asks_to_the_run_once_card() {
                 format!("'{head}' -c 100 '{file}'"),
                 format!("'{dd}' 'if={file}' count=1"),
                 format!("'{sort}' '{file}'"),
-                format!("'{sort}' -o '{file}' input.txt"),
-                format!("'{sort}' --output='{file}' input.txt"),
             ],
             "sandbox_escape_required",
             model_only,
         );
     }
+    // The ordinary scan asks about these outputs before checking saved programs.
+    expect_codes(
+        &ctx,
+        &[
+            format!("'{sort}' -o '{file}' input.txt"),
+            format!("'{sort}' --output='{file}' input.txt"),
+        ],
+        ERROR_PERMISSION_REQUIRED,
+        true,
+    );
 }
 
 #[test]
@@ -163,16 +171,19 @@ fn saved_argument_build_commands_keep_project_paths_and_card_system_paths() {
         assert!(response.success, "{cmd}: {:?}", response.data);
     }
 
+    let system_paths = [
+        ("xcodebuild", "-scheme App -derivedDataPath /Users/fixture/Library/Developer/Xcode/DerivedData build"),
+        ("xcodebuild", "-scheme App -resultBundlePath /usr/local/share/r.xcresult test"),
+        ("clang", "-I /usr/include -o build/app src/main.c"),
+        ("clang", "-isysroot /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk -c src/main.c"),
+    ];
+    let unresolved = [
+        ("clang", "-I/usr/include -L/usr/lib -o build/app src/main.c"),
+        ("git", "diff HEAD~1 -- src"),
+    ];
     let mut unexpected = Vec::new();
     for model_only in [true, false] {
-        for (program, args) in [
-            ("xcodebuild", "-scheme App -derivedDataPath /Users/fixture/Library/Developer/Xcode/DerivedData build"),
-            ("xcodebuild", "-scheme App -resultBundlePath /usr/local/share/r.xcresult test"),
-            ("clang", "-I /usr/include -o build/app src/main.c"),
-            ("clang", "-isysroot /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk -c src/main.c"),
-            ("clang", "-I/usr/include -L/usr/lib -o build/app src/main.c"),
-            ("git", "diff HEAD~1 -- src"),
-        ] {
+        for (program, args) in system_paths.into_iter().chain(unresolved) {
             let cmd = command(program, args);
             let response = ask(&cmd, model_only);
             if response.data["code"] != "sandbox_escape_required" {
@@ -192,10 +203,23 @@ fn saved_argument_build_commands_keep_project_paths_and_card_system_paths() {
         ERROR_PERMISSION_REQUIRED,
         true,
     );
+
+    ctx.update_config(|cfg| cfg.file_access.outside_project = crate::config::OutsideProject::Allow);
+    for (program, args) in system_paths {
+        let cmd = command(program, args);
+        let response = ask(&cmd, true);
+        assert!(response.success, "{cmd}: {:?}", response.data);
+    }
+    expect_codes(
+        &ctx,
+        &unresolved.map(|(program, args)| command(program, args)),
+        "sandbox_escape_required",
+        true,
+    );
 }
 
 #[test]
-fn saved_visible_indirect_arguments_reach_run_once() {
+fn saved_arguments_reading_indirect_names_reach_run_once() {
     let (_dir, base, project, ctx, _reader) = drained_project();
     let paths = fixture_programs(&base, &project, &ctx, &["sort", "gcc", "grep"]);
     fs::write(project.join("names"), "").unwrap();

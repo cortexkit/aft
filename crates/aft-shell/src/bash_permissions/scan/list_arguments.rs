@@ -206,6 +206,23 @@ mod tests {
         unknown
     }
 
+    fn unresolved_words(command: &str, root: &Path) -> bool {
+        // Supply literal words directly for switches the ordinary shell scan
+        // may already reject. No command is executed by either test helper.
+        let mut words = command.split_whitespace();
+        let program = words.next().unwrap();
+        let args: Vec<_> = words.map(str::to_owned).collect();
+        capture_list_argument_targets(
+            || {
+                collect(program, &args, Some(root));
+                Vec::new()
+            },
+            root,
+            |_| false,
+        )
+        .2
+    }
+
     #[test]
     fn list_arguments_flag_visible_indirect_names_without_opening_them() {
         let project = tempfile::tempdir().unwrap();
@@ -223,16 +240,20 @@ mod tests {
             "cpio -o",
             "cpio --pass-through dest",
             "xargs",
-            "find . -print0 | sort --files0-from=-",
-            "find . -name '*.txt' -print0 | sort --files0-from=-",
         ];
         let missed: Vec<_> = cases
             .into_iter()
-            .filter(|cmd| !unresolved(cmd, &root))
+            .filter(|cmd| !unresolved_words(cmd, &root))
             .collect();
         assert!(missed.is_empty(), "not marked unresolved: {missed:?}");
+        for command in [
+            "find . -print0 | sort --files0-from=-",
+            "find . -name '*.txt' -print0 | sort --files0-from=-",
+        ] {
+            assert!(unresolved(command, &root), "{command}");
+        }
         for command in ["gcc @missing", "sort -- --files0-from=names", "cpio -i"] {
-            assert!(!unresolved(command, &root), "{command}");
+            assert!(!unresolved_words(command, &root), "{command}");
         }
     }
 
@@ -247,7 +268,7 @@ mod tests {
             "grep -Rn pattern .",
             "grep --dereference-recursive pattern fixtures",
             "grep -rS pattern fixtures",
-            "find -L . -name '*.txt' | wc -l",
+            "find -L .",
             "find . -follow",
             "rg -L pattern",
             "rg --follow pattern fixtures",
@@ -255,15 +276,18 @@ mod tests {
             "cp -Hr fixtures dest",
             "du -L",
             "zip -qr archive.zip fixtures",
+            "zip -Tr archive.zip fixtures",
             "tar -chf archive.tar .",
+            "tar -cJhf archive.tar fixtures",
             "tar -cf archive.tar --dereference fixtures",
             "tar chf archive.tar fixtures",
         ];
         let missed: Vec<_> = cases
             .into_iter()
-            .filter(|cmd| !unresolved(cmd, &root))
+            .filter(|cmd| !unresolved_words(cmd, &root))
             .collect();
         assert!(missed.is_empty(), "not marked unresolved: {missed:?}");
+        assert!(unresolved("find -L . -name '*.txt' | wc -l", &root));
         for command in [
             "grep -R pattern fixture.txt",
             "grep -epatternR fixture.txt",
@@ -274,7 +298,7 @@ mod tests {
             "zip -qry archive.zip fixtures",
             "tar -cf archive.tar fixtures",
         ] {
-            assert!(!unresolved(command, &root), "{command}");
+            assert!(!unresolved_words(command, &root), "{command}");
         }
     }
 

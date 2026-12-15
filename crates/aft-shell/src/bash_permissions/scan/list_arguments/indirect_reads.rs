@@ -1,6 +1,8 @@
 use super::{resolve, Path};
 use crate::bash_permissions::copy_options;
 
+const LIST_FILE_OPTIONS: &[&str] = &["files0-from", "files-from", "pathspec-from-file"];
+
 pub(super) fn unresolved(program: &str, words: &[Option<String>], cwd: Option<&Path>) -> bool {
     let program = match program {
         "gcp" => "cp",
@@ -16,7 +18,7 @@ pub(super) fn unresolved(program: &str, words: &[Option<String>], cwd: Option<&P
 
     // These options and stdin readers take names from data the shell scan
     // cannot inspect. Require one-time approval rather than opening that data.
-    if args.has_long(&["files0-from", "files-from", "pathspec-from-file"])
+    if args.has_long(LIST_FILE_OPTIONS)
         || match program {
             "tar" => args.has_short('T'),
             "zip" => args.has_short('@'),
@@ -133,8 +135,8 @@ impl<'a> Args<'a> {
         let short_values = match program {
             "grep" => "ABCDdefm",
             "rg" => "ABCEefgjMmrtT",
-            "tar" => "bCfFHIJKLNQTXg",
-            "zip" => "bintTx",
+            "tar" => "bCfFHIKLNQTXg",
+            "zip" => "bintx",
             "cpio" => "CEFHIO",
             _ => "",
         };
@@ -213,7 +215,7 @@ impl<'a> Args<'a> {
 }
 
 fn takes_long_value(program: &str, name: &str) -> bool {
-    if matches!(name, "files0-from" | "files-from" | "pathspec-from-file") {
+    if LIST_FILE_OPTIONS.contains(&name) {
         return true;
     }
     match program {
