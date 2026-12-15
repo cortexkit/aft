@@ -943,9 +943,9 @@ async fn exec_remote_bash_gapped_attach_records_reset_budget_and_complete() {
             || (fs::metadata(&task.paths.stdout).unwrap().len() == seq + 1).then_some(()),
         )
         .await;
-        // Accepted and the initial stream end each reset once, then each
-        // attach contributes an output record and (except the last) an end.
-        clock.after_resets(3 + seq * 2).await;
+        // Acceptance and each successfully consumed output record reset the
+        // budget. The stream ending without a terminal record does not.
+        clock.after_resets(2 + seq).await;
         clock.advance(Duration::from_millis(1_501));
         assert_eq!(
             registry
