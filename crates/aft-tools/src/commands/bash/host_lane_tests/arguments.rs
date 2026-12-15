@@ -1,5 +1,7 @@
 use super::*;
 
+mod build_sample;
+
 fn fixture_programs(base: &Path, project: &Path, ctx: &AppContext, names: &[&str]) -> Vec<PathBuf> {
     // The test observes the launch decision, not a program reading a file.
     let paths = names
@@ -239,6 +241,32 @@ fn saved_arguments_reading_indirect_names_reach_run_once() {
         format!("{grep} -R --include=fixture.txt 'fixture pattern' ."),
         format!("{find} -L . -name fixture.txt -print0 | {wc} -c --files0-from=-"),
     ];
+    for model_only in [true, false] {
+        expect_codes(&ctx, &cases, "sandbox_escape_required", model_only);
+    }
+}
+
+#[test]
+fn saved_argument_modes_requiring_run_once_are_held_on_both_head_routes() {
+    let (_dir, base, project, ctx, _reader) = drained_project();
+    let names = ["sort", "zip", "bsdcpio", "clang", "gcc", "bsdtar", "uu-cp", "uu-du"];
+    let programs = fixture_programs(&base, &project, &ctx, &names);
+    fs::create_dir(project.join("fixtures")).unwrap();
+    fs::write(project.join("names"), "").unwrap();
+    let cases: Vec<_> = programs
+        .iter()
+        .zip([
+            "--files0=names",
+            "-R archive.zip '*.txt'",
+            "-o",
+            "--config names fixture.c",
+            "-Wl,@missing fixture.c",
+            "-chf archive.tar fixtures",
+            "-rL fixtures dest",
+            "-L fixtures",
+        ])
+        .map(|(program, args)| format!("'{}' {args}", program.display()))
+        .collect();
     for model_only in [true, false] {
         expect_codes(&ctx, &cases, "sandbox_escape_required", model_only);
     }

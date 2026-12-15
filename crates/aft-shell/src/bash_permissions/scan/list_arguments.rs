@@ -258,7 +258,97 @@ mod tests {
         ] {
             assert!(unresolved(command, &root), "{command}");
         }
-        for command in ["gcc @missing", "sort -- --files0-from=names", "cpio -i"] {
+        // A missing file is harmless here: this fixture is not a compiler.
+        for command in ["tool @missing", "sort -- --files0-from=names", "cpio -i"] {
+            assert!(!unresolved_words(command, &root), "{command}");
+        }
+    }
+
+    #[test]
+    fn list_arguments_flag_abbreviated_and_aliased_indirect_modes() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("fixtures")).unwrap();
+        let commands = [
+            "sort --files0=names",
+            "wc --files0-f names",
+            "zip --names-stdin archive.zip",
+            "cpio --cre",
+            "cpio --pass dest",
+            "bsdcpio -o",
+            "bsdcpio -p dest",
+            "grep --dereference-rec pat",
+            "grep --deref pat fixtures",
+            "zip -R archive.zip pattern.txt",
+            "zip --recurse-patterns archive.zip pattern.txt",
+            "bsdtar -chf archive.tar fixtures",
+            "uu-cp -rL fixtures dest",
+            "uu-du -L fixtures",
+        ];
+        let missed: Vec<_> = commands
+            .into_iter()
+            .filter(|command| !unresolved_words(command, &root))
+            .collect();
+        assert!(missed.is_empty(), "not marked unresolved: {missed:?}");
+        for command in [
+            "zip -Ry archive.zip pattern.txt",
+            "zip --symlinks --recurse-patterns archive.zip pattern.txt",
+            "bsdcpio -i",
+            "bsdtar -cf archive.tar fixtures",
+            "uu-cp -r fixtures dest",
+        ] {
+            assert!(!unresolved_words(command, &root), "{command}");
+        }
+    }
+
+    #[test]
+    fn list_arguments_flag_driver_and_linker_response_files_without_opening_them() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        std::fs::write(root.join("names"), "").unwrap();
+        std::fs::create_dir(root.join("fixtures")).unwrap();
+        let commands = [
+            "gcc -Wl,@names src/main.c",
+            "clang -Wl,-s,@missing src/main.c",
+            "clang --config=names src/main.c",
+            "clang --config names src/main.c",
+            "gcc @missing",
+            "clang++ --opt=@missing",
+            "ld.lld @missing",
+            "cp names response && gcc @response",
+        ];
+        let missed: Vec<_> = commands
+            .into_iter()
+            .filter(|command| !unresolved(command, &root))
+            .collect();
+        assert!(missed.is_empty(), "not marked unresolved: {missed:?}");
+        assert!(!unresolved_words("gcc @fixtures", &root));
+    }
+
+    #[test]
+    fn list_arguments_check_indirect_modes_independent_of_the_ordinary_scan() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("fixtures")).unwrap();
+        let commands = [
+            "tar -cLf archive.tar fixtures",
+            "tar -cf archive.tar -L fixtures",
+            "tar -cf archive.tar -I names",
+            "tar --deref -cf archive.tar fixtures",
+            "tar --files-f=names -cf archive.tar",
+            "git add --pathspec-from=names",
+            "find -D tree -L .",
+            "find -sL .",
+            "find -d -L .",
+            "cp -cRL fixtures dest",
+            "cp -XRL fixtures dest",
+        ];
+        let missed: Vec<_> = commands
+            .into_iter()
+            .filter(|command| !unresolved_words(command, &root))
+            .collect();
+        assert!(missed.is_empty(), "not marked unresolved: {missed:?}");
+        for command in ["find -d .", "find -D tree .", "cp -cR fixtures dest"] {
             assert!(!unresolved_words(command, &root), "{command}");
         }
     }
@@ -321,10 +411,23 @@ mod tests {
             format!("tar -xOf'{outside}' fixture.txt"),
             format!("gcc -include'{outside}' fixture.c"),
             "sort -o../fixture.txt fixture.txt".into(),
+            "clang '-L~/x' fixture.c".into(),
+            "clang -isystem=/opt/x fixture.c".into(),
+            format!("clang -Wl,-force_load,'{outside}' fixture.c"),
+            "clang -Isrc/../../fixture.txt fixture.c".into(),
         ];
         let missed: Vec<_> = cases.iter().filter(|cmd| !unresolved(cmd, &root)).collect();
         assert!(missed.is_empty(), "not marked unresolved: {missed:?}");
-        assert!(!unresolved("gcc -Ifixtures fixture.c", &root));
+        for command in [
+            "gcc -Ifixtures fixture.c",
+            "clang -Isrc/include fixture.c",
+            "clang -Wl,-rpath,@executable_path/../Frameworks fixture.c",
+            "xcodebuild -only-testing:AppTests/X",
+            "cmake -DCMAKE_TOOLCHAIN_FILE=cmake/x",
+            "go test -run=A/b",
+        ] {
+            assert!(!unresolved(command, &root), "{command}");
+        }
     }
 
     #[test]
