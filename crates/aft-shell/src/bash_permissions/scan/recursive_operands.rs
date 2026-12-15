@@ -16,6 +16,8 @@ use super::super::copied_links::{follow_links, Budget, Unknown};
 use super::super::working_directory::TreeReads;
 use super::super::{copy_options, folder_options};
 
+mod zip_names;
+
 pub(super) fn copy_recurses(head: &str, reading: &copy_options::Reading) -> bool {
     match head {
         "cp" => reading.has(&["-a", "-r", "-R", "--archive", "--recursive"]),
@@ -183,7 +185,7 @@ pub(super) fn collect(
             }
         }
         "zip" | "scp" => {
-            if head == "zip" && decoded.iter().flatten().any(|word| zip_names_unknown(word)) {
+            if head == "zip" && zip_names::names_unknown(&decoded) {
                 return Err(Unknown::Tree);
             }
             // `zip -R` walks the working folder for files matching its
@@ -215,21 +217,6 @@ pub(super) fn collect(
         _ => {}
     }
     Ok(())
-}
-
-/// Whether a zip word makes zip archive files the scan can't name: `-@`
-/// (`--names-stdin`) reads names from standard input, `-x@list` and
-/// `-i@list` read patterns from a file, and a shortened long option may be
-/// one of these or a recursive one.
-fn zip_names_unknown(word: &str) -> bool {
-    if let Some(long) = word.strip_prefix("--") {
-        let name = long.split_once('=').map_or(long, |(name, _)| name);
-        return name == "names-stdin"
-            || ["names-stdin", "recurse-paths", "recurse-patterns"]
-                .iter()
-                .any(|full| full.len() > name.len() && full.starts_with(name) && !name.is_empty());
-    }
-    word.starts_with('-') && word.contains('@')
 }
 
 /// Record `target` as a tree accessed with `operation`, and with `follows`
@@ -559,6 +546,8 @@ mod tests {
             "zip -r -@ out.zip",
             "zip -r --names-stdin out.zip",
             "zip --recurse out.zip assets",
+            "zip -r out.zip assets -x @list",
+            "zip -r -O -- -@ in.zip",
             "rsync --files-from=list . dest",
             "rsync -a -M--copy-links assets dest",
             "find -D tree private -name x",
@@ -567,6 +556,31 @@ mod tests {
             let (asks, _) =
                 capture_omitted_targets(|| scan_with_project_root(command, &root, &root));
             assert!(asks.iter().any(|ask| ask.unreadable), "{command}: {asks:?}");
+        }
+    }
+
+    /// zip's option values and the words after `--` are not options, so an
+    /// `@` there, or a file named `--names-stdin`, leaves the line readable.
+    #[test]
+    fn zip_option_values_and_files_after_dashes_stay_readable() {
+        let (_project, root) = linked_project();
+        for command in [
+            "zip -Orelease@2.zip existing.zip assets/logo.txt",
+            "zip out.zip -- --names-stdin",
+            "zip -r -Orelease@2.zip existing.zip assets",
+        ] {
+            let (asks, targets) =
+                capture_omitted_targets(|| scan_with_project_root(command, &root, &root));
+            assert!(
+                !asks.iter().any(|ask| ask.unreadable),
+                "{command}: {asks:?}"
+            );
+            if command.starts_with("zip -r ") {
+                assert!(
+                    reads_tree(&targets, &root.join("private")),
+                    "{command}: {targets:?}"
+                );
+            }
         }
     }
 }

@@ -1110,7 +1110,9 @@ async fn sandbox_escape_broca_checks_recursive_operands_before_the_card() {
 /// left. A quoted recursive flag, and links that a recursive copy or reader
 /// follows into a read-denied folder, are refused before any card. A
 /// recursive read the scanner can't place keeps an ask, which also stops
-/// the call before a card.
+/// the call before a card. zip's option grammar decides whether it reads
+/// names from elsewhere: `-@` and `-x @list` keep an ask, an `@` in an
+/// option value or a file after `--` doesn't.
 #[cfg(unix)]
 #[tokio::test]
 async fn sandbox_escape_broca_refuses_quoted_flags_and_followed_links_before_the_card() {
@@ -1167,6 +1169,13 @@ async fn sandbox_escape_broca_refuses_quoted_flags_and_followed_links_before_the
             format!("grep --frobnicate -r pattern '{private}'"),
         ),
         ("files-from", format!("tar -T list -cf '{archive}'")),
+        // zip reads the names to archive from standard input, or its
+        // exclude patterns from a file.
+        ("zip-names-stdin", format!("zip -r -@ '{public}/out.zip'")),
+        (
+            "zip-pattern-file",
+            format!("zip -r '{public}/out.zip' '{public}' -x @list"),
+        ),
     ] {
         let asked = head_bash_reply(&f, &identity, id, arguments(command)).await;
         let response = asked.response_for_test();
@@ -1187,6 +1196,32 @@ async fn sandbox_escape_broca_refuses_quoted_flags_and_followed_links_before_the
         submit_scoped_bash(&f, &identity, "unfollowed-link", arguments).0
     };
     decline_escape(&f, 0, completed).await;
+
+    // An `@` in the value of zip's `-O`, and a file named like an option
+    // after `--`, don't make zip read names from elsewhere.
+    for (index, (id, command)) in [
+        (
+            "zip-output-value",
+            format!("zip -O'{public}/release@2.zip' '{public}/existing.zip' '{assets}/logo.txt'"),
+        ),
+        (
+            "zip-after-dashes",
+            format!("zip '{public}/out.zip' -- --names-stdin"),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let arguments =
+            json!({"command": command, "escape_sandbox": "Check the sandbox escape policy."});
+        let completed = {
+            let _route = crate::access_policy::ask_route_guard(Some(
+                access_grants::ask_route_for_call(&identity, "bash", &arguments),
+            ));
+            submit_scoped_bash(&f, &identity, id, arguments).0
+        };
+        decline_escape(&f, index + 1, completed).await;
+    }
     assert!(Path::new(&public).read_dir().unwrap().next().is_none());
 }
 
