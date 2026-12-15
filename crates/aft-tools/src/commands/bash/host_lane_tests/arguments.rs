@@ -221,12 +221,43 @@ fn saved_argument_build_commands_keep_project_paths_and_card_system_paths() {
 #[test]
 fn saved_arguments_reading_indirect_names_reach_run_once() {
     let (_dir, base, project, ctx, _reader) = drained_project();
-    let paths = fixture_programs(&base, &project, &ctx, &["sort", "gcc", "grep"]);
+    let paths: [PathBuf; 5] = fixture_programs(
+        &base, &project, &ctx, &["sort", "gcc", "grep", "find", "wc"],
+    )
+    .try_into()
+    .unwrap();
     fs::write(project.join("names"), "").unwrap();
+    let [sort, gcc, grep, find, wc] = paths.map(|p| format!("'{}'", p.display()));
     let cases = [
-        format!("'{}' --files0-from=names", paths[0].display()),
-        format!("'{}' @names", paths[1].display()),
-        format!("'{}' -R pattern .", paths[2].display()),
+        format!("{sort} --files0-from=names"),
+        format!("{sort} --files0-from names"),
+        format!("{wc} -c --files0-from=names"),
+        format!("{gcc} @names"),
+        format!("{grep} -Ral 'fixture pattern'"),
+        format!("{grep} -Ral 'fixture pattern' ."),
+        format!("{grep} -R --include=fixture.txt 'fixture pattern'"),
+        format!("{grep} -R --include=fixture.txt 'fixture pattern' ."),
+        format!("{find} -L . -name fixture.txt -print0 | {wc} -c --files0-from=-"),
+    ];
+    for model_only in [true, false] {
+        expect_codes(&ctx, &cases, "sandbox_escape_required", model_only);
+    }
+}
+
+#[test]
+fn saved_arguments_with_attached_outside_paths_reach_run_once() {
+    let (_dir, base, project, ctx, _reader) = drained_project();
+    let paths: [PathBuf; 3] = fixture_programs(&base, &project, &ctx, &["sort", "tar", "gcc"])
+        .try_into()
+        .unwrap();
+    let [sort, tar, gcc] = paths.map(|p| format!("'{}'", p.display()));
+    let outside = base.join("fixture.txt");
+    fs::write(&outside, "test fixture").unwrap();
+    let outside = outside.display();
+    let cases = [
+        format!("{sort} -o'{outside}' fixture.txt"),
+        format!("{tar} -xOf'{outside}' fixture.txt"),
+        format!("{gcc} -include'{outside}' fixture.c"),
     ];
     for model_only in [true, false] {
         expect_codes(&ctx, &cases, "sandbox_escape_required", model_only);
