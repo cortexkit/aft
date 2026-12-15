@@ -8568,6 +8568,61 @@ mod deferred_terminal_tests {
     }
 
     #[test]
+    fn scoped_diagnostics_swift_ignores_mid_call_edits_outside_scope() {
+        use aft_engine::context::external_checkouts::ProjectFolderReaders;
+
+        let _serial = deferred_inspect_test_lock();
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("project");
+        let sibling = parent.path().join("sibling");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        let unrelated = root.join("README.md");
+        let swift = sibling.join("HostedTests.swift");
+        let script = root.join(".cortexkit/scripts/check.sh");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&swift, "func example() {}\n").unwrap();
+        std::fs::write(&script, "#!/bin/bash\nexit 0\n").unwrap();
+        let ctx = deferred_test_context(&root);
+        let root = crate::path_identity::canonicalize_normalized(&root);
+        let sibling = crate::path_identity::canonicalize_normalized(&sibling);
+        ctx.set_canonical_cache_root(root.clone());
+        let mut folders = ProjectFolderReaders::default();
+        folders.record_approved(&root, "approved", &sibling);
+        ctx.app().publish_project_folder_readers(folders);
+        assert_eq!(ctx.approved_project_folders("approved"), vec![sibling]);
+        for (session, scope, label) in [
+            ("not-approved", &swift, "Swift"),
+            ("approved", &swift, "Swift"),
+            ("not-approved", &script, "Bash"),
+        ] {
+            std::fs::write(&unrelated, "# Before\n").unwrap();
+            let mut request = inspect_request("inspect-diagnostics-unrelated-edit");
+            request.session_id = Some(session.into());
+            request.params = serde_json::json!({"scope": scope, "sections": "diagnostics"});
+            let (entered, release) =
+                install_deferred_inspect_body_gate_for_request_for_test(&request.id);
+            let DispatchOutcome::Deferred(mut pending) =
+                handle_inspect_deferred(&request, Arc::clone(&ctx))
+            else {
+                panic!("inspect must defer");
+            };
+            entered
+                .recv_timeout(Duration::from_secs(30))
+                .expect("inspect captured its initial files");
+            std::fs::write(&unrelated, "# Changed during inspect\n").unwrap();
+            release.send(()).unwrap();
+            let response = wait_for_pending_terminal(&mut pending, &ctx);
+            assert_eq!(response.data["inspect_terminal"], "partial", "{response:?}");
+            let text = response.data["text"].as_str().unwrap();
+            assert!(
+                text.contains(label) && text.contains("not checked"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn final_stat_verification_rejects_mid_wait_mutation_without_watcher_delivery() {
         let _serial = deferred_inspect_test_lock();
         let root = tempfile::tempdir().expect("temp root");

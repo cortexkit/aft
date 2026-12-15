@@ -1,6 +1,36 @@
 use super::*;
 
 #[test]
+fn scoped_diagnostics_counts_checked_script_not_yet_in_checkout_view() {
+    let (_temp, root) = fixture_project();
+    write_file(&root, "package.json", "{}\n");
+    let ctx = configured_context(&root);
+    ctx.update_config(|config| {
+        config.inspect.categories.todos = false;
+        config.inspect.categories.dead_code = false;
+    });
+    aft_engine::test_bridge::display_data::surfaces::serve_text_index_for_test(&ctx);
+    // The test context has no file watcher, so the checkout does not list the
+    // script yet. An explicit diagnostics request still checks it on disk.
+    write_file(&root, "check.sh", "#!/bin/bash\nexit 0\n");
+    ctx.lsp()
+        .override_binary(ServerKind::Bash, fake_server_path());
+    ctx.lsp().set_extra_env("AFT_FAKE_LSP_PULL", "1");
+    ctx.lsp().set_extra_env("AFT_FAKE_LSP_DISABLE_PUSH", "1");
+    let response = scoped_diagnostics_inspect(&ctx, "inspect-bash-scope", "check.sh");
+    let text = response["text"].as_str().unwrap_or_default();
+    assert!(
+        text.contains("Diagnostics: checked 1 of 1 scoped file"),
+        "{response:#}"
+    );
+    assert_eq!(response["scope_files"], 1, "{text}");
+    assert!(
+        text.lines().any(|line| line == "scope: 1 root, 1 file"),
+        "{text}"
+    );
+}
+
+#[test]
 fn inspect_command_tier2_cold_direct_computes_before_deadline() {
     let (_temp_dir, root) = fixture_project();
     write_file(
