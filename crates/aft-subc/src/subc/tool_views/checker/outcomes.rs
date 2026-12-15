@@ -129,9 +129,14 @@ fn bash_pages_keep_the_previous_output_as_the_live_shell_fallback() {
         .iter()
         .filter(|(_, entry)| entry.tool.name == "bash")
     {
-        let [.., previous, current] = entry.history.as_slice() else {
-            panic!("expected a live shell output revision for {pin}");
-        };
+        let current = entry.history.last().unwrap();
+        // A revision can update argument help without changing the page template.
+        let previous = entry
+            .history
+            .iter()
+            .rev()
+            .find(|manifest| manifest.template["page"] != current.template["page"])
+            .unwrap_or_else(|| panic!("expected a live shell output revision for {pin}"));
         let schema = &current.record_schema;
         let input = json!({"command":"printf ok", "description":"Print output"});
         for (fields, task) in [
