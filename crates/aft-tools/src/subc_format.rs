@@ -2064,6 +2064,15 @@ pub(crate) fn format_read_footer(agent_specified_range: bool, data: &Value) -> S
     let start = data.get("start_line").and_then(Value::as_u64);
     let end = data.get("end_line").and_then(Value::as_u64);
     let total = data.get("total_lines").and_then(Value::as_u64);
+    // Keep the existing footer for an empty read. Its structured end can be
+    // one before its start so callers can retry the first unread row.
+    let end = end.map(|end| {
+        if data["lines_read"] == 0 {
+            end.max(start.unwrap_or(end))
+        } else {
+            end
+        }
+    });
     match (start, end, total) {
         (Some(start), Some(end), Some(total)) if end < total => format!(
             "\n(Showing lines {start}-{end} of {total}. Use startLine/endLine or offset/limit to read other sections.)"
