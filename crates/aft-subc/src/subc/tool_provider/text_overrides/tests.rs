@@ -27,7 +27,7 @@ fn fetch(body: Value, overrides: &Registry) -> Result<Value, ErrorBody> {
         false,
         (false, false),
         crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
-        false,
+        (false, false),
         HeadSettings::UNCONFIGURED,
         selected.as_ref(),
     )?

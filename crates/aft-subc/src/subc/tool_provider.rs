@@ -13,9 +13,8 @@ use cortexkit_role_tool_provider::call::SchemaPin;
 use cortexkit_role_tool_provider::{
     call::check_versioned_call,
     catalog::{
-        composition_digest, schema_digest, select_direct, select_tools, session_capabilities,
-        system_text_digest, CatalogAnswer, CatalogRequest, CatalogTextOverride, CatalogTool, Reply,
-        SystemTextAnswer,
+        composition_digest, schema_digest, select_direct, select_tools, system_text_digest,
+        CatalogAnswer, CatalogRequest, CatalogTextOverride, CatalogTool, Reply, SystemTextAnswer,
     },
     errors,
 };
@@ -757,7 +756,7 @@ pub(super) fn catalog_for_request(
         powershell_available,
         (runon, revision_reads),
         worker_wait_max_ms,
-        false,
+        (false, false),
         HeadSettings::from_config(&crate::config::Config::default()),
         None,
     )
@@ -811,7 +810,7 @@ pub(super) fn catalog_for_route(
         powershell_available,
         offers,
         worker_wait_max_ms,
-        confined,
+        (confined, false),
         head,
         None,
     )
@@ -828,7 +827,7 @@ pub(super) fn catalog_for_route_with_override(
     powershell_available: bool,
     offers: (bool, bool),
     worker_wait_max_ms: u64,
-    confined: bool,
+    (confined, custody): (bool, bool),
     head: HeadSettings,
     text_override: Option<&text_overrides::Selection>,
 ) -> Result<RenderedCatalog, ErrorBody> {
@@ -842,6 +841,7 @@ pub(super) fn catalog_for_route_with_override(
         RenderOptions {
             confined,
             rich_ui: false,
+            custody,
             head,
         },
         text_override,
@@ -868,6 +868,7 @@ pub(super) fn catalog_for_rich_ui_request(
         RenderOptions {
             confined,
             rich_ui: true,
+            custody: false,
             head,
         },
         text_override,
@@ -1209,6 +1210,7 @@ fn render_tool_reference_names(text: &str, references: Vec<ToolReference>) -> St
 struct RenderOptions {
     confined: bool,
     rich_ui: bool,
+    custody: bool,
     /// What a runner head's catalog follows; unused for every other catalog.
     head: HeadSettings,
 }
@@ -1443,15 +1445,16 @@ fn render_catalog_answer(
     versions::prepare_catalog(&mut answer.tools);
     for tool in &mut answer.tools {
         tool.remote = super::remote_calls::catalog_serves_remotely(preset, tool);
+        tool.execution_mode = Some(
+            match crate::host_tool_names::tool_execution_mode(&tool.name) {
+                subc_protocol::manifest::ExecutionMode::Pure => "pure".into(),
+                subc_protocol::manifest::ExecutionMode::Mutating => "mutating".into(),
+                subc_protocol::manifest::ExecutionMode::Unfenceable => "unfenceable".into(),
+            },
+        );
     }
     declare_result_format(&mut answer.tools, super::result_body::DECLARE_RESULT_FORMAT);
-    // Every preset can settle a keyed call after its reply (a held shell
-    // call, or a scoped call whose end was never observed), so every catalog
-    // declares the session capability that lets a custodian pull those
-    // results.
-    answer
-        .capabilities
-        .insert(session_capabilities::LATE_RESULTS.into(), json!(true));
+    catalog_contract::declare_session_capabilities(&mut answer, options.custody);
     if matches!(preset, CatalogPreset::Head | CatalogPreset::Worker) {
         match worker_wait_max_ms.checked_add(WORKER_REPLY_MARGIN_MS)
             .filter(|max_ms| *max_ms <= MAX_DECLARED_REPLY_MS)
@@ -6081,7 +6084,7 @@ mod tests {
                 available,
                 (runon, false),
                 crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
-                false,
+                (false, false),
                 head_settings(fixture),
                 selected.as_ref(),
             )
