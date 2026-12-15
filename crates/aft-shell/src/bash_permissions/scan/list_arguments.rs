@@ -82,8 +82,7 @@ impl Capture {
                 self.path(value, cwd, false);
             }
             if options || !word.starts_with('-') {
-                if let Some((key, value)) = word.split_once('=').filter(|(key, _)| option_key(key))
-                {
+                if let Some((_, value)) = word.split_once('=').filter(|(key, _)| option_key(key)) {
                     // This includes assignment-style operands such as `if=FILE`.
                     self.path(value, cwd, false);
                     if let Some(value) = value.strip_prefix('@') {
@@ -171,29 +170,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn list_arguments_follow_links_copied_earlier_in_the_command() {
+    fn list_arguments_check_copied_link_targets_and_flag_unresolved_reads() {
         let project = tempfile::tempdir().unwrap();
         let root = project.path().canonicalize().unwrap();
-        let target = root.join("fixture.txt");
-        std::fs::write(&target, "test fixture").unwrap();
+        std::fs::create_dir(root.join("out")).unwrap();
+        std::fs::write(root.join("fixture.txt"), "source fixture").unwrap();
+        let relocated_target = root.join("out/fixture.txt");
+        std::fs::write(&relocated_target, "destination fixture").unwrap();
         std::os::unix::fs::symlink("fixture.txt", root.join("source")).unwrap();
-        let reads_target = |command| {
-            let (_, targets, unknown) = capture_list_argument_targets(
-                || super::super::scan_with_project_root(command, &root, &root),
-                &root,
-                |_| false,
-            );
-            assert!(!unknown, "{targets:?}");
-            targets
-                .iter()
-                .filter(|grant| grant.operation == AccessOperation::Read && grant.path == target)
-                .count()
-        };
-        // The copy itself can report the target; the later response-file
-        // argument must add another read of the same physical file.
-        assert!(
-            reads_target("cp -P source copied; xcodebuild @copied")
-                > reads_target("cp -P source copied; xcodebuild"),
+        let (_, targets, unknown) = capture_list_argument_targets(
+            || {
+                super::super::scan_with_project_root(
+                    "cp -P source out/copied; xcodebuild @out/copied",
+                    &root,
+                    &root,
+                )
+            },
+            &root,
+            |_| false,
         );
+        // The copy scan reports the relative link's relocated destination.
+        // The later argument reaches the copy region, which isn't on disk
+        // yet, so it cannot be resolved well enough for a saved-list launch.
+        assert!(
+            targets.iter().any(|grant| {
+                grant.operation == AccessOperation::Write && grant.path == relocated_target
+            }),
+            "{targets:?}"
+        );
+        assert!(unknown);
     }
 }
