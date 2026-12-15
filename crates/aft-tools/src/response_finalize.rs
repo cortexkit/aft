@@ -756,10 +756,24 @@ fn status_bar_line(
     let nothing_known = [values.errors, values.warnings, values.todos]
         .iter()
         .all(Option::is_none);
-    if nothing_known || !ctx.should_emit_status_bar_for_session(session_id, values) {
+    // The bar renders only E/W/T values and whether diagnostics or TODOs are disabled. Gate on those
+    // same fields so internal diagnostic state changes cannot re-emit identical text.
+    let gate_values = crate::context::StatusBarCountValues {
+        disabled_categories: values
+            .disabled_categories
+            .iter()
+            .copied()
+            .filter(|category| matches!(*category, "diagnostics" | "todos"))
+            .collect(),
+        errors: values.errors,
+        warnings: values.warnings,
+        todos: values.todos,
+        ..Default::default()
+    };
+    if nothing_known || !ctx.should_emit_status_bar_for_session(session_id, &gate_values) {
         return None;
     }
-    Some(agent_status_bar(values))
+    Some(agent_status_bar(&gate_values))
 }
 
 fn finalize_prefix(
@@ -1058,6 +1072,42 @@ mod tests {
             Response::success("standalone", serde_json::json!({ "text": "listing\n" }));
         finalize_response_with_bg_completions(&mut standalone, &ctx, "s", "glob", false);
         assert_eq!(standalone.data["text"], "listing\n\n[AFT E? W? | T9]");
+    }
+
+    #[test]
+    fn readiness_only_change_does_not_repeat_identical_bar() {
+        let ctx = standalone_ctx();
+        let held_walk = ctx.hold_project_applicability_walks_for_test();
+        ctx.set_config(ctx.config().as_ref().clone());
+        assert!(ctx.project_applicability_walk_running());
+        ctx.update_status_bar_todos(Some(21));
+        let before = ctx.status_bar_count_values();
+        assert_eq!(
+            before.diagnostics_reason,
+            Some("applicability_walk_running")
+        );
+
+        let mut first = String::from("file contents");
+        let mut response = Response::success("first", serde_json::json!({}));
+        finalize_tool_response(&mut response, &mut first, &ctx, "s", "read", false);
+        assert_eq!(first, "file contents\n\n[AFT E? W? | T21]");
+
+        drop(held_walk);
+        assert!(ctx.wait_for_project_applicability(std::time::Duration::from_secs(30)));
+        let after = ctx.status_bar_count_values();
+        assert_ne!(before, after, "the readiness transition must occur");
+        assert_eq!(
+            agent_status_bar(&before),
+            agent_status_bar(&after),
+            "this transition changes metadata, not the rendered counts"
+        );
+
+        let mut unchanged = String::from("file contents");
+        finalize_tool_response(&mut response, &mut unchanged, &ctx, "s", "read", false);
+        assert_eq!(
+            unchanged, "file contents",
+            "readiness metadata must not re-arm an identical bar: before={before:?}, after={after:?}"
+        );
     }
 
     #[test]

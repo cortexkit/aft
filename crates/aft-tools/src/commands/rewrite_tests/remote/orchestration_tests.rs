@@ -2592,7 +2592,9 @@ async fn non_blocking_runon_is_still_promoted_at_the_foreground_wait_window() {
     assert!(reply.success, "{reply:?}");
     // A non-blocking call ends at the foreground wait window, as before; the
     // blocking-call hand-back (at its 500 ms `timeout`) does not apply to it.
-    assert!(waited >= Duration::from_millis(2_500), "{waited:?}");
+    // The reply can come a few microseconds before the window ends, so allow
+    // slack; anything far above 500 ms proves the window, not the timeout, applied.
+    assert!(waited >= Duration::from_millis(2_000), "{waited:?}");
     assert_eq!(reply.data["status"], "running", "{reply:?}");
     assert!(reply.data.get("remote_phase").is_none(), "{reply:?}");
     assert!(

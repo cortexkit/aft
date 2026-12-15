@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -10,7 +11,28 @@ use super::{indirect::ShellSyntax, PermissionScanHost};
 
 use super::{arity, PermissionAsk, PermissionKind};
 
+type OmittedTargets = Vec<AccessGrant>;
+
+thread_local! {
+    static OMITTED_TARGETS: RefCell<Option<OmittedTargets>> = const { RefCell::new(None) };
+}
+
+/// Capture the paths and recursive scopes that the ordinary asks omit. The
+/// escape preflight checks these against hard floors before asking for approval.
+pub fn capture_omitted_targets<T>(scan: impl FnOnce() -> T) -> (T, OmittedTargets) {
+    struct Restore(Option<OmittedTargets>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OMITTED_TARGETS.replace(std::mem::take(&mut self.0));
+        }
+    }
+    let _restore = Restore(OMITTED_TARGETS.replace(Some(Vec::new())));
+    let result = scan();
+    (result, OMITTED_TARGETS.replace(None).unwrap_or_default())
+}
+
 mod operands;
+pub(super) mod recursive_operands;
 use operands::{copy_path, copy_tar_reader, file_operands, symbolic_link_path};
 
 pub(super) const FILE_COMMANDS: &[&str] = &[
@@ -939,15 +961,16 @@ fn scan_at_depth(
             }
             if (FILE_COMMANDS.contains(&head) || link_maker) && !unreadable_code_file {
                 for cwd in tracked.bases() {
-                    for (word, operation) in file_operands(head, &parts, &words, cwd) {
+                    for (word, operation, kind) in file_operands(head, &parts, &words, cwd) {
                         let exemption = if head == "cat" { read_exemption } else { None };
                         let mut report = |path: &Path| {
-                            push_external_path(
+                            push_scoped_external_path(
                                 &mut asks,
                                 &mut seen,
                                 project_root,
                                 path,
                                 operation,
+                                kind,
                                 exemption,
                             );
                         };
@@ -972,6 +995,27 @@ fn scan_at_depth(
             // operands above cover different commands; the Git selectors
             // checked by both readers already require write access.
             if !function_call {
+                if capturing_omitted_targets() {
+                    let extra = recovered.map_or(&[][..], Vec::as_slice);
+                    let readers =
+                        super::working_directory::recursive_reads(node, source, extra, head);
+                    for cwd in tracked.bases() {
+                        match recursive_operands::collect(
+                            head,
+                            &words,
+                            &readers,
+                            cwd,
+                            &mut copy_budget,
+                        ) {
+                            Ok(()) => {}
+                            Err(super::copied_links::Unknown::Folder) => unknown_cwd = true,
+                            Err(super::copied_links::Unknown::Budget) => {
+                                copy_budget_exhausted = true
+                            }
+                            Err(super::copied_links::Unknown::Tree) => unreadable = true,
+                        }
+                    }
+                }
                 for folder in super::folder_options::write_folders(head, &words) {
                     if folder == super::folder_options::FolderWord::Unreadable {
                         unreadable = true;
@@ -3934,7 +3978,47 @@ pub(super) fn push_external_path(
     operation: AccessOperation,
     read_exemption: Option<ReadExemption<'_>>,
 ) {
-    if within(path, project_root) || super::is_system_temp_path(path) {
+    push_scoped_external_path(
+        asks,
+        seen,
+        project_root,
+        path,
+        operation,
+        GrantKind::File,
+        read_exemption,
+    );
+}
+
+pub(super) fn capturing_omitted_targets() -> bool {
+    OMITTED_TARGETS.with_borrow(Option::is_some)
+}
+
+pub(super) fn record_omitted_target(path: &Path, operation: AccessOperation, kind: GrantKind) {
+    OMITTED_TARGETS.with_borrow_mut(|targets| {
+        if let Some(targets) = targets {
+            targets.push(AccessGrant {
+                path: path.to_path_buf(),
+                operation,
+                kind,
+            });
+        }
+    });
+}
+
+fn push_scoped_external_path(
+    asks: &mut Vec<PermissionAsk>,
+    seen: &mut HashSet<String>,
+    project_root: &Path,
+    path: &Path,
+    operation: AccessOperation,
+    kind: GrantKind,
+    read_exemption: Option<ReadExemption<'_>>,
+) {
+    let omitted = within(path, project_root) || super::is_system_temp_path(path);
+    if omitted || kind == GrantKind::Subtree {
+        record_omitted_target(path, operation, kind);
+    }
+    if omitted {
         return;
     }
     if operation == AccessOperation::Read && read_exemption.is_some_and(|is_exempt| is_exempt(path))

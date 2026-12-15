@@ -18,17 +18,13 @@ import { debug, error, log, warn } from "../logger.js";
 import { resolvePluginVersion } from "../plugin-version.js";
 import { registerAftConfigErrorRpc, registerAftRpc } from "../rpc/register.js";
 import { hoistedV2ToolConsumers } from "../tools/hoisted/v2.js";
-import {
-  renameV2ToolReferences,
-  V2_HOST_TOOL_NAMES,
-} from "../v2-host-tool-names.js";
+import { V2_HOST_TOOL_NAMES } from "../v2-host-tool-names.js";
 import { registerV2PromptDetachHook } from "../v2-prompt-detach.js";
 import { registerV2ToolHooks } from "../v2-tool-hooks.js";
 import { registerV2SessionLifecycle } from "../v2-session-lifecycle.js";
 import { registerV2WorkflowHints } from "../v2-workflow-hints.js";
 import { createV2RuntimeConsumer } from "../wakes/runtime-consumer.js";
 import { recoverV2SubcSessions } from "../wakes/subc-recovery.js";
-import { buildHintsForRegisteredTools } from "../workflow-hints.js";
 import {
   buildAftToolDefinitions,
   openCodeHashlineEffective,
@@ -150,9 +146,6 @@ async function bootLocation(context, location, dependencies) {
   const { hashlineEditRegistered } = applyToolSurfaceOverrides(pool, config, registeredTools);
   reportHashlineDowngrade(config, registeredTools, notify);
   toolContext.hashlineEffective = hashlineEditRegistered;
-  // The hints are written for OpenCode 1's tool names; name OpenCode 2's.
-  const hints = buildHintsForRegisteredTools(config, registeredTools, hashlineEditRegistered);
-  const hintsBlock = hints === null ? null : renameV2ToolReferences(hints);
   // Keep this Location's live config keys current when a config file changes.
   // The finalizer that releases the bridge also stops the watch.
   liveConfigReload = dependencies.startLiveConfigReload({
@@ -166,7 +159,7 @@ async function bootLocation(context, location, dependencies) {
     },
     notify,
   });
-  return { consumers, pool, tools, liveConfigReload, toolContext, directory, hintsBlock, subcWakes };
+  return { consumers, pool, tools, liveConfigReload, toolContext, directory, config, registeredTools, subcWakes };
   } catch (error) {
     // Boot failures precede finalizer ownership, so unwind every acquired resource here.
     await Promise.allSettled([
@@ -299,10 +292,15 @@ export function makeServerEffect(overrides = {}) {
       yield* dependencies.registerToolHooks(
         context,
         runtime.toolContext,
-        new Set(Object.keys(runtime.tools)),
+        runtime.registeredTools,
         runtime.tools.bash?.description,
       );
-      yield* dependencies.registerWorkflowHints(context, runtime.hintsBlock);
+      yield* dependencies.registerWorkflowHints(
+        context,
+        runtime.config,
+        runtime.registeredTools,
+        runtime.toolContext.hashlineEffective,
+      );
       if (runtime.subcWakes) {
         yield* Effect.forkScoped(recoverV2SubcSessions(
           context,
