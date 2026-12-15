@@ -367,7 +367,11 @@ pub(super) fn release_route(
     let mut calls = active.lock().unwrap_or_else(|e| e.into_inner());
     let mut terminals = Vec::new();
     calls.retain(|(call_route, corr), call| {
-        if *call_route != route || call.answering || deferred.contains(corr) {
+        if *call_route != route
+            || call.answering
+            || call.detach_policy == RouteDetachPolicy::ReplyCustody
+            || deferred.contains(corr)
+        {
             return true;
         }
         if executor.cancel_job_before_execution(&call.root_id, &call.cancellation)

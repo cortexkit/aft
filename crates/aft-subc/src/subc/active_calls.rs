@@ -11,6 +11,7 @@ pub(super) struct ToolCallCompletion {
 pub(super) enum RouteDetachPolicy {
     RetainForReplay,
     CancelOnDetach,
+    ReplyCustody,
 }
 
 /// The version and flags of a route request, which the module echoes on the
@@ -278,6 +279,10 @@ pub(super) fn apply_route_work_disposition(
 
         for (key, call) in route_calls {
             let remove = match (call.detach_policy, disposition) {
+                (RouteDetachPolicy::ReplyCustody, _) => {
+                    retained += 1;
+                    false
+                }
                 (RouteDetachPolicy::RetainForReplay, RouteWorkDisposition::RetainForReplay) => {
                     retained += 1;
                     false

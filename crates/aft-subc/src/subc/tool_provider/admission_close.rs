@@ -76,7 +76,7 @@ impl LedgerEdge {
         let mut waiting = self.waiting.lock().unwrap();
         let mut frames = Vec::new();
         waiting.retain(|key, wait| {
-            if key.0 != route {
+            if key.0 != route || (wait.custody_identity.is_some() && !wait.attached_repeat) {
                 return true;
             }
             if self.retire_wait(*key, wait) {

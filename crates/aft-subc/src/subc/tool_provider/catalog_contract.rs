@@ -13,6 +13,18 @@ use subc_protocol::ErrorBody;
 use super::{text_overrides, CatalogPreset, SESSION_NOTICES};
 use crate::subc::call_yield;
 
+pub(in crate::subc) fn supports_reply_custody(
+    principal: Option<&str>,
+    scope: Option<&subc_protocol::scope::ScopeStamp>,
+) -> bool {
+    use crate::subc::flow_read;
+
+    scope.is_some()
+        && principal.is_some()
+        && principal != Some("reserved:occipital")
+        && !flow_read::is_head_read_carrier(principal, scope)
+}
+
 pub(super) fn declare_session_capabilities(answer: &mut CatalogAnswer, scoped: bool) {
     answer
         .capabilities

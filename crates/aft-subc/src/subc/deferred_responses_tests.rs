@@ -495,6 +495,7 @@ fn cancelling_pending_navigation_removes_entry_without_reply() {
     };
     let mut registry = PendingSubcResponses::default();
     registry.register(PendingSubcResponse {
+        custody_identity: None,
         io_budget: None,
         route,
         corr: 71,
@@ -919,6 +920,7 @@ fn draining_worker_watch_reports_restart_not_record_loss() {
     .with_cancellation(cancellation.clone());
     let mut registry = PendingSubcResponses::default();
     registry.register(PendingSubcResponse {
+        custody_identity: None,
         io_budget: None,
         route: route_key(41, 1),
         corr: 7,
@@ -965,6 +967,7 @@ async fn deferred_registry_idle_turns_do_not_repoll_and_completion_wakes() {
     let count = Arc::clone(&polls);
     let mut pending = PendingSubcResponses::default();
     pending.register(PendingSubcResponse {
+        custody_identity: None,
         io_budget: None,
         route: RouteChannel {
             channel: 17,
@@ -1095,6 +1098,7 @@ async fn assert_state_based_bash_terminal_uses_timer(case: &str, expected_status
     };
     let mut registry = PendingSubcResponses::default();
     registry.register(PendingSubcResponse {
+        custody_identity: None,
         io_budget: None,
         route: RouteChannel {
             channel: 17,
@@ -1288,6 +1292,7 @@ fn cancelled_external_delete_keeps_its_partial_terminal() {
     started.recv_timeout(Duration::from_secs(30)).unwrap();
     let mut responses = PendingSubcResponses::default();
     responses.register(PendingSubcResponse {
+        custody_identity: None,
         io_budget: None,
         route,
         corr: 41,
@@ -1624,6 +1629,7 @@ fn shutdown_drain_emits_terminal_and_clears_pending_inspect() {
         .expect("detached inspect reaches shutdown gate");
     let mut registry = PendingSubcResponses::default();
     registry.register(PendingSubcResponse {
+        custody_identity: None,
         io_budget: None,
         route,
         corr: 42,
@@ -1720,6 +1726,7 @@ fn module_drain_answers_deferred_inspect_and_navigation_with_terminals() {
     let entry =
         |corr: u64, root: &ProjectRootId, name: &str, dir: &Path, pending: PendingResponse| {
             PendingSubcResponse {
+                custody_identity: None,
                 io_budget: None,
                 ledger_key: None,
                 route,

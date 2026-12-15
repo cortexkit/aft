@@ -96,6 +96,7 @@ pub(super) struct RouteIdentity(
     pub(super) Arc<RouteIdentityData>,
     Option<aft_engine::context::MeaningOpenerGuard>,
     Option<aft_base::spend_usage::ProjectStamp>,
+    Option<Arc<AtomicBool>>,
 );
 
 impl RouteIdentityData {
@@ -133,13 +134,39 @@ impl RouteIdentity {
     }
 
     pub(super) fn new(data: Arc<RouteIdentityData>) -> Self {
-        Self(data, None, None)
+        Self(data, None, None, None)
+    }
+
+    pub(super) fn with_reply_custody(mut self, enabled: bool) -> Self {
+        self.3 = enabled.then(|| Arc::new(AtomicBool::new(false)));
+        self
+    }
+
+    pub(super) fn inherit_reply_custody(mut self, route: &Self) -> Self {
+        self.3 = route.3.clone();
+        self
+    }
+
+    pub(super) fn reply_custody(&self) -> bool {
+        self.3.is_some()
+    }
+
+    pub(super) fn mark_custody_route_closed(&self) {
+        if let Some(closed) = &self.3 {
+            closed.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn custody_route_closed(&self) -> bool {
+        self.3
+            .as_ref()
+            .is_some_and(|closed| closed.load(Ordering::Acquire))
     }
 
     fn into_snapshot(self) -> Self {
         drop(self.1);
         drop(self.2);
-        Self::new(self.0)
+        Self(self.0, None, None, self.3)
     }
 }
 
@@ -147,7 +174,7 @@ impl Clone for RouteIdentity {
     fn clone(&self) -> Self {
         // Only the installed entry owns the guard. Work queued on a route
         // can keep its identity without keeping the route open.
-        Self::new(Arc::clone(&self.0))
+        Self::new(Arc::clone(&self.0)).inherit_reply_custody(self)
     }
 }
 

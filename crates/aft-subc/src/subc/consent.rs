@@ -903,6 +903,19 @@ impl RouteHold {
     pub(super) fn closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
     }
+
+    pub(super) fn for_call(call: &HeldCall) -> Self {
+        if call.ledger_key.is_some() && call.identity.reply_custody() {
+            // A custody hold lasts until its ordinary expiry or an explicit
+            // stop, withdrawal, or scope end, not until the carrier rebinds.
+            Self {
+                route: call.route,
+                closed: Arc::new(AtomicBool::new(false)),
+            }
+        } else {
+            Self::new(call.route)
+        }
+    }
 }
 
 impl Drop for RouteHold {
@@ -1646,7 +1659,7 @@ where
     F: FnMut(AskRoute, Vec<String>) -> Fut,
     Fut: Future<Output = Option<(Response, String)>>,
 {
-    let route_hold = RouteHold::new(call.route);
+    let route_hold = RouteHold::for_call(&call);
     if call.card_check() == Some(flight.card_check) {
         if let Some(other) = flight.other_settled(false) {
             return other.result(call, &grant, &route_hold).await;
@@ -2883,7 +2896,7 @@ async fn hold(
                             .then(|| receipt_flight.other_settled(true))
                             .flatten();
                             if let Some(other) = other {
-                                let route_hold = RouteHold::new(receipt_call.route);
+                                let route_hold = RouteHold::for_call(&receipt_call);
                                 let result = other
                                     .result(&receipt_call, &receipt_prep.grant, &route_hold)
                                     .await;

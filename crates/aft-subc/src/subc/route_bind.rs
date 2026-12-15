@@ -651,6 +651,25 @@ pub(super) async fn handle_control_request(
                 }
             };
 
+            let reply_custody = cortexkit_role_tool_provider::reply_custody::route_opts_in(
+                consumer_capabilities.as_deref(),
+            );
+            if reply_custody
+                && (!tool_provider
+                    || remote
+                    || route_role != tool_provider::RouteRole::ToolProviderV1
+                    || !tool_provider::supports_reply_custody(
+                        principal_id(&principal).as_deref(),
+                        scope.as_ref(),
+                    ))
+            {
+                let refusal = cortexkit_role_tool_provider::errors::invalid_request(
+                    "consumer_capabilities",
+                    "reply_custody requires a scoped tool-provider/v1 route",
+                );
+                return send_route_bind_error_body(tx, frame, &refusal, metrics).await;
+            }
+
             let bind_trust = trust_for_bind(&identity.harness, &principal);
             if installed_route_epochs
                 .get(&route_channel)
@@ -689,6 +708,13 @@ pub(super) async fn handle_control_request(
                 }
             };
             let project_free = tool_provider && bind_project_root.is_none();
+            if project_free && reply_custody {
+                let refusal = cortexkit_role_tool_provider::errors::invalid_request(
+                    "consumer_capabilities",
+                    "reply_custody requires a project-bound route",
+                );
+                return send_route_bind_error_body(tx, frame, &refusal, metrics).await;
+            }
             if matches!(target, RouteTarget::ManagementSurface { .. }) || project_free {
                 let operator_app =
                     match serde_json::from_slice::<subc_protocol::peer::RouteBindPeer>(&frame.body)
@@ -1188,7 +1214,8 @@ pub(super) async fn handle_control_request(
                 scope,
                 made_tool_call: AtomicBool::new(false),
                 run_owner: None,
-            }));
+            }))
+            .with_reply_custody(reply_custody);
             if let Some(scopes) = run_scopes {
                 scopes.bind(&route_identity);
             }

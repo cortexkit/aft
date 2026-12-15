@@ -157,6 +157,9 @@ pub(super) async fn teardown_installed_route(
     lifecycle_probe: Option<&SubcTestLifecycleProbe>,
     delivery: &RouteDeliverySessions,
 ) -> Result<(), SubcError> {
+    if let Some(identity) = routes.get(&channel) {
+        identity.mark_custody_route_closed();
+    }
     queued_call::close_admissions(channel, tx, metrics, ledger, run_scopes).await?;
     // A replacement project route keeps replayable calls, even those still
     // waiting in the executor. Release queued calls only when no project route

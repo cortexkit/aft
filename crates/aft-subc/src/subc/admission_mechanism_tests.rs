@@ -34,6 +34,7 @@ fn deferred_poll_interval_cache_tracks_registration_and_removal() {
     let (_dir, root) = test_support::test_root("poll-interval-cache");
     let mut registry = PendingSubcResponses::default();
     registry.register(PendingSubcResponse {
+        custody_identity: None,
         io_budget: None,
         ledger_key: None,
         route: route_key(42, 1),

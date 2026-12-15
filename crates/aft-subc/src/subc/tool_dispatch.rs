@@ -1500,6 +1500,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
         host_tool_names: format_context.host_tool_names.clone(),
     };
 
+    let reply_custody = ledger_key.is_some() && identity.reply_custody();
     let uses_deferred_response_seam = bare_name == "inspect"
         || bare_name == "bash_watch"
         || bare_name == "delete"
@@ -1808,7 +1809,11 @@ pub(super) async fn handle_tool_call_with_capabilities(
             identity.root.clone(),
             lane,
             request_id.clone(),
-            RouteDetachPolicy::CancelOnDetach,
+            if reply_custody {
+                RouteDetachPolicy::ReplyCustody
+            } else {
+                RouteDetachPolicy::CancelOnDetach
+            },
             &bare_name,
             request_meta,
             job,
@@ -1853,6 +1858,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                         bind_trust,
                         pending,
                         ledger_key,
+                        custody_identity: reply_custody.then(|| identity.clone()),
                         surface_downgraded,
                         phase_trace,
                         held_since: Instant::now(),
@@ -2026,7 +2032,11 @@ pub(super) async fn handle_tool_call_with_capabilities(
         identity.root.clone(),
         lane,
         request_id.clone(),
-        RouteDetachPolicy::RetainForReplay,
+        if reply_custody {
+            RouteDetachPolicy::ReplyCustody
+        } else {
+            RouteDetachPolicy::RetainForReplay
+        },
         &bare_name_for_frame,
         request_meta,
         job,

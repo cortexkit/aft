@@ -55,6 +55,7 @@ pub(super) struct PendingSubcResponse {
     pub(super) bind_trust: BindTrust,
     pub(super) pending: PendingResponse,
     pub(super) ledger_key: Option<crate::db::call_ledger::Key>,
+    pub(super) custody_identity: Option<RouteIdentity>,
     pub(super) surface_downgraded: bool,
     pub(super) phase_trace: PhaseTrace,
     /// When the deferred response was handed to the module loop.
@@ -223,7 +224,9 @@ impl PendingSubcResponses {
         route: RouteChannel,
         executor: &Executor,
     ) -> Vec<ResolvedSubcResponse> {
-        self.drain_matching(executor, |entry| entry.route == route)
+        self.drain_matching(executor, |entry| {
+            entry.route == route && entry.custody_identity.is_none()
+        })
     }
 
     pub(super) fn drain_on_shutdown(&mut self, executor: &Executor) -> Vec<ResolvedSubcResponse> {
