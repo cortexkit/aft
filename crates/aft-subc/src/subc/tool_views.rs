@@ -91,11 +91,9 @@ pub(crate) static SHIPPED: LazyLock<BTreeMap<String, Shipped>> = LazyLock::new(|
             },
         );
     }
-    for tool in versions::current_pin_tools().filter(|tool| tool.name == "bash") {
-        let pin = SchemaPin::new(&tool.name, &tool.schema_digest, tool.semantics)
-            .encode()
-            .expect("current bash schema pin");
-        shipped.entry(pin).or_insert_with(|| Shipped {
+    let current_bash_pins = current_bash_view_pins();
+    for (pin, tool) in &current_bash_pins {
+        shipped.entry(pin.clone()).or_insert_with(|| Shipped {
             tool: Definition {
                 name: tool.name.clone(),
                 semantics: tool.semantics,
@@ -155,10 +153,10 @@ pub(crate) static SHIPPED: LazyLock<BTreeMap<String, Shipped>> = LazyLock::new(|
             history: vec![patch_view.clone()],
         });
     }
-    for entry in shipped.values_mut() {
+    for (pin, entry) in &mut shipped {
         current::append_current_file_page(entry);
         current::move_to_current_catalog(entry);
-        if uses_escape_bash_schema(entry) {
+        if current_bash_pins.contains_key(pin) {
             // The new argument help changes the manifest bytes, but not the pin or template.
             let mut manifest = entry.history.last().unwrap().clone();
             manifest.template_revision += 1;
@@ -168,11 +166,15 @@ pub(crate) static SHIPPED: LazyLock<BTreeMap<String, Shipped>> = LazyLock::new(|
     shipped
 });
 
-fn uses_escape_bash_schema(entry: &Shipped) -> bool {
-    entry.tool.name == "bash"
-        && entry.tool.input_schema["properties"]
-            .get("escape_sandbox")
-            .is_some()
+fn current_bash_view_pins() -> BTreeMap<String, &'static CatalogTool> {
+    let mut pins = BTreeMap::new();
+    for tool in versions::current_pin_tools().filter(|tool| tool.name == "bash") {
+        let pin = SchemaPin::new(&tool.name, &tool.schema_digest, tool.semantics)
+            .encode()
+            .expect("current bash schema pin");
+        pins.entry(pin).or_insert(tool);
+    }
+    pins
 }
 
 pub(crate) fn has_bash_tail(pin: &str) -> bool {
@@ -522,9 +524,10 @@ mod tests {
             current::CATALOG_DIGEST,
             occipital_registry::view::tool_catalog_digest()
         );
+        let current_bash_pins = current_bash_view_pins();
         for (pin, entry) in SHIPPED.iter() {
             let (latest, mut history) = entry.history.split_last().unwrap();
-            let latest = if uses_escape_bash_schema(entry) {
+            let latest = if current_bash_pins.contains_key(pin) {
                 let (previous, older) = history.split_last().unwrap();
                 assert_eq!(latest.template_revision, previous.template_revision + 1);
                 assert_eq!(latest.record_schema, previous.record_schema);
