@@ -7,10 +7,10 @@ use super::super::{
     readability, redirect_args,
 };
 use super::{
-    basename, cd_operands, cd_words, collect_redirect_targets_with, external_target, file_operands,
-    literal_path_target, node_text, permission_tree, program_name, redirect_operation,
-    same_external_target, CdWord, ExecutableNames, Part, PathArgTarget, ReadExemption,
-    RedirectTarget, CWD_COMMANDS, FILE_COMMANDS, LINK_MAKERS,
+    basename, collect_redirect_targets_with, external_target, file_operands, literal_path_target,
+    node_text, permission_tree, program_name, redirect_operation, same_external_target,
+    ExecutableNames, Part, PathArgTarget, ReadExemption, RedirectTarget, CWD_COMMANDS, FILE_COMMANDS,
+    LINK_MAKERS,
 };
 use crate::access_policy::{AccessGrant, AccessOperation};
 use crate::bash_parse::decode_literal_word;
@@ -133,11 +133,8 @@ impl Recovery<'_> {
                     .collect::<Vec<_>>()
             };
             if head == "cd" {
-                let parts = parts();
-                if let Some(words) = cd_words(&parts) {
-                    if let [CdWord::Literal(path), ..] = cd_operands(&words) {
-                        report(literal_path_target(path, None), AccessOperation::Read, None);
-                    }
+                if let Some(path) = literal_cd_directory(&words) {
+                    report(literal_path_target(&path, None), AccessOperation::Read, None);
                 }
             } else if head == "pushd" && syntax == ShellSyntax::Bash {
                 let path = match words.as_slice() {
@@ -169,6 +166,10 @@ impl Recovery<'_> {
                             AccessOperation::Write,
                             None,
                         );
+                    }
+                } else {
+                    for path in created_links::link_paths_for_refusal(&program, &words) {
+                        report(PathArgTarget::Path(path), AccessOperation::Write, None);
                     }
                 }
             }
@@ -451,6 +452,21 @@ fn aliases_may_expand(
         set_mode |= arg.contains('o');
     }
     enables && args.any(|arg| arg == if set_mode { "posix" } else { "expand_aliases" })
+}
+
+/// Once `cd` has a directory operand, later words cannot change which word
+/// names the directory. An expansion before it may still be an option or path.
+fn literal_cd_directory(words: &[&str]) -> Option<String> {
+    let mut options = true;
+    for &raw in words {
+        let word = decode_literal_word(raw)?;
+        if options && word == "--" {
+            options = false;
+        } else if !options || !word.starts_with('-') || word.len() == 1 {
+            return Some(word);
+        }
+    }
+    None
 }
 
 pub(super) fn literal_word_target(raw: &str) -> PathArgTarget {
