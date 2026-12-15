@@ -1,6 +1,8 @@
 use super::*;
 
-mod build_sample;
+mod build_sample {
+    include!("arguments/build_sample.rs");
+}
 
 fn fixture_programs(base: &Path, project: &Path, ctx: &AppContext, names: &[&str]) -> Vec<PathBuf> {
     // The test observes the launch decision, not a program reading a file.
