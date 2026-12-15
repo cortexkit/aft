@@ -2874,7 +2874,9 @@ impl LedgerEdge {
                     .unwrap()
                     .insert("shell".into(), json!("powershell"));
             }
-            if bash::prepare_bash_elicitation_plan(&plan_args, &identity.project_root).is_err() {
+            if bash::prepare_bash_elicitation_plan(&plan_args, &identity.project_root, true)
+                .is_err()
+            {
                 return Err(decoded);
             };
         }

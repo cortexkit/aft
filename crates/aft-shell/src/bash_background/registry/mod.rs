@@ -1887,6 +1887,10 @@ mod watch_scan;
 
 #[path = "../verified_kill.rs"]
 mod verified_kill;
+#[cfg(windows)]
+pub(super) use launch::UncommittedLayout as ProviderTaskCleanup;
+#[cfg(windows)]
+pub(crate) use verified_kill::mxc_stop_confirmed;
 #[cfg(all(test, windows))]
 #[path = "../windows_job_tests.rs"]
 mod windows_job_tests;

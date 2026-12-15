@@ -633,6 +633,8 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
     } else {
         aft::effective_path::initialize_cli_path();
     }
+    #[cfg(windows)]
+    let _ = aft::sandbox_spawn::windows_mxc::support();
     startup_phase("path_done");
 
     // A server process may itself have been spawned from a governed agent

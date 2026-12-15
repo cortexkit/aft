@@ -5,6 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+use crate::agent_child_env::gradle_home::{task_gradle_home, GRADLE_USER_HOME};
 use crate::config::{ShellEnvProvider, ShellEnvProviderKind};
 use crate::sandbox_spawn::SpawnPlan;
 
@@ -71,6 +72,7 @@ struct CacheKey {
     provider: ShellEnvProvider,
     workdir: PathBuf,
     base: [u8; 32],
+    private_gradle_home: bool,
     watched: Vec<FileStamp>,
 }
 
@@ -183,6 +185,7 @@ fn cache_key(
     provider: &ShellEnvProvider,
     cwd: &Path,
     base: &BTreeMap<OsString, OsString>,
+    private_gradle_home: bool,
 ) -> Option<CacheKey> {
     if provider.kind == ShellEnvProviderKind::Custom && provider.watch.is_empty() {
         return None;
@@ -209,6 +212,7 @@ fn cache_key(
         watched: watched_files(provider, &workdir, &paths),
         workdir,
         base: *hash.finalize().as_bytes(),
+        private_gradle_home,
     })
 }
 
@@ -221,8 +225,10 @@ pub(crate) fn apply(
 ) -> Option<String> {
     clear_request_control(environment);
     let provider = provider.filter(|_| !remote)?;
-    let base = base_environment(plan, environment);
-    let key = cache_key(provider, cwd, &base);
+    let (base, private_gradle_home) = base_environment(plan, environment);
+    let key = cache_key(provider, cwd, &base, private_gradle_home);
+    #[cfg(windows)]
+    let key = key.filter(|_| !plan.is_native_launcher());
     let hit = key
         .as_ref()
         .and_then(|key| cache().lock().unwrap_or_else(|e| e.into_inner()).get(key));
@@ -239,6 +245,57 @@ pub(crate) fn apply(
             .unwrap_or_else(|e| e.into_inner())
             .insert(key, export.clone());
     }
+    apply_export(export, plan, environment);
+    None
+}
+
+#[cfg(windows)]
+pub(crate) fn apply_mxc(
+    provider: &ShellEnvProvider,
+    plan: &mut SpawnPlan,
+    paths: &crate::bash_background::persistence::TaskPaths,
+    cwd: &Path,
+    environment: &mut HashMap<String, String>,
+    memory_mib: Option<u64>,
+) -> Result<Option<String>, String> {
+    use crate::sandbox_spawn::windows_mxc::{self, provider::CaptureOutcome};
+    clear_request_control(environment);
+    let timeout_ms = provider_timeout_ms(provider);
+    if timeout_ms < 100 {
+        return Ok(Some(failure_line(&Failure::Timeout(timeout_ms))));
+    }
+    // An export obtained under a different profile may include values that
+    // MXC would not allow this provider to read. Do not reuse exports captured
+    // under another profile.
+    let result = windows_mxc::provider::capture(
+        plan,
+        paths,
+        &provider.argv(),
+        cwd,
+        environment,
+        memory_mib,
+        std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms),
+        OUTPUT_LIMIT + 1,
+    )
+    .map_err(|error| {
+        crate::slog_warn!("could not run the Windows sandbox environment provider: {error}");
+        windows_mxc::START_FAILED.to_owned()
+    })?;
+    let export = match result {
+        CaptureOutcome::Completed(output) => parse_result(provider, output),
+        CaptureOutcome::TimedOut => Err(Failure::Timeout(timeout_ms)),
+        CaptureOutcome::ProviderStartFailed(reason) => Err(Failure::Spawn(reason)),
+    };
+    match export {
+        Ok(export) => {
+            apply_export(export, plan, environment);
+            Ok(None)
+        }
+        Err(reason) => Ok(Some(failure_line(&reason))),
+    }
+}
+
+fn apply_export(export: Export, plan: &mut SpawnPlan, environment: &mut HashMap<String, String>) {
     let mut removed = Vec::new();
     for (name, value) in export {
         #[cfg(windows)]
@@ -261,14 +318,14 @@ pub(crate) fn apply(
     }
     encode_removals(environment, removed);
     crate::sandbox_spawn::allow_provider_path(plan, environment.get("PATH").map(String::as_str));
-    None
 }
 
 fn base_environment(
     plan: &SpawnPlan,
     overrides: &HashMap<String, String>,
-) -> BTreeMap<OsString, OsString> {
+) -> (BTreeMap<OsString, OsString>, bool) {
     let mut base = crate::sandbox_spawn::provider_base_environment(plan, overrides);
+    let mut private_gradle_home = false;
     if let Some(private_temp) = plan.temp_dir() {
         // Each sandbox receives a fresh private temp directory. Hash the base
         // before installing its temp variables or prepending macOS's private
@@ -279,6 +336,15 @@ fn base_environment(
                 base.insert(name.into(), value);
             }
         }
+        // Key on the presence of a private Gradle home, not its path. A
+        // provider can distinguish it from an unset or caller-supplied home.
+        let gradle_key = OsStr::new(GRADLE_USER_HOME);
+        private_gradle_home = base
+            .get(gradle_key)
+            .is_some_and(|home| home == task_gradle_home(private_temp).as_os_str());
+        if private_gradle_home {
+            base.remove(gradle_key);
+        }
         if let Some(path) = base.get(OsStr::new("PATH")) {
             if let Ok(path) = std::env::join_paths(
                 std::env::split_paths(path).filter(|entry| !entry.starts_with(private_temp)),
@@ -287,7 +353,7 @@ fn base_environment(
             }
         }
     }
-    base
+    (base, private_gradle_home)
 }
 
 fn cacheable_export(export: &Export, private_temp: Option<&Path>) -> bool {
@@ -324,6 +390,12 @@ fn run(
             .map_err(Failure::Spawn)?;
     #[cfg(not(unix))]
     let command = {
+        #[cfg(windows)]
+        if plan.is_native_launcher() {
+            return Err(Failure::Spawn(
+                crate::sandbox_spawn::windows_mxc::START_FAILED.into(),
+            ));
+        }
         let mut command = crate::effective_path::new_command(program).build();
         command.args(args).current_dir(cwd);
         crate::agent_child_env::apply_to_command(&mut command, overrides);
@@ -332,10 +404,7 @@ fn run(
     };
     // Startup admission wins over the configured provider timeout: reserve one
     // second to create the fallback shell before a caller is told nothing ran.
-    let timeout_ms = effective_timeout_ms(
-        provider.timeout_ms,
-        crate::bash_background::provider_startup_remaining(),
-    );
+    let timeout_ms = provider_timeout_ms(provider);
     if timeout_ms < 100 {
         return Err(Failure::Timeout(timeout_ms));
     }
@@ -354,6 +423,13 @@ fn run(
         crate::format::FormatError::Failed { stderr, .. } => Failure::Spawn(stderr),
         other => Failure::Spawn(other.to_string()),
     })?;
+    parse_result(provider, result)
+}
+
+fn parse_result(
+    provider: &ShellEnvProvider,
+    result: crate::format::SubprocessOutcome,
+) -> Result<Export, Failure> {
     if !result.status.success() {
         let stderr = result.stderr.to_lowercase();
         if provider.kind == ShellEnvProviderKind::Mise && stderr.contains("not trusted") {
@@ -381,6 +457,13 @@ fn run(
         return Err(Failure::InvalidOutput("not a JSON object".into()));
     }
     parse_export(result.stdout.as_bytes())
+}
+
+fn provider_timeout_ms(provider: &ShellEnvProvider) -> u64 {
+    effective_timeout_ms(
+        provider.timeout_ms,
+        crate::bash_background::provider_startup_remaining(),
+    )
 }
 
 fn effective_timeout_ms(configured: u64, remaining: Option<std::time::Duration>) -> u64 {
@@ -621,6 +704,82 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn mxc_env_provider_falls_back_on_lookup_but_not_launcher_failure() {
+        use crate::bash_background::persistence::allocate_task_layout;
+        use crate::sandbox_spawn::windows_mxc::START_FAILED;
+
+        let project = tempfile::tempdir().unwrap();
+        let task = allocate_task_layout(project.path(), "test-provider-launch").unwrap();
+        let mut plan = mxc_provider_test_plan(project.path());
+        let mut environment = HashMap::new();
+        let mut provider = ShellEnvProvider {
+            kind: ShellEnvProviderKind::Custom,
+            command: Some(vec![project
+                .path()
+                .join("missing-provider.exe")
+                .into_os_string()
+                .into_string()
+                .unwrap()]),
+            timeout_ms: 2000,
+            watch: vec![],
+        };
+        let mut apply = |provider: &ShellEnvProvider| {
+            apply_mxc(
+                provider,
+                &mut plan,
+                &task.paths,
+                project.path(),
+                &mut environment,
+                None,
+            )
+        };
+        let notice = apply(&provider).unwrap().unwrap();
+        assert!(notice.starts_with("Project environment not loaded (could not start provider:"));
+
+        provider.command = Some(vec![std::env::current_exe()
+            .unwrap()
+            .into_os_string()
+            .into_string()
+            .unwrap()]);
+        assert_eq!(apply(&provider).unwrap_err(), START_FAILED);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mxc_env_provider_does_not_fall_back_to_a_direct_launch() {
+        let project = tempfile::tempdir().unwrap();
+        let output = project.path().join("provider.json");
+        std::fs::write(&output, r#"{"AFT_PROVIDER_TEST":"direct"}"#).unwrap();
+        let provider = fake(ShellEnvProviderKind::Custom, &output);
+        let plan = mxc_provider_test_plan(project.path());
+        assert!(matches!(
+            run(&provider, &plan, project.path(), &HashMap::new()),
+            Err(Failure::Spawn(message)) if message == crate::sandbox_spawn::windows_mxc::START_FAILED
+        ));
+    }
+
+    #[cfg(windows)]
+    fn mxc_provider_test_plan(project: &Path) -> SpawnPlan {
+        let profile = crate::sandbox_profile::SandboxProfile::build(
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            project.into(),
+        )
+        .unwrap();
+        SpawnPlan::Launcher {
+            profile,
+            launcher_path: project.join("missing-launcher.exe"),
+            task_launcher: None,
+        }
+    }
+
     #[test]
     fn shell_env_provider_fake_kinds_end_to_end() {
         let project = tempfile::tempdir().unwrap();
@@ -768,18 +927,18 @@ mod tests {
         let output = project.path().join("output");
         let provider = fake(ShellEnvProviderKind::Mise, &output);
         let base = BTreeMap::from([("PATH".into(), OsString::from("base"))]);
-        let first = cache_key(&provider, project.path(), &base).unwrap();
+        let first = cache_key(&provider, project.path(), &base, false).unwrap();
         let mut changed_base = base.clone();
         changed_base.insert("PATH".into(), "changed".into());
         assert_ne!(
             first,
-            cache_key(&provider, project.path(), &changed_base).unwrap()
+            cache_key(&provider, project.path(), &changed_base, false).unwrap()
         );
         let mut changed_provider = provider.clone();
         changed_provider.timeout_ms = 3000;
         assert_ne!(
             first,
-            cache_key(&changed_provider, project.path(), &base).unwrap()
+            cache_key(&changed_provider, project.path(), &base, false).unwrap()
         );
         let mut lru = Cache::default();
         for timeout in 100..164 {
@@ -1103,7 +1262,14 @@ mod tests {
 
     #[test]
     fn shell_env_provider_output_contract_and_shared_filter() {
-        let export = parse_export(br#"{"PATH":"/tools","GIT_AUTHOR_NAME":"Author","GIT_COMMITTER_EMAIL":"a@b","REMOVE":null,"LD_PRELOAD":"bad","GIT_SSH_COMMAND":"bad","SUBC_DAEMON_PID":"bad","AFT_INTERNAL":"bad"}"#).unwrap();
+        let export = parse_export(
+            br#"{
+            "PATH":"/tools","GIT_AUTHOR_NAME":"Author","GIT_COMMITTER_EMAIL":"a@b",
+            "REMOVE":null,"LD_PRELOAD":"bad","GIT_SSH_COMMAND":"bad","SUBC_DAEMON_PID":"bad",
+            "AFT_INTERNAL":"bad","AFT_MXC_PROVIDER":"reserved","MXC_PROVIDER_TEST_VALUE":"ready"
+        }"#,
+        )
+        .unwrap();
         assert_eq!(
             export,
             BTreeMap::from([
@@ -1111,6 +1277,7 @@ mod tests {
                 ("GIT_AUTHOR_NAME".into(), Some("Author".into())),
                 ("GIT_COMMITTER_EMAIL".into(), Some("a@b".into())),
                 ("REMOVE".into(), None),
+                ("MXC_PROVIDER_TEST_VALUE".into(), Some("ready".into())),
             ])
         );
         for (output, reason) in [

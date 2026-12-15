@@ -9,6 +9,7 @@ fn jail_context(root: &Path, sandbox: bool) -> AppContext {
     config.project_root = Some(root.to_path_buf());
     config.storage_dir = Some(root.join(".store"));
     config.sandbox.profile.worker = crate::config::SandboxMode::Strict;
+    config.sandbox.profile_explicit.worker = true;
     config.sandbox.profile.head = if sandbox {
         crate::config::SandboxMode::Strict
     } else {
@@ -56,31 +57,8 @@ fn consent_worker_jail_never_runs_a_shell_unconfined() {
     ] {
         ctx.update_config(|config| config.sandbox.profile.worker = mode);
         with_worker_jail(true, || {
-            // The worker profile is independent of the head profile. Windows
-            // Credentials and Standard are explicitly unenforced; Strict must still fail closed.
             let native = resolve(RequestedSandboxTier::Native);
-            #[cfg(windows)]
-            {
-                assert!(!native.is_native_launcher(), "{native:?}");
-                match mode {
-                    crate::config::SandboxMode::Standard
-                    | crate::config::SandboxMode::Credentials => {
-                        assert_eq!(
-                            native,
-                            SpawnPlan::Unenforced {
-                                mode,
-                                worker_gh_fence: true
-                            }
-                        );
-                    }
-                    crate::config::SandboxMode::Strict => {
-                        assert_eq!(native.refusal_code(), Some("sandbox_unavailable"));
-                    }
-                    crate::config::SandboxMode::Off => unreachable!(),
-                }
-            }
-            // macOS/Linux workers must use confinement or refuse the shell.
-            #[cfg(not(windows))]
+            // An explicitly configured worker level must be enforced or refused.
             assert!(
                 native.is_native_launcher() || native.refusal_code() == Some("sandbox_unavailable"),
                 "{native:?}"

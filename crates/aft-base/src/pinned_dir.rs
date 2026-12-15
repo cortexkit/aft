@@ -3,6 +3,9 @@
 mod linux_mount_identity;
 #[cfg(target_os = "linux")]
 use linux_mount_identity::MountIdentity;
+#[cfg(windows)]
+#[path = "pinned_dir/windows_owned.rs"]
+mod windows_owned;
 #[cfg(not(target_os = "linux"))]
 type MountIdentity = (u64, Vec<u8>);
 
