@@ -603,6 +603,96 @@ pub(super) fn link_paths(
     Some((locations, reads))
 }
 
+/// Known writes when link placement needs a source name that isn't literal.
+/// A symbolic link's source is text; a hard link changes its source inode.
+pub(super) fn link_paths_for_refusal(head: &str, args: &[&str]) -> Vec<PathBuf> {
+    use super::scan::{literal_path_target, PathArgTarget};
+
+    let words: Vec<_> = args
+        .iter()
+        .map(|raw| crate::bash_parse::decode_literal_word(raw))
+        .collect();
+    if words.iter().all(Option::is_some) {
+        return Vec::new();
+    }
+    let resolved = |text: &str| match literal_path_target(text, None) {
+        PathArgTarget::Path(path) => Some(path),
+        _ => None,
+    };
+    let mut paths = Vec::new();
+    if head == "link" {
+        let operands: Vec<_> = words
+            .iter()
+            .filter(|word| word.as_deref() != Some("--"))
+            .collect();
+        if let [source, name] = operands.as_slice() {
+            paths.extend(source.as_deref().and_then(resolved));
+            paths.extend(name.as_deref().and_then(absolute_link_name));
+        }
+    } else if let Some(readings) = super::copy_options::readings(head, &words) {
+        for reading in &readings {
+            let sources = match (&reading.folder, reading.operands.as_slice()) {
+                (Some(folder), sources) => {
+                    paths.extend(folder.as_deref().and_then(resolved));
+                    sources
+                }
+                (None, [sources @ .., name]) if !sources.is_empty() => {
+                    if let Some(name) = name.as_deref().and_then(absolute_link_name) {
+                        if !reading.has(&[
+                            "-T",
+                            "--no-target-directory",
+                            "-n",
+                            "-h",
+                            "--no-dereference",
+                        ]) {
+                            // The destination may be a directory, but its new
+                            // child's name is not needed to check the directory.
+                            if name.is_dir() {
+                                paths.push(super::scan::resolve_on_disk(&name));
+                            }
+                        }
+                        paths.push(name);
+                    }
+                    sources
+                }
+                (None, sources) => sources,
+            };
+            if !reading.has(&["-s", "--symbolic"]) {
+                paths.extend(
+                    sources
+                        .iter()
+                        .flatten()
+                        .filter_map(|source| resolved(source)),
+                );
+            }
+        }
+    }
+    paths
+}
+
+/// Resolve the directory containing the link without following the last name.
+fn absolute_link_name(text: &str) -> Option<PathBuf> {
+    let native;
+    let text = match super::msys_path::to_native(text) {
+        super::msys_path::Native::Same => text,
+        super::msys_path::Native::Mapped(path) => {
+            native = path;
+            &native
+        }
+        super::msys_path::Native::Unknown => return None,
+    };
+    let path = super::scan::joined_path(text, None)?;
+    if super::msys_path::leaves_root(&path) {
+        return None;
+    }
+    let Some(name) = path.file_name() else {
+        // A root is already a directory; there is no final link name to
+        // resolve separately from the destination folder.
+        return Some(super::scan::resolve_on_disk(&path));
+    };
+    Some(super::scan::resolve_physical(path.parent()?)?.join(name))
+}
+
 /// The links `cp -s` (symbolic) or `cp -l` (hard) makes; none for another
 /// copy. Their targets aren't followed: with `-r` the copy is a tree of
 /// links, so every path into it is unknown. Only a literal option word asks

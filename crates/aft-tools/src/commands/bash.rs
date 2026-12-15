@@ -1588,6 +1588,7 @@ mod tests {
     fn bash_permissions_roundtrip_readonly_corpus_in_worktree() {
         use crate::access_policy::{AccessOperation, GrantKind};
         use crate::bash_permissions::{scan::scan_with_project_root, PermissionKind};
+        use crate::config::{OutsideProject, SandboxMode};
 
         let scratch = std::env::current_dir()
             .unwrap()
@@ -1642,12 +1643,41 @@ mod tests {
             );
             (copy, command)
         };
-        assert_unreadable_bash_scan(&corpus_command("W").1, &project);
+        let unreadable = assert_unreadable_bash_scan(&corpus_command("W").1, &project);
         let (copy, command) = corpus_command("w");
         let first = scan_with_project_root(&command, &project, &project);
         let canonical_source = std::fs::canonicalize(&source).unwrap();
         assert!(!canonical_source.starts_with(std::fs::canonicalize(&project).unwrap()));
         let source_pattern = format!("{}/*", canonical_source.display());
+        let [target] = unreadable[0].targets.as_slice() else {
+            panic!("expected only the literal copy source: {unreadable:?}");
+        };
+        assert_eq!(target.path, canonical_source);
+        assert_eq!(target.operation, AccessOperation::Read);
+        assert!(!permissions_granted_cover(
+            &unreadable,
+            std::slice::from_ref(&source_pattern)
+        ));
+
+        let ctx = spawn_test_context(&project, &fixture.path().join("storage"));
+        ctx.update_config(|config| config.sandbox.profile.head = SandboxMode::Off);
+        for setting in [
+            OutsideProject::Refuse,
+            OutsideProject::Ask,
+            OutsideProject::Allow,
+        ] {
+            ctx.update_config(|config| config.file_access.outside_project = setting);
+            let mut asks = unreadable.clone();
+            match ctx.filter_bash_outside_asks("readonly-corpus", &mut asks, true) {
+                Err(error) if setting == OutsideProject::Refuse => {
+                    assert_eq!(error.data["code"], "path_outside_root");
+                }
+                Ok(()) if setting != OutsideProject::Refuse => {
+                    assert_generic_unreadable_wire_ask(&asks, "readonly-corpus");
+                }
+                result => panic!("unexpected result under {setting:?}: {result:?}"),
+            }
+        }
         assert!(
             first
                 .iter()
@@ -1718,17 +1748,26 @@ mod tests {
         }
     }
 
-    fn assert_unreadable_bash_scan(command: &str, project: &Path) {
-        use crate::bash_permissions::{scan::scan_with_project_root, PermissionKind};
+    fn assert_unreadable_bash_scan(
+        command: &str,
+        project: &Path,
+    ) -> Vec<crate::bash_permissions::PermissionAsk> {
+        let asks = crate::bash_permissions::scan::scan_with_project_root(command, project, project);
+        assert_generic_unreadable_wire_ask(&asks, command);
+        asks
+    }
 
-        let asks = scan_with_project_root(command, project, project);
-        let [ask] = asks.as_slice() else {
-            panic!("expected a single unreadable Bash ask: {command}; asks={asks:?}");
-        };
-        assert_eq!(ask.kind, PermissionKind::Bash);
-        assert!(ask.unreadable, "{command}; asks={asks:?}");
-        assert_eq!(ask.patterns, ["*"]);
-        assert!(ask.always.is_empty() && ask.targets.is_empty());
+    fn assert_generic_unreadable_wire_ask(
+        asks: &[crate::bash_permissions::PermissionAsk],
+        context: &str,
+    ) {
+        let response =
+            crate::bash_permissions::permission_required(context, context, asks.to_vec());
+        assert_eq!(
+            response.data["asks"],
+            json!([{"kind": "bash", "patterns": ["*"], "always": [], "unreadable": true}]),
+            "{context}; asks={asks:?}"
+        );
     }
 
     fn assert_bash_permission_roundtrip(

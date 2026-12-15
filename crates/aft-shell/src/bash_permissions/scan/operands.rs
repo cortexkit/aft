@@ -23,6 +23,14 @@ pub(super) enum PathWord<'a> {
 }
 
 impl PathWord<'_> {
+    pub(super) fn literal_absolute_target(&self) -> PathArgTarget {
+        match self {
+            Self::Raw(raw) => super::unreadable_paths::literal_word_target(raw),
+            Self::Literal(text) => literal_path_target(text, None),
+            Self::Unknown => PathArgTarget::None,
+        }
+    }
+
     pub(super) fn target(&self, cwd: Option<&Path>) -> PathArgTarget {
         match self {
             Self::Raw(raw) => path_arg_target(raw, cwd),
