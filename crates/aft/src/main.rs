@@ -1,4 +1,6 @@
 #[cfg(feature = "test-hooks")]
+mod conformance_custody_gate;
+#[cfg(feature = "test-hooks")]
 mod conformance_read_gate;
 mod doctor;
 mod standalone_input;
@@ -1713,7 +1715,10 @@ fn dispatch(req: RawRequest, ctx: &AppContext) -> Response {
 
 fn dispatch_on_route(req: RawRequest, ctx: &AppContext) -> Response {
     #[cfg(feature = "test-hooks")]
-    conformance_read_gate::wait(&req);
+    {
+        conformance_read_gate::wait(&req);
+        conformance_custody_gate::enter(&req);
+    }
     if req.worker_session() {
         ctx.disable_rust_cargo_for_worker();
     }

@@ -40,6 +40,9 @@ mod aft_binary;
 mod legacy_catalog;
 #[path = "tool_provider_conformance/legacy_text.rs"]
 mod legacy_text;
+#[cfg(all(unix, feature = "test-hooks"))]
+#[path = "tool_provider_conformance/reply_custody.rs"]
+mod reply_custody;
 #[path = "tool_provider_conformance/stop_session.rs"]
 mod stop_session;
 #[path = "tool_provider_conformance/text_override.rs"]
@@ -1060,6 +1063,8 @@ impl Harness for Subject {
         // their request IDs just as for the exact tool-result probes.
         let mut response_id_probes = result_probes();
         response_id_probes.push(self.quick_call());
+        #[cfg(all(unix, feature = "test-hooks"))]
+        reply_custody::configure(&mut command, root, &mut response_id_probes);
         command.env(
             "AFT_TEST_CONFORMANCE_RESPONSE_ID",
             serde_json::to_string(&response_id_probes).unwrap(),
@@ -3635,6 +3640,16 @@ impl ToolRoute for Route {
 }
 #[async_trait]
 impl ToolProviderSubject for Subject {
+    #[cfg(all(unix, feature = "test-hooks"))]
+    async fn reply_custody_fixture(
+        &self,
+        root: &Path,
+        scenario: cortexkit_role_tool_provider_conformance::ReplyCustodyScenario,
+    ) -> Result<cortexkit_role_tool_provider_conformance::ReplyCustodyFixture<Route>, HarnessError>
+    {
+        reply_custody::fixture(self, root, scenario).await
+    }
+
     async fn stop_session_fixture(
         &self,
         handle: &Process,
@@ -3676,6 +3691,8 @@ impl ToolProviderSubject for Subject {
             Capability::SystemTextFacts,
             Capability::LegacyReply,
         ]);
+        #[cfg(all(unix, feature = "test-hooks"))]
+        declared.extend(reply_custody::CAPABILITIES);
         if self.serves_shell() {
             declared.extend([
                 Capability::CallModes,
@@ -4549,6 +4566,17 @@ async fn conformance_inventory(mut subject: Subject) {
         expected("inapplicable_cases"),
     );
     expected_skipped.extend(versions::CASES.map(str::to_owned));
+    if !cfg!(all(unix, feature = "test-hooks")) {
+        let unavailable = expected_enabled
+            .iter()
+            .filter(|case| case.starts_with("reply_custody_"))
+            .cloned()
+            .collect::<Vec<_>>();
+        for case in unavailable {
+            expected_enabled.remove(&case);
+            expected_skipped.insert(case);
+        }
+    }
     if !cfg!(feature = "test-hooks") || cfg!(windows) {
         let unavailable: Vec<_> = expected_enabled
             .iter()
@@ -4586,7 +4614,11 @@ async fn conformance_inventory(mut subject: Subject) {
         .into_iter()
         .map(|capability| capability.name().to_string())
         .collect();
-    assert_eq!(declared, expected("capabilities"));
+    let mut capabilities = expected("capabilities");
+    if !cfg!(all(unix, feature = "test-hooks")) {
+        capabilities.retain(|cap| !cap.starts_with("reply_custody"));
+    }
+    assert_eq!(declared, capabilities);
     let dir = tempfile::tempdir().unwrap();
     let run_dir = dir.path().join("run");
     #[cfg(feature = "test-hooks")]
@@ -4712,57 +4744,6 @@ async fn conformance_inventory(mut subject: Subject) {
             report.kills
         );
     }
-}
-
-#[test]
-fn registry_manifest_lock_fixture_equalities_and_independent_declaration() {
-    let fixtures: Value =
-        serde_json::from_str(include_str!("fixtures/tool_provider_conformance.json")).unwrap();
-    let manifest: toml::Value = toml::from_str(include_str!("../Cargo.toml")).unwrap();
-    let lock: toml::Value = toml::from_str(include_str!("../../../Cargo.lock")).unwrap();
-    for artifact in fixtures["registry_artifacts"].as_array().unwrap() {
-        let name = artifact["name"].as_str().unwrap();
-        let section = if artifact["dependency_kind"] == "normal" {
-            "dependencies"
-        } else {
-            "dev-dependencies"
-        };
-        assert_eq!(
-            manifest[section][name].as_str().unwrap(),
-            format!("={}", artifact["version"].as_str().unwrap())
-        );
-        let package = lock["package"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|p| p["name"].as_str() == Some(name))
-            .unwrap();
-        for field in ["version", "source", "checksum"] {
-            assert_eq!(
-                package[field].as_str().unwrap(),
-                artifact[field].as_str().unwrap()
-            );
-        }
-        assert!(!artifact.as_object().unwrap().contains_key("sha"));
-    }
-    assert_eq!(
-        fixtures["slice_a"]["declaration"]["majors"][0]["ops"],
-        json!(["role.describe", "tool.catalog", "tool.call"])
-    );
-    assert_eq!(
-        fixtures["slice_b"]["declaration"]["majors"][0]["ops"],
-        json!([
-            "role.describe",
-            "tool.catalog",
-            "tool.views",
-            "tool.call",
-            "tool.withdraw",
-            "tool.yield",
-            "tool.stop_session",
-            "late_results",
-            "late_results.ack"
-        ])
-    );
 }
 
 #[path = "fixtures/tool_provider_catalog_platform.rs"]

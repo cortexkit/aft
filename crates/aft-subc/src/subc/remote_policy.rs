@@ -340,10 +340,11 @@ fn catalog_inner(
             worker_wait_max_ms,
             (
                 confined,
-                tool_provider::supports_reply_custody(
-                    bind_principal_id(&identity.spawn_principal),
-                    identity.scope.as_ref(),
-                ),
+                identity.role == tool_provider::RouteRole::ToolProviderV1
+                    && tool_provider::supports_reply_custody(
+                        flow_read::bind_principal_id(&identity.spawn_principal),
+                        identity.scope.as_ref(),
+                    ),
             ),
             head,
             selected.as_ref(),

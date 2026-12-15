@@ -20,7 +20,7 @@ pub(in crate::subc) fn supports_reply_custody(
     use crate::subc::flow_read;
 
     scope.is_some()
-        && principal.is_some()
+        && principal.is_some_and(|id| id != "unverified")
         && principal != Some("reserved:occipital")
         && !flow_read::is_head_read_carrier(principal, scope)
 }
