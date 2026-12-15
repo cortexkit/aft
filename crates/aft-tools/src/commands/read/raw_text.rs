@@ -20,7 +20,7 @@ pub(crate) const HASHLINE_MODE: &str = "hashline";
 const CHUNK_BYTES: usize = 16 * 1024;
 // Count the JSON-escaped bytes so the structured text leaves room for the rest
 // of the tool response under the transport limit.
-const MAX_HASHLINE_JSON_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_HASHLINE_JSON_BYTES: usize = 1024 * 1024;
 
 /// Add `raw_text` to a successful text read when the request asked for it.
 /// Directory listings, binary files, media and failed reads are left as they
@@ -48,48 +48,27 @@ pub(super) fn wants_hashline_text(req: &RawRequest) -> bool {
     req.params.get("raw_text").and_then(Value::as_str) == Some(HASHLINE_MODE)
 }
 
-/// Return whole published rows with original line endings, stopping at the
-/// first gap or before a row that would exceed the JSON byte budget.
+/// Return the selected rows with original line endings and the read's existing
+/// continuation notice. The tagged renderer has already applied this text's
+/// JSON budget before publishing the rows, so this does not select them again.
 pub(super) fn from_hashline_capture(
     req: &RawRequest,
     snapshot: &Snapshot,
     rendering: &TaggedRendering,
 ) -> String {
     let mut bytes = Vec::new();
-    let mut remaining = MAX_HASHLINE_JSON_BYTES;
-    let mut cut_for_size = false;
     for &line in &rendering.rendered_lines {
-        // The display may fit a shorter row after a gap. Without line numbers,
-        // including that row would make it look like the one the display skipped.
-        if rendering
-            .elided_range
-            .is_some_and(|range| line >= range.start)
-        {
-            break;
-        }
         let record = &snapshot.records[&line];
         let ending: &[u8] = match record.terminator() {
             TerminatorKind::Lf => b"\n",
             TerminatorKind::CrLf => b"\r\n",
             TerminatorKind::None => b"",
         };
-        let Some(after_row) = record
-            .content()
-            .iter()
-            .chain(ending)
-            .try_fold(remaining, |budget, &byte| {
-                budget.checked_sub(json_string_byte_len(byte))
-            })
-        else {
-            cut_for_size = true;
-            break;
-        };
-        remaining = after_row;
         bytes.extend_from_slice(record.content());
         bytes.extend_from_slice(ending);
     }
     let mut text = String::from_utf8(bytes).expect("tagged read contains valid UTF-8");
-    if cut_for_size {
+    if rendering.raw_text_truncated {
         append_size_cut_note(&mut text, MAX_HASHLINE_JSON_BYTES);
     } else if rendering.elided_range.is_some() {
         // The tagged renderer places its elision notice on the final line.
@@ -110,14 +89,6 @@ pub(super) fn from_hashline_capture(
         }
     }
     text
-}
-
-fn json_string_byte_len(byte: u8) -> usize {
-    match byte {
-        b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 2,
-        0..=0x1f => 6,
-        _ => 1,
-    }
 }
 
 fn select_bytes(bytes: &[u8], start: usize, last_requested: usize) -> std::io::Result<Selection> {
