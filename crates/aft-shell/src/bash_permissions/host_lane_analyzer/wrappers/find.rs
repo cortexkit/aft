@@ -56,7 +56,7 @@ pub(super) fn actions(invocation: Invocation<'_>) -> Result<Vec<Invocation<'_>>,
                 expect_primary = false;
             }
             "-true" | "-false" | "-empty" | "-nouser" | "-nogroup" | "-depth" | "-xdev"
-            | "-mount" | "-print" | "-print0" | "-ls" | "-prune" | "-delete" | "-quit" => {
+            | "-mount" | "-print" | "-print0" | "-ls" | "-prune" | "-quit" => {
                 expect_primary = false;
             }
             _ => return Err(Refusal::WrapperGrammar),

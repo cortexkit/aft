@@ -566,6 +566,25 @@ fn sandbox_escape_list_checks_a_script_interpreter_against_the_write_bounds() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn sandbox_escape_runtime_shebang_gets_a_normal_card_even_when_saved() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, base, project, ctx, _reader) = drained_project();
+    // The analyzer uses the interpreter name; use an inert stand-in so no
+    // language runtime or package is needed on the test machine.
+    let interpreter = tool_copy(&base, "/bin/true", "python3");
+    let tool = base.join("tools/script-tool");
+    fs::write(&tool, format!("#!{}\n", interpreter.display())).unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o555)).unwrap();
+    grant_paths(&ctx, &project, &[tool.clone()]);
+
+    let req = request(&format!("'{}'", tool.display()));
+    let grant_id = card(&launch(&req, &ctx));
+    assert!(crate::sandbox_spawn::sandbox_escape::make_program_offer(&ctx, &grant_id).is_none());
+    assert_eq!(ctx.bash_background().try_health_counts().unwrap().running, 0);
+}
+
+#[test]
 fn sandbox_escape_list_refuses_time_options_that_write_files() {
     let (_dir, base, project, ctx, _reader) = drained_project();
     grant(&ctx, &project, &[], &["time", "true"]);

@@ -25,8 +25,7 @@ fn refusing(f: &Fixture, rel: &str) -> impl FnMut(&Path, &Path) -> Result<(), Pr
 }
 
 #[test]
-#[cfg(target_os = "linux")]
-fn linux_refuses_language_runtime_shebangs() {
+fn language_runtime_shebangs_are_refused_only_on_linux() {
     let f = Fixture::new();
     f.add_tools(&[
         "env",
@@ -49,15 +48,19 @@ fn linux_refuses_language_runtime_shebangs() {
         "php8.4",
         "lua5.4",
     ] {
-        let direct = format!("#!{}", f.path(&format!("bin/{runtime}")).display());
+        let direct = format!("#!{}", f.path(format!("bin/{runtime}")).display());
         let via_env = format!("#!{} {runtime}", f.path("bin/env").display());
         for line in [direct, via_env] {
             script(&f, "tools/tool", &line);
-            assert_eq!(
-                f.analyze("@/tools/tool"),
-                Err(NotProvable::Dispatcher),
-                "{runtime}: {line}"
-            );
+            if cfg!(target_os = "linux") {
+                assert_eq!(
+                    f.analyze("@/tools/tool"),
+                    Err(NotProvable::Dispatcher),
+                    "{runtime}: {line}"
+                );
+            } else {
+                f.programs("@/tools/tool", &["tools/tool"]);
+            }
         }
     }
 }
@@ -65,24 +68,27 @@ fn linux_refuses_language_runtime_shebangs() {
 #[test]
 fn a_script_interpreter_must_pass_the_program_check() {
     let f = Fixture::new();
-    f.add_tools(&["python3"]);
-    f.exe("project/.venv/bin/python3");
-    let venv = f.path("project/.venv/bin/python3");
-    script(&f, "tools/venv-tool", &format!("#!{}", venv.display()));
+    f.exe("project/bin/bash");
+    let project_shell = f.path("project/bin/bash");
     script(
         &f,
-        "tools/py-tool",
-        &format!("#! {} -u ", f.path("bin/python3").display()),
+        "tools/project-shell-tool",
+        &format!("#!{}", project_shell.display()),
+    );
+    script(
+        &f,
+        "tools/shell-tool",
+        &format!("#! {} -u ", f.path("bin/bash").display()),
     );
     // The interpreter runs the checked script; it is checked but not granted.
     f.programs(
-        "@/tools/py-tool; @/tools/venv-tool",
-        &["tools/py-tool", "tools/venv-tool"],
+        "@/tools/shell-tool; @/tools/project-shell-tool",
+        &["tools/shell-tool", "tools/project-shell-tool"],
     );
     assert_eq!(
         f.check(
-            "@/tools/venv-tool",
-            refusing(&f, "project/.venv/bin/python3")
+            "@/tools/project-shell-tool",
+            refusing(&f, "project/bin/bash")
         ),
         Err(NotProvable::ProgramPolicy(ProgramRefusal::AgentWritable))
     );
@@ -90,10 +96,10 @@ fn a_script_interpreter_must_pass_the_program_check() {
     script(
         &f,
         "tools/outer",
-        &format!("#!{}", f.path("tools/venv-tool").display()),
+        &format!("#!{}", f.path("tools/project-shell-tool").display()),
     );
     assert_eq!(
-        f.check("@/tools/outer", refusing(&f, "project/.venv/bin/python3")),
+        f.check("@/tools/outer", refusing(&f, "project/bin/bash")),
         Err(NotProvable::ProgramPolicy(ProgramRefusal::AgentWritable))
     );
 }
@@ -101,12 +107,12 @@ fn a_script_interpreter_must_pass_the_program_check() {
 #[test]
 fn an_env_interpreter_resolves_its_program_on_the_launch_path() {
     let f = Fixture::new();
-    f.add_tools(&["env", "node", "timeout"]);
+    f.add_tools(&["env", "timeout"]);
     let env = f.path("bin/env");
-    script(&f, "tools/js-tool", &format!("#!{} node", env.display()));
-    f.programs("@/tools/js-tool", &["tools/js-tool"]);
+    script(&f, "tools/shell-tool", &format!("#!{} bash", env.display()));
+    f.programs("@/tools/shell-tool", &["tools/shell-tool"]);
     assert_eq!(
-        f.check("@/tools/js-tool", refusing(&f, "bin/node")),
+        f.check("@/tools/shell-tool", refusing(&f, "bin/bash")),
         Err(NotProvable::ProgramPolicy(ProgramRefusal::AgentWritable))
     );
     for (name, line, reason) in [

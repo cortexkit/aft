@@ -1,5 +1,5 @@
 use super::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::Notify;
 
 fn request() -> Request {
@@ -32,7 +32,7 @@ fn grant_revoke_gate_ignores_a_drain_after_the_call_deadline() {
     let gate = Arc::new(Gate::default());
     let _running = gate.begin().unwrap();
     let deadline = Instant::now() - Duration::from_millis(1);
-    gate.drained();
+    gate.drained(gate.probe_time());
     assert!(!gate.wait_for_drain(Some(deadline)));
     assert!(
         gate.programs_ready(),
@@ -45,7 +45,7 @@ fn grant_revoke_gate_withholds_programs_after_a_stale_probe() {
     let gate = Arc::new(Gate::default());
     let _running = gate.begin().unwrap();
     let _session = gate.session();
-    gate.drained();
+    gate.drained(gate.probe_time());
     assert!(gate.programs_ready());
     // A half-open connection still reports itself connected, but its probes
     // stop succeeding.
@@ -54,14 +54,66 @@ fn grant_revoke_gate_withholds_programs_after_a_stale_probe() {
         !gate.programs_ready(),
         "a stale probe does not prove the reader live"
     );
-    gate.probed();
+    gate.probed(gate.probe_time(), 0);
     assert!(gate.programs_ready());
+}
+
+#[test]
+fn grant_revoke_gate_withholds_programs_after_suspend_until_a_new_probe() {
+    let before = ProbeTime {
+        awake: Instant::now(),
+        continuous: Some(Duration::from_secs(60)),
+    };
+    let now = Arc::new(Mutex::new(before));
+    let gate = Arc::new(Gate {
+        clock: Some(Box::new({
+            let now = now.clone();
+            move || *now.lock()
+        })),
+        ..Gate::default()
+    });
+    let _running = gate.begin().unwrap();
+    let _session = gate.session();
+    gate.drained(gate.probe_time());
+    let awake = Duration::from_secs(12);
+    let set_now = |asleep| {
+        *now.lock() = ProbeTime {
+            awake: before.awake + awake,
+            continuous: before.continuous.map(|time| time + awake + asleep),
+        };
+    };
+
+    set_now(Duration::ZERO);
+    assert!(
+        gate.programs_ready(),
+        "awake time still has the I/O allowance"
+    );
+    set_now(Duration::from_secs(10));
+    assert!(
+        gate.programs_ready(),
+        "a single interval is within the suspend budget"
+    );
+    set_now(Duration::from_secs(11));
+    assert!(!gate.programs_ready(), "suspend made the last probe stale");
+    gate.probed(before, 0);
+    assert!(
+        !gate.programs_ready(),
+        "a pre-suspend probe cannot restore freshness"
+    );
+    gate.probed(gate.probe_time(), 0);
+    assert!(gate.programs_ready());
+
+    now.lock().continuous = None;
+    assert!(
+        !gate.programs_ready(),
+        "an unavailable clock cannot prove freshness"
+    );
 }
 
 #[derive(Default)]
 struct FakeBus {
     polled: Notify,
-    undelivered: std::sync::atomic::AtomicU64,
+    undelivered: AtomicU64,
     acked: AtomicBool,
     reject_publish: AtomicBool,
     trace: Mutex<Vec<&'static str>>,
@@ -70,7 +122,7 @@ struct FakeBus {
 
 impl Bus for FakeBus {
     async fn pending(&self) -> Result<(u64, usize), &'static str> {
-        // The dead instance fetched the only message, but never acked it.
+        // Model both undelivered and delivered-but-unacknowledged revokes.
         self.polled.notify_one();
         Ok((
             self.undelivered.load(Ordering::Acquire),
@@ -96,7 +148,7 @@ async fn two_consecutive_probes_with_undelivered_revokes_withhold_programs() {
     let gate = Arc::new(Gate::default());
     let _running = gate.begin().unwrap();
     let _session = gate.session();
-    gate.drained();
+    gate.drained(gate.probe_time());
     let bus = Arc::new(FakeBus::default());
     bus.acked.store(true, Ordering::Release);
     let mut reader = FakeReader {

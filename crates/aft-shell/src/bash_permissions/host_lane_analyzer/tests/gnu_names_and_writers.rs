@@ -88,10 +88,18 @@ fn uutils_wrappers_model_their_child_and_refuse_multicall() {
         "uu-chroot",
         "prog",
     ]);
-    f.programs(
-        "uu-env @/bin/prog; uu-timeout 5 @/bin/prog; uu-nohup @/bin/prog; uu-nice @/bin/prog; uu-stdbuf -oL @/bin/prog",
-        &["bin/uu-env", "bin/uu-timeout", "bin/uu-nohup", "bin/uu-nice", "bin/uu-stdbuf", "bin/prog"],
-    );
+    for (name, args) in [
+        ("uu-env", ""),
+        ("uu-timeout", "5"),
+        ("uu-nohup", ""),
+        ("uu-nice", ""),
+        ("uu-stdbuf", "-oL"),
+    ] {
+        f.programs(
+            &format!("{name} {args} @/bin/prog"),
+            &[&format!("bin/{name}"), "bin/prog"],
+        );
+    }
     f.refuses(&[
         ("uu-coreutils --version", NotProvable::Dispatcher),
         ("uu-chroot . @/bin/prog", NotProvable::Dispatcher),

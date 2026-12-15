@@ -109,18 +109,16 @@ fn unwrap<'a>(
     Ok(vec![words.program()?])
 }
 
-/// The GNU tool a Homebrew `g`-prefixed name installs (`gtimeout`, `genv`,
-/// `gxargs`), so it follows the same wrapper and dispatcher rules as the
-/// unprefixed tool. Homebrew's coreutils, findutils, gnu-time, ed and m4
-/// install these as real files, not links, so the file's own name is the
-/// prefixed one. Only GNU tools these rules name are mapped: stripping every
+/// Apply the same wrapper and dispatcher rules to Homebrew's GNU `g` names
+/// and uutils' `uu-` names. Only known tools are mapped: stripping every
 /// leading `g` would also change ordinary names such as `git` or `grep`.
 fn gnu_name(name: &str) -> &str {
     const GNU_TOOLS: &[&str] = &[
         "env", "timeout", "nice", "nohup", "stdbuf", "xargs", "find", "time", "chroot", "runcon",
-        "ed", "m4", "sed",
+        "ed", "m4", "sed", "updatedb", "split", "install",
     ];
     name.strip_prefix('g')
+        .or_else(|| name.strip_prefix("uu-"))
         .and_then(|rest| GNU_TOOLS.iter().find(|tool| **tool == rest))
         .copied()
         .unwrap_or(name)
@@ -138,13 +136,35 @@ pub(super) enum Interpreter {
 
 /// Classify a `#!` interpreter by its typed and canonical names. A wrapper
 /// or dispatcher whose program comes from its arguments (`timeout`, `xargs`,
-/// `sudo`, a multi-call binary) is refused; language interpreters are not,
-/// because the code they run is the checked script.
+/// `sudo`, a multi-call binary) is refused. A shell may run the checked script.
 pub(super) fn interpreter(typed: &Path, canonical: &Path) -> Result<Interpreter, Refusal> {
     let mut kind = Interpreter::Direct;
     for path in [typed, canonical] {
         let lower = basename(path)?.to_ascii_lowercase();
         let name = gnu_name(&lower);
+        // On Linux, uv and Bun can hard-link installed libraries to writable
+        // caches. An in-place cache write poisons the library without changing
+        // the checked script or interpreter. Their macOS clone backends use
+        // separate inodes, so this restriction applies only on Linux.
+        #[cfg(target_os = "linux")]
+        if [
+            "python",
+            "pypy",
+            "micropython",
+            "ipython",
+            "node",
+            "bun",
+            "deno",
+            "ruby",
+            "perl",
+            "php",
+            "lua",
+        ]
+        .iter()
+        .any(|runtime| name.starts_with(runtime))
+        {
+            return Err(Refusal::Dispatcher);
+        }
         if name == "env" {
             kind = Interpreter::Env;
         } else if !language_interpreter(name)
@@ -242,6 +262,26 @@ fn dispatcher(name: &str, args: &[Word], find_action: bool) -> Result<bool, Refu
     if name == "flock" {
         return Ok(matches!(flock(&mut words), Err(Refusal::Dispatcher)));
     }
+    let runs_command = match name {
+        "split" => Some(("--f", "--filter")),
+        // GNU getopt prefers an exact `--strip` over `--strip-program`.
+        "install" => Some(("--strip-", "--strip-program")),
+        _ => None,
+    };
+    if let Some((shortest, full)) = runs_command {
+        // Options may follow operands. Without a full option grammar we
+        // cannot tell which words are consumed as values (including `--`),
+        // or rule out an option produced by globbing or find substitution.
+        return Ok(args.iter().any(|arg| {
+            let option = arg
+                .text
+                .split_once('=')
+                .map_or(arg.text.as_str(), |(name, _)| name);
+            arg.glob
+                || (find_action && arg.text.contains("{}"))
+                || (option.starts_with(shortest) && full.starts_with(option))
+        }));
+    }
     if name == "swift" {
         // A bare `swift` starts the REPL, `swift <file>` and `swift repl` run
         // code, and `swift <name>` can start a `swift-<name>` program. Only
@@ -281,7 +321,6 @@ fn dispatcher_name(name: &str) -> bool {
         // Multi-call binaries, which run any of their applets.
         "busybox",
         "toybox",
-        "coreutils",
         // Dynamic loaders and user-mode emulators, which run any program file
         // given to them. The `qemu-` prefix also refuses QEMU's other tools.
         "ld-linux",
@@ -300,6 +339,7 @@ fn dispatcher_name(name: &str) -> bool {
     shell(name)
         || SCRIPT_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
         || FAMILIES.iter().any(|family| name.starts_with(family))
+        || name.contains("coreutils")
         || name.contains("awk")
         || [name, unversioned].iter().any(|name| FIXED.contains(name))
 }
@@ -499,6 +539,9 @@ const FIXED: &[&str] = &[
     "bfs",
     "xe",
     "rargs",
+    // updatedb passes its find options through to find.
+    "updatedb",
+    "updatedb.findutils",
     // Environment runners and secret injectors that run their arguments.
     "pipenv",
     "pdm",

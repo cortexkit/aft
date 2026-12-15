@@ -22,14 +22,56 @@ const WAIT: Duration = Duration::from_secs(2);
 /// How often a drained session asks the hub for the revoke durable's counts,
 /// to prove the connection still works.
 const PROBE_INTERVAL: Duration = Duration::from_secs(10);
-/// Saved programs are used only while the last successful probe is at most
-/// this old. A half-open connection (sleep and wake, a network change, a hub
-/// that vanished without closing the socket) still reports `Connected` until
-/// the client misses its pings, and a revoke published meanwhile waits on the
-/// hub. This bound caps how long such a connection keeps saved programs
-/// usable: three probe intervals, which also covers one probe that waits its
-/// full I/O timeout.
+/// Maximum awake age of a successful probe. A half-open connection can still
+/// report `Connected` while revokes wait on the hub. Three probe intervals
+/// cover a keepalive probe that waits its full I/O timeout. Time spent asleep
+/// is checked separately, since neither the keepalive nor the client pings
+/// run during suspend.
 pub const REVOKE_PROBE_FRESHNESS: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy)]
+struct ProbeTime {
+    awake: Instant,
+    continuous: Option<Duration>,
+}
+
+impl ProbeTime {
+    fn fresh_at(self, now: Self) -> Option<bool> {
+        let awake = now.awake.checked_duration_since(self.awake)?;
+        let elapsed = now.continuous?.checked_sub(self.continuous?)?;
+        let asleep = elapsed.saturating_sub(awake);
+        Some(awake <= REVOKE_PROBE_FRESHNESS && asleep <= PROBE_INTERVAL)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn continuous_now() -> Option<Duration> {
+    #[cfg(target_os = "linux")]
+    let id = libc::CLOCK_BOOTTIME;
+    // Darwin's CLOCK_MONOTONIC_RAW includes sleep; its uptime clock does not.
+    #[cfg(target_os = "macos")]
+    let id = libc::CLOCK_MONOTONIC_RAW;
+    let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: the pointer is writable, and clock_gettime initializes it on success.
+    let time = unsafe {
+        if libc::clock_gettime(id, time.as_mut_ptr()) != 0 {
+            return None;
+        }
+        time.assume_init()
+    };
+    Some(Duration::new(
+        time.tv_sec.try_into().ok()?,
+        time.tv_nsec.try_into().ok()?,
+    ))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn continuous_now() -> Option<Duration> {
+    // Saved grants for unsandboxed program launches are only used on Linux
+    // and macOS. Other platforms need a monotonic value for the reader tests.
+    static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    Some(ORIGIN.get_or_init(Instant::now).elapsed())
+}
 
 #[derive(Default)]
 struct State {
@@ -41,8 +83,9 @@ struct State {
     /// The drain of the current bus session. Saved programs are used only
     /// while the reader that drained the revokes is still connected.
     session_drained_at: Option<Instant>,
-    /// The last successful probe of the revoke durable in this session.
-    probed_at: Option<Instant>,
+    /// When the last successful probe of this session was sent.
+    probed_at: Option<ProbeTime>,
+    consecutive_pending: u8,
 }
 
 /// Shared by the reader and all policy snapshots in the same AFT module.
@@ -50,6 +93,8 @@ struct State {
 pub struct Gate {
     state: Mutex<State>,
     changed: Condvar,
+    #[cfg(test)]
+    clock: Option<Box<dyn Fn() -> ProbeTime + Send + Sync>>,
 }
 
 impl Gate {
@@ -61,9 +106,7 @@ impl Gate {
         *state = State {
             started: true,
             running: true,
-            drained_at: None,
-            session_drained_at: None,
-            probed_at: None,
+            ..State::default()
         };
         Some(Running(Arc::clone(self)))
     }
@@ -82,9 +125,21 @@ impl Gate {
         let state = self.state.lock();
         state.running
             && state.session_drained_at.is_some()
+            && state.consecutive_pending < 2
             && state
                 .probed_at
-                .is_some_and(|probed| probed.elapsed() <= REVOKE_PROBE_FRESHNESS)
+                .is_some_and(|probed| probed.fresh_at(self.probe_time()).unwrap_or(false))
+    }
+
+    fn probe_time(&self) -> ProbeTime {
+        #[cfg(test)]
+        if let Some(clock) = &self.clock {
+            return clock();
+        }
+        ProbeTime {
+            awake: Instant::now(),
+            continuous: continuous_now(),
+        }
     }
 
     /// Call only after an ungated check failed and a gated grant could cover it.
@@ -106,21 +161,29 @@ impl Gate {
         self.state.lock().session_drained_at.is_none()
     }
 
-    fn drained(&self) {
+    fn drained(&self, probed_at: ProbeTime) {
         let mut state = self.state.lock();
         let now = Instant::now();
         state.drained_at.get_or_insert(now);
         state.session_drained_at.get_or_insert(now);
-        state.probed_at = Some(now);
+        state.probed_at = Some(probed_at);
+        state.consecutive_pending = 0;
         drop(state);
         self.changed.notify_all();
     }
 
     /// A probe of the drained session's durable succeeded.
-    fn probed(&self) {
+    fn probed(&self, probed_at: ProbeTime, num_pending: u64) {
         let mut state = self.state.lock();
         if state.session_drained_at.is_some() {
-            state.probed_at = Some(Instant::now());
+            state.probed_at = Some(probed_at);
+            // Allow one observation for normal delivery. Repeated undelivered
+            // messages mean a live connection alone is not proof of freshness.
+            state.consecutive_pending = if num_pending == 0 {
+                0
+            } else {
+                state.consecutive_pending.saturating_add(1)
+            };
         }
     }
 
@@ -139,7 +202,7 @@ impl Gate {
 
     #[cfg(feature = "test-support")]
     pub fn drain_for_test(&self) {
-        self.drained();
+        self.drained(self.probe_time());
     }
 
     /// Make the last successful probe `age` old, as if the connection had
@@ -147,7 +210,12 @@ impl Gate {
     #[cfg(any(test, feature = "test-support"))]
     pub fn age_probe_for_test(&self, age: Duration) {
         let mut state = self.state.lock();
-        state.probed_at = state.probed_at.and_then(|probed| probed.checked_sub(age));
+        state.probed_at = state.probed_at.and_then(|probed| {
+            Some(ProbeTime {
+                awake: probed.awake.checked_sub(age)?,
+                continuous: probed.continuous.and_then(|at| at.checked_sub(age)),
+            })
+        });
     }
 }
 
@@ -158,6 +226,7 @@ impl Drop for Session<'_> {
         let mut state = self.0.state.lock();
         state.session_drained_at = None;
         state.probed_at = None;
+        state.consecutive_pending = 0;
         drop(state);
         self.0.changed.notify_all();
     }
@@ -523,8 +592,9 @@ async fn next<P: Pull>(
             // Pull in parallel: an earlier process may have fetched all messages
             // already. The durable still owes us those unacknowledged deliveries.
             loop {
+                let sent_at = gate.probe_time();
                 if bus.pending().await? == (0, 0) {
-                    return Ok::<(), &'static str>(());
+                    return Ok::<_, &'static str>(sent_at);
                 }
                 tokio::time::sleep(POLL).await;
             }
@@ -533,8 +603,7 @@ async fn next<P: Pull>(
             biased;
             delivery = &mut pull => return delivery,
             drained = probe => {
-                drained?;
-                gate.drained();
+                gate.drained(drained?);
             }
         }
     }
@@ -543,10 +612,14 @@ async fn next<P: Pull>(
     let keepalive = async {
         loop {
             tokio::time::sleep(PROBE_INTERVAL).await;
-            if let Err(reason) = bus.pending().await {
-                return reason;
-            }
-            gate.probed();
+            // A response buffered before suspend must not make the session
+            // fresh again on wake. Use the time the request was sent.
+            let sent_at = gate.probe_time();
+            let pending = match bus.pending().await {
+                Ok((pending, _)) => pending,
+                Err(reason) => return reason,
+            };
+            gate.probed(sent_at, pending);
         }
     };
     tokio::select! {
