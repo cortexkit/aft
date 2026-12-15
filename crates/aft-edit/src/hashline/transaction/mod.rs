@@ -28,8 +28,10 @@ use crate::hashline::syntax::{
 /// Destination coordinates for a section that ends with MV.
 #[derive(Clone, Debug)]
 pub struct MvDestinationInput<'a> {
-    pub canonical_path: &'a Path,
+    canonical_path: &'a Path,
     pub requested_path: &'a str,
+    /// Path of the entry to create, including its requested casing.
+    pub write_path: &'a Path,
     observation: MvDestinationObservation,
 }
 
@@ -43,13 +45,20 @@ enum MvDestinationObservation {
 impl<'a> MvDestinationInput<'a> {
     /// Observe the destination before waiting for admission, like the source
     /// baseline. A writer that fills a vacancy while we wait causes baseline
-    /// drift, not an occupied-destination validation refusal.
-    pub fn observe(source: &Path, canonical_path: &'a Path, requested_path: &'a str) -> Self {
+    /// drift, not an occupied-destination validation refusal. A write-path
+    /// override keeps the requested spelling of a case alias for the new entry.
+    pub fn observe(
+        source: &Path,
+        canonical_path: &'a Path,
+        write_path: Option<&'a Path>,
+        requested_path: &'a str,
+    ) -> Self {
+        let write_path = write_path.unwrap_or(canonical_path);
         let observation = if fs::symlink_metadata(canonical_path)
             .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
         {
             MvDestinationObservation::Vacant
-        } else if crate::edit::case_rename::is_case_only_alias(source, canonical_path) {
+        } else if crate::edit::case_rename::is_case_only_alias(source, write_path) {
             MvDestinationObservation::CaseOnlyAlias
         } else {
             MvDestinationObservation::Occupied
@@ -57,6 +66,7 @@ impl<'a> MvDestinationInput<'a> {
         Self {
             canonical_path,
             requested_path,
+            write_path,
             observation,
         }
     }
@@ -199,13 +209,31 @@ impl TransactionEnvelope {
 /// Test and integration fault injection points for Phase 2.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ExecuteFault {
-    BaselineDrift { step: usize },
-    Backup { step: usize },
-    Write { step: usize },
-    Durability { step: usize },
-    SourceUnlink { step: usize },
-    FinalTagUnavailable { step: usize },
-    ValidationFailure { step: usize },
+    BaselineDrift {
+        step: usize,
+    },
+    Backup {
+        step: usize,
+    },
+    Write {
+        step: usize,
+    },
+    #[cfg(test)]
+    CaseOnlyWriteAndRestore {
+        step: usize,
+    },
+    Durability {
+        step: usize,
+    },
+    SourceUnlink {
+        step: usize,
+    },
+    FinalTagUnavailable {
+        step: usize,
+    },
+    ValidationFailure {
+        step: usize,
+    },
 }
 
 /// Runtime handles required to execute (or preview) a plan.
@@ -302,14 +330,15 @@ pub fn plan_transaction(
                 mv.operation_label
             )));
         }
-        if mv.destination.canonical_path == source {
+        let destination = mv.destination.canonical_path;
+        let case_only = mv.destination.observation == MvDestinationObservation::CaseOnlyAlias;
+        if destination == source && !case_only {
             return Err(HashlineRejection::parse(format!(
                 "{} resolves its destination to the same canonical path as its source",
                 mv.operation_label
             )));
         }
-        let destination = mv.destination.canonical_path;
-        mv.dest_kind = if mv.destination.observation == MvDestinationObservation::CaseOnlyAlias {
+        mv.dest_kind = if case_only {
             MvDestinationKind::CaseOnlyAlias
         } else if rem_paths
             .get(destination)
@@ -324,7 +353,8 @@ pub fn plan_transaction(
         } else {
             MvDestinationKind::New
         };
-        if source_paths.contains_key(destination)
+        if destination != source
+            && source_paths.contains_key(destination)
             && mv.dest_kind != MvDestinationKind::RemovedEarlier
         {
             return Err(HashlineRejection::parse(format!(
@@ -361,7 +391,7 @@ pub fn plan_transaction(
                 source_canonical: planned_source.canonical_path,
                 source_requested: planned_source.requested_path,
                 source_baseline_bytes: planned_source.baseline_bytes,
-                dest_canonical: destination.canonical_path.to_path_buf(),
+                dest_canonical: destination.write_path.to_path_buf(),
                 dest_requested: destination.requested_path.to_string(),
                 dest_kind: mv.dest_kind,
                 final_bytes: planned_source.final_bytes,
@@ -951,6 +981,15 @@ fn execute_mv(
             crate::edit::case_rename::rename(&mv.source_canonical, &mv.dest_canonical).and_then(
                 |()| {
                     renamed = true;
+                    #[cfg(test)]
+                    if fault_is(
+                        ctx,
+                        ExecuteFault::CaseOnlyWriteAndRestore { step: step_index },
+                    ) {
+                        // Model an in-place write whose own byte rollback also failed.
+                        fs::write(&mv.dest_canonical, b"partial")?;
+                        return Err(io::Error::other("injected write and restore failure"));
+                    }
                     durable_write(&mv.dest_canonical, &mv.final_bytes)
                 },
             )
@@ -980,7 +1019,7 @@ fn execute_mv(
             mv.warnings.extend(write_warnings);
         }
         Err(classification) => {
-            let restore_failed = renamed
+            let filename_restore_failed = renamed
                 && crate::edit::case_rename::rename(&mv.dest_canonical, &mv.source_canonical)
                     .is_err_and(|error| {
                         mv.warnings
@@ -991,7 +1030,12 @@ fn execute_mv(
             if dest_backup_id.is_some() {
                 discard_mv_undo_entry(ctx, op_id, &mv.dest_canonical);
             }
-            if restore_failed {
+            // Renaming back does not repair bytes left by a failed in-place write.
+            if filename_restore_failed
+                || (renamed
+                    && !fs::read(&mv.source_canonical)
+                        .is_ok_and(|bytes| bytes == mv.source_baseline_bytes))
+            {
                 *journaled |= source_backup_id.is_some();
             } else if source_backup_id.is_some() {
                 discard_mv_undo_entry(ctx, op_id, &mv.source_canonical);
@@ -1917,7 +1961,12 @@ mod tests {
             snapshot: &snap,
             operations: &ops,
             resolved: &resolved,
-            mv_destination: Some(MvDestinationInput::observe(&src, &new_dest, "new_dest.txt")),
+            mv_destination: Some(MvDestinationInput::observe(
+                &src,
+                &new_dest,
+                None,
+                "new_dest.txt",
+            )),
         }];
         let registers = RegisterStore::new();
         let plan = plan_transaction(&sections, &registers, true).unwrap();
@@ -1971,7 +2020,12 @@ mod tests {
             snapshot: &snap2,
             operations: &ops2,
             resolved: &resolved2,
-            mv_destination: Some(MvDestinationInput::observe(&src2, &dest2, "dest2.txt")),
+            mv_destination: Some(MvDestinationInput::observe(
+                &src2,
+                &dest2,
+                None,
+                "dest2.txt",
+            )),
         }];
         let refusal = plan_transaction(&sections2, &RegisterStore::new(), true).unwrap_err();
         assert_eq!(refusal.message, "edit: MV destination already exists: dest2.txt. Nothing was changed; remove it first with REM if you mean to replace it.");
@@ -1995,7 +2049,7 @@ mod tests {
             snapshot: &snapshot,
             operations: &[operation],
             resolved: &[resolved],
-            mv_destination: Some(MvDestinationInput::observe(source, dest, "dest.txt")),
+            mv_destination: Some(MvDestinationInput::observe(source, dest, None, "dest.txt")),
         }];
         plan_transaction(&sections, &RegisterStore::new(), true).unwrap()
     }
@@ -2069,6 +2123,80 @@ mod tests {
         }
     }
 
+    #[test]
+    fn hashline_mv_case_only_failed_byte_restore_is_undoable() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("src.txt");
+        let dest = temp.path().join("SRC.txt");
+        let link = temp.path().join("link.txt");
+        let original = b"source\n";
+        write_file(&source, original);
+        if !dest.exists() {
+            assert!(
+                std::env::var_os("AFT_REQUIRE_CASE_INSENSITIVE_TEST_VOLUME").is_none(),
+                "test volume must be case insensitive"
+            );
+            return;
+        }
+        fs::hard_link(&source, &link).unwrap();
+        let snapshot = whole_snapshot(original);
+        let baseline = Baseline::from_bytes(original.to_vec());
+        let operations = [
+            put_text("1", &["replacement"]),
+            Operation::Mv(MvOperation {
+                destination: "SRC.txt".into(),
+                line: 2,
+            }),
+        ];
+        let resolved = [
+            resolve_one(&snapshot, &operations[0]),
+            ResolvedOperation {
+                operation_index: 1,
+                address: ResolvedAddress::WholeFile,
+            },
+        ];
+        let sections = [TransactionSectionInput {
+            canonical_path: &source,
+            requested_path: "src.txt",
+            baseline: &baseline,
+            snapshot: &snapshot,
+            operations: &operations,
+            resolved: &resolved,
+            mv_destination: Some(MvDestinationInput::observe(
+                &source,
+                &source,
+                Some(&dest),
+                "SRC.txt",
+            )),
+        }];
+        let plan = plan_transaction(&sections, &RegisterStore::new(), true).unwrap();
+        let mut backups = backup_store(&temp.path().join("backups"));
+        let result = execute_transaction(
+            plan,
+            &mut ctx(
+                &mut backups,
+                &mut SnapshotStore::new(),
+                &mut RegisterStore::new(),
+                true,
+                Some(ExecuteFault::CaseOnlyWriteAndRestore { step: 0 }),
+            ),
+        );
+
+        assert_eq!(result.stop_reason, Some("failed_write"));
+        assert!(fs::read_dir(temp.path())
+            .unwrap()
+            .any(|entry| entry.unwrap().file_name() == "src.txt"));
+        assert_eq!(fs::read(&source).unwrap(), b"partial");
+        assert_eq!(fs::read(&link).unwrap(), b"partial");
+        let op_id = result.op_id.expect("undo must remain available");
+        assert_eq!(
+            backups.restore_last_operation(SESSION).unwrap().op_id,
+            op_id
+        );
+        assert_eq!(fs::read(&source).unwrap(), original);
+        assert_eq!(fs::read(&link).unwrap(), original);
+    }
+
     /// A8: failed source unlink leaves destination applied under shared op_id.
     #[test]
     fn a8_mv_source_unlink_failure_is_partial_mv() {
@@ -2094,7 +2222,7 @@ mod tests {
             snapshot: &snap,
             operations: &ops,
             resolved: &resolved,
-            mv_destination: Some(MvDestinationInput::observe(&src, &dest, "dest.txt")),
+            mv_destination: Some(MvDestinationInput::observe(&src, &dest, None, "dest.txt")),
         }];
         let registers = RegisterStore::new();
         let plan = plan_transaction(&sections, &registers, true).unwrap();
@@ -2258,7 +2386,12 @@ mod tests {
             snapshot: &snap,
             operations: &ops,
             resolved: &resolved,
-            mv_destination: Some(MvDestinationInput::observe(&path, &dest, "p-dest.txt")),
+            mv_destination: Some(MvDestinationInput::observe(
+                &path,
+                &dest,
+                None,
+                "p-dest.txt",
+            )),
         }];
         let mut registers = RegisterStore::new();
         // Seed a register so we can prove preview does not commit staged captures.
@@ -2485,7 +2618,7 @@ mod tests {
             snapshot: &s2_snap,
             operations: &mv2_ops,
             resolved: &mv2_resolved,
-            mv_destination: Some(MvDestinationInput::observe(&src2, &dest2, "d2.txt")),
+            mv_destination: Some(MvDestinationInput::observe(&src2, &dest2, None, "d2.txt")),
         }];
         let plan = plan_transaction(&mv2_sections, &registers, false).expect("new dest MV plans");
         let mut backups = backup_store(&temp.path().join("backups"));
