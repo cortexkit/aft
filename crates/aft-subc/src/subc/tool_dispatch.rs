@@ -654,9 +654,11 @@ pub(super) async fn handle_tool_call_with_capabilities(
         )
         .await;
     }
-    let restore_watcher = live_roots
-        .get(&identity.root)
-        .is_some_and(|meta| meta.idle_artifacts_evicted);
+    let route_closed = identity.custody_route_closed();
+    let restore_watcher = !route_closed
+        && live_roots
+            .get(&identity.root)
+            .is_some_and(|meta| meta.idle_artifacts_evicted);
     if let Some(ctx) = executor.actor_context(&identity.root) {
         identity.output_scope.get_or_init(|| {
             Arc::new(crate::output_store::OutputScope::new(
@@ -667,7 +669,13 @@ pub(super) async fn handle_tool_call_with_capabilities(
         });
     }
     if let Some(meta) = live_roots.get_mut(&identity.root) {
-        meta.reactivate_bound();
+        if route_closed {
+            // Dispatching a retained call is not a rebind. Keep the root's
+            // existing quiescence deadline if this was the last route.
+            meta.note_activity();
+        } else {
+            meta.reactivate_bound();
+        }
     }
     if restore_watcher {
         if let Some(ctx) = executor.actor_context(&identity.root) {
