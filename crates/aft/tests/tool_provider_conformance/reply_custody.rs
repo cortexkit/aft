@@ -105,7 +105,9 @@ pub(super) async fn fixture(
     let held = matches!(scenario, Held | PureHeld);
     let shell_release = held.then(|| ShellRelease(project.join("custody-release")));
     let process = subject.spawn(root).await?;
-    let worker = scenario == RefusalAfterDispatch;
+    // The unfiltered head catalog does not offer a watch tool. The worker
+    // preset offers it without needing a model-specific catalog or call.
+    let worker = matches!(scenario, PureHeld | RefusalAfterDispatch);
     let mut route = bind(&process, held, worker).await?;
     let reader = bind(&process, held, false).await?;
     wait_for_route_ready(&reader, subject.quick_call()).await;
