@@ -507,6 +507,21 @@ impl Capture {
         }
     }
 
+    #[cfg(unix)]
+    pub(crate) fn finished_without_worktree_changes(&self, checkout: &Path) -> bool {
+        // Use the watcher's completed report as evidence, not as the runner's
+        // file list. It excludes Git internals (including index stat refreshes),
+        // agent-tool folders, node_modules, any target component, gitignored
+        // paths even when tracked, and permission-only changes.
+        self.root == checkout
+            && self.mode != BashChangedFiles::Off
+            && self.report.get().is_some_and(|report| {
+                report.files.is_empty()
+                    && report.incomplete.is_empty()
+                    && report.changed_files_list_envelope.reason.is_none()
+            })
+    }
+
     pub(crate) fn finish(&self) -> &Report {
         self.report.get_or_init(|| {
             let started = Instant::now();
