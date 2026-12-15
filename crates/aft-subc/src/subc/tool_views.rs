@@ -158,9 +158,22 @@ pub(crate) static SHIPPED: LazyLock<BTreeMap<String, Shipped>> = LazyLock::new(|
     for entry in shipped.values_mut() {
         current::append_current_file_page(entry);
         current::move_to_current_catalog(entry);
+        if uses_escape_bash_schema(entry) {
+            // The new argument help changes the manifest bytes, but not the pin or template.
+            let mut manifest = entry.history.last().unwrap().clone();
+            manifest.template_revision += 1;
+            entry.history.push(manifest);
+        }
     }
     shipped
 });
+
+fn uses_escape_bash_schema(entry: &Shipped) -> bool {
+    entry.tool.name == "bash"
+        && entry.tool.input_schema["properties"]
+            .get("escape_sandbox")
+            .is_some()
+}
 
 pub(crate) fn has_bash_tail(pin: &str) -> bool {
     SHIPPED
@@ -511,6 +524,16 @@ mod tests {
         );
         for (pin, entry) in SHIPPED.iter() {
             let (latest, mut history) = entry.history.split_last().unwrap();
+            let latest = if uses_escape_bash_schema(entry) {
+                let (previous, older) = history.split_last().unwrap();
+                assert_eq!(latest.template_revision, previous.template_revision + 1);
+                assert_eq!(latest.record_schema, previous.record_schema);
+                assert_eq!(latest.template, previous.template);
+                history = older;
+                previous
+            } else {
+                latest
+            };
             let previous = history.last().unwrap();
             assert_eq!(latest.template_revision, previous.template_revision + 1);
             assert_eq!(latest.record_schema, previous.record_schema);

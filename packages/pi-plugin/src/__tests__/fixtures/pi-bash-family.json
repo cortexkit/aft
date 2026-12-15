@@ -32,7 +32,7 @@
         },
         "description": {
           "type": "string",
-          "description": "Human-readable description shown in UI (5-10 words)"
+          "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\"."
         },
         "escape_sandbox": {
           "type": "string",

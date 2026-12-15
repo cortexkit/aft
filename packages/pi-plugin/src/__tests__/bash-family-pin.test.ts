@@ -3,9 +3,9 @@
  *
  * OpenCode 2 files AFT's bash permission requests under `shell` and can have
  * its own shell tool disabled by `aft setup`; neither change may reach Pi. The
- * fixture holds the name, label, description, parameter schema and prompt text
- * of every bash-family tool as Pi registered them before that work, so any
- * change to what a Pi agent is shown for these tools fails here.
+ * fixture pins the name, label, description, parameter schema and prompt text
+ * of every bash-family tool Pi registers. Refresh it for intentional changes
+ * to what a Pi agent is shown, not for changes to OpenCode permissions.
  */
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
