@@ -5,6 +5,8 @@ import argparse
 import copy
 import hashlib
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -1249,6 +1251,37 @@ class EngineUnwiredGateTests(unittest.TestCase):
     def test_task_and_train_branches_resolve_the_train_descriptor_label(self) -> None:
         self.assertIn("train-55", descriptor_labels("train/55"))
         self.assertIn("train-55", descriptor_labels("alfonso/task/r48-engine-unwired-train-55-"))
+
+
+class PRDescriptorFixtureTests(unittest.TestCase):
+    def check_descriptor(self, fixtures: list[str]) -> subprocess.CompletedProcess[str]:
+        descriptor = {
+            "slice_class": "non_ranking",
+            "targeted_mechanism": "none",
+            "kind": "harness",
+            "fixtures": fixtures,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "descriptor.json"
+            path.write_text(json.dumps(descriptor), encoding="utf-8")
+            return subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("search_quality.py")),
+                 "--mode", "check-descriptor", "--base-ref", "HEAD", "--head", "HEAD",
+                 "--descriptor", str(path)],
+                capture_output=True, text=True, check=False,
+            )
+
+    def test_pr_descriptor_accepts_supported_fixtures(self) -> None:
+        result = self.check_descriptor(["harness-goldens", "paging", "profile-grammar"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("descriptor:green", result.stdout)
+
+    def test_pr_descriptor_refuses_unknown_fixture_and_lists_valid_names(self) -> None:
+        unknown = "crates/aft/tests/integration/cli_ort_exit_test.rs"
+        result = self.check_descriptor(["harness-goldens", unknown])
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn(f"unknown fixture {unknown!r}", result.stderr)
+        self.assertIn("valid names: harness-goldens, paging, profile-grammar", result.stderr)
 
 
 class EngineUnwiredPatternCountTests(unittest.TestCase):

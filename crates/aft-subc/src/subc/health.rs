@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::{
@@ -3380,6 +3381,40 @@ pub enum RollupWake {
     Stop,
 }
 
+// Returns false when the worker should stop. A bind wake does not move the
+// deadline: the quiet period starts when the previous rollup finishes.
+pub fn wait_for_next_rollup(
+    cache: &HealthRollupCache,
+    delay: Duration,
+    now: impl Fn() -> Instant,
+    mut recv: impl FnMut(Duration) -> Result<RollupWake, RecvTimeoutError>,
+) -> bool {
+    let completed = now();
+    let next_refresh = completed + delay;
+    loop {
+        let next = if cache.health_requested.load(Ordering::Acquire) {
+            next_refresh.min(completed + HEALTH_ROLLUP_TTL)
+        } else {
+            next_refresh
+        };
+        let remaining = next.saturating_duration_since(now());
+        if remaining.is_zero() {
+            return true;
+        }
+        match recv(remaining) {
+            Ok(RollupWake::Census) => return true,
+            // The one-slot channel may have held a bind wake when the census
+            // read tried to send its own.
+            Ok(RollupWake::Refresh | RollupWake::Health) if cache.census_read_waiting() => {
+                return true;
+            }
+            Ok(RollupWake::Refresh | RollupWake::Health) => continue,
+            Err(RecvTimeoutError::Timeout) => return true,
+            Ok(RollupWake::Stop) | Err(RecvTimeoutError::Disconnected) => return false,
+        }
+    }
+}
+
 pub struct HealthRollupWorker {
     wake_tx: std::sync::mpsc::SyncSender<RollupWake>,
     cache: Arc<HealthRollupCache>,
@@ -3442,15 +3477,6 @@ impl HealthRollupWorker {
         executor: Arc<Executor>,
         shared_app: Arc<App>,
     ) -> Self {
-        Self::start_with_interval(cache, executor, shared_app, demand::BACKGROUND_INTERVAL)
-    }
-
-    pub fn start_with_interval(
-        cache: Arc<HealthRollupCache>,
-        executor: Arc<Executor>,
-        shared_app: Arc<App>,
-        interval: Duration,
-    ) -> Self {
         let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel(1);
         *cache
             .census_wake
@@ -3460,7 +3486,7 @@ impl HealthRollupWorker {
         let mut retries = 0;
         let join = std::thread::Builder::new()
             .name("aft-health-rollup".to_string())
-            .spawn(move || 'worker: loop {
+            .spawn(move || loop {
                 worker_cache
                     .health_requested
                     .store(false, Ordering::Release);
@@ -3471,33 +3497,15 @@ impl HealthRollupWorker {
                 // census read that waits is answered now; a health liveness
                 // read can shorten the slow cadence to HEALTH_ROLLUP_TTL. A
                 // failed scheduler snapshot gets a few short retries first.
-                let completed = Instant::now();
-                let next_refresh =
-                    completed + demand::next_background_delay(interval, published, &mut retries);
-                loop {
-                    let next = if worker_cache.health_requested.load(Ordering::Acquire) {
-                        next_refresh.min(completed + HEALTH_ROLLUP_TTL)
-                    } else {
-                        next_refresh
-                    };
-                    let remaining = next.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        break;
-                    }
-                    match wake_rx.recv_timeout(remaining) {
-                        Ok(RollupWake::Census) => break,
-                        // The one-slot channel may have held a bind wake when
-                        // the census read tried to send its own.
-                        Ok(RollupWake::Refresh | RollupWake::Health)
-                            if worker_cache.census_read_waiting() =>
-                        {
-                            break
-                        }
-                        Ok(RollupWake::Refresh | RollupWake::Health) => continue,
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
-                        Ok(RollupWake::Stop)
-                        | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break 'worker,
-                    }
+                let delay = demand::next_background_delay(
+                    demand::BACKGROUND_INTERVAL,
+                    published,
+                    &mut retries,
+                );
+                if !wait_for_next_rollup(&worker_cache, delay, Instant::now, |remaining| {
+                    wake_rx.recv_timeout(remaining)
+                }) {
+                    break;
                 }
             })
             .expect("spawn health rollup worker");

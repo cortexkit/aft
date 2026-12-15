@@ -202,6 +202,7 @@ impl Subscription {
             return Err(readiness::ControlError::Refused {
                 code: error.code,
                 message: error.message,
+                detail: error.detail,
             });
         }
         Ok(frame)

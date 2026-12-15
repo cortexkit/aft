@@ -65,6 +65,10 @@ pub mod consent {
             preflight_response, prepare, refused_answer, request_params, requested_permission,
             AnswerRecord, CardFields, CardRequest,
         };
+
+        pub fn model_only_reply(identity: &crate::subc::RouteIdentity) -> bool {
+            identity.reply_policy().model_only
+        }
     }
 }
 
@@ -86,6 +90,14 @@ pub mod access_grants {
         register, restore_launch, restore_launch_before, rust_analyzer_session,
         scope_grants_denial, scope_key, validate,
     };
+
+    pub fn ask_route_for_call(
+        identity: &crate::subc::RouteIdentity,
+        tool: &str,
+        arguments: &serde_json::Value,
+    ) -> aft_engine::access_policy::AskRoute {
+        super::super::access_grants::ask_route_for_call(identity, tool, arguments)
+    }
 
     pub mod unlocked_hook {
         pub use super::super::super::access_grants::unlocked_hook::{install, Installed, Point};
@@ -226,16 +238,16 @@ pub mod health_status {
         ordinary_ready_health_root, pending_bind_breadcrumb, progressing_health_root,
         reduce_health_root_details, refresh_metrics_bytes, render_cold_build_limiter_census,
         route_bind_deadline_refusal, take_bg_observability_logs_for_test,
-        take_interactive_occupancy_logs_for_test, warn_slow_running_interactive_jobs_after,
-        with_data_store_failures, BgEventKind, BindAckLatencies, DataStoreFailedRoots,
-        DeferredBashWaitGuard, DeletedTaskRetention, DispatchPathMetrics, HealthDiagnosticRollup,
-        HealthRollupCache, HealthRollupWorker, ReapBlockerCensus, RollupWake, UnboundRetention,
-        ALLOCATOR_SLACK_KIND, BG_OBSERVABILITY_INTERVAL, BIND_ACK_WINDOW,
-        EXECUTOR_SCHEDULER_CONTENTION_DETAIL, HEALTH_BUILD_STALL_MS,
-        HEALTH_DATA_STORE_FAILED_DETAIL_BYTES, HEALTH_DATA_STORE_FAILED_NAMED,
-        HEALTH_METRICS_BUDGET_BYTES, HEALTH_PROJECT_BUDGET_BYTES, HEALTH_PROJECT_FIELDS,
-        HEALTH_REPLY_HARD_LIMIT_BYTES, HEALTH_ROOT_DETAIL_CAP, HEALTH_SIZE_WORK,
-        MEMORY_CENSUS_REPLY_MARGIN,
+        take_interactive_occupancy_logs_for_test, wait_for_next_rollup,
+        warn_slow_running_interactive_jobs_after, with_data_store_failures, BgEventKind,
+        BindAckLatencies, DataStoreFailedRoots, DeferredBashWaitGuard, DeletedTaskRetention,
+        DispatchPathMetrics, HealthDiagnosticRollup, HealthRollupCache, HealthRollupWorker,
+        ReapBlockerCensus, RollupWake, UnboundRetention, ALLOCATOR_SLACK_KIND,
+        BG_OBSERVABILITY_INTERVAL, BIND_ACK_WINDOW, EXECUTOR_SCHEDULER_CONTENTION_DETAIL,
+        HEALTH_BUILD_STALL_MS, HEALTH_DATA_STORE_FAILED_DETAIL_BYTES,
+        HEALTH_DATA_STORE_FAILED_NAMED, HEALTH_METRICS_BUDGET_BYTES, HEALTH_PROJECT_BUDGET_BYTES,
+        HEALTH_PROJECT_FIELDS, HEALTH_REPLY_HARD_LIMIT_BYTES, HEALTH_ROOT_DETAIL_CAP,
+        HEALTH_SIZE_WORK, MEMORY_CENSUS_REPLY_MARGIN,
     };
     pub use super::super::health::{
         contention::{root_health_rollup_state, SNAPSHOT_CONTENTION_DEGRADED_AFTER},

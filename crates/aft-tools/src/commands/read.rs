@@ -4,7 +4,7 @@
 //! opencode's built-in read tool with a faster Rust implementation.
 //! For symbol-based reading and call-graph annotations, use `zoom` instead.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::{BufRead, Cursor, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -1928,6 +1928,8 @@ fn handle_read_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     // cap can shorten those notices, never published rows.
     let render_options = crate::hashline::snapshot::RenderOptions {
         reserved_bytes: 10 * 1024,
+        max_raw_text_json_bytes: raw_text::wants_hashline_text(req)
+            .then_some(raw_text::MAX_HASHLINE_JSON_BYTES),
         ..Default::default()
     };
     #[cfg(test)]
@@ -1981,13 +1983,8 @@ fn handle_read_inner(req: &RawRequest, ctx: &AppContext) -> Response {
                 snapshot,
                 rendering,
             } => {
-                let first_line = rendering.rendered_lines.iter().next().copied().unwrap_or(1);
-                let last_line = rendering
-                    .rendered_lines
-                    .iter()
-                    .next_back()
-                    .copied()
-                    .unwrap_or(first_line);
+                let (first_line, last_line) =
+                    rendered_line_bounds(&rendering.rendered_lines, rendering.elided_range);
                 if reused_source.is_some() && raw_text::wants_hashline_text(req) {
                     let text = raw_text::from_hashline_capture(req, &snapshot, &rendering);
                     data.insert("hashline_raw_text".into(), Value::String(text));
@@ -2014,13 +2011,8 @@ fn handle_read_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             }
             crate::hashline::snapshot::ReadPublication::Tagless { rendering, reason } => {
                 if !rendering.text.is_empty() {
-                    let first_line = rendering.rendered_lines.iter().next().copied().unwrap_or(1);
-                    let last_line = rendering
-                        .rendered_lines
-                        .iter()
-                        .next_back()
-                        .copied()
-                        .unwrap_or(first_line);
+                    let (first_line, last_line) =
+                        rendered_line_bounds(&rendering.rendered_lines, rendering.elided_range);
                     data.insert(
                         "lines_read".into(),
                         Value::from(rendering.rendered_lines.len()),
@@ -2060,6 +2052,20 @@ fn handle_read_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         }
     }
     response
+}
+
+fn rendered_line_bounds(
+    lines: &BTreeSet<usize>,
+    elided: Option<crate::hashline::snapshot::LineRange>,
+) -> (usize, usize) {
+    if let Some((&first, &last)) = lines.first().zip(lines.last()) {
+        (first, last)
+    } else if let Some(range) = elided {
+        // No row fit. Paging from end_line + 1 must retry the first omitted row.
+        (range.start, range.start - 1)
+    } else {
+        (1, 1)
+    }
 }
 
 /// Read `file` as it is at the git revision `reference`.
@@ -2925,7 +2931,7 @@ fn handle_streaming_range_read(
             "scan_gap": scan_gap.then_some("line or response scan budget; narrow: earlier startLine, smaller range"),
             "lines_read": 0,
             "start_line": start_line,
-            "end_line": start_line,
+            "end_line": if scan_gap { start_line - 1 } else { start_line },
             "truncated": scan_gap,
             "byte_size": byte_size as usize,
         });
@@ -2978,7 +2984,7 @@ fn handle_streaming_range_read(
         lines_read += 1;
     }
 
-    let actual_end = start_line + lines_read - if lines_read > 0 { 1 } else { 0 };
+    let actual_end = start_line - 1 + lines_read;
     let missing_lines =
         missing_lines || truncated_by_size || (!has_requested_range(req) && has_more_after_range);
     let truncated = missing_lines || !clipped_lines.is_empty() || scan_gap;
@@ -4528,6 +4534,29 @@ mod tests {
     }
 
     #[test]
+    fn ranged_read_retries_requested_offset_when_scan_returns_no_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("long-prefix.txt");
+        let mut file = fs::File::create(&path).unwrap();
+        // The first line uses up the input scan budget before line 10 is reached.
+        let line = vec![b'x'; usize::try_from(MAX_FILE_READ_BYTES).unwrap() + 1];
+        std::io::Write::write_all(&mut file, &line).unwrap();
+        drop(file);
+
+        let response = read_response(temp.path(), &path, json!({"start_line": 10}));
+        assert!(response.success, "{response:?}");
+        assert_eq!(response.data["lines_read"], 0);
+        assert_eq!(response.data["start_line"], 10);
+        assert_eq!(response.data["end_line"], 9);
+        assert_eq!(response.data["truncated"], true);
+        assert_eq!(response.data["complete"], false);
+        assert_eq!(
+            render_read(&response, true),
+            response.data["content"].as_str().unwrap()
+        );
+    }
+
+    #[test]
     fn ranged_read_cut_by_response_byte_cap_is_incomplete() {
         let temp = tempfile::tempdir().expect("tempdir");
         let path = oversized_text_fixture(temp.path(), "big.txt");
@@ -4828,9 +4857,9 @@ mod hashline_wiring_tests {
         assert!(tagged.data["hashline_tag"].is_string());
         let content = tagged.data["content"].as_str().unwrap();
         assert!(!content.contains("\n23:"));
-        assert!(content.contains("\n24:short\n"));
+        assert!(!content.contains("\n24:short\n"));
         let notice = content.lines().next_back().unwrap();
-        assert!(notice.ends_with("lines 23-23 are not addressable)"));
+        assert!(notice.ends_with("lines 23-24 are not addressable)"));
         let raw = tagged.data["hashline_raw_text"].as_str().unwrap();
         assert_eq!(raw.len(), prefix.len() + notice.len() + 1);
         assert_eq!(raw, format!("{prefix}{notice}\n"));
@@ -4854,11 +4883,60 @@ mod hashline_wiring_tests {
         assert!(tagged.success, "read failed: {}", tagged.data["code"]);
         assert!(tagged.data["hashline_tag"].is_string());
         assert_eq!(tagged.data["hashline_tag"], display.data["hashline_tag"]);
-        assert_eq!(tagged.data["content"], display.data["content"]);
+        assert!(!tagged.data["content"].as_str().unwrap().contains("\n1:"));
+        assert_eq!(tagged.data["lines_read"], 0);
+        assert_eq!(tagged.data["start_line"], 1);
+        assert_eq!(tagged.data["end_line"], 0);
+        assert_eq!(
+            crate::subc_format::format_read_footer(false, &tagged.data),
+            ""
+        );
         let raw = tagged.data["hashline_raw_text"].as_str().unwrap();
         assert_eq!(raw.len(), RAW_HASHLINE_BUDGET_NOTE.len());
         assert_eq!(raw, RAW_HASHLINE_BUDGET_NOTE);
         assert!(serde_json::to_vec(&tagged).unwrap().len() < 64 * 1024);
+    }
+
+    #[test]
+    fn hashline_raw_text_preserves_continuation_when_no_row_fits_at_offset() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("oversized.txt");
+        let wide = "x".repeat(2 * 1024 * 1024);
+        std::fs::write(&path, format!("{}{wide}\nafter\n", "before\n".repeat(9))).unwrap();
+        let mut req = request_for(&path);
+        req.params["start_line"] = json!(10);
+        req.params["end_line"] = json!(10);
+        let ordinary = handle_read(&req, &context(&root));
+        assert!(ordinary.success);
+        assert_eq!(ordinary.data["lines_read"], 1); // The ordinary display clips the row.
+        assert_eq!(ordinary.data["truncated"], true);
+        assert_eq!(ordinary.data["complete"], false);
+
+        req.params["raw_text"] = json!("hashline");
+        let tagged = handle_read(&req, &registered_context(&root));
+        assert!(tagged.success);
+        assert_eq!(tagged.data["hashline_raw_text"], RAW_HASHLINE_BUDGET_NOTE);
+        assert_eq!(tagged.data["lines_read"], 0);
+        assert_eq!(tagged.data["start_line"], 10);
+        assert_eq!(tagged.data["end_line"], 9);
+        assert_eq!(tagged.data["truncated"], ordinary.data["truncated"]);
+        assert_eq!(tagged.data["complete"], ordinary.data["complete"]);
+        assert_eq!(
+            crate::subc_format::format_read_footer(true, &tagged.data),
+            ""
+        );
+    }
+
+    #[test]
+    fn hashline_empty_clamped_read_footer_keeps_its_display_range() {
+        let data = json!({
+            "lines_read": 0, "start_line": 1, "end_line": 0, "total_lines": 2, "truncated": true,
+        });
+        assert_eq!(
+            crate::subc_format::format_read_footer(false, &data),
+            "\n(Showing lines 1-1 of 2. Use startLine/endLine or offset/limit to read other sections.)"
+        );
     }
 
     #[test]
@@ -4877,14 +4955,21 @@ mod hashline_wiring_tests {
         assert!(tagged.success, "read failed: {}", tagged.data["code"]);
         assert!(tagged.data["hashline_tag"].is_string());
         let content = tagged.data["content"].as_str().unwrap();
-        assert!(content.contains("\n2:ww"));
-        assert!(content.contains("\n3:after\n"));
+        assert!(!content.contains("\n2:ww"));
+        assert!(!content.contains("\n3:after\n"));
         let raw = tagged.data["hashline_raw_text"].as_str().unwrap();
         assert_eq!(
             raw.len(),
             "before\r\n".len() + RAW_HASHLINE_BUDGET_NOTE.len()
         );
         assert_eq!(raw, format!("before\r\n{RAW_HASHLINE_BUDGET_NOTE}"));
+        // Continuation starts after the text's last row, not after rows that
+        // only the numbered display and tag retained.
+        assert_eq!(tagged.data["start_line"], 1);
+        assert_eq!(tagged.data["end_line"], 1);
+        assert_eq!(tagged.data["lines_read"], 1);
+        assert_eq!(tagged.data["truncated"], true);
+        assert_eq!(tagged.data["complete"], false);
     }
 
     #[test]
@@ -4925,7 +5010,7 @@ mod hashline_wiring_tests {
         assert!(tagged.success, "read failed: {}", tagged.data["code"]);
         assert!(tagged.data["hashline_tag"].is_string());
         assert_eq!(tagged.data["hashline_tag"], display.data["hashline_tag"]);
-        assert_eq!(tagged.data["content"], display.data["content"]);
+        assert!(!tagged.data["content"].as_str().unwrap().contains("\n1:"));
         let raw = tagged.data["hashline_raw_text"].as_str().unwrap();
         assert_eq!(raw.len(), RAW_HASHLINE_BUDGET_NOTE.len());
         assert_eq!(raw, RAW_HASHLINE_BUDGET_NOTE);

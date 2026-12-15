@@ -44,6 +44,7 @@ pub(super) use startup::{
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(5);
 const WAITING_HEALTH: &str =
     "AFT is not ready because its settings are unavailable from Subconscious.";
+const REFUSED_HEALTH: &str = "AFT is not ready because Subconscious refused its settings request";
 const PENDING_HEALTH: &str = "AFT is using its last approved settings while a settings update awaits approval in Subconscious.";
 
 fn declaration(path: Option<&Path>) -> Option<(ConfigDeclareRequest, Schema)> {
@@ -67,19 +68,25 @@ async fn request<T: serde::Serialize, R: serde::de::DeserializeOwned>(
     control: &readiness::DaemonControl,
     body: &T,
 ) -> Result<R, &'static str> {
-    match request_reply(control, body).await {
-        Ok(reply) => Ok(reply),
-        Err(readiness::ControlError::Refused { code, .. }) if code == "config_gated" => {
-            Err("no_approved_config")
+    request_reply(control, body).await.map_err(request_failure)
+}
+
+fn request_failure(error: readiness::ControlError) -> &'static str {
+    match error {
+        readiness::ControlError::Refused { code, .. } if code == "config_gated" => {
+            "no_approved_config"
         }
-        Err(readiness::ControlError::Refused { code, .. }) if code == "unknown_project" => {
-            Err("unknown_project")
+        readiness::ControlError::Refused { code, .. } if code == "unknown_project" => {
+            "unknown_project"
         }
-        Err(readiness::ControlError::Refused { code, .. }) => {
-            log::warn!("daemon refused settings control request ({code})");
-            Err("settings_request_failed")
+        readiness::ControlError::Refused { code, detail, .. } => {
+            crate::slog_warn!(
+                "daemon refused settings control request ({code}); detail={}",
+                detail.unwrap_or(Value::Null)
+            );
+            "settings_request_failed"
         }
-        _ => Err("settings_request_failed"),
+        _ => "settings_request_failed",
     }
 }
 
@@ -167,8 +174,39 @@ fn resolve_daemon_user_tier(tier: &ConfigTier) -> crate::config_resolve::Resolve
     )
 }
 
+fn validate_effective(
+    value: &Value,
+    sources: &std::collections::BTreeMap<String, subc_config::Layer>,
+) -> Result<ConfigTier, String> {
+    fn translate(block: &mut Value, canonical_is_default: bool) {
+        let Some(block) = block.as_object_mut() else {
+            return;
+        };
+        if let Some(value) =
+            aft_base::config_fix::outside_project_replacement(block, canonical_is_default)
+        {
+            let value = Value::from(value);
+            block.remove("restrict_to_project_root");
+            block.entry("file_access").or_insert_with(|| json!({}))["outside_project"] = value;
+        }
+    }
+
+    let mut value = value.clone();
+    let is_default = |path: &str| sources.get(path) == Some(&subc_config::Layer::Default);
+    translate(&mut value, is_default("/file_access/outside_project"));
+    if let Some(harnesses) = value.get_mut("harnesses").and_then(Value::as_object_mut) {
+        for (name, block) in harnesses {
+            let name = name.replace('~', "~0").replace('/', "~1");
+            let path = format!("/harnesses/{name}/file_access/outside_project");
+            translate(block, is_default(path.as_str()));
+        }
+    }
+    validate_user(&value)
+}
+
 fn resolve_user(view: &ConfigView) -> Result<(ConfigTier, crate::config::Config), &'static str> {
-    let tier = validate_user(&view.effective).map_err(|_| "invalid_settings_view")?;
+    let tier =
+        validate_effective(&view.effective, &view.sources).map_err(|_| "invalid_settings_view")?;
     let resolved = resolve_daemon_user_tier(&tier);
     if !resolved.errors.is_empty() || resolved.config.cache_config_unknown.is_some() {
         return Err("invalid_settings_view");
@@ -347,7 +385,7 @@ impl Session {
         }
         if !self.ready() && frame.header.ty == FrameType::Request {
             if let Some(reply) =
-                startup::pre_ready_reply(frame, None, "settings_catalog_starting").await?
+                startup::pre_ready_reply(frame, None, &"settings_catalog_starting".into()).await?
             {
                 send_frame(writer, metrics, reply).await?;
                 return Ok(true);

@@ -92,11 +92,11 @@ impl BashDeferredCompletion {
 
     /// The text the caller sees, or `None` for a completion that carries no
     /// result (the call was already answered elsewhere, or cancelled).
-    pub(super) fn text_for_test(&self) -> Option<&str> {
+    pub fn text_for_test(&self) -> Option<&str> {
         self.result.as_ref().map(|result| result.text.as_str())
     }
 
-    #[cfg(unix)]
+    #[cfg(all(test, unix))]
     pub(super) fn reply_frame_for_test(
         &self,
         policy: super::wire::ToolResponsePolicy,
@@ -2152,6 +2152,16 @@ fn submit_admitted_bash(
     let ask_route = crate::access_policy::current_ask_route();
     let ask_unavailable =
         run_scoped && matches!(ask_route, crate::access_policy::AskRoute::Unavailable);
+    let shell_permission_responder = matches!(
+        ask_route,
+        crate::access_policy::AskRoute::Plugin { .. }
+            | crate::access_policy::AskRoute::Elicitation { .. }
+    );
+    let no_shell_permission_responder = !program_call
+        && !shell_permission_responder
+        && secret_identity
+            .as_ref()
+            .is_some_and(|identity| identity.reply_policy().model_only);
     // Reuse the admitted context so formatting a hint cannot wait on the scheduler lock.
     let disabled = secret_identity
         .as_ref()
@@ -2574,16 +2584,27 @@ fn submit_admitted_bash(
                             );
                         }
                     };
+                    // A worker's sandbox escape honors `bash_permissions`, and the
+                    // consent layer asks the person its shell questions through
+                    // Cingulate, so it never counts as a call without a responder.
+                    let worker_escape = worker_jail && translated.args.contains_key("escape_sandbox");
+                    let no_shell_permission_responder = no_shell_permission_responder && !worker_escape;
                     if let Some(grants) = permissions_granted {
                         // Programs and worker escapes honor `bash_permissions`.
-                        // Plugin heads still need asks for their host's shell rules.
-                        let worker_escape = worker_jail && translated.args.contains_key("escape_sandbox");
+                        // Every head keeps the scanner, including a head whose
+                        // route has nobody to answer shell questions: its
+                        // outside-project and host deny rules still apply.
                         if (!program_call && !worker_escape) || matches!(bind_trust, BindTrust::Untrusted) {
                             translated.args.insert("permissions_requested".to_string(), Value::Bool(true));
                         }
-                        let head = !program_call && !worker_escape && matches!(bind_trust, BindTrust::FirstParty);
+                        let head = !program_call
+                            && !worker_escape
+                            && !no_shell_permission_responder
+                            && matches!(bind_trust, BindTrust::FirstParty);
                         let grants = program_approval::rerun_grants(grants, &translated.args, head);
                         translated.args.insert("permissions_granted".to_string(), Value::Array(grants.into_iter().map(Value::String).collect()));
+                    } else if no_shell_permission_responder {
+                        translated.args.remove("permissions_granted");
                     }
                     // `worker_session` comes from the plugin-set field of the subc
                     // call body, never from the agent's arguments: an agent must not be able to claim it is a
@@ -2702,10 +2723,11 @@ fn submit_admitted_bash(
                                                                            })
                                                                       })
                                                                   };
-                                                                  #[cfg(not(any(test, all(unix, feature = "test-hooks"))))]
-                                                                  let response = crate::bash_background::with_schema_pin(schema_pin, run_dispatch);
-                                                                  #[cfg(any(test, all(unix, feature = "test-hooks")))]
-                                                                  let response = with_bash_timing_for_test(spawn_timing_for_test.clone(), || crate::bash_background::with_schema_pin(schema_pin, run_dispatch));
+                                                                    let run_dispatch = || crate::bash_permissions::with_no_shell_permission_responder(no_shell_permission_responder, run_dispatch);
+                                                                   #[cfg(not(any(test, all(unix, feature = "test-hooks"))))]
+                                                                   let response = crate::bash_background::with_schema_pin(schema_pin, run_dispatch);
+                                                                   #[cfg(any(test, all(unix, feature = "test-hooks")))]
+                                                                   let response = with_bash_timing_for_test(spawn_timing_for_test.clone(), || crate::bash_background::with_schema_pin(schema_pin, run_dispatch));
                                                                    let response = refuse_run_permission_ask(response, ask_unavailable);
                                                                    if runon_requested {
                                                                        log_runon_refusal(route, &session_for_spawn, &response);

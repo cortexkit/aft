@@ -57,6 +57,11 @@ fn outline_directory_reports_parse_error_skips() {
     let dir = tempdir().unwrap();
     write_file(dir.path(), "src/valid.ts", "export function valid() {}\n");
     write_file(dir.path(), "src/invalid.ts", "export function broken( {\n");
+    // TypeScript recovers a declaration from the invalid source, so outline
+    // shows it as partial. Markdown beyond the nesting guard is a true parse
+    // failure and preserves the parse_error skip coverage.
+    let deep_markdown = format!("# Title\n\n{}x\n", "> ".repeat(129));
+    write_file(dir.path(), "src/unparseable.md", &deep_markdown);
 
     let mut aft = AftProcess::spawn();
     assert_eq!(aft.configure(dir.path())["success"], true);
@@ -77,9 +82,16 @@ fn outline_directory_reports_parse_error_skips() {
         "valid file should render: {text}"
     );
     assert!(
-        !text.contains("invalid.ts"),
-        "parse-error file should not render: {text}"
+        text.contains("invalid.ts"),
+        "recovered file should render as a partial outline: {text}"
     );
+    assert_eq!(
+        text.matches("Partial outline:").count(),
+        1,
+        "recovered file should have one warning: {text}"
+    );
+    assert_eq!(resp["complete"], false, "response: {resp:?}");
+    assert_eq!(resp["gaps"][0]["code"], "partial_outline");
 
     let skipped = resp["skipped_files"]
         .as_array()
@@ -87,7 +99,7 @@ fn outline_directory_reports_parse_error_skips() {
     assert_eq!(skipped.len(), 1, "one file should be skipped: {resp:?}");
     assert_eq!(
         skipped[0]["file"].as_str().unwrap().replace('\\', "/"),
-        "src/invalid.ts"
+        "src/unparseable.md"
     );
     assert_eq!(skipped[0]["reason"], "parse_error");
 

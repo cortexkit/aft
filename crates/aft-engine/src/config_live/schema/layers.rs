@@ -54,6 +54,7 @@ pub(crate) fn user_only(path: &str) -> bool {
             | "backup.enabled"
             | "backup.max_depth"
             | "file_access.outside_project"
+            | "restrict_to_project_root"
             | "url_fetch_allow_private"
     )
 }

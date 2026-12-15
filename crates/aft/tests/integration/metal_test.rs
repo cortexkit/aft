@@ -26,9 +26,11 @@ fn metal_extension_outline_and_zoom_ride_the_cpp_grammar() {
         .to_string(),
     );
     assert_eq!(outline["success"], true, "outline failed: {outline:?}");
+    assert_eq!(outline["complete"], false, "outline: {outline:?}");
+    assert_eq!(outline["gaps"][0]["code"], "partial_outline");
     assert_eq!(
         outline["text"].as_str().expect("outline text"),
-        "sample.metal\n  float brighten(float value) 4:6\n  kernel void brighten_buffer(device float *values [[buffer(0)]], uint id [[thread_position_in_grid]]) 8:10\n"
+        "sample.metal\nPartial outline: the parser couldn't read line 8; symbols near or after it may be missing or misplaced.\n  float brighten(float value) 4:6\n  kernel void brighten_buffer(device float *values [[buffer(0)]], uint id [[thread_position_in_grid]]) 8:10\n"
     );
 
     let zoom = aft.send(

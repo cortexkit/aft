@@ -1112,6 +1112,18 @@ describe("hoisted tool adapters", () => {
     ).toBe("");
     expect(formatReadFooter(false, { truncated: true })).toBe("");
   });
+
+  test("formatReadFooter keeps the display range for an empty clamped read", () => {
+    expect(
+      formatReadFooter(false, {
+        truncated: true,
+        start_line: 1,
+        end_line: 0,
+        total_lines: 2,
+        lines_read: 0,
+      }),
+    ).toBe("\n(Showing lines 1-1 of 2. Use offset/limit to read other sections.)");
+  });
 });
 
 describe("file: URL path arguments", () => {

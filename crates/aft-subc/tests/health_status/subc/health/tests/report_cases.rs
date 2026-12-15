@@ -3161,26 +3161,28 @@ fn health_worker_publishes_a_fresh_snapshot_without_loop_refresh() {
 
 #[test]
 fn health_worker_refresh_requests_respect_minimum_interval() {
-    let cache = Arc::new(HealthRollupCache::new());
-    let worker = HealthRollupWorker::start_with_interval(
-        Arc::clone(&cache),
-        Arc::new(Executor::new()),
-        crate::test_app(),
+    let cache = HealthRollupCache::new();
+    let completed = Instant::now();
+    let clock = std::cell::Cell::new(completed);
+    // Model a refresh wake interrupting each wait, including one handled
+    // at the deadline. The worker must not need a receive timeout to tick.
+    let mut wakes = [(100, 5), (95, 50), (50, 99), (1, 100)].into_iter();
+    let refresh_due = wait_for_next_rollup(
+        &cache,
         Duration::from_millis(100),
+        || clock.get(),
+        |remaining| {
+            let (remaining_ms, wake_at_ms) = wakes
+                .next()
+                .expect("worker waited past the rollup deadline");
+            assert_eq!(remaining, Duration::from_millis(remaining_ms));
+            clock.set(completed + Duration::from_millis(wake_at_ms));
+            Ok(RollupWake::Refresh)
+        },
     );
-    let started = Instant::now();
-    while started.elapsed() < Duration::from_millis(350) {
-        worker.request_refresh();
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    worker.shutdown();
-    let refreshes = cache.refreshes.load(Ordering::Acquire);
+    assert!(refresh_due, "requests must not prevent periodic refreshes");
     assert!(
-        refreshes >= 2,
-        "requests must not prevent periodic refreshes"
-    );
-    assert!(
-        refreshes <= 4,
-        "refresh requests bypassed the interval: {refreshes} builds in 350 ms"
+        wakes.next().is_none(),
+        "a request started a rollup before the quiet period ended"
     );
 }

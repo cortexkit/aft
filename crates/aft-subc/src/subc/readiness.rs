@@ -119,6 +119,7 @@ pub enum ControlError {
     Refused {
         code: String,
         message: String,
+        detail: Option<serde_json::Value>,
     },
     Timeout,
     ConnectionClosed,
@@ -130,7 +131,7 @@ impl fmt::Display for ControlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotAdvertised(op) => write!(f, "daemon does not advertise {op}"),
-            Self::Refused { code, message } => write!(f, "{code}: {message}"),
+            Self::Refused { code, message, .. } => write!(f, "{code}: {message}"),
             Self::Timeout => f.write_str("timed out"),
             Self::ConnectionClosed => f.write_str("daemon connection closed"),
             Self::Decode(detail) => write!(f, "undecodable reply: {detail}"),
@@ -678,6 +679,7 @@ impl DaemonControl {
             return Err(ControlError::Refused {
                 code: error.code,
                 message: String::new(),
+                detail: error.detail,
             });
         }
         if frame.header.ty != FrameType::Response {
@@ -1017,6 +1019,7 @@ fn decode_control_reply(frame: &Frame) -> Result<ModuleControlResponseToModule, 
             Ok(body) => Err(ControlError::Refused {
                 code: body.code,
                 message: body.message,
+                detail: body.detail,
             }),
             Err(error) => Err(ControlError::Decode(error.to_string())),
         },
@@ -1264,6 +1267,7 @@ mod tests {
             ControlError::Refused {
                 code: "unknown_op".to_string(),
                 message: "unknown module op supervisor.live_roots".to_string(),
+                detail: None,
             },
             ControlError::ConnectionClosed,
             ControlError::Decode("bad json".to_string()),
@@ -1516,6 +1520,7 @@ mod tests {
                 FlipBehavior::Fail(ControlError::Refused {
                     code: "busy".to_string(),
                     message: "try again".to_string(),
+                    detail: None,
                 }),
                 FlipBehavior::Hang,
                 FlipBehavior::Fail(ControlError::ConnectionClosed),
@@ -1701,6 +1706,7 @@ mod tests {
             Err(ControlError::Refused {
                 code: "unknown_op".to_string(),
                 message: "unknown module op".to_string(),
+                detail: None,
             })
         );
     }

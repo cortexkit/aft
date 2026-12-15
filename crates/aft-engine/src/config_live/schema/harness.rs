@@ -17,6 +17,7 @@ pub(super) fn fields(base: &Map<String, Value>) -> Map<String, Value> {
         "checker",
         "configure_warnings_delivery",
         "disabled_tools",
+        "restrict_to_project_root",
         "inspect",
         "git",
         "pi",
