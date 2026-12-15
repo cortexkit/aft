@@ -121,7 +121,14 @@ impl Capture {
     }
 
     fn path(&mut self, text: &str, cwd: Option<&Path>, candidate: Candidate) {
-        if text.is_empty() || remote_url(text) || super::is_device_file(text) {
+        let response_file = matches!(candidate, Candidate::ResponseFile);
+        if text.is_empty() || (!response_file && remote_url(text)) {
+            return;
+        }
+        if super::is_device_file(text) {
+            // A device can supply response words even though plain device
+            // operands do not need a file-access grant.
+            self.unknown |= response_file && Path::new(text).exists();
             return;
         }
         if text.split_once(':').is_some_and(|(scheme, rest)| {
@@ -145,9 +152,7 @@ impl Capture {
             Candidate::ProtectedOnly => {}
             Candidate::Plain | Candidate::ResponseFile => {
                 // A response file can contain more paths than the shell sees.
-                self.unknown |= matches!(candidate, Candidate::ResponseFile)
-                    && kind == GrantKind::File
-                    && path.exists();
+                self.unknown |= response_file && kind == GrantKind::File && path.exists();
                 self.candidates.push(AccessGrant {
                     path,
                     operation: AccessOperation::Read,
@@ -233,6 +238,7 @@ mod tests {
             "sort --files0-from names",
             "wc --files0-from names",
             "gcc @names",
+            "gcc @/dev/null",
             "tar -cT names -f archive.tar",
             "tar -cf archive.tar --files-from=names",
             "git add --pathspec-from-file names",
