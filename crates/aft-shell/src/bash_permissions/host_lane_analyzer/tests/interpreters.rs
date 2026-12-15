@@ -107,12 +107,12 @@ fn a_script_interpreter_must_pass_the_program_check() {
 #[test]
 fn an_env_interpreter_resolves_its_program_on_the_launch_path() {
     let f = Fixture::new();
-    f.add_tools(&["env", "timeout"]);
+    f.add_tools(&["env", "dash", "timeout"]);
     let env = f.path("bin/env");
-    script(&f, "tools/shell-tool", &format!("#!{} bash", env.display()));
+    script(&f, "tools/shell-tool", &format!("#!{} dash", env.display()));
     f.programs("@/tools/shell-tool", &["tools/shell-tool"]);
     assert_eq!(
-        f.check("@/tools/shell-tool", refusing(&f, "bin/bash")),
+        f.check("@/tools/shell-tool", refusing(&f, "bin/dash")),
         Err(NotProvable::ProgramPolicy(ProgramRefusal::AgentWritable))
     );
     for (name, line, reason) in [
