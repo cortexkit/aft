@@ -110,9 +110,7 @@ pub(super) fn completion_note(metadata: &PersistedTask) -> Option<String> {
 
 impl BgCompletion {
     pub(super) fn with_timeout_cleanup_warning(mut self, metadata: &PersistedTask) -> Self {
-        if let Some(warning) =
-            super::registry::timeout_cleanup_warning(&metadata.status, metadata.timeout_cleanup)
-        {
+        if let Some(warning) = timeout_cleanup_warning(&metadata.status, metadata.timeout_cleanup) {
             // Add the warning after redacting command output so its wording stays intact.
             self.output_preview = if self.output_preview.is_empty() {
                 warning.to_owned()

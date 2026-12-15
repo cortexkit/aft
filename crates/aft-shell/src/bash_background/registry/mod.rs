@@ -731,7 +731,7 @@ impl BgTaskSnapshot {
     }
 }
 
-pub(in crate::bash_background) fn timeout_cleanup_warning(
+fn timeout_cleanup_warning(
     status: &BgTaskStatus,
     cleanup: Option<super::process::TimeoutCleanup>,
 ) -> Option<&'static str> {
