@@ -3,6 +3,10 @@ use aft_engine::config_live::{finish_configure, stage_configure_sources, ConfigS
 use crate::db::{access_grant_rows::{GrantHolder, Revoke}, access_grants::ScopeKey, program_grants::{self, NewGrant}};
 use std::{fs, sync::{Arc, Mutex}, time::Instant};
 
+mod arguments {
+    include!("host_lane_tests/arguments.rs");
+}
+
 const HEADER: &str = "sandbox escape: ran outside the sandbox (programs allowed for this project)";
 
 fn context(root: &Path, storage: &Path) -> AppContext {
