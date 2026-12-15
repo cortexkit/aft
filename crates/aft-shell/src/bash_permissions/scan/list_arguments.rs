@@ -176,7 +176,11 @@ impl Capture {
         };
         super::record_omitted_target(&path, AccessOperation::Read, kind);
         match candidate {
-            Candidate::AttachedValue => self.unknown |= !super::within(&path, &self.project),
+            Candidate::AttachedValue => {
+                // A tool can expand a home prefix that Bash left inside an option.
+                self.unknown |=
+                    text == "~" || text.starts_with("~/") || !super::within(&path, &self.project);
+            }
             Candidate::ProtectedOnly => {}
             Candidate::Plain | Candidate::ResponseFile { .. } => {
                 // A response file can contain more paths than the shell sees.
