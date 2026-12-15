@@ -786,7 +786,12 @@ pub(super) async fn run_module_loop_with_task_scopes(
                 } else {
                     None
                 };
-                if custody_handoff.is_none() && !(ledger_waited && ledger_edge.is_withdrawn(&frame.frame)) && !ingress_route_should_be_processed(
+                let custody_approval = ledger_waited
+                    && matches!(frame.frame.header.ty, FrameType::Response | FrameType::Error)
+                    && pending_bash_asks.get(&ReverseCorrKey {
+                        route: frame_route, corr: frame.frame.header.corr,
+                    }).is_some_and(|ask| ask.custody_identity.is_some());
+                if custody_handoff.is_none() && !custody_approval && !(ledger_waited && ledger_edge.is_withdrawn(&frame.frame)) && !ingress_route_should_be_processed(
                     &installed_route_epochs,
                     &reclaimed_routes,
                     &frame.frame,
@@ -1667,10 +1672,16 @@ pub(super) async fn run_module_loop_with_task_scopes(
             Some(done) = bash_deferred_rx.recv() => {
                 dispatch_path_metrics.mark_frame_loop_step("bash::handle_bash_deferred_completion", "", 0);
                 decrement_counted_channel(&dispatch_path_metrics.bash_deferred_queued);
+                let request = done.request();
+                let custody = if routes.contains_key(&request.0) {
+                    None
+                } else {
+                    ledger_edge.custody_reply_identity(request)
+                };
                 if let Err(error) = bash::handle_bash_deferred_completion(
                     &writer_tx,
                     done,
-                    &routes,
+                    (&routes, custody.as_ref()),
                     &mut live_roots,
                     &mut route_bash_cancels,
                     &shutdown,

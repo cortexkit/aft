@@ -1429,7 +1429,7 @@ impl Fixture {
                 bash::handle_bash_deferred_completion(
                     &bash_writer,
                     completion,
-                    &routes,
+                    (&routes, None),
                     &mut live_roots,
                     &mut route_bash_cancels,
                     &shutdown,

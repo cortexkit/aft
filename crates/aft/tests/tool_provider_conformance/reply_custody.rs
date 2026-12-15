@@ -488,3 +488,43 @@ async fn scopeless_bind_refuses_opt_in_but_still_serves_discovery() {
     assert_eq!(catalog["capabilities"]["late_results"], true);
     assert!(catalog["capabilities"].get("reply_custody").is_none());
 }
+
+#[tokio::test]
+async fn foreground_bash_settles_after_the_last_custody_route_closes() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    let _release = ShellRelease(project.join("custody-release"));
+    let subject = Subject::head();
+    let process = subject.spawn(root.path()).await.unwrap();
+    let route = bind(&process, false, false).await.unwrap();
+    wait_for_route_ready(&route, subject.quick_call()).await;
+    let key = "foreground-close-custody";
+    let (tool, arguments) = shell_probe();
+    let _call = route
+        .start(json!({"name":tool,"arguments":arguments,"call_key":key}))
+        .await;
+    until("the running command", || {
+        project.join("custody-start").is_file()
+    })
+    .await
+    .unwrap();
+    close_call_route(&route).await.unwrap();
+    std::fs::write(project.join("custody-release"), "").unwrap();
+    let db = ledger_database(root.path()).await;
+    until("a retained terminal after shell exit", || {
+        ledger_matches(&db, key, "state = 'Settled'")
+    })
+    .await
+    .unwrap();
+    assert!(project.join("custody-done").exists());
+    let rebound = bind(&process, false, false).await.unwrap();
+    let page = late_results_page(&rebound).await;
+    let entries = entries_for(&page, key);
+    assert_eq!(entries.len(), 1, "{page}");
+    assert_eq!(entries[0]["kind"], "result");
+    let text = entries[0]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains(&"0".repeat(128)),
+        "settlement lost command output: {page}"
+    );
+}

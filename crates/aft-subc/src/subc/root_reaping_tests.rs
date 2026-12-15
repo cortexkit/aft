@@ -236,6 +236,7 @@ fn reclaim_test_request(pending_permission: bool) -> Vec<Frame> {
         asks.insert(
             ReverseCorrKey { route, corr: 100 },
             PendingBashAsk {
+                custody_identity: None,
                 handles_progress: false,
                 route,
                 tool_corr: 78,

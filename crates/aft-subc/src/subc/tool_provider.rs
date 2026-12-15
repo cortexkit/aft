@@ -3922,6 +3922,18 @@ impl LedgerEdge {
             .clone()
     }
 
+    pub(super) fn custody_reply_identity(
+        &self,
+        request: (super::RouteChannel, u64),
+    ) -> Option<super::RouteIdentity> {
+        self.calls
+            .lock()
+            .unwrap()
+            .get(&request)?
+            .custody_identity
+            .clone()
+    }
+
     fn cancelled_frame(
         request: &subc_protocol::Frame,
     ) -> Result<subc_protocol::Frame, super::SubcError> {
@@ -13615,6 +13627,7 @@ mod authorization_failure_tests {
         let identity =
             test_support::route_identity_with_trust(root, "authorization", BindTrust::Untrusted);
         PendingBashAsk {
+            custody_identity: None,
             handles_progress: false,
             route: route_key(42, 3),
             tool_corr: 78,

@@ -670,8 +670,8 @@ pub(super) async fn handle_tool_call_with_capabilities(
     }
     if let Some(meta) = live_roots.get_mut(&identity.root) {
         if route_closed {
-            // Dispatching a retained call is not a rebind. Keep the root's
-            // existing quiescence deadline if this was the last route.
+            // Dispatch after route close is not a rebind. Keep the root's
+            // quiescence deadline if this was the last route.
             meta.note_activity();
         } else {
             meta.reactivate_bound();
@@ -1049,6 +1049,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
         .as_deref()
         .filter(|_| identity.role == tool_provider::RouteRole::ToolProviderV1)
         .map(|key| tool_provider::LedgerEdge::key(&identity, key));
+    let reply_custody = ledger_key.is_some() && identity.reply_custody();
     let bare_name = call.name;
     metrics.mark_frame_loop_tool(&bare_name, frame.header.corr);
     codemode::audit_call(&identity, &bare_name, frame.header.corr);
@@ -1346,7 +1347,9 @@ pub(super) async fn handle_tool_call_with_capabilities(
                 .entry(identity.root.clone())
                 .or_insert_with(|| RootMeta::new(Instant::now()));
             meta.active_bash_waits = meta.active_bash_waits.saturating_add(1);
-            meta.reactivate_bound();
+            if !route_closed {
+                meta.reactivate_bound();
+            }
 
             let route_cancel =
                 route_bash_cancels
@@ -1369,7 +1372,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                     .as_ref()
                     .map(|owner| owner.ledger_carrier()),
                 connection: connection_cancel.clone(),
-                route: route_cancel.token.clone(),
+                route: route_cancel.wait_signal(reply_custody),
                 drain: module_drain.clone(),
             };
             pending_bash_asks.insert(
@@ -1378,6 +1381,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                     corr: reverse_corr,
                 },
                 PendingBashAsk {
+                    custody_identity: reply_custody.then(|| identity.clone()),
                     handles_progress: call.handles_progress,
                     route: route_id,
                     tool_corr: frame.header.corr,
@@ -1410,7 +1414,9 @@ pub(super) async fn handle_tool_call_with_capabilities(
             .entry(identity.root.clone())
             .or_insert_with(|| RootMeta::new(Instant::now()));
         meta.active_bash_waits = meta.active_bash_waits.saturating_add(1);
-        meta.reactivate_bound();
+        if !route_closed {
+            meta.reactivate_bound();
+        }
 
         let route_cancel =
             route_bash_cancels
@@ -1433,7 +1439,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                 .as_ref()
                 .map(|owner| owner.ledger_carrier()),
             connection: connection_cancel.clone(),
-            route: route_cancel.token.clone(),
+            route: route_cancel.wait_signal(reply_custody),
             drain: module_drain.clone(),
         };
 
@@ -1508,7 +1514,6 @@ pub(super) async fn handle_tool_call_with_capabilities(
         host_tool_names: format_context.host_tool_names.clone(),
     };
 
-    let reply_custody = ledger_key.is_some() && identity.reply_custody();
     let uses_deferred_response_seam = bare_name == "inspect"
         || bare_name == "bash_watch"
         || bare_name == "delete"
