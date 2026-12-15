@@ -621,12 +621,11 @@ pub(super) fn link_paths_for_refusal(head: &str, args: &[&str]) -> Vec<PathBuf> 
     };
     let mut paths = Vec::new();
     if head == "link" {
-        let operands = if words.first().and_then(Option::as_deref) == Some("--") {
-            &words[1..]
-        } else {
-            &words[..]
-        };
-        if let [source, name] = operands {
+        let operands: Vec<_> = words
+            .iter()
+            .filter(|word| word.as_deref() != Some("--"))
+            .collect();
+        if let [source, name] = operands.as_slice() {
             paths.extend(source.as_deref().and_then(resolved));
             paths.extend(name.as_deref().and_then(absolute_link_name));
         }
@@ -639,7 +638,13 @@ pub(super) fn link_paths_for_refusal(head: &str, args: &[&str]) -> Vec<PathBuf> 
                 }
                 (None, [sources @ .., name]) if !sources.is_empty() => {
                     if let Some(name) = name.as_deref().and_then(absolute_link_name) {
-                        if !reading.has(&["-T", "--no-target-directory", "-n", "-h", "--no-dereference"]) {
+                        if !reading.has(&[
+                            "-T",
+                            "--no-target-directory",
+                            "-n",
+                            "-h",
+                            "--no-dereference",
+                        ]) {
                             // The destination may be a directory, but its new
                             // child's name is not needed to check the directory.
                             if name.is_dir() {
@@ -653,7 +658,12 @@ pub(super) fn link_paths_for_refusal(head: &str, args: &[&str]) -> Vec<PathBuf> 
                 (None, sources) => sources,
             };
             if !reading.has(&["-s", "--symbolic"]) {
-                paths.extend(sources.iter().flatten().filter_map(|source| resolved(source)));
+                paths.extend(
+                    sources
+                        .iter()
+                        .flatten()
+                        .filter_map(|source| resolved(source)),
+                );
             }
         }
     }
@@ -675,7 +685,12 @@ fn absolute_link_name(text: &str) -> Option<PathBuf> {
     if super::msys_path::leaves_root(&path) {
         return None;
     }
-    Some(super::scan::resolve_physical(path.parent()?)?.join(path.file_name()?))
+    let Some(name) = path.file_name() else {
+        // A root is already a directory; there is no final link name to
+        // resolve separately from the destination folder.
+        return Some(super::scan::resolve_on_disk(&path));
+    };
+    Some(super::scan::resolve_physical(path.parent()?)?.join(name))
 }
 
 /// The links `cp -s` (symbolic) or `cp -l` (hard) makes; none for another

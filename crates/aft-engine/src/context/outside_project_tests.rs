@@ -444,25 +444,76 @@ fn outside_project_still_checks_known_writes_on_an_unreadable_shell_line() {
 fn outside_project_refuses_fixed_link_destination_with_expanded_source() {
     let f = Fixture::new();
     let _temp = access_policy::temp::override_roots_for_test(Vec::new());
+    let _route = access_policy::ask_route_guard(Some(consent()));
     let root = f.target.with_file_name("project");
-    let destination = f.target.with_file_name("new-link");
-    let command = format!(
-        "exit; eval \"$fixture\"; ln -s \"$source\" '{}'",
-        destination.display()
-    );
-    let scan = || aft_shell::bash_permissions::scan::scan_with_project_root(&command, &root, &root);
-
+    let destination = f.ctx.storage_dir().join("new-link");
     f.ctx
         .update_config(|config| config.sandbox.profile.head = crate::config::SandboxMode::Off);
+
+    for maker in ["ln -s", "link"] {
+        let command = format!(
+            "src=f; sed -n 'e :' f; {maker} \"$src\" '{}'",
+            destination.display()
+        );
+        let scan =
+            || aft_shell::bash_permissions::scan::scan_with_project_root(&command, &root, &root);
+
+        f.set(OutsideProject::Ask);
+        let mut asks = scan();
+        let [ask] = asks.as_slice() else {
+            panic!("expected one unreadable ask for {command}: {asks:?}");
+        };
+        assert!(ask.unreadable && ask.has_refusal_only_targets(), "{asks:?}");
+        assert!(ask.targets.iter().any(|grant| {
+            grant.path == destination && grant.operation == access_policy::AccessOperation::Write
+        }));
+        f.ctx
+            .filter_bash_outside_asks("outside", &mut asks, true)
+            .unwrap();
+
+        // Paths on an unreadable ask are checked only by the configured
+        // outside-project refusal. They are not ordinary write targets, so the
+        // escape preflight must not reject this one as a write in AFT's storage.
+        f.ctx
+            .check_shell_escape_targets("outside", &asks, &[])
+            .unwrap();
+
+        f.set(OutsideProject::Refuse);
+        let error = f
+            .ctx
+            .filter_bash_outside_asks("outside", &mut scan(), true)
+            .expect_err("the fixed link destination is outside the project");
+        assert_eq!(error.data["code"], "path_outside_root", "{command}");
+        assert!(!destination.exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn outside_project_refuses_cd_directory_before_a_later_expansion() {
+    let f = Fixture::new();
+    let _temp = access_policy::temp::override_roots_for_test(Vec::new());
+    let _route = access_policy::ask_route_guard(Some(consent()));
+    let root = f.target.with_file_name("project");
+    let directory = f.target.with_file_name("outside-directory");
+    std::fs::create_dir(&directory).unwrap();
+    f.ctx
+        .update_config(|config| config.sandbox.profile.head = crate::config::SandboxMode::Off);
+    let command = format!("sed -n 'e :' f; cd '{}' \"$later\"", directory.display());
+    let scan = || aft_shell::bash_permissions::scan::scan_with_project_root(&command, &root, &root);
+
+    f.set(OutsideProject::Ask);
+    let asks = scan();
+    assert!(asks.iter().flat_map(|ask| &ask.targets).any(|grant| {
+        grant.path == directory && grant.operation == access_policy::AccessOperation::Read
+    }));
+
     f.set(OutsideProject::Refuse);
-    let mut asks = scan();
-    assert!(asks.iter().any(|ask| ask.unreadable), "{asks:?}");
     let error = f
         .ctx
-        .filter_bash_outside_asks("outside", &mut asks, true)
-        .expect_err("the fixed link destination is outside the project");
+        .filter_bash_outside_asks("outside", &mut scan(), true)
+        .expect_err("the first cd directory is outside the project");
     assert_eq!(error.data["code"], "path_outside_root");
-    assert!(!destination.exists());
 }
 
 #[cfg(unix)]

@@ -9,8 +9,8 @@ use super::super::{
 use super::{
     basename, collect_redirect_targets_with, external_target, file_operands, literal_path_target,
     node_text, permission_tree, program_name, redirect_operation, same_external_target,
-    ExecutableNames, Part, PathArgTarget, ReadExemption, RedirectTarget, CWD_COMMANDS, FILE_COMMANDS,
-    LINK_MAKERS,
+    ExecutableNames, Part, PathArgTarget, ReadExemption, RedirectTarget, CWD_COMMANDS,
+    FILE_COMMANDS, LINK_MAKERS,
 };
 use crate::access_policy::{AccessGrant, AccessOperation};
 use crate::bash_parse::decode_literal_word;
@@ -134,7 +134,11 @@ impl Recovery<'_> {
             };
             if head == "cd" {
                 if let Some(path) = literal_cd_directory(&words) {
-                    report(literal_path_target(&path, None), AccessOperation::Read, None);
+                    report(
+                        literal_path_target(&path, None),
+                        AccessOperation::Read,
+                        None,
+                    );
                 }
             } else if head == "pushd" && syntax == ShellSyntax::Bash {
                 let path = match words.as_slice() {

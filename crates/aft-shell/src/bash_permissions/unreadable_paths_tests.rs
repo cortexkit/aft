@@ -130,6 +130,56 @@ fn unreadable_paths_include_link_placements_and_pushd_folders() {
 }
 
 #[test]
+fn unreadable_paths_keep_literal_link_targets_next_to_expanded_operands() {
+    let project = tempfile::tempdir().unwrap();
+    for (command, expected) in [
+        (r#"ln -s "$source" /usr/aft-link"#, &["/usr/aft-link"][..]),
+        (r#"ln "$source" /usr/aft-link"#, &["/usr/aft-link"][..]),
+        (r#"link "$source" /usr/aft-link"#, &["/usr/aft-link"][..]),
+        (r#"link "$source" -- /usr/aft-link"#, &["/usr/aft-link"][..]),
+        (r#"ln -s "$source" -t /usr/aft-dir"#, &["/usr/aft-dir"][..]),
+        (
+            r#"link /usr/aft-source "$destination""#,
+            &["/usr/aft-source"][..],
+        ),
+        (r#"ln -s "$source" /"#, &["/"][..]),
+        (r#"ln -s /usr/aft-source "$destination""#, &[][..]),
+    ] {
+        let targets = recovered(&format!("sed -n 'e :' f; {command}"), project.path());
+        let paths: Vec<_> = targets
+            .iter()
+            .map(|target| {
+                assert_eq!(target.operation, AccessOperation::Write, "{command}");
+                target.path.as_path()
+            })
+            .collect();
+        assert_eq!(paths, expected, "{command}: {targets:?}");
+    }
+}
+
+#[test]
+fn unreadable_paths_keep_existing_literal_destinations() {
+    let project = tempfile::tempdir().unwrap();
+    for command in [
+        r#"cp "$source" /usr/aft-out"#,
+        r#"mv "$source" /usr/aft-out"#,
+        r#"install "$source" /usr/aft-out"#,
+        r#"tar -cf /usr/aft-out "$source""#,
+        r#"scp "$source" /usr/aft-out"#,
+        r#"rsync "$source" /usr/aft-out"#,
+        r#"cmake -E create_symlink "$source" /usr/aft-out"#,
+    ] {
+        let targets = recovered(&format!("sed -n 'e :' f; {command}"), project.path());
+        assert!(
+            matches!(targets.as_slice(), [target]
+                if target.path == Path::new("/usr/aft-out")
+                    && target.operation == AccessOperation::Write),
+            "{command}: {targets:?}"
+        );
+    }
+}
+
+#[test]
 fn unreadable_paths_include_sed_substitution_output() {
     let project = tempfile::tempdir().unwrap();
     let targets = recovered("sed -n 's/a/b/w /usr/aft-out' f", project.path());
@@ -169,6 +219,25 @@ fn unreadable_paths_treat_an_explicit_cd_directory_as_a_read() {
             "{command}: {targets:?}"
         );
     }
+}
+
+#[test]
+fn unreadable_paths_keep_cd_directory_before_a_later_expansion() {
+    let project = tempfile::tempdir().unwrap();
+    for command in [
+        r#"cd /usr "$later""#,
+        r#"cd -P /usr "$later""#,
+        r#"cd -- /usr "$later""#,
+    ] {
+        let targets = recovered(&format!("sed -n 'e :' f; {command}"), project.path());
+        assert!(
+            matches!(targets.as_slice(), [target]
+                if target.path == Path::new("/usr")
+                    && target.operation == AccessOperation::Read),
+            "{command}: {targets:?}"
+        );
+    }
+    assert!(recovered(r#"sed -n 'e :' f; cd "$first" /usr"#, project.path()).is_empty());
 }
 
 #[test]
